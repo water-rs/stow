@@ -30,10 +30,17 @@
 
 use crate::preheat_cost::MeasuredReport;
 use crate::preheat_cost::report::{EventKind, PhaseCost, ProductionWave};
-use stow_types::forwards::RunForwards;
+use stow_types::forwards::{
+    BUILD_RUN_JOBS, INDEX_PUBLISH_RUN_JOBS, JobForwards, PREHEAT_RUN_JOBS, RunForwards,
+};
 use stow_types::launch_model::LaunchModel;
 
 use super::cpu::WorkerCpuReport;
+
+/// Own-repo `workflow_job` Worker deliveries per workflow run (0 DO forwards).
+const BUILD_JOB_DELIVERIES: f64 = (BUILD_RUN_JOBS * JobForwards::DELIVERIES) as f64;
+const INDEX_JOB_DELIVERIES: f64 = (INDEX_PUBLISH_RUN_JOBS * JobForwards::DELIVERIES) as f64;
+const PREHEAT_JOB_DELIVERIES: f64 = (PREHEAT_RUN_JOBS * JobForwards::DELIVERIES) as f64;
 
 /// Measured CPU and its route budget for a group of fixed events.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -52,16 +59,21 @@ fn lifecycle_cpu(phase: &PhaseCost, cpu: &WorkerCpuReport) -> Result<CpuCost, St
         budget_ms: 0.0,
     };
     for cost in &phase.kinds {
-        let lanes: &[&str] = match cost.kind {
-            EventKind::Completion => &["build-requested"],
-            EventKind::SliceReport => &["index-requested", "index-in-progress", "index-completed"],
+        let lanes: &[(&str, f64)] = match cost.kind {
+            // Un-forwarded `workflow_run` `requested` plus own-repo `workflow_job`
+            // deliveries absent from the local mock run.
+            EventKind::Completion => &[("build-requested", 1.0 + BUILD_JOB_DELIVERIES)],
+            EventKind::SliceReport => &[
+                ("index-requested", 1.0 + INDEX_JOB_DELIVERIES),
+                ("index-in-progress", 1.0),
+                ("index-completed", 1.0),
+            ],
             EventKind::Submit | EventKind::Dispatch | EventKind::ExternalRunUpdate => &[],
         };
-        for lane in lanes {
-            result.measured_ms =
-                (cost.events as f64).mul_add(cpu.lane_cpu_ms(lane)?, result.measured_ms);
-            result.budget_ms =
-                (cost.events as f64).mul_add(cpu.lane_budget_ms(lane)?, result.budget_ms);
+        for &(lane, count) in lanes {
+            let events = cost.events as f64 * count;
+            result.measured_ms = events.mul_add(cpu.lane_cpu_ms(lane)?, result.measured_ms);
+            result.budget_ms = events.mul_add(cpu.lane_budget_ms(lane)?, result.budget_ms);
         }
     }
     Ok(result)
@@ -70,16 +82,16 @@ fn lifecycle_cpu(phase: &PhaseCost, cpu: &WorkerCpuReport) -> Result<CpuCost, St
 fn trigger_cpu(
     cpu: &WorkerCpuReport,
     trigger: &str,
-    workflows: &[&[&str]],
+    workflows: &[&[(&str, f64)]],
 ) -> Result<CpuCost, String> {
     let mut cost = CpuCost {
         measured_ms: cpu.lane_cpu_ms(trigger)?,
         budget_ms: cpu.lane_budget_ms(trigger)?,
     };
     for lanes in workflows {
-        for lane in *lanes {
-            cost.measured_ms += cpu.lane_cpu_ms(lane)?;
-            cost.budget_ms += cpu.lane_budget_ms(lane)?;
+        for &(lane, count) in *lanes {
+            cost.measured_ms = count.mul_add(cpu.lane_cpu_ms(lane)?, cost.measured_ms);
+            cost.budget_ms = count.mul_add(cpu.lane_budget_ms(lane)?, cost.budget_ms);
         }
     }
     Ok(cost)
@@ -127,8 +139,8 @@ impl PerNode {
             .map(|cost| {
                 let requests = match cost.kind {
                     EventKind::Submit => 1.0,
-                    EventKind::Completion => deliveries,
-                    EventKind::SliceReport => 1.0 + deliveries,
+                    EventKind::Completion => deliveries + BUILD_JOB_DELIVERIES,
+                    EventKind::SliceReport => 1.0 + deliveries + INDEX_JOB_DELIVERIES,
                     // Alarms invoke the object directly. An external
                     // in_progress delivery is already in its completed
                     // build run's lifecycle, not another lifecycle.
@@ -208,19 +220,19 @@ impl PreheatMonthly {
         if production.nodes == 0 {
             return Err("production wave planned 0 nodes".to_owned());
         }
+        let preheat_run_deliveries = f64::from(RunForwards::DELIVERIES) + PREHEAT_JOB_DELIVERIES;
         Ok(Self {
             wave_trigger_do_requests: 1.0,
             resubmit_trigger_do_requests: 1.0,
-            wave_trigger_worker_requests: 1.0 + f64::from(RunForwards::DELIVERIES),
-            resubmit_trigger_worker_requests: 2.0_f64
-                .mul_add(f64::from(RunForwards::DELIVERIES), 1.0),
+            wave_trigger_worker_requests: 1.0 + preheat_run_deliveries,
+            resubmit_trigger_worker_requests: 2.0_f64.mul_add(preheat_run_deliveries, 1.0),
             wave_trigger_cpu: trigger_cpu(
                 cpu,
                 "preheat-release",
                 &[&[
-                    "preheat-requested",
-                    "preheat-in-progress",
-                    "preheat-completed",
+                    ("preheat-requested", 1.0 + PREHEAT_JOB_DELIVERIES),
+                    ("preheat-in-progress", 1.0),
+                    ("preheat-completed", 1.0),
                 ]],
             )?,
             resubmit_trigger_cpu: trigger_cpu(
@@ -228,14 +240,14 @@ impl PreheatMonthly {
                 "preheat-scheduled",
                 &[
                     &[
-                        "preheat-requested",
-                        "preheat-in-progress",
-                        "preheat-completed",
+                        ("preheat-requested", 1.0 + PREHEAT_JOB_DELIVERIES),
+                        ("preheat-in-progress", 1.0),
+                        ("preheat-completed", 1.0),
                     ],
                     &[
-                        "preheat-cron-requested",
-                        "preheat-cron-in-progress",
-                        "preheat-cron-completed",
+                        ("preheat-cron-requested", 1.0 + PREHEAT_JOB_DELIVERIES),
+                        ("preheat-cron-in-progress", 1.0),
+                        ("preheat-cron-completed", 1.0),
                     ],
                 ],
             )?,
@@ -398,20 +410,20 @@ mod tests {
             row.budget_ms = row.cpu_ms * 2.0;
         }
         let extra = super::lifecycle_cpu(&report.report.wave, &cpu).expect("lifecycle cost");
-        assert_eq!(extra.measured_ms, 65.0);
-        assert_eq!(extra.budget_ms, 130.0);
+        assert_eq!(extra.measured_ms, 239.0);
+        assert_eq!(extra.budget_ms, 478.0);
         let preheat = PreheatMonthly::new(&model(), &report, &test_production(1_000), &cpu)
             .expect("priced phases");
-        assert_eq!(preheat.wave.worker_cpu_ms, 16.5);
-        assert_eq!(preheat.resubmit.worker_cpu_ms, 22.0);
+        assert_eq!(preheat.wave.worker_cpu_ms, 33.9);
+        assert_eq!(preheat.resubmit.worker_cpu_ms, 142.0);
         let expected = preheat.releases_per_month.mul_add(
-            16_500.0 + preheat.wave_trigger_cpu.measured_ms,
-            preheat.resubmits_per_month * (22_000.0 + preheat.resubmit_trigger_cpu.measured_ms),
+            33_900.0 + preheat.wave_trigger_cpu.measured_ms,
+            preheat.resubmits_per_month * (142_000.0 + preheat.resubmit_trigger_cpu.measured_ms),
         );
         assert!((preheat.monthly("workers", "cpu_ms").expect("CPU") - expected).abs() < 1e-6);
         let expected_budget = preheat.releases_per_month.mul_add(
-            23_000.0 + preheat.wave_trigger_cpu.budget_ms,
-            preheat.resubmits_per_month * (42_000.0 + preheat.resubmit_trigger_cpu.budget_ms),
+            57_800.0 + preheat.wave_trigger_cpu.budget_ms,
+            preheat.resubmits_per_month * (282_000.0 + preheat.resubmit_trigger_cpu.budget_ms),
         );
         assert!(
             (preheat
@@ -478,8 +490,8 @@ mod tests {
             let preheat =
                 PreheatMonthly::new(&model(), &test_report(10), &test_production(nodes), &cpu)
                     .expect("fixed trigger prices");
-            assert_eq!(preheat.wave_trigger_cpu.measured_ms, 17.0);
-            assert_eq!(preheat.resubmit_trigger_cpu.measured_ms, 39.0);
+            assert_eq!(preheat.wave_trigger_cpu.measured_ms, 32.0);
+            assert_eq!(preheat.resubmit_trigger_cpu.measured_ms, 75.0);
             let phase = preheat.releases_per_month.mul_add(
                 preheat.wave.worker_cpu_ms
                     * f64::from(u32::try_from(nodes).expect("test node count")),
@@ -489,7 +501,7 @@ mod tests {
             );
             let fixed = preheat
                 .releases_per_month
-                .mul_add(17.0, preheat.resubmits_per_month * 39.0);
+                .mul_add(32.0, preheat.resubmits_per_month * 75.0);
             let actual = preheat.monthly("workers", "cpu_ms").expect("CPU");
             assert!((actual - phase - fixed).abs() < 1e-6);
         }
@@ -581,14 +593,15 @@ mod tests {
             &fixture_cpu(|_| 0.0),
         )
         .expect("scale");
-        // Two submits, ten complete build lifecycles, three report +
-        // index-run lifecycles. Neither alarms nor in_progress adds
-        // another Worker lifecycle.
-        assert!((preheat.wave.worker_requests - 4.4).abs() < 1e-12);
+        // Two submits, ten complete build lifecycles (workflow_run + own-repo
+        // workflow_job), three report + index-run lifecycles (workflow_run +
+        // own-repo workflow_job). Neither alarms nor in_progress adds another
+        // Worker lifecycle.
+        assert!((preheat.wave.worker_requests - 12.2).abs() < 1e-12);
         assert_eq!(preheat.resubmit.worker_requests, 0.0);
         let expected = preheat
             .resubmits_per_month
-            .mul_add(7.0, preheat.releases_per_month * 4_404.0);
+            .mul_add(13.0, preheat.releases_per_month * 12_207.0);
         let requests = preheat.monthly("workers", "requests").expect("counted");
         assert!((requests - expected).abs() < 1e-6);
     }

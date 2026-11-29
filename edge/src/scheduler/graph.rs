@@ -3806,8 +3806,17 @@ impl Graph {
     /// total and for the macOS family. A cap below occupancy saturates at
     /// zero — nothing in flight is moved.
     pub fn free_slots(&self, settings: &queue::SchedulerSettings) -> (u32, u32) {
-        let (inflight, macos_inflight) = self.inflight();
         let (enterprise_total, enterprise_macos) = self.enterprise_occupancy();
+        self.free_slots_with_enterprise(settings, enterprise_total, enterprise_macos)
+    }
+
+    fn free_slots_with_enterprise(
+        &self,
+        settings: &queue::SchedulerSettings,
+        enterprise_total: u32,
+        enterprise_macos: u32,
+    ) -> (u32, u32) {
+        let (inflight, macos_inflight) = self.inflight();
         let total = match settings.dispatch {
             queue::Dispatch::Limited(limit) => limit.get(),
             queue::Dispatch::Paused => 0,
@@ -3851,10 +3860,15 @@ impl Graph {
         freed_slots || cleared_yield
     }
 
+    /// Whether an external enterprise job entry is still within its TTL at `now`.
+    const fn enterprise_job_live(job: &EnterpriseJob, now: i64) -> bool {
+        now.saturating_sub(job.updated_at) < ENTERPRISE_JOB_TTL_MS
+    }
+
     /// Drop stale enterprise job entries whose `completed` webhook never arrived.
     pub fn prune_enterprise_jobs(&mut self, now: i64) {
         self.enterprise_jobs
-            .retain(|_, job| now.saturating_sub(job.updated_at) < ENTERPRISE_JOB_TTL_MS);
+            .retain(|_, job| Self::enterprise_job_live(job, now));
     }
 
     /// Live external enterprise job occupancy: `(total, macos)`.
@@ -3871,10 +3885,56 @@ impl Graph {
         (total, macos)
     }
 
+    /// Live external enterprise job occupancy at `now`: `(total, macos)`.
+    ///
+    /// Mirrors [`Self::enterprise_occupancy`] after
+    /// [`Self::prune_enterprise_jobs`] without mutating `&self`, so
+    /// [`Self::wake_plan`] agrees with [`Self::claim_scanned`] at any clock
+    /// instant.
+    fn enterprise_occupancy_at(&self, now: i64) -> (u32, u32) {
+        let mut total = 0u32;
+        let mut macos = 0u32;
+        for job in self.enterprise_jobs.values() {
+            if Self::enterprise_job_live(job, now) {
+                total = total.saturating_add(1);
+                if job.family == RunnerFamily::MacOs {
+                    macos = macos.saturating_add(1);
+                }
+            }
+        }
+        (total, macos)
+    }
+
     /// Whether any live external enterprise job is currently `queued`.
     #[must_use]
     pub fn has_queued_enterprise_job(&self) -> bool {
         self.enterprise_jobs.values().any(|job| job.queued)
+    }
+
+    /// Whether any external enterprise job still live at `now` is `queued`.
+    fn has_queued_enterprise_job_at(&self, now: i64) -> bool {
+        self.enterprise_jobs
+            .values()
+            .any(|job| job.queued && Self::enterprise_job_live(job, now))
+    }
+
+    /// Earliest TTL expiry among live external enterprise jobs matching
+    /// `predicate`, guaranteed strictly after `now` so a dropped webhook
+    /// recovers automatically without spinning.
+    fn earliest_enterprise_expiry(
+        &self,
+        now: i64,
+        predicate: impl Fn(&EnterpriseJob) -> bool,
+    ) -> Option<i64> {
+        self.enterprise_jobs
+            .values()
+            .filter(|job| Self::enterprise_job_live(job, now) && predicate(job))
+            .map(|job| {
+                job.updated_at
+                    .saturating_add(ENTERPRISE_JOB_TTL_MS)
+                    .max(now.saturating_add(1))
+            })
+            .min()
     }
 
     /// Return a completed, unpublished node to the queue as never
@@ -3935,7 +3995,10 @@ impl Graph {
             return queue::AlarmPlan::At(now);
         }
         let min_age = i64::from(settings.dispatch_min_age_minutes) * 60_000;
-        let (free, macos_free) = self.free_slots(settings);
+        let (enterprise_total, enterprise_macos) = self.enterprise_occupancy_at(now);
+        let (free, macos_free) =
+            self.free_slots_with_enterprise(settings, enterprise_total, enterprise_macos);
+        let yielding_bulk = self.has_queued_enterprise_job_at(now);
         // The rate bound (stow#1568) is no slot: while its window is
         // full, ready work waits for the instant the window frees a
         // place — a wake planned there, or the queue stalls with no
@@ -3943,35 +4006,69 @@ impl Graph {
         let rate_free = self.rate_free(now);
         let rate_wake = self.rate_release(now);
         let mut wake: Option<i64> = None;
-        if free > 0 && (rate_free > 0 || rate_wake.is_some()) {
-            let macos_queue = (macos_free > 0).then_some(&self.ready_macos);
-            for &(_, ix) in self
-                .ready
-                .values()
-                .chain(macos_queue.into_iter().flat_map(BTreeMap::values))
-                .flatten()
-            {
-                let node = self.node(ix);
-                let age_gate = if node.flags.lane() == Lane::Human {
-                    0
-                } else {
-                    min_age
-                };
-                let eligible_at = (self.state(ix).first_requested + age_gate)
-                    .max(self.not_before_of(ix))
-                    .max(rate_wake.unwrap_or(i64::MIN));
-                if eligible_at <= now {
-                    return queue::AlarmPlan::At(now);
+        let mut record_wake = |at: i64| {
+            if wake.is_none_or(|w| at < w) {
+                wake = Some(at);
+            }
+        };
+        if rate_free > 0 || rate_wake.is_some() {
+            let mut bulk_wake: Option<i64> = None;
+            if free > 0 {
+                let macos_queue = (macos_free > 0).then_some(&self.ready_macos);
+                for (&(operand, _profile), class) in self
+                    .ready
+                    .iter()
+                    .chain(macos_queue.into_iter().flat_map(BTreeMap::iter))
+                {
+                    let yielded = yielding_bulk && operand < queue::MISS_PRIORITY;
+                    for &(_, ix) in class {
+                        let node = self.node(ix);
+                        let age_gate = if node.flags.lane() == Lane::Human {
+                            0
+                        } else {
+                            min_age
+                        };
+                        let eligible_at = (self.state(ix).first_requested + age_gate)
+                            .max(self.not_before_of(ix))
+                            .max(rate_wake.unwrap_or(i64::MIN));
+                        if yielded {
+                            if bulk_wake.is_none_or(|w| eligible_at < w) {
+                                bulk_wake = Some(eligible_at);
+                            }
+                            continue;
+                        }
+                        if eligible_at <= now {
+                            return queue::AlarmPlan::At(now);
+                        }
+                        record_wake(eligible_at);
+                    }
                 }
-                if wake.is_none_or(|w| eligible_at < w) {
-                    wake = Some(eligible_at);
+            }
+            if let Some(bulk_eligible_at) = bulk_wake
+                && let Some(expiry) = self.earliest_enterprise_expiry(now, |job| job.queued)
+            {
+                record_wake(expiry.max(bulk_eligible_at));
+            }
+            if !matches!(settings.dispatch, queue::Dispatch::Paused) {
+                if free == 0
+                    && enterprise_total > 0
+                    && self.has_ready()
+                    && let Some(expiry) = self.earliest_enterprise_expiry(now, |_| true)
+                {
+                    record_wake(expiry.max(rate_wake.unwrap_or(i64::MIN)));
+                } else if free > 0
+                    && macos_free == 0
+                    && enterprise_macos > 0
+                    && !self.ready_macos.is_empty()
+                    && let Some(expiry) = self
+                        .earliest_enterprise_expiry(now, |job| job.family == RunnerFamily::MacOs)
+                {
+                    record_wake(expiry.max(rate_wake.unwrap_or(i64::MIN)));
                 }
             }
         }
-        if let Some(expiry) = self.earliest_inflight_expiry(now, stale)
-            && wake.is_none_or(|w| expiry < w)
-        {
-            wake = Some(expiry);
+        if let Some(expiry) = self.earliest_inflight_expiry(now, stale) {
+            record_wake(expiry);
         }
         wake.map_or(queue::AlarmPlan::Delete, queue::AlarmPlan::At)
     }
@@ -9777,5 +9874,527 @@ mod tests {
         graph.prune_enterprise_jobs(10_000 + ENTERPRISE_JOB_TTL_MS);
         assert_eq!(graph.free_slots(&settings), (10, 4));
         assert!(!graph.has_queued_enterprise_job());
+    }
+
+    /// Universal no-spin invariant (stow#1750): whenever a full claim pass at
+    /// `now` produces no claims and no refusals — and no status reconcile is
+    /// due — `wake_plan(now, settings)` must never ask for an immediate wake at
+    /// `now`, and any scheduled wake must be strictly in the future (`t > now`).
+    fn assert_no_spin_invariant(
+        graph: &mut Graph,
+        settings: &queue::SchedulerSettings,
+        now: i64,
+        context: &str,
+    ) {
+        let mut scans = 0u64;
+        let pass = graph
+            .claim_scanned(settings, now, u32::MAX, &mut scans)
+            .expect("claim_scanned");
+        if pass.is_empty() && !graph.reconcile_due(now, settings) {
+            let plan = graph.wake_plan(now, settings);
+            match plan {
+                queue::AlarmPlan::Delete => {}
+                queue::AlarmPlan::At(wake_at) => {
+                    assert!(
+                        wake_at > now,
+                        "{context}: no-spin violated — claim_scanned returned empty and \
+                         !reconcile_due, yet wake_plan returned At({wake_at}) <= now ({now})"
+                    );
+                }
+            }
+        }
+    }
+
+    fn graph_reconciled_at(at: i64) -> Graph {
+        Graph {
+            reconcile_attempted_at: at,
+            ..Graph::default()
+        }
+    }
+
+    fn freeze_event(frozen: bool) -> SchedulerEvent {
+        use stow_types::api::{ChannelOutcome, DispatchFreezeRecord, DispatchFreezeTrigger};
+        let trigger = DispatchFreezeTrigger::Manual {
+            actor: "test".to_owned(),
+        };
+        SchedulerEvent::Freeze {
+            at: "2026-11-28T00:00:00Z".to_owned(),
+            trigger: trigger.clone(),
+            record: frozen.then(|| {
+                Box::new(DispatchFreezeRecord {
+                    frozen_at: "2026-11-28T00:00:00Z".to_owned(),
+                    trigger,
+                    notify: ChannelOutcome::Disabled {
+                        reason: "test".to_owned(),
+                    },
+                })
+            }),
+        }
+    }
+
+    /// Regression test for stow#1750: while an external enterprise job is
+    /// `queued`, `wake_plan` skips bulk classes (`operand < MISS_PRIORITY`)
+    /// just like `claim_scanned`, schedules recovery at the earliest queued
+    /// enterprise job TTL expiry, still wakes immediately for miss/human work,
+    /// and recovers automatically once the TTL expires even before a mutable
+    /// prune runs.
+    #[test]
+    fn wake_plan_yields_bulk_to_queued_enterprise_jobs_without_spinning() {
+        use stow_types::api::EnterpriseJobUpdate;
+
+        let settings = claim_settings(10, 4);
+        let t0 = 10_000_000;
+        let mut graph = graph_reconciled_at(t0);
+        graph
+            .merge(
+                &forest(
+                    SubmissionSource::Preheat,
+                    vec![sub("bulk-linux"), sub_on("bulk-macos", MACOS_TARGET)],
+                ),
+                0,
+            )
+            .expect("merge bulk");
+
+        // Two staggered queued enterprise jobs: earliest TTL is t0 + TTL.
+        graph.apply_enterprise_job_update(
+            &EnterpriseJobUpdate {
+                job_id: 1,
+                family: RunnerFamily::Linux,
+                active: true,
+                queued: true,
+            },
+            t0,
+        );
+        graph.apply_enterprise_job_update(
+            &EnterpriseJobUpdate {
+                job_id: 2,
+                family: RunnerFamily::MacOs,
+                active: true,
+                queued: true,
+            },
+            t0 + 5_000,
+        );
+
+        let now = t0 + 10_000;
+        assert!(!graph.reconcile_due(now, &settings));
+        assert_eq!(
+            graph.wake_plan(now, &settings),
+            queue::AlarmPlan::At(t0 + ENTERPRISE_JOB_TTL_MS),
+            "yielding bulk wakes at earliest queued job TTL expiry, never At(now)"
+        );
+        assert_no_spin_invariant(&mut graph, &settings, now, "yielding_bulk two queued jobs");
+
+        // A miss task (`operand >= MISS_PRIORITY`) still wakes immediately and claims.
+        graph
+            .merge(&forest(SubmissionSource::CacheMiss, vec![sub("miss-1")]), 0)
+            .expect("merge miss");
+        assert_eq!(graph.wake_plan(now, &settings), queue::AlarmPlan::At(now));
+        let mut scans = 0;
+        let pass = graph
+            .claim_scanned(&settings, now, u32::MAX, &mut scans)
+            .expect("claim miss");
+        assert_eq!(pass.claims.len(), 1, "only miss claims while yielding bulk");
+        // After miss is claimed, bulk remains yielded and wake_plan does not spin.
+        assert_no_spin_invariant(
+            &mut graph,
+            &settings,
+            now,
+            "yielding_bulk after miss claimed",
+        );
+
+        // At job 1's TTL expiry, job 2 is still live-queued: no spin, advances to job 2's TTL.
+        let t_exp1 = t0 + ENTERPRISE_JOB_TTL_MS;
+        graph.reconcile_attempted_at = t_exp1;
+        assert_eq!(
+            graph.wake_plan(t_exp1, &settings),
+            queue::AlarmPlan::At(t0 + 5_000 + ENTERPRISE_JOB_TTL_MS),
+            "read-only wake_plan ignores expired job 1 and advances to live job 2"
+        );
+        assert_no_spin_invariant(&mut graph, &settings, t_exp1, "after job 1 TTL expiry");
+
+        // At job 2's TTL expiry (without calling prune first), wake_plan wakes at once
+        // and claim_scanned prunes job 2 and claims both bulk tasks.
+        let t_exp2 = t0 + 5_000 + ENTERPRISE_JOB_TTL_MS;
+        graph.reconcile_attempted_at = t_exp2;
+        assert_eq!(
+            graph.wake_plan(t_exp2, &settings),
+            queue::AlarmPlan::At(t_exp2),
+            "all queued enterprise jobs expired: wake immediately to prune and claim bulk"
+        );
+        let pass = graph
+            .claim_scanned(&settings, t_exp2, u32::MAX, &mut scans)
+            .expect("claim bulk after expiry");
+        assert_eq!(pass.claims.len(), 2, "both bulk tasks claim after expiry");
+    }
+
+    fn assert_cap_saturated_gates_no_spin(base_settings: &queue::SchedulerSettings, t0: i64) {
+        use stow_types::api::EnterpriseJobUpdate;
+
+        // Total cap saturated by inflight tasks.
+        let mut g = graph_reconciled_at(t0);
+        g.merge(
+            &forest(
+                SubmissionSource::CacheMiss,
+                vec![sub("c1"), sub("c2"), sub("c3")],
+            ),
+            0,
+        )
+        .expect("merge");
+        assert_eq!(
+            g.claim(base_settings, t0, u32::MAX).expect("claim").len(),
+            2
+        );
+        assert_no_spin_invariant(&mut g, base_settings, t0, "gate: cap_saturated inflight");
+
+        // Total cap saturated by running enterprise jobs.
+        let mut g = graph_reconciled_at(t0);
+        g.merge(&solo(), 0).expect("merge");
+        for job_id in [30, 31] {
+            g.apply_enterprise_job_update(
+                &EnterpriseJobUpdate {
+                    job_id,
+                    family: RunnerFamily::Linux,
+                    active: true,
+                    queued: false,
+                },
+                t0,
+            );
+        }
+        assert_no_spin_invariant(&mut g, base_settings, t0, "gate: cap_saturated enterprise");
+        assert_eq!(
+            g.wake_plan(t0, base_settings),
+            queue::AlarmPlan::At(t0 + ENTERPRISE_JOB_TTL_MS)
+        );
+
+        // macOS cap saturated by a macOS enterprise job with only macOS work ready.
+        let mut g = graph_reconciled_at(t0);
+        g.merge(
+            &forest(
+                SubmissionSource::CacheMiss,
+                vec![sub_on("m1", MACOS_TARGET)],
+            ),
+            0,
+        )
+        .expect("merge");
+        g.apply_enterprise_job_update(
+            &EnterpriseJobUpdate {
+                job_id: 32,
+                family: RunnerFamily::MacOs,
+                active: true,
+                queued: false,
+            },
+            t0,
+        );
+        assert_no_spin_invariant(&mut g, base_settings, t0, "gate: cap_saturated macos");
+        assert_eq!(
+            g.wake_plan(t0, base_settings),
+            queue::AlarmPlan::At(t0 + ENTERPRISE_JOB_TTL_MS)
+        );
+    }
+
+    fn assert_freeze_and_rate_gates_no_spin(base_settings: &queue::SchedulerSettings, t0: i64) {
+        // Freeze (with ready tasks, live inflight, and expired inflight).
+        let mut g = graph_reconciled_at(t0);
+        g.merge(
+            &forest(SubmissionSource::CacheMiss, vec![sub("f1"), sub("f2")]),
+            0,
+        )
+        .expect("merge");
+        assert_eq!(g.claim(base_settings, t0, 1).expect("claim 1").len(), 1);
+        g.apply(&freeze_event(true), t0);
+        assert_no_spin_invariant(&mut g, base_settings, t0, "gate: freeze with live inflight");
+        let expired_now = t0 + i64::from(base_settings.stale_dispatch_minutes) * 60_000 + 1;
+        g.reconcile_attempted_at = expired_now;
+        assert_no_spin_invariant(
+            &mut g,
+            base_settings,
+            expired_now,
+            "gate: freeze after stale reap",
+        );
+        assert_eq!(
+            g.wake_plan(expired_now, base_settings),
+            queue::AlarmPlan::Delete
+        );
+
+        // `ci_waiting` (`ci_not_before > now`).
+        let mut g = graph_reconciled_at(t0);
+        g.merge(&solo(), 0).expect("merge");
+        g.apply(&SchedulerEvent::CiRateLimited { until: t0 + 30_000 }, t0);
+        assert_no_spin_invariant(&mut g, base_settings, t0, "gate: ci_waiting");
+        assert_eq!(
+            g.wake_plan(t0, base_settings),
+            queue::AlarmPlan::At(t0 + 30_000)
+        );
+
+        // `rate_limited` (saturated rolling window and zero rate limit).
+        let mut g = graph_reconciled_at(t0);
+        g.merge(
+            &forest(SubmissionSource::CacheMiss, vec![sub("r1"), sub("r2")]),
+            0,
+        )
+        .expect("merge");
+        g.apply(&rate_event(Some(1)), t0);
+        assert_eq!(
+            g.claim(base_settings, t0, u32::MAX).expect("claim").len(),
+            1
+        );
+        assert_no_spin_invariant(&mut g, base_settings, t0, "gate: rate_limited (1/min)");
+        assert_eq!(
+            g.wake_plan(t0, base_settings),
+            queue::AlarmPlan::At(t0 + DISPATCH_RATE_WINDOW_MS)
+        );
+        g.apply(&rate_event(Some(0)), t0);
+        assert_no_spin_invariant(&mut g, base_settings, t0, "gate: rate_limited (0/min)");
+    }
+
+    /// Deterministic matrix asserting the universal no-spin invariant across
+    /// every blocking gate in `claim_scanned`: `yielding_bulk`, `freeze`,
+    /// `ci_waiting`, `rate_limited`, `paused`, `cap_saturated`, and
+    /// `reconcile_due` (after reconcile).
+    #[test]
+    fn no_spin_invariant_holds_across_all_scheduler_gates() {
+        use stow_types::api::EnterpriseJobUpdate;
+
+        let t0 = 20_000_000;
+        let base_settings = claim_settings(2, 1);
+
+        // 1. yielding_bulk (Linux + macOS bulk ready, queued enterprise job).
+        let mut g = graph_reconciled_at(t0);
+        g.merge(
+            &forest(
+                SubmissionSource::Preheat,
+                vec![sub("p1"), sub_on("p2", MACOS_TARGET)],
+            ),
+            0,
+        )
+        .expect("merge");
+        g.apply_enterprise_job_update(
+            &EnterpriseJobUpdate {
+                job_id: 10,
+                family: RunnerFamily::Linux,
+                active: true,
+                queued: true,
+            },
+            t0,
+        );
+        assert_no_spin_invariant(&mut g, &base_settings, t0, "gate: yielding_bulk");
+        assert_eq!(
+            g.wake_plan(t0, &base_settings),
+            queue::AlarmPlan::At(t0 + ENTERPRISE_JOB_TTL_MS)
+        );
+
+        // 2-4. freeze, ci_waiting, rate_limited.
+        assert_freeze_and_rate_gates_no_spin(&base_settings, t0);
+
+        // 5. paused (with ready tasks and queued enterprise jobs).
+        let paused = queue::SchedulerSettings {
+            dispatch: queue::Dispatch::Paused,
+            ..base_settings
+        };
+        let mut g = graph_reconciled_at(t0);
+        g.merge(&forest(SubmissionSource::Preheat, vec![sub("p1")]), 0)
+            .expect("merge");
+        g.apply_enterprise_job_update(
+            &EnterpriseJobUpdate {
+                job_id: 20,
+                family: RunnerFamily::Linux,
+                active: true,
+                queued: true,
+            },
+            t0,
+        );
+        assert_no_spin_invariant(&mut g, &paused, t0, "gate: paused");
+        assert_eq!(g.wake_plan(t0, &paused), queue::AlarmPlan::Delete);
+
+        // 6. cap_saturated (inflight total cap, enterprise total cap, macOS cap).
+        assert_cap_saturated_gates_no_spin(&base_settings, t0);
+
+        // 7. reconcile_due (wakes At(now) when due; after reconcile no spin).
+        let mut g = Graph::default();
+        g.merge(&forest(SubmissionSource::Preheat, vec![sub("rec1")]), 0)
+            .expect("merge");
+        g.apply_enterprise_job_update(
+            &EnterpriseJobUpdate {
+                job_id: 40,
+                family: RunnerFamily::Linux,
+                active: true,
+                queued: true,
+            },
+            t0,
+        );
+        assert!(g.reconcile_due(t0, &base_settings));
+        assert_eq!(g.wake_plan(t0, &base_settings), queue::AlarmPlan::At(t0));
+        g.reconcile_failed(t0);
+        assert!(!g.reconcile_due(t0, &base_settings));
+        assert_no_spin_invariant(&mut g, &base_settings, t0, "gate: after reconcile");
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+    }
+
+    fn apply_random_state_machine_action(
+        graph: &mut Graph,
+        settings: &mut queue::SchedulerSettings,
+        rng: &mut SplitMix64,
+        now: i64,
+        next_task_seq: &mut u32,
+        active_claims: &mut Vec<(String, u64, u64)>,
+    ) {
+        use stow_types::api::EnterpriseJobUpdate;
+
+        match rng.next_u64() % 10 {
+            0..=2 => {
+                *next_task_seq += 1;
+                let name = format!("sm-{next_task_seq}");
+                let source = match rng.next_u64() % 4 {
+                    0 => SubmissionSource::Preheat,
+                    1 => SubmissionSource::InexactHit,
+                    2 => SubmissionSource::CacheMiss,
+                    _ => SubmissionSource::HumanRequest,
+                };
+                let node = if rng.next_u64().is_multiple_of(3) {
+                    sub_on(&name, MACOS_TARGET)
+                } else {
+                    sub(&name)
+                };
+                graph
+                    .merge(&forest(source, vec![node]), now)
+                    .expect("merge");
+            }
+            3..=4 => {
+                let job_id = (rng.next_u64() % 6) + 1;
+                let family = match rng.next_u64() % 3 {
+                    0 => RunnerFamily::Linux,
+                    1 => RunnerFamily::MacOs,
+                    _ => RunnerFamily::Windows,
+                };
+                let (active, queued) = match rng.next_u64() % 3 {
+                    0 => (true, true),
+                    1 => (true, false),
+                    _ => (false, false),
+                };
+                let _ = graph.apply_enterprise_job_update(
+                    &EnterpriseJobUpdate {
+                        job_id,
+                        family,
+                        active,
+                        queued,
+                    },
+                    now,
+                );
+            }
+            5 => {
+                if !active_claims.is_empty() {
+                    let pick = usize::try_from(rng.next_u64() % (active_claims.len() as u64))
+                        .expect("index fits usize");
+                    let (task_id, _gen, run_id) = active_claims.swap_remove(pick);
+                    let (success, cancelled) = match rng.next_u64() % 3 {
+                        0 => (true, false),
+                        1 => (false, false),
+                        _ => (false, true),
+                    };
+                    graph.run_finished(&task_id, completion(run_id, success, cancelled, None), now);
+                }
+            }
+            6 => {
+                let rate = match rng.next_u64() % 4 {
+                    0 => None,
+                    1 => Some(0),
+                    2 => Some(1),
+                    _ => Some(3),
+                };
+                graph.apply(&rate_event(rate), now);
+            }
+            7 => {
+                let frozen = graph.freeze().is_none();
+                graph.apply(&freeze_event(frozen), now);
+            }
+            8 => match rng.next_u64() % 3 {
+                0 => graph.apply(
+                    &SchedulerEvent::CiRateLimited {
+                        until: now + 45_000,
+                    },
+                    now,
+                ),
+                1 => settings.dispatch = queue::Dispatch::Paused,
+                _ => {
+                    let cap = u32::try_from((rng.next_u64() % 4) + 1).expect("cap fits u32");
+                    settings.dispatch = queue::Dispatch::from_max_concurrent_jobs(cap);
+                    settings.max_concurrent_macos_jobs =
+                        u32::try_from(rng.next_u64() % 3).expect("macos cap fits u32");
+                }
+            },
+            _ => graph.reconcile_failed(now),
+        }
+    }
+
+    /// Deterministic pseudo-random state-machine test driving submit, claim,
+    /// complete, `enterprise_job_update`, `dispatch_rate`, freeze/unfreeze,
+    /// `ci_waiting`, pause, reconcile, and clock advances over 300 steps,
+    /// asserting the universal no-spin invariant at every single step.
+    #[test]
+    fn pseudo_random_state_machine_never_spins_over_300_steps() {
+        let mut rng = SplitMix64(0x1750_CAFE_BABE_0001);
+        let mut graph = Graph::default();
+        let mut settings = claim_settings(3, 1);
+        let mut now: i64 = 100_000_000;
+        let mut next_task_seq: u32 = 0;
+        let mut next_run_id: u64 = 1_000;
+        let mut active_claims: Vec<(String, u64, u64)> = Vec::new();
+
+        for step in 0..300u32 {
+            let dt = match rng.next_u64() % 6 {
+                0 => 0,
+                1 => 1_000,
+                2 => 30_000,
+                3 => 60_000,
+                4 => 10 * 60_000,
+                _ => ENTERPRISE_JOB_TTL_MS / 2,
+            };
+            now += dt;
+
+            apply_random_state_machine_action(
+                &mut graph,
+                &mut settings,
+                &mut rng,
+                now,
+                &mut next_task_seq,
+                &mut active_claims,
+            );
+
+            let mut scans = 0u64;
+            let pass = graph
+                .claim_scanned(&settings, now, u32::MAX, &mut scans)
+                .expect("claim_scanned");
+            if !pass.claims.is_empty() {
+                let minted = graph
+                    .claimed(&pass, &mut graph.test_digest_source())
+                    .expect("mint");
+                for claimed in minted.claims {
+                    next_run_id += 1;
+                    let _ = graph.bind(&claimed.task_id, claimed.generation, next_run_id, now);
+                    active_claims.push((claimed.task_id, claimed.generation, next_run_id));
+                }
+            }
+
+            if graph.reconcile_due(now, &settings) {
+                graph.reconcile_failed(now);
+            }
+            assert_no_spin_invariant(
+                &mut graph,
+                &settings,
+                now,
+                &format!("state-machine step {step} at now={now}"),
+            );
+        }
     }
 }
