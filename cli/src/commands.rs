@@ -566,7 +566,7 @@ async fn apply_setup(
 fn planned_daemon_service() -> stow_types::error::Result<Option<DaemonServicePlan>> {
     #[cfg(target_os = "macos")]
     {
-        let plist = dirs::home_dir()
+        let plist = user_home_dir()
             .ok_or_else(|| stow_types::stow_error!("resolve home directory"))?
             .join("Library")
             .join("LaunchAgents")
@@ -624,7 +624,7 @@ async fn install_launch_agent(
     runtime_executable: &Path,
 ) -> stow_types::error::Result<crate::daemon::launch_agent::Installed> {
     use crate::daemon::launch_agent::{SystemLaunchctl, install};
-    let agents_dir = dirs::home_dir()
+    let agents_dir = user_home_dir()
         .ok_or_else(|| stow_types::stow_error!("resolve home directory"))?
         .join("Library")
         .join("LaunchAgents");
@@ -1966,17 +1966,74 @@ pub fn configured_cxx_compiler(target: &str) -> Option<String> {
     configured_compiler("STOW_REAL_CXX", "CXX", target, |key| std::env::var_os(key))
 }
 
+/// The current user's home directory, honoring `HOME` / `USERPROFILE` before
+/// falling back to the OS account directory (consistent with [`config::cargo_home`]).
+fn user_home_dir() -> Option<PathBuf> {
+    config::home_dir_with(|key| std::env::var_os(key))
+}
+
+/// Whether `path` sits directly inside `cargo_home` (covering both
+/// `config.toml` and legacy `config`, and comparing canonical paths when
+/// available so symlinked paths like `/var` vs `/private/var` still match).
+fn is_config_under_cargo_home(path: &Path, cargo_home: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent == cargo_home {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(parent),
+        std::fs::canonicalize(cargo_home),
+    ) {
+        (Ok(parent), Ok(cargo_home)) => parent == cargo_home,
+        _ => false,
+    }
+}
+
+/// Every global Cargo home whose `config.toml` / `config` must never be
+/// mistaken for a per-project config: the active `cargo_home` plus the
+/// default `~/.cargo` of both the process environment and the OS account.
+fn excluded_cargo_homes(cargo_home: &Path) -> Vec<PathBuf> {
+    let mut homes = vec![cargo_home.to_path_buf()];
+    if let Some(home) = user_home_dir() {
+        let default_cargo = home.join(".cargo");
+        if !homes.contains(&default_cargo) {
+            homes.push(default_cargo);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let default_cargo = home.join(".cargo");
+        if !homes.contains(&default_cargo) {
+            homes.push(default_cargo);
+        }
+    }
+    homes
+}
+
 /// `.cargo/config.toml` files in `dir`'s ancestors that still carry stow's
 /// old per-project wiring — they shadow the global config. `cargo_home` is
 /// passed explicitly so `cargo-config2` never falls back to the process
-/// `CARGO_HOME` during tests, and `$CARGO_HOME/config.toml` itself is
-/// excluded as the global write target. Returns every file holding a
-/// stow-owned value.
+/// `CARGO_HOME` during tests, and every global Cargo home (`cargo_home`
+/// itself as well as `~/.cargo`) is excluded so overriding `CARGO_HOME` under
+/// `~` never strips the user's global `~/.cargo/config.toml`. Returns every
+/// file holding a stow-owned value.
 fn stale_project_configs(dir: &Path, cargo_home: &Path) -> Vec<PathBuf> {
-    let exclude = cargo_home.join("config.toml");
+    let excluded = excluded_cargo_homes(cargo_home);
+    stale_project_configs_excluding(dir, cargo_home, &excluded)
+}
+
+fn stale_project_configs_excluding(
+    dir: &Path,
+    cargo_home: &Path,
+    excluded_homes: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut stale = Vec::new();
     for path in cargo_config2::Walk::with_cargo_home(dir, Some(cargo_home.to_path_buf())) {
-        if path == exclude {
+        if excluded_homes
+            .iter()
+            .any(|home| is_config_under_cargo_home(&path, home))
+        {
             continue;
         }
         let Ok(contents) = std::fs::read_to_string(&path) else {
@@ -2000,8 +2057,17 @@ fn clean_stale_project_configs(
     dir: &Path,
     cargo_home: &Path,
 ) -> stow_types::error::Result<Vec<PathBuf>> {
+    let excluded = excluded_cargo_homes(cargo_home);
+    clean_stale_project_configs_excluding(dir, cargo_home, &excluded)
+}
+
+fn clean_stale_project_configs_excluding(
+    dir: &Path,
+    cargo_home: &Path,
+    excluded_homes: &[PathBuf],
+) -> stow_types::error::Result<Vec<PathBuf>> {
     let mut cleaned = Vec::new();
-    for path in stale_project_configs(dir, cargo_home) {
+    for path in stale_project_configs_excluding(dir, cargo_home, excluded_homes) {
         let contents =
             std::fs::read_to_string(&path).wrap_err_with(|| format!("read {}", path.display()))?;
         let mut document = contents
@@ -2168,7 +2234,7 @@ fn planned_skill_targets(
     if policy == SkillInstallPolicy::Skip {
         return Ok(Vec::new());
     }
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = user_home_dir() else {
         if policy == SkillInstallPolicy::Install {
             return Err(stow_types::stow_error!(
                 "resolve home directory for --install-skill"
@@ -2216,7 +2282,7 @@ async fn maybe_setup_stow_skill(
     if policy == SkillInstallPolicy::Skip {
         return Ok(Vec::new());
     }
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = user_home_dir() else {
         if policy == SkillInstallPolicy::Install {
             return Err(stow_types::stow_error!(
                 "resolve home directory for --install-skill"
@@ -2896,6 +2962,69 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&untouched).expect("read user config"),
             "[env]\nCC = \"/usr/bin/clang\"\n"
+        );
+    }
+
+    /// stow#1749 — overriding `CARGO_HOME` while running inside a directory
+    /// under `$HOME` must never strip `$HOME/.cargo/config.toml` or legacy
+    /// `config` files under either Cargo home, while still cleaning real
+    /// per-project `.cargo/config.toml` files below `$HOME`.
+    #[test]
+    fn clean_stale_project_configs_preserves_home_cargo_config_when_cargo_home_overridden() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let fake_home = tempdir.path().join("home-user");
+        let home_cargo = fake_home.join(".cargo");
+        std::fs::create_dir_all(&home_cargo).expect("create fake ~/.cargo");
+        let home_config_toml = home_cargo.join("config.toml");
+        let home_config_legacy = home_cargo.join("config");
+        let home_contents = "[build]\nrustc-wrapper = \"/Users/u/.cargo/stow/shims/abc/stow-rustc-wrapper\"\n\n[env]\nCC = \"/Users/u/.cargo/stow/shims/abc/stow-cc\"\n";
+        std::fs::write(&home_config_toml, home_contents).expect("seed ~/.cargo/config.toml");
+        std::fs::write(&home_config_legacy, home_contents).expect("seed ~/.cargo/config");
+
+        let project = fake_home.join("coding/app");
+        let project_cargo = project.join(".cargo");
+        std::fs::create_dir_all(&project_cargo).expect("create project .cargo");
+        let project_stale = project_cargo.join("config.toml");
+        std::fs::write(
+            &project_stale,
+            "[env]\nCC = \"/tmp/stow-tools/stow-cc\"\nOBJC = \"/usr/bin/clang\"\n",
+        )
+        .expect("seed project stale config");
+
+        let isolated_cargo_home = tempdir.path().join("isolated-cargo-home");
+        std::fs::create_dir_all(&isolated_cargo_home).expect("create isolated CARGO_HOME");
+        let isolated_legacy = isolated_cargo_home.join("config");
+        std::fs::write(&isolated_legacy, home_contents).expect("seed isolated CARGO_HOME/config");
+
+        let excluded = vec![isolated_cargo_home.clone(), home_cargo];
+        let cleaned =
+            super::clean_stale_project_configs_excluding(&project, &isolated_cargo_home, &excluded)
+                .expect("clean");
+
+        assert_eq!(cleaned, vec![project_stale.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(&home_config_toml).expect("read ~/.cargo/config.toml"),
+            home_contents,
+            "~/.cargo/config.toml must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&home_config_legacy).expect("read ~/.cargo/config"),
+            home_contents,
+            "~/.cargo/config must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&isolated_legacy).expect("read isolated CARGO_HOME/config"),
+            home_contents,
+            "$CARGO_HOME/config must remain untouched"
+        );
+        let project_after = std::fs::read_to_string(&project_stale).expect("read project config");
+        assert!(
+            !project_after.contains("stow-cc"),
+            "project stale entry survived:\n{project_after}"
+        );
+        assert!(
+            project_after.contains("OBJC"),
+            "user project entry dropped:\n{project_after}"
         );
     }
 
