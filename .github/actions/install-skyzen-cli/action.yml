@@ -16,13 +16,25 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Cache skyzen-cli
+      id: cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ~/.cargo/bin/skyzen*
+        key: skyzen-cli-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rev }}
     # A commit pin is itself the integrity check — `--rev` resolves to that
     # exact tree, so no second digest is needed. skyzen's Cargo.lock is
     # gitignored upstream, so `--locked` cannot apply.
-    - shell: bash
+    - name: Install skyzen-cli
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
       env:
         SKYZEN_REV: ${{ inputs.rev }}
       run: |
         set -euo pipefail
         cargo install --git https://github.com/zen-rs/skyzen --rev "$SKYZEN_REV" skyzen-cli
+    - name: Verify skyzen-cli
+      shell: bash
+      run: |
+        set -euo pipefail
         skyzen --version

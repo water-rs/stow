@@ -50,7 +50,7 @@ fn every_declared_cron_is_mapped_and_every_mapping_is_declared() {
 /// Every periodic cron with the workflows it drives; every one is
 /// dispatched on the edge's own release tag, which no entry names. The
 /// nightly `0 7 * * *` tick drives `release-gate.yml` alone: it
-/// dispatches the nightly certification and `test.yml` on `main` itself.
+/// dispatches the nightly certification on `main` itself.
 const PRODUCTION: [(&str, &[&str]); 8] = [
     ("*/15 * * * *", &["watchdog.yml"]),
     ("17 0 * * *", &["preheat-cron.yml"]),

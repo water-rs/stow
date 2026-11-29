@@ -1,25 +1,39 @@
 name: Test
 
 # The checks every merge waits on: nextest on the three platforms, lint and
-# the `CI gate` job the rulesets require. The slow lanes — `Mock end-to-end`
-# and `Traffic cost` — live in
-# release-gate.yml, which certifies a commit nightly or by name. A push to
-# main runs nothing: the merge queue already tested the tree that lands. The
-# nightly certification dispatches a run on main that keeps the rust caches
-# fresh — they are saved only from main's ref, the one every pull request
-# and merge group can restore from.
+# the `CI gate` job the rulesets require. The slow lanes — `Mock end-to-end`,
+# `Traffic cost`, `Preheat cost` and `Release flow` — live in
+# release-gate.yml, which certifies a commit nightly or by name and calls
+# this workflow with `full: true`. A push to main runs nothing: the merge
+# queue already tested the tree that lands. Nightly certification calls this
+# workflow on `main`'s ref, which keeps the rust caches fresh — they are
+# saved only from main's ref, the one every pull request and merge group can
+# restore from.
 on:
   pull_request:
   merge_group:
-  # The nightly run (03:00 America/New_York): release-gate.yml's trampoline
-  # dispatches it on `main`, and it runs every leg regardless of the changed
-  # paths.
+  # Manual dispatch runs every leg on the dispatched ref regardless of the
+  # changed paths.
   workflow_dispatch:
+  # Called by release-gate.yml so every certified commit passes the full
+  # workspace suite before receiving `Certified` and opening a release PR.
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref or commit SHA to test; empty uses the caller's SHA"
+        required: false
+        default: ""
+        type: string
+      full:
+        description: "Run the full workspace suite without path-based narrowing"
+        required: false
+        default: false
+        type: boolean
 
 # A branch pushed several times in a row only needs its newest run: the older
 # ones test a tree nobody will merge.
 concurrency:
-  group: test-${{ github.workflow }}-${{ github.ref }}
+  group: test-${{ github.workflow }}-${{ inputs.ref || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -47,7 +61,7 @@ jobs:
   # enters the queue at once instead of testing the same change a first time
   # on its own merge ref and then again in the queue.
   scope:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && !(github.event_name == 'workflow_call' && inputs.full)
     name: Affected scope
     runs-on: ubuntu-latest
     outputs:
@@ -63,6 +77,7 @@ jobs:
       # merge-group base, so the checkout needs full history.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && (inputs.ref || github.sha) || '' }}
           fetch-depth: 0
           persist-credentials: false
       # A release-plz bump changes workspace versions and changelogs and
@@ -71,7 +86,7 @@ jobs:
       # branch name: code pushed onto a release branch runs every leg.
       - name: Version-only diff
         id: bump
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'merge_group'
         env:
           BASE: ${{ github.event.merge_group.base_sha }}
         run: |
@@ -94,7 +109,6 @@ jobs:
         id: compute
         env:
           REPORT_JSON: ${{ steps.affected.outputs.report }}
-          BASE: ${{ github.event.merge_group.base_sha }}
           VERSION_ONLY: ${{ steps.bump.outputs.only || 'false' }}
         run: |
           report_file="$RUNNER_TEMP/affected-report.json"
@@ -105,13 +119,11 @@ jobs:
           fi
           python3 .github/scripts/affected-scope.py \
             --report-file "$report_file" \
-            --base "$BASE" \
-            --head HEAD \
             --version-only "$VERSION_ONLY"
 
   test:
     needs: scope
-    if: github.event_name == 'workflow_dispatch' || needs.scope.outputs.has-scope == 'true'
+    if: "!failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.has-scope == 'true')"
     name: Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -120,6 +132,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && (inputs.ref || github.sha) || '' }}
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -136,25 +150,27 @@ jobs:
           # Pull requests restore the `main` cache and never save their own:
           # a per-PR copy of every job's cache duplicated the whole set
           # under the PR ref and evicted the build-crate caches (#177).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo nextest run ${{ env.NO_DEBUGINFO }} ${{ (github.event_name == 'workflow_dispatch' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.package-args }} --no-fail-fast
-      - if: github.event_name == 'workflow_dispatch' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.doc-package-args != ''
-        run: cargo test ${{ env.NO_DEBUGINFO }} --doc ${{ (github.event_name == 'workflow_dispatch' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.doc-package-args }}
+          save-if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_call' || inputs.ref == '' || inputs.ref == github.sha) }}
+      - run: cargo nextest run ${{ env.NO_DEBUGINFO }} ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.package-args }} --no-fail-fast
+      - if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.doc-package-args != ''
+        run: cargo test ${{ env.NO_DEBUGINFO }} --doc ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.doc-package-args }}
 
   lint:
     needs: scope
-    if: github.event_name == 'workflow_dispatch' || needs.scope.outputs.has-scope == 'true'
+    if: "!failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.has-scope == 'true')"
     name: Lint
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && (inputs.ref || github.sha) || '' }}
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
           components: clippy, rustfmt
-          targets: ${{ (github.event_name == 'workflow_dispatch' || needs.scope.outputs.wasm-edge == 'true') && 'wasm32-unknown-unknown' || '' }}
+          targets: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.wasm-edge == 'true') && 'wasm32-unknown-unknown' || '' }}
       # Host build scripts compile for x86_64-unknown-linux-gnu, so they
       # link with mold too.
       - uses: ./.github/actions/link-with-mold
@@ -164,15 +180,15 @@ jobs:
           # Pull requests restore the `main` cache and never save their own:
           # a per-PR copy of every job's cache duplicated the whole set
           # under the PR ref and evicted the build-crate caches (#177).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_call' || inputs.ref == '' || inputs.ref == github.sha) }}
       - run: cargo fmt --all --check
       - name: Verify publishable crate manifests
         run: |
           for pkg in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish == null or (.publish | length) > 0) | .name'); do
             cargo package --list --locked -p "$pkg" > /dev/null
           done
-      - run: cargo clippy ${{ env.NO_DEBUGINFO }} ${{ (github.event_name == 'workflow_dispatch' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.package-args }} --all-targets -- -D warnings
-      - if: github.event_name == 'workflow_dispatch' || needs.scope.outputs.wasm-edge == 'true'
+      - run: cargo clippy ${{ env.NO_DEBUGINFO }} ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.package-args }} --all-targets -- -D warnings
+      - if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.wasm-edge == 'true'
         run: cargo clippy ${{ env.NO_DEBUGINFO }} -p stow-edge --target wasm32-unknown-unknown -- -D warnings
 
   # The scheduler idle proof (stow#593): the real workerd build under
@@ -181,7 +197,7 @@ jobs:
   # because a regression must block a merge, not a release.
   edge-idle:
     needs: scope
-    if: github.event_name == 'workflow_dispatch' || needs.scope.outputs.edge-idle == 'true'
+    if: "!failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.edge-idle == 'true')"
     name: Edge idle suite
     runs-on: ubuntu-latest
     # The profile release-gate builds the mock-e2e cache under, which
@@ -190,6 +206,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && (inputs.ref || github.sha) || '' }}
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -228,6 +246,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && (inputs.ref || github.sha) || '' }}
           persist-credentials: false
       # The gate covers every job only because it needs every job; a new job
       # that forgets to join `needs:` would ship ungated. Read the workflow

@@ -1,4 +1,4 @@
-# Determinator rules for stow's CI and release-gate scope,
+# Determinator rules for stow's CI scope,
 # read by lexoliu/affected-crates.
 #
 # First matching rule wins (`post-rule = "skip"` is the default). A path inside
@@ -27,16 +27,16 @@ globs = [
 ]
 mark-changed = "all"
 
-# The Skyzen CLI installer action drives edge-idle in test.yml and the edge
-# lanes in release-gate.yml without touching any other crate.
+# The Skyzen CLI installer action drives edge-idle in test.yml and is validated
+# by stow-admin's release_gate test.
 [[path-rule]]
 globs = [".github/actions/install-skyzen-cli/**"]
-mark-changed = ["stow-edge"]
+mark-changed = ["stow-edge", "stow-admin"]
 
 # Files read at compile or test time by stow-admin alone (`workflow_entrypoints`,
-# `periodic_schedule`, `workflow_timeouts`, `launch_model`, `admin/build.rs`).
-# stow-admin has no reverse dependencies, so scoping here leaves every other
-# crate untouched.
+# `periodic_schedule`, `release_gate`, `workflow_timeouts`, `launch_model`,
+# `admin/build.rs`). stow-admin has no reverse dependencies, so scoping here
+# leaves every other crate untouched.
 [[path-rule]]
 globs = [
     ".github/workflows/**",
@@ -49,8 +49,7 @@ mark-changed = ["stow-admin"]
 
 # Non-package files that cannot change Rust unit compilation or tests in
 # test.yml. Note that `**/README*` is intentionally NOT suppressed so in-crate
-# Markdown stays owned by its crate; release-gate legs inspect `scripts/**`,
-# `dist-workspace.toml`, and `.github/actions/gate-tools/**` directly.
+# Markdown stays owned by its crate.
 [[path-rule]]
 globs = [
     "docs/**",
