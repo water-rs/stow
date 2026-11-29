@@ -86,6 +86,8 @@ audit() {
     fi
     readelf -d "$file" | grep -q 'NEEDED.*libssl\.so' \
         || fail "$file ($step): no libssl in NEEDED — the library was not linked"
+    audit_no_nix_leak "$file" "$arch" "$step" \
+        || fail "$file ($step): failed /nix/store ELF hygiene audit"
     echo "check-system-libs: $arch $(basename "$file"): highest GLIBC ${glibc:-none}"
 }
 

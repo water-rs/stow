@@ -12,9 +12,8 @@
 #
 # <target-triple> picks the sets: the aarch64 leg extracts libs-amd64
 # (its host side — every Linux leg then presents the same host world)
-# and libs-arm64; the x86_64 leg gets libs-amd64 once B2 switches it
-# over. The toolchain sets stay out for now — the cross GCC and mold
-# still come through apt until B1 (stow#862).
+# and libs-arm64; the x86_64 leg extracts libs-amd64. Host and cross
+# compilers and mold come from Nix (`flake.nix`, stow#1756).
 #
 # Integrity is the git commit's: <debs-dir> is an actions/cache entry
 # keyed on the lock hash, and a poisoned or truncated deb fails

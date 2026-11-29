@@ -1196,16 +1196,22 @@ if [ "$(uname -s)" = "Linux" ]; then
         "${XDG_CACHE_HOME:-$HOME/.cache}/stow/system-debs-$(sha256sum \
             "$REPO_ROOT/ci/system-libs/lock.txt" | cut -d' ' -f1)" \
         "$SYS_LIBS" || die "system-libs install failed"
-    # The shims exec the GCC 12 pair, native and cross, which the
-    # 26.04 image lacks — the same apt set the aarch64 build installs
-    # until stow#862's B1 locks the toolchain too.
-    if [ ! -x /usr/bin/aarch64-linux-gnu-gcc-12 ] || [ ! -x /usr/bin/gcc-12 ]; then
-        sudo apt-get update -qq
-        sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            gcc-12 g++-12 gcc-12-aarch64-linux-gnu g++-12-aarch64-linux-gnu mold \
-            || die "cross toolchain install failed"
-        sudo ln -sf /usr/bin/ld.mold /usr/aarch64-linux-gnu/bin/ld.mold
+    # The shims exec the GCC 12 pair, native and cross, plus mold —
+    # provisioned by Nix in CI (stow#1756) or on demand locally when Nix
+    # is installed.
+    if ! command -v gcc-12 >/dev/null 2>&1 \
+        || ! command -v g++-12 >/dev/null 2>&1 \
+        || ! command -v aarch64-linux-gnu-gcc-12 >/dev/null 2>&1 \
+        || ! command -v aarch64-linux-gnu-g++-12 >/dev/null 2>&1 \
+        || ! command -v mold >/dev/null 2>&1; then
+        if command -v nix >/dev/null 2>&1; then
+            nix_tc="$(nix --extra-experimental-features 'nix-command flakes' \
+                build --no-link --print-out-paths "$REPO_ROOT#linux-aarch64-toolchain")" \
+                || die "nix build of linux-aarch64-toolchain failed"
+            export PATH="$nix_tc/bin:$PATH"
+        else
+            die "missing GCC 12 / aarch64 cross toolchain / mold on PATH — provision via 'nix build .#linux-aarch64-toolchain' or run inside 'nix develop'"
+        fi
     fi
     "$REPO_ROOT/ci/glibc-sysroot/wrappers.sh" "$SYSROOT" "$SYS_LIBS" \
         || die "glibc sysroot wrapper write failed"

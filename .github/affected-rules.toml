@@ -69,6 +69,8 @@ globs = [
     ".github/actions/gate-tools/**",
     ".github/actions/stow-toolchain/**",
     "action.yml",
+    "flake.nix",
+    "flake.lock",
     "local/**",
     "dist-workspace.toml",
     "scripts/**",

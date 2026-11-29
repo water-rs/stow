@@ -2276,6 +2276,13 @@ fn conditional_grants(
         ));
     }
 
+    // Nix-provisioned host/cross toolchains (GCC 12, binutils, mold) live in
+    // the immutable content-addressed store under `/nix/store`. heel's system
+    // rules cover `/usr` and `/lib*` only, so grant `/nix/store` read+exec
+    // when present so the compiler drivers, their dynamic loaders, shared
+    // libraries, and sub-binaries stay reachable inside the sandbox.
+    push_nix_store_grant(Path::new("/nix/store"), grants);
+
     // Cross toolchain install trees named by the toolchain env vars —
     // an NDK under `~/Library/Android` or `/opt`, a sysroot a `SDKROOT`
     // points at. Where the runner image puts them under `/usr` these
@@ -2285,6 +2292,19 @@ fn conditional_grants(
             dir,
             Access::READ | Access::EXEC,
             "cross toolchain install tree named by a toolchain env var",
+        ));
+    }
+}
+
+/// Grant the immutable Nix store read+exec when present on the host so
+/// Nix-provisioned toolchains (`gcc-12`, `binutils`, `mold`, and their
+/// `/nix/store` dynamic loaders and libraries) execute inside `heel`.
+fn push_nix_store_grant(nix_store: &Path, grants: &mut Vec<(PathBuf, Access, &'static str)>) {
+    if nix_store.exists() {
+        grants.push((
+            nix_store.to_path_buf(),
+            Access::READ | Access::EXEC,
+            "immutable Nix store holding provisioned host and cross toolchains",
         ));
     }
 }
@@ -4861,6 +4881,23 @@ checksum = "33"
             toolchain_grant_dirs("aarch64-apple-darwin", vars.into_iter()),
             [] as [PathBuf; 0]
         );
+    }
+
+    #[test]
+    fn nix_store_grant_is_read_exec_only_when_present() {
+        let dir = TempDir::new().expect("temp nix store");
+        let present = dir.path().join("store");
+        std::fs::create_dir(&present).expect("store dir");
+        let missing = dir.path().join("absent");
+
+        let mut grants = Vec::new();
+        super::push_nix_store_grant(&missing, &mut grants);
+        assert!(grants.is_empty(), "absent Nix store must not be granted");
+
+        super::push_nix_store_grant(&present, &mut grants);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].0, present);
+        assert_eq!(grants[0].1, heel::Access::READ | heel::Access::EXEC);
     }
 
     /// The toolchain variables the build job exports for the task's own
