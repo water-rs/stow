@@ -1,19 +1,20 @@
 name: Release gate
 
-# The checks a release must pass but a routine merge must not wait on: the
-# mock end-to-end, the traffic-cost and preheat-cost tests, the production
-# wave count, and the monthly projection over what those three measured.
-# Passing them certifies a commit, and a certified commit gets its release
-# PR: release-plz's version bump and changelog on top of exactly that
+# The full Nightly certification every release must pass: the full `test.yml`
+# workspace suite (nextest across platforms, lint, edge-idle), the mock
+# end-to-end, the traffic-cost and preheat-cost tests, and the release flow.
+# Passing every leg certifies a commit, and a certified commit gets its
+# release PR: release-plz's version bump and changelog on top of exactly that
 # commit. A run certifies `inputs.sha`, or the head of the ref it was
 # dispatched on, in one of two ways —
 # nightly (03:00 ET): the edge Cron Trigger dispatches this workflow on its
 # own release tag (`STOW_PERIODIC_WORKFLOWS`, stow#1121); that run only
 # runs `trampoline`, which dispatches the certification on `main` with
-# `nightly=true`, and `test.yml` on `main` so the caches saved from
-# `main`'s ref stay fresh;
+# `nightly=true` (its `test` call also refreshes the rust caches saved from
+# `main`'s ref);
 # by name: an operator dispatches it on `main` with `sha` set to the commit
 # to release, or without it for `main`'s head, for a release during the day.
+# Every certification runs the full Nightly matrix with no skipped legs.
 # A failed nightly files or updates the `nightly` issue and opens nothing.
 #
 # `release-plz.yml` releases a release PR's head commit only when its
@@ -65,105 +66,90 @@ env:
 
 jobs:
   # The run on the edge's release tag is the nightly tick: it certifies
-  # nothing itself and only dispatches the real runs on `main`.
+  # nothing itself and only dispatches the nightly certification on `main`.
   trampoline:
     if: github.ref_type == 'tag'
     name: Nightly trampoline
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: write # dispatch release-gate.yml and test.yml on main
+      actions: write # dispatch release-gate.yml on main
     steps:
-      - name: Dispatch the certification and the cache refresh on main
+      - name: Dispatch the nightly certification on main
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           gh workflow run release-gate.yml --ref main -f nightly=true
-          gh workflow run test.yml --ref main
 
-  # Computes what changed since the last published `v*` tag (or widens to
-  # the full workspace on nightly / when no prior tag exists) so a release
-  # that touches only the CLI or packaging does not re-run 45-minute edge cost
-  # gates.
-  scope:
+  # Resolves and verifies the exact commit SHA every leg certifies and
+  # `release-pr` opens a release PR from. An explicit `inputs.sha` must be an
+  # ancestor of `origin/main` so nothing off `main` can earn `Certified`.
+  resolve:
     if: github.ref_type != 'tag'
-    name: Affected scope
+    name: Resolve target commit
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     outputs:
-      has-tools: ${{ steps.compute.outputs.has-tools }}
-      tools-variants: ${{ steps.compute.outputs.tools-variants }}
-      mock-e2e: ${{ steps.compute.outputs.release-mock-e2e }}
-      traffic-cost: ${{ steps.compute.outputs.release-traffic-cost }}
-      preheat-cost: ${{ steps.compute.outputs.release-preheat-cost }}
-      release-flow: ${{ steps.compute.outputs.release-flow }}
+      sha: ${{ steps.target.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Resolve comparison base
-        id: base
+      - name: Resolve and verify target commit
+        id: target
         env:
-          NIGHTLY: ${{ inputs.nightly }}
+          INPUT_SHA: ${{ inputs.sha }}
         run: |
-          if [ "$NIGHTLY" = "true" ]; then
-            rev=""
+          set -euo pipefail
+          if [ -n "$INPUT_SHA" ]; then
+            sha=$(git rev-parse --verify "${INPUT_SHA}^{commit}")
+            if ! git merge-base --is-ancestor "$sha" origin/main; then
+              echo "::error::inputs.sha ($sha) is not an ancestor of origin/main" >&2
+              exit 1
+            fi
           else
-            rev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)
+            sha=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
           fi
-          echo "rev=$rev" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
-      - name: Select affected packages
-        id: affected
-        uses: lexoliu/affected-crates@1a475cb34d6a6f29fb98d65fd4f88471e8749d31 # v0.0.1
-        with:
-          version: v0.0.1
-          base: ${{ steps.base.outputs.rev }}
-          rules: .github/affected-rules.toml
-          locked: "true"
-      - name: Compute release-gate scope
-        id: compute
-        env:
-          REPORT_JSON: ${{ steps.affected.outputs.report }}
-          BASE: ${{ steps.base.outputs.rev }}
-        run: |
-          report_file="$RUNNER_TEMP/affected-report.json"
-          printf '%s\n' "$REPORT_JSON" > "$report_file"
-          python3 .github/scripts/affected-scope.py \
-            --report-file "$report_file" \
-            --base "$BASE" \
-            --head HEAD
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-  # Every other job needs `scope` (and `tools` when it builds binaries); on the
-  # nightly run (`nightly=true`), `scope` leaves `base` empty so every leg runs
-  # unconditionally to catch drift no change drove.
+  # Every certified commit must pass the full workspace test, lint and
+  # edge-idle suite on the exact target commit.
+  test:
+    needs: resolve
+    if: github.ref_type != 'tag'
+    name: Test suite
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+      full: true
+
+  # Build every gate tool variant once for this certification run.
   tools:
-    needs: scope
-    if: github.ref_type != 'tag' && needs.scope.outputs.has-tools == 'true'
+    needs: resolve
+    if: github.ref_type != 'tag'
     name: Gate tools (${{ matrix.variant }})
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ fromJson(needs.scope.outputs.tools-variants) }}
+        variant: [production, preheat, mock]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.sha || github.sha }}
+          ref: ${{ needs.resolve.outputs.sha }}
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: mock-e2e
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.variant == 'production' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.variant == 'production' && needs.resolve.outputs.sha == github.sha }}
           cache-on-failure: true
       - uses: ./.github/actions/link-with-mold
       - name: Build the tools once for this workflow
@@ -185,8 +171,8 @@ jobs:
           if-no-files-found: error
 
   mock-e2e:
-    needs: [scope, tools]
-    if: needs.scope.outputs.mock-e2e == 'true'
+    needs: [resolve, tools]
+    if: github.ref_type != 'tag'
     name: Mock end-to-end
     runs-on: ubuntu-26.04
     permissions:
@@ -198,7 +184,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.sha || github.sha }}
+          ref: ${{ needs.resolve.outputs.sha }}
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -253,8 +239,8 @@ jobs:
   # signal or 5xx under the drive. Its reports are what the `Monthly
   # projection` job prices the month from.
   traffic-cost:
-    needs: [scope, tools]
-    if: needs.scope.outputs.traffic-cost == 'true'
+    needs: [resolve, tools]
+    if: github.ref_type != 'tag'
     name: Traffic cost
     runs-on: ubuntu-26.04
     timeout-minutes: 110
@@ -266,7 +252,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.sha || github.sha }}
+          ref: ${{ needs.resolve.outputs.sha }}
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -317,8 +303,8 @@ jobs:
   # production lanes outran this job's timeout beside the wave's builds,
   # so the `Production wave` job counts it.
   preheat-cost:
-    needs: [scope, tools]
-    if: needs.scope.outputs.preheat-cost == 'true'
+    needs: [resolve, tools]
+    if: github.ref_type != 'tag'
     name: Preheat cost
     runs-on: ubuntu-26.04
     # The full wave keeps the runner's four cores busy for 40 to 45
@@ -332,7 +318,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.sha || github.sha }}
+          ref: ${{ needs.resolve.outputs.sha }}
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -381,15 +367,15 @@ jobs:
   # to release-plz, to a script or to the mock that breaks the flow fails
   # the certification rather than the release it would have gated.
   release-flow:
-    needs: [scope, tools]
-    if: needs.scope.outputs.release-flow == 'true'
+    needs: [resolve, tools]
+    if: github.ref_type != 'tag'
     name: Release flow
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.sha || github.sha }}
+          ref: ${{ needs.resolve.outputs.sha }}
       - uses: ./.github/actions/gate-tools
         with:
           variant: production
@@ -411,11 +397,12 @@ jobs:
 
   # One verdict for the certification, built like test.yml's `CI gate`: it
   # needs every leg, `if: always()` runs it past a failed or cancelled need,
-  # and the verdict reads `needs.*.result` so such a leg turns the gate red.
-  # `release-pr` and the nightly report read it.
+  # and the verdict requires every leg to succeed — no skipped leg can earn
+  # `Certified`. `release-pr` and the nightly report read it.
   gate:
     needs:
-      - scope
+      - resolve
+      - test
       - tools
       - mock-e2e
       - release-flow
@@ -442,12 +429,12 @@ jobs:
             echo "Release gate needs: must name every other job in release-gate.yml" >&2
             exit 1
           fi
-      - name: Every leg succeeded or skipped
+      - name: Every leg succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$NEEDS" | jq -e '[.[].result] | all(. == "success" or . == "skipped")' > /dev/null
+          echo "$NEEDS" | jq -e '[.[].result] | all(. == "success")' > /dev/null
 
   # A passed gate certifies the commit: release-plz opens the release PR from
   # it and the `Certified` status is set on it. The release PR's head is the
@@ -456,8 +443,8 @@ jobs:
   # checks run; the status is written with the run's GITHUB_TOKEN, the one
   # identity the release job accepts it from.
   release-pr:
-    needs: gate
-    if: always() && needs.gate.result == 'success'
+    needs: [resolve, gate]
+    if: always() && needs.resolve.result == 'success' && needs.gate.result == 'success'
     name: Release PR
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -482,7 +469,7 @@ jobs:
           tool: release-plz@0.3.169
       - name: Open the release PR from the certified commit
         env:
-          CERTIFIED_SHA: ${{ inputs.sha || github.sha }}
+          CERTIFIED_SHA: ${{ needs.resolve.outputs.sha }}
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           STATUS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -496,12 +483,15 @@ jobs:
   # this job.
   nightly-report:
     needs:
+      - resolve
+      - test
+      - tools
       - mock-e2e
       - release-flow
       - traffic-cost
       - preheat-cost
       - gate
-    if: always() && inputs.nightly
+    if: always() && inputs.nightly && github.ref_type != 'tag'
     name: Nightly report
     runs-on: ubuntu-26.04
     permissions:
@@ -512,7 +502,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           NEEDS: ${{ toJSON(needs) }}
-          CERTIFIED_SHA: ${{ inputs.sha || github.sha }}
+          CERTIFIED_SHA: ${{ needs.resolve.outputs.sha || inputs.sha || github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail

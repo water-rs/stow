@@ -603,7 +603,7 @@ cron expression to the workflow entries due when it fires. All UTC:
 | `*/10 * * * *` | `index-publish-cron.yml` (also runs on `workflow_run`) |
 | `5 * * * *` | `demand-feed.yml` |
 | `0 13 * * *` | `build-failure-digest.yml` |
-| `0 7 * * *` | `release-gate.yml` (the nightly certification: on the release tag it only runs the trampoline job, which dispatches the certification on `main` with `nightly=true` and `test.yml` on `main`; see [Releases](#releases)) |
+| `0 7 * * *` | `release-gate.yml` (the nightly certification: on the release tag it only runs the trampoline job, which dispatches the certification on `main` with `nightly=true`; see [Releases](#releases)) |
 | `30 5 * * 1` | `preheat-projects.yml` (it checks out `main` and its PR opens against `main`) |
 | `0 6 * * 1` | `preheat-missed.yml` |
 
@@ -999,19 +999,21 @@ ships. The flow:
 1. **Certification.** `release-gate.yml` runs only by dispatch. The
    nightly is the edge's Cron Trigger (`0 7 * * *` UTC): it dispatches the
    workflow on the edge's release tag, where only the `trampoline` job
-   runs — it dispatches `release-gate.yml` on `main` with `nightly=true`
-   and `test.yml` on `main` (which keeps the caches saved from `main`'s ref
-   fresh). A day-time release is certified by name:
+   runs — it dispatches `release-gate.yml` on `main` with `nightly=true`.
+   A day-time release is certified by name:
 
    ```sh
    gh workflow run release-gate.yml --ref main -f sha=<commit>
    ```
 
-   (an empty `sha` certifies `main`'s head). Every leg runs on the named
-   commit: the mock end-to-end, the release flow (below), the traffic-cost
-   and preheat-cost tests, the production wave and the monthly projection,
-   and `Release gate` joins them. A failed nightly files or updates the
-   `nightly` issue and opens nothing; a pass closes it.
+   (an empty `sha` certifies `main`'s head; an explicit `sha` must be an
+   ancestor of `origin/main`). Every leg runs unconditionally on the target
+   commit: the full `test.yml` workspace suite (`full: true`, which also
+   keeps the caches saved from `main`'s ref fresh on nightly runs), the mock
+   end-to-end, the release flow (below), and the traffic-cost and
+   preheat-cost tests, and `Release gate` requires every leg to succeed. A
+   failed nightly files or updates the `nightly` issue and opens nothing; a
+   pass closes it.
 2. **Release PR.** A passed gate runs the `release-pr` job, which runs
    `scripts/release-pr.sh <sha>`: the certified commit X is checked out as
    `main`, `release-plz release-pr` opens the release PR from it with the
