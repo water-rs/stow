@@ -113,37 +113,148 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 mkdir -p "$sysroot/bin"
 
-# A driver the shim execs must exist: an absent one used to
+# A driver the shim execs must exist on PATH: an absent one used to
 # mean no shim, and a build then compiled against the
 # runner's own toolchain outside the sysroot.
-require_driver() {
-    [ -x "$1" ] || {
-        echo "wrappers.sh: $1 is not executable — install the $2 package" >&2
+resolve_driver() {
+    local name="$1" pkg="$2" path
+    path="$(command -v "$name" || true)"
+    if [ -z "$path" ] || [ ! -x "$path" ]; then
+        echo "wrappers.sh: $name is not executable on PATH — provision the $pkg toolchain" >&2
         exit 1
-    }
+    fi
+    readlink -f "$path"
 }
 
-# <arch>/cxx-link holds one symlink — libstdc++.so at the
-# sysroot's runtime — so the shims' -L resolves -lstdc++
-# there ahead of the driver's own install dir. Rewritten
-# every run like the shims.
+# <arch>/cxx-link holds symlinks for the era C++ and libgcc runtimes —
+# libstdc++.so and libgcc_s.so at the sysroot's libraries — so the
+# shims' -L resolves -lstdc++ and -lgcc_s there ahead of the driver's
+# own install dir (which in Nix splits libgcc_s into a separate output).
+# Rewritten every run like the shims.
 cxx_link() {
-    local arch="$1" triple="$2" target
-    target="$sysroot/$arch/usr/lib/$triple/libstdc++.so.6"
-    [ -e "$target" ] || {
-        echo "wrappers.sh: $target does not exist — the sysroot is missing libstdc++6" >&2
+    local arch="$1" triple="$2" stdcxx libgcc
+    stdcxx="$sysroot/$arch/usr/lib/$triple/libstdc++.so.6"
+    [ -e "$stdcxx" ] || {
+        echo "wrappers.sh: $stdcxx does not exist — the sysroot is missing libstdc++6" >&2
+        exit 1
+    }
+    libgcc="$sysroot/$arch/usr/lib/gcc/$triple/8/libgcc_s.so"
+    [ -e "$libgcc" ] || {
+        echo "wrappers.sh: $libgcc does not exist — the sysroot is missing libgcc-8-dev" >&2
         exit 1
     }
     rm -rf "$sysroot/$arch/cxx-link"
     mkdir -p "$sysroot/$arch/cxx-link"
-    ln -s "$target" "$sysroot/$arch/cxx-link/libstdc++.so"
+    ln -s "$stdcxx" "$sysroot/$arch/cxx-link/libstdc++.so"
+    ln -s "$libgcc" "$sysroot/$arch/cxx-link/libgcc_s.so"
+}
+
+# <arch>/tools holds the architecture's unwrapped assembler/linkers
+# (as, ld, ld.bfd, and ld.mold when mold is provisioned) so `-B`
+# resolves `-fuse-ld=mold` and default links without mutating /usr.
+arch_tools() {
+    local arch="$1" prefix="$2" tool src mold_bin
+    rm -rf "$sysroot/$arch/tools"
+    mkdir -p "$sysroot/$arch/tools"
+    for tool in as ld ld.bfd; do
+        src="$(command -v "${prefix}${tool}" || true)"
+        if [ -n "$src" ] && [ -x "$src" ]; then
+            ln -s "$(readlink -f "$src")" "$sysroot/$arch/tools/$tool"
+        fi
+    done
+    mold_bin="$(command -v ld.mold || command -v mold || true)"
+    if [ -n "$mold_bin" ] && [ -x "$mold_bin" ]; then
+        ln -s "$(readlink -f "$mold_bin")" "$sysroot/$arch/tools/ld.mold"
+    fi
+}
+
+# Write <arch>/glibc-2.28.specs when the driver bakes Nix store paths
+# into its built-in specs or collect2's DEFAULT_LINKER:
+# - Strip /nix/store/<hash> from `*link:` so PT_INTERP stays canonical
+#   (`/lib64/ld-linux-x86-64.so.2`, `/lib/ld-linux-aarch64.so.1`).
+# - When collect2 hardcodes a Nix `binutils-wrapper` DEFAULT_LINKER
+#   (as Nixpkgs' cross-GCC does, which ignores `-B` and `-fuse-ld=mold`
+#   and injects Nix rpaths), point `*linker:` at <arch>/linker so
+#   `-fuse-ld=mold` and default links invoke the unwrapped tools in
+#   <arch>/tools directly.
+write_specs() {
+    local real="$1" arch="$2"
+    local specs="$sysroot/$arch/glibc-2.28.specs"
+    local linker="$sysroot/$arch/linker"
+    local link_spec collect2 need_specs=0
+
+    rm -f "$specs" "$linker"
+    link_spec="$("$real" -dumpspecs | awk '/^\*link:/{p=1; next} p{print; exit}')"
+    if printf '%s\n' "$link_spec" | grep -q '/nix/store/'; then
+        {
+            echo '*link:'
+            printf '%s\n' "$link_spec" | sed -E 's|/nix/store/[^/[:space:]]+||g'
+            echo
+        } >> "$specs"
+        need_specs=1
+    fi
+
+    collect2="$("$real" -print-prog-name=collect2)"
+    if [ -x "$collect2" ] && grep -aq 'binutils-wrapper' "$collect2"; then
+        cat > "$linker" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+ld_name="ld"
+ld_args=()
+for arg in "\$@"; do
+    case "\$arg" in
+        -fuse-ld=*)
+            ld_name="ld.\${arg#-fuse-ld=}"
+            ;;
+        -flto|-fno-lto|-flto=*)
+            ;;
+        *)
+            ld_args+=("\$arg")
+            ;;
+    esac
+done
+ld_bin="$sysroot/$arch/tools/\$ld_name"
+if [ ! -x "\$ld_bin" ]; then
+    echo "linker: \$ld_bin is not executable" >&2
+    exit 1
+fi
+exec "\$ld_bin" "\${ld_args[@]}"
+EOF
+        chmod +x "$linker"
+        {
+            echo '*linker:'
+            echo "$linker"
+            echo
+        } >> "$specs"
+        need_specs=1
+    fi
+
+    if (( need_specs )); then
+        printf '%s' "-specs=$specs"
+    fi
 }
 
 write_wrapper() {
-    local shim="$1" real="$2" arch="$3" triple="$4" cxx="$5"
+    local shim="$1" real="$2" arch="$3" triple="$4" cxx="$5" specs_arg="$6"
     rm -f "$sysroot/bin/$shim"
-    local own_include
+    local own_include own_include_fixed limits_arg=""
     own_include="$("$real" -print-file-name=include)"
+    # Upstream/Nix GCC places its own limits.h/syslimits.h in include-fixed/
+    # alongside a fixincluded host pthread.h from glibc 2.38. Exposing the whole
+    # include-fixed/ dir would shadow the sysroot's glibc-2.28 pthread.h, so
+    # project only limits.h and syslimits.h into <arch>/gcc-limits when needed.
+    if [ ! -e "$own_include/limits.h" ]; then
+        own_include_fixed="$("$real" -print-file-name=include-fixed)"
+        if [ -e "$own_include_fixed/limits.h" ]; then
+            rm -rf "$sysroot/$arch/gcc-limits"
+            mkdir -p "$sysroot/$arch/gcc-limits"
+            ln -s "$own_include_fixed/limits.h" "$sysroot/$arch/gcc-limits/limits.h"
+            if [ -e "$own_include_fixed/syslimits.h" ]; then
+                ln -s "$own_include_fixed/syslimits.h" "$sysroot/$arch/gcc-limits/syslimits.h"
+            fi
+            limits_arg="-isystem $sysroot/$arch/gcc-limits"
+        fi
+    fi
     # The root's dirs precede the runner's last resorts only when
     # the root carries this shim's architecture.
     local ldir="" idirs=""
@@ -153,34 +264,40 @@ write_wrapper() {
     fi
     sed -e "s|@SYSROOT@|$sysroot|g" \
         -e "s|@OWN_INCLUDE@|$own_include|g" \
+        -e "s|@OWN_LIMITS_ARG@|$limits_arg|g" \
         -e "s|@ARCH@|$arch|g" \
         -e "s|@TRIPLE@|$triple|g" \
         -e "s|@CXX@|$cxx|g" \
         -e "s|@REAL@|$real|g" \
+        -e "s|@SPECS_ARG@|$specs_arg|g" \
         -e "s|@SYS_LIBS_LDIR@|$ldir|g" \
         -e "s|@SYS_LIBS_IDIRS@|$idirs|g" \
         "$here/wrapper.sh.in" > "$sysroot/bin/$shim"
     chmod +x "$sysroot/bin/$shim"
 }
 
-require_driver /usr/bin/gcc-12 gcc-12
-require_driver /usr/bin/g++-12 g++-12
+host_cc="$(resolve_driver gcc-12 gcc-12)"
+host_cxx="$(resolve_driver g++-12 g++-12)"
 cxx_link x86_64 x86_64-linux-gnu
-write_wrapper cc  /usr/bin/gcc-12 x86_64 x86_64-linux-gnu 0
-write_wrapper c++ /usr/bin/g++-12 x86_64 x86_64-linux-gnu 1
-write_wrapper gcc /usr/bin/gcc-12 x86_64 x86_64-linux-gnu 0
-write_wrapper g++ /usr/bin/g++-12 x86_64 x86_64-linux-gnu 1
+arch_tools x86_64 ""
+host_specs="$(write_specs "$host_cc" x86_64)"
+write_wrapper cc  "$host_cc"  x86_64 x86_64-linux-gnu 0 "$host_specs"
+write_wrapper c++ "$host_cxx" x86_64 x86_64-linux-gnu 1 "$host_specs"
+write_wrapper gcc "$host_cc"  x86_64 x86_64-linux-gnu 0 "$host_specs"
+write_wrapper g++ "$host_cxx" x86_64 x86_64-linux-gnu 1 "$host_specs"
 
-cross_cc=/usr/bin/aarch64-linux-gnu-gcc-12
-cross_cxx=/usr/bin/aarch64-linux-gnu-g++-12
-if [ -x "$cross_cc" ] || [ -x "$cross_cxx" ]; then
+cross_cc="$(command -v aarch64-linux-gnu-gcc-12 || true)"
+cross_cxx="$(command -v aarch64-linux-gnu-g++-12 || true)"
+if [ -n "$cross_cc" ] || [ -n "$cross_cxx" ]; then
     # Both or neither — a half-installed cross toolchain is a
     # broken sysroot, not a thinner one.
-    require_driver "$cross_cc" gcc-12-aarch64-linux-gnu
-    require_driver "$cross_cxx" g++-12-aarch64-linux-gnu
+    cross_cc="$(resolve_driver aarch64-linux-gnu-gcc-12 gcc-12-aarch64-linux-gnu)"
+    cross_cxx="$(resolve_driver aarch64-linux-gnu-g++-12 g++-12-aarch64-linux-gnu)"
     cxx_link aarch64 aarch64-linux-gnu
-    write_wrapper aarch64-linux-gnu-gcc "$cross_cc" aarch64 aarch64-linux-gnu 0
-    write_wrapper aarch64-linux-gnu-g++ "$cross_cxx" aarch64 aarch64-linux-gnu 1
+    arch_tools aarch64 "aarch64-linux-gnu-"
+    cross_specs="$(write_specs "$cross_cc" aarch64)"
+    write_wrapper aarch64-linux-gnu-gcc "$cross_cc"  aarch64 aarch64-linux-gnu 0 "$cross_specs"
+    write_wrapper aarch64-linux-gnu-g++ "$cross_cxx" aarch64 aarch64-linux-gnu 1 "$cross_specs"
 else
     rm -f "$sysroot/bin/aarch64-linux-gnu-gcc" "$sysroot/bin/aarch64-linux-gnu-g++"
 fi

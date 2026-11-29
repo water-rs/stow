@@ -68,6 +68,8 @@ audit() {
     fi
     readelf -d "$file" | grep -q 'NEEDED.*libstdc++\.so\.6' \
         || fail "$file ($step): no libstdc++.so.6 in NEEDED — the link went static or dropped it"
+    audit_no_nix_leak "$file" "$arch" "$step" \
+        || fail "$file ($step): failed /nix/store ELF hygiene audit"
     echo "check-cxx: $arch $(basename "$file"): highest GLIBC ${glibc:-none}, highest GLIBCXX ${glibcxx:-none}"
 }
 
