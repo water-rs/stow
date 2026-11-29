@@ -709,9 +709,41 @@ async fn analyze_for_prediction(
         return Ok(None);
     }
     let slices = index::SliceFetches::default();
+    let lockfile_path = project.facts.workspace_root.join("Cargo.lock");
+    if lockfile_path.exists() {
+        let original = analyze_workspace_prediction(
+            AnalysisScope::of(&project, &slices),
+            project.facts.current_dir(),
+            &project.facts.manifest_path,
+            &config,
+            None,
+        )
+        .await
+        .map_err(|error| {
+            stow_types::stow_error!("{}", render_prediction_failure(&config, &error).trim_end())
+        })?;
+        if invocation.use_stow_resolver && !workspace_already_fully_covered(&original) {
+            let locked_floors = workspace_locked_version_floors(&lockfile_path).await?;
+            if let Some(mirror) =
+                predict_with_stow_resolver(&config, &project, &invocation, &slices, &locked_floors)
+                    .await?
+                && pinned_mirror_improves_coverage(&original, &mirror)
+            {
+                return Ok(Some(mirror));
+            }
+        }
+        return Ok(Some(original));
+    }
     if invocation.use_stow_resolver
-        && let Some(analysis) =
-            predict_with_stow_resolver(&config, &project, &invocation, &slices).await?
+        && let Some(analysis) = predict_with_stow_resolver(
+            &config,
+            &project,
+            &invocation,
+            &slices,
+            &lockfile_resolver::LockedVersionFloors::default(),
+        )
+        .await?
+        && analysis.expanded_cached > 0
     {
         return Ok(Some(analysis));
     }
@@ -738,6 +770,7 @@ async fn predict_with_stow_resolver(
     project: &ProjectContext,
     invocation: &CargoInvocation,
     slices: &index::SliceFetches,
+    locked_floors: &lockfile_resolver::LockedVersionFloors,
 ) -> stow_types::error::Result<Option<WorkspacePrediction>> {
     let (slice, host_slice) = ensure_consumer_slices(config, &project.facts, slices)
         .await
@@ -745,8 +778,13 @@ async fn predict_with_stow_resolver(
             let error = stow_types::error::Error::from(error);
             stow_types::stow_error!("{}", render_prediction_failure(config, &error).trim_end())
         })?;
-    let Some(stow_lockfile_toml) =
-        synthesize_lockfile_from_slices(&project.facts, slice.clone(), host_slice.clone()).await?
+    let Some(stow_lockfile_toml) = synthesize_lockfile_from_slices(
+        &project.facts,
+        slice.clone(),
+        host_slice.clone(),
+        locked_floors.clone(),
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -760,7 +798,7 @@ async fn predict_with_stow_resolver(
     }
     let _ = invocation;
     Ok(
-        analyze_pinned_mirror_from_slices(config, &mirror_project, &project.env, slice, host_slice)
+        analyze_workspace_from_slices(config, &mirror_project, &project.env, slice, host_slice)
             .await,
     )
 }
@@ -2519,7 +2557,34 @@ fn prediction_fetch_lists(
     (artifacts, cache_policy_entries)
 }
 
-const PINNED_RESOLVER_STAMP_VERSION: u32 = 2;
+const PINNED_RESOLVER_STAMP_VERSION: u32 = 3;
+
+/// Whether a workspace's existing `Cargo.lock` already has every dependency
+/// unit covered by the cache, leaving nothing for lockfile synthesis to improve.
+const fn workspace_already_fully_covered(analysis: &WorkspacePrediction) -> bool {
+    analysis.expanded_total > 0 && analysis.expanded_cached >= analysis.expanded_total
+}
+
+/// Whether a synthesized lockfile mirror strictly reduces the number of
+/// uncached dependency units that must be compiled locally compared to the
+/// workspace's own `Cargo.lock` (stow#1760).
+const fn pinned_mirror_improves_coverage(
+    original: &WorkspacePrediction,
+    mirror: &WorkspacePrediction,
+) -> bool {
+    let original_uncovered = original
+        .expanded_total
+        .saturating_sub(original.expanded_cached);
+    let mirror_uncovered = mirror.expanded_total.saturating_sub(mirror.expanded_cached);
+    mirror.expanded_cached > 0 && mirror_uncovered < original_uncovered
+}
+
+async fn workspace_locked_version_floors(
+    lockfile_path: &Path,
+) -> stow_types::error::Result<lockfile_resolver::LockedVersionFloors> {
+    let versions = load_current_lockfile_versions(lockfile_path).await?;
+    Ok(lockfile_resolver::LockedVersionFloors::from_locked_versions(&versions))
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PinnedResolverStamp {
@@ -2536,6 +2601,24 @@ enum CachedResolverOutcome {
         seed: crate::daemon::session::Seed,
         covered_units: usize,
     },
+}
+
+struct AcceptedPinnedMirror {
+    pinned: PinnedMirror,
+    lockfile_toml: String,
+    mirror_analysis: WorkspacePrediction,
+}
+
+enum ResolverDecision {
+    /// Could not evaluate the workspace (e.g. broken manifest or missing slice);
+    /// fall back without caching a persistent rejection stamp.
+    Skip,
+    /// Evaluated against the current slice and manifests: no lockfile takeover
+    /// improves on the workspace's own lockfile. Safe to stamp as rejected.
+    Reject,
+    /// Validated mirror lockfile that strictly reduces uncovered units (or covers
+    /// a lockfile-less workspace).
+    Accept(Box<AcceptedPinnedMirror>),
 }
 
 async fn try_stow_resolver(
@@ -2595,63 +2678,141 @@ async fn try_stow_resolver(
         };
     }
 
+    let _ = slices;
+    match evaluate_pinned_mirror(config, project, invocation, &mirror_dir).await? {
+        ResolverDecision::Skip => Ok(None),
+        ResolverDecision::Reject => {
+            write_pinned_resolver_stamp(
+                &stamp_path,
+                &input_digest,
+                CachedResolverOutcome::Rejected,
+            )
+            .await;
+            Ok(None)
+        }
+        ResolverDecision::Accept(accepted) => {
+            let AcceptedPinnedMirror {
+                pinned,
+                lockfile_toml,
+                mirror_analysis,
+            } = *accepted;
+            let public_cache_mode =
+                PublicCacheMode::for_build(&project.facts.rustc_version, config.cache);
+            let (seed, covered_units) = seed_from_mirror_analysis(mirror_analysis);
+            write_pinned_resolver_stamp(
+                &stamp_path,
+                &input_digest,
+                CachedResolverOutcome::Accepted {
+                    lockfile_toml,
+                    seed: seed.clone(),
+                    covered_units,
+                },
+            )
+            .await;
+            run_pinned_mirror_seed_build(
+                config,
+                project,
+                invocation,
+                &pinned,
+                &public_cache_mode,
+                &seed,
+                covered_units,
+            )
+            .await
+            .map(Some)
+        }
+    }
+}
+
+async fn evaluate_pinned_mirror(
+    config: &StowConfig,
+    project: &ProjectContext,
+    invocation: &CargoInvocation,
+    mirror_dir: &Path,
+) -> stow_types::error::Result<ResolverDecision> {
     let (slice, host_slice, _) = cached_consumer_slices(config, &project.facts)
         .instrument(tracing::debug_span!("stow.precargo.cached_slices"))
         .await?;
     let Some(slice) = slice else {
         tracing::info!("no cached index slice; nothing for the resolver to pin to");
-        return Ok(None);
+        return Ok(ResolverDecision::Skip);
     };
 
-    let Some(stow_lockfile_toml) =
-        synthesize_lockfile_from_slices(&project.facts, slice.clone(), host_slice.clone()).await?
+    let lockfile_path = project.facts.workspace_root.join("Cargo.lock");
+    let (original_analysis, locked_floors) = if lockfile_path.exists() {
+        let Some(original) = analyze_workspace_from_slices(
+            config,
+            &project.facts,
+            &project.env,
+            slice.clone(),
+            host_slice.clone(),
+        )
+        .await
+        else {
+            return Ok(ResolverDecision::Skip);
+        };
+        if workspace_already_fully_covered(&original) {
+            tracing::info!(
+                expanded_cached = original.expanded_cached,
+                expanded_total = original.expanded_total,
+                "workspace Cargo.lock is already fully covered; skipping stow resolver takeover"
+            );
+            return Ok(ResolverDecision::Reject);
+        }
+        let floors = workspace_locked_version_floors(&lockfile_path).await?;
+        (Some(original), floors)
+    } else {
+        (None, lockfile_resolver::LockedVersionFloors::default())
+    };
+
+    let Some(lockfile_toml) = synthesize_lockfile_from_slices(
+        &project.facts,
+        slice.clone(),
+        host_slice.clone(),
+        locked_floors,
+    )
+    .await?
     else {
-        write_pinned_resolver_stamp(&stamp_path, &input_digest, CachedResolverOutcome::Rejected)
-            .await;
-        return Ok(None);
+        return Ok(ResolverDecision::Reject);
     };
 
-    let public_cache_mode = PublicCacheMode::for_build(&project.facts.rustc_version, config.cache);
     let Some(pinned) =
-        prepare_pinned_mirror(&project.facts, invocation, &mirror_dir, &stow_lockfile_toml).await?
+        prepare_pinned_mirror(&project.facts, invocation, mirror_dir, &lockfile_toml).await?
     else {
-        write_pinned_resolver_stamp(&stamp_path, &input_digest, CachedResolverOutcome::Rejected)
-            .await;
-        return Ok(None);
+        return Ok(ResolverDecision::Reject);
     };
-    let _ = slices;
     let Some(mirror_analysis) =
-        analyze_pinned_mirror_from_slices(config, &pinned.project, &project.env, slice, host_slice)
+        analyze_workspace_from_slices(config, &pinned.project, &project.env, slice, host_slice)
             .await
     else {
-        write_pinned_resolver_stamp(&stamp_path, &input_digest, CachedResolverOutcome::Rejected)
-            .await;
-        return Ok(None);
+        return Ok(ResolverDecision::Reject);
     };
 
-    let (seed, covered_units) = seed_from_mirror_analysis(mirror_analysis);
-    write_pinned_resolver_stamp(
-        &stamp_path,
-        &input_digest,
-        CachedResolverOutcome::Accepted {
-            lockfile_toml: stow_lockfile_toml,
-            seed: seed.clone(),
-            covered_units,
-        },
-    )
-    .await;
+    let accepted = match &original_analysis {
+        Some(original) => {
+            let improves = pinned_mirror_improves_coverage(original, &mirror_analysis);
+            if !improves {
+                tracing::info!(
+                    original_cached = original.expanded_cached,
+                    original_total = original.expanded_total,
+                    mirror_cached = mirror_analysis.expanded_cached,
+                    mirror_total = mirror_analysis.expanded_total,
+                    "synthesized lockfile does not reduce uncovered units over workspace Cargo.lock; keeping original workspace"
+                );
+            }
+            improves
+        }
+        None => mirror_analysis.expanded_cached > 0,
+    };
+    if !accepted {
+        return Ok(ResolverDecision::Reject);
+    }
 
-    run_pinned_mirror_seed_build(
-        config,
-        project,
-        invocation,
-        &pinned,
-        &public_cache_mode,
-        &seed,
-        covered_units,
-    )
-    .await
-    .map(Some)
+    Ok(ResolverDecision::Accept(Box::new(AcceptedPinnedMirror {
+        pinned,
+        lockfile_toml,
+        mirror_analysis,
+    })))
 }
 
 async fn consumer_slice_pointer_digests(
@@ -2727,6 +2888,10 @@ async fn workspace_manifest_files(
                 }
             }
         }
+    }
+    let root_lockfile = workspace_root.join("Cargo.lock");
+    if root_lockfile.exists() {
+        paths.insert(root_lockfile);
     }
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
@@ -2845,6 +3010,7 @@ async fn synthesize_lockfile_from_slices(
     project: &ProjectFacts,
     slice: index::IndexSlice,
     host_slice: Option<index::IndexSlice>,
+    locked_floors: lockfile_resolver::LockedVersionFloors,
 ) -> stow_types::error::Result<Option<String>> {
     let direct = collect_user_direct_dependencies(
         &project.manifest_path,
@@ -2863,6 +3029,7 @@ async fn synthesize_lockfile_from_slices(
             &slice.index.rows,
             host_slice.as_ref().map(|host| host.index.rows.as_slice()),
             &direct,
+            &locked_floors,
         )
     })
     .await
@@ -2951,26 +3118,23 @@ async fn prepare_pinned_mirror(
     Ok(Some(pinned))
 }
 
-/// Analyze the pinned mirror's graph against the already-decoded index slices
-/// that `synthesize_lockfile_from_slices` resolved against — avoiding a second
-/// slice decode and keeping any registry revalidation off the pre-Cargo path
-/// (stow#1740). Returns `None` on failure: the mirror lockfile is the runtime
-/// closure only — dev/build dep pins are intentionally absent, the lockfile
-/// walk in mirror mode hydrates ALL dep kinds and fails when those pins are
-/// missing, and continuing would feed that broken lockfile to a real build
-/// invocation downstream.
-async fn analyze_pinned_mirror_from_slices(
+/// Analyze a workspace's graph against already-decoded index slices —
+/// avoiding a second slice decode and keeping any registry revalidation off
+/// the pre-Cargo path (stow#1740). Returns `None` on failure: in mirror mode
+/// dev/build dep pins are intentionally absent and the lockfile walk hydrates
+/// all dep kinds, so failure falls back to the workspace's own lockfile.
+async fn analyze_workspace_from_slices(
     config: &StowConfig,
-    mirror_project: &ProjectFacts,
+    workspace_project: &ProjectFacts,
     env: &SessionEnv,
     slice: index::IndexSlice,
     host_slice: Option<index::IndexSlice>,
 ) -> Option<WorkspacePrediction> {
     let expanded = match expanded_graph(
         config,
-        mirror_project,
+        workspace_project,
         env,
-        &mirror_project.manifest_path,
+        &workspace_project.manifest_path,
         None,
     )
     .await
@@ -2979,13 +3143,13 @@ async fn analyze_pinned_mirror_from_slices(
         Err(error) => {
             tracing::info!(
                 %error,
-                "post-pin mirror graph analysis failed; falling back to vanilla cargo passthrough"
+                "workspace graph analysis from cached slices failed; falling back"
             );
             return None;
         }
     };
     match analyze_workspace_prediction_from(
-        mirror_project,
+        workspace_project,
         config,
         AnalysisInputs {
             slice: Some(slice),
@@ -3001,14 +3165,14 @@ async fn analyze_pinned_mirror_from_slices(
                 expanded_cached = analysis.expanded_cached,
                 expanded_total = analysis.expanded_total,
                 prefetch_artifacts = analysis.prefetch_artifacts.len(),
-                "post-pin mirror graph analysis succeeded"
+                "workspace graph analysis from cached slices succeeded"
             );
             Some(analysis)
         }
         Err(error) => {
             tracing::info!(
                 %error,
-                "post-pin mirror graph analysis failed; falling back to vanilla cargo passthrough"
+                "workspace graph analysis from cached slices failed; falling back"
             );
             None
         }
@@ -6811,11 +6975,112 @@ mod tests {
             ..project_facts()
         };
         let slice = slice_for(vec![index_row("itoa", "1.0.18")]);
-        let lock = super::synthesize_lockfile_from_slices(&facts, slice, None)
-            .await
-            .expect("synthesize")
-            .expect("pinned lockfile");
+        let lock = super::synthesize_lockfile_from_slices(
+            &facts,
+            slice,
+            None,
+            crate::lockfile_resolver::LockedVersionFloors::default(),
+        )
+        .await
+        .expect("synthesize")
+        .expect("pinned lockfile");
         assert!(lock.contains("name = \"itoa\"") && lock.contains("version = \"1.0.18\""));
         assert!(!ws.path().join("Cargo.lock").exists());
+    }
+
+    #[test]
+    fn pinned_mirror_only_replaces_workspace_when_uncovered_units_strictly_decrease() {
+        let prediction = |cached, total| super::WorkspacePrediction {
+            current_cached: cached,
+            current_total: total,
+            expanded_cached: cached,
+            expanded_total: total,
+            unit_nodes: None,
+            candidates: Vec::new(),
+            missing_current: Vec::new(),
+            prefetch_artifacts: Vec::new(),
+            cache_policy_entries: Vec::new(),
+            inexact_entries: Vec::new(),
+            servable_units: None,
+        };
+
+        // Already fully covered: mirror cannot reduce uncovered units (0 -> 0 or 0 -> 23).
+        assert!(super::workspace_already_fully_covered(&prediction(92, 92)));
+        assert!(!super::pinned_mirror_improves_coverage(
+            &prediction(92, 92),
+            &prediction(43, 66),
+        ));
+        assert!(!super::pinned_mirror_improves_coverage(
+            &prediction(92, 92),
+            &prediction(92, 92),
+        ));
+
+        // Partial coverage improved: 7 uncovered -> 0 uncovered.
+        assert!(!super::workspace_already_fully_covered(&prediction(85, 92)));
+        assert!(super::pinned_mirror_improves_coverage(
+            &prediction(85, 92),
+            &prediction(92, 92),
+        ));
+
+        // Partial coverage made worse or unchanged: rejected.
+        assert!(!super::pinned_mirror_improves_coverage(
+            &prediction(85, 92),
+            &prediction(80, 92),
+        ));
+        assert!(!super::pinned_mirror_improves_coverage(
+            &prediction(85, 92),
+            &prediction(85, 92),
+        ));
+
+        // Zero cached units in mirror: never accepted even if total shrank.
+        assert!(!super::pinned_mirror_improves_coverage(
+            &prediction(0, 10),
+            &prediction(0, 5),
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolver_stamp_digest_invalidates_when_cargo_lock_changes() {
+        let ws = tempfile::tempdir().expect("workspace");
+        let manifest = ws.path().join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("manifest");
+        let lockfile = ws.path().join("Cargo.lock");
+        std::fs::write(&lockfile, "version = 3\n# v1\n").expect("lock v1");
+        let files_v1 = super::workspace_manifest_files(ws.path(), &manifest)
+            .await
+            .expect("files v1");
+        assert!(
+            files_v1
+                .iter()
+                .any(|(rel, _)| rel == Path::new("Cargo.lock")),
+            "Cargo.lock must enter the resolver stamp input set"
+        );
+
+        std::fs::write(&lockfile, "version = 3\n# v2\n").expect("lock v2");
+        let files_v2 = super::workspace_manifest_files(ws.path(), &manifest)
+            .await
+            .expect("files v2");
+        let facts = project_facts();
+        let d1 = super::compute_resolver_stamp_digest(
+            &facts,
+            "build",
+            &[],
+            Some("sha256:1111"),
+            None,
+            &files_v1,
+        );
+        let d2 = super::compute_resolver_stamp_digest(
+            &facts,
+            "build",
+            &[],
+            Some("sha256:1111"),
+            None,
+            &files_v2,
+        );
+        assert_ne!(d1, d2);
     }
 }

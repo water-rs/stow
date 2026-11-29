@@ -13,6 +13,88 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use stow_types::identity::CrateName;
 use stow_types::index::ArtifactIndexRow;
+use stow_types::versioning::{SemverBreakingLine, breaking_line};
+
+/// Minimum allowed version per `(normalized_crate_name, SemverBreakingLine)`
+/// read from a workspace's existing `Cargo.lock`.
+///
+/// Rust crates only promise forward semver compatibility (`>= locked`).
+/// Synthesizing a lockfile that downgrades a crate on the same breaking line
+/// (for instance `chrono 0.4.38 -> 0.4.19`) passes `cargo --locked` semver
+/// syntax checks while failing `rustc` when user code calls APIs introduced
+/// in newer minor or patch releases.
+#[derive(Debug, Clone, Default)]
+pub struct LockedVersionFloors {
+    floors: BTreeMap<(String, SemverBreakingLine), semver::Version>,
+}
+
+impl LockedVersionFloors {
+    /// Build version floors from the registry package versions already pinned
+    /// in a workspace's `Cargo.lock`.
+    #[must_use]
+    pub fn from_locked_versions(versions: &BTreeMap<String, BTreeSet<semver::Version>>) -> Self {
+        let mut floors = Self::default();
+        for (crate_name, vers) in versions {
+            for version in vers {
+                floors.insert(crate_name, version.clone());
+            }
+        }
+        floors
+    }
+
+    /// Record a locked version floor for `crate_name` on its semver breaking
+    /// line, keeping the highest version seen on that line.
+    pub fn insert(&mut self, crate_name: &str, version: semver::Version) {
+        let key = (normalize_crate_name(crate_name), breaking_line(&version));
+        match self.floors.get_mut(&key) {
+            Some(existing) if version > *existing => *existing = version,
+            Some(_) => {}
+            None => {
+                self.floors.insert(key, version);
+            }
+        }
+    }
+
+    /// Whether `candidate` may replace any locked version of `crate_name` on
+    /// the same semver breaking line without downgrading or jumping from a
+    /// stable release to a pre-release.
+    #[must_use]
+    pub fn allows(&self, crate_name: &str, candidate: &semver::Version) -> bool {
+        let key = (normalize_crate_name(crate_name), breaking_line(candidate));
+        match self.floors.get(&key) {
+            Some(floor) => {
+                if candidate < floor {
+                    return false;
+                }
+                if floor.pre.is_empty() && !candidate.pre.is_empty() {
+                    return false;
+                }
+                true
+            }
+            None => true,
+        }
+    }
+}
+
+fn normalize_crate_name(name: &str) -> String {
+    name.replace('_', "-")
+}
+
+/// Whether `candidate_features` satisfies every feature in `user_features`.
+///
+/// `"default"` is a meta-feature: cargo only passes `--cfg feature="default"`
+/// when the crate declares a `default` feature, so a crate with no `default`
+/// feature recorded in cache satisfies a user's `"default"` request as a no-op.
+fn features_satisfied(
+    user_features: &BTreeSet<String>,
+    candidate_features: &BTreeSet<String>,
+) -> bool {
+    let mut effective = user_features.clone();
+    if effective.contains("default") && !candidate_features.contains("default") {
+        effective.remove("default");
+    }
+    effective.is_subset(candidate_features)
+}
 
 /// A direct dep the user's manifests declare: crate name, the semver
 /// requirement string from `[dependencies]`, and the feature names the
@@ -97,6 +179,7 @@ struct ResolverIndex<'a> {
     /// local alias, the cache stores the published name).
     by_c_metadata: HashMap<&'a str, &'a ArtifactIndexRow>,
     by_crate: HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
+    locked_floors: &'a LockedVersionFloors,
 }
 
 impl<'a> ResolverIndex<'a> {
@@ -104,6 +187,7 @@ impl<'a> ResolverIndex<'a> {
         primary: &'a [ArtifactIndexRow],
         host: Option<&'a [ArtifactIndexRow]>,
         min_seed_deps: usize,
+        locked_floors: &'a LockedVersionFloors,
     ) -> Self {
         let total = primary.len() + host.map_or(0, <[ArtifactIndexRow]>::len);
         let mut index = Self {
@@ -111,6 +195,7 @@ impl<'a> ResolverIndex<'a> {
             by_pair: HashMap::with_capacity(total),
             by_c_metadata: HashMap::with_capacity(total),
             by_crate: HashMap::new(),
+            locked_floors,
         };
         for row in primary.iter().chain(host.into_iter().flatten()) {
             if row.dependency_c_metadata_json.entries().len() >= min_seed_deps {
@@ -153,22 +238,34 @@ impl<'a> ResolverIndex<'a> {
         self.by_c_metadata.get(c_metadata).copied()
     }
 
-    /// Reject candidates whose transitive closure (recursive) contains a
-    /// (name, `c_metadata`) pair we have no cached row for. Pre-filtering
-    /// this before backtracking enters its inner loop turns the search
-    /// from "explore every dead-end version" into "search only over
-    /// coherent candidates", which is what makes large user dep graphs
-    /// solvable.
+    /// Reject candidates whose own version or transitive closure contains a
+    /// (name, `c_metadata`) pair we have no cached row for or a crate that
+    /// downgrades below `locked_floors`. Pre-filtering this before
+    /// backtracking enters its inner loop turns the search from "explore
+    /// every dead-end version" into "search only over coherent candidates",
+    /// which is what makes large user dep graphs solvable.
     fn candidate_closure_is_cached(&self, candidate: &'a ArtifactIndexRow) -> bool {
+        if !self
+            .locked_floors
+            .allows(candidate.crate_name.as_str(), candidate.version.as_semver())
+        {
+            return false;
+        }
         let mut visited: HashSet<&'a str> = HashSet::new();
         self.closure_is_cached_recursive(candidate, &mut visited)
     }
 
-    /// Diagnostic version of [`Self::candidate_closure_is_cached`] —
-    /// returns the first `(name, c_metadata)` along the closure walk that
-    /// has no cached row. Used by the seed-search diagnostic so a "passed
-    /// user-direct cover but transitive closure has uncached pin" failure
-    /// tells the operator *which* pin to preheat.
+    /// Closure check for a seed row whose own root crate is discarded after
+    /// extending its dependencies: every dependency and transitive dependency
+    /// must be cached and respect `locked_floors`.
+    fn seed_deps_closure_is_cached(&self, seed: &'a ArtifactIndexRow) -> bool {
+        let mut visited: HashSet<&'a str> = HashSet::new();
+        self.closure_is_cached_recursive(seed, &mut visited)
+    }
+
+    /// Diagnostic version of [`Self::seed_deps_closure_is_cached`] —
+    /// returns the first dependency along the closure walk that has no
+    /// cached row or downgrades below `Cargo.lock`.
     fn first_uncached_in_closure(
         &self,
         candidate: &'a ArtifactIndexRow,
@@ -191,6 +288,15 @@ impl<'a> ResolverIndex<'a> {
             let Some(dep_row) = self.lookup_dep_row(name, c_metadata) else {
                 return Some((name.to_owned(), c_metadata.to_owned()));
             };
+            if !self
+                .locked_floors
+                .allows(dep_row.crate_name.as_str(), dep_row.version.as_semver())
+            {
+                return Some((
+                    dep_row.crate_name.as_str().to_owned(),
+                    format!("downgrades-lockfile:{}", dep_row.version),
+                ));
+            }
             if let Some(miss) = self.first_uncached_recursive(dep_row, visited) {
                 return Some(miss);
             }
@@ -212,6 +318,12 @@ impl<'a> ResolverIndex<'a> {
             else {
                 return false;
             };
+            if !self
+                .locked_floors
+                .allows(dep_row.crate_name.as_str(), dep_row.version.as_semver())
+            {
+                return false;
+            }
             if !self.closure_is_cached_recursive(dep_row, visited) {
                 return false;
             }
@@ -274,6 +386,19 @@ impl<'a> ResolverIndex<'a> {
                 }
                 return false;
             };
+            if !self
+                .locked_floors
+                .allows(dep_row.crate_name.as_str(), dep_row.version.as_semver())
+            {
+                pinned.remove(&pin_key);
+                if let Some(d) = diag.as_deref_mut() {
+                    d.push(format!(
+                        "downgrade below Cargo.lock for {} {} (referenced from {})",
+                        dep_row.crate_name, dep_row.version, candidate.crate_name
+                    ));
+                }
+                return false;
+            }
             // The dep_row's actual crate_name might differ from `dep_name`
             // (a renamed-dep alias). Pin under the row's real name;
             // subsequent (alias, c_metadata) lookups land here too because
@@ -323,15 +448,20 @@ pub fn resolve_lockfile(
     rows: &[ArtifactIndexRow],
     direct: &[DirectDependency],
 ) -> stow_types::error::Result<LockfileResolution> {
-    resolve_lockfile_slices(rows, None, direct)
+    resolve_lockfile_slices(rows, None, direct, &LockedVersionFloors::default())
 }
 
 /// [`resolve_lockfile`] over a primary slice plus an optional host slice,
 /// without cloning or concatenating the two row tables.
+///
+/// `locked_floors` bounds every direct and transitive package on the same
+/// semver breaking line to `>= locked`, so resolving against a dense cache
+/// never downgrades a crate pinned in the workspace's existing `Cargo.lock`.
 pub fn resolve_lockfile_slices(
     rows: &[ArtifactIndexRow],
     host_rows: Option<&[ArtifactIndexRow]>,
     direct: &[DirectDependency],
+    locked_floors: &LockedVersionFloors,
 ) -> stow_types::error::Result<LockfileResolution> {
     // Hard cap on the search budget. The in-memory index makes each step
     // cheap, but a 200k budget can still take 30+ s on a deep tree where
@@ -367,7 +497,7 @@ pub fn resolve_lockfile_slices(
         }
     };
 
-    let index = ResolverIndex::new(rows, host_rows, typed_direct.len());
+    let index = ResolverIndex::new(rows, host_rows, typed_direct.len(), locked_floors);
     let mut state = SearchState {
         considered: 0,
         budget: MAX_RESOLVER_BUDGET,
@@ -454,16 +584,16 @@ fn type_direct_deps(direct: &[DirectDependency]) -> Result<Vec<TypedDirectDep>, 
 }
 
 /// Filter each direct dep's cached rows down to candidates that satisfy
-/// the version req, carry a superset of the requested features, and have
-/// a fully-cached transitive closure. The closure filter is the critical
-/// one: a candidate whose `dependency_c_metadata_json` references a
-/// (name, `c_metadata`) we haven't preheated can never produce a coherent
-/// closure, so it is rejected before backtracking ever touches it.
+/// the version req, carry a superset of the requested features, respect
+/// `locked_floors`, and have a fully-cached transitive closure. The closure
+/// filter is the critical one: a candidate whose `dependency_c_metadata_json`
+/// references a (name, `c_metadata`) we haven't preheated can never produce a
+/// coherent closure, so it is rejected before backtracking ever touches it.
 ///
-/// Viable candidates are ordered by cached transitive-closure size, then
-/// version descending — the big-closure heuristic anchors search to
-/// "binary-style" coherent preheats: a binary's own root row tends to
-/// have the deepest tree.
+/// Viable candidates are ordered by version descending first (so resolution
+/// converges on the latest semver-compatible release rather than downgrading
+/// to an older release that happens to pull more dependencies), then by
+/// cached transitive-closure size descending.
 fn viable_direct_candidates<'a>(
     index: &ResolverIndex<'a>,
     typed_direct: &[TypedDirectDep],
@@ -482,11 +612,7 @@ fn viable_direct_candidates<'a>(
                 continue;
             }
             let features = features_set(row);
-            let mut effective = user_features.clone();
-            if effective.contains("default") && !features.contains("default") {
-                effective.remove("default");
-            }
-            if !effective.is_subset(&features) {
+            if !features_satisfied(user_features, &features) {
                 continue;
             }
             if !index.candidate_closure_is_cached(row) {
@@ -495,11 +621,12 @@ fn viable_direct_candidates<'a>(
             filtered.push(*row);
         }
         filtered.sort_by(|a, b| {
-            b.dependency_c_metadata_json
-                .entries()
-                .len()
-                .cmp(&a.dependency_c_metadata_json.entries().len())
-                .then(b.version.as_semver().cmp(a.version.as_semver()))
+            b.version.as_semver().cmp(a.version.as_semver()).then(
+                b.dependency_c_metadata_json
+                    .entries()
+                    .len()
+                    .cmp(&a.dependency_c_metadata_json.entries().len()),
+            )
         });
         direct_candidates.push(filtered);
     }
@@ -642,9 +769,10 @@ fn find_seed_artifact<'a>(
                     continue;
                 }
             };
-        // Confirm the seed's own full transitive closure is cached — a row
-        // with a missing transitive can't actually be walked.
-        if !index.candidate_closure_is_cached(row) {
+        // Confirm the seed's own full transitive closure is cached and does
+        // not downgrade any crate below Cargo.lock — a row with a missing or
+        // downgraded transitive cannot be walked.
+        if !index.seed_deps_closure_is_cached(row) {
             if best.is_none() {
                 let reason = match index.first_uncached_in_closure(row) {
                     Some((name, c_metadata)) => format!("transitive uncached: {name}/{c_metadata}"),
@@ -760,19 +888,17 @@ fn seed_row_direct_coverage<'a>(
                 ),
             ));
         }
-        let pinned_features = features_set(pinned_row);
-        // "default" is a meta-feature: cargo only passes --cfg
-        // feature="default" to rustc when the crate actually defines a
-        // `default` feature. For crates with no `default` declared
-        // (e.g., bincode 1.3.3), the cache stores features=[] regardless
-        // of whether the user said default-features=true. Treat user's
-        // "default" request as satisfied when the candidate has no
-        // "default" feature recorded — it's a no-op.
-        let mut effective_user_features: BTreeSet<String> = direct.features.clone();
-        if effective_user_features.contains("default") && !pinned_features.contains("default") {
-            effective_user_features.remove("default");
+        if !index
+            .locked_floors
+            .allows(pinned_row.crate_name.as_str(), pinned_version)
+        {
+            return Err((
+                covered_count,
+                format!("pinned {user_name} {pinned_version} downgrades Cargo.lock"),
+            ));
         }
-        if !effective_user_features.is_subset(&pinned_features) {
+        let pinned_features = features_set(pinned_row);
+        if !features_satisfied(direct.features, &pinned_features) {
             let user_set: Vec<&String> = direct.features.iter().collect();
             let pinned_set: Vec<&String> = pinned_features.iter().collect();
             return Err((
@@ -803,11 +929,20 @@ fn backtrack_solve(
     if position >= typed_direct.len() {
         return true;
     }
-    let (crate_name, _, _) = &typed_direct[position];
-    // A direct dep is "satisfied" when ANY (name, c_metadata) for this name
-    // is already in pinned (the seed search or earlier direct-dep iteration
-    // already pulled it into the closure).
-    let already_pinned = pinned.keys().any(|(name, _)| name == crate_name.as_str());
+    let (crate_name, req, user_features) = &typed_direct[position];
+    // A direct dep is already satisfied only when a pinned entry for the
+    // same crate actually matches both its semver requirement and requested
+    // features — a different breaking line or narrower feature set pulled
+    // in transitively by an earlier dep does not satisfy this one.
+    let already_pinned = pinned.iter().any(|((name, _), pin)| {
+        if name != crate_name.as_str() {
+            return false;
+        }
+        let Ok(version) = semver::Version::parse(&pin.version) else {
+            return false;
+        };
+        req.matches(&version) && features_satisfied(user_features, &pin.features)
+    });
     if already_pinned {
         return backtrack_solve(
             index,
@@ -1024,9 +1159,9 @@ mod tests {
     /// closure then expands level-by-level over `c_metadata` lookups until
     /// the whole pinned closure is resident.
     ///
-    /// The seed records dep-a `1.0.1` while the standalone `1.0.0` row
-    /// carries more deps and therefore sorts first for backtracking —
-    /// `1.0.1` in the rendered lockfile proves the seed applied.
+    /// The seed records dep-a `1.0.0` while the standalone `1.0.1` row
+    /// is newer and therefore sorts first for backtracking — `1.0.0` in
+    /// the rendered lockfile proves the seed applied.
     #[test]
     fn resolve_lockfile_seeds_from_covering_binary_row() {
         let rows = vec![
@@ -1037,8 +1172,26 @@ mod tests {
                 "suite",
                 "1.0.0",
                 SUITE,
-                &[("dep-a", DEP_A1), ("dep-b", DEP_B)],
+                &[("dep-a", DEP_A), ("dep-b", DEP_B)],
             ),
+        ];
+
+        let outcome = resolve_lockfile(&rows, &[dep_a_direct()]).expect("resolve");
+
+        let lockfile = outcome.lockfile_toml.expect("lockfile");
+        assert_eq!(lock_version(&lockfile, "dep-a").as_deref(), Some("1.0.0"));
+        assert_eq!(lock_version(&lockfile, "dep-b").as_deref(), Some("1.0.0"));
+    }
+
+    /// Without a covering seed the resolver walks direct-dep candidates in
+    /// descending version order and expands each candidate's dep closure
+    /// through the same bounded `c_metadata` lookups.
+    #[test]
+    fn resolve_lockfile_expands_candidate_closures_preferring_latest_version() {
+        let rows = vec![
+            artifact("dep-a", "1.0.0", DEP_A, &[]),
+            artifact("dep-b", "1.0.0", DEP_B, &[]),
+            artifact("dep-a", "1.0.1", DEP_A1, &[("dep-b", DEP_B)]),
         ];
 
         let outcome = resolve_lockfile(&rows, &[dep_a_direct()]).expect("resolve");
@@ -1048,22 +1201,125 @@ mod tests {
         assert_eq!(lock_version(&lockfile, "dep-b").as_deref(), Some("1.0.0"));
     }
 
-    /// Without a covering seed the resolver walks direct-dep candidates and
-    /// expands each candidate's dep closure through the same bounded
-    /// `c_metadata` lookups.
+    /// When no lockfile floor is given, a newer semver-compatible version still
+    /// sorts ahead of an older version that happens to carry more dependencies
+    /// (e.g. `chrono 0.4.38` over `chrono 0.4.19`).
     #[test]
-    fn resolve_lockfile_expands_candidate_closures() {
+    fn resolve_lockfile_prefers_newer_version_over_older_row_with_more_deps() {
         let rows = vec![
-            artifact("dep-a", "1.0.0", DEP_A, &[("dep-b", DEP_B)]),
+            artifact("chrono", "0.4.19", DEP_A, &[("dep-b", DEP_B)]),
             artifact("dep-b", "1.0.0", DEP_B, &[]),
-            artifact("dep-a", "1.0.1", DEP_A1, &[]),
+            artifact("chrono", "0.4.38", DEP_A1, &[]),
+        ];
+        let direct = vec![DirectDependency {
+            crate_name: CrateName::parse("chrono").expect("name"),
+            req: "^0.4".to_owned(),
+            features: vec!["default".to_owned()],
+        }];
+
+        let outcome = resolve_lockfile(&rows, &direct).expect("resolve");
+        let lockfile = outcome.lockfile_toml.expect("lockfile");
+        assert_eq!(lock_version(&lockfile, "chrono").as_deref(), Some("0.4.38"));
+    }
+
+    /// Locked floors forbid downgrading a direct dependency below its locked
+    /// version on the same semver breaking line, even when only the older
+    /// version is present in the cache.
+    #[test]
+    fn resolve_lockfile_refuses_direct_downgrade_below_locked_floor() {
+        let rows = vec![artifact("chrono", "0.4.19", DEP_A, &[])];
+        let direct = vec![DirectDependency {
+            crate_name: CrateName::parse("chrono").expect("name"),
+            req: "^0.4".to_owned(),
+            features: vec!["default".to_owned()],
+        }];
+        let mut floors = LockedVersionFloors::default();
+        floors.insert("chrono", Version::parse("0.4.38").expect("ver"));
+
+        let outcome = resolve_lockfile_slices(&rows, None, &direct, &floors).expect("resolve");
+        assert!(outcome.lockfile_toml.is_none());
+    }
+
+    /// Locked floors apply transitively and to seed rows as well: a seed or
+    /// direct candidate whose transitive dependency downgrades below
+    /// `Cargo.lock` is rejected.
+    #[test]
+    fn resolve_lockfile_refuses_transitive_downgrade_in_candidate_and_seed() {
+        const DEP_B_OLD: &str = "eeeeeeeeeeeeeeee";
+        let rows = vec![
+            artifact("dep-a", "1.0.1", DEP_A1, &[("dep-b", DEP_B_OLD)]),
+            artifact("dep-b", "1.0.0", DEP_B_OLD, &[]),
+            artifact(
+                "suite",
+                "1.0.0",
+                SUITE,
+                &[("dep-a", DEP_A1), ("dep-b", DEP_B_OLD)],
+            ),
+        ];
+        let mut floors = LockedVersionFloors::default();
+        floors.insert("dep-b", Version::parse("1.2.0").expect("ver"));
+
+        let outcome =
+            resolve_lockfile_slices(&rows, None, &[dep_a_direct()], &floors).expect("resolve");
+        assert!(outcome.lockfile_toml.is_none());
+    }
+
+    /// Locked floors are scoped per semver breaking line, so locking both
+    /// `bitflags 1.3.2` and `bitflags 2.6.0` rejects `2.5.0` while still
+    /// permitting `1.3.2` and `2.6.0`.
+    #[test]
+    fn locked_version_floors_track_each_breaking_line_independently() {
+        let mut floors = LockedVersionFloors::default();
+        floors.insert("bitflags", Version::parse("1.3.2").expect("v"));
+        floors.insert("bitflags", Version::parse("2.6.0").expect("v"));
+
+        assert!(floors.allows("bitflags", &Version::parse("1.3.2").expect("v")));
+        assert!(floors.allows("bitflags", &Version::parse("1.3.3").expect("v")));
+        assert!(!floors.allows("bitflags", &Version::parse("1.3.1").expect("v")));
+        assert!(!floors.allows("bitflags", &Version::parse("2.5.0").expect("v")));
+        assert!(floors.allows("bitflags", &Version::parse("2.6.0").expect("v")));
+        assert!(floors.allows("bitflags", &Version::parse("2.7.0").expect("v")));
+        assert!(!floors.allows("bitflags", &Version::parse("2.7.0-alpha.1").expect("v")));
+    }
+
+    /// Backtracking must not skip a direct dependency just because an earlier
+    /// direct dependency transitively pinned a different breaking line of the
+    /// same crate name.
+    #[test]
+    fn backtrack_does_not_skip_direct_dep_when_incompatible_version_is_pinned() {
+        const BITFLAGS_1: &str = "1111111111111111";
+        const BITFLAGS_2: &str = "2222222222222222";
+        let rows = vec![
+            artifact("dep-a", "1.0.0", DEP_A, &[("bitflags", BITFLAGS_1)]),
+            artifact("bitflags", "1.3.2", BITFLAGS_1, &[]),
+            artifact("bitflags", "2.6.0", BITFLAGS_2, &[]),
+        ];
+        let direct = vec![
+            dep_a_direct(),
+            DirectDependency {
+                crate_name: CrateName::parse("bitflags").expect("name"),
+                req: "^2.6".to_owned(),
+                features: vec!["default".to_owned()],
+            },
         ];
 
-        let outcome = resolve_lockfile(&rows, &[dep_a_direct()]).expect("resolve");
-
+        let outcome = resolve_lockfile(&rows, &direct).expect("resolve");
         let lockfile = outcome.lockfile_toml.expect("lockfile");
-        assert_eq!(lock_version(&lockfile, "dep-a").as_deref(), Some("1.0.0"));
-        assert_eq!(lock_version(&lockfile, "dep-b").as_deref(), Some("1.0.0"));
+        let versions: Vec<String> = lockfile
+            .parse::<toml::Table>()
+            .expect("toml")
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .expect("packages")
+            .iter()
+            .filter(|pkg| pkg.get("name").and_then(toml::Value::as_str) == Some("bitflags"))
+            .filter_map(|pkg| pkg.get("version").and_then(toml::Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            versions.iter().any(|v| v == "2.6.0"),
+            "expected bitflags 2.6.0 to be pinned alongside 1.3.2, got {versions:?}"
+        );
     }
 
     /// A direct dep whose semver req does not parse can never be satisfied
