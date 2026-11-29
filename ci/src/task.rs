@@ -2027,6 +2027,7 @@ pub async fn phase_sandbox(
         ..
     } = setup;
     let mut builder = SandboxConfigBuilder::default()
+        .process_isolation(heel::ProcessIsolation::Subreaper)
         .network(heel::Audited::new(heel::AllowAll, (*audit_log).clone()))
         .filesystem_strict(true)
         // The IPC router is what the sandboxed rustc wrapper streams capture
