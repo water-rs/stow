@@ -1625,4 +1625,24 @@ operation_timeout_secs = 45
         .expect("write config");
         assert!(super::StowConfig::load_in(&bare, StateDb::closed()).is_err());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolation_config_loads_audit_file_read_denials() {
+        use crate::session_env::SessionEnv;
+
+        let home = tempfile::tempdir().expect("home");
+        let bare = SessionEnv::for_tests([("HOME", home.path().as_os_str())]);
+        let default_isolation =
+            super::load_isolation_config(&bare).expect("load default isolation config");
+        assert!(!default_isolation.audit_file_read_denials);
+
+        let file = super::config_file_path(&bare).expect("config path");
+        std::fs::create_dir_all(file.parent().expect("config parent")).expect("mkdir");
+        std::fs::write(&file, "[isolation]\naudit_file_read_denials = true\n")
+            .expect("write config");
+        let configured =
+            super::load_isolation_config(&bare).expect("load configured isolation config");
+        assert!(configured.audit_file_read_denials);
+    }
 }

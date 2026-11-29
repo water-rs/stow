@@ -2242,6 +2242,7 @@ mod tests {
             let mut sandbox = heel::Sandbox::with_config(
                 heel::SandboxConfigBuilder::default()
                     .process_isolation(heel::ProcessIsolation::Subreaper)
+                    .broker_sync_wake_up(false)
                     .network(heel::AllowAll)
                     // heel takes the working directory resolved: the
                     // temp dir sits behind a link on macOS.
