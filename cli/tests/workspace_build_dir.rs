@@ -400,3 +400,54 @@ fn a_build_directory_in_the_environment_is_kept_and_reported() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn setup_with_overridden_cargo_home_under_home_preserves_home_cargo_config() {
+    let root = support::tempdir().expect("tempdir");
+    let fake_home = root.path().join("home-user");
+    let home_cargo = fake_home.join(".cargo");
+    std::fs::create_dir_all(&home_cargo).expect("create fake ~/.cargo");
+    let home_config = home_cargo.join("config.toml");
+    let home_contents = "[build]\nrustc-wrapper = \"/Users/u/.cargo/stow/shims/abc/stow-rustc-wrapper\"\n\n[env]\nCC = \"/Users/u/.cargo/stow/shims/abc/stow-cc\"\n";
+    std::fs::write(&home_config, home_contents).expect("seed ~/.cargo/config.toml");
+
+    let project = fake_home.join("coding/app");
+    std::fs::create_dir_all(project.join("src")).expect("create project");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("manifest");
+    std::fs::write(project.join("src/lib.rs"), "pub fn ok() -> u8 { 1 }\n").expect("lib");
+
+    let cache = fake_home.join("stow-cache");
+    let isolated_cargo_home = root.path().join("isolated-cargo-home");
+    support::write_global_config(&[&fake_home], "[cache]\nremote = false\n");
+
+    let mut setup = Command::new(env!("CARGO_BIN_EXE_stow-cli"));
+    setup.args(["setup", "--yes", "--no-install-skill"]);
+    hermetic_stow_env(&mut setup, &denied_registry(), &cache, &fake_home);
+    setup
+        .current_dir(&project)
+        .env("CARGO_HOME", &isolated_cargo_home)
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTC_WRAPPER");
+
+    let output = setup.output().expect("run stow-cli setup");
+    assert!(
+        output.status.success(),
+        "stow setup failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&home_config).expect("read ~/.cargo/config.toml"),
+        home_contents,
+        "stow setup with overridden CARGO_HOME stripped ~/.cargo/config.toml"
+    );
+    assert!(
+        isolated_cargo_home.join("config.toml").is_file(),
+        "stow setup did not write the isolated CARGO_HOME/config.toml"
+    );
+}
