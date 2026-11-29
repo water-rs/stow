@@ -1693,6 +1693,41 @@ mod tests {
                 .request_updates
                 .lock()
                 .expect("request updates")
+                .len()
+            + forward
+                .enterprise_updates
+                .lock()
+                .expect("enterprise updates")
+                .len();
+        u32::try_from(sent).expect("a delivery forwards a handful")
+    }
+
+    /// Scheduler requests the handler forwarded for one `workflow_job` delivery.
+    async fn job_forwards_for(action: &str, repo: &str, labels: &[&str]) -> u32 {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "action": action,
+            "repository": { "full_name": repo },
+            "workflow_job": { "id": 777, "labels": labels }
+        }))
+        .expect("serialize");
+        let delivery = verified("workflow_job", &body)
+            .await
+            .expect("signed delivery verifies");
+        let forward = CountingForward::default();
+        consume_delivery(&delivery, &RecordsPresent, &forward, APP_BOT_LOGIN)
+            .await
+            .expect("consumed");
+        let sent = forward.updates.lock().expect("updates").len()
+            + forward.completions.lock().expect("completions").len()
+            + forward
+                .request_updates
+                .lock()
+                .expect("request updates")
+                .len()
+            + forward
+                .enterprise_updates
+                .lock()
+                .expect("enterprise updates")
                 .len();
         u32::try_from(sent).expect("a delivery forwards a handful")
     }
@@ -1705,8 +1740,9 @@ mod tests {
     #[tokio::test]
     async fn each_lifecycle_forwards_what_the_projection_prices() {
         use stow_types::forwards::{
-            EXTERNAL_BUILD_RUN, FAILED_RESOLVE_RUN, INDEX_PUBLISH_RUN, OWN_BUILD_RUN,
-            SUCCESSFUL_RESOLVE_RUN, WORKFLOW_RUN_ACTIONS,
+            EXTERNAL_BUILD_RUN, EXTERNAL_ENTERPRISE_JOB, FAILED_RESOLVE_RUN, INDEX_PUBLISH_RUN,
+            OWN_BUILD_RUN, OWN_REPO_JOB, SUCCESSFUL_RESOLVE_RUN, WORKFLOW_JOB_ACTIONS,
+            WORKFLOW_RUN_ACTIONS,
         };
         let build = stow_types::trusted_builder::WORKFLOW_FILE;
         let resolve = stow_types::trusted_builder::RESOLVE_WORKFLOW_FILE;
@@ -1759,6 +1795,26 @@ mod tests {
                 assert_eq!(
                     forwards_for(&body).await,
                     forwards.on(action).expect("a delivered action"),
+                    "{name} {action}"
+                );
+            }
+        }
+        for (name, forwards, repo) in [
+            (
+                "own-repo workflow_job",
+                OWN_REPO_JOB,
+                stow_types::trusted_builder::REPOSITORY,
+            ),
+            (
+                "external enterprise hosted workflow_job",
+                EXTERNAL_ENTERPRISE_JOB,
+                "May-Agent/may",
+            ),
+        ] {
+            for action in WORKFLOW_JOB_ACTIONS {
+                assert_eq!(
+                    job_forwards_for(action, repo, &["ubuntu-latest"]).await,
+                    forwards.on(action).expect("a delivered job action"),
                     "{name} {action}"
                 );
             }

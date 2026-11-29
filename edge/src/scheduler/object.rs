@@ -1086,15 +1086,16 @@ async fn apply_enterprise_job_update(
     let graph = ensure_graph(&env, &db, &graph).await?;
     let now = now_ms();
     let freed = routes::enterprise_job_update(graph, &update, now);
-    if freed {
-        let settings = scheduler_settings(&env, graph)?;
-        let plan = routes::wake_plan(graph, &settings, now);
-        queue::arm_alarm(&alarm, plan).await.map_err(|error| {
-            skyzen::Error::msg(format!(
-                "arm scheduler alarm after enterprise yield: {error}"
-            ))
-        })?;
+    if !freed || graph.with(|graph| graph.freeze().is_some()) {
+        return Ok(Json(OkResponse { ok: true }));
     }
+    let settings = scheduler_settings(&env, graph)?;
+    let plan = routes::wake_plan(graph, &settings, now);
+    queue::arm_alarm(&alarm, plan).await.map_err(|error| {
+        skyzen::Error::msg(format!(
+            "arm scheduler alarm after enterprise yield: {error}"
+        ))
+    })?;
     Ok(Json(OkResponse { ok: true }))
 }
 

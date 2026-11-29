@@ -98,6 +98,13 @@ pub struct LaunchRates {
     /// operator's decision, not a measurement: once a minute
     /// (stow#940).
     pub health_probes_per_day: f64,
+    /// External-repo GitHub-hosted `workflow_job` lifecycles per day.
+    ///
+    /// Flat org cadence, not install-scaled: each job delivers `queued`,
+    /// `in_progress` and `completed` to `POST /api/v1/github/workflow-run`
+    /// and forwards each to `POST /enterprise/job-update` (stow#1697,
+    /// stow#1750).
+    pub enterprise_jobs_per_day: f64,
 }
 
 /// Ratios the event chain needs rather than per-install rates.
@@ -168,6 +175,9 @@ pub enum EventKind {
     BuildCallback,
     /// [`LaunchRates::health_probes_per_day`]
     HealthProbe,
+    /// [`LaunchRates::enterprise_jobs_per_day`] — external-repo hosted
+    /// `workflow_job` lifecycles forwarding to `POST /enterprise/job-update`.
+    EnterpriseJob,
     /// Scheduler alarm passes — the wakes only a timer can cause, since
     /// a completion, a slice report and a request outcome dispatch
     /// inside their own request (stow#940): one age-gated wake per
@@ -176,6 +186,27 @@ pub enum EventKind {
     /// to the alarm, at most one per
     /// [`crate::api::STATUS_RECONCILE_MS`] while builds are live.
     AlarmPass,
+}
+
+impl EventKind {
+    /// Every traffic kind the launch model projects, in declaration order.
+    pub const ALL: &[Self] = &[
+        Self::CliBytePathFetch,
+        Self::Admission,
+        Self::EnqueueRedemption,
+        Self::HumanRequest,
+        Self::RequestStatusRead,
+        Self::StatsView,
+        Self::MissNode,
+        Self::AdminOperation,
+        Self::IndexPublish,
+        Self::HumanTask,
+        Self::Build,
+        Self::BuildCallback,
+        Self::HealthProbe,
+        Self::EnterpriseJob,
+        Self::AlarmPass,
+    ];
 }
 
 /// Alarm wakes a day the status reconcile can cause while the graph
@@ -231,6 +262,7 @@ impl LaunchModel {
             EventKind::AdminOperation => self.rates.admin_operations_per_day,
             EventKind::IndexPublish => self.rates.index_publishes_per_day,
             EventKind::HealthProbe => self.rates.health_probes_per_day,
+            EventKind::EnterpriseJob => self.rates.enterprise_jobs_per_day,
             EventKind::HumanTask => {
                 self.daily_events(EventKind::HumanRequest) * self.ratios.tasks_per_human_request
             }
@@ -321,6 +353,7 @@ mod tests {
                 admin_operations_per_day: 0.0,
                 index_publishes_per_day: 0.0,
                 health_probes_per_day: 0.0,
+                enterprise_jobs_per_day: 0.0,
             },
             ratios: LaunchRatios {
                 builds_per_miss: 0.0,
@@ -390,6 +423,16 @@ mod tests {
         assert!((model.monthly_events(EventKind::HealthProbe) - 43_200.0).abs() < 1e-9);
         model.scale.installs = 1;
         assert!((model.monthly_events(EventKind::HealthProbe) - 43_200.0).abs() < 1e-9);
+    }
+
+    /// Enterprise jobs are a flat org cadence, independent of install count.
+    #[test]
+    fn enterprise_jobs_are_a_flat_cadence() {
+        let mut model = model(14, 365, 30);
+        model.rates.enterprise_jobs_per_day = 500.0;
+        assert!((model.monthly_events(EventKind::EnterpriseJob) - 15_000.0).abs() < 1e-9);
+        model.scale.installs = 1;
+        assert!((model.monthly_events(EventKind::EnterpriseJob) - 15_000.0).abs() < 1e-9);
     }
 
     #[test]

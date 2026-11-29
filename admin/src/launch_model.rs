@@ -319,6 +319,14 @@ const TASKS_PER_HUMAN_REQUEST: f64 = 5.0;
 /// window measurement.
 const HEALTH_PROBES_PER_DAY: f64 = 24.0 * 60.0;
 
+/// External-repo GitHub-hosted `workflow_job` lifecycles per day.
+///
+/// Flat org cadence, not install-scaled (stow#1697, stow#1750): each job
+/// sends three `workflow_job` deliveries (`queued`, `in_progress`,
+/// `completed`), each forwarding to `POST /enterprise/job-update`
+/// (500 jobs/day = 15k jobs/mo = 45k DO requests/mo).
+const ENTERPRISE_JOBS_PER_DAY: f64 = 500.0;
+
 /// Run one `launch-model` subcommand.
 pub async fn run(args: LaunchModelArgs, output: Output) -> stow_types::error::Result<()> {
     match args.command {
@@ -592,6 +600,7 @@ pub fn derive_model(snapshot: &WindowSnapshot) -> stow_types::error::Result<Laun
             admin_operations_per_day: round4(per_day(admin_operations)),
             index_publishes_per_day: round4(per_day(index_publishes)),
             health_probes_per_day: HEALTH_PROBES_PER_DAY,
+            enterprise_jobs_per_day: ENTERPRISE_JOBS_PER_DAY,
         },
         ratios: LaunchRatios {
             // A redeemed ticket is exactly one queue row, so this ratio
@@ -645,6 +654,7 @@ fn render_model(model: &LaunchModel) -> String {
         ("build", EventKind::Build),
         ("build callback", EventKind::BuildCallback),
         ("health probe", EventKind::HealthProbe),
+        ("enterprise job", EventKind::EnterpriseJob),
         ("alarm pass", EventKind::AlarmPass),
     ] {
         table.push([
