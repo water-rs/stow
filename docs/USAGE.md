@@ -128,6 +128,7 @@ overrides it:
 [isolation]
 level = "strict"
 audit_files = 30
+audit_file_read_denials = false
 ```
 
 `protect` does not fetch ahead of the build: cargo runs online inside the
@@ -168,7 +169,12 @@ Every network destination and every denied access is recorded under
 `<local data dir>/stow/audit`: `network-audit.<date>.jsonl` files from the proxy and
 `denied-access.<date>.jsonl` with one JSON line per denial. `audit_files`
 (default 30) is the number of daily files kept of each. Denied accesses are
-recorded on macOS and Linux; Windows reports none.
+recorded on macOS and Linux; Windows reports none. On Linux, Landlock enforces
+all `ReadDenylist` file reads in the kernel; by default
+`denied-access.<date>.jsonl` records write, network, and directory-read denials
+without routing ordinary read-only file opens through seccomp. Setting
+`audit_file_read_denials = true` records regular-file read denials as well
+(ignored on macOS and Windows).
 
 `protect` is enforced on macOS and Linux through heel's credential and
 persistence denylists. On Linux it, like `strict` and `offline`, needs kernel

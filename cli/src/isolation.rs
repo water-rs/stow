@@ -113,6 +113,11 @@ pub struct IsolationConfig {
     /// How many daily audit files of each kind are kept before the oldest is
     /// removed.
     pub audit_files: usize,
+    /// On Linux, also intercept non-directory read-only opens so regular-file
+    /// read denials appear in `denied-access.<date>.jsonl`. Landlock enforces
+    /// all `ReadDenylist` file reads in the kernel either way; ignored on
+    /// macOS and Windows.
+    pub audit_file_read_denials: bool,
     /// Per-crate widening for `strict` and `offline`.
     #[serde(rename = "grant")]
     pub grants: Vec<CrateGrant>,
@@ -123,6 +128,7 @@ impl Default for IsolationConfig {
         Self {
             level: Level::default(),
             audit_files: 30,
+            audit_file_read_denials: false,
             grants: Vec::new(),
         }
     }
@@ -360,6 +366,18 @@ mod tests {
         }
         assert!(toml::from_str::<IsolationConfig>("level = \"paranoid\"").is_err());
         assert!(toml::from_str::<IsolationConfig>("unknown = 1").is_err());
+    }
+
+    #[test]
+    fn audit_file_read_denials_defaults_to_false_and_parses() {
+        assert!(!IsolationConfig::default().audit_file_read_denials);
+        let default_parsed: IsolationConfig = toml::from_str("").unwrap();
+        assert!(!default_parsed.audit_file_read_denials);
+        let enabled: IsolationConfig = toml::from_str("audit_file_read_denials = true").unwrap();
+        assert!(enabled.audit_file_read_denials);
+        let disabled: IsolationConfig = toml::from_str("audit_file_read_denials = false").unwrap();
+        assert!(!disabled.audit_file_read_denials);
+        assert!(toml::from_str::<IsolationConfig>("audit_file_read_denials = \"yes\"").is_err());
     }
 
     #[test]

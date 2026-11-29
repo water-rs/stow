@@ -25,7 +25,9 @@
 //!   crate is in the build.
 //!
 //! Every sandboxed build records its network destinations and the accesses
-//! the sandbox denied to the audit log. The network choice is carried in
+//! the sandbox denied to the audit log (on Linux, regular-file read denials
+//! are recorded only when `[isolation] audit_file_read_denials = true`, while
+//! Landlock still enforces them in the kernel). The network choice is carried in
 //! the sandbox's type — a `Sandbox<Audited<AllowAll>>` or a
 //! `Sandbox<DenyAll>` — rather than in a flag a caller could mis-set.
 //!
@@ -412,7 +414,10 @@ async fn confined_builder<N: NetworkPolicy>(
     // syscalls; using heel's subreaper runner keeps Landlock, Seccomp, the
     // broker, the proxy, and credential resets without requiring unprivileged
     // user namespaces on Linux hosts where AppArmor restricts them.
-    builder = builder.process_isolation(heel::ProcessIsolation::Subreaper);
+    builder = builder
+        .process_isolation(heel::ProcessIsolation::Subreaper)
+        .broker_sync_wake_up(false)
+        .audit_file_read_denials(request.isolation.config.audit_file_read_denials);
     let (env_names, grants): (Vec<String>, Vec<(PathBuf, Access, &'static str)>) = match request
         .confinement
     {
@@ -1832,6 +1837,53 @@ mod tests {
                 !grant.access().can_write(),
                 "persistent grant on {} is writable",
                 grant.path().display(),
+            );
+        }
+    }
+
+    #[test]
+    fn confined_builder_wires_broker_sync_wake_up_and_audit_file_read_denials() {
+        let workspace = tempfile::tempdir().expect("workspace dir");
+        let target_dir = workspace.path().join("target");
+        let run_dir = crate::daemon::RunDir::prepare(workspace.path().join("run"))
+            .expect("a prepared run directory");
+        let exe = std::env::current_exe().expect("current test executable");
+        let rustc = which::which("rustc").expect("rustc on PATH");
+        let args = Vec::new();
+        let source_roots = [workspace.path().to_path_buf()];
+
+        for audit_file_read_denials in [false, true] {
+            let isolation = Isolation {
+                level: crate::isolation::Level::Strict,
+                config: crate::isolation::IsolationConfig {
+                    audit_file_read_denials,
+                    ..crate::isolation::IsolationConfig::default()
+                },
+            };
+            let request = SandboxRequest {
+                confinement: Confinement::Strict,
+                isolation: &isolation,
+                lockfile_root: workspace.path(),
+                source_roots: &source_roots,
+                target_dir: &target_dir,
+                build_dir: None,
+                run_dir: &run_dir,
+                shims_dir: None,
+                runtime_executable: &exe,
+                rustc_executable: &rustc,
+                host_target: "x86_64-unknown-linux-gnu",
+                cargo_dir: workspace.path(),
+                cargo_args: &args,
+                ipc: None,
+            };
+            let config =
+                smol::block_on(confined_builder(SandboxConfigBuilder::default(), &request))
+                    .expect("confined builder")
+                    .build();
+            assert!(!config.data().broker_sync_wake_up());
+            assert_eq!(
+                config.data().audit_file_read_denials(),
+                audit_file_read_denials
             );
         }
     }

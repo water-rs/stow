@@ -82,7 +82,7 @@ Every `rustc` / `cc` wrapper invoked by plain `cargo` is a thin client of the pe
 - `offline`: `strict` with network cut off.
 - `off`: unconfined.
 
-When a crate's `build.rs` (e.g. `openssl-sys`, `pkg-config` consumers) fails under `strict` or `offline`, inspect `<local data dir>/stow/audit/denied-access.<date>.jsonl` and add a targeted grant in `config.toml` rather than disabling caching:
+When a crate's `build.rs` (e.g. `openssl-sys`, `pkg-config` consumers) fails under `strict` or `offline`, inspect `<local data dir>/stow/audit/denied-access.<date>.jsonl` (on Linux, set `[isolation] audit_file_read_denials = true` to record regular-file read denials as well) and add a targeted grant in `config.toml` rather than disabling caching:
 
 ```toml
 [[isolation.grant]]
