@@ -2241,6 +2241,7 @@ mod tests {
             let (mut collector, command) = super::CaptureCollector::channel();
             let mut sandbox = heel::Sandbox::with_config(
                 heel::SandboxConfigBuilder::default()
+                    .process_isolation(heel::ProcessIsolation::Subreaper)
                     .network(heel::AllowAll)
                     // heel takes the working directory resolved: the
                     // temp dir sits behind a link on macOS.

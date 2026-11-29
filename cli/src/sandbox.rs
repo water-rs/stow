@@ -302,6 +302,9 @@ async fn create_sandbox<N: NetworkPolicy>(
             heel::Error::UnsupportedSetting { .. } => {
                 "this platform cannot enforce a setting the level needs"
             }
+            heel::Error::UnprivilegedUsernsRestricted => {
+                "the host restricts unprivileged user namespaces"
+            }
             _ => "the sandbox could not be set up",
         };
         stow_types::stow_error!(
@@ -405,6 +408,11 @@ async fn confined_builder<N: NetworkPolicy>(
     mut builder: SandboxConfigBuilder<N, IpcUnconfigured>,
     request: &SandboxRequest<'_>,
 ) -> stow_types::error::Result<SandboxConfigBuilder<N, IpcUnconfigured>> {
+    // stow's isolation contract governs files, environment, network, and
+    // syscalls; using heel's subreaper runner keeps Landlock, Seccomp, the
+    // broker, the proxy, and credential resets without requiring unprivileged
+    // user namespaces on Linux hosts where AppArmor restricts them.
+    builder = builder.process_isolation(heel::ProcessIsolation::Subreaper);
     let (env_names, grants): (Vec<String>, Vec<(PathBuf, Access, &'static str)>) = match request
         .confinement
     {
