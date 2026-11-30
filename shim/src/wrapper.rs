@@ -664,8 +664,15 @@ pub fn resolve_build_script_real_exe(program: &Path) -> Option<PathBuf> {
 /// [`build_script_real_path`] and place a thin-client launcher pointing to
 /// `launcher_target` (the stow runtime binary) at `exe`.
 ///
+/// The launcher at `exe` must be a regular file with a fresh modification time
+/// rather than a symlink or hard link to `launcher_target`: Cargo checks
+/// `fs::metadata(exe).modified()` against every `[build-dependencies]` output,
+/// so inheriting `launcher_target`'s older installation mtime marks the build
+/// script and its entire downstream chain dirty on every incremental build.
+///
 /// Idempotent: if `exe` is already wrapped with `launcher_target` and its
-/// `.stow-real` sibling is present, does nothing.
+/// `.stow-real` sibling is present, stamps `exe`'s mtime to now and leaves the
+/// real binary untouched.
 ///
 /// # Errors
 ///
@@ -677,6 +684,7 @@ pub fn wrap_build_script_executable(
 ) -> stow_types::error::Result<()> {
     let real_path = build_script_real_path(exe);
     if is_already_wrapped(exe, &real_path, launcher_target)? {
+        stamp_mtime_now(exe)?;
         return Ok(());
     }
     fs::rename(exe, &real_path).wrap_err_with(|| {
@@ -686,7 +694,7 @@ pub fn wrap_build_script_executable(
             real_path.display()
         )
     })?;
-    if let Err(error) = place_build_script_launcher(exe, launcher_target) {
+    if let Err(error) = place_build_script_launcher(exe, &real_path, launcher_target) {
         // Restore the real binary so a placement failure never leaves Cargo
         // without its compiled build script.
         let _ = fs::rename(&real_path, exe);
@@ -721,13 +729,73 @@ fn remove_if_exists(path: &Path) -> stow_types::error::Result<()> {
     }
 }
 
+fn stamp_mtime_now(path: &Path) -> stow_types::error::Result<()> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .wrap_err_with(|| {
+            format!(
+                "open wrapped build script {} to stamp mtime",
+                path.display()
+            )
+        })?;
+    file.set_modified(std::time::SystemTime::now())
+        .wrap_err_with(|| format!("stamp mtime on wrapped build script {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn shell_quote_unix_path(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let raw = path.as_os_str().as_bytes();
+    let mut quoted = Vec::with_capacity(raw.len() + 2);
+    quoted.push(b'\'');
+    for &byte in raw {
+        if byte == b'\'' {
+            quoted.extend_from_slice(b"'\\''");
+        } else {
+            quoted.push(byte);
+        }
+    }
+    quoted.push(b'\'');
+    quoted
+}
+
+#[cfg(unix)]
+fn build_script_launcher_script(real_path: &Path, launcher_target: &Path) -> Vec<u8> {
+    let mut script = Vec::with_capacity(128);
+    script.extend_from_slice(b"#!/bin/sh\nexec ");
+    script.extend_from_slice(&shell_quote_unix_path(launcher_target));
+    script.extend_from_slice(b" build-script ");
+    script.extend_from_slice(&shell_quote_unix_path(real_path));
+    script.extend_from_slice(b" \"$@\"\n");
+    script
+}
+
 #[cfg(unix)]
 fn is_already_wrapped(
     exe: &Path,
     real_path: &Path,
     launcher_target: &Path,
 ) -> stow_types::error::Result<bool> {
-    Ok(real_path.is_file() && link_names(exe, launcher_target)? == Some(true))
+    if !real_path.is_file() {
+        return Ok(false);
+    }
+    let meta = match fs::symlink_metadata(exe) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .wrap_err_with(|| format!("stat build-script launcher {}", exe.display()));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let expected = build_script_launcher_script(real_path, launcher_target);
+    let current =
+        fs::read(exe).wrap_err_with(|| format!("read build-script launcher {}", exe.display()))?;
+    Ok(current == expected)
 }
 
 #[cfg(windows)]
@@ -739,6 +807,15 @@ fn is_already_wrapped(
     if !real_path.is_file() {
         return Ok(false);
     }
+    // Never treat a hard link to `launcher_target` as already wrapped: a hard
+    // link shares `launcher_target`'s older mtime and triggers Cargo rebuilds.
+    if let (Ok(dest_handle), Ok(src_handle)) = (
+        same_file::Handle::from_path(exe),
+        same_file::Handle::from_path(launcher_target),
+    ) && dest_handle == src_handle
+    {
+        return Ok(false);
+    }
     let mut source_bytes = None;
     Ok(same_contents(exe, launcher_target, &mut source_bytes)? == Some(true))
 }
@@ -746,30 +823,72 @@ fn is_already_wrapped(
 #[cfg(unix)]
 fn place_build_script_launcher(
     exe: &Path,
+    real_path: &Path,
     launcher_target: &Path,
 ) -> stow_types::error::Result<()> {
-    place_link(exe, launcher_target)
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let script = build_script_launcher_script(real_path, launcher_target);
+    let temp_path = staging_path(exe)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .wrap_err_with(|| {
+            format!(
+                "create temporary build-script launcher {}",
+                temp_path.display()
+            )
+        })?;
+    file.write_all(&script).wrap_err_with(|| {
+        format!(
+            "write temporary build-script launcher {}",
+            temp_path.display()
+        )
+    })?;
+    file.set_permissions(fs::Permissions::from_mode(0o755))
+        .wrap_err_with(|| {
+            format!(
+                "set executable mode on build-script launcher {}",
+                temp_path.display()
+            )
+        })?;
+    drop(file);
+    fs::rename(&temp_path, exe).map_err(|error| {
+        let _ = fs::remove_file(&temp_path);
+        stow_types::stow_error!(
+            "atomically install build-script launcher {}: {error}",
+            exe.display()
+        )
+    })?;
+    Ok(())
 }
 
 #[cfg(windows)]
 fn place_build_script_launcher(
     exe: &Path,
+    _real_path: &Path,
     launcher_target: &Path,
 ) -> stow_types::error::Result<()> {
-    let parent = exe.parent().ok_or_else(|| {
-        stow_types::stow_error!("build-script path {} has no parent", exe.display())
+    // Always stage a private copy (never a hard link) with a fresh mtime so
+    // Cargo's dependency-mtime check sees `exe` as freshly built.
+    let temp_path = staging_path(exe)?;
+    fs::copy(launcher_target, &temp_path).wrap_err_with(|| {
+        format!(
+            "copy build-script launcher {} to {}",
+            launcher_target.display(),
+            temp_path.display()
+        )
     })?;
-    let stem = exe
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .ok_or_else(|| {
-            stow_types::stow_error!(
-                "build-script path {} has invalid UTF-8 file stem",
-                exe.display()
-            )
-        })?;
-    let mut source_bytes = None;
-    let _ = place_executable(parent, stem, launcher_target, &mut source_bytes)?;
+    stamp_mtime_now(&temp_path)?;
+    fs::rename(&temp_path, exe).map_err(|error| {
+        let _ = fs::remove_file(&temp_path);
+        stow_types::stow_error!(
+            "atomically install build-script launcher {}: {error}",
+            exe.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -877,6 +996,14 @@ mod tests {
         std::fs::create_dir_all(&build_dir).expect("create build dir");
         let launcher = base.join(format!("stow-runtime{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&launcher, b"stow-runtime-bytes").expect("write launcher");
+        let ancient =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&launcher)
+            .expect("open launcher")
+            .set_modified(ancient)
+            .expect("backdate launcher mtime");
 
         let exe_name = format!(
             "build_script_build-deadbeef{}",
@@ -886,6 +1013,14 @@ mod tests {
         std::fs::write(&exe_path, b"real-bs-bytes").expect("write real bs");
 
         super::wrap_build_script_executable(&exe_path, &launcher).expect("wrap bs");
+        let wrapped_mtime = std::fs::metadata(&exe_path)
+            .expect("stat wrapped bs")
+            .modified()
+            .expect("wrapped bs mtime");
+        assert!(
+            wrapped_mtime > ancient,
+            "wrapped build script must carry a fresh mtime, not inherit the launcher's older mtime"
+        );
         let real_path = super::build_script_real_path(&exe_path);
         assert_eq!(
             std::fs::read(&real_path).expect("read real bs"),

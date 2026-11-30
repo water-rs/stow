@@ -206,6 +206,12 @@ mod linux {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
+            if session.is_some()
+                && (is_fuse_mount(&self.mountpoint) || is_stale_fuse_mount(&self.mountpoint))
+                && unmount_clean(&self.mountpoint).is_err()
+            {
+                let _ = lazy_unmount(&self.mountpoint);
+            }
             if let Some(session) = session {
                 drop(session);
             }
@@ -454,22 +460,30 @@ mod linux {
         Some(unsafe { stat.assume_init() }.f_type)
     }
 
-    fn lazy_unmount(mountpoint: &Path) -> io::Result<()> {
+    fn run_fusermount(mountpoint: &Path, flag: &str) -> io::Result<()> {
         let tool = find_fusermount().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "neither fusermount3 nor fusermount found",
             )
         })?;
-        let status = Command::new(tool).arg("-uz").arg(mountpoint).status()?;
+        let status = Command::new(tool).arg(flag).arg(mountpoint).status()?;
         if status.success() {
             Ok(())
         } else {
             Err(io::Error::other(format!(
-                "fusermount -uz {} exited with {status}",
+                "fusermount {flag} {} exited with {status}",
                 mountpoint.display()
             )))
         }
+    }
+
+    fn unmount_clean(mountpoint: &Path) -> io::Result<()> {
+        run_fusermount(mountpoint, "-u")
+    }
+
+    fn lazy_unmount(mountpoint: &Path) -> io::Result<()> {
+        run_fusermount(mountpoint, "-uz")
     }
 
     /// Try to materialize `source` at the not-yet-existing `staged` path as a
@@ -895,29 +909,42 @@ mod linux {
             rel_path: PathBuf,
             backing_ino: u64,
             kind: FileType,
+            nlink: u64,
+            fresh_create: bool,
             cow: Option<CowTarget>,
         ) -> INodeNo {
             if let Some(&prev_ino) = self.path_to_ino.get(&rel_path)
-                && self
-                    .entries
-                    .get(&prev_ino)
-                    .is_some_and(|entry| entry.backing_ino != backing_ino)
+                && (fresh_create
+                    || self.entries.get(&prev_ino).is_some_and(|entry| {
+                        entry.backing_ino != backing_ino || entry.kind != kind
+                    }))
             {
                 self.path_to_ino.remove(&rel_path);
                 self.detach_path_from_ino(prev_ino, &rel_path);
             }
-            if let Some(&ino) = self.backing_map.get(&backing_ino)
+            if !fresh_create
+                && let Some(&ino) = self.backing_map.get(&backing_ino)
                 && let Some(entry) = self.entries.get_mut(&ino)
             {
-                if !entry.paths.contains(&rel_path) {
-                    entry.paths.push(rel_path.clone());
+                let same_path = entry.paths.contains(&rel_path);
+                let valid_hard_link =
+                    kind != FileType::Directory && entry.kind == kind && nlink > 1;
+                if !entry.unlinked && entry.kind == kind && (same_path || valid_hard_link) {
+                    if !same_path {
+                        entry.paths.push(rel_path.clone());
+                    }
+                    self.path_to_ino.insert(rel_path, ino);
+                    entry.cow = cow;
+                    let prev = *entry.nlookup.get_mut();
+                    *entry.nlookup.get_mut() = prev.saturating_add(1);
+                    return ino;
                 }
-                self.path_to_ino.insert(rel_path, ino);
-                entry.kind = kind;
-                entry.cow = cow;
-                let prev = *entry.nlookup.get_mut();
-                *entry.nlookup.get_mut() = prev.saturating_add(1);
-                return ino;
+                // Backing inode was reused by the underlying filesystem (e.g. a
+                // concurrent `rmdir`/`unlink` freed `backing_ino` before
+                // acquiring `inodes.write()`, and `mkdir`/`create` immediately
+                // got the same inode number). Detach the stale binding so the
+                // new object gets a fresh FUSE inode with its own primary path.
+                self.backing_map.remove(&backing_ino);
             }
             let ino = INodeNo(self.next_id);
             self.next_id += 1;
@@ -992,15 +1019,23 @@ mod linux {
             if let Some(ino) = self.path_to_ino.remove(rel_path)
                 && let Some(entry) = self.entries.get_mut(&ino)
             {
+                let backing_ino = entry.backing_ino;
                 entry.paths = vec![unlinked_rel];
                 entry.unlinked = true;
+                if self.backing_map.get(&backing_ino) == Some(&ino) {
+                    self.backing_map.remove(&backing_ino);
+                }
             }
         }
 
-        fn unlink_path(&mut self, rel_path: &Path) {
-            if let Some(ino) = self.path_to_ino.remove(rel_path) {
-                self.detach_path_from_ino(ino, rel_path);
+        fn unlink_path_if_ino(&mut self, rel_path: &Path, expected_ino: Option<INodeNo>) {
+            let Some(expected) = expected_ino else {
+                return;
+            };
+            if self.path_to_ino.get(rel_path) == Some(&expected) {
+                self.path_to_ino.remove(rel_path);
             }
+            self.detach_path_from_ino(expected, rel_path);
         }
 
         fn rename_path(&mut self, old_rel: &Path, new_rel: &Path, exchange: bool) {
@@ -1669,31 +1704,54 @@ mod linux {
             rel_path: PathBuf,
             meta: &std::fs::Metadata,
             cow: Option<&CowTarget>,
+            fresh_create: bool,
         ) -> Result<FileAttr, Errno> {
             let kind = FileType::from_std(meta.file_type()).ok_or(Errno::EIO)?;
-            let hit = self
-                .inodes
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .lookup_hit(&rel_path, meta.ino(), kind, cow);
+            let hit = if fresh_create {
+                None
+            } else {
+                self.inodes
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lookup_hit(&rel_path, meta.ino(), kind, cow)
+            };
             let ino = hit.unwrap_or_else(|| {
                 self.inodes
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .upsert_lookup(rel_path, meta.ino(), kind, cow.cloned())
+                    .upsert_lookup(
+                        rel_path,
+                        meta.ino(),
+                        kind,
+                        meta.nlink(),
+                        fresh_create,
+                        cow.cloned(),
+                    )
             });
             Self::file_attr_for(ino, meta, cow)
         }
 
         fn stat_and_register(&self, rel_path: PathBuf) -> Result<FileAttr, Errno> {
+            self.stat_and_register_with(rel_path, false)
+        }
+
+        fn stat_and_register_created(&self, rel_path: PathBuf) -> Result<FileAttr, Errno> {
+            self.stat_and_register_with(rel_path, true)
+        }
+
+        fn stat_and_register_with(
+            &self,
+            rel_path: PathBuf,
+            fresh_create: bool,
+        ) -> Result<FileAttr, Errno> {
             let full = self.backing_full(&rel_path);
             let meta = std::fs::symlink_metadata(&full).map_err(|err| io_to_errno(&err))?;
-            let cow = if meta.is_file() && meta.len() == 0 {
+            let cow = if !fresh_create && meta.is_file() && meta.len() == 0 {
                 read_cow_xattr(&full).map_err(|err| io_to_errno(&err))?
             } else {
                 None
             };
-            self.register_meta(rel_path, &meta, cow.as_ref())
+            self.register_meta(rel_path, &meta, cow.as_ref(), fresh_create)
         }
 
         /// Copy a copy-on-write stub up into a private regular file in `build-dir-backing/`
@@ -2259,7 +2317,7 @@ mod linux {
                 reply.error(io_to_errno(&io::Error::last_os_error()));
                 return;
             }
-            match self.stat_and_register(rel) {
+            match self.stat_and_register_created(rel) {
                 Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
                 Err(err) => reply.error(err),
             }
@@ -2295,7 +2353,7 @@ mod linux {
                 &full,
                 std::fs::Permissions::from_mode((mode & !umask) & 0o7777),
             );
-            match self.stat_and_register(rel) {
+            match self.stat_and_register_created(rel) {
                 Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
                 Err(err) => reply.error(err),
             }
@@ -2314,13 +2372,18 @@ mod linux {
                 }
             };
             let full = self.backing_full(&rel);
-            let candidate = if self.no_open {
-                self.inodes
+            let (expected_ino, candidate) = {
+                let table = self
+                    .inodes
                     .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .unlinked_candidate(&rel, None)
-            } else {
-                None
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let expected = table.path_to_ino.get(&rel).copied();
+                let candidate = if self.no_open {
+                    table.unlinked_candidate(&rel, None)
+                } else {
+                    None
+                };
+                (expected, candidate)
             };
             if let Some(ino) = candidate {
                 let _guard = RenameGuard::enter(self);
@@ -2344,7 +2407,7 @@ mod linux {
             self.inodes
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unlink_path(&rel);
+                .unlink_path_if_ino(&rel, expected_ino);
             reply.ok();
         }
 
@@ -2361,6 +2424,13 @@ mod linux {
                 }
             };
             let full = self.backing_full(&rel);
+            let expected_ino = self
+                .inodes
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .path_to_ino
+                .get(&rel)
+                .copied();
             if let Err(err) = std::fs::remove_dir(&full) {
                 reply.error(io_to_errno(&err));
                 return;
@@ -2368,7 +2438,7 @@ mod linux {
             self.inodes
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unlink_path(&rel);
+                .unlink_path_if_ino(&rel, expected_ino);
             reply.ok();
         }
 
@@ -2397,7 +2467,7 @@ mod linux {
                 reply.error(io_to_errno(&err));
                 return;
             }
-            match self.stat_and_register(rel) {
+            match self.stat_and_register_created(rel) {
                 Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
                 Err(err) => reply.error(err),
             }
@@ -2669,7 +2739,7 @@ mod linux {
                     None
                 };
                 let needs_copy_up = wants_write && cow.is_some();
-                let attr = match self.register_meta(rel, &meta, cow.as_ref()) {
+                let attr = match self.register_meta(rel, &meta, cow.as_ref(), exclusive) {
                     Ok(attr) => attr,
                     Err(err) => {
                         reply.error(err);
@@ -3790,8 +3860,14 @@ mod linux {
             let mut table = InodeTable::new(1);
             let root = Path::new("/backing");
 
-            let ino1 =
-                table.upsert_lookup(PathBuf::from("a.tmp"), 500, FileType::RegularFile, None);
+            let ino1 = table.upsert_lookup(
+                PathBuf::from("a.tmp"),
+                500,
+                FileType::RegularFile,
+                1,
+                true,
+                None,
+            );
             assert_eq!(
                 table.resolve_backing_path(root, ino1),
                 Some(root.join("a.tmp"))
@@ -3799,10 +3875,16 @@ mod linux {
 
             // Unlinking `a.tmp` detaches backing inode 500 immediately so ext4
             // reusing inode 500 before `forget(ino1)` gets a brand-new FUSE inode.
-            table.unlink_path(Path::new("a.tmp"));
+            table.unlink_path_if_ino(Path::new("a.tmp"), Some(ino1));
             assert_eq!(table.resolve_backing_path(root, ino1), None);
-            let ino2 =
-                table.upsert_lookup(PathBuf::from("b.tmp"), 500, FileType::RegularFile, None);
+            let ino2 = table.upsert_lookup(
+                PathBuf::from("b.tmp"),
+                500,
+                FileType::RegularFile,
+                1,
+                true,
+                None,
+            );
             assert_ne!(ino1, ino2);
             assert_eq!(
                 table.resolve_backing_path(root, ino2),
@@ -3810,8 +3892,14 @@ mod linux {
             );
 
             // Self-rename and same-inode hardlink rename are POSIX no-ops.
-            let ino2_link =
-                table.upsert_lookup(PathBuf::from("b.link"), 500, FileType::RegularFile, None);
+            let ino2_link = table.upsert_lookup(
+                PathBuf::from("b.link"),
+                500,
+                FileType::RegularFile,
+                2,
+                false,
+                None,
+            );
             assert_eq!(ino2_link, ino2);
             table.rename_path(Path::new("b.tmp"), Path::new("b.tmp"), false);
             table.rename_path(Path::new("b.tmp"), Path::new("b.link"), false);
@@ -3819,10 +3907,22 @@ mod linux {
             assert_eq!(table.path_to_ino.get(Path::new("b.link")), Some(&ino2));
 
             // Directory rename updates descendants and `path_to_ino`.
-            let dir_ino =
-                table.upsert_lookup(PathBuf::from("dir1"), 600, FileType::Directory, None);
-            let child_ino =
-                table.upsert_lookup(PathBuf::from("dir1/f"), 601, FileType::RegularFile, None);
+            let dir_ino = table.upsert_lookup(
+                PathBuf::from("dir1"),
+                600,
+                FileType::Directory,
+                2,
+                true,
+                None,
+            );
+            let child_ino = table.upsert_lookup(
+                PathBuf::from("dir1/f"),
+                601,
+                FileType::RegularFile,
+                1,
+                true,
+                None,
+            );
             table.rename_path(Path::new("dir1"), Path::new("dir2"), false);
             assert_eq!(table.path_to_ino.get(Path::new("dir2")), Some(&dir_ino));
             assert_eq!(table.path_to_ino.get(Path::new("dir2/f")), Some(&child_ino));
@@ -3831,6 +3931,76 @@ mod linux {
                 Some(root.join("dir2/f"))
             );
             assert!(!table.path_to_ino.contains_key(Path::new("dir1/f")));
+        }
+
+        #[test]
+        fn inode_table_does_not_alias_reused_dir_or_same_path_create() {
+            let mut table = InodeTable::new(1);
+            let root = Path::new("/backing");
+
+            // Concurrent rmdir + mkdir reusing ext4 backing inode 700 before the
+            // rmdir thread acquires `inodes.write()`: mkdir must get a fresh
+            // FUSE inode whose primary path is the new dir, and the delayed
+            // rmdir detach must not disturb the new dir.
+            let old_tmp_dir = table.upsert_lookup(
+                PathBuf::from("deps/rustcOLD"),
+                700,
+                FileType::Directory,
+                2,
+                true,
+                None,
+            );
+            let new_tmp_dir = table.upsert_lookup(
+                PathBuf::from("deps/rustcNEW"),
+                700,
+                FileType::Directory,
+                2,
+                true,
+                None,
+            );
+            assert_ne!(old_tmp_dir, new_tmp_dir);
+            assert_eq!(
+                table.resolve_backing_path(root, new_tmp_dir),
+                Some(root.join("deps/rustcNEW"))
+            );
+            table.unlink_path_if_ino(Path::new("deps/rustcOLD"), Some(old_tmp_dir));
+            assert_eq!(
+                table.path_to_ino.get(Path::new("deps/rustcNEW")),
+                Some(&new_tmp_dir)
+            );
+            assert_eq!(
+                table.resolve_backing_path(root, new_tmp_dir),
+                Some(root.join("deps/rustcNEW"))
+            );
+
+            // Concurrent unlink + create at the exact same path: the delayed
+            // unlink for `old_file` must not wipe `new_file` from `path_to_ino`.
+            let old_file = table.upsert_lookup(
+                PathBuf::from("deps/lib.rmeta"),
+                800,
+                FileType::RegularFile,
+                1,
+                true,
+                None,
+            );
+            let new_file = table.upsert_lookup(
+                PathBuf::from("deps/lib.rmeta"),
+                800,
+                FileType::RegularFile,
+                1,
+                true,
+                None,
+            );
+            assert_ne!(old_file, new_file);
+            table.unlink_path_if_ino(Path::new("deps/lib.rmeta"), Some(old_file));
+            assert_eq!(
+                table.path_to_ino.get(Path::new("deps/lib.rmeta")),
+                Some(&new_file)
+            );
+            assert_eq!(
+                table.resolve_backing_path(root, new_file),
+                Some(root.join("deps/lib.rmeta"))
+            );
         }
     }
 }
