@@ -1511,4 +1511,123 @@ pub mod tests {
         ]);
         (manifest, files)
     }
+
+    /// stow#678 (direction 1): a new bundle omits `native_archive` on the wire
+    /// (keeping only `cargo_directives` when a build script emitted any) and
+    /// packs only compiler outputs, which released CLIs accept via
+    /// `#[serde(default)]`.
+    #[test]
+    fn new_bundle_omits_native_archive_and_keeps_build_script_directives() {
+        let (mut new_manifest, mut new_files) = bundle_parts(b"rmeta", b"rmeta");
+        new_manifest.config.native = Some(stow_types::artifact::NativeArtifacts {
+            static_libs: Vec::new(),
+            cargo_directives: vec!["cargo:rustc-cfg=has_feature".to_owned()],
+            dep_env_vars: BTreeMap::new(),
+            out_dir_files: Vec::new(),
+            original_out_dir: std::path::PathBuf::new(),
+        });
+        let new_config_bytes =
+            serde_json::to_vec(&new_manifest.config).expect("serialize new config");
+        let new_config_json: serde_json::Value =
+            serde_json::from_slice(&new_config_bytes).expect("parse new config");
+        assert!(
+            new_config_json.get("native_archive").is_none(),
+            "new bundle must omit native_archive on the wire"
+        );
+        let new_pack = new_files
+            .get(STOW_BUNDLE_PACK_PATH)
+            .expect("pack bytes")
+            .clone();
+        let new_oci_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": sha256_prefixed(&new_config_bytes),
+                "size": new_config_bytes.len(),
+            },
+            "layers": [{
+                "mediaType": STOW_PACK_MEDIA_TYPE,
+                "digest": sha256_prefixed(&new_pack),
+                "size": new_pack.len(),
+            }],
+        }))
+        .expect("serialize new OCI manifest");
+        new_manifest.oci_digest = sha256_prefixed(&new_oci_manifest);
+        new_files.insert(STOW_OCI_CONFIG_PATH.to_owned(), new_config_bytes);
+        new_files.insert(STOW_OCI_MANIFEST_PATH.to_owned(), new_oci_manifest);
+        let finalized_new =
+            finalize_bundle(Some(new_manifest), new_files).expect("finalize new bundle");
+        assert!(finalized_new.manifest.config.native_archive.is_none());
+        assert_eq!(
+            stow_types::upload_plan::BuildScriptInputs::of(
+                finalized_new.manifest.config.native.as_ref()
+            )
+            .cfgs,
+            vec!["has_feature".to_owned()]
+        );
+    }
+
+    /// stow#678 (direction 2): a legacy already-published bundle carrying
+    /// `native_archive` and its trailing tar member inside the pack still
+    /// verifies and unpacks on this CLI.
+    #[test]
+    fn legacy_bundle_with_native_archive_still_verifies_and_unpacks() {
+        let legacy_archive_bytes = b"legacy-native-tar";
+        let legacy_pack = stow_shim::pack(&[
+            ("libdemo-aabbccddeeff0011.rmeta", b"rmeta"),
+            ("stow-native-aabbccddeeff0011.tar", legacy_archive_bytes),
+        ])
+        .expect("pack legacy bundle");
+        let (mut legacy_manifest, mut legacy_files) = bundle_parts(b"rmeta", b"rmeta");
+        legacy_manifest.config.native = Some(stow_types::artifact::NativeArtifacts {
+            static_libs: vec![stow_types::artifact::NativeLib {
+                name: "libdemo.a".to_owned(),
+                bytes_sha256: "00".repeat(32),
+            }],
+            cargo_directives: vec!["cargo:rustc-link-lib=static=demo".to_owned()],
+            dep_env_vars: BTreeMap::new(),
+            out_dir_files: vec![stow_types::artifact::OutDirFile {
+                relative_path: "libdemo.a".to_owned(),
+                sha256: "00".repeat(32),
+            }],
+            original_out_dir: std::path::PathBuf::from("/ci/out"),
+        });
+        legacy_manifest.config.native_archive = Some(ArtifactBundleFile {
+            file_name: "stow-native-aabbccddeeff0011.tar".to_owned(),
+            media_type: stow_types::bundle::STOW_NATIVE_ARCHIVE_MEDIA_TYPE.to_owned(),
+            sha256: hex::encode(Sha256::digest(legacy_archive_bytes)),
+        });
+        let legacy_config_bytes =
+            serde_json::to_vec(&legacy_manifest.config).expect("serialize legacy config");
+        let legacy_oci_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": sha256_prefixed(&legacy_config_bytes),
+                "size": legacy_config_bytes.len(),
+            },
+            "layers": [{
+                "mediaType": STOW_PACK_MEDIA_TYPE,
+                "digest": sha256_prefixed(&legacy_pack),
+                "size": legacy_pack.len(),
+            }],
+        }))
+        .expect("serialize legacy OCI manifest");
+        legacy_manifest.oci_digest = sha256_prefixed(&legacy_oci_manifest);
+        legacy_files.insert(STOW_OCI_CONFIG_PATH.to_owned(), legacy_config_bytes);
+        legacy_files.insert(STOW_OCI_MANIFEST_PATH.to_owned(), legacy_oci_manifest);
+        legacy_files.insert(STOW_BUNDLE_PACK_PATH.to_owned(), legacy_pack);
+        let finalized_legacy =
+            finalize_bundle(Some(legacy_manifest), legacy_files).expect("finalize legacy bundle");
+        assert!(finalized_legacy.manifest.config.native_archive.is_some());
+        assert_eq!(
+            finalized_legacy
+                .files
+                .get("files/libdemo-aabbccddeeff0011.rmeta")
+                .map(Vec::as_slice),
+            Some(b"rmeta".as_slice())
+        );
+    }
 }

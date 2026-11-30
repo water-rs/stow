@@ -278,10 +278,9 @@ pub async fn scan_artifacts(
             .sort_by(|left, right| left.path.cmp(&right.path));
         let crate_name = artifact.crate_name.clone();
         let out_dir = artifact.build_script_out_dir.clone();
-        artifact.native = smol::unblock(move || {
-            stow_types::native_capture::capture_native_artifacts(&crate_name, out_dir.as_deref())
-        })
-        .await?;
+        artifact.native =
+            smol::unblock(move || capture_build_script_directives(&crate_name, out_dir.as_deref()))
+                .await?;
     }
     artifacts.sort_by(|left, right| {
         left.crate_name
@@ -301,6 +300,30 @@ pub async fn scan_artifacts(
         artifacts,
         consumed,
     })
+}
+
+/// Record only the build script's `cargo:` directives for semantic superset
+/// checks (`stow#1047`); `OUT_DIR` files are never captured or packed
+/// (`stow#678`).
+fn capture_build_script_directives(
+    crate_name: &str,
+    out_dir: Option<&Path>,
+) -> stow_types::error::Result<Option<NativeArtifacts>> {
+    let Some(out_dir) = out_dir else {
+        return Ok(None);
+    };
+    let cargo_directives =
+        stow_types::native_capture::read_build_script_directives(crate_name, out_dir)?;
+    if cargo_directives.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(NativeArtifacts {
+        static_libs: Vec::new(),
+        cargo_directives,
+        dep_env_vars: BTreeMap::new(),
+        out_dir_files: Vec::new(),
+        original_out_dir: PathBuf::new(),
+    }))
 }
 
 async fn plan_selected(

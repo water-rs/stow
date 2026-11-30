@@ -720,8 +720,9 @@ with no environment and no home directory, gets a deny-by-default filesystem
 with explicit grants only (the toolchain and the rustup/cargo homes, the
 registry sources read-only, the phase's target dir — executable, and
 deliberately outside the sandbox working dir, which never executes — and the
-capture dir for output snapshots), and every connection it attempts is
-proxied and audited into `network-audit.jsonl`. A `build.rs` or proc-macro
+capture dir for output snapshots), and outbound network access is denied
+in the kernel (`heel::DenyAll`, stow#999) so a build script that fetches
+over the network fails instead of publishing. A `build.rs` or proc-macro
 in there starts with an empty environment — the runner's
 `ACTIONS_RUNTIME_TOKEN` is not in it — cannot read the stow checkout, and
 cannot rewrite another crate's registry source.

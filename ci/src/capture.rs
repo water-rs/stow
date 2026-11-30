@@ -912,7 +912,6 @@ async fn materialize_original_output_aliases(
         capture_dir,
     )
     .await?;
-    touch_invoked_timestamp_alias(original_parsed, &identity.crate_name).await?;
     Ok(())
 }
 
@@ -1003,33 +1002,6 @@ pub async fn detect_rustc_toolchain(
         version,
         host_target,
     })
-}
-
-/// Touch cargo's `invoked.timestamp` for a served unit, in the fingerprint
-/// directory cargo's layout gives it. `package_name` is the stable
-/// identity's crate name — the PACKAGE name the registry source path
-/// carried — because cargo's shared layout names the fingerprint dir
-/// `<pkg>-<meta>` and a `[lib] name` rename means `parsed.crate_name`
-/// (the lib target name) is not it (stow#578).
-async fn touch_invoked_timestamp_alias(
-    parsed: &ParsedRustcArgs,
-    package_name: &str,
-) -> stow_types::error::Result<()> {
-    let Some(out_dir) = parsed.out_dir.as_ref() else {
-        return Ok(());
-    };
-    let fingerprint_dir = stow_types::cargo_layout::UnitDir::new(out_dir)
-        .map_err(|error| stow_types::stow_error!("touch the unit's invoked.timestamp: {error}"))?
-        .fingerprint_dir(package_name, &parsed.extra_filename);
-    let timestamp_path = fingerprint_dir.join("invoked.timestamp");
-    smol::unblock(move || {
-        std::fs::create_dir_all(&fingerprint_dir).wrap_err_with(|| {
-            format!("create cargo fingerprint dir {}", fingerprint_dir.display())
-        })?;
-        std::fs::write(&timestamp_path, [])
-            .wrap_err_with(|| format!("write {}", timestamp_path.display()))
-    })
-    .await
 }
 
 async fn record_materialized_output_identity(
@@ -2243,7 +2215,7 @@ mod tests {
                 heel::SandboxConfigBuilder::default()
                     .process_isolation(heel::ProcessIsolation::Subreaper)
                     .broker_sync_wake_up(false)
-                    .network(heel::AllowAll)
+                    .network(heel::DenyAll)
                     // heel takes the working directory resolved: the
                     // temp dir sits behind a link on macOS.
                     .working_dir(working.path().canonicalize().expect("resolve working dir"))
@@ -2585,64 +2557,6 @@ mod tests {
                 std::fs::read(&alias).expect("read alias"),
                 b"rustc-output-bytes",
                 "a rewrite of the source reached the materialized alias"
-            );
-        });
-    }
-
-    /// stow#578: cargo names the fingerprint dir after the package
-    /// (`<pkg>-<meta>`), so a `[lib] name` rename must not send the
-    /// timestamp under the lib name the invocation spells.
-    #[test]
-    fn the_timestamp_alias_uses_the_package_fingerprint_name() {
-        smol::block_on(async {
-            let tempdir = tempdir().expect("tempdir");
-            let out_dir = tempdir.path().join("debug/deps");
-            let parsed = parsed_lib("debug_unreachable", out_dir, "-0123456789abcdef");
-
-            super::touch_invoked_timestamp_alias(&parsed, "new_debug_unreachable")
-                .await
-                .expect("touch timestamp");
-
-            assert!(
-                tempdir
-                    .path()
-                    .join("debug/.fingerprint/new_debug_unreachable-0123456789abcdef/invoked.timestamp")
-                    .exists()
-            );
-        });
-    }
-
-    /// Cargo's build-unit layout keeps a unit's fingerprint beside its
-    /// `out` directory, named by the unit directory alone.
-    #[test]
-    fn the_timestamp_alias_follows_the_build_unit_layout() {
-        smol::block_on(async {
-            let tempdir = tempdir().expect("tempdir");
-            let unit = tempdir
-                .path()
-                .join("debug/build/new_debug_unreachable/0123456789abcdef");
-            let parsed = parsed_lib("debug_unreachable", unit.join("out"), "-0123456789abcdef");
-
-            super::touch_invoked_timestamp_alias(&parsed, "new_debug_unreachable")
-                .await
-                .expect("touch timestamp");
-
-            assert!(unit.join("fingerprint/invoked.timestamp").exists());
-        });
-    }
-
-    #[test]
-    fn a_served_unit_outside_cargos_layout_is_refused() {
-        smol::block_on(async {
-            let tempdir = tempdir().expect("tempdir");
-            let parsed = parsed_lib("demo", tempdir.path().join("out"), "-0123456789abcdef");
-
-            let error = super::touch_invoked_timestamp_alias(&parsed, "demo")
-                .await
-                .expect_err("no fingerprint directory to touch");
-            assert!(
-                error.to_string().contains("cargo's build-directory layout"),
-                "{error}"
             );
         });
     }

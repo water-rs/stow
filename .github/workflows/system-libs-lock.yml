@@ -19,7 +19,13 @@ name: system-libs lock
 # from ci/system-libs/snapshot instead and the result uploads as an
 # artifact — that artifact is how the first lock gets made — and a
 # tree carrying both files fails.
+# schedule resolves the same package lists at the current snapshot
+# instant and reports any newer package versions as a deduplicated issue
+# without touching the committed lock (stow#865).
 on:
+  schedule:
+    # Weekly Monday 08:00 UTC.
+    - cron: "0 8 * * 1"
   workflow_dispatch:
     inputs:
       snapshot:
@@ -34,18 +40,20 @@ on:
 permissions: {}
 
 concurrency:
-  group: system-libs-lock-${{ github.ref }}
+  group: system-libs-lock-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   generate:
+    if: github.event_name != 'schedule'
     name: Generate the system-libs lock
     runs-on: ubuntu-26.04
     permissions:
       contents: read
     # Index fetch for three suites x two architectures, then ~120 MB of
-    # debs from the snapshot; the checks and the write are seconds.
-    timeout-minutes: 20
+    # debs from snapshot.ubuntu.com (which periodically throttles); the
+    # checks and the write are seconds.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,3 +100,43 @@ jobs:
           path: ${{ runner.temp }}/lock.txt
           if-no-files-found: error
           retention-days: 30
+
+  check-stale:
+    if: github.event_name == 'schedule'
+    name: Check whether the system-libs lock is stale
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      issues: write
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the lock at the current snapshot
+        run: |
+          set -euo pipefail
+          snapshot="$(date -u +%Y%m%dT%H%M%SZ)"
+          echo "checking against snapshot instant: $snapshot"
+          ci/system-libs/lock.sh "$snapshot" "$RUNNER_TEMP/latest-lock.txt"
+      - name: Report a stale lock as a deduplicated issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/stale-report.md"
+          python3 ci/system-libs/check-stale.py ci/system-libs/lock.txt "$RUNNER_TEMP/latest-lock.txt" > "$report"
+          if [ ! -s "$report" ]; then
+            echo "system-libs lock is current"
+            exit 0
+          fi
+          title="system-libs lock is stale"
+          existing="$(gh issue list --state open --search "in:title \"$title\"" \
+            --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)"
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --body-file "$report"
+          else
+            gh issue create --title "$title" --body-file "$report"
+          fi

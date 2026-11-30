@@ -64,10 +64,14 @@ jobs:
     if: github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && !(github.event_name == 'workflow_call' && inputs.full)
     name: Affected scope
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       packages: ${{ steps.compute.outputs.packages }}
       package-args: ${{ steps.compute.outputs.package-args }}
       doc-package-args: ${{ steps.compute.outputs.doc-package-args }}
+      mock-verify-args: ${{ steps.compute.outputs.mock-verify-args }}
+      mock-verify-cli: ${{ steps.compute.outputs.mock-verify-cli }}
+      mock-compile: ${{ steps.compute.outputs.mock-compile }}
       workspace: ${{ steps.compute.outputs.workspace }}
       has-scope: ${{ steps.compute.outputs.has-scope }}
       wasm-edge: ${{ steps.compute.outputs.wasm-edge }}
@@ -126,6 +130,9 @@ jobs:
     if: "!failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.has-scope == 'true')"
     name: Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Bounded above the Windows full-workspace duration (~30m); per-test hangs
+    # are terminated earlier by .config/nextest.toml (stow#1458).
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -152,6 +159,13 @@ jobs:
           # under the PR ref and evicted the build-crate caches (#177).
           save-if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_call' || inputs.ref == '' || inputs.ref == github.sha) }}
       - run: cargo nextest run ${{ env.NO_DEBUGINFO }} ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.package-args }} --no-fail-fast
+      # Compile and run feature-gated tests that default features omit (stow#1504).
+      - name: Mock-verify tests
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-verify-cli == 'true'
+        run: cargo nextest run ${{ env.NO_DEBUGINFO }} -p stow-cli --features mock-verify -E 'binary(setup_fetches_slice) | test(=commands::tests::github_env_output_serializes_verify_mode_as_wire_string)' --no-fail-fast
+      - name: Mock-compile tests
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-compile == 'true'
+        run: cargo nextest run ${{ env.NO_DEBUGINFO }} -p stow-build --features mock-compile,mock-verify -E 'test(mock_compile::)' --no-fail-fast
       - if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.doc-package-args != ''
         run: cargo test ${{ env.NO_DEBUGINFO }} --doc ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.doc-package-args }}
 
@@ -160,6 +174,7 @@ jobs:
     if: "!failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.has-scope == 'true')"
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -188,6 +203,12 @@ jobs:
             cargo package --list --locked -p "$pkg" > /dev/null
           done
       - run: cargo clippy ${{ env.NO_DEBUGINFO }} ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.package-args }} --all-targets -- -D warnings
+      - name: Lint mock-verify targets
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-verify-args != ''
+        run: cargo clippy ${{ env.NO_DEBUGINFO }} ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true') && '-p stow-oci -p stow-cli' || needs.scope.outputs.mock-verify-args }} --features mock-verify --all-targets -- -D warnings
+      - name: Lint mock-compile targets
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-compile == 'true'
+        run: cargo clippy ${{ env.NO_DEBUGINFO }} -p stow-build --features mock-compile,mock-verify --all-targets -- -D warnings
       - if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.wasm-edge == 'true'
         run: cargo clippy ${{ env.NO_DEBUGINFO }} -p stow-edge --target wasm32-unknown-unknown -- -D warnings
 
@@ -200,6 +221,7 @@ jobs:
     if: "!failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || needs.scope.outputs.edge-idle == 'true')"
     name: Edge idle suite
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     # The profile release-gate builds the mock-e2e cache under, which
     # rust-cache folds into the key this job restores.
     env:
@@ -243,6 +265,7 @@ jobs:
     if: always()
     name: CI gate
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
