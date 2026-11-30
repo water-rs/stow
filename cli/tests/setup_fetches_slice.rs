@@ -550,6 +550,8 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
             format_version: ARTIFACT_INDEX_FORMAT_VERSION,
             target: TargetTriple::parse(&unit.target).expect("target"),
             rustc_version: WireRustcVersion::parse(&unit.rustc_version).expect("rustc version"),
+            rustc_full_version: None,
+            provisional: false,
             generated_at: "2026-10-28T00:00:00Z".to_owned(),
             generation: 1,
             row_count: 1,
@@ -840,6 +842,8 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
                 target: TargetTriple::parse(&oc_unit.target).expect("target"),
                 rustc_version: WireRustcVersion::parse(&oc_unit.rustc_version)
                     .expect("rustc version"),
+                rustc_full_version: None,
+                provisional: false,
                 generated_at: "2026-10-28T00:00:00Z".to_owned(),
                 generation: 2,
                 row_count: 1,

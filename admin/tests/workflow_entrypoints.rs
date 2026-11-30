@@ -281,14 +281,22 @@ fn cron_without_a_run_today_dispatches_admin_once() {
         CHANNEL_FIXTURE_DAY
     );
     let curl = scn.calls_of("curl");
-    assert_eq!(curl.len(), 1, "{curl:?}");
+    assert_eq!(curl.len(), 2, "{curl:?}");
     assert!(
         curl[0]
             .argv
             .iter()
-            .any(|a| a.contains("channel-rust-stable.toml")),
+            .any(|a| a.contains("static.rust-lang.org/dist/channel-rust-stable.toml")),
         "{:?}",
         curl[0]
+    );
+    assert!(
+        curl[1]
+            .argv
+            .iter()
+            .any(|a| a.contains("dev-static.rust-lang.org/dist/channel-rust-stable.toml")),
+        "{:?}",
+        curl[1]
     );
 
     // Exactly one dispatch: preheat-admin.yml with the same rustc and
@@ -407,6 +415,55 @@ fn cron_failed_dispatch_fails_the_run() {
     );
     assert_eq!(runner.status(), Status::Failed);
     assert_eq!(scn.calls_of("gh").len(), 2);
+}
+
+#[test]
+fn cron_with_newer_prerelease_dispatches_prerelease_admin() {
+    let wf = preheat_cron();
+    let scn = Scenario::new();
+    let dev_toml = scn.workdir().join("dev-channel-rust-stable.toml");
+    std::fs::write(
+        &dev_toml,
+        "[pkg.rustc]\nversion = \"1.99.0 (a1b2c3d4e 2026-08-17)\"\n",
+    )
+    .expect("write dev channel toml");
+    let mut runner = support::Runner::new(
+        &scn,
+        actions_ctx(),
+        base_env(&[
+            ("STUB_GH_RUNS", NO_RUN_TODAY),
+            ("STUB_DEV_CHANNEL_TOML", dev_toml.to_str().expect("utf8")),
+        ]),
+    );
+    runner.run_job(&wf, "preheat");
+
+    assert_eq!(runner.status(), Status::Ok, "{:?}", runner.outcomes);
+    assert_eq!(step_output(&runner.ctx, "prerelease", "version"), "1.99.0");
+    assert_eq!(
+        step_output(&runner.ctx, "prerelease", "full_version"),
+        "rustc 1.99.0 (a1b2c3d4e 2026-08-17)"
+    );
+    let gh = scn.calls_of("gh");
+    assert_eq!(gh.len(), 3, "{gh:?}");
+    let pre = gh_dispatch(&gh[2]);
+    assert_eq!(pre.workflow, "preheat-admin.yml");
+    assert_eq!(pre.reference, RUN_TAG);
+    assert_eq!(
+        pre.inputs,
+        BTreeMap::from([
+            (
+                "dist_server".to_owned(),
+                "https://dev-static.rust-lang.org".to_owned()
+            ),
+            (
+                "expected_rustc_full_version".to_owned(),
+                "rustc 1.99.0 (a1b2c3d4e 2026-08-17)".to_owned()
+            ),
+            ("prerelease".to_owned(), "true".to_owned()),
+            ("projects".to_owned(), "true".to_owned()),
+            ("rustc_version".to_owned(), "1.99.0".to_owned()),
+        ])
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +615,89 @@ fn admin_all_nine_targets_every_lane() {
     assert_eq!(
         flag_value(&submits[0], "--rustc-version").as_deref(),
         Some("1.98.1")
+    );
+}
+
+#[test]
+fn admin_prerelease_exports_dev_static_and_pins_commit() {
+    let scn = Scenario::new();
+    let dev_toml = scn.workdir().join("dev-channel-rust-stable.toml");
+    std::fs::write(
+        &dev_toml,
+        "[pkg.rustc]\nversion = \"1.99.0 (a1b2c3d4e 2026-08-17)\"\n",
+    )
+    .expect("write dev channel toml");
+    let ctx = admin_ctx(
+        "1.99.0",
+        &[
+            ("prerelease", Val::Bool(true)),
+            (
+                "dist_server",
+                Val::Str("https://dev-static.rust-lang.org".to_owned()),
+            ),
+            (
+                "expected_rustc_full_version",
+                Val::Str("rustc 1.99.0 (a1b2c3d4e 2026-08-17)".to_owned()),
+            ),
+        ],
+    );
+    let env = base_env(&[
+        ("STUB_DEV_CHANNEL_TOML", dev_toml.to_str().expect("utf8")),
+        ("STUB_RUSTC_VERSION", "rustc 1.99.0 (a1b2c3d4e 2026-08-17)"),
+    ]);
+    let runner = admin_runner(&scn, ctx, env);
+    assert_eq!(runner.status(), Status::Ok, "{:?}", runner.outcomes);
+    let admin_calls = scn.calls_of("stow-admin");
+    assert!(!admin_calls.is_empty());
+    assert_eq!(
+        admin_calls[0]
+            .env
+            .get("RUSTUP_DIST_SERVER")
+            .map(String::as_str),
+        Some("https://dev-static.rust-lang.org")
+    );
+    assert_eq!(
+        admin_calls[0]
+            .env
+            .get("STOW_EXPECTED_RUSTC_FULL_VERSION")
+            .map(String::as_str),
+        Some("rustc 1.99.0 (a1b2c3d4e 2026-08-17)")
+    );
+}
+
+#[test]
+fn admin_prerelease_refuses_non_newer_version_or_bad_dist_server() {
+    let scn = Scenario::new();
+    let ctx = admin_ctx(
+        "1.98.1",
+        &[
+            ("prerelease", Val::Bool(true)),
+            (
+                "dist_server",
+                Val::Str("https://dev-static.rust-lang.org".to_owned()),
+            ),
+        ],
+    );
+    let runner = admin_runner(&scn, ctx, base_env(&[]));
+    assert_eq!(
+        runner.status(),
+        Status::Failed,
+        "pre-release version equal to live stable must be rejected"
+    );
+
+    let scn2 = Scenario::new();
+    let ctx2 = admin_ctx(
+        "1.99.0",
+        &[
+            ("prerelease", Val::Bool(true)),
+            ("dist_server", Val::Str("https://evil.example".to_owned())),
+        ],
+    );
+    let runner2 = admin_runner(&scn2, ctx2, base_env(&[]));
+    assert_eq!(
+        runner2.status(),
+        Status::Failed,
+        "non-dev-static dist_server must be rejected"
     );
 }
 
@@ -1087,16 +1227,7 @@ fn build_crate_declarations() {
             .as_deref(),
         Some("{}")
     );
-    // A call names the rustc of exactly one of the operator runs; a task
-    // call leaves both empty.
-    assert!(at(&wf, "on.workflow_dispatch.inputs.resign_rustc").is_none());
-    assert!(at(&wf, "on.workflow_dispatch.inputs.resign_concurrency").is_none());
-    for input in [
-        "repack_rustc",
-        "repack_concurrency",
-        "resign_rustc",
-        "resign_concurrency",
-    ] {
+    for input in ["repack_rustc", "repack_concurrency"] {
         assert_eq!(
             at(&wf, &format!("on.workflow_call.inputs.{input}.required"))
                 .map(scalar)
@@ -1105,15 +1236,12 @@ fn build_crate_declarations() {
             "{input}"
         );
     }
-    for input in ["repack_rustc", "resign_rustc"] {
-        assert_eq!(
-            at(&wf, &format!("on.workflow_call.inputs.{input}.default"))
-                .map(scalar)
-                .as_deref(),
-            Some(""),
-            "{input}"
-        );
-    }
+    assert_eq!(
+        at(&wf, "on.workflow_call.inputs.repack_rustc.default")
+            .map(scalar)
+            .as_deref(),
+        Some("")
+    );
 }
 
 /// `build-crate.yml`'s per-task `run-name`, concurrency group and the
@@ -1134,7 +1262,7 @@ fn build_crate_run_name_concurrency_and_jobs() {
     assert_eq!(
         at(&wf, "concurrency.group").map(scalar).as_deref(),
         Some(
-            "${{ inputs.repack_rustc != '' && format('repack-call-{0}', inputs.repack_rustc) || inputs.resign_rustc != '' && format('resign-call-{0}', inputs.resign_rustc) || format('build-crate-{0}', fromJSON(inputs.task).task_id) }}"
+            "${{ inputs.repack_rustc != '' && format('repack-call-{0}', inputs.repack_rustc) || format('build-crate-{0}', fromJSON(inputs.task).task_id) }}"
         )
     );
     assert_eq!(
@@ -1190,9 +1318,7 @@ fn build_crate_run_name_concurrency_and_jobs() {
     );
     assert_eq!(
         at(&wf, "jobs.publish.if").map(scalar).as_deref(),
-        Some(
-            "always() && inputs.repack_rustc == '' && inputs.resign_rustc == '' && needs.build.result == 'success'"
-        )
+        Some("always() && inputs.repack_rustc == '' && needs.build.result == 'success'")
     );
 }
 
@@ -1223,7 +1349,7 @@ fn build_crate_verifies_only_a_candidate_failure() {
     assert_eq!(
         at(&wf, "jobs.verify-failure.if").map(scalar).as_deref(),
         Some(
-            "always() && inputs.repack_rustc == '' && inputs.resign_rustc == '' && needs.build.result == 'failure' && needs.build.outputs.failure-candidate != ''"
+            "always() && inputs.repack_rustc == '' && needs.build.result == 'failure' && needs.build.outputs.failure-candidate != ''"
         )
     );
 }
@@ -1303,62 +1429,6 @@ fn build_crate_repack_job() {
             "repack job permission {permission}"
         );
     }
-}
-
-/// `resign.yml` is the only entry to the re-sign job, as `repack.yml` is to
-/// the repack job: dispatched on a release tag with the rustc, it calls
-/// `build-crate.yml`'s `resign` job, titles itself `<rustc>-resign`, and
-/// serializes per rustc.
-#[test]
-fn resign_workflow_calls_the_trusted_builder() {
-    let wf = load_workflow("resign.yml");
-    assert_eq!(at(&wf, "name").map(scalar).as_deref(), Some("resign"));
-    let triggers: Vec<String> = field(&wf, "on")
-        .and_then(serde_yml::Value::as_mapping)
-        .expect("on mapping")
-        .keys()
-        .map(scalar)
-        .collect();
-    assert_eq!(triggers, ["workflow_dispatch"]);
-    assert_eq!(
-        at(&wf, "run-name").map(scalar).as_deref(),
-        Some("${{ format('{0}-resign', inputs.rustc) }}")
-    );
-    assert_eq!(
-        at(&wf, "concurrency.group").map(scalar).as_deref(),
-        Some("${{ format('resign-{0}', inputs.rustc) }}")
-    );
-    assert_eq!(
-        at(&wf, "jobs.resign.uses").map(scalar).as_deref(),
-        Some("./.github/workflows/build-crate.yml")
-    );
-    assert_eq!(
-        at(&wf, "jobs.resign.if").map(scalar).as_deref(),
-        Some("startsWith(github.ref, 'refs/tags/v')")
-    );
-    let build = load_workflow("build-crate.yml");
-    for permission in ["contents", "packages", "id-token"] {
-        assert_eq!(
-            at(&wf, &format!("jobs.resign.permissions.{permission}")).map(scalar),
-            at(&build, &format!("jobs.resign.permissions.{permission}")).map(scalar),
-            "resign permission {permission}"
-        );
-    }
-    for (input, source) in [
-        ("resign_rustc", "rustc"),
-        ("resign_concurrency", "concurrency"),
-    ] {
-        assert_eq!(
-            at(&wf, &format!("jobs.resign.with.{input}"))
-                .map(scalar)
-                .as_deref(),
-            Some(format!("${{{{ inputs.{source} }}}}").as_str())
-        );
-    }
-    assert_eq!(
-        at(&build, "jobs.resign.if").map(scalar).as_deref(),
-        Some("inputs.resign_rustc != ''")
-    );
 }
 
 /// The five entrypoints' every job runs on a Linux runner — the

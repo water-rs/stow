@@ -6,9 +6,9 @@ use oci_client::manifest::{OciImageManifest, OciManifest};
 use stow_types::bundle::sigstore_signature_tag;
 use stow_types::identity::WireRustcVersion;
 use stow_types::index::{
-    STOW_FOLDED_CONFIG_MEDIA_TYPE, STOW_FOLDED_MEDIA_TYPE, STOW_INDEX_CONFIG_MEDIA_TYPE,
-    STOW_INDEX_CONTENT_SHA256_ANNOTATION, STOW_INDEX_MEDIA_TYPE, STOW_INDEX_PREVIOUS_ANNOTATION,
-    folded_tag, index_tag,
+    IndexChannel, STOW_FOLDED_CONFIG_MEDIA_TYPE, STOW_FOLDED_MEDIA_TYPE,
+    STOW_INDEX_CONFIG_MEDIA_TYPE, STOW_INDEX_CONTENT_SHA256_ANNOTATION, STOW_INDEX_MEDIA_TYPE,
+    STOW_INDEX_PREVIOUS_ANNOTATION, index_tag,
 };
 use stow_types::registry::{cache_repository, sha256_digest};
 
@@ -191,14 +191,9 @@ pub async fn pull_published_index(
 }
 
 /// Push `index_bytes` as the single-layer index artifact under the slice's
-/// tag and sign it keyless.
+/// live tag and sign it keyless.
 ///
-/// The manifest carries `dev.stow.index.content-sha256` so a later publish
-/// of byte-identical content — a re-export of unchanged rows — skips the
-/// push, and `dev.stow.index.previous` naming the manifest it replaces
-/// on the tag, when the tag existed. The signature is skipped only when its `.sig` tag is actually
-/// there: a slice whose signature never landed (or landed in a layout the
-/// CLI does not read) is signed again in place.
+/// See [`publish_index_in`] for channel selection (live vs provisional).
 ///
 /// # Errors
 ///
@@ -211,9 +206,44 @@ pub async fn publish_index(
     rustc_version: &WireRustcVersion,
     content_sha256: &str,
 ) -> stow_types::error::Result<IndexPublishOutcome> {
+    publish_index_in(
+        publisher,
+        index_bytes,
+        target,
+        rustc_version,
+        content_sha256,
+        IndexChannel::Live,
+    )
+    .await
+}
+
+/// Push `index_bytes` as the single-layer index artifact under `channel`'s
+/// tag (`index.<target>.<rustc>` for live or
+/// `provisional-index.<target>.<rustc>` for provisional, stow#282) and sign
+/// it keyless.
+///
+/// The manifest carries `dev.stow.index.content-sha256` so a later publish
+/// of byte-identical content — a re-export of unchanged rows — skips the
+/// push, and `dev.stow.index.previous` naming the manifest it replaces
+/// on the tag, when the tag existed. The signature is skipped only when its `.sig` tag is actually
+/// there: a slice whose signature never landed (or landed in a layout the
+/// CLI does not read) is signed again in place.
+///
+/// # Errors
+///
+/// Returns an error when the manifest pull/push, the blob uploads, or the
+/// signature fails.
+pub async fn publish_index_in(
+    publisher: &Publisher,
+    index_bytes: &[u8],
+    target: &str,
+    rustc_version: &WireRustcVersion,
+    content_sha256: &str,
+    channel: IndexChannel,
+) -> stow_types::error::Result<IndexPublishOutcome> {
     let repository = cache_repository(rustc_version);
     let session = publisher.session(&repository)?;
-    let reference = repository.reference(&index_tag(target, rustc_version.as_str()));
+    let reference = repository.reference(&channel.index_tag(target, rustc_version.as_str()));
     let parsed_reference: Reference = reference
         .parse()
         .map_err(|error| stow_types::stow_error!("parse index reference {reference}: {error}"))?;
@@ -312,7 +342,23 @@ pub async fn pull_index(
     target: &str,
     rustc_version: &str,
 ) -> stow_types::error::Result<Option<PulledIndex>> {
-    pull_index_as(session, target, rustc_version, Presence::Unknown).await
+    pull_index_in(session, target, rustc_version, IndexChannel::Live).await
+}
+
+/// Pull the published index slice in `channel` (`index.*` for live or
+/// `provisional-index.*` for provisional, stow#282): `None` when the tag
+/// does not exist.
+///
+/// # Errors
+///
+/// Same as [`pull_index`].
+pub async fn pull_index_in(
+    session: &RegistrySession,
+    target: &str,
+    rustc_version: &str,
+    channel: IndexChannel,
+) -> stow_types::error::Result<Option<PulledIndex>> {
+    pull_index_as(session, target, rustc_version, channel, Presence::Unknown).await
 }
 
 /// [`pull_index`] for a slice a published `folded` sibling vouches for: a
@@ -327,16 +373,31 @@ pub async fn pull_listed_index(
     target: &str,
     rustc_version: &str,
 ) -> stow_types::error::Result<Option<PulledIndex>> {
-    pull_index_as(session, target, rustc_version, Presence::Listed).await
+    pull_listed_index_in(session, target, rustc_version, IndexChannel::Live).await
+}
+
+/// [`pull_index_in`] for a slice a published folded sibling vouches for.
+///
+/// # Errors
+///
+/// Same as [`pull_index`].
+pub async fn pull_listed_index_in(
+    session: &RegistrySession,
+    target: &str,
+    rustc_version: &str,
+    channel: IndexChannel,
+) -> stow_types::error::Result<Option<PulledIndex>> {
+    pull_index_as(session, target, rustc_version, channel, Presence::Listed).await
 }
 
 async fn pull_index_as(
     session: &RegistrySession,
     target: &str,
     rustc_version: &str,
+    channel: IndexChannel,
     presence: Presence,
 ) -> stow_types::error::Result<Option<PulledIndex>> {
-    let tag = index_tag(target, rustc_version);
+    let tag = channel.index_tag(target, rustc_version);
     let reference = session.reference(&tag)?;
     pull_index_reference(session, &reference, presence).await
 }
@@ -421,7 +482,22 @@ pub async fn pull_folded(
     target: &str,
     rustc_version: &str,
 ) -> stow_types::error::Result<Option<PulledFolded>> {
-    pull_folded_as(session, target, rustc_version, Presence::Unknown).await
+    pull_folded_in(session, target, rustc_version, IndexChannel::Live).await
+}
+
+/// Pull the published folded set in `channel` (`folded.*` or
+/// `provisional-folded.*`, stow#282): `None` when the tag does not exist.
+///
+/// # Errors
+///
+/// Same as [`pull_folded`].
+pub async fn pull_folded_in(
+    session: &RegistrySession,
+    target: &str,
+    rustc_version: &str,
+    channel: IndexChannel,
+) -> stow_types::error::Result<Option<PulledFolded>> {
+    pull_folded_as(session, target, rustc_version, channel, Presence::Unknown).await
 }
 
 /// [`pull_folded`] for a tag taken from the registry's tag listing: a
@@ -436,16 +512,31 @@ pub async fn pull_listed_folded(
     target: &str,
     rustc_version: &str,
 ) -> stow_types::error::Result<Option<PulledFolded>> {
-    pull_folded_as(session, target, rustc_version, Presence::Listed).await
+    pull_listed_folded_in(session, target, rustc_version, IndexChannel::Live).await
+}
+
+/// [`pull_folded_in`] for a tag taken from the registry's tag listing.
+///
+/// # Errors
+///
+/// Same as [`pull_folded`].
+pub async fn pull_listed_folded_in(
+    session: &RegistrySession,
+    target: &str,
+    rustc_version: &str,
+    channel: IndexChannel,
+) -> stow_types::error::Result<Option<PulledFolded>> {
+    pull_folded_as(session, target, rustc_version, channel, Presence::Listed).await
 }
 
 async fn pull_folded_as(
     session: &RegistrySession,
     target: &str,
     rustc_version: &str,
+    channel: IndexChannel,
     presence: Presence,
 ) -> stow_types::error::Result<Option<PulledFolded>> {
-    let tag = folded_tag(target, rustc_version);
+    let tag = channel.folded_tag(target, rustc_version);
     let reference = session.reference(&tag)?;
     let (bytes, manifest_digest) = match session.pull_manifest_as(&reference, presence).await {
         Ok(pulled) => pulled,
@@ -479,10 +570,7 @@ async fn pull_folded_as(
 
 /// Push and sign the `folded.<target>.<rustc>` companion artifact.
 ///
-/// `index publish` performs it under the index workflow's identity. The
-/// content is deterministic (the sorted tag list), so the published
-/// manifest digest itself is the change check: a matching digest means
-/// neither a push nor a signature is owed.
+/// See [`publish_folded_in`] for channel selection (live vs provisional).
 ///
 /// # Errors
 ///
@@ -493,9 +581,37 @@ pub async fn publish_folded(
     target: &str,
     rustc_version: &WireRustcVersion,
 ) -> stow_types::error::Result<IndexPublishOutcome> {
+    publish_folded_in(
+        publisher,
+        folded_bytes,
+        target,
+        rustc_version,
+        IndexChannel::Live,
+    )
+    .await
+}
+
+/// Push and sign the folded companion artifact in `channel` (`folded.*` or
+/// `provisional-folded.*`, stow#282).
+///
+/// `index publish` performs it under the index workflow's identity. The
+/// content is deterministic (the sorted tag list), so the published
+/// manifest digest itself is the change check: a matching digest means
+/// neither a push nor a signature is owed.
+///
+/// # Errors
+///
+/// Same as [`publish_index`].
+pub async fn publish_folded_in(
+    publisher: &Publisher,
+    folded_bytes: &[u8],
+    target: &str,
+    rustc_version: &WireRustcVersion,
+    channel: IndexChannel,
+) -> stow_types::error::Result<IndexPublishOutcome> {
     let repository = cache_repository(rustc_version);
     let session = publisher.session(&repository)?;
-    let reference = repository.reference(&folded_tag(target, rustc_version.as_str()));
+    let reference = repository.reference(&channel.folded_tag(target, rustc_version.as_str()));
     let parsed_reference: Reference = reference
         .parse()
         .map_err(|error| stow_types::stow_error!("parse folded reference {reference}: {error}"))?;

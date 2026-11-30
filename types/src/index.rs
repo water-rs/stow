@@ -168,6 +168,17 @@ pub struct ArtifactIndexHeader {
     pub target: TargetTriple,
     /// The slice's stable rustc version (e.g. `"1.91.1"`).
     pub rustc_version: WireRustcVersion,
+    /// Full `rustc --version` string (including commit hash and date) of the
+    /// compiler that built the slice's rows, when recorded (stow#282).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustc_full_version: Option<String>,
+    /// Whether this slice is provisional — built against a pre-release
+    /// toolchain from `dev-static.rust-lang.org` and isolated under
+    /// `provisional-index.*` until promoted against a matching shipped
+    /// `static.rust-lang.org` release (stow#282). Consumer CLI readers refuse
+    /// any provisional slice unconditionally.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
     /// RFC 3339 UTC timestamp of the export. Informational only — it
     /// makes every export's bytes unique, so publish-side change
     /// detection digests the rows, never the blob.
@@ -179,6 +190,18 @@ pub struct ArtifactIndexHeader {
     pub generation: i64,
     /// Number of rows the body carries; [`decode`] rejects a mismatch.
     pub row_count: u64,
+}
+
+impl ArtifactIndexHeader {
+    /// Whether this header targets the live or provisional tag namespace.
+    #[must_use]
+    pub const fn channel(&self) -> IndexChannel {
+        if self.provisional {
+            IndexChannel::Provisional
+        } else {
+            IndexChannel::Live
+        }
+    }
 }
 
 /// One servable artifact row of the slice — everything a client needs to
@@ -290,6 +313,82 @@ impl ArtifactIndex {
     }
 }
 
+/// Which tag namespace an index/folded pair belongs to (stow#282).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum IndexChannel {
+    /// Live slices served to consumers under `index.<target>.<rustc>` and
+    /// `folded.<target>.<rustc>`.
+    #[default]
+    Live,
+    /// Pre-release provisional slices isolated from consumers under
+    /// `provisional-index.<target>.<rustc>` and
+    /// `provisional-folded.<target>.<rustc>` until promoted against a matching
+    /// shipped release.
+    Provisional,
+}
+
+impl IndexChannel {
+    /// Whether this channel is provisional.
+    #[must_use]
+    pub const fn is_provisional(self) -> bool {
+        matches!(self, Self::Provisional)
+    }
+
+    /// The index OCI tag for `(target, rustc_version)` in this channel.
+    #[must_use]
+    pub fn index_tag(self, target: &str, rustc_version: &str) -> String {
+        match self {
+            Self::Live => index_tag(target, rustc_version),
+            Self::Provisional => provisional_index_tag(target, rustc_version),
+        }
+    }
+
+    /// The folded-set OCI tag for `(target, rustc_version)` in this channel.
+    #[must_use]
+    pub fn folded_tag(self, target: &str, rustc_version: &str) -> String {
+        match self {
+            Self::Live => folded_tag(target, rustc_version),
+            Self::Provisional => provisional_folded_tag(target, rustc_version),
+        }
+    }
+
+    /// Split an index tag belonging to this channel into `(target, rustc)`.
+    #[must_use]
+    pub fn index_tag_parts(self, tag: &str) -> Option<(&str, &str)> {
+        match self {
+            Self::Live => tag.strip_prefix("index.")?.split_once('.'),
+            Self::Provisional => provisional_index_tag_parts(tag),
+        }
+    }
+
+    /// Split a folded tag belonging to this channel into `(target, rustc)`.
+    #[must_use]
+    pub fn folded_tag_parts(self, tag: &str) -> Option<(&str, &str)> {
+        match self {
+            Self::Live => folded_tag_parts(tag),
+            Self::Provisional => provisional_folded_tag_parts(tag),
+        }
+    }
+
+    /// The tag prefix for folded artifacts in this channel.
+    #[must_use]
+    pub const fn folded_prefix(self) -> &'static str {
+        match self {
+            Self::Live => "folded.",
+            Self::Provisional => "provisional-folded.",
+        }
+    }
+
+    /// The tag prefix for index artifacts in this channel.
+    #[must_use]
+    pub const fn index_prefix(self) -> &'static str {
+        match self {
+            Self::Live => "index.",
+            Self::Provisional => "provisional-index.",
+        }
+    }
+}
+
 /// The OCI tag of the index artifact for one slice:
 /// `index.<target>.<rustc_short>` on `ghcr.io/water-rs/stow-cache-v2-<rustc>`.
 ///
@@ -308,6 +407,26 @@ pub fn index_tag(target: &str, rustc_version: &str) -> String {
     )
 }
 
+/// The OCI tag of a provisional pre-release index slice:
+/// `provisional-index.<target>.<rustc_short>` (stow#282).
+///
+/// Isolated from live `index.<target>.<rustc>` tags so consumer CLIs never
+/// pull or serve provisional pre-release rows before release-day promotion.
+#[must_use]
+pub fn provisional_index_tag(target: &str, rustc_version: &str) -> String {
+    format!(
+        "provisional-index.{target}.{}",
+        crate::registry::sanitize_oci_tag_component(rustc_version)
+    )
+}
+
+/// The `(target, rustc_version)` a `provisional-index.*` tag names — the
+/// inverse of [`provisional_index_tag`].
+#[must_use]
+pub fn provisional_index_tag_parts(tag: &str) -> Option<(&str, &str)> {
+    tag.strip_prefix("provisional-index.")?.split_once('.')
+}
+
 /// The tag of the folded set companion to `index_tag`.
 ///
 /// The folded artifact holds the sorted list of records tags already
@@ -320,6 +439,23 @@ pub fn folded_tag(target: &str, rustc_version: &str) -> String {
         "folded.{target}.{}",
         crate::registry::sanitize_oci_tag_component(rustc_version)
     )
+}
+
+/// The tag of the folded set companion to [`provisional_index_tag`]:
+/// `provisional-folded.<target>.<rustc_short>` (stow#282).
+#[must_use]
+pub fn provisional_folded_tag(target: &str, rustc_version: &str) -> String {
+    format!(
+        "provisional-folded.{target}.{}",
+        crate::registry::sanitize_oci_tag_component(rustc_version)
+    )
+}
+
+/// The `(target, rustc_version)` a `provisional-folded.*` tag names — the
+/// inverse of [`provisional_folded_tag`].
+#[must_use]
+pub fn provisional_folded_tag_parts(tag: &str) -> Option<(&str, &str)> {
+    tag.strip_prefix("provisional-folded.")?.split_once('.')
 }
 
 /// The `(target, rustc_version)` a `folded.*` tag names — the inverse of
@@ -346,6 +482,8 @@ pub fn content_sha256(index: &ArtifactIndex) -> Result<String, serde_json::Error
         index.header.format_version,
         &index.header.target,
         &index.header.rustc_version,
+        &index.header.rustc_full_version,
+        index.header.provisional,
         &index.rows,
         &index.build_scripts,
         &index.local_programs,
@@ -663,6 +801,8 @@ mod tests {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse("x86_64-unknown-linux-gnu").expect("target"),
                 rustc_version: WireRustcVersion::parse("1.91.1").expect("rustc"),
+                rustc_full_version: None,
+                provisional: false,
                 generated_at: "2026-09-20T12:00:00Z".to_owned(),
                 generation: 1,
                 row_count: rows.len() as u64,
@@ -888,6 +1028,67 @@ mod tests {
         assert_eq!(
             lookup_object_key("x86_64-unknown-linux-gnu"),
             "v1/lookup/x86_64-unknown-linux-gnu.json"
+        );
+    }
+
+    #[test]
+    fn provisional_tags_are_legal_and_disjoint_from_live_tags() {
+        for target in CI_TARGET_TRIPLES {
+            let p_idx = provisional_index_tag(target, "1.99.0");
+            let p_fld = provisional_folded_tag(target, "1.99.0");
+            let l_idx = index_tag(target, "1.99.0");
+            let l_fld = folded_tag(target, "1.99.0");
+            assert_ne!(p_idx, l_idx);
+            assert_ne!(p_fld, l_fld);
+            assert_eq!(
+                provisional_index_tag_parts(&p_idx),
+                Some((*target, "1.99.0"))
+            );
+            assert_eq!(
+                provisional_folded_tag_parts(&p_fld),
+                Some((*target, "1.99.0"))
+            );
+            assert_eq!(folded_tag_parts(&p_fld), None);
+            assert_eq!(provisional_folded_tag_parts(&l_fld), None);
+            let repo = cache_repository(&WireRustcVersion::parse("1.99.0").expect("rustc"));
+            assert_eq!(
+                oci_reference_tag(&repo.reference(&p_idx)),
+                Some(p_idx.as_str())
+            );
+            assert_eq!(
+                oci_reference_tag(&repo.reference(&p_fld)),
+                Some(p_fld.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn provisional_and_rustc_full_version_round_trip_and_move_content_digest() {
+        let mut provisional = index(vec![row("aaaa")]);
+        provisional.header.provisional = true;
+        provisional.header.rustc_full_version =
+            Some("rustc 1.91.1 (a1b2c3d4e 2026-08-17)".to_owned());
+
+        let encoded = encode_for_test(&provisional).expect("encode");
+        let decoded = ArtifactIndex::decode(&encoded).expect("decode");
+        assert_eq!(decoded, provisional);
+        assert_eq!(decoded.header.channel(), IndexChannel::Provisional);
+
+        let mut promoted = provisional.clone();
+        promoted.header.provisional = false;
+        assert_eq!(promoted.header.channel(), IndexChannel::Live);
+
+        assert_ne!(
+            content_sha256(&provisional).expect("digest"),
+            content_sha256(&promoted).expect("digest"),
+            "promoting a provisional slice must move content_sha256"
+        );
+        let mut respun = provisional.clone();
+        respun.header.rustc_full_version = Some("rustc 1.91.1 (bbbbbbbbb 2026-08-19)".to_owned());
+        assert_ne!(
+            content_sha256(&provisional).expect("digest"),
+            content_sha256(&respun).expect("digest"),
+            "a different rustc_full_version must move content_sha256"
         );
     }
 }

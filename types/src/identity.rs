@@ -357,6 +357,166 @@ impl WireRustcVersion {
     }
 }
 
+/// Production Rust release distribution server (`static.rust-lang.org`).
+pub const STABLE_DIST_SERVER: &str = "https://static.rust-lang.org";
+
+/// Pre-release Rust distribution server (`dev-static.rust-lang.org`, stow#282).
+///
+/// `promote-release` stages the upcoming stable toolchain here up to three days
+/// before promoting the same artifacts to [`STABLE_DIST_SERVER`].
+pub const PRERELEASE_DIST_SERVER: &str = "https://dev-static.rust-lang.org";
+
+/// Validate a pre-release `RUSTUP_DIST_SERVER` value: only
+/// [`PRERELEASE_DIST_SERVER`] is accepted so a workflow never installs a
+/// toolchain from an arbitrary origin (stow#282).
+///
+/// # Errors
+/// Returns an [`crate::error::Error`] when `server` (ignoring a trailing `/`)
+/// is not [`PRERELEASE_DIST_SERVER`].
+pub fn validate_prerelease_dist_server(server: &str) -> crate::error::Result<()> {
+    if server.trim_end_matches('/') != PRERELEASE_DIST_SERVER {
+        return Err(crate::stow_error!(
+            "pre-release dist server `{server}` must be `{PRERELEASE_DIST_SERVER}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Stable toolchain release identity parsed from `channel-rust-stable.toml`
+/// or `channel-rust-<X.Y.Z>.toml` (stow#282).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRustcRelease {
+    /// Numeric stable release (`"1.99.0"`).
+    pub version: WireRustcVersion,
+    /// Exact `rustc --version` string (`"rustc 1.99.0 (a1b2c3d4e 2026-08-17)"`).
+    pub full_version: String,
+    /// Git commit hash from `[pkg.rustc].git_commit_hash` when present,
+    /// otherwise the commit hash token inside `pkg.rustc.version`.
+    pub commit_hash: String,
+}
+
+/// Parse and validate a full `rustc --version` string such as
+/// `"rustc 1.99.0 (a1b2c3d4e 2026-08-17)"`, returning its numeric stable
+/// [`WireRustcVersion`] and commit-hash token (stow#282).
+///
+/// # Errors
+/// Returns an [`crate::error::Error`] when `full_version` does not match
+/// `"rustc <major>.<minor>.<patch> (<hex-commit> <date>)"`.
+pub fn parse_rustc_full_version(
+    full_version: &str,
+) -> crate::error::Result<(WireRustcVersion, String)> {
+    use crate::error::Context as _;
+
+    let trimmed = full_version.trim();
+    let rest = trimmed.strip_prefix("rustc ").ok_or_else(|| {
+        crate::stow_error!("rustc full version `{trimmed}` must start with `rustc `")
+    })?;
+    let (numeric, meta) = rest.split_once(" (").ok_or_else(|| {
+        crate::stow_error!(
+            "rustc full version `{trimmed}` must carry `(<commit-hash> <date>)` metadata"
+        )
+    })?;
+    let inner = meta.strip_suffix(')').ok_or_else(|| {
+        crate::stow_error!("rustc full version `{trimmed}` has unclosed metadata parenthesis")
+    })?;
+    let (hash, date) = inner.split_once(' ').ok_or_else(|| {
+        crate::stow_error!("rustc full version `{trimmed}` metadata must be `<commit-hash> <date>`")
+    })?;
+    let hash = hash.trim();
+    let date = date.trim();
+    if !(7..=40).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(crate::stow_error!(
+            "rustc full version `{trimmed}` carries malformed commit hash `{hash}`"
+        ));
+    }
+    if date.is_empty() || date.chars().any(char::is_whitespace) {
+        return Err(crate::stow_error!(
+            "rustc full version `{trimmed}` carries malformed commit date `{date}`"
+        ));
+    }
+    let parsed = semver::Version::parse(numeric)
+        .wrap_err_with(|| format!("rustc full version `{trimmed}` semver `{numeric}`"))?;
+    if !parsed.pre.is_empty() || !parsed.build.is_empty() {
+        return Err(crate::stow_error!(
+            "rustc full version `{trimmed}` is not a stable release"
+        ));
+    }
+    let wire = WireRustcVersion::parse(parsed.to_string())
+        .wrap_err_with(|| format!("rustc full version `{trimmed}`"))?;
+    Ok((wire, hash.to_owned()))
+}
+
+/// Parse `[pkg.rustc]` out of `channel-rust-stable.toml` (or
+/// `channel-rust-<X.Y.Z>.toml`), returning the numeric stable version, exact
+/// `rustc --version` string, and commit hash (stow#282).
+///
+/// # Errors
+/// Returns an [`crate::error::Error`] when the manifest is not TOML, lacks a
+/// valid stable `pkg.rustc.version` with commit-hash metadata, or declares a
+/// `pkg.rustc.git_commit_hash` that disagrees with `pkg.rustc.version`.
+pub fn parse_channel_rustc_release(manifest: &str) -> crate::error::Result<ChannelRustcRelease> {
+    use crate::error::Context as _;
+
+    let document: toml::Table =
+        toml::from_str(manifest).wrap_err("channel-rust-stable.toml is not TOML")?;
+    let rustc = document
+        .get("pkg")
+        .and_then(|pkg| pkg.get("rustc"))
+        .ok_or_else(|| crate::error::Error::msg("channel manifest has no pkg.rustc table"))?;
+    let raw = rustc
+        .get("version")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| crate::error::Error::msg("channel manifest has no pkg.rustc.version"))?;
+    let full_version = format!("rustc {}", raw.trim());
+    let (version, short_hash) = parse_rustc_full_version(&full_version)?;
+    let commit_hash = match rustc.get("git_commit_hash").and_then(toml::Value::as_str) {
+        Some(git_hash) => {
+            if git_hash.len() != 40 || !git_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(crate::stow_error!(
+                    "channel manifest pkg.rustc.git_commit_hash `{git_hash}` is not a 40-hex SHA"
+                ));
+            }
+            if !git_hash
+                .to_ascii_lowercase()
+                .starts_with(&short_hash.to_ascii_lowercase())
+            {
+                return Err(crate::stow_error!(
+                    "channel manifest pkg.rustc.git_commit_hash `{git_hash}` disagrees with version hash `{short_hash}`"
+                ));
+            }
+            git_hash.to_owned()
+        }
+        None => short_hash,
+    };
+    Ok(ChannelRustcRelease {
+        version,
+        full_version,
+        commit_hash,
+    })
+}
+
+/// Confirm whether a `dev-static.rust-lang.org` release is strictly newer than
+/// `static.rust-lang.org`'s live stable release.
+///
+/// Returns `Ok(Some(dev))` only when `dev.version > stable.version` in semver
+/// order; returns `Ok(None)` when `dev` is equal to or older than `stable`
+/// (between release windows `dev-static` mirrors or trails the shipped stable).
+///
+/// # Errors
+/// Returns an [`crate::error::Error`] when either version fails semver parsing.
+pub fn select_upcoming_prerelease(
+    stable: &ChannelRustcRelease,
+    dev: ChannelRustcRelease,
+) -> crate::error::Result<Option<ChannelRustcRelease>> {
+    use crate::error::Context as _;
+
+    let stable_semver = semver::Version::parse(stable.version.as_str())
+        .wrap_err_with(|| format!("stable rustc version `{}`", stable.version))?;
+    let dev_semver = semver::Version::parse(dev.version.as_str())
+        .wrap_err_with(|| format!("pre-release rustc version `{}`", dev.version))?;
+    Ok((dev_semver > stable_semver).then_some(dev))
+}
+
 /// Parse `[pkg.rustc].version` out of `channel-rust-stable.toml`, reducing
 /// the decorated string (`"1.98.1 (hash date)"`) to the semantic numeric
 /// portion.
@@ -712,6 +872,99 @@ mod tests {
         let manifest = "[pkg.rustc]\nversion = \"1.98.1 (04b871bb4 2026-01-01)\"\n";
         let version = super::parse_channel_rustc_version(manifest).expect("parse manifest");
         assert_eq!(version.as_str(), "1.98.1");
+    }
+
+    #[test]
+    fn channel_manifest_release_extracts_full_version_and_commit_hash() {
+        let manifest = concat!(
+            "[pkg.rustc]\n",
+            "version = \"1.99.0 (a1b2c3d4e 2026-08-17)\"\n",
+            "git_commit_hash = \"a1b2c3d4e0123456789abcdef0123456789abcde\"\n",
+        );
+        let release = super::parse_channel_rustc_release(manifest).expect("parse release");
+        assert_eq!(release.version.as_str(), "1.99.0");
+        assert_eq!(release.full_version, "rustc 1.99.0 (a1b2c3d4e 2026-08-17)");
+        assert_eq!(
+            release.commit_hash,
+            "a1b2c3d4e0123456789abcdef0123456789abcde"
+        );
+    }
+
+    #[test]
+    fn channel_manifest_release_rejects_missing_or_mismatched_commit_hash() {
+        for manifest in [
+            "[pkg.rustc]\nversion = \"1.99.0\"\n",
+            "[pkg.rustc]\nversion = \"1.99.0 (nothex! 2026-08-17)\"\n",
+            "[pkg.rustc]\nversion = \"1.99.0 (abc 2026-08-17)\"\n",
+            "[pkg.rustc]\nversion = \"1.99.0-beta.1 (a1b2c3d4e 2026-08-17)\"\n",
+            concat!(
+                "[pkg.rustc]\n",
+                "version = \"1.99.0 (a1b2c3d4e 2026-08-17)\"\n",
+                "git_commit_hash = \"bbbbbbbbb0123456789abcdef0123456789abcde\"\n",
+            ),
+            concat!(
+                "[pkg.rustc]\n",
+                "version = \"1.99.0 (a1b2c3d4e 2026-08-17)\"\n",
+                "git_commit_hash = \"short\"\n",
+            ),
+        ] {
+            assert!(
+                super::parse_channel_rustc_release(manifest).is_err(),
+                "`{manifest}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn prerelease_dist_server_accepts_only_dev_static() {
+        super::validate_prerelease_dist_server("https://dev-static.rust-lang.org")
+            .expect("canonical dev-static");
+        super::validate_prerelease_dist_server("https://dev-static.rust-lang.org/")
+            .expect("trailing slash");
+        for bad in [
+            "https://static.rust-lang.org",
+            "http://dev-static.rust-lang.org",
+            "https://evil.example",
+            "",
+        ] {
+            assert!(
+                super::validate_prerelease_dist_server(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn select_upcoming_prerelease_requires_strictly_newer_semver() {
+        let stable = super::parse_channel_rustc_release(
+            "[pkg.rustc]\nversion = \"1.99.0 (aaaaaaaaa 2026-08-17)\"\n",
+        )
+        .expect("stable");
+        let newer = super::parse_channel_rustc_release(
+            "[pkg.rustc]\nversion = \"1.100.0 (bbbbbbbbb 2026-09-28)\"\n",
+        )
+        .expect("newer");
+        let same = super::parse_channel_rustc_release(
+            "[pkg.rustc]\nversion = \"1.99.0 (ccccccccc 2026-08-18)\"\n",
+        )
+        .expect("same");
+        let older = super::parse_channel_rustc_release(
+            "[pkg.rustc]\nversion = \"1.98.1 (ddddddddd 2026-07-01)\"\n",
+        )
+        .expect("older");
+
+        assert_eq!(
+            super::select_upcoming_prerelease(&stable, newer.clone()).expect("select"),
+            Some(newer)
+        );
+        assert_eq!(
+            super::select_upcoming_prerelease(&stable, same).expect("select"),
+            None
+        );
+        assert_eq!(
+            super::select_upcoming_prerelease(&stable, older).expect("select"),
+            None
+        );
     }
 
     #[test]
