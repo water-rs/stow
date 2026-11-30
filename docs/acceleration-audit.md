@@ -1,24 +1,26 @@
 # Acceleration audit: stow across 13 popular Rust projects
 
-Measured on 2026-08-19. rustc 1.94.1, `x86_64-unknown-linux-gnu`, 4 cores,
-15 GB RAM, `dev` profile, `CARGO_INCREMENTAL=0`.
+Measured on 2026-11-29 (`f0191940`). rustc 1.100.0, `x86_64-unknown-linux-gnu`,
+4 cores, 15 GB RAM, `dev` profile, `CARGO_INCREMENTAL=0`, default `protect`
+build isolation (`heel 0.10.5`), median of 3 rounds per project.
 
 ## Method
 
-Every project was given an **ideally preheated cache**: the trusted CI builder
-(`stow-build`) compiled each checkout from its own `Cargo.lock`
-(`preserve_lockfile: true`) with default features on the same rustc, so every
-dependency artifact existed and was exactly keyed. Artifacts were signed into a
-local `stow-mock-registry`, its `index-from-records` signed the slice into the
-same registry, and `stow-mock-registry serve` answered the CLI's OCI pulls —
-the local index resolved every artifact on-machine; no edge ran.
+Every project was given an **ideally preheated cache**: the 13 dependency
+graphs were resolved (`stow-admin submit --preserve-lockfile`), deduplicated by
+full node identity into 1,056 build tasks across 10 topological waves, and
+compiled by `stow-build` on the same rustc with 0 failures. The resulting 2,792
+signed OCI artifacts were materialized into a local `stow-mock-registry`,
+folded into a signed `index.x86_64-unknown-linux-gnu.1.100.0` slice, and served
+over loopback HTTP by `stow-mock-registry serve` with no edge running.
 
-Per project, from a clean target directory:
+Per project, from a clean target directory (and clean `$STOW_CACHE_DIR/build-dir/`):
 
 | column | what it measures |
 |---|---|
 | `cargo` | `cargo build`, cold |
-| `stow` | `stow build`, warm artifact cache (one warm-up run first) |
+| `cold` | `stow build`, fresh `$STOW_CACHE_DIR` pulling signed bundles from the local OCI registry |
+| `warm` | `stow build`, warm local CoW artifact cache (fresh `target/` and `build-dir/`) |
 | `floor` | `cargo build` after `cargo clean -p <each workspace member>`, i.e. every dependency already compiled |
 
 `floor` is the theoretical best any dependency cache can reach: it is what the
@@ -26,51 +28,50 @@ build costs when only first-party code needs compiling.
 
 ## Result
 
-Every project builds correctly (`rc=0` on every measured run) and none is
-slower than plain cargo.
+Every project builds correctly (`rc=0` on every measured run across all 3 rounds).
 
 ```
-project      artifacts    cargo     stow    floor     gain
-sd                  80     10.7      2.2      0.9    4.76x
-zoxide             112     15.6      3.8      2.2    4.11x
-hyperfine          154     14.3      3.8      1.8    3.75x
-dust               127     15.6      4.6      1.8    3.39x
-just               185     24.1      8.2      5.4    2.96x
-tokei              192     18.7      6.4      3.5    2.93x
-bat                222     31.2     10.8      2.9    2.88x
-delta              277     43.8     15.5      4.8    2.83x
-xh                 385     44.0     17.1     12.4    2.57x
-eza                190     42.1     17.9     10.4    2.35x
-ripgrep             64     11.6      5.3      5.0    2.19x
-fd                 115     50.7     29.6      2.1    1.71x
-bottom             235    110.5    108.7      7.9    1.02x
------------------------------------------------------------
-median                     24.1      8.2      3.5    2.88x
+project        cargo    cold    warm   floor    cold gain  warm gain
+sd              9.62    3.51    2.21    0.56        2.74x      4.36x
+zoxide         13.06    4.99    3.11    1.36        2.62x      4.20x
+dust           14.71    5.07    3.52    1.33        2.90x      4.18x
+hyperfine      12.58    9.05    3.55    1.23        1.39x      3.54x
+tokei          17.77   18.64    5.96    2.54        0.95x      2.98x
+just           21.66   10.66    7.70    3.81        2.03x      2.81x
+xh             42.50   27.72   18.71   10.16        1.53x      2.27x
+bat            31.38   32.02   13.87    2.30        0.98x      2.26x
+ripgrep         9.97    5.39    4.56    3.45        1.85x      2.19x
+eza            30.62   26.32   15.29    5.16        1.16x      2.00x
+delta          38.85   37.28   19.61    3.29        1.04x      1.98x
+fd             51.81   69.38   33.36    1.53        0.75x      1.55x
+bottom        107.48  111.86  110.12    5.69        0.96x      0.98x
+--------------------------------------------------------------------
+median         21.66   18.64    7.70    2.54        1.39x      2.27x
 ```
 
-433 s of cargo becomes 234 s, against a 61 s floor. The slowest result is
-`bottom` at 1.02x, and that one is correct by construction: it sets
-`[profile.dev.package."*"] opt-level`, so its dependency compile identities
-could not match the pool at the time, `profile_guard` detected that up
-front, and stow ran plain cargo (the guard has since narrowed to `lto`; see
-below).
+Across all 13 projects, 402.0 s of plain `cargo` drops to 361.9 s cold remote
+and 241.6 s warm (131.5 s warm across the 12 standard-profile projects),
+against a 42.4 s floor. The one outlier is `bottom` (0.98x warm, 110.1 s vs
+5.7 s floor): it sets `[profile.dev.package."*"] opt-level = 3`, which currently
+misses all 142 dependencies even in the local cache and is tracked as an open
+optimization gap below.
 
-What each build actually served is now printed at default verbosity:
+What each warm build served (0 errored across all 12 standard-profile projects):
 
 ```
-ripgrep     stow: served 24 of 24 cacheable dependencies
-fd          stow: served 62 of 62 cacheable dependencies | C objects: 186 of 186
-bat         stow: served 108 of 108 cacheable dependencies | C objects: 244 of 244
-hyperfine   stow: served 73 of 73 cacheable dependencies
-tokei       stow: served 97 of 97 cacheable dependencies
-zoxide      stow: served 65 of 69 cacheable dependencies, 4 errored
-just        stow: served 98 of 99 cacheable dependencies, 1 errored | C objects: 6 of 6
-sd          stow: served 44 of 45 cacheable dependencies, 1 errored
-xh          stow: served 188 of 190 cacheable dependencies, 2 errored | C objects: 78 of 78
-eza         stow: served 97 of 105 cacheable dependencies, 8 errored | C objects: 202 of 202
-dust        stow: served 64 of 66 cacheable dependencies, 2 errored
-delta       stow: served 137 of 137 cacheable dependencies | C objects: 243 of 243
-bottom      (passthrough)
+ripgrep     stow: served 29 of 29 cacheable dependencies
+fd          stow: served 71 of 71 cacheable dependencies | C objects: 186 of 186
+bat         stow: served 127 of 127 cacheable dependencies | C objects: 244 of 244
+hyperfine   stow: served 92 of 92 cacheable dependencies
+tokei       stow: served 118 of 118 cacheable dependencies
+zoxide      stow: served 76 of 76 cacheable dependencies
+just        stow: served 114 of 114 cacheable dependencies | C objects: 6 of 6
+sd          stow: served 52 of 52 cacheable dependencies
+xh          stow: served 210 of 210 cacheable dependencies | C objects: 78 of 78
+eza         stow: served 110 of 110 cacheable dependencies | C objects: 202 of 202
+dust        stow: served 76 of 76 cacheable dependencies
+delta       stow: served 152 of 152 cacheable dependencies | C objects: 243 of 243
+bottom      stow: served 0 of 142 cacheable dependencies, 142 missed
 ```
 
 ## Where it started
@@ -233,17 +234,25 @@ the previous behaviour.
 
 ## What is still costing acceleration
 
-Median `stow` is **2.08x above the floor**. Entries struck through below were
-open when this audit was written and have since been fixed; they are kept
-because the measurements explain why the numbers moved.
+Median warm `stow` (7.70 s) is **3.03x above the floor** (2.54 s). Entries
+struck through below were open when the initial audit was written and have
+since been fixed; they are kept because the measurements explain why the
+numbers moved.
 
-The one structural gap still open is build-script caching. Cargo compiles
-*and runs* one build script per package on every clean build and
-`is_cacheable()` excludes them, which is most of the remaining floor gap on
-C-heavy projects: fd's floor is 2.1 s against a 29.6 s stowed build, nearly
-all of it jemalloc's `configure` and `make`. The C compilations inside that
-script are cached now (186 of 186 objects served), but the orchestration
-around them still runs.
+Three structural gaps remain open:
+
+1. **Build scripts and C object preprocessing**: Cargo runs every dependency's
+   build script on a clean build, and `stow cc` currently invokes `cc --version`
+   and `cc -E` on every cached C object (`fd` 33.4 s vs 1.5 s floor with
+   `jemalloc-sys`'s `configure` + 186 C objects; `delta` 19.6 s vs 3.3 s with
+   243 C objects; `bat` 13.9 s vs 2.3 s with 244 C objects; `eza` 15.3 s vs
+   5.2 s with 202 C objects).
+2. **Tuned dev-profile local caching**: `bottom` sets
+   `[profile.dev.package."*"] opt-level = 3` and misses all 142 dependencies
+   even on warm builds (110.1 s vs 5.7 s floor).
+3. **Per-unit wrapper and startup overhead**: pure-Rust builds with 100% cache
+   hits still sit 1.3x–3.9x above floor (`sd` 2.21 s vs 0.56 s, `zoxide` 3.11 s
+   vs 1.36 s, `hyperfine` 3.55 s vs 1.23 s).
 
 The rest of this section is kept for the measurements:
 

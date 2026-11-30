@@ -54,10 +54,11 @@ production-shaped scheduler fixture instead of a single crate, and
 answers whether launch user traffic fits the Cloudflare allowance
 without overloading the scheduler. In one stack start it:
 
-1. seeds the fixture at 20k and then 10k queue rows and runs every
+1. seeds the fixture at two sizes (`STOW_TRAFFIC_SIZES`, defaulting to `100000`
+   and `480000` queue rows) and runs every
    scheduler drive (`edge/src/scheduler/drives.rs`) through the Durable
    Object's budget probe, reading workerd's billed `rowsRead` and
-   `rowsWritten`. After the 1M-row population pass it restarts the
+   `rowsWritten`. After the large-fixture population pass it restarts the
    edge over the persisted store, wakes the scheduler with a status
    read and judges V8's traced collections and the wake's Wasm linear
    memory (`stow-admin traffic-cost restart`): the JavaScript heap in
@@ -148,7 +149,7 @@ STOW_PREHEAT_COST_LIMIT=3 STOW_PREHEAT_COST_PROJECTS=2 \
 ## Production wave
 
 The monthly projection needs the production wave's size, and counting
-it needs no mock stack. `scripts/production-wave.sh` runs the three
+it needs no mock stack. `scripts/production-wave.sh` runs the two
 production lanes — `preheat top-binaries` and `preheat
 projects submit` — at `preheat-admin.yml`'s default limit and targets,
 concurrently and plan-only: without `--yes` a lane resolves and prints
@@ -227,7 +228,7 @@ instead of building the production tools. The variables are in
 brew install hyperfine sqlite3
 npm i -g wrangler@4    # or use the version pinned in skyzen/cli
 cargo install wasm-bindgen-cli --version 0.2.120  # match Cargo.lock
-cargo install --git https://github.com/zen-rs/skyzen --rev 1787296d7f618b3b6f44c0589739cc0dd99d03ed skyzen-cli  # the commit in Cargo.lock; provides `skyzen dev`/`deploy`/`provision`/`secret`
+cargo install --git https://github.com/zen-rs/skyzen --rev 4fb35244c2e89ab508d685cf76c8e0312108744c skyzen-cli  # the commit in Cargo.lock; provides `skyzen dev`/`deploy`/`provision`/`secret`
 ```
 
 You also need a sigstore-loadable PEM key pair. ECDSA P256 in PKCS#8
@@ -246,7 +247,7 @@ Build the workspace binaries once:
 
 ```sh
 cd /path/to/stow
-cargo build --release -p stow-cli -p stow-build -p stow-mock-registry -p stow-admin
+cargo build --release -p stow-cli --features mock-verify -p stow-build --features mock-verify -p stow-mock-registry -p stow-admin
 ```
 
 ## Topology
@@ -353,15 +354,15 @@ GH_TOKEN="$(target/release/stow-mock-registry oidc-token --workflow operations.y
 ```
 
 Verify: `curl http://127.0.0.1:8788/api/v1/scheduler/status` returns
-`{"pending":0,"dispatched":0,"running":0,"completed":0,"failed":0}` —
-a 500 `no such table: queue` means the reset step did not run.
+`{"release_tag":"...","scheduler":{...}}` — a 500 error before reset means
+the scheduler store has not been initialized yet.
 
 **Terminal 3 — local CI dispatch endpoint:**
 
 ```sh
 STOW_EDGE_URL=http://127.0.0.1:8788 \
 STOW_GITHUB_WEBHOOK_SECRET=mock-github-webhook-secret \
-STOW_MOCK_PUBLIC_KEY_PATH=/tmp/stow-bench/keys/public.pem \
+GITHUB_APP_SLUG=stow-ci \
 STOW_MOCK_PRIVATE_KEY_PATH=/tmp/stow-bench/keys/private.pem \
 STOW_MOCK_REGISTRY_ROOT=/tmp/stow-bench/mock-registry \
 target/release/stow-build serve --listen 127.0.0.1:28124
@@ -443,7 +444,7 @@ rustup run stable stow index refresh   # pulls + verifies the signed slice
 rustup run stable stow index status    # target/rustc/rows/manifest-digest
 rustup run stable stow check --silent-compatible-upgrades \
   --manifest-path /tmp/stow-bench/ripgrep/Cargo.toml
-stow status   # rust-cache: hits=N misses=M errors=0
+stow status   # rust-cache: N hits, M misses (X.X% hit rate), 0 errors
 ```
 
 A row only hits when the cached artifact's `dependency_c_metadata_json`
@@ -474,7 +475,7 @@ delete those directories to start fresh.
 The edge's Cron Trigger (`[cloudflare.triggers]` in the manifests,
 stow#1100) dispatches the periodic workflows (`watchdog.yml`, `preheat-cron.yml`,
 `index-publish-cron.yml`, `demand-feed.yml`, `build-failure-digest.yml`,
-`test.yml`, `release-gate.yml`, `preheat-projects.yml`, `preheat-missed.yml`). On the mock
+`release-gate.yml`, `preheat-projects.yml`, `preheat-missed.yml`). On the mock
 stack the `scheduled` handler posts the same dispatch to
 `STOW_LOCAL_CI_URL`, where `stow-build serve` records it for
 `GET /periodic`; `wrangler dev --test-scheduled` fires one on demand with
