@@ -115,11 +115,11 @@ env:
   CARGO_TERM_COLOR: always
 
 # Every target `stow_types::CI_TARGET_TRIPLES` builds for, mapped to the
-# runner that carries its toolchain: Apple triples on macOS, Android and
-# GNU/Linux cross triples on Ubuntu (the NDK lives under /usr/local, a GNU
-# aarch64 toolchain installs via apt), Windows triples on Windows, wasm32
-# anywhere since rust-lld ships with the toolchain. `runs-on` cannot read
-# `env`, so the map is inline in both jobs.
+# runner that carries its toolchain: Apple triples on macOS, native Linux
+# arm64 on Ubuntu ARM (`ubuntu-26.04-arm`), Android, Linux x86_64 and
+# wasm32 on Ubuntu x86_64 (`ubuntu-26.04`, where the NDK lives under
+# /usr/local), and Windows triples on Windows. `runs-on` cannot read `env`,
+# so the map is inline in each job.
 jobs:
   build:
     if: inputs.repack_rustc == ''
@@ -129,7 +129,7 @@ jobs:
       # Empty unless the failed build stage left a candidate source failure:
       # the upload sets no artifact id when it finds no file.
       failure-candidate: ${{ steps.failure-candidate.outputs.artifact-id }}
-    runs-on: ${{ fromJSON('{"aarch64-apple-darwin":"macos-26","aarch64-apple-ios":"macos-26","aarch64-apple-ios-sim":"macos-26","aarch64-linux-android":"ubuntu-26.04","x86_64-unknown-linux-gnu":"ubuntu-26.04","aarch64-unknown-linux-gnu":"ubuntu-26.04","x86_64-pc-windows-msvc":"windows-latest","aarch64-pc-windows-msvc":"windows-latest","wasm32-unknown-unknown":"ubuntu-26.04"}')[fromJSON(inputs.task).target] }}
+    runs-on: ${{ fromJSON('{"aarch64-apple-darwin":"macos-26","aarch64-apple-ios":"macos-26","aarch64-apple-ios-sim":"macos-26","aarch64-linux-android":"ubuntu-26.04","x86_64-unknown-linux-gnu":"ubuntu-26.04","aarch64-unknown-linux-gnu":"ubuntu-26.04-arm","x86_64-pc-windows-msvc":"windows-latest","aarch64-pc-windows-msvc":"windows-latest","wasm32-unknown-unknown":"ubuntu-26.04"}')[fromJSON(inputs.task).target] }}
     permissions:
       contents: read
       packages: read # pull the pinned stow toolchain from GHCR
@@ -215,7 +215,7 @@ jobs:
     # A build that failed for any other reason has nothing to replay, and a
     # job that could only fail would hold a runner and keep the run open.
     if: always() && inputs.repack_rustc == '' && needs.build.result == 'failure' && needs.build.outputs.failure-candidate != ''
-    runs-on: ${{ fromJSON('{"aarch64-apple-darwin":"macos-26","aarch64-apple-ios":"macos-26","aarch64-apple-ios-sim":"macos-26","aarch64-linux-android":"ubuntu-26.04","x86_64-unknown-linux-gnu":"ubuntu-26.04","aarch64-unknown-linux-gnu":"ubuntu-26.04","x86_64-pc-windows-msvc":"windows-latest","aarch64-pc-windows-msvc":"windows-latest","wasm32-unknown-unknown":"ubuntu-26.04"}')[fromJSON(inputs.task).target] }}
+    runs-on: ${{ fromJSON('{"aarch64-apple-darwin":"macos-26","aarch64-apple-ios":"macos-26","aarch64-apple-ios-sim":"macos-26","aarch64-linux-android":"ubuntu-26.04","x86_64-unknown-linux-gnu":"ubuntu-26.04","aarch64-unknown-linux-gnu":"ubuntu-26.04-arm","x86_64-pc-windows-msvc":"windows-latest","aarch64-pc-windows-msvc":"windows-latest","wasm32-unknown-unknown":"ubuntu-26.04"}')[fromJSON(inputs.task).target] }}
     permissions:
       contents: read
       packages: read
@@ -254,7 +254,7 @@ jobs:
     name: publish
     needs: build
     if: always() && inputs.repack_rustc == '' && needs.build.result == 'success'
-    runs-on: ${{ fromJSON('{"aarch64-apple-darwin":"macos-26","aarch64-apple-ios":"macos-26","aarch64-apple-ios-sim":"macos-26","aarch64-linux-android":"ubuntu-26.04","x86_64-unknown-linux-gnu":"ubuntu-26.04","aarch64-unknown-linux-gnu":"ubuntu-26.04","x86_64-pc-windows-msvc":"windows-latest","aarch64-pc-windows-msvc":"windows-latest","wasm32-unknown-unknown":"ubuntu-26.04"}')[fromJSON(inputs.task).target] }}
+    runs-on: ${{ fromJSON('{"aarch64-apple-darwin":"macos-26","aarch64-apple-ios":"macos-26","aarch64-apple-ios-sim":"macos-26","aarch64-linux-android":"ubuntu-26.04","x86_64-unknown-linux-gnu":"ubuntu-26.04","aarch64-unknown-linux-gnu":"ubuntu-26.04-arm","x86_64-pc-windows-msvc":"windows-latest","aarch64-pc-windows-msvc":"windows-latest","wasm32-unknown-unknown":"ubuntu-26.04"}')[fromJSON(inputs.task).target] }}
     permissions:
       contents: read
       packages: write

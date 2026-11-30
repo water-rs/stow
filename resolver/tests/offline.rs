@@ -1015,7 +1015,7 @@ fn normal_and_proc_macro_sides_split() {
     let host = libs[1];
     let target = libs[0];
     assert_eq!(host.key.side, StowSide::Host);
-    assert_eq!(host.key.platform, "x86_64-unknown-linux-gnu");
+    assert_eq!(host.key.platform, "aarch64-unknown-linux-gnu");
     assert_eq!(host.features, ["b"]);
     assert_eq!(target.key.side, StowSide::Target);
     assert_eq!(target.key.platform, "aarch64-unknown-linux-gnu");

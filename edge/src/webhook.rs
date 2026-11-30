@@ -251,6 +251,12 @@ fn hosted_runner_family(labels: &[String]) -> Option<stow_types::api::RunnerFami
     {
         return Some(stow_types::api::RunnerFamily::Windows);
     }
+    if labels.iter().any(|label| {
+        let lower = label.to_ascii_lowercase();
+        (lower.starts_with("ubuntu") || lower.starts_with("linux")) && lower.contains("arm")
+    }) {
+        return Some(stow_types::api::RunnerFamily::LinuxArm);
+    }
     Some(stow_types::api::RunnerFamily::Linux)
 }
 
@@ -1882,7 +1888,19 @@ mod tests {
             .await
             .expect("consume");
 
-        // 5. Completed external job -> forwarded with active=false.
+        // 5. External repo on ubuntu-26.04-arm (queued) -> forwarded as LinuxArm.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "action": "queued",
+            "repository": { "full_name": "May-Agent/may" },
+            "workflow_job": { "id": 105, "labels": ["ubuntu-26.04-arm"] }
+        }))
+        .expect("serialize");
+        let delivery = verified("workflow_job", &body).await.expect("sign");
+        consume_delivery(&delivery, &records, &forward, APP_BOT_LOGIN)
+            .await
+            .expect("consume");
+
+        // 6. Completed external job -> forwarded with active=false.
         let body = serde_json::to_vec(&serde_json::json!({
             "action": "completed",
             "repository": { "full_name": "May-Agent/may" },
@@ -1909,6 +1927,12 @@ mod tests {
                     family: stow_types::api::RunnerFamily::MacOs,
                     active: true,
                     queued: false,
+                },
+                stow_types::api::EnterpriseJobUpdate {
+                    job_id: 105,
+                    family: stow_types::api::RunnerFamily::LinuxArm,
+                    active: true,
+                    queued: true,
                 },
                 stow_types::api::EnterpriseJobUpdate {
                     job_id: 101,

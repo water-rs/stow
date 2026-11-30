@@ -4267,7 +4267,7 @@ mod tests {
         reject_unflagged_proc_macro_extern(&flagged, &selected, &consumed, &owners)
             .expect("a flagged task publishes both spellings");
         let mut cross = task;
-        cross.target = TargetTriple::parse("aarch64-unknown-linux-gnu").expect("target");
+        cross.target = TargetTriple::parse("aarch64-linux-android").expect("target");
         reject_unflagged_proc_macro_extern(&cross, &selected, &consumed, &owners)
             .expect("a cross target's one spelling is already explicit");
     }

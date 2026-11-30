@@ -28,12 +28,10 @@
 # stow#850: <system-libs-root> is the lock-extracted tree
 # install.sh lands; when it is given, the check also covers what
 # the lookups now reach through it — every .pc the root carries,
-# probed through the exact env env.sh exports (the per-target
-# PKG_CONFIG_PATH for the amd64 half, the sysroot-written
-# aarch64-linux-gnu-pkg-config wrapper for the arm64 one), and a
-# clang --target=<triple> -fsyntax-only of <openssl/ssl.h> with
-# the BINDGEN_EXTRA_CLANG_ARGS_<target> bindgen would get. The
-# aarch64 pair is checked only when wrappers.sh wrote it.
+# probed through the exact per-target PKG_CONFIG_PATH env.sh
+# exports, and a clang --target=<triple> -fsyntax-only of
+# <openssl/ssl.h> with the BINDGEN_EXTRA_CLANG_ARGS_<target>
+# bindgen would get.
 set -euo pipefail
 
 sysroot="${1:?usage: check-system-libs.sh <sysroot-dir> [<system-libs-root>]}"
@@ -127,35 +125,31 @@ check_arch() {
     audit "$exe" "$arch" "$cc executable link"
 }
 
-check_arch x86_64 cc x86_64-linux-gnu
-"$tmp/x86_64-exe" \
-    || fail "$tmp/x86_64-exe (linked by cc) exited $?"
-if [ -x "$sysroot/bin/aarch64-linux-gnu-gcc" ]; then
-    check_arch aarch64 aarch64-linux-gnu-gcc aarch64-linux-gnu
-fi
+case "$(uname -m)" in
+    x86_64)  host_arch=x86_64;  host_triple=x86_64-linux-gnu ;;
+    aarch64) host_arch=aarch64; host_triple=aarch64-linux-gnu ;;
+    *) fail "unsupported Linux host architecture: $(uname -m)" ;;
+esac
+
+check_arch "$host_arch" cc "$host_triple"
+"$tmp/$host_arch-exe" \
+    || fail "$tmp/$host_arch-exe (linked by cc) exited $?"
 
 # The root halves' pkg-config probes and the bindgen-side clang
 # syntax check, per architecture the root carries.
 check_pc() {
-    local triple="$1" arch_label="$2"
-    local dir="$syslibs/usr/lib/$triple/pkgconfig" pc mod
+    local triple="$1" arch_label="$2" utarget="$3"
+    local dir="$syslibs/usr/lib/$triple/pkgconfig" pc mod var
     [ -d "$dir" ] || return 0
+    var="PKG_CONFIG_PATH_$utarget"
     for pc in "$dir"/*.pc "$syslibs/usr/share/pkgconfig"/*.pc; do
         [ -e "$pc" ] || continue
         mod="$(basename "$pc" .pc)"
-        case "$arch_label" in
-            amd64)
-                # The per-target variable's value is what the
-                # pkg-config crate feeds the probe.
-                PKG_CONFIG_PATH="${PKG_CONFIG_PATH_x86_64_unknown_linux_gnu:-}" \
-                    pkg-config --cflags --libs "$mod" > /dev/null \
-                    || fail "amd64 pkg-config probe of $mod failed"
-                ;;
-            arm64)
-                aarch64-linux-gnu-pkg-config --cflags --libs "$mod" > /dev/null \
-                    || fail "arm64 pkg-config probe of $mod failed through the wrapper"
-                ;;
-        esac
+        # The per-target variable's value is what the
+        # pkg-config crate feeds the probe.
+        PKG_CONFIG_PATH="${!var:-}" \
+            pkg-config --cflags --libs "$mod" > /dev/null \
+            || fail "$arch_label pkg-config probe of $mod failed"
         echo "check-system-libs: $arch_label $mod.pc probes clean"
     done
 }
@@ -173,8 +167,8 @@ check_bindgen() {
 }
 
 if [ -n "$syslibs" ] && [ -d "$syslibs" ]; then
-    check_pc x86_64-linux-gnu amd64
+    check_pc x86_64-linux-gnu amd64 x86_64_unknown_linux_gnu
     check_bindgen x86_64-linux-gnu x86_64-unknown-linux-gnu x86_64_unknown_linux_gnu
-    check_pc aarch64-linux-gnu arm64
+    check_pc aarch64-linux-gnu arm64 aarch64_unknown_linux_gnu
     check_bindgen aarch64-linux-gnu aarch64-unknown-linux-gnu aarch64_unknown_linux_gnu
 fi

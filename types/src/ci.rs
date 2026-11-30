@@ -24,6 +24,7 @@ use crate::api::{RunnerFamily, runner_family, task_id_segment};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Occupancy {
     linux: u32,
+    linux_arm: u32,
     macos: u32,
     windows: u32,
     unknown: u32,
@@ -33,6 +34,7 @@ impl Occupancy {
     /// An empty answer — no queued or in-progress run on any family.
     pub const EMPTY: Self = Self {
         linux: 0,
+        linux_arm: 0,
         macos: 0,
         windows: 0,
         unknown: 0,
@@ -43,6 +45,7 @@ impl Occupancy {
     pub const fn of(&self, family: RunnerFamily) -> u32 {
         match family {
             RunnerFamily::Linux => self.linux,
+            RunnerFamily::LinuxArm => self.linux_arm,
             RunnerFamily::MacOs => self.macos,
             RunnerFamily::Windows => self.windows,
         }
@@ -51,13 +54,14 @@ impl Occupancy {
     /// Runs holding a slot on any family.
     #[must_use]
     pub const fn total(&self) -> u32 {
-        self.linux + self.macos + self.windows + self.unknown
+        self.linux + self.linux_arm + self.macos + self.windows + self.unknown
     }
 
     /// A slot on `family`.
     pub const fn add(&mut self, family: RunnerFamily) {
         match family {
             RunnerFamily::Linux => self.linux += 1,
+            RunnerFamily::LinuxArm => self.linux_arm += 1,
             RunnerFamily::MacOs => self.macos += 1,
             RunnerFamily::Windows => self.windows += 1,
         }
@@ -1095,6 +1099,11 @@ mod tests {
     fn a_run_title_attributes_to_its_runner_family() {
         let title = format!("1.99.0-{}", task_id());
         assert_eq!(family_of_run_title(&title), Some(RunnerFamily::Linux));
+        let linux_arm = title.replace("x86_64_unknown_linux_gnu", "aarch64_unknown_linux_gnu");
+        assert_eq!(
+            family_of_run_title(&linux_arm),
+            Some(RunnerFamily::LinuxArm)
+        );
         let macos = title.replace("x86_64_unknown_linux_gnu", "aarch64_apple_darwin");
         assert_eq!(family_of_run_title(&macos), Some(RunnerFamily::MacOs));
         let windows = title.replace("x86_64_unknown_linux_gnu", "aarch64_pc_windows_msvc");

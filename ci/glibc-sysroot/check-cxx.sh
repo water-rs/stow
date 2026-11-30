@@ -19,8 +19,7 @@
 # (libstdc++ 8's ceiling), and libstdc++.so.6 present in
 # NEEDED, since a link that went static or dropped the
 # library would pass the version audit. The native
-# executable is run; the aarch64 pair is checked only when
-# wrappers.sh wrote it.
+# executable is run.
 set -euo pipefail
 
 sysroot="${1:?usage: check-cxx.sh <sysroot-dir>}"
@@ -91,12 +90,15 @@ check_arch() {
     audit "$cc_exe" "$arch" "$cc link"
 }
 
-check_arch x86_64 g++ cc
+case "$(uname -m)" in
+    x86_64)  host_arch=x86_64 ;;
+    aarch64) host_arch=aarch64 ;;
+    *) fail "unsupported Linux host architecture: $(uname -m)" ;;
+esac
+
+check_arch "$host_arch" g++ cc
 # The g++-linked native executable must actually run: the
 # audit reads the ELF, and this shows what it describes is a
 # working program under the runner's own, newer runtime.
-"$tmp/x86_64-exe" \
-    || fail "$tmp/x86_64-exe (linked by g++) exited $?"
-if [ -x "$sysroot/bin/aarch64-linux-gnu-g++" ]; then
-    check_arch aarch64 aarch64-linux-gnu-g++ aarch64-linux-gnu-gcc
-fi
+"$tmp/$host_arch-exe" \
+    || fail "$tmp/$host_arch-exe (linked by g++) exited $?"

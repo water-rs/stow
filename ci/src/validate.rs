@@ -1408,7 +1408,7 @@ pub mod tests {
     #[test]
     fn accepts_a_host_unit_registered_under_the_runner_host() {
         let mut task = task();
-        task.target = TargetTriple::parse("aarch64-unknown-linux-gnu").unwrap();
+        task.target = TargetTriple::parse("aarch64-linux-android").unwrap();
         let mut host_unit = planned("demo", "1.0.0");
         host_unit.target = TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap();
         host_unit.oci_reference = oci_reference(

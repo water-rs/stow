@@ -244,7 +244,7 @@ the edge answers `Retry-After` in seconds until 00:00 UTC.
 Dispatch is additionally capped per GitHub Actions runner family —
 `stow_types::api::runner_family` maps each `CI_TARGET_TRIPLES` member
 onto the pool its `runs-on` entry in `build-crate.yml` resolves to
-(Linux, macOS, or Windows). `STOW_MAX_CONCURRENT_JOBS` bounds total
+(Linux, Linux ARM, macOS, or Windows). `STOW_MAX_CONCURRENT_JOBS` bounds total
 in-flight runner slots — one per claimed `build-crate.yml`
 run (`0` pauses dispatch
 entirely — see `DEPLOYMENT.md`), and

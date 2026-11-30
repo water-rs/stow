@@ -112,31 +112,14 @@ runs:
               echo "AR_${cc_key}=$ndk_bin/llvm-ar"
             } >> "$GITHUB_ENV"
             ;;
-          x86_64-unknown-linux-gnu)
+          x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
             # System libraries come from the sha256 lock (stow#850,
             # stow#1756): extracted into ~/stow-system-libs without
-            # dpkg or live apt-get.
+            # dpkg or live apt-get. Both x86_64 and aarch64 build
+            # natively on their own Linux runner, so neither sets
+            # cross-compiler variables.
             ci/system-libs/install.sh "$TASK_TARGET" \
               "$HOME/stow-system-debs" "$HOME/stow-system-libs"
-            ;;
-          aarch64-unknown-linux-gnu)
-            # Both architectures' system libraries come from the
-            # sha256 lock (stow#850): extracted into
-            # ~/stow-system-libs, never dpkg-installed, so the
-            # ports/multiarch coupling with the image is gone. The
-            # cross pkg-config is the sysroot-written
-            # aarch64-linux-gnu-pkg-config, not pkgconf:arm64.
-            ci/system-libs/install.sh "$TASK_TARGET" \
-              "$HOME/stow-system-debs" "$HOME/stow-system-libs"
-            {
-              echo "CARGO_TARGET_${target_key}_LINKER=aarch64-linux-gnu-gcc"
-              echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
-              echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++"
-              echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
-              # Per target, so a build script compiling for the host
-              # keeps the native pkg-config.
-              echo "PKG_CONFIG_aarch64_unknown_linux_gnu=aarch64-linux-gnu-pkg-config"
-            } >> "$GITHUB_ENV"
             ;;
           aarch64-apple-ios)
             echo "SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"

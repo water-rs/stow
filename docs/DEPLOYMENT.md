@@ -518,8 +518,8 @@ of `water-rs/stow`. The scheduler dispatches it with `workflow_dispatch`
 (`ref: v<version>`, the deployed edge's own release tag, one `task` input
 carrying the JSON `BuildTaskPayload`) — one task is one run — and the
 workflow stays the signing identity;
-the runner is picked from the task's target (`ubuntu-latest`,
-`macos-26`, `windows-latest`). Add a target by extending the
+the runner is picked from the task's target (`ubuntu-26.04`,
+`ubuntu-26.04-arm`, `macos-26`, `windows-latest`). Add a target by extending the
 `runs-on` map in `build-crate.yml`.
 
 The workflow is two jobs and needs no edge URL: `build` compiles the

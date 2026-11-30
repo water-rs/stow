@@ -5344,13 +5344,13 @@ mod tests {
             targets,
             vec![
                 "aarch64-apple-darwin",
+                "aarch64-unknown-linux-gnu",
                 "x86_64-pc-windows-msvc",
                 "x86_64-unknown-linux-gnu",
                 "aarch64-apple-ios",
                 "aarch64-apple-ios-sim",
                 "aarch64-linux-android",
                 "aarch64-pc-windows-msvc",
-                "aarch64-unknown-linux-gnu",
                 "wasm32-unknown-unknown",
             ]
         );
@@ -5414,7 +5414,7 @@ mod tests {
 
     /// Regression for the cross-target build-script loss incident: a
     /// cross-target crate with a `build.rs` publishes one `records-*` artifact
-    /// carrying target-side `Rlib`s (`aarch64-unknown-linux-gnu`) and a
+    /// carrying target-side `Rlib`s (`aarch64-linux-android`) and a
     /// host-side `BuildScript` (`x86_64-unknown-linux-gnu`). When the runner
     /// host slice fails in phase 1:
     /// 1. Every cross slice on that host is skipped (`skipped-host-failed`),
@@ -5422,13 +5422,13 @@ mod tests {
     /// 2. Unrelated runner families (`aarch64-apple-darwin` + `aarch64-apple-ios`)
     ///    still publish both `index.*` and `folded.*`.
     /// 3. Neither `folded.x86_64-unknown-linux-gnu` nor
-    ///    `folded.aarch64-unknown-linux-gnu` is written, so the next export
+    ///    `folded.aarch64-linux-android` is written, so the next export
     ///    re-pulls the shared `records-*` tag and publishes both the `Rlib`
     ///    and the `BuildScript`.
     #[test]
     fn publish_pass_gates_cross_slices_when_host_fails_and_preserves_recovery() {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
-        let (linux_host, linux_cross) = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu");
+        let (linux_host, linux_cross) = ("x86_64-unknown-linux-gnu", "aarch64-linux-android");
         let (mac_host, ios_cross) = ("aarch64-apple-darwin", "aarch64-apple-ios");
         let crc_tag = records_tag(RUSTC, "aaaa1111", BUILD);
         let ios_tag = records_tag(RUSTC, "bbbb2222", BUILD);
@@ -5521,7 +5521,7 @@ mod tests {
     #[test]
     fn publish_pass_excludes_shared_tags_from_host_folded_when_cross_fails_and_recovers() {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
-        let (linux_host, linux_cross) = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu");
+        let (linux_host, linux_cross) = ("x86_64-unknown-linux-gnu", "aarch64-linux-android");
         let host_only_tag = records_tag(RUSTC, "cccc3333", BUILD);
         let shared_tag = records_tag(RUSTC, "dddd4444", BUILD);
         let cross_rlib = record_for_target(linux_cross, "dddd4444", ArtifactKind::Rlib, "rustix");
@@ -5600,7 +5600,7 @@ mod tests {
     #[test]
     fn publish_pass_allows_cross_only_slice_when_host_was_not_in_pass() {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
-        let linux_cross = "aarch64-unknown-linux-gnu";
+        let linux_cross = "aarch64-linux-android";
         let tag = records_tag(RUSTC, "eeee5555", BUILD);
         let rlib = record_for_target(linux_cross, "eeee5555", ArtifactKind::Rlib, "byteorder");
         let pass = block_on(export_pass(
@@ -5651,7 +5651,7 @@ mod tests {
             local_programs: Vec::new(),
         };
         let android = "aarch64-linux-android";
-        let linux_cross = "aarch64-unknown-linux-gnu";
+        let linux_cross = "wasm32-unknown-unknown";
         let linux_host = "x86_64-unknown-linux-gnu";
 
         let android_file = dir.path().join(index_tag(android, RUSTC));

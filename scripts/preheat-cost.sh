@@ -72,10 +72,10 @@
 #   STOW_PREHEAT_COST_PROJECTS     submit only the first N repositories of
 #                                  preheat/projects.toml (default: all)
 #   STOW_PREHEAT_COST_FAMILY       runner family shard (default "all";
-#                                  one of all, linux, macos, windows; also
-#                                  selectable via `--family <family>`,
-#                                  mutually exclusive with
-#                                  STOW_PREHEAT_COST_TARGETS)
+#                                  one of all, linux, linux-arm, macos,
+#                                  windows; also selectable via
+#                                  `--family <family>`, mutually exclusive
+#                                  with STOW_PREHEAT_COST_TARGETS)
 #   STOW_PREHEAT_COST_TARGETS      comma-separated targets for every lane
 #                                  (default: every CI_TARGET_TRIPLES entry)
 #   STOW_PREHEAT_COST_MAX_JOBS     scheduler dispatch cap (default 45 —
@@ -123,9 +123,9 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 case "$FAMILY" in
-    all|linux|macos|windows) ;;
+    all|linux|linux-arm|macos|windows) ;;
     *)
-        echo "[preheat-cost] ERROR: unknown family '$FAMILY' (expected: all, linux, macos, windows)" >&2
+        echo "[preheat-cost] ERROR: unknown family '$FAMILY' (expected: all, linux, linux-arm, macos, windows)" >&2
         exit 1
         ;;
 esac
@@ -159,12 +159,15 @@ if [ "$FAMILY" != "all" ]; then
         exit 1
     fi
     # Exact partition of `stow_types::api::RunnerFamily::targets()` — the
-    # three runner families share no target or host triple, so their waves
+    # four runner families share no target or host triple, so their waves
     # are independent; `admin/tests/release_gate.rs` pins these lists equal
     # to `CI_TARGET_TRIPLES`.
     case "$FAMILY" in
         linux)
-            TARGETS="aarch64-linux-android,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,wasm32-unknown-unknown"
+            TARGETS="aarch64-linux-android,x86_64-unknown-linux-gnu,wasm32-unknown-unknown"
+            ;;
+        linux-arm)
+            TARGETS="aarch64-unknown-linux-gnu"
             ;;
         macos)
             TARGETS="aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim"

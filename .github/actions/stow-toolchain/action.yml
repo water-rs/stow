@@ -55,6 +55,7 @@ runs:
         # /bin/bash 3.2 rejects as a bad substitution.
         case "${RUNNER_OS}/${RUNNER_ARCH}" in
           Linux/X64) key=linux-x64 ;;
+          Linux/ARM64) key=linux-arm64 ;;
           Windows/X64) key=windows-x64 ;;
           macOS/ARM64) key=macos-arm64 ;;
           *)

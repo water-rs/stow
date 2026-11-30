@@ -50,6 +50,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-24.04, key: linux-x64, bins: stow-build stow-cli stow-admin }
+          - { os: ubuntu-24.04-arm, key: linux-arm64, bins: stow-build stow-cli }
           - { os: windows-latest, key: windows-x64, bins: stow-build stow-cli }
           - { os: macos-26, key: macos-arm64, bins: stow-build stow-cli stow-admin }
     runs-on: ${{ matrix.os }}

@@ -444,13 +444,19 @@ fn release_gate_parallelizes_cost_legs_without_dropping_coverage() {
             .collect();
     assert_eq!(
         preheat_families,
-        BTreeSet::from(["linux".to_owned(), "macos".to_owned(), "windows".to_owned(),])
+        BTreeSet::from([
+            "linux".to_owned(),
+            "linux-arm".to_owned(),
+            "macos".to_owned(),
+            "windows".to_owned(),
+        ])
     );
     let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/preheat-cost.sh");
     let script = std::fs::read_to_string(&script_path).expect("read scripts/preheat-cost.sh");
     let mut covered_targets = BTreeSet::new();
     for (family_name, family) in [
         ("linux", stow_types::api::RunnerFamily::Linux),
+        ("linux-arm", stow_types::api::RunnerFamily::LinuxArm),
         ("macos", stow_types::api::RunnerFamily::MacOs),
         ("windows", stow_types::api::RunnerFamily::Windows),
     ] {

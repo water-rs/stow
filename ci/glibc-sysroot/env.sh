@@ -8,17 +8,12 @@
 # Usage: eval "$(ci/glibc-sysroot/env.sh <sysroot-dir> [<system-libs-root>])"
 #
 # <system-libs-root> is the lock-extracted tree install.sh lands
-# (stow#850); each export below appears only for the part of the
-# root that exists — an x86_64 leg has no arm64 half, so the arm64
-# entries stay absent there. `STOW_SYSTEM_LIBS` grants the tree
-# through the toolchain passthrough like the sysroot's; the
-# pkg-config, bindgen and CMake variables point each lookup at the
-# root — per-target spellings, so a host probe keeps the native
-# pkg-config and the aarch64 one is the wrapper wrappers.sh wrote
-# (PKG_CONFIG_aarch64_unknown_linux_gnu keeps its job-set value).
-# The amd64 pkg-config path uses PKG_CONFIG_PATH (not LIBDIR): the
-# listed libraries win while the image's unlisted .pc files stay
-# visible.
+# (stow#850); each export below appears only for the architecture half
+# the root carries. `STOW_SYSTEM_LIBS` grants the tree through the
+# toolchain passthrough like the sysroot's; the per-target pkg-config,
+# bindgen and CMake variables point each lookup at the root. Using
+# PKG_CONFIG_PATH (not LIBDIR) lets the listed libraries win while the
+# image's unlisted .pc files stay visible.
 # Scope: the caller's step/process only, never a shared env
 # file. stow's own tooling links the host's glibc; the sysroot
 # belongs to the task's crate build alone. PATH leads to
@@ -56,10 +51,8 @@ for pair in \
     triple="${pair%% *}"
     utarget="${pair##* }"
     [ -d "$root/usr/lib/$triple" ] || continue
-    if [ "$triple" = x86_64-linux-gnu ]; then
-        printf 'export PKG_CONFIG_PATH_%s="%s"\n' "$utarget" \
-            "$root/usr/lib/$triple/pkgconfig:$root/usr/share/pkgconfig"
-    fi
+    printf 'export PKG_CONFIG_PATH_%s="%s"\n' "$utarget" \
+        "$root/usr/lib/$triple/pkgconfig:$root/usr/share/pkgconfig"
     printf 'export BINDGEN_EXTRA_CLANG_ARGS_%s="-isystem %s -isystem %s"\n' \
         "$utarget" "$root/usr/include/$triple" "$root/usr/include"
 done

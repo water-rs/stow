@@ -195,7 +195,7 @@ jobs:
           runtime-cache: "true"
       - uses: ./.github/actions/link-with-mold
       - uses: ./.github/actions/install-skyzen-cli
-      # Provision the locked host and aarch64 cross GCC 12 toolchain via Nix
+      # Provision the locked native GCC 12 + mold toolchain via Nix
       # (stow#1756) so mock-e2e exercises the same sysroot wrappers as
       # build-crate.yml without live apt-get calls.
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
@@ -203,7 +203,7 @@ jobs:
       - name: Provision Linux toolchain via Nix
         run: |
           set -euo pipefail
-          nix build --out-link "$HOME/.nix-stow-toolchain" .#linux-aarch64-toolchain
+          nix build --out-link "$HOME/.nix-stow-toolchain" .#linux-x86_64-toolchain
           tc_dir="$(readlink -f "$HOME/.nix-stow-toolchain")"
           echo "$tc_dir/bin" >> "$GITHUB_PATH"
       # The mock's dispatched builds link the buster glibc-2.28 sysroot
@@ -335,11 +335,11 @@ jobs:
             --after "${{ runner.temp }}/traffic-cost/peak/budget-after.json" \
             --model launch-model.toml
 
-  # The preheat-cost test (stow#773, stow#1526): sharded across the three
-  # disjoint `RunnerFamily` target sets (`linux`, `macos`, `windows`) — each
-  # family has its own target triples and host triple, so their dependency
-  # graphs share no nodes and every `CI_TARGET_TRIPLES` entry still runs
-  # through the full wave + resubmit + report checks.
+  # The preheat-cost test (stow#773, stow#1526): sharded across the four
+  # disjoint `RunnerFamily` target sets (`linux`, `linux-arm`, `macos`,
+  # `windows`) — each family has its own target triples and host triple, so
+  # their dependency graphs share no nodes and every `CI_TARGET_TRIPLES`
+  # entry still runs through the full wave + resubmit + report checks.
   preheat-cost:
     needs: [resolve, tools]
     if: github.ref_type != 'tag'
@@ -349,7 +349,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        family: [linux, macos, windows]
+        family: [linux, linux-arm, macos, windows]
     permissions:
       # The local edge authenticates its trusted endpoints against the
       # credential's own repo permissions — GITHUB_TOKEN needs push
