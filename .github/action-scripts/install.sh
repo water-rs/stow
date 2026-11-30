@@ -94,4 +94,4 @@ fi
 # wholesale), so setup also writes it into the runner's global
 # cargo config — including the managed mold install on Linux —
 # while leaving Cargo's standard `target/` layout untouched.
-"$dest/stow" setup --no-build-dir --no-install-skill --no-schedule
+"$dest/stow" setup --no-build-dir --no-install-skill
