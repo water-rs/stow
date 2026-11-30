@@ -1113,7 +1113,7 @@ mod tests {
     #[test]
     fn a_run_off_a_release_tag_is_rejected() {
         for identity in [
-            format!("{BUILD}@refs/heads/main"),
+            format!("{BUILD}@refs/heads/feature"),
             format!("{BUILD}@refs/tags/stow-cli-v1.2.3"),
             format!("{BUILD}@refs/tags/oci/v1.2.3"),
             format!("{BUILD}@refs/tags/v1.2"),
