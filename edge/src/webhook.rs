@@ -500,51 +500,7 @@ async fn consume_delivery(
     Ok(())
 }
 
-/// The check a build run's `completed` makes before it forwards: the
-/// run's signed records artifact is in GHCR. `GhcrConfig` carries it on
-/// wasm; tests stub it.
-trait RecordsCheck: Sync {
-    /// A registry fetch that failed — transient, so the completion
-    /// forwards as not-a-verdict and the scheduler re-queues the task
-    /// rather than the delivery answering 500 GitHub never retries
-    /// (stow#944).
-    type Error: std::fmt::Display;
-
-    /// Whether GHCR holds the records artifact this `build` of the task
-    /// published — the tag names the run, so the check matches the
-    /// artifact this run pushed and no other build's.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    fn records_artifact_exists<'a>(
-        &'a self,
-        rustc_version: &'a str,
-        task_id: &'a str,
-        build: stow_types::records::BuildRun,
-    ) -> impl Future<Output = Result<bool, Self::Error>> + Send + 'a;
-}
-
-#[cfg(target_arch = "wasm32")]
-impl RecordsCheck for crate::api::GhcrConfig {
-    type Error = crate::ghcr::FetchError;
-
-    fn records_artifact_exists<'a>(
-        &'a self,
-        rustc_version: &'a str,
-        task_id: &'a str,
-        build: stow_types::records::BuildRun,
-    ) -> impl Future<Output = Result<bool, Self::Error>> + Send + 'a {
-        async move {
-            crate::ghcr::records_artifact_exists(
-                self,
-                rustc_version,
-                task_id,
-                build,
-                &crate::fetch_guard::OutboundPool::new(),
-            )
-            .await
-        }
-        .into_send()
-    }
-}
+use crate::records_verify::RecordsVerifier as RecordsCheck;
 
 /// The outbound channel a `build-crate.yml` delivery uses: the
 /// forwards to the object's `POST /tasks/complete-run` and
@@ -704,16 +660,26 @@ async fn complete_build_task(
             run_attempt: run.run_attempt.get(),
         };
         match records
-            .records_artifact_exists(rustc_version, task_id, build)
+            .verify_records_artifact(rustc_version, task_id, build)
             .await
         {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(crate::records_verify::RecordsVerdict::Verified) => {}
+            Ok(crate::records_verify::RecordsVerdict::Missing) => {
                 success = false;
-                error = Some(format!(
-                    "GitHub reports success but the records artifact for task {task_id} is not in GHCR"
-                ));
+                error = Some(stow_types::records::missing_records_error(task_id));
                 tracing::error!(task_id, "successful run produced no records artifact");
+            }
+            Ok(crate::records_verify::RecordsVerdict::Invalid(reason)) => {
+                // Verification failure must never authorize completion: leave
+                // the row unapplied so reconciliation reports the drift
+                // through `edge.reconcile_drift` (stow#526).
+                tracing::error!(
+                    task_id,
+                    run_id = run.id,
+                    reason = %reason,
+                    "records signature/identity verification failed — leaving task unapplied"
+                );
+                return Ok(());
             }
             Err(fetch_error) => {
                 // GitHub never redelivers a failed delivery, so a 500
@@ -771,6 +737,7 @@ async fn forward_run_complete(
         // (stow#944). The caller decides.
         cancelled,
         github_run_id: run.id.to_string(),
+        generation: None,
     };
     match forward.send_run_complete(&completion).await {
         Ok(()) => {
@@ -1553,13 +1520,14 @@ mod tests {
     impl RecordsCheck for RecordsPresent {
         type Error = std::convert::Infallible;
 
-        fn records_artifact_exists<'a>(
+        fn verify_records_artifact<'a>(
             &'a self,
             _rustc_version: &'a str,
             _task_id: &'a str,
             _build: stow_types::records::BuildRun,
-        ) -> impl Future<Output = Result<bool, Self::Error>> + Send + 'a {
-            std::future::ready(Ok(true))
+        ) -> impl Future<Output = Result<crate::records_verify::RecordsVerdict, Self::Error>> + Send + 'a
+        {
+            std::future::ready(Ok(crate::records_verify::RecordsVerdict::Verified))
         }
     }
 
@@ -1570,12 +1538,13 @@ mod tests {
     impl RecordsCheck for RecordsUnreachable {
         type Error = &'static str;
 
-        fn records_artifact_exists<'a>(
+        fn verify_records_artifact<'a>(
             &'a self,
             _rustc_version: &'a str,
             _task_id: &'a str,
             _build: stow_types::records::BuildRun,
-        ) -> impl Future<Output = Result<bool, Self::Error>> + Send + 'a {
+        ) -> impl Future<Output = Result<crate::records_verify::RecordsVerdict, Self::Error>> + Send + 'a
+        {
             std::future::ready(Err("registry boom"))
         }
     }
@@ -1587,14 +1556,53 @@ mod tests {
     impl RecordsCheck for RecordsAbsent {
         type Error = std::convert::Infallible;
 
-        fn records_artifact_exists<'a>(
+        fn verify_records_artifact<'a>(
             &'a self,
             _rustc_version: &'a str,
             _task_id: &'a str,
             _build: stow_types::records::BuildRun,
-        ) -> impl Future<Output = Result<bool, Self::Error>> + Send + 'a {
-            std::future::ready(Ok(false))
+        ) -> impl Future<Output = Result<crate::records_verify::RecordsVerdict, Self::Error>> + Send + 'a
+        {
+            std::future::ready(Ok(crate::records_verify::RecordsVerdict::Missing))
         }
+    }
+
+    /// The records check's test double for an unsigned or invalidly signed
+    /// records artifact — verification failed and must leave the row unapplied.
+    struct RecordsInvalid;
+
+    impl RecordsCheck for RecordsInvalid {
+        type Error = std::convert::Infallible;
+
+        fn verify_records_artifact<'a>(
+            &'a self,
+            _rustc_version: &'a str,
+            _task_id: &'a str,
+            _build: stow_types::records::BuildRun,
+        ) -> impl Future<Output = Result<crate::records_verify::RecordsVerdict, Self::Error>> + Send + 'a
+        {
+            std::future::ready(Ok(crate::records_verify::RecordsVerdict::Invalid(
+                "invalid signature".to_owned(),
+            )))
+        }
+    }
+
+    /// An unsigned or invalidly signed records artifact never authorizes
+    /// completion and leaves the scheduler row unapplied (stow#526).
+    #[tokio::test]
+    async fn an_invalid_records_signature_leaves_the_row_unapplied() {
+        let body = task_completed_event(|_| {});
+        let delivery = verified("workflow_run", &body)
+            .await
+            .expect("signed delivery verifies");
+        let forward = CountingForward::default();
+        consume_delivery(&delivery, &RecordsInvalid, &forward, APP_BOT_LOGIN)
+            .await
+            .expect("consumed without authorizing completion");
+        assert!(
+            forward.completions.lock().expect("completions").is_empty(),
+            "verification failure must leave the row unapplied"
+        );
     }
 
     /// A transient records-check error is not a build verdict and

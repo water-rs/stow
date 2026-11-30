@@ -1391,6 +1391,7 @@ mod tests {
                 cancelled: false,
                 source_failure: None,
                 error: None,
+                generation: None,
             },
             10_000,
         );
@@ -1419,6 +1420,7 @@ mod tests {
                 success: true,
                 cancelled: false,
                 error: None,
+                generation: None,
             },
         ];
         append_events(&db, None, &events, 0).await.expect("append");
@@ -1509,6 +1511,7 @@ mod tests {
                     success: true,
                     cancelled: false,
                     error: None,
+                    generation: None,
                 },
             ],
             2_000,
@@ -1763,6 +1766,7 @@ mod tests {
                 cancelled: false,
                 source_failure: None,
                 error: None,
+                generation: None,
             },
             300,
         );
@@ -1983,6 +1987,7 @@ mod tests {
                 success: true,
                 cancelled: false,
                 error: None,
+                generation: None,
             },
             SchedulerEvent::Bindings {
                 bindings: vec![DispatchBinding {
@@ -2044,6 +2049,7 @@ mod tests {
                 success,
                 cancelled: false,
                 error: error.clone(),
+                generation: None,
             };
             append_events(&db, None, &[completion], 2)
                 .await
@@ -2057,6 +2063,7 @@ mod tests {
                         cancelled: false,
                         source_failure: proof,
                         error,
+                        generation: None,
                     },
                     2,
                 ),
@@ -2411,7 +2418,10 @@ mod tests {
             &meter,
             loaded,
             &Sink,
-            1.0e-9,
+            crate::scheduler::meter::CostBudgetConfig {
+                multiplier: 1.0e-9,
+                ..crate::scheduler::meter::CostBudgetConfig::default()
+            },
             NOW_MS,
             "2026-10-25T00:00:00Z",
         )

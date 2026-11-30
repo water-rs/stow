@@ -144,6 +144,43 @@ pub struct DispatchedRun {
     pub html_url: String,
 }
 
+/// Direct probe of one workflow run (`GET /repos/{repo}/actions/runs/{id}`).
+///
+/// Explicitly distinguishes a missing run (`404`) from authentication,
+/// rate-limit, transport, and API failures (`Err(DispatchError)`); neither
+/// permits selecting another run by title or a global time window (stow#526).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbedRun {
+    /// The run exists and decoded cleanly.
+    Found(WorkflowRunDetails),
+    /// GitHub answered `404 Not Found` for this exact run id.
+    Missing,
+}
+
+/// Decoded fields of a single workflow run read from
+/// `GET /repos/{repo}/actions/runs/{id}` (stow#526, stow#1071).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRunDetails {
+    /// The Actions workflow run id.
+    pub id: u64,
+    /// The run's `display_title` (`<rustc>-<task_id>`).
+    pub display_title: String,
+    /// Workflow file path (`.github/workflows/build-crate.yml`).
+    pub path: String,
+    /// Trigger event (`workflow_dispatch`).
+    pub event: String,
+    /// Head branch or release tag the run executed on.
+    pub head_branch: String,
+    /// Lifecycle status (`queued`, `in_progress`, `completed`, …).
+    pub status: String,
+    /// Conclusion (`success`, `failure`, `cancelled`, …) once completed.
+    pub conclusion: Option<String>,
+    /// Positive attempt number (`>= 1`).
+    pub run_attempt: u32,
+    /// Browser URL for diagnostics.
+    pub html_url: Option<String>,
+}
+
 /// One prepared call against the Actions control plane.
 ///
 /// The shared layer's whole ask of a transport. `url` is already
@@ -454,6 +491,63 @@ impl<T: CiTransport> CiInterface<T> {
         self.send_checked(request).await.map(|_| ()).inspect(|()| {
             tracing::info!(workflow = workflow.as_str(), "submitted periodic run");
         })
+    }
+
+    /// Query one workflow run directly by its persisted run id
+    /// (`GET /repos/{repo}/actions/runs/{run_id}`).
+    ///
+    /// Returns [`ProbedRun::Missing`] on `404`, [`ProbedRun::Found`] on a
+    /// valid `2xx` run whose `id` matches `run_id`, and `Err(DispatchError)`
+    /// on auth (`401`/`403`), rate limit (`429`), transport, or `5xx` errors.
+    ///
+    /// # Errors
+    /// Transport, auth, rate-limit, API, or decode failures.
+    pub async fn get_run(&self, run_id: u64) -> Result<ProbedRun, DispatchError> {
+        #[derive(serde::Deserialize)]
+        struct WireRun {
+            id: u64,
+            display_title: String,
+            path: String,
+            event: String,
+            head_branch: String,
+            status: String,
+            conclusion: Option<String>,
+            run_attempt: std::num::NonZeroU32,
+            html_url: Option<String>,
+        }
+        let url = self.endpoint.resolve(&format!(
+            "repos/{}/actions/runs/{run_id}",
+            self.endpoint.repo(),
+        ))?;
+        let response = self
+            .transport
+            .send(self.endpoint.api_request("GET", &url, None))
+            .await?;
+        if response.status == 404 {
+            return Ok(ProbedRun::Missing);
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(classify_failure(&response));
+        }
+        let wire: WireRun = serde_json::from_slice(&response.body)
+            .map_err(|error| DispatchError::Response(error.to_string()))?;
+        if wire.id != run_id {
+            return Err(DispatchError::Response(format!(
+                "requested workflow run {run_id}, API returned id {}",
+                wire.id
+            )));
+        }
+        Ok(ProbedRun::Found(WorkflowRunDetails {
+            id: wire.id,
+            display_title: wire.display_title,
+            path: wire.path,
+            event: wire.event,
+            head_branch: wire.head_branch,
+            status: wire.status,
+            conclusion: wire.conclusion,
+            run_attempt: wire.run_attempt.get(),
+            html_url: wire.html_url,
+        }))
     }
 
     /// The `state` GitHub documents on `GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}`
@@ -1184,5 +1278,76 @@ mod tests {
             body,
             serde_json::json!({ "event_type": "watchdog", "client_payload": {} })
         );
+    }
+
+    #[test]
+    fn get_run_distinguishes_found_missing_auth_and_api_errors() {
+        let stub = Stub {
+            requests: Mutex::new(Vec::new()),
+            answers: Mutex::new(vec![
+                Stub::answer(
+                    200,
+                    &[],
+                    r#"{
+                        "id": 77,
+                        "display_title": "1.99.0-serde-1.0.0-abc-x86_64_unknown_linux_gnu-1_99_0-d0",
+                        "path": ".github/workflows/build-crate.yml",
+                        "event": "workflow_dispatch",
+                        "head_branch": "v0.21.17",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "run_attempt": 2,
+                        "html_url": "https://github.com/water-rs/stow/actions/runs/77"
+                    }"#,
+                ),
+                Stub::answer(404, &[], r#"{"message":"Not Found"}"#),
+                Stub::answer(401, &[], r#"{"message":"Bad credentials"}"#),
+                Stub::answer(500, &[], r#"{"message":"boom"}"#),
+                Stub::answer(
+                    200,
+                    &[],
+                    r#"{
+                        "id": 999,
+                        "display_title": "1.99.0-serde",
+                        "path": ".github/workflows/build-crate.yml",
+                        "event": "workflow_dispatch",
+                        "head_branch": "v0.21.17",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "run_attempt": 1,
+                        "html_url": null
+                    }"#,
+                ),
+            ]),
+        };
+        let ci = CiInterface::github("water-rs/stow", "token", stub);
+        futures_lite::future::block_on(async {
+            let found = ci.get_run(77).await.expect("found");
+            match found {
+                super::ProbedRun::Found(details) => {
+                    assert_eq!(details.id, 77);
+                    assert_eq!(details.status, "completed");
+                    assert_eq!(details.conclusion.as_deref(), Some("success"));
+                    assert_eq!(details.run_attempt, 2);
+                }
+                super::ProbedRun::Missing => panic!("expected Found"),
+            }
+            assert_eq!(
+                ci.get_run(78).await.expect("missing"),
+                super::ProbedRun::Missing
+            );
+            assert!(matches!(
+                ci.get_run(79).await,
+                Err(DispatchError::Api { status: 401, .. })
+            ));
+            assert!(matches!(
+                ci.get_run(80).await,
+                Err(DispatchError::Api { status: 500, .. })
+            ));
+            assert!(matches!(
+                ci.get_run(81).await,
+                Err(DispatchError::Response(_))
+            ));
+        });
     }
 }

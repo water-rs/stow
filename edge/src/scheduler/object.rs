@@ -40,7 +40,6 @@ const GITHUB_REPO_BINDING: &str = "GITHUB_REPO";
 const STOW_FREEZE_WINDOW_MINUTES_BINDING: &str = "STOW_FREEZE_WINDOW_MINUTES";
 const STOW_FREEZE_MIN_OUTCOMES_BINDING: &str = "STOW_FREEZE_MIN_OUTCOMES";
 const STOW_FREEZE_FAIL_PERCENT_BINDING: &str = "STOW_FREEZE_FAIL_PERCENT";
-const STOW_COST_BUDGET_MULTIPLIER_BINDING: &str = "STOW_COST_BUDGET_MULTIPLIER";
 
 /// The status a core's [`QueueError`] answers with: a contract
 /// violation or empty selector is the caller's 400, an unknown record
@@ -105,18 +104,43 @@ async fn ensure_graph<'a>(
         // eviction could have orphaned (claims whose bindings never
         // landed). A failure leaves the replayed state: the delivery
         // stream and the stale lease repair the same drift.
-        let listed = match ci_interface(env, loaded).await {
-            Ok(interface) => interface.status_runs().await,
-            Err(error) => Err(dispatch::DispatchError::Response(error.to_string())),
-        };
-        match listed {
-            Ok(runs) => {
-                loaded.with(|graph| graph.reconcile_runs(&runs, now_ms()));
-            }
-            Err(error) => {
-                dispatch::retain_ci_limit(loaded, db, &error, now_ms())
+        match ci_interface(env, loaded).await {
+            Ok(interface) => match interface.status_runs().await {
+                Ok(runs) => {
+                    loaded.with(|graph| graph.reconcile_runs(&runs, now_ms()));
+                    let ghcr = ghcr_config(env, loaded);
+                    match routes::reconcile_missing_runs(
+                        loaded,
+                        db,
+                        &interface,
+                        &ghcr,
+                        &runs,
+                        now_ms(),
+                    )
                     .await
-                    .map_err(route_error)?;
+                    {
+                        Ok(outcome) if outcome.probed > 0 => {
+                            tracing::info!(
+                                probed = outcome.probed,
+                                settled = outcome.settled,
+                                renewed = outcome.renewed,
+                                unapplied = outcome.unapplied,
+                                "post-wake lost-delivery reconcile probed missing bound claims"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => return Err(route_error(error)),
+                    }
+                }
+                Err(error) => {
+                    dispatch::retain_ci_limit(loaded, db, &error, now_ms())
+                        .await
+                        .map_err(route_error)?;
+                    loaded.with(|graph| graph.reconcile_failed(now_ms()));
+                    tracing::warn!(%error, "post-wake CI status reconcile failed — keeping replayed state");
+                }
+            },
+            Err(error) => {
                 loaded.with(|graph| graph.reconcile_failed(now_ms()));
                 tracing::warn!(%error, "post-wake CI status reconcile failed — keeping replayed state");
             }
@@ -1984,7 +2008,7 @@ pub(super) async fn settle_meter(
     meter: &Meter,
     env: &WasmEnv,
     residency: &Residency,
-    multiplier: f64,
+    budgets: meter::CostBudgetConfig,
 ) {
     // A reset leaves the graph empty; settling wakes it first — on a
     // metered handle: the wake's reads and the freeze append below are
@@ -2006,7 +2030,7 @@ pub(super) async fn settle_meter(
         meter,
         graph,
         &sink,
-        multiplier,
+        budgets,
         now_ms(),
         &iso_now(),
     )
@@ -2218,7 +2242,7 @@ async fn run_alarm(
     residency: Residency,
 ) -> Result<&'static str> {
     let _invocation = budget_probe_enabled(&env).then(|| graph.probe_invocation());
-    let multiplier = cost_budget_multiplier(&env)?;
+    let budgets = cost_budget_config(&env)?;
     let (metered, meter) = Meter::wrap(db.clone(), &graph);
     let meter = if budget_probe_enabled(&env) {
         meter.with_ledger_op(stow_types::do_budgets::LEDGER_OP_ALARM.to_owned())
@@ -2241,7 +2265,7 @@ async fn run_alarm(
         Ok("ok")
     }
     .await;
-    settle_meter(&graph, &db, &meter, &env, &residency, multiplier).await;
+    settle_meter(&graph, &db, &meter, &env, &residency, budgets).await;
     result
 }
 
@@ -2340,6 +2364,22 @@ async fn ci_interface(
     }
 }
 
+/// GHCR verification configuration for lost-delivery reconciliation
+/// (stow#1071, stow#526), sharing the isolate's cached registry tokens.
+fn ghcr_config(env: &WasmEnv, graph: graph::LoadedGraph<'_>) -> crate::api::GhcrConfig {
+    let local_ci = read_optional_string_binding(env, STOW_LOCAL_CI_URL_BINDING).is_some();
+    crate::api::GhcrConfig {
+        base_url: read_optional_string_binding(env, crate::entry::GHCR_BASE_URL_BINDING)
+            .unwrap_or_else(|| crate::ghcr::default_base_url().to_owned()),
+        tokens: graph.registry_tokens().clone(),
+        trust_mode: if local_ci {
+            crate::records_verify::TrustMode::MockEnvelope
+        } else {
+            crate::records_verify::TrustMode::FulcioBuildWorkflow
+        },
+    }
+}
+
 /// The credential arm a dispatch resolves — `STOW_LOCAL_CI_URL` for the
 /// mock stack, the GitHub App bindings otherwise. Shared by the alarm's
 /// dispatch pass and the request lane's inline admit dispatch.
@@ -2435,6 +2475,32 @@ pub(super) async fn dispatch_pass(
         match interface.status_runs().await {
             Ok(listed) => {
                 graph.with(|graph| graph.reconcile_runs(&listed, now_ms()));
+                let ghcr = ghcr_config(env, graph);
+                match routes::reconcile_missing_runs(
+                    graph,
+                    db,
+                    &interface,
+                    &ghcr,
+                    &listed,
+                    now_ms(),
+                )
+                .await
+                {
+                    Ok(outcome) if outcome.probed > 0 => {
+                        tracing::info!(
+                            probed = outcome.probed,
+                            settled = outcome.settled,
+                            renewed = outcome.renewed,
+                            unapplied = outcome.unapplied,
+                            "dispatch-pass lost-delivery reconcile probed missing bound claims"
+                        );
+                        if outcome.settled > 0 {
+                            admit_backlog(graph, db, settings).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => return Err(route_error(error)),
+                }
             }
             Err(error) => {
                 dispatch::retain_ci_limit(graph, db, &error, now_ms())
@@ -2584,30 +2650,13 @@ fn read_optional_i64_binding(env: &WasmEnv, binding_name: &str) -> Result<Option
     Ok(Some(parsed))
 }
 
-fn read_optional_f64_binding(env: &WasmEnv, binding_name: &str) -> Result<Option<f64>> {
-    let value = Reflect::get(env.as_js(), &JsValue::from_str(binding_name))
-        .map_err(|error| Error::msg(format!("{error:?}")))?;
-    if value.is_undefined() || value.is_null() {
-        return Ok(None);
-    }
-    let raw = value.as_string().ok_or_else(|| {
-        Error::msg(format!(
-            "Cloudflare Workers binding '{binding_name}' must be a string when set"
-        ))
-    })?;
-    Ok(Some(
-        meter::parse_f64_binding(binding_name, &raw).map_err(Error::msg)?,
-    ))
-}
-
-/// `STOW_COST_BUDGET_MULTIPLIER`, parsed with the same error shape as
-/// every other optional binding — a value that is set but unparseable is
-/// a misconfiguration, not a quiet default.
-pub(super) fn cost_budget_multiplier(env: &WasmEnv) -> Result<f64> {
-    Ok(
-        read_optional_f64_binding(env, STOW_COST_BUDGET_MULTIPLIER_BINDING)?
-            .unwrap_or(meter::DEFAULT_COST_BUDGET_MULTIPLIER),
-    )
+/// Runtime cost-breaker bindings (`STOW_COST_BUDGET_MULTIPLIER`,
+/// `STOW_CF_DO_ROWS_READ_MONTHLY`, `STOW_CF_DO_ROWS_WRITTEN_MONTHLY`):
+/// read on every request and alarm so an allowance change takes effect on
+/// the next scheduler operation without a code change (stow#1045).
+pub(super) fn cost_budget_config(env: &WasmEnv) -> Result<meter::CostBudgetConfig> {
+    meter::CostBudgetConfig::from_lookup(|name| read_optional_string_binding(env, name))
+        .map_err(to_error)
 }
 
 fn to_error(error: impl std::fmt::Display) -> Error {
