@@ -61,6 +61,16 @@ on:
         description: JSON-encoded BuildTaskPayload
         required: true
         type: string
+      dist_server:
+        description: Optional pre-release dist server (https://dev-static.rust-lang.org)
+        required: false
+        type: string
+        default: ''
+      expected_rustc_full_version:
+        description: Optional pinned full `rustc --version` string (including commit hash)
+        required: false
+        type: string
+        default: ''
   workflow_call:
     inputs:
       # The build jobs' `name:` reads `inputs.task` even when they are
@@ -70,6 +80,16 @@ on:
         required: false
         type: string
         default: '{}'
+      dist_server:
+        description: Optional pre-release dist server (https://dev-static.rust-lang.org)
+        required: false
+        type: string
+        default: ''
+      expected_rustc_full_version:
+        description: Optional pinned full `rustc --version` string (including commit hash)
+        required: false
+        type: string
+        default: ''
       repack_rustc:
         description: Rustc whose published nodes are repacked into the single-pack layout
         required: false
@@ -122,6 +142,8 @@ jobs:
         with:
           task: ${{ inputs.task }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          dist-server: ${{ inputs.dist_server }}
+          expected-rustc-full-version: ${{ inputs.expected_rustc_full_version }}
       # stow#877: a duplicate dispatch — two submitters naming the same
       # task, or the concurrency group re-running a queued run — must not
       # compile twice. `records-exist` reads the task's
@@ -210,6 +232,8 @@ jobs:
         with:
           task: ${{ inputs.task }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          dist-server: ${{ inputs.dist_server }}
+          expected-rustc-full-version: ${{ inputs.expected_rustc_full_version }}
       - name: Replay without cached artifacts
         shell: bash
         run: |
@@ -249,6 +273,23 @@ jobs:
         with:
           binaries: stow-build
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      # Resolve whether the task's rustc comes from static.rust-lang.org or
+      # dev-static.rust-lang.org before installing it so publish validates
+      # against the exact same compiler commit and stamps `provisional`
+      # honestly (stow#282).
+      - name: Resolve toolchain dist server and provisional state
+        shell: bash
+        env:
+          TASK_RUSTC: ${{ fromJSON(inputs.task).rustc_version }}
+          INPUT_DIST_SERVER: ${{ inputs.dist_server }}
+          INPUT_EXPECTED_RUSTC_FULL: ${{ inputs.expected_rustc_full_version }}
+        run: |
+          set -euo pipefail
+          py="$(command -v python3 || command -v python)"
+          "$py" .github/actions/build-environment/resolve-toolchain-source.py \
+            --rustc-version "$TASK_RUSTC" \
+            --dist-server "$INPUT_DIST_SERVER" \
+            --expected-rustc-full-version "$INPUT_EXPECTED_RUSTC_FULL"
       # The publish stage re-resolves the task's closure under the pinned
       # toolchain (ci/src/closure.rs) and refuses a rustc that is not the pin.
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master

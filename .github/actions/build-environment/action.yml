@@ -7,9 +7,36 @@ inputs:
   github-token:
     description: Read-only token for the pinned toolchain artifact
     required: true
+  dist-server:
+    description: Optional pre-release dist server (https://dev-static.rust-lang.org)
+    required: false
+    default: ''
+  expected-rustc-full-version:
+    description: Optional pinned full `rustc --version` string (including commit hash)
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
+    # Determine whether this task's rustc is already shipped on
+    # static.rust-lang.org or is an upcoming pre-release on
+    # dev-static.rust-lang.org (stow#282). Exports RUSTUP_DIST_SERVER (for
+    # pre-releases), STOW_PROVISIONAL_BUILD, and STOW_EXPECTED_RUSTC_FULL_VERSION
+    # before dtolnay/rust-toolchain runs so rustup fetches from the right
+    # server and stow-build pins the exact compiler commit hash.
+    - name: Resolve toolchain dist server and provisional state
+      shell: bash
+      env:
+        TASK_RUSTC: ${{ fromJSON(inputs.task).rustc_version }}
+        INPUT_DIST_SERVER: ${{ inputs.dist-server }}
+        INPUT_EXPECTED_RUSTC_FULL: ${{ inputs.expected-rustc-full-version }}
+      run: |
+        set -euo pipefail
+        py="$(command -v python3 || command -v python)"
+        "$py" "${{ github.action_path }}/resolve-toolchain-source.py" \
+          --rustc-version "$TASK_RUSTC" \
+          --dist-server "$INPUT_DIST_SERVER" \
+          --expected-rustc-full-version "$INPUT_EXPECTED_RUSTC_FULL"
     # The build pins RUSTUP_TOOLCHAIN=<task.rustc_version>, which rustup
     # resolves as a distinct toolchain from `stable`; installing `stable`
     # here would leave the pinned toolchain without the target's std.

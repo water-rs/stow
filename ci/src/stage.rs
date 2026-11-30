@@ -31,6 +31,7 @@ const TASK_FILE: &str = "task.json";
 const SCAN_FILE: &str = "scan.json";
 const CONSUMED_FILE: &str = "consumed.json";
 const PLAN_FILE: &str = "upload-plan.json";
+const RUSTC_VERSION_FILE: &str = "rustc-version.txt";
 const BLOBS_DIR: &str = "blobs";
 
 /// A build job's output, read back with every path made absolute and every
@@ -43,6 +44,9 @@ pub struct BuildOutput {
     /// The cache-consumption claims the build made — every one still has to
     /// match the signed index before it counts as covered.
     pub consumed: Vec<ConsumedArtifact>,
+    /// Exact `rustc --version` line the untrusted build stage compiled with
+    /// (stow#282); the publish stage checks it against its own toolchain.
+    pub rustc_full_version: String,
 }
 
 /// Write the build job's output directory. Planned output paths are rewritten
@@ -52,6 +56,7 @@ pub async fn write_build_output(
     task: &BuildTaskPayload,
     scanned: &ScanReport,
     plan: &[PlannedArtifact],
+    rustc_full_version: &str,
 ) -> stow_types::error::Result<()> {
     let blobs_dir = dir.join(BLOBS_DIR);
     create_dir_all(&blobs_dir)
@@ -108,6 +113,7 @@ pub async fn write_build_output(
     )
     .await?;
     write(dir.join(PLAN_FILE), serde_json::to_vec_pretty(&relocated)?).await?;
+    write(dir.join(RUSTC_VERSION_FILE), rustc_full_version.as_bytes()).await?;
     tracing::info!(
         output_dir = %dir.display(),
         artifacts = relocated.len(),
@@ -178,12 +184,24 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
         .wrap_err_with(|| format!("read {CONSUMED_FILE} from {}", dir.display()))?;
     let consumed: Vec<ConsumedArtifact> =
         serde_json::from_str(&consumed_json).wrap_err_with(|| format!("parse {CONSUMED_FILE}"))?;
+    let rustc_full_version = read_to_string(dir.join(RUSTC_VERSION_FILE))
+        .await
+        .wrap_err_with(|| format!("read {RUSTC_VERSION_FILE} from {}", dir.display()))?
+        .trim()
+        .to_owned();
+    if rustc_full_version.is_empty() {
+        return Err(stow_types::stow_error!(
+            "{RUSTC_VERSION_FILE} in {} is empty",
+            dir.display()
+        ));
+    }
 
     Ok(BuildOutput {
         programs: serde_json::from_slice(&read(dir.join("programs.json")).await?)?,
         task,
         plan,
         consumed,
+        rustc_full_version,
     })
 }
 
@@ -303,6 +321,8 @@ mod tests {
         }
     }
 
+    const TEST_RUSTC_FULL: &str = "rustc 1.91.1 (04b871bb4 2026-01-01)";
+
     #[tokio::test]
     async fn round_trips_blobs_content_addressed() {
         let source = tempfile::tempdir().unwrap();
@@ -311,12 +331,19 @@ mod tests {
         std::fs::write(&rlib, b"rlib bytes").unwrap();
         let plan = vec![planned(rlib, b"rlib bytes")];
 
-        write_build_output(output_dir.path(), &task(), &EMPTY_SCAN, &plan)
-            .await
-            .unwrap();
+        write_build_output(
+            output_dir.path(),
+            &task(),
+            &EMPTY_SCAN,
+            &plan,
+            TEST_RUSTC_FULL,
+        )
+        .await
+        .unwrap();
         let output = read_build_output(output_dir.path()).await.unwrap();
 
         assert_eq!(output.task, task());
+        assert_eq!(output.rustc_full_version, TEST_RUSTC_FULL);
         let path = &output.plan[0].outputs[0].path;
         assert!(path.is_absolute());
         assert!(path.starts_with(output_dir.path().join("blobs")));
@@ -340,7 +367,7 @@ mod tests {
             consumed: Vec::new(),
         };
 
-        write_build_output(output_dir.path(), &task(), &report, &[])
+        write_build_output(output_dir.path(), &task(), &report, &[], TEST_RUSTC_FULL)
             .await
             .unwrap();
 
@@ -359,9 +386,15 @@ mod tests {
         let rlib = source.path().join("libdemo.rlib");
         std::fs::write(&rlib, b"rlib bytes").unwrap();
         let plan = vec![planned(rlib, b"rlib bytes")];
-        write_build_output(output_dir.path(), &task(), &EMPTY_SCAN, &plan)
-            .await
-            .unwrap();
+        write_build_output(
+            output_dir.path(),
+            &task(),
+            &EMPTY_SCAN,
+            &plan,
+            TEST_RUSTC_FULL,
+        )
+        .await
+        .unwrap();
         let blob = output_dir
             .path()
             .join("blobs")
@@ -379,9 +412,15 @@ mod tests {
         let rlib = source.path().join("libdemo.rlib");
         std::fs::write(&rlib, b"rlib bytes").unwrap();
         let plan = vec![planned(rlib, b"rlib bytes")];
-        write_build_output(output_dir.path(), &task(), &EMPTY_SCAN, &plan)
-            .await
-            .unwrap();
+        write_build_output(
+            output_dir.path(),
+            &task(),
+            &EMPTY_SCAN,
+            &plan,
+            TEST_RUSTC_FULL,
+        )
+        .await
+        .unwrap();
         let plan_path = output_dir.path().join("upload-plan.json");
         let rewritten = std::fs::read_to_string(&plan_path)
             .unwrap()

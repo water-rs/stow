@@ -1715,6 +1715,8 @@ mod tests {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TARGET.parse().expect("target"),
                 rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+                rustc_full_version: None,
+                provisional: false,
                 generated_at: "2026-11-29T00:00:00Z".to_owned(),
                 generation,
                 row_count: count as u64,

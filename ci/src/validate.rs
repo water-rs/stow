@@ -682,6 +682,8 @@ pub mod tests {
                     format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
                     target: task.target.clone(),
                     rustc_version: task.rustc_version.clone(),
+                    rustc_full_version: None,
+                    provisional: false,
                     generated_at: String::new(),
                     generation: 1,
                     row_count: 0,
@@ -1118,6 +1120,8 @@ pub mod tests {
             artifacts: stow_types::upload_plan::build_artifact_records(plan, &coordinates, &floors)
                 .expect("records"),
             local_programs: Vec::new(),
+            rustc_full_version: None,
+            provisional: false,
         }
     }
 

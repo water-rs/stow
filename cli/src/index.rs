@@ -28,7 +28,7 @@ use futures_lite::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use stow_types::error::Context;
 use stow_types::identity::{TargetTriple, WireRustcVersion};
-use stow_types::index::{ArtifactIndex, STOW_INDEX_MEDIA_TYPE, index_tag};
+use stow_types::index::{ArtifactIndex, IndexChannel, STOW_INDEX_MEDIA_TYPE};
 use stow_types::registry::{CacheRepository, cache_repository};
 
 use crate::config::StowConfig;
@@ -148,7 +148,15 @@ pub async fn ensure_slice(
     target: &str,
     rustc_version: &str,
 ) -> Result<IndexSlice, SliceFetchError> {
-    fetch_slice(config, target, rustc_version, Revalidation::PastInterval).await
+    fetch_slice(
+        config,
+        target,
+        rustc_version,
+        IndexChannel::Live,
+        None,
+        Revalidation::PastInterval,
+    )
+    .await
 }
 
 /// The slices one build has fetched, by `(target, rustc_version)`: a
@@ -272,7 +280,12 @@ pub async fn cached_slice(
     target: &str,
     rustc_version: &str,
 ) -> stow_types::error::Result<Option<IndexSlice>> {
-    load_cached(&slice_dir(config, target, rustc_version)).await
+    load_cached(
+        &slice_dir_in(config, target, rustc_version, IndexChannel::Live),
+        IndexChannel::Live,
+        None,
+    )
+    .await
 }
 
 /// The cached slice's manifest digest from `current.json` without reading or
@@ -303,7 +316,15 @@ pub async fn refresh_slice(
     target: &str,
     rustc_version: &str,
 ) -> Result<IndexSlice, SliceFetchError> {
-    fetch_slice(config, target, rustc_version, Revalidation::Always).await
+    fetch_slice(
+        config,
+        target,
+        rustc_version,
+        IndexChannel::Live,
+        None,
+        Revalidation::Always,
+    )
+    .await
 }
 
 /// The build prefetch's slice: the registry's current answer and nothing
@@ -322,7 +343,45 @@ pub async fn confirmed_slice(
     target: &str,
     rustc_version: &str,
 ) -> Result<IndexSlice, SliceFetchError> {
-    fetch_slice(config, target, rustc_version, Revalidation::Required).await
+    fetch_slice(
+        config,
+        target,
+        rustc_version,
+        IndexChannel::Live,
+        None,
+        Revalidation::Required,
+    )
+    .await
+}
+
+/// The CI build prefetch's provisional slice for an unshipped pre-release
+/// toolchain from `dev-static.rust-lang.org` (stow#282): pulls from
+/// `provisional-index.<target>.<rustc>`, caches separately from consumer
+/// slices, and requires `header.provisional == true` and
+/// `header.rustc_full_version == Some(expected_rustc_full_version)`.
+///
+/// Never called by end-user CLI commands — consumers only read live slices.
+///
+/// # Errors
+///
+/// Returns an error when the registry is unreachable, the slice fails
+/// verification, or its header is not provisional for
+/// `expected_rustc_full_version`.
+pub async fn confirmed_provisional_slice(
+    config: &StowConfig,
+    target: &str,
+    rustc_version: &str,
+    expected_rustc_full_version: &str,
+) -> Result<IndexSlice, SliceFetchError> {
+    fetch_slice(
+        config,
+        target,
+        rustc_version,
+        IndexChannel::Provisional,
+        Some(expected_rustc_full_version),
+        Revalidation::Required,
+    )
+    .await
 }
 
 /// How much of the cached slice [`fetch_slice`] may serve without the
@@ -408,16 +467,18 @@ async fn fetch_slice(
     config: &StowConfig,
     target: &str,
     rustc_version: &str,
+    channel: IndexChannel,
+    expected_rustc_full_version: Option<&str>,
     revalidation: Revalidation,
 ) -> Result<IndexSlice, SliceFetchError> {
-    let dir = slice_dir(config, target, rustc_version);
+    let dir = slice_dir_in(config, target, rustc_version, channel);
     let pointer = read_pointer(&dir).await?;
     // A commit landing between the pointer read and the load serves its
     // newer generation, which is at least as fresh.
     if revalidation == Revalidation::PastInterval
         && let Some(pointer) = &pointer
         && pointer_is_fresh(pointer, config.index_refresh_interval)
-        && let Some(slice) = load_cached(&dir).await?
+        && let Some(slice) = load_cached(&dir, channel, expected_rustc_full_version).await?
     {
         return Ok(slice);
     }
@@ -425,7 +486,7 @@ async fn fetch_slice(
     // format bump republishes every slice, so the tag's manifest digest
     // has moved and the revalidation below picks the new one.
 
-    let tag = index_tag(target, rustc_version);
+    let tag = channel.index_tag(target, rustc_version);
     let base = stow_oci::RegistryBase::parse(&config.registry_base_url)?;
     let http = config.registry_http().await?;
     let repository = cache_repository(
@@ -445,12 +506,19 @@ async fn fetch_slice(
             // answer is an empty index; even a cached slice names
             // artifacts a package reset took away.
             Err(error) if error.is_package_missing() => {
-                return empty_slice(target, rustc_version).map_err(Into::into);
+                return empty_slice(target, rustc_version, channel, expected_rustc_full_version)
+                    .map_err(Into::into);
             }
             Ok(remote_digest) => {
                 if let Some((pointer, blob)) =
                     write_slice(&dir, move |slice| slice.confirm(&remote_digest)).await?
-                    && let Some(slice) = decode_cached(pointer.manifest_digest, blob).await?
+                    && let Some(slice) = decode_cached(
+                        pointer.manifest_digest,
+                        blob,
+                        channel,
+                        expected_rustc_full_version,
+                    )
+                    .await?
                 {
                     return Ok(slice);
                 }
@@ -473,7 +541,8 @@ async fn fetch_slice(
                     tag = %tag,
                     "index refresh failed; serving cached slice"
                 );
-                if let Some(slice) = load_cached(&dir).await? {
+                if let Some(slice) = load_cached(&dir, channel, expected_rustc_full_version).await?
+                {
                     return Ok(slice);
                 }
             }
@@ -488,11 +557,14 @@ async fn fetch_slice(
         &tag,
         target,
         rustc_version,
+        channel,
+        expected_rustc_full_version,
         pointer.is_some(),
     )
     .await?
     else {
-        return empty_slice(target, rustc_version).map_err(Into::into);
+        return empty_slice(target, rustc_version, channel, expected_rustc_full_version)
+            .map_err(Into::into);
     };
     commit_slice(&dir, &manifest_digest, blob, index.rows.len() as u64).await?;
     Ok(IndexSlice {
@@ -506,7 +578,12 @@ async fn fetch_slice(
 /// misses. Both a missing `stow-cache-v2-<rustc>` package and a newly created
 /// package whose `index.<target>.<rustc>` tag has not landed yet read the same
 /// until the first slice publish lands.
-fn empty_slice(target: &str, rustc_version: &str) -> stow_types::error::Result<IndexSlice> {
+fn empty_slice(
+    target: &str,
+    rustc_version: &str,
+    channel: IndexChannel,
+    expected_rustc_full_version: Option<&str>,
+) -> stow_types::error::Result<IndexSlice> {
     Ok(IndexSlice {
         manifest_digest: None,
         index: Arc::new(ArtifactIndex {
@@ -517,6 +594,8 @@ fn empty_slice(target: &str, rustc_version: &str) -> stow_types::error::Result<I
                 rustc_version: WireRustcVersion::parse(rustc_version).map_err(|error| {
                     stow_types::stow_error!("rustc version {rustc_version}: {error}")
                 })?,
+                rustc_full_version: expected_rustc_full_version.map(str::to_owned),
+                provisional: channel.is_provisional(),
                 generated_at: String::new(),
                 generation: 0,
                 row_count: 0,
@@ -546,6 +625,8 @@ async fn download_verified_slice(
     tag: &str,
     target: &str,
     rustc_version: &str,
+    channel: IndexChannel,
+    expected_rustc_full_version: Option<&str>,
     has_cached_pointer: bool,
 ) -> Result<Option<(Vec<u8>, String, ArtifactIndex)>, SliceFetchError> {
     let trust = verify::spawn_trust(config);
@@ -623,7 +704,48 @@ async fn download_verified_slice(
         )
         .into());
     }
+    validate_slice_channel(&index.header, tag, channel, expected_rustc_full_version)?;
     Ok(Some((blob, manifest_digest, index)))
+}
+
+/// Enforce provisional isolation (stow#282): live consumer reads refuse any
+/// slice marked `provisional`, and provisional CI reads require both
+/// `provisional == true` and an exact `rustc_full_version` match.
+fn validate_slice_channel(
+    header: &stow_types::index::ArtifactIndexHeader,
+    label: &str,
+    channel: IndexChannel,
+    expected_rustc_full_version: Option<&str>,
+) -> stow_types::error::Result<()> {
+    match channel {
+        IndexChannel::Live => {
+            if header.provisional {
+                return Err(stow_types::stow_error!(
+                    "refusing to serve provisional pre-release index slice {label}"
+                ));
+            }
+        }
+        IndexChannel::Provisional => {
+            if !header.provisional {
+                return Err(stow_types::stow_error!(
+                    "provisional index slice {label} is not marked provisional"
+                ));
+            }
+            let expected = expected_rustc_full_version.ok_or_else(|| {
+                stow_types::stow_error!(
+                    "provisional index slice {label} requires an expected rustc_full_version"
+                )
+            })?;
+            if header.rustc_full_version.as_deref() != Some(expected) {
+                return Err(stow_types::stow_error!(
+                    "provisional index slice {label} was built with {:?}, expected {:?}",
+                    header.rustc_full_version,
+                    expected
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a refresh writes once its download verified, under the slice's
@@ -653,11 +775,21 @@ async fn read_pointer(dir: &Path) -> stow_types::error::Result<Option<SlicePoint
 /// The cached slice `dir` holds: the pointer and the blob it names, read
 /// together under the slice's shared lock so no commit lands between
 /// them, then decoded off the lock.
-async fn load_cached(dir: &Path) -> stow_types::error::Result<Option<IndexSlice>> {
+async fn load_cached(
+    dir: &Path,
+    channel: IndexChannel,
+    expected_rustc_full_version: Option<&str>,
+) -> stow_types::error::Result<Option<IndexSlice>> {
     let Some(Some((pointer, blob))) = read_slice(dir, LockedSlice::load).await? else {
         return Ok(None);
     };
-    decode_cached(pointer.manifest_digest, blob).await
+    decode_cached(
+        pointer.manifest_digest,
+        blob,
+        channel,
+        expected_rustc_full_version,
+    )
+    .await
 }
 
 /// Decode a cached blob. `None` when it carries a foreign
@@ -668,12 +800,22 @@ async fn load_cached(dir: &Path) -> stow_types::error::Result<Option<IndexSlice>
 async fn decode_cached(
     manifest_digest: String,
     blob: Vec<u8>,
+    channel: IndexChannel,
+    expected_rustc_full_version: Option<&str>,
 ) -> stow_types::error::Result<Option<IndexSlice>> {
     match smol::unblock(move || ArtifactIndex::decode(&blob)).await {
-        Ok(index) => Ok(Some(IndexSlice {
-            manifest_digest: Some(manifest_digest),
-            index: Arc::new(index),
-        })),
+        Ok(index) => {
+            validate_slice_channel(
+                &index.header,
+                &manifest_digest,
+                channel,
+                expected_rustc_full_version,
+            )?;
+            Ok(Some(IndexSlice {
+                manifest_digest: Some(manifest_digest),
+                index: Arc::new(index),
+            }))
+        }
         Err(stow_types::index::IndexDecodeError::Format { .. }) => Ok(None),
         Err(error) => Err(error).wrap_err("decode cached index slice"),
     }
@@ -898,9 +1040,22 @@ fn blob_name(manifest_digest: &str) -> String {
 }
 
 fn slice_dir(config: &StowConfig, target: &str, rustc_version: &str) -> PathBuf {
+    slice_dir_in(config, target, rustc_version, IndexChannel::Live)
+}
+
+fn slice_dir_in(
+    config: &StowConfig,
+    target: &str,
+    rustc_version: &str,
+    channel: IndexChannel,
+) -> PathBuf {
+    let subdir = match channel {
+        IndexChannel::Live => "index",
+        IndexChannel::Provisional => "provisional-index",
+    };
     config
         .cache_dir
-        .join("index")
+        .join(subdir)
         .join(target)
         .join(rustc_version)
 }
@@ -1055,6 +1210,8 @@ mod tests {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse(TARGET).expect("target"),
                 rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+                rustc_full_version: None,
+                provisional: false,
                 generated_at: "2026-09-24T12:00:00Z".to_owned(),
                 generation: 1,
                 row_count: rows.len() as u64,
@@ -1063,6 +1220,23 @@ mod tests {
             build_scripts: Vec::new(),
             local_programs: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn consumer_cached_slice_refuses_provisional_index() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tempdir.path());
+        let mut provisional = test_index(vec![test_row("aaaa")]);
+        provisional.header.provisional = true;
+        provisional.header.rustc_full_version =
+            Some("rustc 1.91.1 (a1b2c3d4e 2026-08-17)".to_owned());
+        write_cached_test_slice(&config, TARGET, RUSTC, &provisional)
+            .await
+            .expect("write cached slice");
+        let error = cached_slice(&config, TARGET, RUSTC)
+            .await
+            .expect_err("consumer path must refuse provisional slices");
+        assert!(error.to_string().contains("provisional"), "{error}");
     }
 
     /// stow#624: a build's slice fetches — the early one and the full
@@ -1127,7 +1301,7 @@ mod tests {
             .expect("pointer");
         assert_eq!(pointer.manifest_digest, digest);
         assert_eq!(pointer.row_count, 2);
-        let loaded = load_cached(&dir)
+        let loaded = load_cached(&dir, IndexChannel::Live, None)
             .await
             .expect("load cached")
             .expect("readable format");
@@ -1151,7 +1325,10 @@ mod tests {
             .expect("commit");
 
         assert!(
-            load_cached(&dir).await.expect("load cached").is_none(),
+            load_cached(&dir, IndexChannel::Live, None)
+                .await
+                .expect("load cached")
+                .is_none(),
             "a foreign format reads as an absent slice, not an error"
         );
     }
@@ -1488,7 +1665,7 @@ mod tests {
         assert!(
             error.to_string().contains(&format!(
                 "revalidate index slice {}",
-                index_tag(TARGET, RUSTC)
+                stow_types::index::index_tag(TARGET, RUSTC)
             )),
             "names the slice: {error}"
         );
