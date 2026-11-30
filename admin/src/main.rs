@@ -20,7 +20,6 @@ mod dump;
 mod github;
 mod index_cmd;
 mod index_migrate_records;
-mod index_resign;
 mod launch_model;
 mod login;
 mod lookup_r2;

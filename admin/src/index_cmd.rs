@@ -51,7 +51,7 @@ use zenwave::ResponseExt as _;
 /// anonymous session already honors the registry's rate limit, so this
 /// bounds in-flight work, not throughput. A pull is one registry round
 /// trip, so the export's length is the new records over this bound: 16
-/// in flight could not fold a full re-sign's 62,103 new records inside
+/// in flight could not fold a full sweep's 62,103 new records inside
 /// the job's 30 minutes, and 64 does with room to spare.
 const RECORDS_PULL_CONCURRENCY: usize = 64;
 /// Published slices or previous `index`/`folded` pairs pulled in flight.
@@ -120,11 +120,6 @@ pub enum IndexCommand {
     /// list `index-publish.yml` iterates, read from the binary so the
     /// workflow never carries its own copy.
     Targets,
-    /// The one-time re-sign of a rustc's published `index`/`folded`
-    /// slices from the branch identity to this run's release-tag
-    /// identity; `index-publish.yml` runs it with `resign: true`. A rerun
-    /// writes nothing.
-    Resign(crate::index_resign::IndexResignArgs),
     /// The one-time migration of legacy `records-*` and `built-*` tags
     /// from standalone `.sig` images to inline `dev.stow.records.signatures`
     /// annotations (stow#1627); `index-publish.yml` runs it with
@@ -315,7 +310,6 @@ pub async fn run(
             render::emit_line(&CI_TARGET_TRIPLES.join("\n"));
             Ok(())
         }
-        IndexCommand::Resign(args) => crate::index_resign::run(args).await,
         IndexCommand::MigrateRecords(args) => crate::index_migrate_records::run(args).await,
         IndexCommand::Join(args) => index_join(args).await,
         IndexCommand::PublishLookup(args) => crate::lookup_r2::publish_lookup_files(args).await,

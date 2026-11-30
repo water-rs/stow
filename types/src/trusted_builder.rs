@@ -253,7 +253,7 @@ mod tests {
             |suffix: &str| format!("https://github.com/water-rs/stow/.github/workflows/{suffix}");
         assert!(build.matches(&at("build-crate.yml@refs/tags/v1.2.3")));
         for bad in [
-            "build-crate.yml@refs/heads/main",
+            "build-crate.yml@refs/heads/feature",
             "build-crate.yml@refs/tags/stow-cli-v1.2.3",
             "build-crate.yml@refs/tags/oci/v1.2.3",
             "build-crate.yml@refs/tags/v1.2",
