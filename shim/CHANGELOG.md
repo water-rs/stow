@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/water-rs/stow/compare/shim/v0.21.17...shim/v0.22.0) - 2026-11-30
+
+### Fixed
+
+- *(cli,shim)* preserve wrapped build-script mtime, fix Linux FUSE inode reuse race, and skip unit-graph lookup for path crates
+
+### Other
+
+- *(cli)* coalesce cold prefetches with compile-cost deadlines ([#676](https://github.com/water-rs/stow/pull/676)) and cache crates.io build-script runs
+
 ## [0.21.14](https://github.com/water-rs/stow/compare/shim/v0.21.13...shim/v0.21.14) - 2026-11-27
 
 ### Added

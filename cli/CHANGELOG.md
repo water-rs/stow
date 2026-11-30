@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/water-rs/stow/compare/v0.21.17...v0.22.0) - 2026-11-30
+
+### Added
+
+- *(ci,admin,cli)* preheat upcoming stable toolchains from dev-static pre-release with provisional index isolation and commit-pinned promotion
+
+### Fixed
+
+- *(cli)* validate on-disk slice pointer before reusing daemon HeldSlices
+- *(cli)* skip live service managers for isolated HOME/XDG unit directories
+- *(cli)* call SYS_renameat2 directly for musl compatibility
+- *(cli)* handle musl statfs.f_type width in fuse_cow and reclaimable
+- *(cli)* clear stow RUSTC_WRAPPER on internal cargo --unit-graph and harden daemon stop
+- *(cli,shim)* preserve wrapped build-script mtime, fix Linux FUSE inode reuse race, and skip unit-graph lookup for path crates
+- *(cli)* remove unused PathBuf import in index_schedule tests
+- *(cli)* use platform-absolute temp paths in systemd schedule tests and avoid cmd.exe parens block in fake rustc.cmd
+- *(cli)* enable askama on all platforms for systemd templates and expose daemon::windows crate-internally
+- *(cli)* gate macOS launch_agent usage and cross-OS lint attrs in index_schedule/commands
+- *(cli)* populate provisional and rustc_full_version in test ArtifactIndexHeader literals after #1779
+- *(cli)* prevent lockfile resolver downgrades and coverage regressions
+- *(cli,ci)* upgrade heel to 0.10.5 to fix Linux ptrace zombie deadlock
+- *(cli,ci)* use heel 0.10.3 with subreaper process isolation
+- *(cli)* use the published heel credential reset fix
+
+### Other
+
+- *(deps)* bump heel to 0.10.6 for Linux musl builds
+- *(linux)* ship static musl CLI and CI toolchain binaries
+- Merge remote-tracking branch 'origin/main' into fix/cli-remaining-issues
+- Merge remote-tracking branch 'origin/main' into perf/cli-cold-prefetch-and-buildscript
+- Merge pull request #1779 from water-rs/feat/prerelease-toolchain-preheat
+- Merge remote-tracking branch 'origin/main' into feat/prerelease-toolchain-preheat
+- Merge remote-tracking branch 'origin/main' into perf/cc-direct-mode-cache
+- *(cli)* cache C/C++ compiler fingerprints and direct-mode header manifests in daemon
+- *(cli,ci)* upgrade to heel 0.10.4 and expose audit_file_read_denials
+- Merge pull request #1748 from water-rs/fix/use-heel-0.10.2
+- *(cli)* observe the SQLite lock outside the sandbox
+
 ## [0.21.17](https://github.com/water-rs/stow/compare/v0.21.16...v0.21.17) - 2026-11-28
 
 ### Fixed

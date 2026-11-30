@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/water-rs/stow/compare/oci/v0.21.17...oci/v0.22.0) - 2026-11-30
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into fix/cli-remaining-issues
+- Merge pull request #1779 from water-rs/feat/prerelease-toolchain-preheat
+- Merge remote-tracking branch 'origin/main' into feat/prerelease-toolchain-preheat
+- Merge pull request #1776 from water-rs/chore/remove-resign-tool
+- *(ci,admin,oci)* remove one-time re-sign tool and refs/heads/main signing identity
+
 ## [0.21.16](https://github.com/water-rs/stow/compare/oci/v0.21.14...oci/v0.21.16) - 2026-11-28
 
 ### Fixed
