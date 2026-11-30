@@ -223,6 +223,45 @@ impl SourceProgress {
             }
         }
     }
+
+    /// Record one delivered project source: log its completion,
+    /// deliberate out-of-scope classification (stow#574, stow#575), or
+    /// failure, folding resolved tasks into `sources` and genuine
+    /// failures into `failures`.
+    fn collect_project(
+        &mut self,
+        source: impl std::fmt::Display,
+        result: Result<crate::projects::RepositoryResolve, String>,
+        sources: &mut Vec<Vec<EnqueueRequest>>,
+        non_additive: &mut crate::projects::NonAdditiveFeatures,
+        failures: &mut Vec<String>,
+    ) {
+        match result {
+            Ok(crate::projects::RepositoryResolve::Resolved {
+                tasks,
+                non_additive: source_non_additive,
+            }) => self.collect(
+                source,
+                Ok((tasks, source_non_additive)),
+                sources,
+                non_additive,
+                failures,
+            ),
+            Ok(crate::projects::RepositoryResolve::OutOfScope(classification)) => {
+                self.done += 1;
+                tracing::info!(
+                    %source,
+                    kind = classification.kind_label(),
+                    reason = %classification,
+                    done = self.done,
+                    total = self.total,
+                    elapsed_s = self.started.elapsed().as_secs_f64(),
+                    "project out of scope"
+                );
+            }
+            Err(error) => self.collect(source, Err(error), sources, non_additive, failures),
+        }
+    }
 }
 
 /// What the source lanes produced: one task list per resolved source,
@@ -334,7 +373,7 @@ async fn resolve_sources(
                         )
                     },
                     |_, dir, result| {
-                        progress.collect(
+                        progress.collect_project(
                             dir.display(),
                             result,
                             &mut sources,
@@ -399,7 +438,7 @@ fn resolve_projects_lane(
             )
         },
         |_, repo, result| {
-            progress.collect(repo, result, sources, non_additive, unresolved_projects);
+            progress.collect_project(repo, result, sources, non_additive, unresolved_projects);
         },
     )?;
     Ok(())

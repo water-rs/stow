@@ -22,10 +22,11 @@ use anyhow::Context as _;
 use cargo::CargoResult;
 use tracing::debug;
 
-/// Worker threads materializing one project's declared sources —
-/// synchronous `git` runs on scoped resolver threads; the lane's
-/// project pool of 4 bounds source fetches at 16 in flight.
-const SOURCE_TREE_WORKERS: usize = 4;
+/// Default worker count for materializing one project's declared
+/// sources, sized to the host's available parallelism.
+fn source_tree_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
 
 /// An exact git commit id, parsed by `gix-hash`'s own `ObjectId` —
 /// the sha1 object ids native git serves; nothing is hand-rolled.
@@ -376,9 +377,18 @@ fn establish_destinations(
 /// Fetch one declared source into its already-established
 /// destination and prove the checkout's `HEAD` is the declared
 /// commit.
-fn materialize_source(dest: &Path, source: &PreparedSourceTree) -> CargoResult<()> {
+fn materialize_source(
+    dest: &Path,
+    source: &PreparedSourceTree,
+    git_cache: Option<&Path>,
+) -> CargoResult<()> {
     let rel = source.destination().as_str();
-    crate::fetch::fetch_git(source.repo().as_str(), &source.commit().to_hex(), dest)?;
+    crate::fetch::fetch_git_with_cache(
+        source.repo().as_str(),
+        &source.commit().to_hex(),
+        dest,
+        git_cache,
+    )?;
     let head = rev_parse_head(dest)?;
     let expected = source.commit().to_hex();
     if head != expected {
@@ -392,21 +402,34 @@ fn materialize_source(dest: &Path, source: &PreparedSourceTree) -> CargoResult<(
 ///
 /// All destinations are created and proven canonically disjoint
 /// first — a conflicting declaration never gets half-fetched — then
-/// independent fetches fan out across at most
-/// [`SOURCE_TREE_WORKERS`] scoped threads, all joined before the
-/// first error surfaces. A project with a single source takes the
-/// direct path.
+/// independent fetches fan out across at most the host's available
+/// parallelism in scoped threads, all joined before the first error
+/// surfaces. A project with a single source takes the direct path.
 ///
 /// # Errors
 /// Destination containment/occupancy or a source fetch/commit check
 /// fails.
 pub fn prepare_source_trees(root: &Path, preparation: &SourcePreparation) -> CargoResult<()> {
+    prepare_source_trees_with_cache(root, preparation, None)
+}
+
+/// Like [`prepare_source_trees`], reusing bare git mirrors under
+/// `git_cache` when provided (stow#884).
+///
+/// # Errors
+/// Destination containment/occupancy or a source fetch/commit check
+/// fails.
+pub fn prepare_source_trees_with_cache(
+    root: &Path,
+    preparation: &SourcePreparation,
+    git_cache: Option<&Path>,
+) -> CargoResult<()> {
     let sources = preparation.sources();
     let destinations = establish_destinations(root, sources)?;
     if sources.len() == 1 {
-        return materialize_source(&destinations[0], &sources[0]);
+        return materialize_source(&destinations[0], &sources[0], git_cache);
     }
-    let workers = sources.len().min(SOURCE_TREE_WORKERS);
+    let workers = sources.len().min(source_tree_workers());
     let chunk = sources.len().div_ceil(workers);
     let jobs: Vec<(&PreparedSourceTree, &PathBuf)> = sources.iter().zip(&destinations).collect();
     std::thread::scope(|scope| {
@@ -415,7 +438,7 @@ pub fn prepare_source_trees(root: &Path, preparation: &SourcePreparation) -> Car
             .map(|batch| {
                 scope.spawn(move || {
                     for (source, dest) in batch {
-                        materialize_source(dest, source)?;
+                        materialize_source(dest, source, git_cache)?;
                     }
                     Ok::<(), anyhow::Error>(())
                 })

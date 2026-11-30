@@ -129,18 +129,26 @@ accept nothing else. See [`DEPLOYMENT.md`](DEPLOYMENT.md#operator-mutations).
   from the `stow_cache_misses` Analytics Engine dataset.
 - `stow-admin preheat projects submit [--file preheat/projects.toml] --rustc-version ... [--targets a,b] [--source-trees preheat/source-trees.toml] --yes`
   — resolve every repository the reviewed `preheat/projects.toml` lists:
-  stow-admin does a depth-1 git fetch of the repository and materializes
-  its pinned submodules recursively, drops the committed
+  stow-admin does a depth-1 git fetch of the repository (reusing bare
+  mirrors under `<resolve-root>/git-cache`, stow#884) and materializes
+  only pinned submodules reachable from the workspace's manifests
+  (stow#974), classifies deliberate out-of-scope repositories before
+  Cargo runs (nightly-pinned toolchains or nightly Cargo/rustc config
+  under a stable wave, stow#574; Cargo source replacements pointing at
+  missing generated vendor directories, stow#575), drops the committed
   `Cargo.lock` so cargo re-resolves the latest semver-compatible
-  versions, and runs the resolve once per CI target — in-process, four
-  projects at a time (`resolve::RESOLVE_CONCURRENCY`; cargo's
-  `GlobalContext` is not `Sync`, so each worker thread builds its own).
+  versions, and runs the resolve once per CI target — in-process, sized
+  to the host's available parallelism (`STOW_RESOLVE_CONCURRENCY`
+  overrides it; cargo's `GlobalContext` is not `Sync`, so each worker
+  thread builds its own).
   Every crates.io node in
   the resolve is enqueued as an ordinary crate task at its resolved
   feature set — feature sets are never merged — with its crates.io
   dependencies as `depends_on` edges at the same `(target,
-  rustc_version)`. A repository that fails to resolve is reported and
-  skipped; a project contributes names and feature sets, never version
+  rustc_version)`. Out-of-scope repositories are reported separately
+  with their classification; a repository that unexpectedly fails to
+  resolve is reported and skipped; a project contributes names and
+  feature sets, never version
   pins. `--source-trees` declares pinned extra source trees for
   projects whose checkout names inputs git does not carry — schema
   and semantics in [source-trees.md](source-trees.md).

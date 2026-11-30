@@ -5,22 +5,21 @@
 //! ## Concurrency
 //!
 //! cargo's `GlobalContext` is not `Sync`, so a lane fans its resolves
-//! out on [`RESOLVE_CONCURRENCY`] worker threads; each `resolve` call
-//! builds its own context on the calling thread. Every worker owns a
-//! `Resolver` on its own `CARGO_HOME` shard under one root
-//! (`STOW_RESOLVE_CARGO_HOME` when set, a per-process tempdir
-//! otherwise): a resolve holds cargo's `CacheLockMode::DownloadExclusive`
-//! package-cache lock for its whole selection phase, so workers on one
-//! shared home would serialize the network-bound index work the pool
-//! exists to overlap. The cost is an index/`.crate` body fetched up to
-//! once per worker instead of once per lane — bounded by the worker
-//! count, and amortized to nothing once the root survives across runs.
-//!
-//! The bound is small on purpose: a resolve spends most of its wall
-//! time in network round-trips (index files, `.crate` bodies, git
-//! fetches), so a handful of lanes already hides the latency while
-//! keeping crates.io/git pressure moderate.
+//! out on worker threads sized by [`default_resolve_concurrency`] (the
+//! host's `std::thread::available_parallelism`, overridable via
+//! `STOW_RESOLVE_CONCURRENCY`); each `resolve` call builds its own
+//! context on the calling thread. Every worker owns a `Resolver` on its
+//! own `CARGO_HOME` shard under one root (`STOW_RESOLVE_CARGO_HOME`
+//! when set, a per-process tempdir otherwise) and shares `<root>/git-cache`
+//! for bare git mirrors (stow#884): a resolve holds cargo's
+//! `CacheLockMode::DownloadExclusive` package-cache lock for its whole
+//! selection phase, so workers on one shared home would serialize the
+//! network-bound index work the pool exists to overlap. The cost is an
+//! index/`.crate` body fetched up to once per worker instead of once
+//! per lane — bounded by the worker count, and amortized to nothing
+//! once the root survives across runs.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -28,18 +27,23 @@ use std::sync::{Arc, mpsc};
 use stow_types::error::Context as _;
 use stow_types::identity::{TargetTriple, WireRustcVersion};
 
-/// How many resolves a lane runs at once; `STOW_RESOLVE_CONCURRENCY`
-/// overrides it — the measurement knob stow#884's tuning is read
-/// through.
-pub const RESOLVE_CONCURRENCY: usize = 4;
+/// Default worker count for resolve lanes: the host's available
+/// parallelism (`std::thread::available_parallelism`), falling back to
+/// `1` only if the OS cannot report it (stow#884).
+/// `STOW_RESOLVE_CONCURRENCY` overrides this default.
+#[must_use]
+pub fn default_resolve_concurrency() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
 
 /// The env var naming the shared resolve root: every resolve
 /// `CARGO_HOME` this process creates lives beneath it — `main` for the
-/// pool's own resolver, `worker-N` per [`ResolvePool::run`] worker.
+/// pool's own resolver, `worker-N` per [`ResolvePool::run`] worker, and
+/// `git-cache` for bare git mirrors shared across workers and runs.
 /// Unset, the root is a per-process tempdir.
 const RESOLVE_HOME_ENV: &str = "STOW_RESOLVE_CARGO_HOME";
 
-/// The env var overriding [`RESOLVE_CONCURRENCY`].
+/// The env var overriding [`default_resolve_concurrency`].
 const RESOLVE_CONCURRENCY_ENV: &str = "STOW_RESOLVE_CONCURRENCY";
 
 /// Where the pool's resolve `CARGO_HOME`s live: a caller-owned
@@ -95,7 +99,13 @@ impl ResolvePool {
             Some(root) => ResolveRoot::Persistent(PathBuf::from(root)),
             None => ResolveRoot::Temp(tempfile::tempdir().wrap_err("resolve root tempdir")?),
         };
-        let resolver = Self::resolver_at(&root.path().join("main"), rustc_version, shim.clone())?;
+        let git_cache = root.path().join("git-cache");
+        let resolver = Self::resolver_at(
+            &root.path().join("main"),
+            &git_cache,
+            rustc_version,
+            shim.clone(),
+        )?;
         Ok(Self {
             resolver: Arc::new(resolver),
             rustc_version: rustc_version.clone(),
@@ -105,14 +115,17 @@ impl ResolvePool {
         })
     }
 
-    /// A resolver whose `CARGO_HOME` is `home` — the one constructor
-    /// both the pool's own resolver and every worker's go through.
+    /// A resolver whose `CARGO_HOME` is `home` and whose git mirror
+    /// cache is `git_cache` — the one constructor both the pool's own
+    /// resolver and every worker's go through.
     fn resolver_at(
         home: &Path,
+        git_cache: &Path,
         rustc_version: &WireRustcVersion,
         shim_source: PathBuf,
     ) -> stow_types::error::Result<stow_resolver::Resolver> {
         stow_resolver::Resolver::with_cargo_home(home.to_path_buf(), rustc_version, shim_source)
+            .map(|resolver| resolver.with_git_cache(git_cache.to_path_buf()))
             .wrap_err(format!("resolver session for rustc {rustc_version}"))
     }
 
@@ -169,10 +182,12 @@ impl ResolvePool {
             return Ok(());
         }
         let workers = resolve_concurrency()?.min(items.len());
+        let git_cache = self.root.path().join("git-cache");
         let resolvers: Vec<stow_resolver::Resolver> = (0..workers)
             .map(|worker| {
                 Self::resolver_at(
                     &self.root.path().join(format!("worker-{worker}")),
+                    &git_cache,
                     &self.rustc_version,
                     self.shim_source.clone(),
                 )
@@ -231,17 +246,29 @@ impl ResolvePool {
     }
 }
 
-/// The worker bound: `RESOLVE_CONCURRENCY`, or
-/// `STOW_RESOLVE_CONCURRENCY` when set — the knob the concurrency
-/// measurements are taken through.
+/// The worker bound: [`default_resolve_concurrency`], or
+/// `STOW_RESOLVE_CONCURRENCY` when set (must be a positive whole number).
 fn resolve_concurrency() -> stow_types::error::Result<usize> {
     match std::env::var(RESOLVE_CONCURRENCY_ENV) {
-        Ok(raw) => raw.parse().wrap_err(format!(
-            "{RESOLVE_CONCURRENCY_ENV}={raw}: not a worker count"
-        )),
-        Err(std::env::VarError::NotPresent) => Ok(RESOLVE_CONCURRENCY),
+        Ok(raw) => resolve_concurrency_from(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => resolve_concurrency_from(None),
         Err(error) => Err(error).wrap_err(format!("read {RESOLVE_CONCURRENCY_ENV}")),
     }
+}
+
+/// Pure half of [`resolve_concurrency`], separated so unit tests verify
+/// parsing and default sizing without mutating process environment.
+fn resolve_concurrency_from(raw: Option<&str>) -> stow_types::error::Result<usize> {
+    raw.map_or_else(
+        || Ok(default_resolve_concurrency()),
+        |raw| {
+            raw.parse::<NonZeroUsize>()
+                .map(NonZeroUsize::get)
+                .wrap_err(format!(
+                    "{RESOLVE_CONCURRENCY_ENV}={raw}: not a positive worker count"
+                ))
+        },
+    )
 }
 
 /// The target list as plain strings — the resolver's wire shape.
@@ -299,6 +326,24 @@ fn join_workers(handles: Vec<std::thread::ScopedJoinHandle<'_, ()>>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn default_concurrency_uses_available_parallelism() {
+        let expected = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        assert_eq!(default_resolve_concurrency(), expected);
+        assert_eq!(resolve_concurrency_from(None).unwrap(), expected);
+    }
+
+    #[test]
+    fn concurrency_override_accepts_positive_and_rejects_zero_or_invalid() {
+        assert_eq!(resolve_concurrency_from(Some("8")).unwrap(), 8);
+        assert_eq!(resolve_concurrency_from(Some("1")).unwrap(), 1);
+        assert!(resolve_concurrency_from(Some("0")).is_err());
+        assert!(resolve_concurrency_from(Some("abc")).is_err());
+        assert!(resolve_concurrency_from(Some("-2")).is_err());
+    }
+
     #[test]
     fn worker_panic_payload_survives_scope() {
         let completed = std::sync::atomic::AtomicBool::new(false);
