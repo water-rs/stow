@@ -733,6 +733,10 @@ impl<O: Origin> Handler for Session<O> {
         self.env_cache.config()
     }
 
+    fn cc_cache(self: &Arc<Self>) -> Option<&crate::cc::CcDaemonCache> {
+        Some(self.handles.cc_cache())
+    }
+
     fn output_roots(self: &Arc<Self>) -> Option<&crate::daemon::session::invocation::OutputRoots> {
         Some(&self.build.roots)
     }

@@ -32,6 +32,7 @@ pub struct CacheDirHandles {
     slices: HeldSlices,
     bucket_handles: BucketCacheHandles,
     fuse_mount: Arc<std::sync::Mutex<Option<Arc<FuseMount>>>>,
+    cc_cache: crate::cc::CcDaemonCache,
 }
 
 impl Default for CacheDirHandles {
@@ -45,6 +46,7 @@ impl Default for CacheDirHandles {
             slices: HeldSlices::default(),
             bucket_handles: BucketCacheHandles::default(),
             fuse_mount: Arc::default(),
+            cc_cache: crate::cc::CcDaemonCache::default(),
         }
     }
 }
@@ -110,6 +112,13 @@ impl CacheDirHandles {
     #[must_use]
     pub fn slice_fetches(&self) -> SliceFetches {
         SliceFetches::backed_by(self.slices.clone())
+    }
+
+    /// Daemon-shared C/C++ compiler fingerprint cache and header-hash memo for
+    /// this cache directory.
+    #[must_use]
+    pub const fn cc_cache(&self) -> &crate::cc::CcDaemonCache {
+        &self.cc_cache
     }
 }
 
