@@ -111,17 +111,17 @@ fn write_fake_rustc(bin_dir: &Path, host: &str, version: &str) -> PathBuf {
         let path = bin_dir.join("rustc.cmd");
         let script = format!(
             "@echo off\r\n\
-             if \"%~1\"==\"-vV\" (\r\n\
-               echo rustc {version} (000000000 2026-01-01)\r\n\
-               echo binary: rustc\r\n\
-               echo commit-hash: 000000000\r\n\
-               echo commit-date: 2026-01-01\r\n\
-               echo host: {host}\r\n\
-               echo release: {version}\r\n\
-               echo LLVM version: 20.0.0\r\n\
-             ) else (\r\n\
-               echo rustc {version} (000000000 2026-01-01)\r\n\
-             )\r\n"
+             if \"%~1\"==\"-vV\" goto verbose\r\n\
+             echo rustc {version} (000000000 2026-01-01)\r\n\
+             exit /b 0\r\n\
+             :verbose\r\n\
+             echo rustc {version} (000000000 2026-01-01)\r\n\
+             echo binary: rustc\r\n\
+             echo commit-hash: 000000000\r\n\
+             echo commit-date: 2026-01-01\r\n\
+             echo host: {host}\r\n\
+             echo release: {version}\r\n\
+             echo LLVM version: 20.0.0\r\n"
         );
         std::fs::write(&path, script).expect("write fake rustc.cmd");
         path

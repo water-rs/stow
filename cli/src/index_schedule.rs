@@ -820,17 +820,18 @@ mod tests {
     fn systemd_units_render_install_idempotently_and_uninstall() {
         let dir = tempfile::tempdir().expect("tempdir");
         let units = dir.path().join("systemd/user");
-        let exe = PathBuf::from("/opt/stow/bin/stow cli");
+        let exe = dir.path().join("stow cli");
         let ctl = MockSystemctl::default();
 
         let first = install_systemd(&units, &exe, &ctl).expect("first install");
         assert!(first.activated);
         let service_text = std::fs::read_to_string(&first.service).expect("service");
         let timer_text = std::fs::read_to_string(&first.timer).expect("timer");
-        assert!(
-            service_text.contains(r#"ExecStart="/opt/stow/bin/stow cli" index refresh"#),
-            "{service_text}"
+        let expected_exec = format!(
+            "ExecStart={} index refresh",
+            systemd_quote_arg(&exe.to_string_lossy())
         );
+        assert!(service_text.contains(&expected_exec), "{service_text}");
         assert!(
             !service_text.contains("--rustc-version") && !service_text.contains("--target"),
             "{service_text}"
@@ -859,7 +860,7 @@ mod tests {
     fn systemd_install_writes_units_cleanly_when_no_user_bus_exists() {
         let dir = tempfile::tempdir().expect("tempdir");
         let units = dir.path().join("systemd/user");
-        let exe = PathBuf::from("/opt/stow/bin/stow-cli");
+        let exe = dir.path().join("stow-cli");
         let ctl = MockSystemctl {
             unavailable: true,
             ..MockSystemctl::default()
