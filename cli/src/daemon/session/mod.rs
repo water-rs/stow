@@ -340,11 +340,11 @@ impl<O: Origin> Session<O> {
         let in_flight = InFlightUnits::default();
         let resolution_done = ResolutionDone::pending();
         let ctx = BuildContext {
-            // Every session records its locally built crates: a session
-            // with no cache policy still serves remote artifacts, so a
-            // dependent of a locally built crate must be found and kept
-            // off the cache.
-            marks_dir: Some(dir.path().to_owned()),
+            // Every session records its locally built crates in daemon
+            // memory (stow#651): a session with no cache policy still serves
+            // remote artifacts, so a dependent of a locally built crate must
+            // be found and kept off the cache.
+            local_marks: Some(Arc::new(crate::provenance::LocalBuildMarks::default())),
             allowed,
             public_cache_target: build.public_cache_target.clone(),
             public_cache_disabled: build.public_cache_disabled,
@@ -779,7 +779,7 @@ impl<O: Origin> Handler for Session<O> {
                 .target
                 .clone()
                 .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
-            record_local_build_mark(&parsed, &target, self.ctx.marks_dir.as_deref()).await;
+            record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
             return Decision::Compile(Box::new(PostCompile {
                 parsed: Some(parsed),
                 env: invocation_env,
@@ -1225,7 +1225,7 @@ mod tests {
         );
         let dependent = rustc_args::ParsedRustcArgs::parse(&dependent).expect("parse dependent");
         assert!(
-            crate::must_build_locally(&dependent, HOST_TARGET, Some(session.dir.path())),
+            crate::must_build_locally(&dependent, HOST_TARGET, session.ctx.local_marks.as_deref()),
             "a dependent of a locally built crate must build locally"
         );
         session.end().await.expect("end the session");

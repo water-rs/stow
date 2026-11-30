@@ -245,6 +245,28 @@ fn hash_file_if_present(hasher: &mut Hasher, path: &Path) -> stow_types::error::
     }
 }
 
+/// Timestamp (`inserted_at_ms`) of a non-expired cached expanded graph entry
+/// without reading or deserializing its JSON payload (stow#705).
+///
+/// # Errors
+///
+/// Returns an error if the state database cannot be queried.
+pub async fn inserted_at(config: &StowConfig, key: &str) -> stow_types::error::Result<Option<i64>> {
+    let pool = config.state_db_pool().await?;
+    let now_ms: i64 = db_int(now_millis(), "lockfile graph cache current time")?;
+    let ttl_ms: i64 = db_int(duration_millis(CACHE_TTL), "lockfile graph cache TTL")?;
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT inserted_at_ms FROM lockfile_graph_cache \
+         WHERE cache_key = ? AND ? - inserted_at_ms < ?",
+    )
+    .bind(key)
+    .bind(now_ms)
+    .bind(ttl_ms)
+    .fetch_optional(&pool)
+    .await?;
+    Ok(row.map(|(inserted_at_ms,)| inserted_at_ms))
+}
+
 /// Look up a cached expanded graph by fingerprint key. Returns `None` on
 /// miss or expired TTL.
 #[tracing::instrument(name = "stow.lockfile_graph_cache.load", skip_all)]

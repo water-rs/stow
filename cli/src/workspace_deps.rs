@@ -31,7 +31,7 @@ pub struct SelectedRegistryDependency {
     pub host_side: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct PackageKey {
     pub(crate) crate_name: String,
     pub(crate) version: Version,
@@ -187,6 +187,41 @@ impl ExpandedDependencyGraph {
             ));
         }
         unit_node_profiles(&graph, target)
+    }
+
+    /// Build the [`crate::unit_node::UnitNodeTable`] for this graph in one
+    /// pass over `raw_unit_graph`, populating cargo's resolved features for
+    /// unnamed-profile units (e.g. `[profile.dev.package."*"] opt-level = 3`)
+    /// so local-cache (`local-crates-io`) storage and serving work cleanly.
+    ///
+    /// # Errors
+    /// As [`ExpandedDependencyGraph::node_profiles`].
+    pub fn unit_node_table(
+        &self,
+        target: Option<&str>,
+    ) -> stow_types::error::Result<crate::unit_node::UnitNodeTable> {
+        if self.raw_unit_graph.is_empty() {
+            return Err(stow_types::stow_error!(
+                "expanded dependency graph carries no raw unit graph (a pre-588 cached row) — cannot derive node profiles"
+            ));
+        }
+        let graph: UnitGraph<'_> = serde_json::from_slice(&self.raw_unit_graph)
+            .wrap_err("parse cargo --unit-graph JSON")?;
+        if graph.version != 1 {
+            return Err(stow_types::stow_error!(
+                "cargo --unit-graph reported version {}; only version 1 is understood",
+                graph.version
+            ));
+        }
+        let (profiles, features) = unit_node_profiles_and_features(&graph, target)?;
+        Ok(
+            crate::unit_node::UnitNodeTable::from_expanded_with_unnamed_features(
+                &self.entries,
+                &profiles,
+                &features,
+                target.is_some(),
+            ),
+        )
     }
 }
 
@@ -1124,9 +1159,19 @@ fn unit_node_profiles(
     graph: &UnitGraph<'_>,
     target: Option<&str>,
 ) -> stow_types::error::Result<crate::unit_node::NodeProfiles> {
+    Ok(unit_node_profiles_and_features(graph, target)?.0)
+}
+
+type NodeFeatureSets = BTreeMap<(stow_types::identity::CrateName, Version, bool), Vec<String>>;
+
+fn unit_node_profiles_and_features(
+    graph: &UnitGraph<'_>,
+    target: Option<&str>,
+) -> stow_types::error::Result<(crate::unit_node::NodeProfiles, NodeFeatureSets)> {
     let infos = unit_infos(graph)?;
     let sides = unit_sides(graph, target)?;
     let mut profiles = crate::unit_node::NodeProfiles::new();
+    let mut features = NodeFeatureSets::new();
     for (index, (unit, info)) in graph.units.iter().zip(infos.iter()).enumerate() {
         let Some((crate_name, version)) = info.library.clone() else {
             continue;
@@ -1140,11 +1185,17 @@ fn unit_node_profiles(
             if side == HOST && sides[index] & TARGET != 0 {
                 continue;
             }
+            let key = (crate_name.clone(), version.clone(), side == HOST);
             let profile = unit.profile.normalized(unit.pkg_id)?;
-            profiles.insert((crate_name.clone(), version.clone(), side == HOST), profile);
+            profiles.insert(key.clone(), profile);
+            let mut unit_features: Vec<String> =
+                unit.features.iter().map(|f| (*f).to_owned()).collect();
+            unit_features.sort();
+            unit_features.dedup();
+            features.insert(key, unit_features);
         }
     }
-    Ok(profiles)
+    Ok((profiles, features))
 }
 /// The named profile a task unit carries. Only a crates.io unit under a named
 /// profile mints a node, so only its profile is read; any other unit is a way
@@ -1910,7 +1961,15 @@ fn resolve_observed_unit<'r>(
             profile: observation.profile.clone(),
         },
     ) {
-        Ok(node) => Some(node),
+        Ok(crate::unit_node::ResolvedUnitNode::Named(node)) => Some(node),
+        Ok(crate::unit_node::ResolvedUnitNode::LocalOnly(_)) => {
+            tracing::debug!(
+                crate_name = %observation.crate_name,
+                crate_version = %observation.crate_version,
+                "observed unit is under no named profile; not minting it as a public miss"
+            );
+            None
+        }
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -3627,7 +3686,7 @@ mod unit_graph_tests {
         let profiles = graph.node_profiles(None).expect("node profiles");
         let table =
             crate::unit_node::UnitNodeTable::from_expanded(&graph.entries, &profiles, false);
-        let resolved_node = crate::unit_node::resolve_unit_node(
+        let resolved_node = match crate::unit_node::resolve_unit_node(
             table.coordinates(),
             table.consumer_spelled_target,
             &crate::unit_node::UnitEvidence {
@@ -3642,7 +3701,13 @@ mod unit_graph_tests {
                     .expect("probe-dep's target node has a profile"),
             },
         )
-        .expect("the inflated scan resolves to the graph's node");
+        .expect("the inflated scan resolves to the graph's node")
+        {
+            crate::unit_node::ResolvedUnitNode::Named(node) => node,
+            crate::unit_node::ResolvedUnitNode::LocalOnly(_) => {
+                panic!("probe-dep is under a named profile")
+            }
+        };
         assert_eq!(resolved_node.features, node.features.as_slice());
     }
 
@@ -3889,8 +3954,20 @@ mod unit_graph_tests {
                 },
             )
         };
-        assert!(compile(false).is_err(), "the target compile has no node");
-        assert!(compile(true).expect("the host compile's node").host_side);
+        assert!(
+            matches!(
+                compile(false).expect("unnamed profile resolves as local-only"),
+                crate::unit_node::ResolvedUnitNode::LocalOnly(node) if !node.host_side
+            ),
+            "the target compile is local-only (no public node)"
+        );
+        assert!(
+            matches!(
+                compile(true).expect("the host compile's node"),
+                crate::unit_node::ResolvedUnitNode::Named(node) if node.host_side
+            ),
+            "the host compile resolves to its named node"
+        );
     }
 
     /// The wrapped action picks the cargo subcommand whose unit graph it

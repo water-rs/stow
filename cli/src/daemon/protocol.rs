@@ -447,6 +447,65 @@ fn parse_header(header: [u8; HEADER_BYTES]) -> Result<(usize, u16)> {
     Ok((length - PROTOCOL_BYTES, protocol))
 }
 
+/// Error from [`read_frame_sync`]: distinguishes a socket read timeout from
+/// transport/framing failures so the synchronous wrapper client reports the
+/// same bound message as the async path.
+#[derive(Debug)]
+pub enum SyncReadError {
+    /// The stream's read timeout elapsed before a frame arrived.
+    TimedOut,
+    /// A transport or framing error.
+    Failed(String),
+}
+
+/// Read one frame from a blocking stream; `Ok(None)` when the peer closed
+/// cleanly between frames.
+///
+/// # Errors
+///
+/// Returns [`SyncReadError::TimedOut`] when the stream's read timeout elapses,
+/// or [`SyncReadError::Failed`] when the peer stalls mid-frame or announces a
+/// bad length.
+pub fn read_frame_sync<R: Read>(
+    reader: &mut R,
+) -> std::result::Result<Option<Frame>, SyncReadError> {
+    let is_timeout = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    };
+    let mut header = [0; HEADER_BYTES];
+    match reader.read_exact(&mut header[..1]) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) if is_timeout(&error) => return Err(SyncReadError::TimedOut),
+        Err(error) => {
+            return Err(SyncReadError::Failed(format!(
+                "read a daemon frame header: {error}"
+            )));
+        }
+    }
+    reader.read_exact(&mut header[1..]).map_err(|error| {
+        if is_timeout(&error) {
+            SyncReadError::TimedOut
+        } else {
+            SyncReadError::Failed(format!("read a daemon frame header: {error}"))
+        }
+    })?;
+    let (payload_length, protocol) =
+        parse_header(header).map_err(|error| SyncReadError::Failed(error.to_string()))?;
+    let mut payload = vec![0; payload_length];
+    reader.read_exact(&mut payload).map_err(|error| {
+        if is_timeout(&error) {
+            SyncReadError::TimedOut
+        } else {
+            SyncReadError::Failed(format!("read a daemon frame payload: {error}"))
+        }
+    })?;
+    Ok(Some(Frame { protocol, payload }))
+}
+
 /// Read one frame.
 ///
 /// # Errors
