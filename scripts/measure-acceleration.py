@@ -224,7 +224,8 @@ class Lab:
     def fresh(self, label):
         self.counter += 1
         path = self.work / f"{label}-{self.counter}"
-        path.mkdir()
+        path.mkdir(mode=0o700)
+        path.chmod(0o700)
         return path
 
     def env(self, cargo_home, target, **extra):
