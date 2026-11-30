@@ -33,6 +33,10 @@ pub const LONGEST_MONTH_SECONDS: f64 = 31.0 * 24.0 * 60.0 * 60.0;
 /// <https://developers.cloudflare.com/durable-objects/platform/pricing/>
 pub const DO_DURATION_CEILING_GB_S_MONTHLY: f64 = DO_OBJECTS * DO_BILLED_GB * LONGEST_MONTH_SECONDS;
 
+/// Events appended to the scheduler's `event_log` since the last snapshot
+/// that trigger the next incremental snapshot (stow#936).
+pub const SNAPSHOT_EVENT_THRESHOLD: u64 = 8192;
+
 /// The probe ledger's key for the scheduler alarm — the dispatch pass,
 /// which has no route of its own. Every other ledger key is the
 /// scheduler route as `<METHOD> <path>`.

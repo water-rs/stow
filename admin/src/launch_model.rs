@@ -327,6 +327,17 @@ const HEALTH_PROBES_PER_DAY: f64 = 24.0 * 60.0;
 /// (500 jobs/day = 15k jobs/mo = 45k DO requests/mo).
 const ENTERPRISE_JOBS_PER_DAY: f64 = 500.0;
 
+/// Expected scheduler Durable Object wakes per day from isolate evictions
+/// and deploys (stow#936): one per hour (720 wakes/month) bounds cold-wake
+/// snapshot + log-tail replay reads and wall time.
+const SCHEDULER_WAKES_PER_DAY: f64 = 24.0;
+
+/// Fraction of a preheat wave's nodes that are newly inserted on an average
+/// daily resubmit between stable rustc releases (stow#1401). Taken from
+/// production's daily preheat `inserted` sample (0.4%–3.1%/day; 0.004 is
+/// the conservative lower bound of the observed sample).
+const DAILY_PREHEAT_CHURN_RATE: f64 = 0.004;
+
 /// Run one `launch-model` subcommand.
 pub async fn run(args: LaunchModelArgs, output: Output) -> stow_types::error::Result<()> {
     match args.command {
@@ -588,6 +599,7 @@ pub fn derive_model(snapshot: &WindowSnapshot) -> stow_types::error::Result<Laun
             stable_releases: u32::try_from(snapshot.stable_releases.len())
                 .map_err(|error| stow_error!("stable release count: {error}"))?,
             period_days: RELEASE_HISTORY_DAYS,
+            daily_preheat_churn_rate: DAILY_PREHEAT_CHURN_RATE,
         },
         rates: LaunchRates {
             cli_byte_path_fetch: round4(per_install_day(snapshot.cli_fetches)),
@@ -601,6 +613,7 @@ pub fn derive_model(snapshot: &WindowSnapshot) -> stow_types::error::Result<Laun
             index_publishes_per_day: round4(per_day(index_publishes)),
             health_probes_per_day: HEALTH_PROBES_PER_DAY,
             enterprise_jobs_per_day: ENTERPRISE_JOBS_PER_DAY,
+            scheduler_wakes_per_day: SCHEDULER_WAKES_PER_DAY,
         },
         ratios: LaunchRatios {
             // A redeemed ticket is exactly one queue row, so this ratio
@@ -656,6 +669,7 @@ fn render_model(model: &LaunchModel) -> String {
         ("health probe", EventKind::HealthProbe),
         ("enterprise job", EventKind::EnterpriseJob),
         ("alarm pass", EventKind::AlarmPass),
+        ("scheduler wake", EventKind::SchedulerWake),
     ] {
         table.push([
             label.to_owned(),

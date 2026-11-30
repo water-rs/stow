@@ -75,11 +75,13 @@ pub async fn scheduled(
         panic!("failed to load Durable Object binding '{SCHEDULER_BINDING}': {error}")
     });
     let alerter = crate::email::EdgeAlerter::new(&env);
+    let tracker = CfCache::default();
     crate::periodic::run_tick(
         &schedule,
         &event.cron,
         &SchedulerDispatcher(SendWrapper::new(scheduler)),
         &alerter,
+        &tracker,
     )
     .await
 }

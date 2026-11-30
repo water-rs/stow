@@ -2618,6 +2618,12 @@ const CLEAR_MARKER: &str = "<!-- stow-watchdog:clear -->";
 /// `<!-- stow-watchdog:disabled a.yml,b.yml -->`; `watchdog clear`
 /// restores exactly the set it names (stow#744).
 const DISABLED_MARKER: &str = "<!-- stow-watchdog:disabled";
+/// The machine-readable set of currently open fault kinds whose alert mail
+/// has already been sent — `watchdog/incident.md` renders it as
+/// `<!-- stow-watchdog:alerted cf.do.rows_written,collect:queue -->`.
+/// Persisting kinds stay silent until they resolve and recur; new kinds
+/// mail at once (stow#1500).
+const ALERTED_MARKER: &str = "<!-- stow-watchdog:alerted";
 /// Digest cadence — at most one comment an hour while open.
 const DIGEST_PERIOD_SECS: i64 = 3600;
 
@@ -2680,6 +2686,90 @@ fn parse_disabled_marker(issue: u64, body: &str) -> Result<Option<BTreeSet<Strin
         set.insert(name.to_owned());
     }
     Ok(Some(set))
+}
+
+/// Parse the [`ALERTED_MARKER`] set out of an incident issue body:
+/// `Ok(None)` when absent, `Ok(Some(set))` for the recorded open fault
+/// kinds, `Err` when malformed.
+fn parse_alerted_marker(issue: u64, body: &str) -> Result<Option<BTreeSet<String>>, String> {
+    let Some(at) = body.find(ALERTED_MARKER) else {
+        return Ok(None);
+    };
+    let tail = &body[at + ALERTED_MARKER.len()..];
+    if !tail.starts_with(' ') && !tail.starts_with("-->") {
+        return Ok(None);
+    }
+    let Some(end) = tail.find("-->") else {
+        return Err(format!(
+            "incident #{issue}: unterminated `{ALERTED_MARKER}` marker"
+        ));
+    };
+    let payload = tail[..end].trim();
+    let mut set = BTreeSet::new();
+    if payload.is_empty() {
+        return Ok(Some(set));
+    }
+    for entry in payload.split(',') {
+        let name = entry.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        {
+            return Err(format!(
+                "incident #{issue}: malformed entry {entry:?} in the `{ALERTED_MARKER}` marker"
+            ));
+        }
+        set.insert(name.to_owned());
+    }
+    Ok(Some(set))
+}
+
+/// The active fault kinds observed in this watchdog run (stow#1500):
+/// each breaching signal id, each failing collector scope (`collect:<scope>`),
+/// and `"actuation"` if any breaker actuation step failed.
+fn current_fault_kinds(
+    breaches: &[BreachView<'_>],
+    collect_failures: &[CollectFailure],
+    actuation_failures: &[String],
+) -> BTreeSet<String> {
+    let mut kinds = BTreeSet::new();
+    for breach in breaches {
+        kinds.insert(breach.id.to_owned());
+    }
+    for failure in collect_failures {
+        kinds.insert(format!("collect:{}", failure.scope));
+    }
+    if !actuation_failures.is_empty() {
+        kinds.insert("actuation".to_owned());
+    }
+    kinds
+}
+
+/// Decide which mail (if any) this incident run sends (stow#1500):
+///
+/// - If the incident issue channel itself failed, mail `Failure` so the
+///   cross-channel rule holds.
+/// - Otherwise compute `new_kinds = current_kinds \ prior_alerted`.
+///   - Empty → every active kind was already mailed while open; send no mail
+///     (the incident issue still updates and posts hourly digests).
+///   - Non-empty → mail at once: `Failure` if any newly opened kind is a
+///     collector or actuation failure, else `Open`.
+fn decide_mail_kind(
+    current_kinds: &BTreeSet<String>,
+    prior_alerted: &BTreeSet<String>,
+    issue_failed: bool,
+) -> Option<MailKind> {
+    if issue_failed {
+        return Some(MailKind::Failure);
+    }
+    let mut new_kinds = current_kinds.difference(prior_alerted).peekable();
+    new_kinds.peek()?;
+    if new_kinds.any(|kind| kind.starts_with("collect:") || kind == "actuation") {
+        Some(MailKind::Failure)
+    } else {
+        Some(MailKind::Open)
+    }
 }
 
 /// What `watchdog clear` re-enables, decided by the open incident's
@@ -2937,6 +3027,10 @@ struct IncidentTemplate<'a> {
     /// The union of every workflow the incident's trips disabled —
     /// rendered as the `disabled` marker `clear` restores from.
     disabled: &'a BTreeSet<String>,
+    /// The active fault kinds mailed while open — rendered as the
+    /// `alerted` marker so persisting kinds stay silent until resolved
+    /// (stow#1500).
+    alerted: &'a BTreeSet<String>,
 }
 
 /// One signal's breach, template-shaped.
@@ -3048,10 +3142,8 @@ struct MailResult {
 /// Which mail a run sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MailKind {
-    /// Incident opened.
+    /// New fault kind(s) opened (fresh incident, new kind, or recurrence).
     Open,
-    /// The ≤1/h digest while it stays open.
-    Digest,
     /// Signals cleared or `watchdog clear` ran.
     Cleared,
     /// The watchdog's own failure — an unreadable signal, a failed
@@ -3070,7 +3162,6 @@ fn render_mail(
 ) -> Result<(String, String, String), askama::Error> {
     let kind_text = match kind {
         MailKind::Open => "incident opened",
-        MailKind::Digest => "incident digest",
         MailKind::Cleared => "incident cleared",
         MailKind::Failure => "watchdog failure",
     };
@@ -3332,10 +3423,12 @@ async fn watch(edge: &Edge, dry_run: bool, output: Output) -> stow_types::error:
             .map_or("watchdog blind", |&index| readings[index].signal.id);
         let title = incident_title(primary, breaches.saturating_sub(1));
 
+        let current_kinds =
+            current_fault_kinds(&breach_views, &collect_failures, &outcome.failures);
+
         // ----- durable record: the `incident` issue -----
         let mut issue_failure: Option<String> = None;
-        let mut digest_posted = false;
-        let mut issue_opened = false;
+        let mut prior_alerted = BTreeSet::new();
         if dry_run {
             outcome
                 .actions
@@ -3351,12 +3444,12 @@ async fn watch(edge: &Edge, dry_run: bool, output: Output) -> stow_types::error:
                 &breach_views,
                 &failure_lines,
                 &disabled,
+                &current_kinds,
                 &mut outcome,
             )
             .await?;
             issue_failure = issue.failure;
-            digest_posted = issue.digest_posted;
-            issue_opened = issue.opened;
+            prior_alerted = issue.prior_alerted;
             issue_number = issue.number;
         }
         if let Some(failure) = &issue_failure {
@@ -3367,21 +3460,14 @@ async fn watch(edge: &Edge, dry_run: bool, output: Output) -> stow_types::error:
         }
 
         // ----- notify: the mail -----
-        // A mail goes out when the incident opened, when an hourly
-        // digest just posted, or when the watchdog itself failed. A
-        // persisting incident with no digest due stays silent.
+        // Mail once per open fault kind until it resolves (stow#1500):
+        // persisting kinds stay silent even when hourly digest comments
+        // post on the incident issue; new or recurred kinds mail at once.
         if dry_run {
             outcome.actions.push("would send the alert mail".to_owned());
         } else {
-            let mail_kind = if !collect_failures.is_empty() || !outcome.failures.is_empty() {
-                Some(MailKind::Failure)
-            } else if digest_posted {
-                Some(MailKind::Digest)
-            } else if issue_opened {
-                Some(MailKind::Open)
-            } else {
-                None
-            };
+            let mail_kind =
+                decide_mail_kind(&current_kinds, &prior_alerted, issue_failure.is_some());
             let mut mail_error: Option<String> = None;
             if let Some(kind) = mail_kind {
                 match render_mail(
@@ -3802,10 +3888,9 @@ pub async fn close_incident(gh_token: &str, issue: u64, comment: &str) -> Result
 struct IssueOutcome {
     /// The incident issue's number once it exists.
     number: Option<u64>,
-    /// This run created the issue (vs updating an open one).
-    opened: bool,
-    /// A digest comment went out this run.
-    digest_posted: bool,
+    /// The fault kinds already recorded as alerted on the open incident
+    /// before this run updated it (empty when opening a new issue).
+    prior_alerted: BTreeSet<String>,
     /// Any step of the channel that failed — the mail still goes
     /// afterwards with the failure folded into it.
     failure: Option<String>,
@@ -3826,6 +3911,7 @@ struct GhChannel<'a> {
 /// durable record channel. Called only on a real (non-dry-run) run with
 /// an incident; any step that fails lands in `failure` rather than
 /// aborting the mail that follows.
+#[allow(clippy::too_many_arguments)]
 async fn update_incident(
     gh: GhChannel<'_>,
     now: OffsetDateTime,
@@ -3833,6 +3919,7 @@ async fn update_incident(
     breaches: &[BreachView<'_>],
     failure_lines: &[String],
     disabled: &BTreeSet<String>,
+    alerted: &BTreeSet<String>,
     outcome: &mut ApplyOutcome,
 ) -> stow_types::error::Result<IssueOutcome> {
     let now_text = format_time(now);
@@ -3853,12 +3940,26 @@ async fn update_incident(
     // The record accumulates: a second trip under one open incident
     // unions its disabled set into the marker `clear` restores from,
     // and an alert-only update leaves the standing marker untouched.
+    // The alerted set is replaced with the currently active kinds so a
+    // kind that resolves drops out and a later recurrence mails again
+    // (stow#1500).
     let mut disabled_set = disabled.clone();
     if let Some(issue) = &existing {
-        match parse_disabled_marker(issue.number, issue.body.as_deref().unwrap_or_default()) {
+        let body = issue.body.as_deref().unwrap_or_default();
+        match parse_disabled_marker(issue.number, body) {
             Ok(Some(prior)) => disabled_set.extend(prior),
             Ok(None) => {}
             Err(error) => issue_outcome.failure = Some(error),
+        }
+        match parse_alerted_marker(issue.number, body) {
+            Ok(Some(prior)) => issue_outcome.prior_alerted = prior,
+            Ok(None) => {}
+            Err(error) => {
+                issue_outcome.failure = Some(match issue_outcome.failure.take() {
+                    Some(prior) => format!("{prior}; {error}"),
+                    None => error,
+                });
+            }
         }
     }
     let body = IncidentTemplate {
@@ -3868,6 +3969,7 @@ async fn update_incident(
         actions: &outcome.actions,
         failures: failure_lines,
         disabled: &disabled_set,
+        alerted,
     }
     .render()
     .map_err(|error| stow_error!("render incident body: {error}"))?;
@@ -3879,7 +3981,6 @@ async fn update_incident(
             });
         }
         Ok((issue, opened)) => {
-            issue_outcome.opened = opened;
             issue_outcome.number = Some(issue.number);
             outcome.incident_url = Some(issue.html_url.clone());
             outcome.actions.push(if opened {
@@ -3903,7 +4004,6 @@ async fn update_incident(
                             .map_err(|error| stow_error!("render digest: {error}"))?;
                             match post_comment(gh.token, issue.number, &comment).await {
                                 Ok(()) => {
-                                    issue_outcome.digest_posted = true;
                                     outcome.actions.push("digest comment posted".to_owned());
                                 }
                                 Err(error) => {
@@ -4518,6 +4618,7 @@ mod tests {
             evidence: &[],
         };
         let disabled = BTreeSet::new();
+        let alerted = BTreeSet::from(["cf.do.rows_written".to_owned()]);
         let body = IncidentTemplate {
             now: "2026-09-28T00:00:00Z",
             dry_run: false,
@@ -4525,6 +4626,7 @@ mod tests {
             actions: &["disabled build-crate.yml".to_owned()],
             failures: &[],
             disabled: &disabled,
+            alerted: &alerted,
         }
         .render()
         .unwrap();
@@ -4538,6 +4640,7 @@ mod tests {
     fn disabled_marker_round_trips() {
         let disabled =
             BTreeSet::from(["build-crate.yml".to_owned(), "preheat-cron.yml".to_owned()]);
+        let alerted = BTreeSet::new();
         let body = IncidentTemplate {
             now: "2026-10-14T00:00:00Z",
             dry_run: false,
@@ -4545,6 +4648,7 @@ mod tests {
             actions: &[],
             failures: &[],
             disabled: &disabled,
+            alerted: &alerted,
         }
         .render()
         .unwrap();
@@ -4560,6 +4664,7 @@ mod tests {
     #[test]
     fn disabled_marker_empty_set() {
         let disabled = BTreeSet::new();
+        let alerted = BTreeSet::new();
         let body = IncidentTemplate {
             now: "2026-10-14T00:00:00Z",
             dry_run: false,
@@ -4567,11 +4672,116 @@ mod tests {
             actions: &[],
             failures: &[],
             disabled: &disabled,
+            alerted: &alerted,
         }
         .render()
         .unwrap();
         assert!(body.contains("<!-- stow-watchdog:disabled -->"));
         assert_eq!(parse_disabled_marker(42, &body), Ok(Some(disabled)));
+        assert!(body.contains("<!-- stow-watchdog:alerted -->"));
+        assert_eq!(parse_alerted_marker(42, &body), Ok(Some(alerted)));
+    }
+
+    /// stow#1500: the alerted marker round-trips and deduplicates mail
+    /// per open fault kind until it resolves and recurs.
+    #[test]
+    fn alerted_marker_and_mail_dedup_suppress_open_kinds_until_resolved() {
+        let disabled = BTreeSet::new();
+        let alerted = BTreeSet::from(["cf.do.rows_written".to_owned(), "collect:queue".to_owned()]);
+        let body = IncidentTemplate {
+            now: "2026-10-14T00:00:00Z",
+            dry_run: false,
+            breaches: &[],
+            actions: &[],
+            failures: &[],
+            disabled: &disabled,
+            alerted: &alerted,
+        }
+        .render()
+        .unwrap();
+        assert!(
+            body.contains("<!-- stow-watchdog:alerted cf.do.rows_written,collect:queue -->"),
+            "unexpected body:\n{body}"
+        );
+        assert_eq!(parse_alerted_marker(42, &body), Ok(Some(alerted)));
+        assert_eq!(parse_alerted_marker(42, "no marker"), Ok(None));
+        assert!(
+            parse_alerted_marker(42, "<!-- stow-watchdog:alerted bad kind -->")
+                .unwrap_err()
+                .contains("incident #42")
+        );
+
+        let set = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|s| (*s).to_owned()).collect()
+        };
+        // 1. Fresh breach mails once (`Open`).
+        assert_eq!(
+            decide_mail_kind(&set(&["cf.do.rows_written"]), &set(&[]), false),
+            Some(MailKind::Open)
+        );
+        // 2. Persisting breach on subsequent runs sends no mail.
+        assert_eq!(
+            decide_mail_kind(
+                &set(&["cf.do.rows_written"]),
+                &set(&["cf.do.rows_written"]),
+                false
+            ),
+            None
+        );
+        // 3. A different breach kind opens while the first is open: mails at once.
+        assert_eq!(
+            decide_mail_kind(
+                &set(&["cf.do.rows_written", "edge.5xx_rate"]),
+                &set(&["cf.do.rows_written"]),
+                false
+            ),
+            Some(MailKind::Open)
+        );
+        // 4. First kind resolves (dropped from `alerted`), second persists: no mail.
+        assert_eq!(
+            decide_mail_kind(
+                &set(&["edge.5xx_rate"]),
+                &set(&["cf.do.rows_written", "edge.5xx_rate"]),
+                false
+            ),
+            None
+        );
+        // 5. First kind recurs after leaving `alerted`: mails again.
+        assert_eq!(
+            decide_mail_kind(
+                &set(&["cf.do.rows_written", "edge.5xx_rate"]),
+                &set(&["edge.5xx_rate"]),
+                false
+            ),
+            Some(MailKind::Open)
+        );
+        // 6. Collector failure mails once on open, stays silent while persisting.
+        assert_eq!(
+            decide_mail_kind(&set(&["collect:queue"]), &set(&[]), false),
+            Some(MailKind::Failure)
+        );
+        assert_eq!(
+            decide_mail_kind(&set(&["collect:queue"]), &set(&["collect:queue"]), false),
+            None
+        );
+        // 7. A new collector failure kind alongside an open breach mails `Failure`.
+        assert_eq!(
+            decide_mail_kind(
+                &set(&["cf.do.rows_written", "collect:queue"]),
+                &set(&["cf.do.rows_written"]),
+                false
+            ),
+            Some(MailKind::Failure)
+        );
+        // 8. If the incident issue channel itself failed, mail always goes out.
+        assert_eq!(
+            decide_mail_kind(
+                &set(&["cf.do.rows_written"]),
+                &set(&["cf.do.rows_written"]),
+                true
+            ),
+            Some(MailKind::Failure)
+        );
     }
 
     /// No marker parses to `None`; a malformed marker is an error that
@@ -5038,6 +5248,7 @@ mod tests {
                 "stow incident: cf.do.rows_written",
                 &[],
                 &[],
+                &BTreeSet::new(),
                 &BTreeSet::new(),
                 &mut outcome,
             ),

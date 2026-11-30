@@ -51,7 +51,7 @@ use stow_types::api::SchedulerBudgetReport;
 use stow_types::do_budgets::{
     ALLOWANCE_FRACTION, DO_BILLED_GB, DO_DURATION_ALLOWANCE_FRACTION,
     DO_DURATION_CEILING_GB_S_MONTHLY, DO_OBJECTS, DO_REQUEST_ALLOWANCE_FRACTION,
-    LONGEST_MONTH_SECONDS,
+    LONGEST_MONTH_SECONDS, SNAPSHOT_EVENT_THRESHOLD,
 };
 use stow_types::forwards::{self, JobForwards, RunForwards};
 use stow_types::launch_model::{EventKind, LaunchModel};
@@ -469,23 +469,45 @@ const EVENT_COSTS: &[EventCost] = &[
         subrequests: 0.0,
         r2_ops: 0.0,
     },
+    EventCost {
+        kind: EventKind::SchedulerWake,
+        route: "scheduler wake (snapshot + log replay)",
+        // A cold wake runs inside the incoming request or alarm that woke an
+        // evicted or freshly deployed isolate (stow#936): it bills no extra DO
+        // or Worker request of its own, while paying the measured snapshot +
+        // log-tail replay rows and wall time.
+        forwards: &[Forward {
+            row: "wake (snapshot + log replay)",
+            requests: 0.0,
+            share: 1.0,
+        }],
+        claims: 0.0,
+        worker_requests: 0.0,
+        cpu: CpuPricing::NoWorkerRequest,
+        subrequests: 0.0,
+        r2_ops: 0.0,
+    },
 ];
 
-/// The measured drive rows of one budget report, and what one claim
-/// inside an alarm pass costs on top of the idle floor.
+/// The measured drive rows of one budget report, what one claim inside an
+/// alarm pass costs on top of the idle floor, and what one incremental
+/// snapshot write costs.
 struct Drives {
     /// Every report row by name.
     measured: BTreeMap<String, DriveCost>,
     /// The marginal cost of one claimed task.
     claim_marginal: DriveCost,
+    /// The measured cost of one `"snapshot write"` drive (dirty-chunk
+    /// upserts, watermark, checkpoint, published overlay).
+    snapshot: DriveCost,
 }
 
 impl Drives {
-    /// Read the report's rows and derive the claim price.
+    /// Read the report's rows and derive the claim and snapshot prices.
     ///
     /// # Errors
-    /// The report lacks a pass row, or claimed nothing while the model
-    /// projects builds.
+    /// The report lacks a required drive row, or claimed nothing while the
+    /// model projects builds.
     #[expect(
         clippy::cast_precision_loss,
         reason = "measured counters fit f64 exactly past any launch traffic"
@@ -515,6 +537,7 @@ impl Drives {
         };
         let hot = row("alarm pass")?;
         let idle = row("alarm pass (idle)")?;
+        let snapshot = row("snapshot write")?;
         // A report whose pass claimed nothing measures no claim price —
         // with nonzero build traffic the projection would silently
         // underprice the Durable Object, so the gate refuses the report
@@ -541,6 +564,7 @@ impl Drives {
         Ok(Self {
             measured,
             claim_marginal,
+            snapshot,
         })
     }
 
@@ -563,6 +587,28 @@ impl Drives {
         total.add(cost.claims, &self.claim_marginal);
         Ok(total)
     }
+
+    /// Snapshot overhead induced by `appended_rows` written to the scheduler
+    /// log (stow#936): one incremental snapshot every
+    /// [`SNAPSHOT_EVENT_THRESHOLD`] appended rows rewrites the dirty chunks
+    /// measured by `"snapshot write"` AND deletes each covered log row
+    /// (`DELETE FROM event_log WHERE seq < ?`, billing 1 row read + 1 row
+    /// written per appended row). Runs inside the triggering turn (0 extra DO
+    /// requests).
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "SNAPSHOT_EVENT_THRESHOLD (8192) fits f64 exactly"
+    )]
+    fn snapshot_overhead(&self, appended_rows: f64) -> DriveCost {
+        let snapshots = appended_rows / SNAPSHOT_EVENT_THRESHOLD as f64;
+        DriveCost {
+            rows_read: snapshots.mul_add(self.snapshot.rows_read, appended_rows),
+            rows_written: snapshots.mul_add(self.snapshot.rows_written, appended_rows),
+            wall_ms: snapshots * self.snapshot.wall_ms,
+            sql_rows_read: snapshots.mul_add(self.snapshot.sql_rows_read, appended_rows),
+            sql_rows_written: snapshots.mul_add(self.snapshot.sql_rows_written, appended_rows),
+        }
+    }
 }
 
 impl DriveCost {
@@ -578,18 +624,24 @@ impl DriveCost {
 
 /// Serialized scheduler wall per second at the model's peak rate, in
 /// seconds per second — Σ over every event kind of its peak events per
-/// second times its serialized wall. The verdict bounds it.
+/// second times its serialized wall, plus the snapshot wall induced by the
+/// peak append rate (stow#936). The verdict bounds it.
 pub(super) fn peak_serialized_s(
     model: &LaunchModel,
     report: &SchedulerBudgetReport,
 ) -> Result<f64, String> {
     let drives = Drives::new(model, report)?;
     let mut wall_ms = 0.0;
+    let mut peak_appended_per_s = 0.0;
     for cost in EVENT_COSTS {
-        wall_ms = model
-            .peak_events_per_second(cost.kind)
-            .mul_add(drives.event(cost)?.wall_ms, wall_ms);
+        let eps = model.peak_events_per_second(cost.kind);
+        let event = drives.event(cost)?;
+        wall_ms = eps.mul_add(event.wall_ms, wall_ms);
+        if cost.kind != EventKind::SchedulerWake {
+            peak_appended_per_s = eps.mul_add(event.rows_written, peak_appended_per_s);
+        }
     }
+    wall_ms += drives.snapshot_overhead(peak_appended_per_s).wall_ms;
     Ok(wall_ms / 1000.0)
 }
 
@@ -723,6 +775,9 @@ struct Projection {
     do_rows_read: f64,
     /// Projected monthly DO rows written.
     do_rows_written: f64,
+    /// Projected monthly rows appended by traffic events (excluding cold
+    /// wakes) — drives the incremental snapshot cadence (stow#936).
+    traffic_appended_rows: f64,
     /// Projected monthly subrequests — diagnostic, not gated.
     diag_subrequests: f64,
     /// Projected monthly R2 ops — diagnostic, not gated.
@@ -793,6 +848,10 @@ fn fold_kind(
     let kind = drives.event(cost)?;
     projection.do_rows_read = monthly.mul_add(kind.rows_read, projection.do_rows_read);
     projection.do_rows_written = monthly.mul_add(kind.rows_written, projection.do_rows_written);
+    if cost.kind != EventKind::SchedulerWake {
+        projection.traffic_appended_rows =
+            monthly.mul_add(kind.rows_written, projection.traffic_appended_rows);
+    }
     // The route's heaviest dimension decides its allowance share — the
     // number the top-N table ranks.
     let shares = [
@@ -831,11 +890,49 @@ fn fold_kind(
     Ok(())
 }
 
+/// Fold incremental snapshot write overhead for `projection.traffic_appended_rows`
+/// into `projection` (stow#936).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "SNAPSHOT_EVENT_THRESHOLD (8192) fits f64 exactly"
+)]
+fn fold_traffic_snapshots(drives: &Drives, projection: &mut Projection) {
+    let snap = drives.snapshot_overhead(projection.traffic_appended_rows);
+    projection.do_rows_read += snap.rows_read;
+    projection.do_rows_written += snap.rows_written;
+    let shares = [
+        ("do_rows_read", snap.rows_read / DO_ROWS_READ_MONTHLY),
+        (
+            "do_rows_written",
+            snap.rows_written / DO_ROWS_WRITTEN_MONTHLY,
+        ),
+    ];
+    let (dimension, share) = shares
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or(("none", 0.0));
+    projection.per_route.push(RouteShare {
+        route: "scheduler snapshot write",
+        monthly_events: projection.traffic_appended_rows / SNAPSHOT_EVENT_THRESHOLD as f64,
+        dimension,
+        share,
+    });
+}
+
 /// The product/dimension rows the gate bounds — every line a measured
 /// quantity or a structural count — each with the preheat share the
-/// Preheat cost report measures for it. Durable Object duration is not
-/// measured: its row is the month's billing ceiling.
-fn usage_lines(projection: &Projection, preheat: &PreheatMonthly) -> Vec<UsageLine> {
+/// Preheat cost report measures for it (plus the incremental snapshot
+/// overhead preheat's appended rows trigger, stow#936). Durable Object
+/// duration is not measured: its row is the month's billing ceiling.
+fn usage_lines(
+    projection: &Projection,
+    preheat: &PreheatMonthly,
+    drives: &Drives,
+) -> Vec<UsageLine> {
+    let preheat_rows_written_base = preheat
+        .monthly("durable_objects", "rows_written")
+        .expect("the Preheat cost report measures every gated dimension");
+    let preheat_snap = drives.snapshot_overhead(preheat_rows_written_base);
     let line =
         |product: &'static str, dimension: &'static str, traffic: f64, allowance: f64| UsageLine {
             product,
@@ -865,18 +962,23 @@ fn usage_lines(projection: &Projection, preheat: &PreheatMonthly) -> Vec<UsageLi
             projection.do_requests,
             DO_REQUESTS_MONTHLY,
         ),
-        line(
-            "durable_objects",
-            "rows_read",
-            projection.do_rows_read,
-            DO_ROWS_READ_MONTHLY,
-        ),
-        line(
-            "durable_objects",
-            "rows_written",
-            projection.do_rows_written,
-            DO_ROWS_WRITTEN_MONTHLY,
-        ),
+        UsageLine {
+            product: "durable_objects",
+            dimension: "rows_read",
+            traffic: projection.do_rows_read,
+            preheat: preheat
+                .monthly("durable_objects", "rows_read")
+                .expect("the Preheat cost report measures every gated dimension")
+                + preheat_snap.rows_read,
+            allowance: DO_ROWS_READ_MONTHLY,
+        },
+        UsageLine {
+            product: "durable_objects",
+            dimension: "rows_written",
+            traffic: projection.do_rows_written,
+            preheat: preheat_rows_written_base + preheat_snap.rows_written,
+            allowance: DO_ROWS_WRITTEN_MONTHLY,
+        },
         UsageLine {
             product: "durable_objects",
             dimension: "duration_gb_s",
@@ -957,8 +1059,9 @@ fn evaluate(
     for cost in EVENT_COSTS {
         fold_kind(model, cost, &drives, cpu, &mut projection)?;
     }
+    fold_traffic_snapshots(&drives, &mut projection);
 
-    let usage = usage_lines(&projection, preheat);
+    let usage = usage_lines(&projection, preheat, &drives);
     let diagnostics = diagnostic_lines(&projection);
 
     let mut top_routes = projection.per_route;
@@ -1065,10 +1168,11 @@ fn project(
 fn render_preheat(preheat: &PreheatMonthly) -> String {
     use std::fmt::Write as _;
     let mut out = format!(
-        "preheat: {:.2} stable releases/mo (one wave each) + {:.0} daily resubmits/mo, \
-         at {} production nodes (measured on a {}-node wave)\n",
+        "preheat: {:.2} stable releases/mo (one wave each) + {:.0} daily resubmits/mo \
+         ({:.2}% daily churn), at {} production nodes (measured on a {}-node wave)\n",
         preheat.releases_per_month,
         preheat.resubmits_per_month,
+        preheat.daily_churn_rate * 100.0,
         preheat.production_nodes,
         preheat.measured_nodes,
     );
@@ -1306,6 +1410,7 @@ mod tests {
             production_nodes: 10,
             releases_per_month: 1.0,
             resubmits_per_month: 1.0,
+            daily_churn_rate: 0.0,
             wave,
             resubmit,
             wave_tasks: 0,
@@ -1448,10 +1553,25 @@ mod tests {
         let after = usage(&with, "durable_objects", "rows_written");
         assert!((before.traffic - after.traffic).abs() < 1e-6);
         // 1 wave/mo × 1000 rows/node × 10 nodes + 1 resubmit/mo ×
-        // 500 rows/node × 10 nodes.
+        // 500 rows/node × 10 nodes = 15,000 base appended rows, plus
+        // incremental snapshot overhead (stow#936).
+        let snap_row = report
+            .rows
+            .iter()
+            .find(|row| row.name == "snapshot write")
+            .expect("snapshot write row");
+        let threshold =
+            f64::from(u32::try_from(super::SNAPSHOT_EVENT_THRESHOLD).expect("threshold fits u32"));
+        let snap_rows_written =
+            f64::from(u32::try_from(snap_row.rows_written).expect("snapshot writes fit u32"));
+        let expected_snap_writes = (15_000.0 / threshold).mul_add(snap_rows_written, 15_000.0);
+        let expected_preheat_writes = 15_000.0 + expected_snap_writes;
         let preheat = after.preheat;
-        assert!((preheat - 15_000.0).abs() < 1e-6, "{preheat}");
-        assert!((after.total() - (after.traffic + 15_000.0)).abs() < 1e-6);
+        assert!(
+            (preheat - expected_preheat_writes).abs() < 1e-6,
+            "{preheat} != {expected_preheat_writes}"
+        );
+        assert!((after.total() - (after.traffic + expected_preheat_writes)).abs() < 1e-6);
 
         let workers = usage(&with, "workers", "requests");
         assert!(workers.preheat.abs() < f64::EPSILON);
@@ -1510,10 +1630,24 @@ mod tests {
             .allowance
             .mul_add(super::ALLOWANCE_FRACTION, -line.traffic);
         assert!(headroom > 0.0);
-        // One wave and one resubmit of 10 nodes each: the combined
-        // month uses 80% of the remaining monthly headroom. Each
-        // phase exceeds the removed daily wave limit, but fits the month.
-        let fits = rows_written_per_node(headroom * 0.4 / 10.0);
+        // One wave and one resubmit of 10 nodes each: scale base writes by the
+        // snapshot write multiplier (`2 + snap_w / SNAPSHOT_EVENT_THRESHOLD`) so
+        // the combined month uses 80% of the remaining monthly headroom.
+        let snap_w = f64::from(
+            u32::try_from(
+                small
+                    .rows
+                    .iter()
+                    .find(|row| row.name == "snapshot write")
+                    .expect("snapshot write")
+                    .rows_written,
+            )
+            .expect("snapshot writes fit u32"),
+        );
+        let threshold =
+            f64::from(u32::try_from(super::SNAPSHOT_EVENT_THRESHOLD).expect("threshold fits u32"));
+        let snap_mult = 2.0 + snap_w / threshold;
+        let fits = rows_written_per_node(headroom * 0.4 / (10.0 * snap_mult));
         let report = project_with(&small, &after, &preheat_of(fits, fits), &cpu).expect("project");
         assert!(report.projection.breaches.is_empty());
         assert!(report.projection_after_load.breaches.is_empty());
@@ -1810,6 +1944,7 @@ mod tests {
             (EventKind::HealthProbe, 1.0, 1.0),
             (EventKind::EnterpriseJob, 3.0, 3.0),
             (EventKind::AlarmPass, 1.0, 0.0),
+            (EventKind::SchedulerWake, 0.0, 0.0),
             (EventKind::Admission, 0.0, 1.0),
             (EventKind::MissNode, 0.0, 0.0),
         ] {
@@ -1918,12 +2053,8 @@ mod tests {
         "POST /scheduler/demand-feed/cleanup (none obsolete)",
     ];
 
-    /// Isolate bulk lifecycle and scale-probe drives (never user-traffic routes).
-    const LIFECYCLE_AND_PROBE_DRIVES: &[&str] = &[
-        "POST /tasks/submit (1k-node merge)",
-        "wake (snapshot + log replay)",
-        "snapshot write",
-    ];
+    /// Scale-probe drives that are not production traffic or lifecycle paths.
+    const LIFECYCLE_AND_PROBE_DRIVES: &[&str] = &["POST /tasks/submit (1k-node merge)"];
 
     /// Every DO drive in `DO_BUDGETS` is either priced or categorized.
     ///
@@ -1953,8 +2084,10 @@ mod tests {
             .iter()
             .flat_map(|cost| cost.forwards.iter().map(|forward| forward.row))
             .collect();
-        // `Drives::new` derives `EventKind::Build`'s claim marginal from `alarm pass`.
+        // `Drives::new` derives `EventKind::Build`'s claim marginal from `alarm pass`
+        // and incremental snapshot overhead from `snapshot write` (stow#936).
         priced_drives.insert("alarm pass");
+        priced_drives.insert("snapshot write");
 
         let mut accounted: BTreeSet<&str> = priced_drives;
         for (category, entries) in [
@@ -2060,5 +2193,115 @@ mod tests {
                 route.route
             );
         }
+    }
+
+    /// stow#936: `"snapshot write"` charges both traffic and preheat for
+    /// covered-log deletions and dirty-chunk rewrites at the snapshot cadence.
+    #[test]
+    fn snapshot_writes_and_wakes_enter_monthly_projection() {
+        let base_report = fixture_report(100_000, |_| 0.5);
+        let heavy_snap = fixture_report(
+            100_000,
+            |name| if name == "snapshot write" { 5.0 } else { 0.5 },
+        );
+        let heavy_wake = fixture_report(100_000, |name| {
+            if name == "wake (snapshot + log replay)" {
+                5.0
+            } else {
+                0.5
+            }
+        });
+        let cpu = fixture_cpu(|_| 0.5);
+        let preheat = preheat_of(rows_written_per_node(10_000.0), rows_written_per_node(0.0));
+
+        let eval_base = evaluate(&model(), &base_report, &cpu, &preheat).expect("base");
+        let eval_snap = evaluate(&model(), &heavy_snap, &cpu, &preheat).expect("heavy snap");
+        let eval_wake = evaluate(&model(), &heavy_wake, &cpu, &preheat).expect("heavy wake");
+
+        // Heavier snapshot write raises both traffic and preheat DO rows written and read,
+        // without changing DO requests.
+        assert!(
+            usage(&eval_snap, "durable_objects", "rows_written").traffic
+                > usage(&eval_base, "durable_objects", "rows_written").traffic
+        );
+        assert!(
+            usage(&eval_snap, "durable_objects", "rows_written").preheat
+                > usage(&eval_base, "durable_objects", "rows_written").preheat
+        );
+        assert!(
+            usage(&eval_snap, "durable_objects", "rows_read").traffic
+                > usage(&eval_base, "durable_objects", "rows_read").traffic
+        );
+        assert!(
+            (usage(&eval_snap, "durable_objects", "requests").traffic
+                - usage(&eval_base, "durable_objects", "requests").traffic)
+                .abs()
+                < 1e-9
+        );
+
+        // Heavier wake raises traffic DO rows read, rows written, and peak serialized wall,
+        // without billing extra DO requests.
+        assert!(
+            usage(&eval_wake, "durable_objects", "rows_read").traffic
+                > usage(&eval_base, "durable_objects", "rows_read").traffic
+        );
+        assert!(
+            usage(&eval_wake, "durable_objects", "rows_written").traffic
+                > usage(&eval_base, "durable_objects", "rows_written").traffic
+        );
+        assert!(
+            (usage(&eval_wake, "durable_objects", "requests").traffic
+                - usage(&eval_base, "durable_objects", "requests").traffic)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            super::peak_serialized_s(&model(), &heavy_wake).expect("peak wake")
+                > super::peak_serialized_s(&model(), &base_report).expect("peak base")
+        );
+        assert!(
+            super::peak_serialized_s(&model(), &heavy_snap).expect("peak snap")
+                > super::peak_serialized_s(&model(), &base_report).expect("peak base")
+        );
+    }
+
+    /// stow#1401: elevated inter-wave daily churn pushes Durable Object
+    /// requests over the 90% allowance bound and fails the projection.
+    #[test]
+    fn inter_wave_churn_is_judged_against_do_requests_bound() {
+        let report = fixture_report(100_000, |_| 0.5);
+        let cpu = fixture_cpu(|_| 0.5);
+        let wave = PerNode {
+            requests: 1.0,
+            ..PerNode::default()
+        };
+        let resubmit = PerNode {
+            requests: 0.001,
+            ..PerNode::default()
+        };
+        let make_preheat = |churn_rate: f64| PreheatMonthly {
+            daily_churn_rate: churn_rate,
+            production_nodes: 400_000,
+            releases_per_month: 1.15,
+            resubmits_per_month: 30.0,
+            ..preheat_of(wave, resubmit)
+        };
+        let low_churn = evaluate(&model(), &report, &cpu, &make_preheat(0.004)).expect("0.4%");
+        assert!(
+            !low_churn
+                .breaches
+                .iter()
+                .any(|b| b.product == "durable_objects" && b.dimension == "requests"),
+            "0.4%/day should stay under 90%: {:?}",
+            low_churn.breaches
+        );
+        let high_churn = evaluate(&model(), &report, &cpu, &make_preheat(0.031)).expect("3.1%");
+        assert!(
+            high_churn
+                .breaches
+                .iter()
+                .any(|b| b.product == "durable_objects" && b.dimension == "requests"),
+            "3.1%/day should breach 90% DO requests bound"
+        );
     }
 }

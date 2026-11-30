@@ -1,0 +1,7 @@
+stow periodic dispatch recovered on cron {{ cron }}.
+
+{% for workflow in workflows -%}
+- {{ workflow }}
+{% endfor %}
+Dispatches are succeeding again; future failures of these workflows will
+open a new alert.

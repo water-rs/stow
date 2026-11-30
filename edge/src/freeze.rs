@@ -1275,5 +1275,20 @@ mod tests {
             "exactly one alert per state transition"
         );
         assert!(store.record().await.expect("record").is_none());
+
+        // Recurrence after resolution mails again (stow#1500).
+        assert!(matches!(
+            super::apply_transition(
+                &store,
+                &sink,
+                super::FreezeAction::Freeze,
+                trigger(),
+                "2026-09-22T06:00:00Z",
+            )
+            .await
+            .expect("re-engage after clear"),
+            super::FreezeTransition::Engaged(_)
+        ));
+        assert_eq!(sink.sent().len(), 3, "recurrence after clear mails again");
     }
 }

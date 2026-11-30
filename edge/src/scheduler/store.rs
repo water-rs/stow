@@ -55,7 +55,7 @@ const SUBMIT_PART_NODES: usize = 1024;
 
 /// The log length (events appended since the last snapshot) that
 /// triggers a snapshot at the tail of the turn that crossed it.
-pub const SNAPSHOT_EVENT_THRESHOLD: u64 = 8192;
+pub const SNAPSHOT_EVENT_THRESHOLD: u64 = stow_types::do_budgets::SNAPSHOT_EVENT_THRESHOLD;
 
 /// The log size (bytes appended since the last snapshot) that triggers
 /// one as well: whichever threshold is crossed first. Submit parts run
