@@ -1,5 +1,6 @@
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use async_process::Command;
 use futures_util::FutureExt;
@@ -80,12 +81,127 @@ pub async fn rustc_host_target(
     vv_host(&rustc_vv(rustc, env).await?)
 }
 
+/// On-disk cache location for a `rustc` probe (`vv` or `sysroot`), keyed by
+/// the resolved executable path, its `(len, mtime)` stamp, and the active
+/// rustup selection context (stow#705). Returns `None` when the environment
+/// carries no cache/home directory or the executable cannot be stat'd.
+fn probe_cache_file(kind: &str, rustc: &OsStr, env: &SessionEnv) -> Option<PathBuf> {
+    let cache_dir = env
+        .var_os("STOW_CACHE_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env.home_dir().map(|home| home.join(".stow")))?;
+    let resolved = env.resolve_program(rustc, env.cwd()).ok()?;
+    let metadata = std::fs::metadata(&resolved).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stow-rustc-probe-v1:");
+    hasher.update(kind.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(resolved.as_os_str().as_encoded_bytes());
+    hasher.update(&[0]);
+    hash_metadata_stamp(&mut hasher, &metadata);
+    for key in ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"] {
+        hasher.update(key.as_bytes());
+        hasher.update(&[0]);
+        if let Some(value) = env.var_os(key) {
+            hasher.update(&[1]);
+            hasher.update(value.as_encoded_bytes());
+        } else {
+            hasher.update(&[0]);
+        }
+        hasher.update(&[0]);
+    }
+    let rustup_home = env
+        .var_os("RUSTUP_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env.home_dir().map(|home| home.join(".rustup")));
+    if let Some(settings_path) = rustup_home.map(|dir| dir.join("settings.toml"))
+        && let Ok(meta) = std::fs::metadata(&settings_path)
+    {
+        hasher.update(&[1]);
+        hash_metadata_stamp(&mut hasher, &meta);
+    } else {
+        hasher.update(&[0]);
+    }
+    if let Some((toolchain_path, meta)) = nearest_rust_toolchain_file(env.cwd()) {
+        hasher.update(&[1]);
+        hasher.update(toolchain_path.as_os_str().as_encoded_bytes());
+        hasher.update(&[0]);
+        hash_metadata_stamp(&mut hasher, &meta);
+    } else {
+        hasher.update(&[0]);
+    }
+    let digest = hasher.finalize().to_hex();
+    Some(
+        cache_dir
+            .join("probes")
+            .join(format!("{kind}-{digest}.txt")),
+    )
+}
+
+fn hash_metadata_stamp(hasher: &mut blake3::Hasher, metadata: &std::fs::Metadata) {
+    hasher.update(&metadata.len().to_le_bytes());
+    if let Ok(modified) = metadata.modified()
+        && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
+    {
+        hasher.update(&duration.as_secs().to_le_bytes());
+        hasher.update(&duration.subsec_nanos().to_le_bytes());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        hasher.update(&metadata.dev().to_le_bytes());
+        hasher.update(&metadata.ino().to_le_bytes());
+    }
+}
+
+fn nearest_rust_toolchain_file(start: &Path) -> Option<(PathBuf, std::fs::Metadata)> {
+    for dir in start.ancestors() {
+        for name in ["rust-toolchain.toml", "rust-toolchain"] {
+            let candidate = dir.join(name);
+            if let Ok(meta) = std::fs::metadata(&candidate)
+                && meta.is_file()
+            {
+                return Some((candidate, meta));
+            }
+        }
+    }
+    None
+}
+
+fn read_probe_cache(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().filter(|s| !s.is_empty())
+}
+
+fn write_probe_cache(path: &Path, value: &str) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent) else {
+        return;
+    };
+    if std::io::Write::write_all(&mut temp, value.as_bytes()).is_ok() {
+        let _ = temp.persist(path);
+    }
+}
+
 /// The raw stdout of one `rustc -vV` — the one probe every rustc-facts
 /// consumer shares (stow#608): the host probe, the version probe and the
 /// session base's facts all come out of this output, so pre-cargo
 /// rustc spawns about rustc itself are exactly `-vV` and `--print
-/// sysroot`, run concurrently.
+/// sysroot`, run concurrently. Results are cached on disk by
+/// `(rustc_path, mtime, len)` plus active rustup selection (stow#705).
 pub async fn rustc_vv(rustc: &std::ffi::OsStr, env: &SessionEnv) -> Result<String, String> {
+    let cache_path = probe_cache_file("vv", rustc, env);
+    if let Some(path) = cache_path.as_deref()
+        && let Some(cached) = read_probe_cache(path)
+    {
+        return Ok(cached);
+    }
     let output = probe_command(rustc, env)?
         .arg("-vV")
         .output()
@@ -97,8 +213,12 @@ pub async fn rustc_vv(rustc: &std::ffi::OsStr, env: &SessionEnv) -> Result<Strin
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|error| format!("rustc -vV output is not UTF-8: {error}"))
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|error| format!("rustc -vV output is not UTF-8: {error}"))?;
+    if let Some(path) = cache_path.as_deref() {
+        write_probe_cache(path, &stdout);
+    }
+    Ok(stdout)
 }
 
 /// The `host:` triple out of `rustc -vV` output.
@@ -175,20 +295,31 @@ impl BuildRustc {
 /// directory. `rustc` is the executable the probe runs — the build
 /// rustc's [`BuildRustc::executable`].
 async fn sysroot_rustc_executable(rustc: &OsStr, env: &SessionEnv) -> Result<OsString, String> {
-    let output = probe_command(rustc, env)?
-        .arg("--print")
-        .arg("sysroot")
-        .output()
-        .await
-        .map_err(|error| format!("spawn rustc --print sysroot: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "rustc --print sysroot failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let sysroot = String::from_utf8(output.stdout)
-        .map_err(|error| format!("rustc --print sysroot output is not UTF-8: {error}"))?;
+    let cache_path = probe_cache_file("sysroot", rustc, env);
+    let sysroot = if let Some(path) = cache_path.as_deref()
+        && let Some(cached) = read_probe_cache(path)
+    {
+        cached
+    } else {
+        let output = probe_command(rustc, env)?
+            .arg("--print")
+            .arg("sysroot")
+            .output()
+            .await
+            .map_err(|error| format!("spawn rustc --print sysroot: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "rustc --print sysroot failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let stdout = String::from_utf8(output.stdout)
+            .map_err(|error| format!("rustc --print sysroot output is not UTF-8: {error}"))?;
+        if let Some(path) = cache_path.as_deref() {
+            write_probe_cache(path, &stdout);
+        }
+        stdout
+    };
     Ok(Path::new(sysroot.trim())
         .join("bin")
         .join(format!("rustc{}", std::env::consts::EXE_SUFFIX))
@@ -305,6 +436,73 @@ mod tests {
         assert_eq!(
             configured_public_cache_target(&SessionEnv::for_tests([])),
             None
+        );
+    }
+
+    /// stow#705: `rustc_vv` caches its output on disk by `(rustc_path, mtime, len)`
+    /// so subsequent builds skip spawning `rustc -vV`, and invalidates when the
+    /// binary changes.
+    #[tokio::test]
+    async fn rustc_vv_caches_on_disk_and_invalidates_when_binary_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("stow-cache");
+        let counter = dir.path().join("count");
+        let stub = dir.path().join("rustc");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\necho x >> \"$STOW_PROBE_COUNT\"\necho 'rustc 1.90.0 (v1)'\necho 'host: stub-host'\necho 'release: 1.90.0'\n",
+        )
+        .expect("write stub v1");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+        let env = SessionEnv::for_tests([
+            ("PATH", dir.path().as_os_str()),
+            ("STOW_CACHE_DIR", cache_dir.as_os_str()),
+            ("STOW_PROBE_COUNT", counter.as_os_str()),
+        ]);
+
+        let first = super::rustc_vv(OsStr::new("rustc"), &env)
+            .await
+            .expect("first probe");
+        assert_eq!(super::vv_release(&first).as_deref(), Ok("1.90.0"));
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .expect("count")
+                .lines()
+                .count(),
+            1
+        );
+
+        let second = super::rustc_vv(OsStr::new("rustc"), &env)
+            .await
+            .expect("cached probe");
+        assert_eq!(second, first);
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .expect("count")
+                .lines()
+                .count(),
+            1,
+            "second rustc -vV must hit disk cache without spawning rustc"
+        );
+
+        // Rewrite stub with different content & length -> invalidates cache key.
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\necho x >> \"$STOW_PROBE_COUNT\"\necho 'rustc 1.91.0 (v2-updated)'\necho 'host: stub-host'\necho 'release: 1.91.0'\n",
+        )
+        .expect("write stub v2");
+        let third = super::rustc_vv(OsStr::new("rustc"), &env)
+            .await
+            .expect("refreshed probe");
+        assert_eq!(super::vv_release(&third).as_deref(), Ok("1.91.0"));
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .expect("count")
+                .lines()
+                .count(),
+            2,
+            "changed rustc binary must re-probe"
         );
     }
 }

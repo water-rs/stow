@@ -1350,6 +1350,8 @@ mod tests {
                 trip_threshold,
                 reset_after,
             ),
+            non_additive_cache: Arc::default(),
+            stats_buffer: None,
         }
     }
 

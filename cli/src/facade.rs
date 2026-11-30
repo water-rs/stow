@@ -27,7 +27,7 @@ pub const SERVE_MAP_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// Covering a unit that cannot actually serve only costs a lookup; the map
 /// errs on that side. What it must never do is fail to cover a unit that
 /// could serve — the plan that misses the map would compile it.
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServeMap {
     /// Units invoked with `--target`: the consumer side of the graph.
     pub target: Vec<(String, String)>,

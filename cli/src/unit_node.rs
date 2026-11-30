@@ -53,8 +53,9 @@ pub struct UnitNode {
     pub profile: Option<Profile>,
     /// Whether the unit is a node. A unit under settings no named profile
     /// defines is listed so a compile of its side resolves to it — and so
-    /// to no node — instead of to the package's other side; its
-    /// `features` are empty and meaningless.
+    /// stays off the public remote cache instead of resolving to the package's
+    /// other side — while remaining eligible for the local cache
+    /// (`local-crates-io`).
     pub named: bool,
 }
 
@@ -98,6 +99,24 @@ impl UnitNodeTable {
         profiles: &NodeProfiles,
         consumer_spelled_target: bool,
     ) -> Self {
+        Self::from_expanded_with_unnamed_features(
+            entries,
+            profiles,
+            &BTreeMap::new(),
+            consumer_spelled_target,
+        )
+    }
+
+    /// Like [`Self::from_expanded`], also attaching cargo's resolved feature
+    /// sets to unnamed-profile units so local-cache (`local-crates-io`)
+    /// storage and serving carry exact cargo feature labels instead of empty
+    /// placeholders.
+    pub fn from_expanded_with_unnamed_features(
+        entries: &[ResolvedDependencyGraphEntry],
+        profiles: &NodeProfiles,
+        unnamed_features: &BTreeMap<(CrateName, Version, bool), Vec<String>>,
+        consumer_spelled_target: bool,
+    ) -> Self {
         let named = entries
             .iter()
             .map(|entry| UnitNode {
@@ -132,7 +151,7 @@ impl UnitNodeTable {
                 crate_name: key.0.clone(),
                 version: key.1.clone(),
                 host_side: key.2,
-                features: Vec::new(),
+                features: unnamed_features.get(key).cloned().unwrap_or_default(),
                 profile: Some(profile.clone()),
                 named: false,
             })
@@ -286,21 +305,43 @@ impl<'a> UnitEvidence<'a> {
 /// A `(crate, version)` no node covers, a version that is not semver, or
 /// one side carrying two different feature sets — the projection
 /// enforces the same invariant [`crate::workspace_deps`] builds under.
+/// Outcome of resolving a compiled unit against the build's unit graph.
+///
+/// Distinguishes named-profile nodes (eligible for the public remote cache
+/// and miss reporting) from unnamed-profile units such as
+/// `[profile.dev.package."*"] opt-level = 3`, which are excluded from the
+/// public remote cache only and remain fully eligible for local-cache
+/// (`local-crates-io`) storage and serving.
+#[derive(Debug, Clone, Copy)]
+pub enum ResolvedUnitNode<'a> {
+    /// A unit under a named profile: eligible for public remote lookup,
+    /// miss reporting, and local caching.
+    Named(NodeCoordinates<'a>),
+    /// A unit under no named profile: built and served locally only
+    /// (`local-crates-io`), never queried against or reported to the public
+    /// remote cache.
+    LocalOnly(NodeCoordinates<'a>),
+}
+
+/// Resolve `unit` against `nodes`, distinguishing named-profile nodes from
+/// local-only unnamed-profile units without turning unnamed profiles into a
+/// graph resolution failure.
+///
+/// # Errors
+///
+/// Absent unit, invalid semver, conflicting feature sets on one side, or an
+/// unsplittable native twin.
 pub fn resolve_unit_node<'a>(
     nodes: impl IntoIterator<Item = NodeCoordinates<'a>>,
     consumer_spelled_target: bool,
     unit: &UnitEvidence<'_>,
-) -> stow_types::error::Result<NodeCoordinates<'a>> {
+) -> stow_types::error::Result<ResolvedUnitNode<'a>> {
     let node = pick_unit_node(nodes, consumer_spelled_target, unit)?;
     if node.named {
-        return Ok(node);
+        Ok(ResolvedUnitNode::Named(node))
+    } else {
+        Ok(ResolvedUnitNode::LocalOnly(node))
     }
-    Err(stow_types::stow_error!(
-        "the {} compile of {} {} is under no named profile; it is built and served locally only",
-        if node.host_side { "host" } else { "target" },
-        unit.crate_name,
-        unit.version,
-    ))
 }
 
 fn pick_unit_node<'a>(
@@ -478,6 +519,19 @@ mod tests {
             .collect()
     }
 
+    fn resolve_named<'a>(
+        nodes: impl IntoIterator<Item = NodeCoordinates<'a>>,
+        consumer_spelled_target: bool,
+        unit: &UnitEvidence<'_>,
+    ) -> stow_types::error::Result<NodeCoordinates<'a>> {
+        match resolve_unit_node(nodes, consumer_spelled_target, unit)? {
+            ResolvedUnitNode::Named(node) => Ok(node),
+            ResolvedUnitNode::LocalOnly(_) => Err(stow_types::stow_error!(
+                "expected named node, got local-only"
+            )),
+        }
+    }
+
     /// A crate the graph does not carry is an error naming it — never a
     /// guessed node.
     #[test]
@@ -485,7 +539,7 @@ mod tests {
         let version = Version::parse("1.0.0").unwrap();
         let dev = dev();
         let nodes = [node("other", &version, false, &[], Some(&dev))];
-        let error = resolve_unit_node(
+        let error = resolve_named(
             nodes,
             false,
             &evidence("missing", "1.0.0", false, &scan(&[]), dev.clone()),
@@ -508,7 +562,7 @@ mod tests {
         let nodes = [node("lexicon", &version, false, &resolved, Some(&dev))];
         // `target-lexicon`'s shape: the scan adds `rust_1_40` on top of
         // the resolved set.
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence(
@@ -537,7 +591,7 @@ mod tests {
             node("feat-a", &version, true, &host_features, Some(&host)),
             node("feat-a", &version, false, &target_features, Some(&dev)),
         ];
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             true,
             &evidence("feat-a", "1.0.0", true, &scan(&[]), dev.clone()),
@@ -561,7 +615,7 @@ mod tests {
             node("both", &version, true, &host_features, Some(&host)),
             node("both", &version, false, &target_features, Some(&dev)),
         ];
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             true,
             &evidence("both", "1.0.0", false, &scan(&["default"]), host.clone()),
@@ -585,14 +639,14 @@ mod tests {
             node("both", &version, true, &features, Some(&host)),
             node("both", &version, false, &features, Some(&dev)),
         ];
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence("both", "1.0.0", false, &scan(&["default"]), host.clone()),
         )
         .expect("the build-override compile resolves host");
         assert!(resolved_node.host_side);
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence("both", "1.0.0", false, &scan(&["default"]), dev.clone()),
@@ -620,7 +674,7 @@ mod tests {
         // target set, but each compile's scan IS its own set, so the
         // host compile equals the host set and the target compile
         // equals the target set.
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence(
@@ -633,7 +687,7 @@ mod tests {
         )
         .expect("the host compile's scan equals the host set");
         assert!(resolved_node.host_side);
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence(
@@ -659,7 +713,7 @@ mod tests {
             node("both", &version, true, &host_features, Some(&stripped)),
             node("both", &version, false, &target_features, Some(&stripped)),
         ];
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence(
@@ -672,7 +726,7 @@ mod tests {
         )
         .expect("the host scan resolves host");
         assert!(resolved_node.host_side);
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence(
@@ -701,7 +755,7 @@ mod tests {
             node("both", &version, true, &features, Some(&release_host)),
             node("both", &version, false, &features, Some(&release)),
         ];
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence(
@@ -714,7 +768,7 @@ mod tests {
         )
         .expect("the release host profile resolves host");
         assert!(resolved_node.host_side);
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence("both", "1.0.0", false, &scan(&["default"]), release.clone()),
@@ -736,7 +790,7 @@ mod tests {
             node("libc", &version, true, &features, None),
             node("libc", &version, false, &features, Some(&merged)),
         ];
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence(
@@ -764,7 +818,7 @@ mod tests {
             node("both", &version, true, &features, Some(&host)),
             node("both", &version, false, &features, Some(&dev)),
         ];
-        let error = resolve_unit_node(
+        let error = resolve_named(
             nodes,
             false,
             &evidence("both", "1.0.0", false, &scan(&["default"]), release()),
@@ -789,7 +843,7 @@ mod tests {
             node("both", &version, true, &features, Some(&stripped)),
             node("both", &version, false, &features, Some(&stripped)),
         ];
-        let error = resolve_unit_node(
+        let error = resolve_named(
             nodes,
             false,
             &evidence(
@@ -825,7 +879,7 @@ mod tests {
         // The build script's `cargo:rustc-cfg` output inflates the scan
         // past both resolved sets.
         let inflated = scan(&["winapi-x", "default", "winapi-y", "winapi-z"]);
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence("winapi", "1.0.0", false, &inflated, host.clone()),
@@ -836,12 +890,67 @@ mod tests {
             node("winapi", &version, true, &host_features, Some(&host)),
             node("winapi", &version, false, &target_features, Some(&dev)),
         ];
-        let resolved_node = resolve_unit_node(
+        let resolved_node = resolve_named(
             nodes,
             false,
             &evidence("winapi", "1.0.0", false, &inflated, dev.clone()),
         )
         .expect("the profile arbitrates");
         assert!(!resolved_node.host_side);
+    }
+
+    /// A unit under `[profile.dev.package."*"] opt-level = 3` (no named
+    /// profile) resolves cleanly to `ResolvedUnitNode::LocalOnly` with its
+    /// cargo-resolved features rather than failing graph resolution.
+    #[test]
+    fn an_unnamed_profile_unit_resolves_as_local_only() {
+        let version = Version::parse("1.0.0").unwrap();
+        let dev_opt3 = profile("3", 2, true, true);
+        let host = host();
+        let target_features = strings(&["default", "std"]);
+        let host_features = strings(&["default"]);
+        let nodes = [
+            node("dep", &version, true, &host_features, Some(&host)),
+            NodeCoordinates {
+                crate_name: "dep",
+                version: &version,
+                host_side: false,
+                features: &target_features,
+                profile: Some(&dev_opt3),
+                named: false,
+            },
+        ];
+        match resolve_unit_node(
+            nodes,
+            false,
+            &evidence(
+                "dep",
+                "1.0.0",
+                false,
+                &scan(&["default", "std"]),
+                dev_opt3.clone(),
+            ),
+        )
+        .expect("unnamed profile resolves as LocalOnly")
+        {
+            ResolvedUnitNode::LocalOnly(resolved) => {
+                assert!(!resolved.host_side);
+                assert_eq!(resolved.features, target_features.as_slice());
+            }
+            ResolvedUnitNode::Named(_) => panic!("unnamed profile must not resolve as Named"),
+        }
+        match resolve_unit_node(
+            nodes,
+            false,
+            &evidence("dep", "1.0.0", false, &scan(&["default"]), host.clone()),
+        )
+        .expect("host side remains Named")
+        {
+            ResolvedUnitNode::Named(resolved) => {
+                assert!(resolved.host_side);
+                assert_eq!(resolved.features, host_features.as_slice());
+            }
+            ResolvedUnitNode::LocalOnly(_) => panic!("host side must remain Named"),
+        }
     }
 }

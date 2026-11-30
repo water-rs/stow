@@ -33,87 +33,114 @@
 //! `-C extra-filename`, in the build-unit one it writes into its build
 //! script run's directory, whose hash is no library's.
 //!
-//! The markers live in the build's session directory, which only the
-//! process deciding the build's units writes. Cargo runs a unit only after
-//! its dependencies, so a dependency's marker is on disk before any
-//! consumer asks about it. Without that directory (a bare `stow rustc`
-//! outside `stow check`) there is no build to reason about and nothing is
-//! recorded or refused.
+//! The markers live in daemon memory on the build's session (stow#651),
+//! avoiding per-unit marker files and session-end directory unlinks.
+//! Cargo runs a unit only after its dependencies, so a dependency's marker
+//! is recorded before any consumer asks about it.
 
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path};
+use std::sync::RwLock;
 
 use stow_types::cargo_layout::UnitDir;
 use stow_types::rustc::ParsedExternCrate;
 
-/// Subdirectory of the build's session directory holding one marker per
-/// locally compiled artifact.
-const LOCAL_BUILD_DIR: &str = "local-build";
-
-/// Record that the artifact `crate_name` + `extra_filename` names was
-/// compiled locally for `target` in this build, so artifacts compiled
-/// against it stay off the cache.
-///
-/// `extra_filename` and `out_dir` are the `-C extra-filename` and
-/// `--out-dir` the invocation writes its outputs with — cargo's own, since
-/// the wrapper hands rustc the argv unchanged — which is what a consumer's
-/// `--extern` path spells. A unit whose outputs carry no unit hash in
-/// either — a shared-layout build-script probe is exactly such a unit, as
-/// is any unit outside cargo's layout — writes nothing a consumer can
-/// name, so it records nothing.
-///
-/// Silently does nothing when the build has no session directory: there is
-/// no build-wide view to record into.
-pub async fn record_local_build(
-    session_dir: Option<&Path>,
-    target: &str,
-    crate_name: &str,
-    extra_filename: &str,
-    out_dir: Option<&Path>,
-) -> stow_types::error::Result<()> {
-    let Some(marker) = out_dir.and_then(|out_dir| marker_name(crate_name, extra_filename, out_dir))
-    else {
-        return Ok(());
-    };
-    let Some(dir) = session_dir.map(|session_dir| marker_dir(session_dir, target)) else {
-        return Ok(());
-    };
-    async_fs::create_dir_all(&dir)
-        .await
-        .map_err(|error| stow_types::stow_error!("create {}: {error}", dir.display()))?;
-    let marker = dir.join(marker);
-    async_fs::write(&marker, [])
-        .await
-        .map_err(|error| stow_types::stow_error!("write {}: {error}", marker.display()))
+/// In-memory provenance marks for one build session, keyed by compile target
+/// triple and artifact marker name (stow#651).
+#[derive(Debug, Default)]
+pub struct LocalBuildMarks {
+    marks: RwLock<HashMap<String, HashSet<String>>>,
 }
 
-/// The first `--extern` dependency of this invocation that the build
-/// already compiled locally, if any.
-///
-/// Its presence means no cached artifact can serve this unit: rustc links
-/// a crate to the exact copy of each dependency it was compiled against,
-/// and a cached artifact was compiled against the CI copy, not the one
-/// cargo is about to hand this invocation.
-///
-/// `None` when every dependency can still come from the cache, when the
-/// unit has no dependencies, and when the build has no session directory
-/// to consult.
-pub fn locally_built_dependency(
-    session_dir: Option<&Path>,
-    target: &str,
-    extern_crates: &[ParsedExternCrate],
-) -> Option<String> {
-    if extern_crates.is_empty() {
-        return None;
+impl LocalBuildMarks {
+    /// Record that the artifact `crate_name` + `extra_filename` names was
+    /// compiled locally for `target` in this build, so artifacts compiled
+    /// against it stay off the cache.
+    ///
+    /// `extra_filename` and `out_dir` are the `-C extra-filename` and
+    /// `--out-dir` the invocation writes its outputs with — cargo's own, since
+    /// the wrapper hands rustc the argv unchanged — which is what a consumer's
+    /// `--extern` path spells. A unit whose outputs carry no unit hash in
+    /// either — a shared-layout build-script probe is exactly such a unit, as
+    /// is any unit outside cargo's layout — writes nothing a consumer can
+    /// name, so it records nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `target` or the derived marker is not a single
+    /// normal path component (stow#1446).
+    pub fn record_local_build(
+        &self,
+        target: &str,
+        crate_name: &str,
+        extra_filename: &str,
+        out_dir: Option<&Path>,
+    ) -> stow_types::error::Result<()> {
+        validate_component("target", target)?;
+        let Some(marker) =
+            out_dir.and_then(|out_dir| marker_name(crate_name, extra_filename, out_dir))
+        else {
+            return Ok(());
+        };
+        validate_component("local-build marker", &marker)?;
+        self.marks
+            .write()
+            .expect("local build marks lock")
+            .entry(target.to_owned())
+            .or_default()
+            .insert(marker);
+        Ok(())
     }
-    let dir = marker_dir(session_dir?, target);
-    locally_built_dependency_in(&dir, extern_crates)
+
+    /// The first `--extern` dependency of this invocation that the build
+    /// already compiled locally, if any.
+    ///
+    /// Its presence means no cached artifact can serve this unit: rustc links
+    /// a crate to the exact copy of each dependency it was compiled against,
+    /// and a cached artifact was compiled against the CI copy, not the one
+    /// cargo is about to hand this invocation.
+    ///
+    /// `None` when every dependency can still come from the cache, or when
+    /// the unit has no dependencies.
+    pub fn locally_built_dependency(
+        &self,
+        target: &str,
+        extern_crates: &[ParsedExternCrate],
+    ) -> Option<String> {
+        if extern_crates.is_empty() || !is_single_normal_component(target) {
+            return None;
+        }
+        let guard = self.marks.read().expect("local build marks lock");
+        let found = guard.get(target).and_then(|target_marks| {
+            extern_crates
+                .iter()
+                .filter_map(|dependency| artifact_marker_name(&dependency.path))
+                .find(|marker| target_marks.contains(marker))
+        });
+        drop(guard);
+        found
+    }
 }
 
-fn locally_built_dependency_in(dir: &Path, extern_crates: &[ParsedExternCrate]) -> Option<String> {
-    extern_crates
-        .iter()
-        .filter_map(|dependency| artifact_marker_name(&dependency.path))
-        .find(|marker| dir.join(marker).exists())
+/// Validate that a wrapper-supplied provenance component is a single normal
+/// path segment with no separators, traversal segments, or NUL bytes
+/// (stow#1446).
+fn is_single_normal_component(value: &str) -> bool {
+    if value.is_empty() || value.contains('\0') || value.contains('/') || value.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(value).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn validate_component(kind: &str, value: &str) -> stow_types::error::Result<()> {
+    if is_single_normal_component(value) {
+        Ok(())
+    } else {
+        Err(stow_types::stow_error!(
+            "invalid {kind} component `{value}`: must be a single normal path segment"
+        ))
+    }
 }
 
 /// The local-build marker name an `--extern` artifact path spells: the
@@ -141,11 +168,8 @@ fn artifact_marker_name(path: &Path) -> Option<String> {
         "dll" => stem,
         _ => return None,
     };
-    UnitDir::new(path.parent()?).ok()?.unit_name(stem)
-}
-
-fn marker_dir(session_dir: &Path, target: &str) -> PathBuf {
-    session_dir.join(LOCAL_BUILD_DIR).join(target)
+    let marker = UnitDir::new(path.parent()?).ok()?.unit_name(stem)?;
+    is_single_normal_component(&marker).then_some(marker)
 }
 
 /// The marker one locally compiled artifact carries: the crate name in
@@ -166,18 +190,26 @@ fn marker_name(crate_name: &str, extra_filename: &str, out_dir: &Path) -> Option
 mod tests {
     use stow_types::rustc::ParsedExternCrate;
 
-    use super::{artifact_marker_name, locally_built_dependency_in, marker_dir, marker_name};
+    use super::{LocalBuildMarks, artifact_marker_name, marker_name};
 
     const TARGET: &str = "aarch64-apple-darwin";
 
-    fn build_with_local(artifacts: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let dir = marker_dir(temp.path(), TARGET);
-        std::fs::create_dir_all(&dir).expect("create marker dir");
+    fn marks_with_local(artifacts: &[&str]) -> LocalBuildMarks {
+        let marks = LocalBuildMarks::default();
         for name in artifacts {
-            std::fs::write(dir.join(name), []).expect("write marker");
+            let (crate_name, hash) = name
+                .rsplit_once('-')
+                .expect("test marker carries -<16 hex>");
+            marks
+                .record_local_build(
+                    TARGET,
+                    crate_name,
+                    &format!("-{hash}"),
+                    Some(std::path::Path::new("/t/debug/deps")),
+                )
+                .expect("record marker");
         }
-        (temp, dir)
+        marks
     }
 
     fn extern_crate(alias: &str, path: &str) -> ParsedExternCrate {
@@ -193,10 +225,10 @@ mod tests {
     /// `rustls_pki_types-<hash>` marker.
     #[test]
     fn a_renamed_dependency_still_finds_its_artifact_marker() {
-        let (_temp, dir) = build_with_local(&["rustls_pki_types-0123456789abcdef"]);
+        let marks = marks_with_local(&["rustls_pki_types-0123456789abcdef"]);
         assert_eq!(
-            locally_built_dependency_in(
-                &dir,
+            marks.locally_built_dependency(
+                TARGET,
                 &[extern_crate(
                     "pki_types",
                     "deps/librustls_pki_types-0123456789abcdef.rmeta"
@@ -211,10 +243,10 @@ mod tests {
     /// probe that borrowed the crate name — does not match it.
     #[test]
     fn a_differently_hashed_artifact_of_the_same_crate_does_not_match() {
-        let (_temp, dir) = build_with_local(&["proc_macro2-0123456789abcdef"]);
+        let marks = marks_with_local(&["proc_macro2-0123456789abcdef"]);
         assert_eq!(
-            locally_built_dependency_in(
-                &dir,
+            marks.locally_built_dependency(
+                TARGET,
                 &[extern_crate(
                     "proc_macro2",
                     "deps/libproc_macro2-fedcba9876543210.rlib"
@@ -249,20 +281,13 @@ mod tests {
     /// Cargo's build-unit layout leaves the hash off a dylib's file name:
     /// the unit directory names it, for the producer and the consumer
     /// alike, and two units of one crate stay apart.
-    #[tokio::test]
-    async fn a_build_unit_dylib_without_a_hashed_name_is_marked_by_its_directory() {
-        let temp = tempfile::tempdir().expect("temp dir");
+    #[test]
+    fn a_build_unit_dylib_without_a_hashed_name_is_marked_by_its_directory() {
+        let marks = LocalBuildMarks::default();
         let unit = "/t/debug/build/dyn-dep/0123456789abcdef/out";
-        super::record_local_build(
-            Some(temp.path()),
-            TARGET,
-            "dyn_dep",
-            "",
-            Some(std::path::Path::new(unit)),
-        )
-        .await
-        .expect("record");
-        let dir = marker_dir(temp.path(), TARGET);
+        marks
+            .record_local_build(TARGET, "dyn_dep", "", Some(std::path::Path::new(unit)))
+            .expect("record");
         for (path, found) in [
             (format!("{unit}/libdyn_dep.so"), true),
             (format!("{unit}/libdyn_dep.dylib"), true),
@@ -273,7 +298,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                locally_built_dependency_in(&dir, &[extern_crate("dyn_dep", &path)]),
+                marks.locally_built_dependency(TARGET, &[extern_crate("dyn_dep", &path)]),
                 found.then(|| "dyn_dep-0123456789abcdef".to_owned()),
                 "{path}"
             );
@@ -284,10 +309,10 @@ mod tests {
     /// directory; it is counted once.
     #[test]
     fn a_build_unit_rlib_names_its_unit_once() {
-        let (_temp, dir) = build_with_local(&["serde-0123456789abcdef"]);
+        let marks = marks_with_local(&["serde-0123456789abcdef"]);
         assert_eq!(
-            locally_built_dependency_in(
-                &dir,
+            marks.locally_built_dependency(
+                TARGET,
                 &[extern_crate(
                     "serde",
                     "/t/debug/build/serde/0123456789abcdef/out/libserde-0123456789abcdef.rmeta"
@@ -302,10 +327,10 @@ mod tests {
     /// unit recorded — no crate named `lib…` can lose its name.
     #[test]
     fn a_crate_named_lib_round_trips() {
-        let (_temp, dir) = build_with_local(&["libc-fedcba9876543210"]);
+        let marks = marks_with_local(&["libc-fedcba9876543210"]);
         assert_eq!(
-            locally_built_dependency_in(
-                &dir,
+            marks.locally_built_dependency(
+                TARGET,
                 &[extern_crate("libc", "deps/liblibc-fedcba9876543210.rlib")]
             ),
             Some("libc-fedcba9876543210".to_owned())
@@ -317,14 +342,14 @@ mod tests {
     /// outputs carry none.
     #[test]
     fn dynamic_library_spellings_round_trip() {
-        let (_temp, dir) = build_with_local(&["serde_derive-9c7162ae9201c5e4"]);
+        let marks = marks_with_local(&["serde_derive-9c7162ae9201c5e4"]);
         for path in [
             "deps/libserde_derive-9c7162ae9201c5e4.so",
             "deps/libserde_derive-9c7162ae9201c5e4.dylib",
             "deps/serde_derive-9c7162ae9201c5e4.dll",
         ] {
             assert_eq!(
-                locally_built_dependency_in(&dir, &[extern_crate("serde_derive", path)]),
+                marks.locally_built_dependency(TARGET, &[extern_crate("serde_derive", path)]),
                 Some("serde_derive-9c7162ae9201c5e4".to_owned()),
                 "{path} did not resolve to the recorded marker"
             );
@@ -335,7 +360,6 @@ mod tests {
     /// `libc` artifact, never one named `c`.
     #[test]
     fn a_windows_dll_keeps_a_lib_leading_name() {
-        let (_temp, _dir) = build_with_local(&["libc-0123456789abcdef"]);
         assert_eq!(
             artifact_marker_name(&std::path::PathBuf::from("deps/libc-0123456789abcdef.dll")),
             Some("libc-0123456789abcdef".to_owned())
@@ -346,10 +370,10 @@ mod tests {
     /// a cargo unit wrote this build, and is skipped.
     #[test]
     fn unhashed_extern_paths_are_skipped() {
-        let (_temp, dir) = build_with_local(&["serde-0123456789abcdef"]);
+        let marks = marks_with_local(&["serde-0123456789abcdef"]);
         for path in ["", "deps/libserde.rlib", "deps/libserde-notahash.rlib"] {
             assert_eq!(
-                locally_built_dependency_in(&dir, &[extern_crate("serde", path)]),
+                marks.locally_built_dependency(TARGET, &[extern_crate("serde", path)]),
                 None,
                 "{path} should name no artifact this build compiled"
             );
@@ -359,10 +383,10 @@ mod tests {
     /// Dependencies nobody built locally leave the cache usable.
     #[test]
     fn untouched_dependencies_leave_the_cache_usable() {
-        let (_temp, dir) = build_with_local(&["memchr-0123456789abcdef"]);
+        let marks = marks_with_local(&["memchr-0123456789abcdef"]);
         assert_eq!(
-            locally_built_dependency_in(
-                &dir,
+            marks.locally_built_dependency(
+                TARGET,
                 &[
                     extern_crate(
                         "unicode_ident",
@@ -379,10 +403,10 @@ mod tests {
     /// beside dependencies that are still cacheable.
     #[test]
     fn one_local_dependency_rules_out_the_cache() {
-        let (_temp, dir) = build_with_local(&["unicode_ident-0123456789abcdef"]);
+        let marks = marks_with_local(&["unicode_ident-0123456789abcdef"]);
         assert_eq!(
-            locally_built_dependency_in(
-                &dir,
+            marks.locally_built_dependency(
+                TARGET,
                 &[
                     extern_crate("serde", "deps/libserde-fedcba9876543210.rlib"),
                     extern_crate(
@@ -398,56 +422,91 @@ mod tests {
     /// A leaf crate depends on nothing, so nothing can make it unusable.
     #[test]
     fn a_leaf_invocation_is_always_usable() {
-        let (_temp, dir) = build_with_local(&["unicode_ident-0123456789abcdef"]);
-        assert_eq!(locally_built_dependency_in(&dir, &[]), None);
+        let marks = marks_with_local(&["unicode_ident-0123456789abcdef"]);
+        assert_eq!(marks.locally_built_dependency(TARGET, &[]), None);
     }
 
     /// A unit with no `-C extra-filename` writes no hashed output a
     /// consumer could name — a build-script probe under a real crate's
     /// `--crate-name` — so it records no marker (stow#734).
-    #[tokio::test]
-    async fn a_unit_without_extra_filename_records_nothing() {
-        let temp = tempfile::tempdir().expect("temp dir");
+    #[test]
+    fn a_unit_without_extra_filename_records_nothing() {
+        let marks = LocalBuildMarks::default();
         for out_dir in [
             // The shared layout's build-script run directory, and a
             // probe's own temporary directory outside cargo's layout.
             "/t/debug/build/proc-macro2-0123456789abcdef/out",
             "/tmp/probe",
         ] {
-            super::record_local_build(
-                Some(temp.path()),
-                TARGET,
-                "proc_macro2",
-                "",
-                Some(std::path::Path::new(out_dir)),
-            )
-            .await
-            .expect("record");
+            marks
+                .record_local_build(
+                    TARGET,
+                    "proc_macro2",
+                    "",
+                    Some(std::path::Path::new(out_dir)),
+                )
+                .expect("record");
         }
         assert!(
-            !marker_dir(temp.path(), TARGET).exists(),
+            marks.marks.read().expect("lock").is_empty(),
             "a probe-shaped unit left a marker behind"
         );
     }
 
     /// The recorded marker is the artifact file's own stem, which is what
     /// a later consumer's `--extern` path names.
-    #[tokio::test]
-    async fn a_recorded_marker_is_the_artifact_file_stem() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        super::record_local_build(
-            Some(temp.path()),
-            TARGET,
-            "rustls-pki-types",
-            "-0123456789abcdef",
-            Some(std::path::Path::new("/t/debug/deps")),
-        )
-        .await
-        .expect("record");
-        let dir = marker_dir(temp.path(), TARGET);
-        assert!(
-            dir.join("rustls_pki_types-0123456789abcdef").exists(),
-            "the marker names the output file stem"
+    #[test]
+    fn a_recorded_marker_is_the_artifact_file_stem() {
+        let marks = LocalBuildMarks::default();
+        marks
+            .record_local_build(
+                TARGET,
+                "rustls-pki-types",
+                "-0123456789abcdef",
+                Some(std::path::Path::new("/t/debug/deps")),
+            )
+            .expect("record");
+        assert_eq!(
+            marks.locally_built_dependency(
+                TARGET,
+                &[extern_crate(
+                    "rustls_pki_types",
+                    "deps/librustls_pki_types-0123456789abcdef.rlib"
+                )]
+            ),
+            Some("rustls_pki_types-0123456789abcdef".to_owned())
         );
+    }
+
+    /// stow#1446: traversal or multi-segment wrapper inputs are rejected.
+    #[test]
+    fn invalid_path_components_are_rejected() {
+        let marks = LocalBuildMarks::default();
+        for bad_target in ["", ".", "..", "../escape", "a/b", "a\\b", "x\0y"] {
+            assert!(
+                marks
+                    .record_local_build(
+                        bad_target,
+                        "serde",
+                        "-0123456789abcdef",
+                        Some(std::path::Path::new("/t/debug/deps")),
+                    )
+                    .is_err(),
+                "target `{bad_target}` must be rejected"
+            );
+        }
+        for bad_crate in ["../escape", "a/b", "a\\b", "x\0y"] {
+            assert!(
+                marks
+                    .record_local_build(
+                        TARGET,
+                        bad_crate,
+                        "-0123456789abcdef",
+                        Some(std::path::Path::new("/t/debug/deps")),
+                    )
+                    .is_err(),
+                "crate `{bad_crate}` must be rejected"
+            );
+        }
     }
 }
