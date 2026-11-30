@@ -249,8 +249,9 @@ impl Opener {
             | Request::CcPlan(_)
             | Request::CcPreprocessed(_)
             | Request::CcLookup(_)
-            | Request::CcCompiled(_) => Ok(Self::Cc),
-            Request::Compiled(_) | Request::Describe(_) => {
+            | Request::CcCompiled(_)
+            | Request::BuildScriptPlan(_) => Ok(Self::Cc),
+            Request::Compiled(_) | Request::BuildScriptRecord(_) | Request::Describe(_) => {
                 Err("a wrapper's first request must ask for a decision, not report one".to_owned())
             }
         }

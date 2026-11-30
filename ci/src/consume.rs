@@ -487,6 +487,7 @@ pub mod test_support {
             compile_key: format!("{c_metadata}{c_metadata}{c_metadata}"),
             bundle_digest: "sha256:".to_owned() + &"ab".repeat(32),
             bundle_size: 1,
+            compile_millis: 0,
             artifact_kind: ArtifactKind::Rlib,
             crate_types: vec![RustCrateType::Lib],
             profile: Profile {

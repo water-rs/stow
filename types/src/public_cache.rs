@@ -139,36 +139,43 @@ pub struct RegistryPackageSlot {
 /// # Errors
 /// Never fails today; the `Result` shape lets callers `?` it uniformly
 /// alongside the fallible identity steps.
+/// Detect the registry package slot `path` lives under
+/// (`…/registry/src/<index>/<package>-<version>`), without requiring a parsed
+/// rustc invocation.
+#[must_use]
+pub fn detect_registry_package_slot_of_path(path: &std::path::Path) -> Option<RegistryPackageSlot> {
+    for ancestor in path.ancestors() {
+        if !is_registry_package_slot(ancestor) {
+            continue;
+        }
+        let component = ancestor.file_name().and_then(|value| value.to_str())?;
+        let (package, version) = split_package_version_component(component)?;
+        let index_dir = ancestor
+            .parent()
+            .and_then(|index| index.file_name())
+            .and_then(|name| name.to_str())?;
+        return Some(RegistryPackageSlot {
+            package,
+            version,
+            index_dir: index_dir.to_owned(),
+        });
+    }
+    None
+}
+
+/// Detect the registry slot an invocation's input file lives under
+/// (`<name>-<version>/src/lib.rs` below `…/registry/src/<index>/`).
+///
+/// # Errors
+/// Never fails today; the `Result` shape lets callers `?` it uniformly
+/// alongside the fallible identity steps.
 pub fn detect_registry_package_slot(
     parsed: &ParsedRustcArgs,
 ) -> crate::error::Result<Option<RegistryPackageSlot>> {
     let Some(input_path) = parsed.input_path.as_ref() else {
         return Ok(None);
     };
-    for ancestor in input_path.ancestors() {
-        if !is_registry_package_slot(ancestor) {
-            continue;
-        }
-        let Some(component) = ancestor.file_name().and_then(|value| value.to_str()) else {
-            return Ok(None);
-        };
-        let Some((package, version)) = split_package_version_component(component) else {
-            return Ok(None);
-        };
-        let Some(index_dir) = ancestor
-            .parent()
-            .and_then(|index| index.file_name())
-            .and_then(|name| name.to_str())
-        else {
-            return Ok(None);
-        };
-        return Ok(Some(RegistryPackageSlot {
-            package,
-            version,
-            index_dir: index_dir.to_owned(),
-        }));
-    }
-    Ok(None)
+    Ok(detect_registry_package_slot_of_path(input_path))
 }
 
 /// Detect `(crate_name, version)` for an invocation whose input file lives

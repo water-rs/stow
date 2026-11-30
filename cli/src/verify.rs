@@ -121,14 +121,6 @@ pub async fn verify_cached_bundle_signature(
     Ok(())
 }
 
-pub async fn persist_cached_bundle_trust_marker(
-    config: &StowConfig,
-    bundle: &CachedArtifactBundle,
-) -> stow_types::error::Result<()> {
-    let marker = expected_trust_marker(config);
-    write_cached_trust_marker(config, bundle, &marker).await
-}
-
 /// Store an already-verified downloaded bundle, then persist its trust marker
 /// when the stored entry is remote.
 ///
@@ -142,16 +134,25 @@ pub async fn store_downloaded_bundle_with_trust_marker(
     request: &FetchRequest<'_>,
     bundle: &ArtifactBundle,
 ) -> stow_types::error::Result<CachedArtifactBundle> {
-    let cached_bundle = artifact_cache::store_downloaded_bundle(config, request, bundle).await?;
-    if cached_bundle.provenance == artifact_cache::ArtifactProvenance::Remote
-        && let Err(error) = persist_cached_bundle_trust_marker(config, &cached_bundle).await
-    {
-        artifact_cache::remove_cached_bundle(config, request)
-            .await
-            .wrap_err("evict cache entry missing trust marker")?;
-        return Err(error.wrap_err("persist local stow cache trust marker"));
-    }
-    Ok(cached_bundle)
+    let marker = expected_trust_marker(config);
+    artifact_cache::store_downloaded_bundle_with_marker(
+        config,
+        request,
+        bundle,
+        Some(artifact_cache::TrustMarker {
+            version: marker.version,
+            policy: &marker.policy,
+        }),
+    )
+    .await
+}
+
+/// The `(version, policy)` trust-marker pair this config stamps on verified
+/// remote cache entries, exposed for batched prefetch commits.
+#[must_use]
+pub fn trust_marker_for(config: &StowConfig) -> (u8, String) {
+    let marker = expected_trust_marker(config);
+    (marker.version, marker.policy)
 }
 
 /// Verify an index manifest's signature material with the same machinery

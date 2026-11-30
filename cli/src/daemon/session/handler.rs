@@ -20,8 +20,9 @@ use tracing::Instrument as _;
 
 use super::invocation::{Refusal, RefusalPolicy, VerifiedInvocation};
 use crate::daemon::wrapper::{
-    Answer, ArtifactNotifications, CcCompiled, CcDepfileWrite, CcLookup, CcPlanRequest,
-    CcPreprocessedRequest, CompileCommand, Compiled, Plan, Request,
+    Answer, ArtifactNotifications, BuildScriptPlanRequest, BuildScriptRecordRequest, CcCompiled,
+    CcDepfileWrite, CcLookup, CcPlanRequest, CcPreprocessedRequest, CompileCommand, Compiled, Plan,
+    Request,
 };
 use crate::toolchain::BuildToolchain;
 
@@ -74,6 +75,24 @@ pub trait Handler: Send + Sync + 'static {
     fn cc_cache(self: &Arc<Self>) -> Option<&crate::cc::CcDaemonCache> {
         None
     }
+
+    /// Daemon-shared build-script binary/header hash and `rustc -vV` memo.
+    fn build_script_cache(
+        self: &Arc<Self>,
+    ) -> Option<&crate::build_script_cache::BuildScriptDaemonCache> {
+        None
+    }
+
+    /// The session's authoritative crates.io source map for validating
+    /// crates.io registry packages during build-script execution caching.
+    fn registry_sources(self: &Arc<Self>) -> Option<&crate::RegistrySources> {
+        None
+    }
+
+    /// Synchronous hook run right before `Answer::Received` for a completed
+    /// rustc compile. Used to wrap freshly compiled crates.io build-script
+    /// binaries before Cargo executes them.
+    fn before_compile_receipt(self: &Arc<Self>, _pending: &Self::Pending, _success: bool) {}
 
     /// The build's output roots: the only places a compiler output a
     /// wrapper reports, or an `--out-dir` it names, may live. `None` — the
@@ -405,6 +424,9 @@ enum FlightKind<P> {
     /// An in-flight C/C++ compile between [`Request::CcPlan`],
     /// [`Request::CcPreprocessed`], and [`Request::CcCompiled`].
     Cc(Box<crate::cc::CcFlight>),
+    /// An in-flight crates.io build-script execution between
+    /// [`Request::BuildScriptPlan`] and [`Request::BuildScriptRecord`].
+    BuildScript(Box<crate::build_script_cache::PendingBuildScript>),
 }
 
 /// The output paths a locally-compiled unit's bookkeeping records in
@@ -533,7 +555,7 @@ pub async fn answer_request<H: Handler>(
 ) -> Reply<H::Pending> {
     match request {
         Request::Plan(plan) => Reply::answer(answer_plan(handler, in_flight, flight, plan).await),
-        Request::Compiled(report) => accept_report(flight, &report),
+        Request::Compiled(report) => accept_report(handler, flight, &report),
         Request::CcPolicy => Reply::answer(Answer::CcPolicy {
             enabled: handler
                 .cc_config()
@@ -543,6 +565,12 @@ pub async fn answer_request<H: Handler>(
         Request::CcPreprocessed(prep) => answer_cc_preprocessed(handler, flight, prep).await,
         Request::CcLookup(lookup) => answer_cc_lookup(handler, lookup).await,
         Request::CcCompiled(report) => answer_cc_compiled(handler, flight, report).await,
+        Request::BuildScriptPlan(plan) => {
+            Box::pin(answer_build_script_plan(handler, flight, plan)).await
+        }
+        Request::BuildScriptRecord(record) => {
+            Box::pin(answer_build_script_record(handler, flight, record)).await
+        }
         Request::Describe(_) => {
             Reply::failed("the build's session is open, so the daemon asked nothing to describe")
         }
@@ -991,12 +1019,104 @@ fn settle_refusal<H: Handler>(handler: &Arc<H>, refusal: Refusal, request: &str)
     }
 }
 
+async fn answer_build_script_plan<H: Handler>(
+    handler: &Arc<H>,
+    flight: &mut Option<Flight<H::Pending>>,
+    plan: BuildScriptPlanRequest,
+) -> Reply<H::Pending> {
+    if flight.is_some() {
+        return Reply::failed(
+            "a build-script plan arrived on a connection whose invocation is unreported",
+        );
+    }
+    let (Some(config), Some(registry_sources), Some(output_roots)) = (
+        handler.cc_config(),
+        handler.registry_sources(),
+        handler.output_roots(),
+    ) else {
+        return Reply::answer(Answer::BuildScriptPassthrough);
+    };
+    if !config.cache.local_crates_io {
+        return Reply::answer(Answer::BuildScriptPassthrough);
+    }
+    let (real_executable, args, env, cwd) =
+        match (plan.real_executable(), plan.args(), plan.env(), plan.cwd()) {
+            (Ok(exe), Ok(args), Ok(env), Ok(cwd)) => (exe, args, env, cwd),
+            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+                return Reply::failed(e);
+            }
+        };
+
+    let config_owned = config.clone();
+    let bs_cache = handler.build_script_cache().cloned().unwrap_or_default();
+    let cc_cache = handler.cc_cache().cloned().unwrap_or_default();
+    let toolchain = Arc::clone(handler.toolchain());
+    let registry_sources = registry_sources.clone();
+    let output_roots = output_roots.clone();
+    let decision = smol::unblock(move || {
+        crate::build_script_cache::plan_build_script_blocking(
+            &config_owned,
+            &bs_cache,
+            &cc_cache,
+            &toolchain,
+            &registry_sources,
+            &output_roots,
+            &real_executable,
+            &args,
+            env,
+            &cwd,
+        )
+    })
+    .await;
+
+    match decision {
+        crate::build_script_cache::BuildScriptPlanDecision::Hit { stdout } => {
+            Reply::answer(Answer::BuildScriptHit { stdout })
+        }
+        crate::build_script_cache::BuildScriptPlanDecision::Run(pending) => {
+            *flight = Some(Flight(FlightKind::BuildScript(pending)));
+            Reply::answer(Answer::BuildScriptRun)
+        }
+        crate::build_script_cache::BuildScriptPlanDecision::Passthrough => {
+            Reply::answer(Answer::BuildScriptPassthrough)
+        }
+    }
+}
+
+async fn answer_build_script_record<H: Handler>(
+    handler: &Arc<H>,
+    flight: &mut Option<Flight<H::Pending>>,
+    record: BuildScriptRecordRequest,
+) -> Reply<H::Pending> {
+    let Some(Flight(FlightKind::BuildScript(pending))) = flight.take() else {
+        return Reply::failed("the connection has no build-script run awaiting a record");
+    };
+    if let Some(config) = handler.cc_config().cloned() {
+        let bs_cache = handler.build_script_cache().cloned().unwrap_or_default();
+        smol::unblock(move || {
+            crate::build_script_cache::record_build_script_blocking(
+                &config,
+                &bs_cache,
+                &pending,
+                record.success,
+                &record.stdout,
+            );
+        })
+        .await;
+    }
+    Reply::answer(Answer::Received)
+}
+
 /// Accept the report of the compile the connection was told to run: fire
 /// the unit's `exited` latch and answer with a receipt, carrying the
 /// bookkeeping for the transport to run after it (stow#1431). A report
 /// the session cannot use is refused — the wrapper is listening for the
 /// receipt.
-fn accept_report<P>(flight: &mut Option<Flight<P>>, report: &Compiled) -> Reply<P> {
+fn accept_report<H: Handler>(
+    handler: &Arc<H>,
+    flight: &mut Option<Flight<H::Pending>>,
+    report: &Compiled,
+) -> Reply<H::Pending> {
     let Some(Flight(FlightKind::Rustc {
         pending,
         completion,
@@ -1004,6 +1124,7 @@ fn accept_report<P>(flight: &mut Option<Flight<P>>, report: &Compiled) -> Reply<
     else {
         return Reply::failed("the connection has no compile awaiting a report");
     };
+    handler.before_compile_receipt(&pending, report.success);
     if let Some(completion) = &completion {
         completion.rustc_exited();
     }

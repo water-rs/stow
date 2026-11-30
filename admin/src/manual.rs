@@ -890,6 +890,7 @@ mod tests {
                     compile_key: "01".repeat(32),
                     bundle_digest: format!("sha256:{}", "02".repeat(32)),
                     bundle_size: 1234,
+                    compile_millis: 0,
                     artifact_kind: ArtifactKind::Rlib,
                     crate_types: vec![RustCrateType::Rlib],
                     profile: Profile {

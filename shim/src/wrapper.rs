@@ -18,8 +18,10 @@ const RUSTC_WRAPPER_PATH: &str = "stow-rustc-wrapper";
 const CC_LAUNCHER_PATH: &str = "stow-cc-launcher";
 const CC_COMPILER_PATH: &str = "stow-cc";
 const CXX_COMPILER_PATH: &str = "stow-cxx";
+const BS_LAUNCHER_PATH: &str = "stow-bs-launcher";
 const RUNTIME_LINK_PATH: &str = "stow-runtime";
 const CAPTURE_LINK_PATH: &str = "stow-capture";
+const BUILD_SCRIPT_REAL_SUFFIX: &str = ".stow-real";
 
 /// Environment variable the trusted build stage sets inside its sandbox. When
 /// present, the rustc wrapper routes every invocation to the capture
@@ -58,6 +60,8 @@ pub enum WrapperRole {
     /// `CXX`: argv is `<compiler args…>`; the compiler comes from
     /// [`REAL_CXX_ENV`].
     Cxx,
+    /// Build-script launcher: argv is `<real_exe> <args…>`.
+    BuildScript,
 }
 
 impl WrapperRole {
@@ -70,6 +74,7 @@ impl WrapperRole {
             CC_LAUNCHER_PATH => Some(Self::CcLauncher),
             CC_COMPILER_PATH => Some(Self::Cc),
             CXX_COMPILER_PATH => Some(Self::Cxx),
+            BS_LAUNCHER_PATH => Some(Self::BuildScript),
             _ => None,
         }
     }
@@ -90,6 +95,7 @@ impl WrapperRole {
                 OsString::from("cc"),
                 std::env::var_os(REAL_CXX_ENV).unwrap_or_else(|| OsString::from(RESOLVE_CXX)),
             ],
+            Self::BuildScript => vec![OsString::from("build-script")],
         };
         args.extend(wrapped.iter().cloned());
         args
@@ -144,6 +150,8 @@ pub struct WrapperShimPaths {
     pub cc_compiler: PathBuf,
     /// Compiler-shaped c++ shim, for `CXX`.
     pub cxx_compiler: PathBuf,
+    /// Thin-client launcher for cached crates.io build-script executions.
+    pub bs_launcher: PathBuf,
 }
 
 /// Compute the wrapper paths [`materialize_wrapper_shims`] will place under
@@ -155,6 +163,7 @@ pub fn planned_wrapper_shims(tools_dir: &Path) -> WrapperShimPaths {
         cc_launcher: tools_dir.join(executable_file_name(CC_LAUNCHER_PATH)),
         cc_compiler: tools_dir.join(executable_file_name(CC_COMPILER_PATH)),
         cxx_compiler: tools_dir.join(executable_file_name(CXX_COMPILER_PATH)),
+        bs_launcher: tools_dir.join(executable_file_name(BS_LAUNCHER_PATH)),
     }
 }
 
@@ -252,6 +261,7 @@ fn materialize_in(
         cc_launcher: wrapper_link(CC_LAUNCHER_PATH)?,
         cc_compiler: wrapper_link(CC_COMPILER_PATH)?,
         cxx_compiler: wrapper_link(CXX_COMPILER_PATH)?,
+        bs_launcher: wrapper_link(BS_LAUNCHER_PATH)?,
     })
 }
 
@@ -307,6 +317,12 @@ fn materialize_in(
         cxx_compiler: place_executable(
             base,
             CXX_COMPILER_PATH,
+            runtime_executable,
+            &mut runtime_bytes,
+        )?,
+        bs_launcher: place_executable(
+            base,
+            BS_LAUNCHER_PATH,
             runtime_executable,
             &mut runtime_bytes,
         )?,
@@ -546,6 +562,217 @@ fn staging_path(path: &Path) -> stow_types::error::Result<PathBuf> {
     Ok(temp_path)
 }
 
+/// Companion path beside a compiled build-script executable `exe` that holds
+/// the real compiled binary while `exe` itself carries the thin-client
+/// launcher.
+///
+/// On Unix (`EXE_SUFFIX == ""`) this is `<exe>.stow-real`; on Windows
+/// (`EXE_SUFFIX == ".exe"`) the `.exe` suffix stays at the end so the OS can
+/// execute `<stem>.stow-real.exe`.
+#[must_use]
+pub fn build_script_real_path(exe: &Path) -> PathBuf {
+    let parent = exe.parent().unwrap_or_else(|| Path::new(""));
+    let Some(name) = exe.file_name().and_then(|name| name.to_str()) else {
+        let mut fallback = exe.as_os_str().to_os_string();
+        fallback.push(BUILD_SCRIPT_REAL_SUFFIX);
+        return PathBuf::from(fallback);
+    };
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
+    let base = if !exe_suffix.is_empty()
+        && name.len() >= exe_suffix.len()
+        && name[name.len() - exe_suffix.len()..].eq_ignore_ascii_case(exe_suffix)
+    {
+        &name[..name.len() - exe_suffix.len()]
+    } else {
+        name
+    };
+    parent.join(format!("{base}{BUILD_SCRIPT_REAL_SUFFIX}{exe_suffix}"))
+}
+
+/// When the runtime binary was started under a build-script executable's name
+/// (either rustc's `<out_dir>/build_script_build-<hash>` or Cargo's hardlinked
+/// `<out_dir>/build-script-build`), locate the sibling `.stow-real` compiled
+/// binary. Returns `None` without touching the filesystem for stow's own
+/// command and compiler-wrapper names.
+#[must_use]
+pub fn resolve_build_script_real_exe(program: &Path) -> Option<PathBuf> {
+    let stem = program.file_stem()?.to_str()?;
+    if matches!(
+        stem,
+        "stow"
+            | "stow-cli"
+            | "cargo-stow"
+            | RUNTIME_LINK_PATH
+            | CAPTURE_LINK_PATH
+            | RUSTC_WRAPPER_PATH
+            | CC_LAUNCHER_PATH
+            | CC_COMPILER_PATH
+            | CXX_COMPILER_PATH
+            | BS_LAUNCHER_PATH
+    ) {
+        return None;
+    }
+    let exact = build_script_real_path(program);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    // Cargo's shared layout hardlinks `build_script_build-<hash>` to
+    // `build-script-build` in the same directory and executes the alias.
+    if !stem.starts_with("build-script-") && !stem.starts_with("build_script_") {
+        return None;
+    }
+    let parent = program.parent()?;
+    let normalized = stem.replace('-', "_");
+    let suffix = format!("{BUILD_SCRIPT_REAL_SUFFIX}{}", std::env::consts::EXE_SUFFIX);
+    let direct_normalized = parent.join(format!("{normalized}{suffix}"));
+    if direct_normalized.is_file() {
+        return Some(direct_normalized);
+    }
+    // Prefer the hash matching the enclosing `build/<pkg>-<hash>` directory.
+    if let Some(dir_hash) = parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once('-').map(|(_, hash)| hash))
+    {
+        let hashed = parent.join(format!("{normalized}-{dir_hash}{suffix}"));
+        if hashed.is_file() {
+            return Some(hashed);
+        }
+    }
+    let prefix = format!("{normalized}-");
+    let mut matched = None;
+    for entry in fs::read_dir(parent).ok()? {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name.starts_with(&prefix) && name.ends_with(&suffix) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(path);
+        }
+    }
+    matched
+}
+
+/// Move a freshly produced build-script executable `exe` beside itself at
+/// [`build_script_real_path`] and place a thin-client launcher pointing to
+/// `launcher_target` (the stow runtime binary) at `exe`.
+///
+/// Idempotent: if `exe` is already wrapped with `launcher_target` and its
+/// `.stow-real` sibling is present, does nothing.
+///
+/// # Errors
+///
+/// Returns an error if moving the real executable or placing the launcher
+/// fails.
+pub fn wrap_build_script_executable(
+    exe: &Path,
+    launcher_target: &Path,
+) -> stow_types::error::Result<()> {
+    let real_path = build_script_real_path(exe);
+    if is_already_wrapped(exe, &real_path, launcher_target)? {
+        return Ok(());
+    }
+    fs::rename(exe, &real_path).wrap_err_with(|| {
+        format!(
+            "move compiled build script {} to {}",
+            exe.display(),
+            real_path.display()
+        )
+    })?;
+    if let Err(error) = place_build_script_launcher(exe, launcher_target) {
+        // Restore the real binary so a placement failure never leaves Cargo
+        // without its compiled build script.
+        let _ = fs::rename(&real_path, exe);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Remove a previously wrapped build-script launcher and its `.stow-real`
+/// sibling before rustc compiles into `exe`. Leaves an unwrapped regular file
+/// untouched.
+///
+/// # Errors
+///
+/// Returns an error if removing the stale launcher or `.stow-real` fails for a
+/// reason other than `NotFound`.
+pub fn unwrap_build_script_executable_if_wrapped(exe: &Path) -> stow_types::error::Result<()> {
+    let real_path = build_script_real_path(exe);
+    if !real_path.exists() {
+        return Ok(());
+    }
+    remove_if_exists(exe)?;
+    remove_if_exists(&real_path)?;
+    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> stow_types::error::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).wrap_err_with(|| format!("remove {}", path.display())),
+    }
+}
+
+#[cfg(unix)]
+fn is_already_wrapped(
+    exe: &Path,
+    real_path: &Path,
+    launcher_target: &Path,
+) -> stow_types::error::Result<bool> {
+    Ok(real_path.is_file() && link_names(exe, launcher_target)? == Some(true))
+}
+
+#[cfg(windows)]
+fn is_already_wrapped(
+    exe: &Path,
+    real_path: &Path,
+    launcher_target: &Path,
+) -> stow_types::error::Result<bool> {
+    if !real_path.is_file() {
+        return Ok(false);
+    }
+    let mut source_bytes = None;
+    Ok(same_contents(exe, launcher_target, &mut source_bytes)? == Some(true))
+}
+
+#[cfg(unix)]
+fn place_build_script_launcher(
+    exe: &Path,
+    launcher_target: &Path,
+) -> stow_types::error::Result<()> {
+    place_link(exe, launcher_target)
+}
+
+#[cfg(windows)]
+fn place_build_script_launcher(
+    exe: &Path,
+    launcher_target: &Path,
+) -> stow_types::error::Result<()> {
+    let parent = exe.parent().ok_or_else(|| {
+        stow_types::stow_error!("build-script path {} has no parent", exe.display())
+    })?;
+    let stem = exe
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| {
+            stow_types::stow_error!(
+                "build-script path {} has invalid UTF-8 file stem",
+                exe.display()
+            )
+        })?;
+    let mut source_bytes = None;
+    let _ = place_executable(parent, stem, launcher_target, &mut source_bytes)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -576,6 +803,7 @@ mod tests {
             &paths.cc_launcher,
             &paths.cc_compiler,
             &paths.cxx_compiler,
+            &paths.bs_launcher,
         ] {
             assert_eq!(
                 std::fs::read_link(wrapper).expect("wrapper is a link"),
@@ -628,8 +856,67 @@ mod tests {
             WrapperRole::from_program(Path::new("stow-cxx")),
             Some(WrapperRole::Cxx)
         );
+        assert_eq!(
+            WrapperRole::from_program(Path::new("stow-bs-launcher")),
+            Some(WrapperRole::BuildScript)
+        );
         assert_eq!(WrapperRole::from_program(Path::new("stow-cli.exe")), None);
         assert_eq!(WrapperRole::from_program(Path::new("cargo-stow")), None);
+    }
+
+    #[test]
+    fn build_script_wrap_and_resolve_handles_direct_and_shared_layout() {
+        let base = std::env::temp_dir().join(format!(
+            "stow-bs-wrap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let build_dir = base.join("pkg-deadbeef");
+        std::fs::create_dir_all(&build_dir).expect("create build dir");
+        let launcher = base.join(format!("stow-runtime{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&launcher, b"stow-runtime-bytes").expect("write launcher");
+
+        let exe_name = format!(
+            "build_script_build-deadbeef{}",
+            std::env::consts::EXE_SUFFIX
+        );
+        let exe_path = build_dir.join(&exe_name);
+        std::fs::write(&exe_path, b"real-bs-bytes").expect("write real bs");
+
+        super::wrap_build_script_executable(&exe_path, &launcher).expect("wrap bs");
+        let real_path = super::build_script_real_path(&exe_path);
+        assert_eq!(
+            std::fs::read(&real_path).expect("read real bs"),
+            b"real-bs-bytes"
+        );
+        assert_eq!(
+            super::resolve_build_script_real_exe(&exe_path),
+            Some(real_path.clone())
+        );
+        // Cargo's shared layout alias `build-script-build` in the same dir.
+        let alias = build_dir.join(format!(
+            "build-script-build{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert_eq!(
+            super::resolve_build_script_real_exe(&alias),
+            Some(real_path.clone())
+        );
+
+        // Idempotent re-wrap leaves real binary untouched.
+        super::wrap_build_script_executable(&exe_path, &launcher).expect("re-wrap bs");
+        assert_eq!(
+            std::fs::read(&real_path).expect("read real bs after re-wrap"),
+            b"real-bs-bytes"
+        );
+
+        // Unwrap cleans both files.
+        super::unwrap_build_script_executable_if_wrapped(&exe_path).expect("unwrap bs");
+        assert!(!exe_path.exists());
+        assert!(!real_path.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

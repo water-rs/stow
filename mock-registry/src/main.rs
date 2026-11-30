@@ -3251,6 +3251,7 @@ mod tests {
                 compile_key: format!("{C_METADATA}{C_METADATA}"),
                 bundle_digest,
                 bundle_size: u64::try_from(bundle.len()).expect("bundle size"),
+                compile_millis: 0,
                 artifact_kind: ArtifactKind::Rlib,
                 unit_shape: stow_types::public_cache::UnitShape {
                     side: stow_types::public_cache::UnitSide::Target,

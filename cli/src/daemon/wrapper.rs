@@ -44,6 +44,15 @@ pub enum Request {
     /// [`Answer::CcPreprocess`]. Answered with [`Answer::CcHit`] or
     /// [`Answer::CcMiss`].
     CcPreprocessed(CcPreprocessedRequest),
+    /// One crates.io build-script execution the thin-client launcher asks the
+    /// daemon to serve from cache or allow to run. Answered with
+    /// [`Answer::BuildScriptHit`], [`Answer::BuildScriptRun`], or
+    /// [`Answer::BuildScriptPassthrough`].
+    BuildScriptPlan(BuildScriptPlanRequest),
+    /// The result of running a crates.io build script after
+    /// [`Answer::BuildScriptRun`]. Answered with [`Answer::Received`] once
+    /// `OUT_DIR` has been snapshotted into the local build-script cache.
+    BuildScriptRecord(BuildScriptRecordRequest),
     /// The environment the wrapper runs in, sent once because the daemon
     /// asked for it with [`Answer::Describe`]. The daemon opens the build's
     /// session from it and then answers the request it was holding.
@@ -492,6 +501,92 @@ pub struct CcPreprocessedRequest {
     pub direct: Option<CcDirectPreprocessData>,
 }
 
+/// One crates.io build-script invocation the thin-client launcher sends to the
+/// daemon before executing the real compiled build script.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuildScriptPlanRequest {
+    /// Path to the real compiled build-script binary (`<exe>.stow-real`),
+    /// OS-encoded.
+    pub real_executable: Vec<u8>,
+    /// Arguments passed to the build script (empty for normal Cargo runs),
+    /// OS-encoded.
+    pub args: Vec<Vec<u8>>,
+    /// Every environment variable of the build-script invocation, OS-encoded.
+    pub env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Working directory of the build-script invocation, OS-encoded.
+    pub cwd: Vec<u8>,
+}
+
+impl BuildScriptPlanRequest {
+    /// Encode a build-script plan request from OS values.
+    #[must_use]
+    pub fn new(
+        real_executable: &std::ffi::OsStr,
+        args: &[OsString],
+        env: &[(OsString, OsString)],
+        cwd: &std::path::Path,
+    ) -> Self {
+        Self {
+            real_executable: os_bytes::encode(real_executable),
+            args: args.iter().map(|arg| os_bytes::encode(arg)).collect(),
+            env: env
+                .iter()
+                .map(|(k, v)| (os_bytes::encode(k), os_bytes::encode(v)))
+                .collect(),
+            cwd: os_bytes::encode(cwd.as_os_str()),
+        }
+    }
+
+    /// Decode the real build-script executable path.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn real_executable(&self) -> Result<std::path::PathBuf, String> {
+        os_bytes::decode(&self.real_executable).map(std::path::PathBuf::from)
+    }
+
+    /// Decode the build-script arguments.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn args(&self) -> Result<Vec<OsString>, String> {
+        self.args.iter().map(|arg| os_bytes::decode(arg)).collect()
+    }
+
+    /// Decode the build-script environment variables.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn env(&self) -> Result<Vec<(OsString, OsString)>, String> {
+        self.env
+            .iter()
+            .map(|(k, v)| Ok((os_bytes::decode(k)?, os_bytes::decode(v)?)))
+            .collect()
+    }
+
+    /// Decode the build-script working directory.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn cwd(&self) -> Result<std::path::PathBuf, String> {
+        os_bytes::decode(&self.cwd).map(std::path::PathBuf::from)
+    }
+}
+
+/// The thin-client launcher reporting a completed crates.io build-script run
+/// after [`Answer::BuildScriptRun`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuildScriptRecordRequest {
+    /// Whether the build script exited with status 0.
+    pub success: bool,
+    /// Raw stdout bytes emitted by the build script.
+    pub stdout: Vec<u8>,
+}
+
 /// The rustc artifact-notification lines a served invocation owes cargo.
 ///
 /// Each entry is one complete `{"$message_type":"artifact",…}` line —
@@ -607,6 +702,20 @@ pub enum Answer {
     /// The C/C++ invocation is not cacheable or CC caching is disabled: run
     /// the real compiler directly.
     CcPassthrough,
+    /// Cached crates.io build-script execution hit: the daemon has already
+    /// materialized `OUT_DIR`, so the wrapper writes `stdout` verbatim and
+    /// exits 0.
+    BuildScriptHit {
+        /// Expanded build-script stdout bytes for the current `OUT_DIR`.
+        stdout: Vec<u8>,
+    },
+    /// Cache miss on an eligible crates.io build script: run the real binary,
+    /// capture stdout while forwarding stderr, then report via
+    /// [`Request::BuildScriptRecord`].
+    BuildScriptRun,
+    /// Build-script execution caching does not apply: run the real binary
+    /// directly without reporting back.
+    BuildScriptPassthrough,
     /// No session exists for this build yet: the wrapper answers with
     /// [`Request::Describe`] and keeps waiting for the answer to the
     /// request it sent.

@@ -388,6 +388,11 @@ pub struct StowConfig {
     /// so direct callers update `stats.json` immediately.
     #[serde(skip, default)]
     pub stats_buffer: Option<Arc<std::sync::Mutex<crate::stats::StatsDelta>>>,
+    /// Daemon-shared table of in-flight remote bundle prefetches and downloads
+    /// so concurrent wrappers coalesce onto active fetches instead of issuing
+    /// duplicate HTTP requests or compiling locally prematurely.
+    #[serde(skip, default)]
+    pub inflight_prefetches: crate::prefetch::InflightPrefetches,
 }
 
 pub type NonAdditiveCache =
@@ -663,6 +668,7 @@ impl StowConfig {
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
             non_additive_cache: Arc::default(),
             stats_buffer: None,
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         })
     }
 

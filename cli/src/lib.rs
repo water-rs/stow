@@ -25,6 +25,7 @@ mod budget;
 /// trusted builder alike.
 pub mod build_consume;
 mod build_dirs;
+mod build_script_cache;
 mod cache_policy;
 mod cargo_cmd;
 mod cc;
@@ -201,11 +202,12 @@ fn try_run() -> stow_types::error::Result<()> {
 enum FastWrapper {
     Rustc(WrapperCommandArgs),
     Cc(WrapperCommandArgs),
+    BuildScript(WrapperCommandArgs),
 }
 
 fn parse_wrapper_fast_path(args: &[OsString]) -> Option<FastWrapper> {
     let role = args.get(1).and_then(|arg| arg.to_str())?;
-    if role != "rustc" && role != "cc" {
+    if role != "rustc" && role != "cc" && role != "build-script" {
         return None;
     }
     let rest = args.get(2..)?;
@@ -223,10 +225,10 @@ fn parse_wrapper_fast_path(args: &[OsString]) -> Option<FastWrapper> {
         executable,
         wrapped_args,
     };
-    Some(if role == "rustc" {
-        FastWrapper::Rustc(command)
-    } else {
-        FastWrapper::Cc(command)
+    Some(match role {
+        "rustc" => FastWrapper::Rustc(command),
+        "cc" => FastWrapper::Cc(command),
+        _ => FastWrapper::BuildScript(command),
     })
 }
 
@@ -239,6 +241,7 @@ fn run_wrapper_fast_path(
     match wrapper {
         FastWrapper::Rustc(command) => run_rustc_wrapper(&command),
         FastWrapper::Cc(command) => run_cc_wrapper(&command),
+        FastWrapper::BuildScript(command) => run_build_script_wrapper(&command),
     }
 }
 
@@ -320,13 +323,21 @@ fn expand_wrapper_role(args: Vec<OsString>) -> Vec<OsString> {
     {
         return args;
     }
-    let Some(role) = wrapper_shim::WrapperRole::from_program(Path::new(program)) else {
-        return args;
-    };
-    let mut expanded = Vec::with_capacity(args.len() + 2);
-    expanded.push(program.clone());
-    expanded.extend(role.runtime_args(wrapped));
-    expanded
+    if let Some(role) = wrapper_shim::WrapperRole::from_program(Path::new(program)) {
+        let mut expanded = Vec::with_capacity(args.len() + 2);
+        expanded.push(program.clone());
+        expanded.extend(role.runtime_args(wrapped));
+        return expanded;
+    }
+    if let Some(real_exe) = wrapper_shim::resolve_build_script_real_exe(Path::new(program)) {
+        let mut expanded = Vec::with_capacity(args.len() + 2);
+        expanded.push(program.clone());
+        expanded.push(OsString::from("build-script"));
+        expanded.push(real_exe.into_os_string());
+        expanded.extend(wrapped.iter().cloned());
+        return expanded;
+    }
+    args
 }
 
 /// Inside a trusted build sandbox the rustc wrapper belongs to the capture
@@ -368,7 +379,7 @@ fn strip_cargo_subcommand_word(mut args: Vec<OsString>) -> Vec<OsString> {
 fn is_wrapper_args(args: &[OsString]) -> bool {
     matches!(
         args.get(1).map(OsString::as_os_str),
-        Some(arg) if arg == "rustc" || arg == "cc"
+        Some(arg) if arg == "rustc" || arg == "cc" || arg == "build-script"
     )
 }
 
@@ -474,6 +485,7 @@ async fn run_cli(
         CliCommand::Daemon(args) => daemon::run(args).await,
         CliCommand::Rustc(command) => return run_rustc_wrapper(&command),
         CliCommand::Cc(command) => return run_cc_wrapper(&command),
+        CliCommand::BuildScript(command) => return run_build_script_wrapper(&command),
         CliCommand::Predict(command) => Box::pin(cargo_cmd::predict(command, state_db)).await,
         CliCommand::Setup(args) => commands::setup_project(args, state_db).await,
         CliCommand::Update => commands::update_self().await,
@@ -515,6 +527,7 @@ const fn subcommand_name(command: &CliCommand) -> &'static str {
         CliCommand::Index(_) => "index",
         CliCommand::Rustc(_) => "rustc",
         CliCommand::Cc(_) => "cc",
+        CliCommand::BuildScript(_) => "build-script",
         CliCommand::Daemon(_) => "daemon",
         CliCommand::PurgeCacheDir(_) => "purge-cache-dir",
         CliCommand::DrainMisses(_) => "drain-misses",
@@ -2424,6 +2437,7 @@ pub(crate) async fn load_wrapper_env_base(
 }
 
 /// What the remote-fetch phase decided for an invocation.
+#[derive(Debug)]
 enum RemoteServe {
     /// An artifact was written into the target dir; the wrapper exits 0
     /// after writing the artifact notifications the serve computed
@@ -2801,17 +2815,193 @@ async fn serves_against_slice(
 /// `Bypass` means the artifact arrived but could not be used. While
 /// `fetch_pending` marks the slice provisional the miss records nothing:
 /// the negative cache asserts a settled absence (stow#797).
-/// Download a bundle, abandoning the request the moment the build's
-/// circuit opens rather than waiting out `request_timeout`: the edge is
-/// already known unreachable (stow#977).
-async fn download_unless_circuit_opens(
+/// Outcome of waiting on another task's in-flight prefetch or download.
+enum InflightWaitOutcome {
+    /// The owner committed the bundle to the local `crates-io` catalog.
+    Stored,
+    /// The unit's compile-cost deadline fired before the owner finished
+    /// (stow#676); compile locally without tripping the circuit breaker.
+    Deadline(std::time::Duration),
+    /// The build's circuit breaker opened while waiting.
+    CircuitOpen,
+    /// The owner failed or was cancelled without storing.
+    Failed,
+}
+
+/// Await an in-flight prefetch or concurrent wrapper download, bounded by the
+/// unit's compile-cost deadline (stow#676) and the build's circuit breaker.
+async fn await_inflight_prefetch_bounded(
+    env: &WrapperEnvironment<'_>,
+    mut rx: tokio::sync::watch::Receiver<prefetch::InflightState>,
+    compile_millis: u64,
+) -> InflightWaitOutcome {
+    let deadline =
+        fetch::download_wait_deadline(compile_millis, env.env_base.config.request_timeout);
+    tokio::select! {
+        result = rx.wait_for(|state| *state != prefetch::InflightState::InFlight) => {
+            match result {
+                Ok(state) if *state == prefetch::InflightState::Stored => {
+                    InflightWaitOutcome::Stored
+                }
+                _ => InflightWaitOutcome::Failed,
+            }
+        }
+        () = tokio::time::sleep(deadline) => InflightWaitOutcome::Deadline(deadline),
+        () = env.env_cache.circuit.opened(&env.env_base.config) => InflightWaitOutcome::CircuitOpen,
+    }
+}
+
+/// Download a bundle under `guard`, bounding the wrapper's wait by the unit's
+/// compile-cost deadline (stow#676) and the build's circuit breaker (stow#977).
+///
+/// If the soft compile-cost deadline fires before the download completes, the
+/// wrapper yields immediately to local compilation while the spawned task
+/// continues in the background (up to `request_timeout` or circuit open) to
+/// verify and store the bundle into `crates-io/` for subsequent builds.
+async fn download_with_compile_cost_deadline(
     env: &WrapperEnvironment<'_>,
     bundle_ref: &fetch::BundleRef<'_>,
-) -> Result<fetch::ArtifactBundle, fetch::FetchError> {
+    compile_millis: u64,
+    crate_name: &str,
+    guard: prefetch::InflightGuard,
+) -> Result<(fetch::ArtifactBundle, prefetch::InflightGuard), fetch::FetchError> {
+    let config = env.env_base.config.clone();
+    let circuit = env.env_cache.circuit.clone();
+    let target = bundle_ref.target.to_owned();
+    let rustc_version = bundle_ref.rustc_version.to_owned();
+    let c_metadata = bundle_ref.c_metadata.to_owned();
+    let bundle_digest = bundle_ref.bundle_digest.to_owned();
+    let crate_name = crate_name.to_owned();
+    let deadline = fetch::download_wait_deadline(compile_millis, config.request_timeout);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let owned_ref = fetch::BundleRef {
+            target: &target,
+            rustc_version: &rustc_version,
+            c_metadata: &c_metadata,
+            bundle_digest: &bundle_digest,
+        };
+        let outcome = tokio::select! {
+            result = fetch::download_bundle(&config, &owned_ref) => result,
+            () = circuit.opened(&config) => Err(fetch::FetchError::CircuitOpen),
+        };
+        if let Err((Ok(bundle), guard)) = tx.send((outcome, guard)) {
+            // The waiting wrapper yielded at its compile-cost deadline; finish
+            // verifying and storing the bundle into local cache for the next
+            // build.
+            finish_background_bundle_store(&config, &owned_ref, &crate_name, &bundle, guard).await;
+        }
+    });
+
     tokio::select! {
-        outcome = fetch::download_bundle(&env.env_base.config, bundle_ref) => outcome,
+        received = rx => match received {
+            Ok((Ok(bundle), guard)) => Ok((bundle, guard)),
+            Ok((Err(error), _guard)) => Err(error),
+            Err(_) => Err(fetch::FetchError::Other(
+                "bundle download task terminated unexpectedly".to_owned(),
+            )),
+        },
+        () = tokio::time::sleep(deadline) => Err(fetch::FetchError::CompileCostDeadline(deadline)),
         () = env.env_cache.circuit.opened(&env.env_base.config) => {
             Err(fetch::FetchError::CircuitOpen)
+        }
+    }
+}
+
+async fn finish_background_bundle_store(
+    config: &StowConfig,
+    bundle_ref: &fetch::BundleRef<'_>,
+    crate_name: &str,
+    bundle: &fetch::ArtifactBundle,
+    guard: prefetch::InflightGuard,
+) {
+    if let Err(error) = fetch::validate_bundle_identity(
+        bundle,
+        crate_name,
+        bundle_ref.c_metadata,
+        bundle_ref.target,
+        bundle_ref.rustc_version,
+    ) {
+        tracing::debug!(
+            error = %error,
+            crate_name,
+            c_metadata = bundle_ref.c_metadata,
+            "background bundle store skipped: identity mismatch"
+        );
+        return;
+    }
+    if let Err(error) = verify::verify_bundle_signature(config, bundle).await {
+        tracing::debug!(
+            error = %error,
+            crate_name,
+            c_metadata = bundle_ref.c_metadata,
+            "background bundle store skipped: signature verification failed"
+        );
+        return;
+    }
+    let fetch_request = bundle_ref.fetch_request();
+    match verify::store_downloaded_bundle_with_trust_marker(config, &fetch_request, bundle).await {
+        Ok(_) => guard.mark_stored(),
+        Err(error) => {
+            tracing::debug!(
+                error = %error,
+                crate_name,
+                c_metadata = bundle_ref.c_metadata,
+                "background bundle store failed after soft deadline"
+            );
+        }
+    }
+}
+
+enum InflightClaim {
+    Owner(prefetch::InflightGuard),
+    CoalescedStored,
+    Yield(RemoteServe),
+}
+
+async fn claim_inflight_slot(
+    env: &WrapperEnvironment<'_>,
+    crate_name: &str,
+    row: &stow_types::index::ArtifactIndexRow,
+    on_circuit_open: RemoteServe,
+) -> InflightClaim {
+    let inflight_key = prefetch::InflightPrefetchKey::new(
+        &env.target,
+        &env.rustc_version,
+        row.c_metadata.as_str(),
+    );
+    match env
+        .env_base
+        .config
+        .inflight_prefetches
+        .try_begin(inflight_key.clone())
+    {
+        prefetch::InflightSlot::Owner(guard) => InflightClaim::Owner(guard),
+        prefetch::InflightSlot::Wait(rx) => {
+            match await_inflight_prefetch_bounded(env, rx, row.compile_millis).await {
+                InflightWaitOutcome::Stored => InflightClaim::CoalescedStored,
+                InflightWaitOutcome::Deadline(deadline) => {
+                    tracing::info!(
+                        crate_name,
+                        c_metadata = %row.c_metadata,
+                        compile_millis = row.compile_millis,
+                        deadline_ms = deadline.as_millis(),
+                        "in-flight prefetch exceeded unit compile-cost deadline; compiling locally"
+                    );
+                    InflightClaim::Yield(RemoteServe::Bypass)
+                }
+                InflightWaitOutcome::CircuitOpen => InflightClaim::Yield(on_circuit_open),
+                InflightWaitOutcome::Failed => match env
+                    .env_base
+                    .config
+                    .inflight_prefetches
+                    .try_begin(inflight_key)
+                {
+                    prefetch::InflightSlot::Owner(guard) => InflightClaim::Owner(guard),
+                    prefetch::InflightSlot::Wait(_) => InflightClaim::Yield(on_circuit_open),
+                },
+            }
         }
     }
 }
@@ -2841,9 +3031,9 @@ async fn try_remote_exact_serve(
         return RemoteServe::Miss;
     }
     let Some(row) = slice.exact_row(request.c_metadata) else {
-        // While the slice's fetch is in flight this absence is
-        // provisional — the fetched slice can carry the row — so the
-        // negative-cache write waits for the settled retry (stow#797).
+        // While the slice's fetch is in flight this absence is provisional —
+        // the fetched slice can carry the row — so the negative-cache write
+        // waits for the settled retry (stow#797).
         if !fetch_pending {
             log_nonfatal_result(
                 "failed to record stow negative cache entry",
@@ -2862,15 +3052,71 @@ async fn try_remote_exact_serve(
         );
         return RemoteServe::Refused;
     }
-    let bundle_ref = fetch::BundleRef::from_index_row(&env.target, &env.rustc_version, row);
-    let outcome = download_unless_circuit_opens(env, &bundle_ref).await;
-    match outcome {
-        Ok(bundle) => try_serve_downloaded_bundle(env, parsed, request, &bundle, slice, tally)
+
+    let guard = match claim_inflight_slot(env, &parsed.crate_name, row, RemoteServe::Miss).await {
+        InflightClaim::Owner(guard) => guard,
+        InflightClaim::CoalescedStored => {
+            return try_serve_local_cached_bundle_in_tiers(
+                &env.env_base.config,
+                parsed,
+                &env.source,
+                request,
+                &[state_db::CacheTier::CratesIo],
+                ClosureMemo::with_slice(env.env_cache, slice),
+                tally,
+            )
             .await
-            .map_or(RemoteServe::Bypass, RemoteServe::Served),
-        // The circuit opened mid-download: the breaker is already
-        // tripped, so nothing more is counted — the unit compiles.
-        Err(fetch::FetchError::CircuitOpen) => {
+            .map_or(RemoteServe::Bypass, RemoteServe::Served);
+        }
+        InflightClaim::Yield(outcome) => return outcome,
+    };
+
+    let bundle_ref = fetch::BundleRef::from_index_row(&env.target, &env.rustc_version, row);
+    let package_name =
+        expected_bundle_crate_name(parsed).unwrap_or_else(|| parsed.crate_name.clone());
+    let outcome = download_with_compile_cost_deadline(
+        env,
+        &bundle_ref,
+        row.compile_millis,
+        &package_name,
+        guard,
+    )
+    .await;
+    match outcome {
+        Ok((bundle, guard)) => {
+            try_serve_downloaded_bundle(env, parsed, request, &bundle, slice, tally)
+                .await
+                .map_or(RemoteServe::Bypass, |notifications| {
+                    guard.mark_stored();
+                    RemoteServe::Served(notifications)
+                })
+        }
+        Err(error) => {
+            handle_exact_download_error(env, parsed, row, fetch_pending, tally, error).await
+        }
+    }
+}
+
+async fn handle_exact_download_error(
+    env: &WrapperEnvironment<'_>,
+    parsed: &rustc_args::ParsedRustcArgs,
+    row: &stow_types::index::ArtifactIndexRow,
+    fetch_pending: bool,
+    tally: &mut LookupTally,
+    error: fetch::FetchError,
+) -> RemoteServe {
+    match error {
+        fetch::FetchError::CompileCostDeadline(deadline) => {
+            tracing::info!(
+                crate_name = %parsed.crate_name,
+                c_metadata = %row.c_metadata,
+                compile_millis = row.compile_millis,
+                deadline_ms = deadline.as_millis(),
+                "exact bundle download exceeded unit compile-cost deadline; compiling locally"
+            );
+            RemoteServe::Bypass
+        }
+        fetch::FetchError::CircuitOpen => {
             tally.fail(
                 ServeSource::ExactDownload,
                 ServeStage::Fetch,
@@ -2885,10 +3131,7 @@ async fn try_remote_exact_serve(
             );
             RemoteServe::Miss
         }
-        // The index is ahead of the catalog: the edge pruned the row (a
-        // stale registry blob) after the slice was published. Remember the
-        // miss locally until the next slice; the circuit stays closed.
-        Err(fetch::FetchError::NotFound) => {
+        fetch::FetchError::NotFound => {
             if !fetch_pending {
                 log_nonfatal_result(
                     "failed to record stow negative cache entry",
@@ -2897,17 +3140,17 @@ async fn try_remote_exact_serve(
             }
             RemoteServe::Miss
         }
-        Err(error) => {
+        other => {
             env.env_cache
                 .record_circuit_failure(&env.env_base.config)
                 .await;
-            tally.fail(ServeSource::ExactDownload, ServeStage::Fetch, &error);
+            tally.fail(ServeSource::ExactDownload, ServeStage::Fetch, &other);
             tracing::warn!(
                 crate_name = %parsed.crate_name,
                 target = %env.target,
                 rustc_version = %env.rustc_version,
                 bundle_digest = %row.bundle_digest,
-                error = %error,
+                error = %other,
                 "stow exact bundle fetch failed, falling back to semantic or rustc"
             );
             RemoteServe::Miss
@@ -3005,10 +3248,35 @@ async fn download_and_serve_semantic_row(
     slice: &SliceIndex,
     tally: &mut LookupTally,
 ) -> RemoteServe {
+    let guard = match claim_inflight_slot(env, &parsed.crate_name, row, RemoteServe::Bypass).await {
+        InflightClaim::Owner(guard) => guard,
+        InflightClaim::CoalescedStored => {
+            return try_serve_local_semantic_cached_bundle_in_tiers(
+                &env.env_base.config,
+                parsed,
+                &env.source,
+                semantic_request,
+                &[state_db::CacheTier::CratesIo],
+                ClosureMemo::with_slice(env.env_cache, slice),
+                tally,
+            )
+            .await
+            .map_or(RemoteServe::Bypass, RemoteServe::Served);
+        }
+        InflightClaim::Yield(outcome) => return outcome,
+    };
+
     let bundle_ref = fetch::BundleRef::from_index_row(&env.target, &env.rustc_version, row);
-    let outcome = download_unless_circuit_opens(env, &bundle_ref).await;
+    let outcome = download_with_compile_cost_deadline(
+        env,
+        &bundle_ref,
+        row.compile_millis,
+        row.crate_name.as_str(),
+        guard,
+    )
+    .await;
     match outcome {
-        Ok(bundle) => try_serve_semantic_downloaded_bundle(
+        Ok((bundle, guard)) => try_serve_semantic_downloaded_bundle(
             env,
             parsed,
             semantic_request,
@@ -3018,7 +3286,22 @@ async fn download_and_serve_semantic_row(
             tally,
         )
         .await
-        .map_or(RemoteServe::Bypass, RemoteServe::Served),
+        .map_or(RemoteServe::Bypass, |notifications| {
+            guard.mark_stored();
+            RemoteServe::Served(notifications)
+        }),
+        Err(fetch::FetchError::CompileCostDeadline(deadline)) => {
+            tracing::info!(
+                crate_name = %parsed.crate_name,
+                semantic_crate_name = %semantic_request.crate_name,
+                semantic_version = %semantic_request.version,
+                c_metadata = %row.c_metadata,
+                compile_millis = row.compile_millis,
+                deadline_ms = deadline.as_millis(),
+                "semantic bundle download exceeded unit compile-cost deadline; compiling locally"
+            );
+            RemoteServe::Bypass
+        }
         Err(fetch::FetchError::CircuitOpen) => {
             tally.fail(
                 ServeSource::SemanticDownload,
@@ -3378,6 +3661,88 @@ fn run_cc_wrapper(
     let link = daemon::client::SessionLink::from_env()
         .map_err(|error| stow_types::stow_error!("{error}"))?;
     run_cc_session(&link, &compiler, &command.wrapped_args)
+}
+
+/// Thin-client wrapper for crates.io build-script executions: asks the daemon
+/// whether the invocation hits the local build-script execution cache, serves
+/// stdout on hit, or executes the real binary while teeing stdout and reports
+/// back on miss. Pure std sync fast path (zero Tokio/rustls overhead).
+fn run_build_script_wrapper(
+    command: &WrapperCommandArgs,
+) -> stow_types::error::Result<std::process::ExitStatus> {
+    let link = daemon::client::SessionLink::from_env()
+        .map_err(|error| stow_types::stow_error!("{error}"))?;
+    let mut connection = daemon::client::WrapperConnection::open(&link)
+        .map_err(|error| stow_types::stow_error!("{error}"))?;
+    let cwd = std::env::current_dir().wrap_err("read build-script working directory")?;
+    let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let request = daemon::wrapper::BuildScriptPlanRequest::new(
+        &command.executable,
+        &command.wrapped_args,
+        &env,
+        &cwd,
+    );
+    let decision = connection
+        .build_script_plan(request)
+        .map_err(|error| stow_types::stow_error!("{error}"))?;
+    match decision {
+        daemon::client::BuildScriptDecision::Hit(stdout) => {
+            let mut out = io::stdout().lock();
+            out.write_all(&stdout)
+                .wrap_err("write cached build-script stdout")?;
+            out.flush().wrap_err("flush cached build-script stdout")?;
+            let _ = connection.close();
+            Ok(std::process::ExitStatus::default())
+        }
+        daemon::client::BuildScriptDecision::Passthrough => {
+            let _ = connection.close();
+            run_passthrough_status(&command.executable, &[], &command.wrapped_args)
+        }
+        daemon::client::BuildScriptDecision::Run => {
+            let (status, stdout) =
+                run_build_script_capturing_stdout(&command.executable, &command.wrapped_args)?;
+            if let Err(error) = connection.build_script_record(status.success(), stdout) {
+                tracing::warn!(%error, "the build's session did not record the build-script run");
+            }
+            let _ = connection.close();
+            Ok(status)
+        }
+    }
+}
+
+fn run_build_script_capturing_stdout(
+    executable: &OsStr,
+    args: &[OsString],
+) -> stow_types::error::Result<(std::process::ExitStatus, Vec<u8>)> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new(executable)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .wrap_err_with(|| format!("execute build script {}", Path::new(executable).display()))?;
+    let mut captured = Vec::new();
+    if let Some(mut child_stdout) = child.stdout.take() {
+        let mut out = io::stdout().lock();
+        let mut buf = [0u8; 8192];
+        loop {
+            let read = child_stdout
+                .read(&mut buf)
+                .wrap_err("read build-script stdout")?;
+            if read == 0 {
+                break;
+            }
+            out.write_all(&buf[..read])
+                .wrap_err("forward build-script stdout")?;
+            captured.extend_from_slice(&buf[..read]);
+        }
+        out.flush().wrap_err("flush build-script stdout")?;
+    }
+    let status = child.wait().wrap_err("wait for build script")?;
+    Ok((status, captured))
 }
 
 fn run_cc_preprocessed_step(
@@ -7232,6 +7597,7 @@ mod tests {
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         }
     }
 
@@ -7866,6 +8232,7 @@ mod tests {
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         };
         // A scan shaped like a build-script crate's: `default` resolved
         // plus `probe_from_build_script` the script printed itself.
@@ -8051,6 +8418,7 @@ mod tests {
                 bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
                 non_additive_cache: std::sync::Arc::default(),
                 stats_buffer: None,
+                inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
             }
         }
 
@@ -9219,9 +9587,269 @@ mod tests {
             matches!(cc, Some(super::FastWrapper::Cc(cmd)) if cmd.executable == "clang" && cmd.wrapped_args.len() == 2)
         );
 
+        let bs = super::parse_wrapper_fast_path(&args(&[
+            "stow",
+            "build-script",
+            "/tmp/build_script_build-abc.stow-real",
+        ]));
+        assert!(
+            matches!(bs, Some(super::FastWrapper::BuildScript(cmd)) if cmd.executable == "/tmp/build_script_build-abc.stow-real" && cmd.wrapped_args.is_empty())
+        );
+
         assert!(super::parse_wrapper_fast_path(&args(&["stow", "rustc", "--help"])).is_none());
         assert!(super::parse_wrapper_fast_path(&args(&["stow", "rustc"])).is_none());
         assert!(super::parse_wrapper_fast_path(&args(&["stow", "check"])).is_none());
+    }
+
+    fn single_row_slice(
+        target: &str,
+        rustc_version: &str,
+        crate_name: &str,
+        version: semver::Version,
+        c_metadata: &str,
+        compile_millis: u64,
+    ) -> super::SliceIndex {
+        let mut row = crate::index::index_test_row(c_metadata);
+        row.crate_name = stow_types::identity::CrateName::parse(crate_name).expect("crate name");
+        row.version = stow_types::identity::CrateVersion::new(version);
+        row.compile_millis = compile_millis;
+        let index = stow_types::index::ArtifactIndex {
+            header: stow_types::index::ArtifactIndexHeader {
+                format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
+                target: stow_types::identity::TargetTriple::parse(target).expect("target"),
+                rustc_version: stow_types::identity::WireRustcVersion::parse(rustc_version)
+                    .expect("rustc"),
+                generated_at: "2026-09-24T12:00:00Z".to_owned(),
+                generation: 1,
+                row_count: 1,
+            },
+            rows: vec![row],
+            build_scripts: Vec::new(),
+            local_programs: Vec::new(),
+        };
+        super::SliceIndex::new(crate::index::IndexSlice {
+            manifest_digest: Some(format!("sha256:{c_metadata}")),
+            index: std::sync::Arc::new(index),
+        })
+    }
+
+    /// Upgrade 1a: when a background prefetch already owns `(target, rustc,
+    /// c_metadata)` in `config.inflight_prefetches`, a wrapper reaching
+    /// `try_remote_exact_serve` waits for that prefetch to commit into local
+    /// cache and serves straight from SQLite with zero duplicate HTTP GETs.
+    #[tokio::test]
+    async fn try_remote_exact_serve_coalesces_with_inflight_prefetch_without_duplicate_fetch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("deps");
+        std::fs::create_dir_all(&out_dir).expect("create deps");
+        let stub = crate::test_edge::serve(Vec::new());
+        let mut config = env_base_test_config(&dir);
+        stub.configure(&mut config);
+        config.artifact_cache_max_bytes = u64::MAX;
+
+        let target = "aarch64-apple-darwin";
+        let rustc_version = "1.91.1";
+        let c_metadata = "0123456789abcdef";
+
+        let mut bundle = crate::artifact_cache::tests::sample_bundle(
+            c_metadata,
+            "libdemo-0123456789abcdef.rmeta",
+        );
+        bundle.manifest.config.compile_key =
+            format!("{c_metadata}{c_metadata}{c_metadata}{c_metadata}");
+        let slice = single_row_slice(
+            target,
+            rustc_version,
+            "demo",
+            semver::Version::new(1, 0, 0),
+            c_metadata,
+            2_000,
+        );
+
+        let env_cache = test_cache().await;
+        let mut env = serve_env(&config, &env_cache, target, rustc_version, c_metadata).await;
+        env.source = super::UnitSource::CratesIo {
+            package: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "metadata",
+            "--out-dir",
+            out_dir.to_str().expect("out_dir"),
+            "-C",
+            "metadata=0123456789abcdef",
+            "-C",
+            "extra-filename=-0123456789abcdef",
+            "/root/.cargo/registry/src/index.crates.io-0123abcd/demo-1.0.0/src/lib.rs",
+        ]))
+        .expect("parse rustc args");
+        bundle.manifest.config.profile =
+            stow_types::public_cache::normalized_cache_profile(&parsed).expect("profile");
+
+        // Simulate an active background prefetch holding the inflight slot.
+        let inflight_key =
+            crate::prefetch::InflightPrefetchKey::new(target, rustc_version, c_metadata);
+        let crate::prefetch::InflightSlot::Owner(guard) =
+            config.inflight_prefetches.try_begin(inflight_key)
+        else {
+            panic!("test owns the initial inflight slot");
+        };
+
+        let store_config = config.clone();
+        let store_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let req = crate::fetch::FetchRequest {
+                target,
+                rustc_version,
+                c_metadata,
+            };
+            let (ver, policy) = crate::verify::trust_marker_for(&store_config);
+            let staged = crate::artifact_cache::stage_prefetched_bundle_files(
+                &store_config,
+                &req,
+                bundle,
+                ver,
+                policy,
+            )
+            .await
+            .expect("stage prefetched bundle");
+            let outcomes = crate::artifact_cache::commit_staged_prefetched_bundles(
+                &store_config,
+                vec![staged],
+            )
+            .await;
+            assert!(outcomes.len() == 1 && outcomes[0].1.is_ok());
+            guard.mark_stored();
+        });
+
+        let req = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata,
+        };
+        let mut tally = super::LookupTally::default();
+        let outcome =
+            super::try_remote_exact_serve(&env, &parsed, &req, &slice, false, &mut tally).await;
+        store_task.await.expect("store task joins");
+
+        assert!(
+            matches!(outcome, super::RemoteServe::Served(_)),
+            "got {outcome:?}, failures={:?}",
+            tally.failures
+        );
+        assert!(stub.requests().is_empty(), "saw {:?}", stub.requests());
+        assert!(out_dir.join("libdemo-0123456789abcdef.rmeta").is_file());
+    }
+
+    /// stow#676: a stalled bundle download exceeding the unit's compile-cost
+    /// deadline yields promptly to local compilation without tripping the
+    /// circuit breaker or writing a negative-cache entry.
+    #[tokio::test]
+    async fn try_remote_exact_serve_yields_at_compile_cost_deadline_without_tripping_circuit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("deps");
+        std::fs::create_dir_all(&out_dir).expect("create deps");
+        let slow_edge = crate::test_edge::serve_with(|_req, _n| {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            crate::test_edge::Reply::new("404 Not Found", Vec::new())
+        });
+        let mut config = env_base_test_config(&dir);
+        slow_edge.configure(&mut config);
+        config.request_timeout = std::time::Duration::from_secs(15);
+        config.circuit_trip_threshold = 1;
+
+        let target = "aarch64-apple-darwin";
+        let rustc_version = "1.91.1";
+        let c_metadata = "fedcba9876543210";
+
+        let mut row = crate::index::index_test_row(c_metadata);
+        row.crate_name = stow_types::identity::CrateName::parse("tiny").expect("crate name");
+        row.version = stow_types::identity::CrateVersion::new(semver::Version::new(0, 1, 0));
+        // 50ms compile cost -> 500ms floor deadline (well below 4s stall & 15s request_timeout).
+        row.compile_millis = 50;
+        let index = stow_types::index::ArtifactIndex {
+            header: stow_types::index::ArtifactIndexHeader {
+                format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
+                target: stow_types::identity::TargetTriple::parse(target).expect("target"),
+                rustc_version: stow_types::identity::WireRustcVersion::parse(rustc_version)
+                    .expect("rustc"),
+                generated_at: "2026-09-24T12:00:00Z".to_owned(),
+                generation: 1,
+                row_count: 1,
+            },
+            rows: vec![row],
+            build_scripts: Vec::new(),
+            local_programs: Vec::new(),
+        };
+        let slice = super::SliceIndex::new(crate::index::IndexSlice {
+            manifest_digest: Some("sha256:deadline".to_owned()),
+            index: std::sync::Arc::new(index),
+        });
+
+        let env_cache = test_cache().await;
+        let mut env = serve_env(&config, &env_cache, target, rustc_version, c_metadata).await;
+        env.source = super::UnitSource::CratesIo {
+            package: "tiny".to_owned(),
+            version: "0.1.0".to_owned(),
+        };
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "tiny",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "metadata",
+            "--out-dir",
+            out_dir.to_str().expect("out_dir"),
+            "-C",
+            "metadata=fedcba9876543210",
+            "-C",
+            "extra-filename=-fedcba9876543210",
+            "/root/.cargo/registry/src/index.crates.io-0123abcd/tiny-0.1.0/src/lib.rs",
+        ]))
+        .expect("parse rustc args");
+
+        let started = std::time::Instant::now();
+        let request = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata,
+        };
+        let mut tally = super::LookupTally::default();
+        let outcome =
+            super::try_remote_exact_serve(&env, &parsed, &request, &slice, false, &mut tally).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(outcome, super::RemoteServe::Bypass),
+            "soft compile-cost deadline must yield RemoteServe::Bypass, got {outcome:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "wrapper waited {elapsed:?} instead of yielding near the 500ms compile-cost deadline"
+        );
+        assert!(
+            tally.failures.is_empty(),
+            "soft deadline must not record a serve failure: {:?}",
+            tally.failures
+        );
+        assert!(
+            !crate::circuit::is_tripped(&config)
+                .await
+                .expect("read circuit"),
+            "soft compile-cost deadline must not trip the circuit breaker"
+        );
+        assert!(
+            !crate::circuit::negative_cache_contains(&config, &env.cache_key)
+                .await
+                .expect("read negative cache"),
+            "soft compile-cost deadline must not write a negative-cache entry"
+        );
     }
 
     fn unnamed_profile_test_config(cache_dir: std::path::PathBuf) -> crate::config::StowConfig {
@@ -9255,6 +9883,7 @@ mod tests {
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         }
     }
 

@@ -1348,6 +1348,7 @@ mod tests {
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         }
     }
 

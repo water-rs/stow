@@ -512,6 +512,7 @@ pub fn seed_index_slice(
                 compile_key: entry.compile_key.clone(),
                 bundle_digest: format!("sha256:{}", entry.compile_key),
                 bundle_size: 1,
+                compile_millis: 0,
                 artifact_kind: stow_types::artifact::ArtifactKind::Rlib,
                 crate_types: vec![stow_types::artifact::RustCrateType::Rlib],
                 profile: stow_types::platform::Profile {

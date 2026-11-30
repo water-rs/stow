@@ -652,6 +652,7 @@ pub mod tests {
             compile_key: library.compile_key.clone(),
             bundle_digest: format!("sha256:{}", "0".repeat(64)),
             bundle_size: 4,
+            compile_millis: 0,
             artifact_kind: ArtifactKind::BuildScript,
             crate_types: vec![RustCrateType::Bin],
             profile: library.profile.clone(),

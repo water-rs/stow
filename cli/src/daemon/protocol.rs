@@ -53,7 +53,7 @@ use super::session::{SessionEnd, SessionFacts, SessionId, os_bytes};
 /// The protocol number this build speaks. Bumped when a message changes
 /// in a way an older peer cannot read. Protocols 2 and 3 were never
 /// released.
-pub const PROTOCOL: u16 = 6;
+pub const PROTOCOL: u16 = 7;
 
 /// The oldest protocol number this build still reads. A daemon serves
 /// `PROTOCOL_FLOOR..=PROTOCOL`.

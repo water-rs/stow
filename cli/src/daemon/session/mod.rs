@@ -735,6 +735,86 @@ impl<O: Origin> Session<O> {
         self.finish_and_observe(&post, success, Some(&local_base))
             .await;
     }
+
+    /// Resolve the executable path of an eligible crates.io build script, or
+    /// `None` if this invocation should not be wrapped.
+    fn eligible_build_script_exe(
+        &self,
+        parsed: &stow_types::rustc::ParsedRustcArgs,
+        invocation_env: &InvocationEnv,
+    ) -> Option<PathBuf> {
+        if !parsed.is_build_script() || invocation_env.primary_package {
+            return None;
+        }
+        let config = self.env_cache.config()?;
+        if !config.cache.local_crates_io {
+            return None;
+        }
+        let input_path = parsed.input_path.as_deref()?;
+        let slot = stow_types::public_cache::detect_registry_package_slot_of_path(input_path)?;
+        if !self
+            .ctx
+            .registry_sources
+            .is_crates_io(&slot.package, &slot.version, &slot.index_dir)
+        {
+            return None;
+        }
+        parsed
+            .output_binary_path(self.env_cache.toolchain.host_target())
+            .ok()
+            .flatten()
+    }
+
+    /// Wrap an eligible crates.io build-script binary with the thin-client
+    /// launcher before Cargo executes it.
+    fn wrap_build_script_exe(exe_path: &Path) {
+        if !exe_path.exists() {
+            return;
+        }
+        let Ok(launcher_target) = std::env::current_exe() else {
+            return;
+        };
+        if let Err(error) =
+            crate::wrapper_shim::wrap_build_script_executable(exe_path, &launcher_target)
+        {
+            tracing::warn!(
+                error = %error,
+                exe = %exe_path.display(),
+                "failed to wrap crates.io build-script binary; Cargo will run it uncached"
+            );
+        }
+    }
+
+    fn wrap_build_script_if_eligible(
+        &self,
+        parsed: &stow_types::rustc::ParsedRustcArgs,
+        invocation_env: &InvocationEnv,
+    ) {
+        if let Some(exe_path) = self.eligible_build_script_exe(parsed, invocation_env) {
+            Self::wrap_build_script_exe(&exe_path);
+        }
+    }
+
+    /// Remove any stale build-script launcher symlink before rustc compiles a
+    /// build script into `exe_path`.
+    fn unwrap_build_script_before_compile(&self, parsed: &stow_types::rustc::ParsedRustcArgs) {
+        if !parsed.is_build_script() {
+            return;
+        }
+        let Ok(Some(exe_path)) = parsed.output_binary_path(self.env_cache.toolchain.host_target())
+        else {
+            return;
+        };
+        if let Err(error) =
+            crate::wrapper_shim::unwrap_build_script_executable_if_wrapped(&exe_path)
+        {
+            tracing::debug!(
+                error = %error,
+                exe = %exe_path.display(),
+                "failed to unwrap stale build-script launcher before rustc compile"
+            );
+        }
+    }
 }
 
 impl<O: Origin> Handler for Session<O> {
@@ -746,6 +826,26 @@ impl<O: Origin> Handler for Session<O> {
 
     fn cc_cache(self: &Arc<Self>) -> Option<&crate::cc::CcDaemonCache> {
         Some(self.handles.cc_cache())
+    }
+
+    fn build_script_cache(
+        self: &Arc<Self>,
+    ) -> Option<&crate::build_script_cache::BuildScriptDaemonCache> {
+        Some(self.handles.build_script_cache())
+    }
+
+    fn registry_sources(self: &Arc<Self>) -> Option<&crate::RegistrySources> {
+        Some(&self.ctx.registry_sources)
+    }
+
+    fn before_compile_receipt(self: &Arc<Self>, pending: &Self::Pending, success: bool) {
+        if !success {
+            return;
+        }
+        let Some(parsed) = pending.parsed.as_ref() else {
+            return;
+        };
+        self.wrap_build_script_if_eligible(parsed, &pending.env);
     }
 
     fn output_roots(self: &Arc<Self>) -> Option<&crate::daemon::session::invocation::OutputRoots> {
@@ -790,6 +890,7 @@ impl<O: Origin> Handler for Session<O> {
             // before the compile waits on a dependency's records either.
             // The marker is the one a `Compile` decision writes before
             // rustc runs, for the reason `compile` states.
+            self.unwrap_build_script_before_compile(&parsed);
             let target = parsed
                 .target
                 .clone()
@@ -812,9 +913,20 @@ impl<O: Origin> Handler for Session<O> {
         // which `load_cached_bundle_by_compile_key` in the serve binding
         // reads from the dependent's plan.
         self.ctx.in_flight.wait_for_exited_externs(&parsed).await;
+        let wrap_build_script_exe = self.eligible_build_script_exe(&parsed, &invocation_env);
         match decide_rustc_invocation(parsed, &self.env_cache, &self.ctx, &invocation_env).await {
-            Outcome::Served(notifications) => Decision::Served(notifications),
-            Outcome::Compile(post) => Decision::Compile(post),
+            Outcome::Served(notifications) => {
+                if let Some(exe_path) = wrap_build_script_exe.as_deref() {
+                    Self::wrap_build_script_exe(exe_path);
+                }
+                Decision::Served(notifications)
+            }
+            Outcome::Compile(post) => {
+                if let Some(parsed) = post.parsed.as_ref() {
+                    self.unwrap_build_script_before_compile(parsed);
+                }
+                Decision::Compile(post)
+            }
         }
     }
 
@@ -1130,6 +1242,7 @@ mod tests {
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
             non_additive_cache: Arc::default(),
             stats_buffer: None,
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         }
     }
 
