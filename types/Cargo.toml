@@ -49,7 +49,7 @@ cap-std = { version = "4.0.3", default-features = false }
 cap-fs-ext = { version = "4.0.3", default-features = false, features = ["std"] }
 # ELF verneed parsing for `glibc::min_glibc_of_elf_bytes` — read-only,
 # ELF-only features; the wasm consumer never measures bytes.
-object = { version = "0.39.1", default-features = false, features = [
+object = { version = "0.41.0", default-features = false, features = [
     "read_core",
     "elf",
     "std",

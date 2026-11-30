@@ -35,9 +35,9 @@ use stow_types::bundle_schema::validate_bundle_schema;
 use stow_types::identity::{TargetTriple, WireRustcVersion};
 use stow_types::index::{
     ARTIFACT_INDEX_FORMAT_VERSION, ArtifactIndex, ArtifactIndexHeader, ArtifactIndexRow,
-    STOW_FOLDED_CONFIG_MEDIA_TYPE, STOW_FOLDED_MEDIA_TYPE, STOW_INDEX_CONFIG_MEDIA_TYPE,
-    STOW_INDEX_CONTENT_SHA256_ANNOTATION, STOW_INDEX_MEDIA_TYPE, STOW_INDEX_PREVIOUS_ANNOTATION,
-    content_sha256, folded_tag, index_tag,
+    IndexChannel, STOW_FOLDED_CONFIG_MEDIA_TYPE, STOW_FOLDED_MEDIA_TYPE,
+    STOW_INDEX_CONFIG_MEDIA_TYPE, STOW_INDEX_CONTENT_SHA256_ANNOTATION, STOW_INDEX_MEDIA_TYPE,
+    STOW_INDEX_PREVIOUS_ANNOTATION, content_sha256,
 };
 use stow_types::records::{
     BuildRun, RECORDS_ARTIFACT_TYPE, RECORDS_CONFIG_MEDIA_TYPE, RECORDS_SIGNATURES_ANNOTATION,
@@ -158,12 +158,18 @@ async fn publish_index(request: PublishIndexArgs) -> stow_types::error::Result<(
 }
 
 async fn publish_folded(request: PublishFoldedArgs) -> stow_types::error::Result<()> {
+    let channel = if request.provisional {
+        IndexChannel::Provisional
+    } else {
+        IndexChannel::Live
+    };
     write_signed_folded(
         &request.registry_root,
         &request.private_key_path,
         &request.target,
         &request.rustc_version,
         &request.file,
+        channel,
     )
     .await
 }
@@ -214,6 +220,8 @@ async fn index_from_records(request: IndexFromRecordsArgs) -> stow_types::error:
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target,
                 rustc_version,
+                rustc_full_version: records.rustc_full_version.clone(),
+                provisional: records.provisional,
                 generated_at: time::OffsetDateTime::now_utc()
                     .format(&time::format_description::well_known::Rfc3339)
                     .map_err(|error| stow_types::stow_error!("format generated_at: {error}"))?,
@@ -451,7 +459,7 @@ async fn write_signed_index(
 ) -> stow_types::error::Result<()> {
     let content_sha256 = content_sha256(index)
         .map_err(|error| stow_types::stow_error!("digest index content: {error}"))?;
-    let tag = index_tag(
+    let tag = index.header.channel().index_tag(
         index.header.target.as_str(),
         index.header.rustc_version.as_str(),
     );
@@ -882,7 +890,7 @@ async fn load_upload_plan(path: &Path) -> stow_types::error::Result<Vec<PlannedA
         stow_types::stow_error!("upload plan {} has no parent directory", path.display())
     })?;
     for plan in &mut plans {
-        for output in plan.outputs.iter_mut().chain(plan.native_archive.as_mut()) {
+        for output in &mut plan.outputs {
             output.path = base.join(&output.path);
         }
     }
@@ -970,17 +978,13 @@ async fn write_mock_registry_entry(
             .map(|output| output.bundle_file.clone())
             .collect(),
         native: plan.native.clone(),
-        native_archive: plan
-            .native_archive
-            .as_ref()
-            .map(|archive| archive.bundle_file.clone()),
+        native_archive: None,
     };
     let config_bytes = serde_json::to_vec(&config)?;
     let config_digest = sha256_digest(&config_bytes);
 
-    // Same order as CI packs: outputs, then the native archive.
-    let mut named = Vec::with_capacity(plan.outputs.len() + 1);
-    for output in plan.outputs.iter().chain(plan.native_archive.as_ref()) {
+    let mut named = Vec::with_capacity(plan.outputs.len());
+    for output in &plan.outputs {
         let bytes = read(&output.path).await.map_err(|error| {
             stow_types::stow_error!("read artifact output {}: {error}", output.path.display())
         })?;
@@ -1223,6 +1227,8 @@ async fn write_records_outputs(
             serde_json::to_vec_pretty(&stow_types::records::BuildRecords {
                 artifacts: records.to_vec(),
                 local_programs: Vec::new(),
+                rustc_full_version: None,
+                provisional: false,
             })?,
         )
         .await
@@ -1273,11 +1279,12 @@ async fn write_signed_folded(
     target: &str,
     rustc_version: &str,
     folded_path: &Path,
+    channel: IndexChannel,
 ) -> stow_types::error::Result<()> {
     let folded_bytes = read(folded_path).await.map_err(|error| {
         stow_types::stow_error!("read folded file {}: {error}", folded_path.display())
     })?;
-    let tag = folded_tag(target, rustc_version);
+    let tag = channel.folded_tag(target, rustc_version);
     let rustc = WireRustcVersion::parse(rustc_version)
         .map_err(|error| stow_types::stow_error!("folded rustc_version: {error}"))?;
     let repository = cache_repository(&rustc);
@@ -1483,6 +1490,9 @@ struct PublishFoldedArgs {
     /// The slice's folded-tag list JSON written under `folded.<target>.<rustc>`.
     #[arg(long)]
     file: PathBuf,
+    /// Write under `provisional-folded.<target>.<rustc>` instead of `folded.<target>.<rustc>`.
+    #[arg(long)]
+    provisional: bool,
     #[arg(long)]
     registry_root: PathBuf,
     #[arg(long = "private-key")]
@@ -3237,6 +3247,8 @@ mod tests {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TARGET.parse().expect("target"),
                 rustc_version: RUSTC.parse().expect("rustc"),
+                rustc_full_version: None,
+                provisional: false,
                 generated_at: "2026-09-20T00:00:00Z".to_owned(),
                 generation: 1,
                 row_count: 1,
@@ -3446,7 +3458,6 @@ mod tests {
                 },
             }],
             native: None,
-            native_archive: None,
             node_profile: stow_types::node_profile::NodeProfile::Dev,
         }
     }

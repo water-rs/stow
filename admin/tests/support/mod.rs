@@ -577,7 +577,8 @@ pub fn eval_if(cond: Option<&str>, ctx: &Val, status: Status) -> bool {
 /// `<set>`/`<empty>` — presence is asserted, values never logged).
 pub const STUB_ENV_KEYS: &str = "GH_REPO GH_TOKEN GITHUB_TOKEN RUSTC_VERSION TARGETS LIMIT \
      TOP_BINARIES SINCE_DAYS EVENT_NAME RUN_TITLE STOW_EDGE_URL STOW_OIDC_AUDIENCE \
-     CF_ACCOUNT_ID CF_ANALYTICS_TOKEN CF_ZONE_ID CLOUDFLARE_API_TOKEN";
+     CF_ACCOUNT_ID CF_ANALYTICS_TOKEN CF_ZONE_ID CLOUDFLARE_API_TOKEN \
+     RUSTUP_DIST_SERVER STOW_EXPECTED_RUSTC_FULL_VERSION";
 
 const STUB_SCRIPT: &str = r#"#!/usr/bin/env bash
 # stow#593 recorder stub — one tab-separated record per invocation, then
@@ -609,9 +610,16 @@ case "$tool" in
   curl)
     url="${!#}"
     case "$url" in
+      *dev-static.rust-lang.org/dist/channel-rust-stable.toml) cat "${STUB_DEV_CHANNEL_TOML:-${STUB_CHANNEL_TOML:?}}"; exit 0;;
       *channel-rust-stable.toml) cat "${STUB_CHANNEL_TOML:?}"; exit 0;;
       *) exit "${STUB_CURL_EXIT:-0}";;
     esac;;
+  rustc)
+    if [ "${1-}" = "--version" ]; then
+      printf '%s\n' "${STUB_RUSTC_VERSION:-rustc 1.98.1 (04b871bb4 2026-01-01)}"
+      exit 0
+    fi
+    exit "${STUB_TOOL_EXIT:-0}";;
   stow-admin)
     prev=""
     for a in "$@"; do
@@ -727,6 +735,7 @@ impl Scenario {
             "gh",
             "curl",
             "date",
+            "rustc",
             "stow-admin",
             "cargo",
             "cosign",
@@ -917,7 +926,13 @@ impl<'a> Runner<'a> {
             .dir
             .path()
             .join(format!("github_output_{}", self.outcomes.len()));
+        let env_file = self
+            .scn
+            .dir
+            .path()
+            .join(format!("github_env_{}", self.outcomes.len()));
         env.insert("GITHUB_OUTPUT".to_owned(), out_file.display().to_string());
+        env.insert("GITHUB_ENV".to_owned(), env_file.display().to_string());
         env.insert(
             "GITHUB_WORKSPACE".to_owned(),
             self.scn.workdir().display().to_string(),
@@ -950,6 +965,10 @@ impl<'a> Runner<'a> {
                 String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
             );
+        }
+        for (k, v) in parse_github_output(&env_file) {
+            self.base_env.insert(k.clone(), v.clone());
+            set_path(&mut self.ctx, &format!("env.{k}"), Val::Str(v));
         }
         if let Some(id) = &step.id {
             for (k, v) in parse_github_output(&out_file) {

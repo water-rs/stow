@@ -816,6 +816,7 @@ fn run_finished_event(
         success: report.success,
         cancelled: report.cancelled,
         error: report.error.clone(),
+        generation: report.generation,
     };
     Ok((event, run_id))
 }
@@ -841,6 +842,7 @@ fn apply_run_finished(
                 cancelled: report.cancelled,
                 source_failure: report.source_failure.clone(),
                 error: report.error.clone(),
+                generation: report.generation,
             },
             now,
         )
@@ -861,6 +863,377 @@ pub(super) async fn complete_run(
     let (event, run_id) = run_finished_event(report)?;
     append(graph, db, None, std::slice::from_ref(&event), now).await?;
     Ok(apply_run_finished(graph, report, run_id, now))
+}
+
+/// Bound in-flight claims whose persisted workflow run id is absent
+/// from the active CI run listing (stow#1071).
+#[cfg(any(test, target_arch = "wasm32"))]
+struct MissingBoundClaims<'a> {
+    indices: &'a [u32],
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl DigestRead for MissingBoundClaims<'_> {
+    type Output = Vec<super::graph::MissingBoundClaim>;
+
+    fn read<D: ReadSource>(
+        &self,
+        graph: &Graph,
+        digests: &mut D,
+    ) -> Result<Self::Output, QueueError> {
+        graph.missing_bound_claims_with(self.indices, digests)
+    }
+}
+
+/// What one lost-delivery probe pass settled (stow#1071).
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReconcileMissingOutcome {
+    /// Bound claims missing from the active listing that were probed.
+    pub probed: u32,
+    /// Bound claims ended with their verified run conclusion.
+    pub settled: u32,
+    /// Bound claims whose direct probe showed they are still active.
+    pub renewed: u32,
+    /// Bound claims left unapplied (404, API/transport error, or
+    /// records/identity verification failure).
+    pub unapplied: u32,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+enum MissingProbeResult {
+    StillActive(stow_types::ci::CiRunStatus),
+    Settle(stow_types::api::WorkflowRunComplete),
+    SettleWithCiError {
+        report: stow_types::api::WorkflowRunComplete,
+        error: stow_types::ci::DispatchError,
+    },
+    Missing,
+    CiError(stow_types::ci::DispatchError),
+    Unapplied(String),
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+const BUILD_WORKFLOW_PATH: &str = ".github/workflows/build-crate.yml";
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn run_conclusion_error(run: &stow_types::ci::WorkflowRunDetails) -> String {
+    format!(
+        "workflow run concluded `{}`{}",
+        run.conclusion.as_deref().unwrap_or("<none>"),
+        run.html_url
+            .as_deref()
+            .map_or_default(|url| format!(" ({url})"))
+    )
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+async fn settle_completed_missing_claim<T, R>(
+    interface: &stow_types::ci::CiInterface<T>,
+    records: &R,
+    claim: &super::graph::MissingBoundClaim,
+    probed: &stow_types::ci::WorkflowRunDetails,
+) -> MissingProbeResult
+where
+    T: stow_types::ci::CiTransport,
+    R: crate::records_verify::RecordsVerifier,
+{
+    let build = stow_types::records::BuildRun {
+        run_id: probed.id,
+        run_attempt: probed.run_attempt,
+    };
+    match probed.conclusion.as_deref() {
+        Some("success") => match records
+            .verify_records_artifact(&claim.rustc_version, &claim.task_id, build)
+            .await
+        {
+            Ok(crate::records_verify::RecordsVerdict::Verified) => {
+                MissingProbeResult::Settle(stow_types::api::WorkflowRunComplete {
+                    task_id: claim.task_id.clone(),
+                    success: true,
+                    error: None,
+                    cancelled: false,
+                    github_run_id: probed.id.to_string(),
+                    github_run_attempt: probed.run_attempt,
+                    source_failure: None,
+                    generation: Some(claim.generation),
+                })
+            }
+            Ok(crate::records_verify::RecordsVerdict::Missing) => {
+                MissingProbeResult::Settle(stow_types::api::WorkflowRunComplete {
+                    task_id: claim.task_id.clone(),
+                    success: false,
+                    error: Some(stow_types::records::missing_records_error(&claim.task_id)),
+                    cancelled: false,
+                    github_run_id: probed.id.to_string(),
+                    github_run_attempt: probed.run_attempt,
+                    source_failure: None,
+                    generation: Some(claim.generation),
+                })
+            }
+            Ok(crate::records_verify::RecordsVerdict::Invalid(reason)) => {
+                MissingProbeResult::Unapplied(format!(
+                    "records signature/identity verification failed: {reason}"
+                ))
+            }
+            Err(error) => {
+                MissingProbeResult::Unapplied(format!("records verification fetch failed: {error}"))
+            }
+        },
+        Some("cancelled") => MissingProbeResult::Settle(stow_types::api::WorkflowRunComplete {
+            task_id: claim.task_id.clone(),
+            success: false,
+            error: Some(run_conclusion_error(probed)),
+            cancelled: true,
+            github_run_id: probed.id.to_string(),
+            github_run_attempt: probed.run_attempt,
+            source_failure: None,
+            generation: Some(claim.generation),
+        }),
+        _ => {
+            let error_text = Some(run_conclusion_error(probed));
+            match interface.source_failure_verification(build).await {
+                Ok(source_failure) => {
+                    MissingProbeResult::Settle(stow_types::api::WorkflowRunComplete {
+                        task_id: claim.task_id.clone(),
+                        success: false,
+                        error: error_text,
+                        cancelled: false,
+                        github_run_id: probed.id.to_string(),
+                        github_run_attempt: probed.run_attempt,
+                        source_failure,
+                        generation: Some(claim.generation),
+                    })
+                }
+                Err(error) => MissingProbeResult::SettleWithCiError {
+                    report: stow_types::api::WorkflowRunComplete {
+                        task_id: claim.task_id.clone(),
+                        success: false,
+                        error: error_text,
+                        cancelled: false,
+                        github_run_id: probed.id.to_string(),
+                        github_run_attempt: probed.run_attempt,
+                        source_failure: None,
+                        generation: Some(claim.generation),
+                    },
+                    error,
+                },
+            }
+        }
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+async fn probe_missing_claim<T, R>(
+    interface: &stow_types::ci::CiInterface<T>,
+    records: &R,
+    claim: super::graph::MissingBoundClaim,
+) -> (super::graph::MissingBoundClaim, MissingProbeResult)
+where
+    T: stow_types::ci::CiTransport,
+    R: crate::records_verify::RecordsVerifier,
+{
+    let probed = match interface.get_run(claim.run_id).await {
+        Ok(stow_types::ci::ProbedRun::Found(run)) => run,
+        Ok(stow_types::ci::ProbedRun::Missing) => {
+            return (claim, MissingProbeResult::Missing);
+        }
+        Err(error) => {
+            return (claim, MissingProbeResult::CiError(error));
+        }
+    };
+    if probed.path != BUILD_WORKFLOW_PATH {
+        let reason = format!(
+            "workflow path `{}` does not match {BUILD_WORKFLOW_PATH}",
+            probed.path
+        );
+        return (claim, MissingProbeResult::Unapplied(reason));
+    }
+    if probed.event != "workflow_dispatch" {
+        let reason = format!("workflow event `{}` is not workflow_dispatch", probed.event);
+        return (claim, MissingProbeResult::Unapplied(reason));
+    }
+    if probed
+        .head_branch
+        .parse::<stow_types::trusted_builder::ReleaseTag>()
+        .is_err()
+    {
+        let reason = format!(
+            "workflow head_branch {:?} is not a release tag",
+            probed.head_branch
+        );
+        return (claim, MissingProbeResult::Unapplied(reason));
+    }
+    if stow_types::records::parse_run_title(&probed.display_title)
+        != Some((claim.rustc_version.as_str(), claim.task_id.as_str()))
+    {
+        let reason = format!(
+            "workflow title {:?} does not match {}-{}",
+            probed.display_title, claim.rustc_version, claim.task_id
+        );
+        return (claim, MissingProbeResult::Unapplied(reason));
+    }
+    let result = match probed.status.as_str() {
+        "queued" | "waiting" | "pending" | "requested" => {
+            MissingProbeResult::StillActive(stow_types::ci::CiRunStatus::Queued)
+        }
+        "in_progress" => MissingProbeResult::StillActive(stow_types::ci::CiRunStatus::InProgress),
+        "completed" => settle_completed_missing_claim(interface, records, &claim, &probed).await,
+        other => MissingProbeResult::Unapplied(format!("unexpected workflow run status `{other}`")),
+    };
+    (claim, result)
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+async fn record_missing_probe_result(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    claim: &super::graph::MissingBoundClaim,
+    result: MissingProbeResult,
+    now: i64,
+    outcome: &mut ReconcileMissingOutcome,
+    to_settle: &mut Vec<stow_types::api::WorkflowRunComplete>,
+) -> Result<(), QueueError> {
+    outcome.probed = outcome.probed.saturating_add(1);
+    match result {
+        MissingProbeResult::StillActive(status) => {
+            graph.with(|graph| {
+                graph.renew_bound_claim_lease(
+                    &claim.task_id,
+                    claim.generation,
+                    claim.run_id,
+                    status,
+                    now,
+                );
+            });
+            outcome.renewed = outcome.renewed.saturating_add(1);
+        }
+        MissingProbeResult::Settle(report) => to_settle.push(report),
+        MissingProbeResult::SettleWithCiError { report, error } => {
+            super::dispatch::retain_ci_limit(graph, db, &error, now).await?;
+            tracing::warn!(
+                task_id = %claim.task_id,
+                run_id = claim.run_id,
+                %error,
+                "source failure unverified during lost-delivery reconcile; counting infrastructure failure"
+            );
+            to_settle.push(report);
+        }
+        MissingProbeResult::Missing => {
+            outcome.unapplied = outcome.unapplied.saturating_add(1);
+            tracing::warn!(
+                task_id = %claim.task_id,
+                run_id = claim.run_id,
+                generation = claim.generation,
+                "probed bound workflow run returned 404 — leaving claim unapplied"
+            );
+        }
+        MissingProbeResult::CiError(error) => {
+            outcome.unapplied = outcome.unapplied.saturating_add(1);
+            super::dispatch::retain_ci_limit(graph, db, &error, now).await?;
+            tracing::warn!(
+                task_id = %claim.task_id,
+                run_id = claim.run_id,
+                generation = claim.generation,
+                %error,
+                "direct workflow run probe failed — leaving claim unapplied"
+            );
+        }
+        MissingProbeResult::Unapplied(reason) => {
+            outcome.unapplied = outcome.unapplied.saturating_add(1);
+            tracing::error!(
+                task_id = %claim.task_id,
+                run_id = claim.run_id,
+                generation = claim.generation,
+                %reason,
+                "lost-delivery reconcile refused completion — leaving claim unapplied"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Probe every bound in-flight claim absent from `listed` directly by
+/// its persisted `run_id` and end finished runs within one reconcile
+/// (stow#1071, stow#526).
+///
+/// Cost:
+/// - Steady state (0 missing bound claims): 0 SQLite statements, 0
+///   rows read/written, 0 GitHub/GHCR calls.
+/// - `k` missing bound claims (`1 <= k <= dispatch_cap`, `m <= k`
+///   settled): 1 `node_digests` SELECT (`2*k` `rowsRead` on workerd)
+///   plus 1 batched `event_log` append (`m` `rowsRead` + `m`
+///   `rowsWritten`), `k` direct `GET /repos/{repo}/actions/runs/{id}`
+///   calls bounded to [`crate::fetch_guard::MAX_OUTBOUND_INFLIGHT`],
+///   plus 1 GHCR records manifest fetch per `success` run or 1
+///   `attempts/{attempt}/jobs` fetch per non-cancelled failure.
+///
+/// # Errors
+/// `QueueError::Sql` or `QueueError::Invariant` on a failed digest
+/// read or event-log append.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) async fn reconcile_missing_runs<T, R>(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    interface: &stow_types::ci::CiInterface<T>,
+    records: &R,
+    listed: &[stow_types::ci::CiRunListing],
+    now: i64,
+) -> Result<ReconcileMissingOutcome, QueueError>
+where
+    T: stow_types::ci::CiTransport,
+    R: crate::records_verify::RecordsVerifier,
+{
+    use futures_util::stream::{FuturesUnordered, StreamExt as _};
+
+    let indices = graph.with(|graph| graph.bound_in_flight_missing_from(listed));
+    if indices.is_empty() {
+        return Ok(ReconcileMissingOutcome::default());
+    }
+    let missing = with_digests(graph, db, &MissingBoundClaims { indices: &indices }).await?;
+    if missing.is_empty() {
+        return Ok(ReconcileMissingOutcome::default());
+    }
+
+    let mut outcome = ReconcileMissingOutcome::default();
+    let mut pending = missing.into_iter();
+    let mut active = FuturesUnordered::new();
+    for claim in pending
+        .by_ref()
+        .take(crate::fetch_guard::MAX_OUTBOUND_INFLIGHT)
+    {
+        active.push(probe_missing_claim(interface, records, claim));
+    }
+
+    let mut to_settle = Vec::new();
+    while let Some((claim, result)) = active.next().await {
+        record_missing_probe_result(graph, db, &claim, result, now, &mut outcome, &mut to_settle)
+            .await?;
+        if !graph.with(|graph| graph.ci_waiting(now))
+            && let Some(claim) = pending.next()
+        {
+            active.push(probe_missing_claim(interface, records, claim));
+        }
+    }
+
+    if !to_settle.is_empty() {
+        let mut events = Vec::with_capacity(to_settle.len());
+        let mut parsed = Vec::with_capacity(to_settle.len());
+        for report in to_settle {
+            let (event, run_id) = run_finished_event(&report)?;
+            events.push(event);
+            parsed.push((report, run_id));
+        }
+        append(graph, db, None, &events, now).await?;
+        for (report, run_id) in &parsed {
+            let applied = apply_run_finished(graph, report, *run_id, now);
+            if !matches!(applied, FinishOutcome::Stale) {
+                outcome.settled = outcome.settled.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(outcome)
 }
 
 /// `POST /tasks/run-update`: the route serves external runs only —
@@ -1924,6 +2297,7 @@ mod inline_dispatch_tests {
             error: None,
             cancelled: false,
             github_run_id: run.run_id.to_string(),
+            generation: None,
         }
     }
 
@@ -2507,6 +2881,7 @@ mod inline_dispatch_tests {
                     cancelled: false,
                     source_failure: None,
                     error: None,
+                    generation: None,
                 },
                 HOST_NOW_MS,
             )
@@ -3641,5 +4016,438 @@ mod backlog_tests {
         assert_eq!(memory.small_line_bytes, defaults.small_memory_line_bytes);
         assert_eq!(memory.backlog_entries, 1);
         assert!(memory.backlog_bytes > 0);
+    }
+
+    use stow_types::api::WorkflowRunComplete;
+    use stow_types::fixture::FixtureShape;
+
+    const RECONCILE_SHAPE: FixtureShape = super::super::fixture::GATE;
+
+    async fn seeded_for_reconcile() -> (DurableDb, GraphCell) {
+        let db = test_db::memory_db().await.expect("db");
+        let cell = GraphCell::default();
+        super::super::fixture::seed(
+            &db,
+            &cell,
+            RECONCILE_SHAPE,
+            &SchedulerSettings::default(),
+            HOST_NOW_MS,
+        )
+        .await
+        .expect("seed fixture");
+        (db, cell)
+    }
+
+    struct StubMissingTransport {
+        responses: std::collections::HashMap<u64, (u16, Vec<u8>)>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl stow_types::ci::CiTransport for StubMissingTransport {
+        fn send(
+            &self,
+            request: stow_types::ci::CiRequest,
+        ) -> impl std::future::Future<
+            Output = Result<stow_types::ci::CiResponse, stow_types::ci::DispatchError>,
+        > {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let run_id = request
+                .url
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let response = if let Some((status, body)) = self.responses.get(&run_id) {
+                stow_types::ci::CiResponse {
+                    status: *status,
+                    headers: Vec::new(),
+                    body: body.clone(),
+                }
+            } else {
+                stow_types::ci::CiResponse {
+                    status: 404,
+                    headers: Vec::new(),
+                    body: br#"{"message":"Not Found"}"#.to_vec(),
+                }
+            };
+            std::future::ready(Ok(response))
+        }
+    }
+
+    struct MapRecordsVerifier {
+        verdicts: std::collections::HashMap<String, crate::records_verify::RecordsVerdict>,
+    }
+
+    impl crate::records_verify::RecordsVerifier for MapRecordsVerifier {
+        type Error = std::convert::Infallible;
+
+        fn verify_records_artifact(
+            &self,
+            _rustc_version: &str,
+            task_id: &str,
+            _build: stow_types::records::BuildRun,
+        ) -> impl std::future::Future<Output = Result<crate::records_verify::RecordsVerdict, Self::Error>>
+        {
+            std::future::ready(Ok(self
+                .verdicts
+                .get(task_id)
+                .cloned()
+                .unwrap_or(crate::records_verify::RecordsVerdict::Missing)))
+        }
+    }
+
+    fn completed_run_json(
+        run_id: u64,
+        rustc: &str,
+        task_id: &str,
+        status: &str,
+        conclusion: Option<&str>,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "id": run_id,
+            "display_title": format!("{rustc}-{task_id}"),
+            "status": status,
+            "conclusion": conclusion,
+            "run_attempt": 1,
+            "path": ".github/workflows/build-crate.yml",
+            "event": "workflow_dispatch",
+            "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+            "html_url": format!("https://github.com/water-rs/stow/actions/runs/{run_id}"),
+        }))
+        .expect("serialize run")
+    }
+
+    /// stow#1071: a bound claim whose `completed` delivery was lost is
+    /// probed directly and ended with its verified conclusion within one
+    /// reconcile without waiting for the stale lease; steady state (no
+    /// missing bound claims) makes zero probes.
+    #[tokio::test]
+    async fn lost_delivery_reconcile_ends_finished_bound_claim_within_one_reconcile() {
+        let (db, owner) = seeded_for_reconcile().await;
+        let cell = owner.loaded().expect("seeded");
+        let run0 = RECONCILE_SHAPE.in_flight_run(0);
+
+        // Steady state: every bound run is present in the active listing.
+        let all_listed: Vec<stow_types::ci::CiRunListing> = (0..FixtureShape::IN_FLIGHT_ROWS)
+            .map(|k| {
+                let run = RECONCILE_SHAPE.in_flight_run(k);
+                stow_types::ci::CiRunListing {
+                    workflow_run_id: run.run_id,
+                    title: format!("{}-{}", run.rustc_version, run.task_id),
+                    family: stow_types::ci::family_of_task_id(&run.task_id),
+                    status: stow_types::ci::CiRunStatus::InProgress,
+                }
+            })
+            .collect();
+        let transport = StubMissingTransport {
+            responses: std::collections::HashMap::new(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let interface = stow_types::ci::CiInterface::github("water-rs/stow", "tok", transport);
+        let verifier = MapRecordsVerifier {
+            verdicts: std::collections::HashMap::new(),
+        };
+        let steady =
+            reconcile_missing_runs(cell, &db, &interface, &verifier, &all_listed, HOST_NOW_MS)
+                .await
+                .expect("steady reconcile");
+        assert_eq!(steady, ReconcileMissingOutcome::default());
+
+        // Drop run 0 from the active listing (lost `completed` webhook).
+        let (inflight_before, _) = cell.with(|graph| graph.inflight());
+        let listed_without_0 = &all_listed[1..];
+        let mut responses = std::collections::HashMap::new();
+        responses.insert(
+            run0.run_id,
+            (
+                200,
+                completed_run_json(
+                    run0.run_id,
+                    run0.rustc_version,
+                    &run0.task_id,
+                    "completed",
+                    Some("success"),
+                ),
+            ),
+        );
+        let mut verdicts = std::collections::HashMap::new();
+        verdicts.insert(
+            run0.task_id.clone(),
+            crate::records_verify::RecordsVerdict::Verified,
+        );
+        let interface = stow_types::ci::CiInterface::github(
+            "water-rs/stow",
+            "tok",
+            StubMissingTransport {
+                responses,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            },
+        );
+        let verifier = MapRecordsVerifier { verdicts };
+        let outcome = reconcile_missing_runs(
+            cell,
+            &db,
+            &interface,
+            &verifier,
+            listed_without_0,
+            HOST_NOW_MS + 1_000,
+        )
+        .await
+        .expect("reconcile missing");
+        assert_eq!(
+            outcome,
+            ReconcileMissingOutcome {
+                probed: 1,
+                settled: 1,
+                renewed: 0,
+                unapplied: 0,
+            }
+        );
+        let (inflight_after, _) = cell.with(|graph| graph.inflight());
+        assert_eq!(
+            inflight_after + 1,
+            inflight_before,
+            "lost completed delivery frees its dispatch slot within one reconcile"
+        );
+    }
+
+    /// stow#526: a completion carrying an older dispatch generation never
+    /// finishes a later retry of the same task — even when the retry has
+    /// not yet bound its own run id.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises claim, bind, cancel, retry, stale rejection, park, and bind completion in sequence"
+    )]
+    #[tokio::test]
+    async fn generation_fence_blocks_prior_dispatch_from_finishing_retry() {
+        let db = test_db::memory_db().await.expect("db");
+        let owner = live();
+        let cell = owner.loaded().expect("loaded");
+        let tree = chain(SubmissionSource::Preheat, FIRST_ROW, 1);
+        let task_id = tree.nodes[0].task_id.clone();
+        commit_trees(cell, &db, &[tree], None, 1_000)
+            .await
+            .expect("submit");
+        let settings = SchedulerSettings::default();
+        let claims1 = claim_pass(cell, &db, &settings, 10_000, 1)
+            .await
+            .expect("claim 1");
+        assert_eq!(claims1.len(), 1);
+        let gen1 = claims1[0].generation;
+        settle_dispatch(
+            cell,
+            &db,
+            vec![stow_types::api::DispatchBinding {
+                task_id: task_id.clone(),
+                generation: gen1,
+                run_id: "100".to_owned(),
+            }],
+            Vec::new(),
+            11_000,
+        )
+        .await
+        .expect("bind gen1");
+
+        // Requeue gen 1 (e.g. cancelled) and claim retry gen 2 (still unbound!).
+        complete_run(
+            cell,
+            &db,
+            &WorkflowRunComplete {
+                task_id: task_id.clone(),
+                success: false,
+                error: Some("cancelled".to_owned()),
+                cancelled: true,
+                github_run_id: "100".to_owned(),
+                github_run_attempt: 1,
+                source_failure: None,
+                generation: Some(gen1),
+            },
+            12_000,
+        )
+        .await
+        .expect("cancel gen1");
+        let claims2 = claim_pass(cell, &db, &settings, 20_000, 1)
+            .await
+            .expect("claim 2");
+        assert_eq!(claims2.len(), 1);
+        let gen2 = claims2[0].generation;
+        assert!(gen2 > gen1);
+
+        // Prior run 100 (gen1) arrives late while gen2 is still unbound:
+        // generation fence MUST reject it as Stale!
+        let stale = complete_run(
+            cell,
+            &db,
+            &WorkflowRunComplete {
+                task_id: task_id.clone(),
+                success: true,
+                error: None,
+                cancelled: false,
+                github_run_id: "100".to_owned(),
+                github_run_attempt: 1,
+                source_failure: None,
+                generation: Some(gen1),
+            },
+            21_000,
+        )
+        .await
+        .expect("stale complete");
+        assert_eq!(stale, FinishOutcome::Stale);
+        assert_eq!(cell.with(|graph| graph.status().completed), 0);
+        assert_eq!(cell.with(|graph| graph.status().dispatched), 1);
+
+        // Current generation gen2 arrives before its binding lands: parks
+        // cleanly and completes as soon as its binding settles.
+        let parked = complete_run(
+            cell,
+            &db,
+            &WorkflowRunComplete {
+                task_id: task_id.clone(),
+                success: true,
+                error: None,
+                cancelled: false,
+                github_run_id: "200".to_owned(),
+                github_run_attempt: 1,
+                source_failure: None,
+                generation: Some(gen2),
+            },
+            22_000,
+        )
+        .await
+        .expect("gen2 complete");
+        assert_eq!(parked, FinishOutcome::Parked);
+        settle_dispatch(
+            cell,
+            &db,
+            vec![stow_types::api::DispatchBinding {
+                task_id,
+                generation: gen2,
+                run_id: "200".to_owned(),
+            }],
+            Vec::new(),
+            23_000,
+        )
+        .await
+        .expect("bind gen2");
+        assert_eq!(cell.with(|graph| graph.status().completed), 1);
+    }
+
+    /// stow#526 / stow#1071: invalid records, 404 missing runs, and 500
+    /// API errors leave their claims unapplied while independent sibling
+    /// claims still settle or renew in the same pass.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises valid, invalid, 404, 500, and still-running claims in one reconcile pass"
+    )]
+    #[tokio::test]
+    async fn lost_delivery_reconcile_isolates_invalid_records_missing_runs_and_api_errors() {
+        let (db, owner) = seeded_for_reconcile().await;
+        let cell = owner.loaded().expect("seeded");
+        let all_listed: Vec<stow_types::ci::CiRunListing> = (0..FixtureShape::IN_FLIGHT_ROWS)
+            .map(|k| {
+                let run = RECONCILE_SHAPE.in_flight_run(k);
+                stow_types::ci::CiRunListing {
+                    workflow_run_id: run.run_id,
+                    title: format!("{}-{}", run.rustc_version, run.task_id),
+                    family: stow_types::ci::family_of_task_id(&run.task_id),
+                    status: stow_types::ci::CiRunStatus::InProgress,
+                }
+            })
+            .collect();
+        let r0 = RECONCILE_SHAPE.in_flight_run(0); // valid signed success -> settle
+        let r1 = RECONCILE_SHAPE.in_flight_run(1); // invalid signature -> unapplied
+        let _r2 = RECONCILE_SHAPE.in_flight_run(2); // 404 missing -> unapplied
+        let r3 = RECONCILE_SHAPE.in_flight_run(3); // 500 API error -> unapplied
+        let r4 = RECONCILE_SHAPE.in_flight_run(4); // still in_progress -> renewed
+
+        let mut responses = std::collections::HashMap::new();
+        responses.insert(
+            r0.run_id,
+            (
+                200,
+                completed_run_json(
+                    r0.run_id,
+                    r0.rustc_version,
+                    &r0.task_id,
+                    "completed",
+                    Some("success"),
+                ),
+            ),
+        );
+        responses.insert(
+            r1.run_id,
+            (
+                200,
+                completed_run_json(
+                    r1.run_id,
+                    r1.rustc_version,
+                    &r1.task_id,
+                    "completed",
+                    Some("success"),
+                ),
+            ),
+        );
+        // r2 absent -> 404
+        responses.insert(r3.run_id, (500, br#"{"message":"Server Error"}"#.to_vec()));
+        responses.insert(
+            r4.run_id,
+            (
+                200,
+                completed_run_json(
+                    r4.run_id,
+                    r4.rustc_version,
+                    &r4.task_id,
+                    "in_progress",
+                    None,
+                ),
+            ),
+        );
+
+        let mut verdicts = std::collections::HashMap::new();
+        verdicts.insert(
+            r0.task_id.clone(),
+            crate::records_verify::RecordsVerdict::Verified,
+        );
+        verdicts.insert(
+            r1.task_id.clone(),
+            crate::records_verify::RecordsVerdict::Invalid("bad fulcio identity".to_owned()),
+        );
+
+        let interface = stow_types::ci::CiInterface::github(
+            "water-rs/stow",
+            "tok",
+            StubMissingTransport {
+                responses,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            },
+        );
+        let verifier = MapRecordsVerifier { verdicts };
+        let (inflight_before, _) = cell.with(|graph| graph.inflight());
+        let outcome = reconcile_missing_runs(
+            cell,
+            &db,
+            &interface,
+            &verifier,
+            &all_listed[5..],
+            HOST_NOW_MS + 2_000,
+        )
+        .await
+        .expect("reconcile batch");
+
+        assert_eq!(
+            outcome,
+            ReconcileMissingOutcome {
+                probed: 5,
+                settled: 1,
+                renewed: 1,
+                unapplied: 3,
+            }
+        );
+        let (inflight_after, _) = cell.with(|graph| graph.inflight());
+        assert_eq!(
+            inflight_after + 1,
+            inflight_before,
+            "only the verified run settled; invalid/404/500/running stay in flight"
+        );
     }
 }

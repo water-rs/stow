@@ -20,3 +20,14 @@ slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'binary(never_slower_than_cargo) and test(=an_all_miss_build_is_never_slower_than_cargo)'
 threads-required = "num-cpus"
+
+# On Windows default isolation is `strict`, which uses the machine-wide
+# `heel-id-stow` AppContainer profile to persist `CARGO_HOME\registry` READ
+# grants (stow#815). Parallel tests calling `stow setup` with distinct temp
+# `CARGO_HOME`s reconcile that shared profile and revoke each other's temp
+# registry ACL mid-build, so a strict-mode crates.io registry test must not
+# overlap with other tests on Windows.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'binary(build_script_exec_cache) and test(=wrapped_build_script_works_under_default_protect_isolation)'
+threads-required = "num-cpus"

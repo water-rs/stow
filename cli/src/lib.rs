@@ -1018,6 +1018,13 @@ pub(crate) struct BuildContext {
     /// drops with a failed or aborted enrichment. A plain cargo's settles
     /// by construction — no commit is coming.
     pub(crate) policy_ready: std::sync::Arc<crate::facade::ServeMapSignal>,
+    /// The "the full analysis cell (`unit_nodes` and `prefetch_candidates`) is
+    /// settled" signal: armed pending while a deferred build's enrichment is
+    /// still running `--unit-graph`, and settled once `analysis` is written or
+    /// enrichment terminates. Only a unit whose exact `c_metadata` misses a
+    /// slice that carries candidate rows for its `(crate, version)` waits on
+    /// this before attempting semantic/superset matching.
+    pub(crate) analysis_ready: std::sync::Arc<crate::facade::ServeMapSignal>,
     /// The build's in-flight local compiles, shared with the session:
     /// a post-compile waits on the ones its `--extern` set names before
     /// reading their `materialized_outputs` rows (stow#618).
@@ -1973,6 +1980,7 @@ impl WrapperEnvironment<'_> {
         parsed: &rustc_args::ParsedRustcArgs,
         ctx: &BuildContext,
     ) -> Option<&fetch::SemanticFetchRequest> {
+        ctx.analysis.get()?;
         self.semantic_request
             .get_or_init(|| async {
                 if !ctx.semantic_fallback_enabled() {
@@ -2804,6 +2812,16 @@ async fn serves_against_slice(
             outcome => return outcome,
         }
     }
+    if ctx.analysis.get().is_none()
+        && !ctx.analysis_ready.has_completed()
+        && slice_has_semantic_candidate(parsed, lookup.slice)
+    {
+        let _ = tokio::time::timeout(
+            crate::facade::SERVE_MAP_WAIT_TIMEOUT,
+            ctx.analysis_ready.wait(),
+        )
+        .await;
+    }
     if let Some(semantic_request) = env.semantic_request(parsed, ctx).await {
         let allowed_supersets = ctx.prefetch_candidates().and_then(|candidates| {
             candidates.get(&canonical_crate_name(&semantic_request.crate_name))
@@ -2829,6 +2847,19 @@ async fn serves_against_slice(
     }
 }
 
+fn slice_has_semantic_candidate(parsed: &rustc_args::ParsedRustcArgs, slice: &SliceIndex) -> bool {
+    if parsed.is_build_script() {
+        return false;
+    }
+    let Some((crate_name, version)) = registry_unit_identity(parsed) else {
+        return false;
+    };
+    let Ok(version) = semver::Version::parse(&version) else {
+        return false;
+    };
+    slice.semantic_rows(&crate_name, &version).next().is_some()
+}
+
 /// Resolve the exact artifact identity against the index slice, stream its
 /// bundle through the edge byte path, and serve it. `Miss` means the index
 /// carries no such artifact (or the negative cache already says so);
@@ -2846,6 +2877,16 @@ enum InflightWaitOutcome {
     CircuitOpen,
     /// The owner failed or was cancelled without storing.
     Failed,
+}
+
+async fn sleep_optional_deadline(deadline: Option<std::time::Duration>) -> std::time::Duration {
+    match deadline {
+        Some(duration) => {
+            tokio::time::sleep(duration).await;
+            duration
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// Await an in-flight prefetch or concurrent wrapper download, bounded by the
@@ -2866,7 +2907,7 @@ async fn await_inflight_prefetch_bounded(
                 _ => InflightWaitOutcome::Failed,
             }
         }
-        () = tokio::time::sleep(deadline) => InflightWaitOutcome::Deadline(deadline),
+        fired = sleep_optional_deadline(deadline) => InflightWaitOutcome::Deadline(fired),
         () = env.env_cache.circuit.opened(&env.env_base.config) => InflightWaitOutcome::CircuitOpen,
     }
 }
@@ -2922,7 +2963,7 @@ async fn download_with_compile_cost_deadline(
                 "bundle download task terminated unexpectedly".to_owned(),
             )),
         },
-        () = tokio::time::sleep(deadline) => Err(fetch::FetchError::CompileCostDeadline(deadline)),
+        fired = sleep_optional_deadline(deadline) => Err(fetch::FetchError::CompileCostDeadline(fired)),
         () = env.env_cache.circuit.opened(&env.env_base.config) => {
             Err(fetch::FetchError::CircuitOpen)
         }
@@ -8120,6 +8161,8 @@ mod tests {
                 target: stow_types::identity::TargetTriple::parse(target).expect("target"),
                 rustc_version: stow_types::identity::WireRustcVersion::parse(rustc)
                     .expect("rustc version"),
+                rustc_full_version: None,
+                provisional: false,
                 generated_at: "2026-10-14T00:00:00Z".to_owned(),
                 generation: 1,
                 row_count: 0,
@@ -8327,6 +8370,7 @@ mod tests {
             serve_map: crate::facade::ServeMapView::absent(),
             serve_map_ready: std::sync::Arc::clone(serve_map_ready),
             policy_ready: std::sync::Arc::new(crate::facade::ServeMapSignal::settled()),
+            analysis_ready: std::sync::Arc::new(crate::facade::ServeMapSignal::settled()),
             in_flight: crate::daemon::session::handler::InFlightUnits::default(),
             registry_sources: crate::RegistrySources::CargoConfig(
                 std::iter::once("index.crates.io".to_owned()).collect(),
@@ -8996,6 +9040,7 @@ mod tests {
                 })),
                 serve_map_ready: std::sync::Arc::new(crate::facade::ServeMapSignal::settled()),
                 policy_ready: std::sync::Arc::new(crate::facade::ServeMapSignal::settled()),
+                analysis_ready: std::sync::Arc::new(crate::facade::ServeMapSignal::settled()),
                 in_flight: in_flight.clone(),
                 registry_sources: crate::RegistrySources::CargoConfig(
                     std::iter::once("index.crates.io".to_owned()).collect(),
@@ -10075,6 +10120,8 @@ mod tests {
                 generated_at: "2026-09-24T12:00:00Z".to_owned(),
                 generation: 1,
                 row_count: 1,
+                provisional: false,
+                rustc_full_version: None,
             },
             rows: vec![row],
             build_scripts: Vec::new(),
@@ -10234,6 +10281,8 @@ mod tests {
                 generated_at: "2026-09-24T12:00:00Z".to_owned(),
                 generation: 1,
                 row_count: 1,
+                provisional: false,
+                rustc_full_version: None,
             },
             rows: vec![row],
             build_scripts: Vec::new(),
@@ -10413,6 +10462,7 @@ mod tests {
             serve_map: crate::facade::ServeMapView::absent(),
             serve_map_ready: std::sync::Arc::new(crate::facade::ServeMapSignal::settled()),
             policy_ready: std::sync::Arc::new(crate::facade::ServeMapSignal::settled()),
+            analysis_ready: std::sync::Arc::new(crate::facade::ServeMapSignal::settled()),
             in_flight: crate::daemon::session::handler::InFlightUnits::default(),
             registry_sources: crate::RegistrySources::CargoConfig(
                 std::iter::once("index.crates.io".to_owned()).collect(),

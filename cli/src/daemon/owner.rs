@@ -387,7 +387,10 @@ mod imp {
         // SAFETY: `fd` is a descriptor `pidfd_open` just returned, which
         // nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        Ok(Some(Watch(AsyncFd::with_interest(fd, Interest::READABLE)?)))
+        // SAFETY: `fd` is an `OwnedFd` this `AsyncFd` owns exclusively, so its
+        // descriptor remains valid and open until the `AsyncFd` is dropped.
+        let watch = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?;
+        Ok(Some(Watch(watch)))
     }
 
     impl Watch {
@@ -559,8 +562,12 @@ mod imp {
             if unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `queue` is an `OwnedFd` this `AsyncFd` owns exclusively,
+            // so its descriptor remains valid and open until the `AsyncFd` is
+            // dropped.
+            let queue = unsafe { AsyncFd::register_with_interest(queue, Interest::READABLE) }?;
             let inner = Arc::new(KqueueInner {
-                queue: AsyncFd::with_interest(queue, Interest::READABLE)?,
+                queue,
                 waiters: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
             });

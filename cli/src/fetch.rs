@@ -15,22 +15,24 @@ pub const MIN_COMPILE_COST_DOWNLOAD_DEADLINE: Duration = Duration::from_millis(5
 const COMPILE_COST_DEADLINE_NUMERATOR: u64 = 3;
 const COMPILE_COST_DEADLINE_DENOMINATOR: u64 = 2;
 
-/// Compute the per-unit wrapper download wait deadline from an index row's
+/// Compute the soft per-unit wrapper download wait deadline from an index row's
 /// recorded `compile_millis` (stow#676).
 ///
-/// When `compile_millis == 0`, returns `request_timeout` unchanged. Otherwise
-/// scales `compile_millis` by `1.5x`, floored at
-/// `min(MIN_COMPILE_COST_DOWNLOAD_DEADLINE, request_timeout)` and capped at
-/// `request_timeout`.
+/// Returns `None` when `compile_millis == 0` or when the scaled/floored
+/// deadline is at least `request_timeout`, letting the HTTP client's own
+/// `request_timeout` govern so genuine network timeouts still record failures
+/// and feed the circuit breaker instead of being misclassified as a soft
+/// compile-cost yield. Otherwise scales `compile_millis` by `1.5x`, floored at
+/// `MIN_COMPILE_COST_DOWNLOAD_DEADLINE`.
 #[must_use]
-pub fn download_wait_deadline(compile_millis: u64, request_timeout: Duration) -> Duration {
+pub fn download_wait_deadline(compile_millis: u64, request_timeout: Duration) -> Option<Duration> {
     if compile_millis == 0 {
-        return request_timeout;
+        return None;
     }
     let scaled_ms = compile_millis.saturating_mul(COMPILE_COST_DEADLINE_NUMERATOR)
         / COMPILE_COST_DEADLINE_DENOMINATOR;
-    let floor = MIN_COMPILE_COST_DOWNLOAD_DEADLINE.min(request_timeout);
-    Duration::from_millis(scaled_ms).clamp(floor, request_timeout)
+    let deadline = Duration::from_millis(scaled_ms).max(MIN_COMPILE_COST_DOWNLOAD_DEADLINE);
+    (deadline < request_timeout).then_some(deadline)
 }
 
 use oci_spec::image::ImageManifest;
@@ -1556,25 +1558,143 @@ pub mod tests {
     #[test]
     fn download_wait_deadline_scales_with_compile_cost_and_clamps() {
         let timeout = std::time::Duration::from_secs(15);
-        // Unmeasured row (0ms) falls back to request_timeout.
-        assert_eq!(super::download_wait_deadline(0, timeout), timeout);
+        // Unmeasured row (0ms) defers to the HTTP client's request_timeout.
+        assert_eq!(super::download_wait_deadline(0, timeout), None);
         // Tiny leaf crate (50ms) gets floored at MIN_COMPILE_COST_DOWNLOAD_DEADLINE (500ms).
         assert_eq!(
             super::download_wait_deadline(50, timeout),
-            super::MIN_COMPILE_COST_DOWNLOAD_DEADLINE
+            Some(super::MIN_COMPILE_COST_DOWNLOAD_DEADLINE)
         );
         // Medium crate (2000ms) waits 1.5x = 3000ms.
         assert_eq!(
             super::download_wait_deadline(2_000, timeout),
-            std::time::Duration::from_millis(3_000)
+            Some(std::time::Duration::from_millis(3_000))
         );
-        // Heavy crate (20_000ms) is capped by request_timeout (15_000ms).
-        assert_eq!(super::download_wait_deadline(20_000, timeout), timeout);
-        // Very tight request_timeout caps even the floor.
+        // Heavy crate (20_000ms) exceeds request_timeout (15_000ms), so no soft
+        // compile-cost timer races the hard HTTP request_timeout.
+        assert_eq!(super::download_wait_deadline(20_000, timeout), None);
+        // Very tight request_timeout shorter than the floor also defers to
+        // request_timeout so real network timeouts still feed the circuit breaker.
         let tiny_timeout = std::time::Duration::from_millis(120);
+        assert_eq!(super::download_wait_deadline(50, tiny_timeout), None);
+    }
+
+    /// stow#678 (direction 1): a new bundle omits `native_archive` on the wire
+    /// (keeping only `cargo_directives` when a build script emitted any) and
+    /// packs only compiler outputs, which released CLIs accept via
+    /// `#[serde(default)]`.
+    #[test]
+    fn new_bundle_omits_native_archive_and_keeps_build_script_directives() {
+        let (mut new_manifest, mut new_files) = bundle_parts(b"rmeta", b"rmeta");
+        new_manifest.config.native = Some(stow_types::artifact::NativeArtifacts {
+            static_libs: Vec::new(),
+            cargo_directives: vec!["cargo:rustc-cfg=has_feature".to_owned()],
+            dep_env_vars: BTreeMap::new(),
+            out_dir_files: Vec::new(),
+            original_out_dir: std::path::PathBuf::new(),
+        });
+        let new_config_bytes =
+            serde_json::to_vec(&new_manifest.config).expect("serialize new config");
+        let new_config_json: serde_json::Value =
+            serde_json::from_slice(&new_config_bytes).expect("parse new config");
+        assert!(
+            new_config_json.get("native_archive").is_none(),
+            "new bundle must omit native_archive on the wire"
+        );
+        let new_pack = new_files
+            .get(STOW_BUNDLE_PACK_PATH)
+            .expect("pack bytes")
+            .clone();
+        let new_oci_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": sha256_prefixed(&new_config_bytes),
+                "size": new_config_bytes.len(),
+            },
+            "layers": [{
+                "mediaType": STOW_PACK_MEDIA_TYPE,
+                "digest": sha256_prefixed(&new_pack),
+                "size": new_pack.len(),
+            }],
+        }))
+        .expect("serialize new OCI manifest");
+        new_manifest.oci_digest = sha256_prefixed(&new_oci_manifest);
+        new_files.insert(STOW_OCI_CONFIG_PATH.to_owned(), new_config_bytes);
+        new_files.insert(STOW_OCI_MANIFEST_PATH.to_owned(), new_oci_manifest);
+        let finalized_new =
+            finalize_bundle(Some(new_manifest), new_files).expect("finalize new bundle");
+        assert!(finalized_new.manifest.config.native_archive.is_none());
         assert_eq!(
-            super::download_wait_deadline(50, tiny_timeout),
-            tiny_timeout
+            stow_types::upload_plan::BuildScriptInputs::of(
+                finalized_new.manifest.config.native.as_ref()
+            )
+            .cfgs,
+            vec!["has_feature".to_owned()]
+        );
+    }
+
+    /// stow#678 (direction 2): a legacy already-published bundle carrying
+    /// `native_archive` and its trailing tar member inside the pack still
+    /// verifies and unpacks on this CLI.
+    #[test]
+    fn legacy_bundle_with_native_archive_still_verifies_and_unpacks() {
+        let legacy_archive_bytes = b"legacy-native-tar";
+        let legacy_pack = stow_shim::pack(&[
+            ("libdemo-aabbccddeeff0011.rmeta", b"rmeta"),
+            ("stow-native-aabbccddeeff0011.tar", legacy_archive_bytes),
+        ])
+        .expect("pack legacy bundle");
+        let (mut legacy_manifest, mut legacy_files) = bundle_parts(b"rmeta", b"rmeta");
+        legacy_manifest.config.native = Some(stow_types::artifact::NativeArtifacts {
+            static_libs: vec![stow_types::artifact::NativeLib {
+                name: "libdemo.a".to_owned(),
+                bytes_sha256: "00".repeat(32),
+            }],
+            cargo_directives: vec!["cargo:rustc-link-lib=static=demo".to_owned()],
+            dep_env_vars: BTreeMap::new(),
+            out_dir_files: vec![stow_types::artifact::OutDirFile {
+                relative_path: "libdemo.a".to_owned(),
+                sha256: "00".repeat(32),
+            }],
+            original_out_dir: std::path::PathBuf::from("/ci/out"),
+        });
+        legacy_manifest.config.native_archive = Some(ArtifactBundleFile {
+            file_name: "stow-native-aabbccddeeff0011.tar".to_owned(),
+            media_type: stow_types::bundle::STOW_NATIVE_ARCHIVE_MEDIA_TYPE.to_owned(),
+            sha256: hex::encode(Sha256::digest(legacy_archive_bytes)),
+        });
+        let legacy_config_bytes =
+            serde_json::to_vec(&legacy_manifest.config).expect("serialize legacy config");
+        let legacy_oci_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": sha256_prefixed(&legacy_config_bytes),
+                "size": legacy_config_bytes.len(),
+            },
+            "layers": [{
+                "mediaType": STOW_PACK_MEDIA_TYPE,
+                "digest": sha256_prefixed(&legacy_pack),
+                "size": legacy_pack.len(),
+            }],
+        }))
+        .expect("serialize legacy OCI manifest");
+        legacy_manifest.oci_digest = sha256_prefixed(&legacy_oci_manifest);
+        legacy_files.insert(STOW_OCI_CONFIG_PATH.to_owned(), legacy_config_bytes);
+        legacy_files.insert(STOW_OCI_MANIFEST_PATH.to_owned(), legacy_oci_manifest);
+        legacy_files.insert(STOW_BUNDLE_PACK_PATH.to_owned(), legacy_pack);
+        let finalized_legacy =
+            finalize_bundle(Some(legacy_manifest), legacy_files).expect("finalize legacy bundle");
+        assert!(finalized_legacy.manifest.config.native_archive.is_some());
+        assert_eq!(
+            finalized_legacy
+                .files
+                .get("files/libdemo-aabbccddeeff0011.rmeta")
+                .map(Vec::as_slice),
+            Some(b"rmeta".as_slice())
         );
     }
 }

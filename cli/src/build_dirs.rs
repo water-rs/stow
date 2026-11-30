@@ -1165,12 +1165,11 @@ mod tests {
 
     /// Age every file and directory of `dir` down to the activity depth.
     fn age(dir: &Path, days: u64) {
-        let old = filetime::FileTime::from_system_time(
-            SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60),
-        );
+        let old = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        let times = std::fs::FileTimes::new().set_modified(old);
         for entry in walkdir::WalkDir::new(dir).max_depth(super::ACTIVITY_DEPTH) {
             let entry = entry.expect("walk");
-            filetime::set_file_mtime(entry.path(), old).expect("age");
+            std::fs::set_times(entry.path(), times).expect("age");
         }
     }
 

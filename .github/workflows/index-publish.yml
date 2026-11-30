@@ -30,11 +30,6 @@ name: Index publish
 on:
   workflow_dispatch:
     inputs:
-      resign:
-        description: "Re-sign the scoped rustc's published slices under this release tag's identity before the export (the one-time run of stow#1515; rerun-safe)"
-        required: false
-        default: false
-        type: boolean
       migrate_records:
         description: "Inline existing .sig signatures onto legacy records-* and built-* manifests of the scoped rustc before the export (the one-time run of stow#1627; rerun-safe)"
         required: false
@@ -64,6 +59,9 @@ permissions:
   # accepts — and the Fulcio identity `stow-admin index publish` signs
   # under.
   id-token: write
+  # Dispatches `preheat-admin.yml` when a release-day respin forces
+  # provisional slices to be discarded (stow#282).
+  actions: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -75,7 +73,7 @@ jobs:
   resolve-rustc:
     if: inputs.rustc_version == ''
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       rustc_version: ${{ steps.resolve.outputs.rustc_version }}
     steps:
@@ -83,7 +81,7 @@ jobs:
         id: resolve
         run: |
           set -euo pipefail
-          stable_rustc="$(curl -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml \
+          stable_rustc="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 https://static.rust-lang.org/dist/channel-rust-stable.toml \
             | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
           echo "rustc_version=$stable_rustc" >> "$GITHUB_OUTPUT"
 
@@ -98,9 +96,9 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-latest
     # Incremental runs finish in minutes; full exports and one-time sweeps
-    # (`migrate_records`, `resign`) scan the whole rustc repository and need
-    # the 350-minute sweep ceiling (`build-crate.yml`'s `resign` / `repack`).
-    timeout-minutes: ${{ fromJSON((inputs.migrate_records || inputs.full || inputs.resign) && '350' || '30') }}
+    # (`migrate_records`) scan the whole rustc repository and need
+    # the 350-minute sweep ceiling (`build-crate.yml`'s `repack`).
+    timeout-minutes: ${{ fromJSON((inputs.migrate_records || inputs.full) && '350' || '30') }}
     steps:
       - name: Refuse to sign under any identity but a release tag
         env:
@@ -137,7 +135,7 @@ jobs:
           INPUT_RUSTC: ${{ inputs.rustc_version }}
         run: |
           set -euo pipefail
-          stable_rustc="$(curl -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml \
+          stable_rustc="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 https://static.rust-lang.org/dist/channel-rust-stable.toml \
             | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
           if [ -n "$INPUT_RUSTC" ]; then
             rustc_version="$INPUT_RUSTC"
@@ -150,17 +148,103 @@ jobs:
           else
             echo "IS_STABLE_RUSTC=false" >> "$GITHUB_ENV"
           fi
-      # The one-time re-sign of the slices signed before the release-tag
-      # switch (stow#1515): the export below verifies each previous slice
-      # under the release-tag identity, so the slices gain it first.
-      - name: Re-sign the published slices
-        if: inputs.resign
+          python3 .github/actions/build-environment/resolve-toolchain-source.py \
+            --rustc-version "$rustc_version"
+      # Release-day promotion / discard guard (stow#282): once
+      # static.rust-lang.org ships `$RUSTC_VERSION`, compare any published
+      # `provisional-index.*` slices against the shipped compiler commit hash.
+      # Matching batches promote into live slices (and R2 lookup JSONs)
+      # immediately so release day starts warm; a respin discards every
+      # provisional row, clears the scheduler with a full empty report, and
+      # dispatches `preheat-admin.yml` against static.rust-lang.org.
+      - name: Promote or discard provisional pre-release slices
+        if: env.IS_PROVISIONAL != 'true'
         env:
+          REPORT: ${{ inputs.report }}
+          STOW_EDGE_URL: ${{ vars.STOW_EDGE_URL }}
+          STOW_OIDC_AUDIENCE: ${{ vars.STOW_OIDC_AUDIENCE }}
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          stow-admin index resign --rustc-version "$RUSTC_VERSION"
+          promote_out="$RUNNER_TEMP/index-promote"
+          rm -rf "$promote_out"
+          mkdir -p "$promote_out"
+          stow-admin index promote \
+            --out-dir "$promote_out" \
+            --rustc-version "$RUSTC_VERSION" \
+            --rustc-full-version "$RUSTC_FULL_VERSION"
+          python3 - "$promote_out" <<'EOF'
+          import json, os, subprocess, sys
+          out = sys.argv[1]
+          promo = json.load(open(os.path.join(out, "promotion.json")))
+          outcome = promo["outcome"]
+          if outcome not in ("promoted", "discarded"):
+              sys.exit(0)
+          print(f"::group::publish {outcome} slices", flush=True)
+          publish_ok = subprocess.run(["stow-admin", "index", "publish", "--dir", out]).returncode == 0
+          print("::endgroup::", flush=True)
+          if not publish_ok:
+              print(f"::error::failed to publish {outcome} live slices", flush=True)
+              sys.exit(1)
+          published = json.load(open(os.path.join(out, "published.json")))
+          report = []
+          lookup = []
+          for s in published:
+              if not s["index_published"]:
+                  print(f"::error::{outcome} slice publish failed for {s['tag']}", flush=True)
+                  sys.exit(1)
+              if os.environ["REPORT"] == "true":
+                  report += ["--file", os.path.join(out, s["index_file"])]
+              if (
+                  outcome == "promoted"
+                  and os.environ.get("IS_STABLE_RUSTC") == "true"
+                  and os.environ.get("CLOUDFLARE_API_TOKEN")
+              ):
+                  lookup += ["--file", os.path.join(out, s["lookup_file"])]
+          if report:
+              print(f"::group::report {outcome} slices (--full)", flush=True)
+              ok = subprocess.run(["stow-admin", "index", "report", "--full"] + report).returncode == 0
+              print("::endgroup::", flush=True)
+              if not ok:
+                  print(f"::error::index report failed for {outcome} slices", flush=True)
+                  sys.exit(1)
+          if lookup:
+              print("::group::publish-lookup (promoted)", flush=True)
+              ok = subprocess.run(["stow-admin", "index", "publish-lookup"] + lookup).returncode == 0
+              print("::endgroup::", flush=True)
+              if not ok:
+                  print("::error::lookup index publish to R2 failed for promoted slices", flush=True)
+                  sys.exit(1)
+          if outcome == "discarded":
+              print("::group::dispatch post-release preheat after respin", flush=True)
+              ok = (
+                  subprocess.run(
+                      [
+                          "gh",
+                          "api",
+                          "--method",
+                          "POST",
+                          f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/preheat-admin.yml/dispatches",
+                          "-f",
+                          f"ref={os.environ['GITHUB_REF_NAME']}",
+                          "-f",
+                          f"inputs[rustc_version]={os.environ['RUSTC_VERSION']}",
+                          "-f",
+                          "inputs[projects]=true",
+                      ]
+                  ).returncode
+                  == 0
+              )
+              print("::endgroup::", flush=True)
+              if not ok:
+                  print("::error::failed to dispatch preheat-admin.yml after respin discard", flush=True)
+                  sys.exit(1)
+          EOF
       - name: Migrate legacy records signatures inline
         if: inputs.migrate_records
         env:
@@ -191,7 +275,11 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          stow-admin index reconcile --rustc-version "$RUSTC_VERSION"
+          args=(--rustc-version "$RUSTC_VERSION")
+          if [[ "${IS_PROVISIONAL:-false}" == "true" ]]; then
+            args+=(--provisional)
+          fi
+          stow-admin index reconcile "${args[@]}"
       # One export pass for every slice of this rustc: `index export
       # --out-dir --rustc-version` lists the registry once, pulls the
       # published `index`/`folded` pairs for R's slices, and verifies
@@ -216,7 +304,12 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/index-export"
           mkdir -p "$out"
-          args=(--out-dir "$out" --rustc-version "$RUSTC_VERSION")
+          args=(--out-dir "$out" --rustc-version "$RUSTC_VERSION" --rustc-full-version "$RUSTC_FULL_VERSION")
+          if [[ "${IS_PROVISIONAL:-false}" == "true" ]]; then
+            args+=(--provisional)
+          else
+            args+=(--promote-provisional)
+          fi
           # A full pass stays scoped the way the export is: the resolved
           # rustc's slices and records, no other rustc's tags.
           if [[ "$INPUT_FULL" == "true" ]]; then
@@ -285,7 +378,11 @@ jobs:
               # and are left out of the report.
               if os.environ["REPORT"] == "true":
                   report += ["--file", os.path.join(out, s["index_file"])]
-              if os.environ.get("IS_STABLE_RUSTC") == "true" and os.environ.get("CLOUDFLARE_API_TOKEN"):
+              if (
+                  os.environ.get("IS_STABLE_RUSTC") == "true"
+                  and os.environ.get("IS_PROVISIONAL") != "true"
+                  and os.environ.get("CLOUDFLARE_API_TOKEN")
+              ):
                   lookup += ["--file", os.path.join(out, s["lookup_file"])]
           if not publish_ok and not failed:
               failed.append("publish")
@@ -329,4 +426,8 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          stow-admin index reconcile --rustc-version "$RUSTC_VERSION"
+          args=(--rustc-version "$RUSTC_VERSION")
+          if [[ "${IS_PROVISIONAL:-false}" == "true" ]]; then
+            args+=(--provisional)
+          fi
+          stow-admin index reconcile "${args[@]}"

@@ -35,7 +35,6 @@ mod mock_compile;
 mod object_arch;
 mod plan;
 mod repack;
-mod resign;
 mod rlib_members;
 mod runners;
 mod shapes;
@@ -110,22 +109,6 @@ enum Stage {
         #[arg(long)]
         concurrency: std::num::NonZeroUsize,
     },
-    /// The one-time re-sign of one rustc's repository: every records
-    /// artifact, `built-` marker and node signed under the old branch
-    /// identity gains a signature under this run's release-tag identity,
-    /// and each task whose nodes were republished gets a new records
-    /// artifact naming their new bundles. Rerun-safe: what already
-    /// verifies under the new identity is left alone. Index slices are
-    /// re-signed by `stow-admin index resign`.
-    Resign {
-        /// The rustc whose repository is re-signed.
-        #[arg(long)]
-        rustc_version: String,
-        /// Tasks re-signed at once; the registry side is bounded by
-        /// `STOW_GHCR_WRITES_PER_MINUTE` and Sigstore's rate limits.
-        #[arg(long)]
-        concurrency: std::num::NonZeroUsize,
-    },
     /// Print `true` or `false` — whether the dispatched task's signed
     /// records already exist under its `built-<rustc>-<task_id hash>`
     /// marker (stow#877). `build-crate.yml` runs this before the
@@ -169,10 +152,6 @@ fn main() -> stow_types::error::Result<()> {
             rustc_version,
             concurrency,
         } => tokio_runtime()?.block_on(repack_stage(&rustc_version, concurrency.get())),
-        Stage::Resign {
-            rustc_version,
-            concurrency,
-        } => tokio_runtime()?.block_on(resign_stage(&rustc_version, concurrency.get())),
         Stage::RecordsExist => tokio_runtime()?.block_on(records_exist_stage()),
         Stage::Serve { listen } => tokio_runtime()?.block_on(serve_stage(listen)),
     }
@@ -196,8 +175,9 @@ async fn build_stage(output_dir: &std::path::Path) -> stow_types::error::Result<
         ));
     }
     let task = load_task_payload()?;
+    let verified = task::probe_run_toolchain(&task).await?;
     async_fs::create_dir_all(output_dir).await?;
-    let built = match task::build(&task, output_dir).await? {
+    let built = match task::build(&task).await? {
         Ok(built) => built,
         Err(candidate) => {
             async_fs::write(
@@ -227,7 +207,14 @@ async fn build_stage(output_dir: &std::path::Path) -> stow_types::error::Result<
         &report.programs,
     )
     .await?;
-    stage::write_build_output(output_dir, &task, &report, &upload_plan).await?;
+    stage::write_build_output(
+        output_dir,
+        &task,
+        &report,
+        &upload_plan,
+        &verified.full_version,
+    )
+    .await?;
     tracing::info!(
         task_id = %task.task_id,
         crate_name = %task.crate_name,
@@ -251,7 +238,7 @@ async fn verify_failure_stage(
     let build = build_run_from_env()?;
     let candidate = report.for_run(build)?;
     async_fs::create_dir_all(output_dir).await?;
-    let verified = task::verify_source_failure(&task, candidate, output_dir).await?;
+    let verified = task::verify_source_failure(&task, candidate).await?;
     async_fs::write(
         output_dir.join("verified-source-failure.json"),
         serde_json::to_vec(&failure::VerifiedFailureReport {
@@ -284,22 +271,14 @@ async fn repack_stage(rustc_version: &str, concurrency: usize) -> stow_types::er
     Ok(())
 }
 
-/// The `build-crate.yml` re-sign job: re-sign one rustc's repository and
-/// print the run's counts as JSON.
-async fn resign_stage(rustc_version: &str, concurrency: usize) -> stow_types::error::Result<()> {
-    let rustc_version = stow_types::identity::WireRustcVersion::parse(rustc_version)
-        .map_err(|error| stow_types::stow_error!("--rustc-version: {error}"))?;
-    let sweep = resign::run(&rustc_version, concurrency, build_run_from_env()?).await?;
-    println!("{}", serde_json::to_string(&sweep)?);
-    Ok(())
-}
-
 /// The `build-crate.yml` early-exit check: `true` on stdout when the
 /// task's `built-<rustc>-<task_id hash>` marker names a records
 /// manifest carrying the task-id annotation — the dispatch is a
 /// duplicate and the run exits without building (stow#877).
 async fn records_exist_stage() -> stow_types::error::Result<()> {
     let task = load_task_payload()?;
+    let verified = task::probe_run_toolchain(&task).await?;
+    let provisional = task::provisional_build_from_env()?;
     let credentials = stow_oci::RegistryCredentials::from_env()?;
     let http = stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT).await?;
     let session = stow_oci::RegistryBase::production()?.push_session(
@@ -309,9 +288,33 @@ async fn records_exist_stage() -> stow_types::error::Result<()> {
         &stow_oci::WriteBudget::from_env()?,
     );
     let trust = stow_oci::verify::records_trust().await?;
-    let exists = published_manifest(&task, &session, &trust).await?.is_some();
+    let exists = published_manifest(&task, &session, &trust, &verified.full_version, provisional)
+        .await?
+        .is_some();
     println!("{exists}");
     Ok(())
+}
+
+/// Whether an existing `built-` marker's records match this build's compiler
+/// commit and provisional state (stow#282). On a release respin the stale
+/// pre-release marker carries a different `rustc_full_version`, so it must not
+/// short-circuit the rebuild.
+fn marker_matches_build(
+    records: &stow_types::records::BuildRecords,
+    current_full_version: &str,
+    current_provisional: bool,
+) -> bool {
+    if records.provisional != current_provisional {
+        return false;
+    }
+    // Records published before `rustc_full_version` existed can only match
+    // non-provisional builds; provisional builds always record full version.
+    records
+        .rustc_full_version
+        .as_deref()
+        .map_or(!current_provisional, |recorded| {
+            recorded == current_full_version
+        })
 }
 
 /// The `built-` marker's canonical signed-manifest JSON when it names a
@@ -322,6 +325,8 @@ async fn published_manifest(
     task: &BuildTaskPayload,
     session: &stow_oci::RegistrySession,
     trust: &stow_oci::verify::Trust,
+    current_full_version: &str,
+    current_provisional: bool,
 ) -> stow_types::error::Result<Option<String>> {
     let tag = stow_types::records::published_tag(task.rustc_version.as_str(), &task.task_id);
     let reference = session.reference(&tag)?;
@@ -349,6 +354,21 @@ async fn published_manifest(
     ) {
         return Ok(None);
     }
+    if !marker_matches_build(
+        &published.records,
+        current_full_version,
+        current_provisional,
+    ) {
+        tracing::warn!(
+            task_id = %task.task_id,
+            marker_provisional = published.records.provisional,
+            marker_rustc_full = ?published.records.rustc_full_version,
+            current_provisional,
+            current_full_version,
+            "published marker does not match current toolchain state — rebuilding"
+        );
+        return Ok(None);
+    }
     if let Some(gap) = shapes::published_records_gap(task, &published.records)? {
         tracing::warn!(
             task_id = %task.task_id,
@@ -364,6 +384,8 @@ async fn publish(
     task: &BuildTaskPayload,
     input_dir: &std::path::Path,
 ) -> stow_types::error::Result<u32> {
+    let verified = task::probe_run_toolchain(task).await?;
+    let provisional = task::provisional_build_from_env()?;
     // One client for the whole publish: the artifact push and the
     // records push share the trust-store load (stow#624), and one
     // publisher, so every signature rides one Fulcio certificate and every
@@ -381,7 +403,9 @@ async fn publish(
     // proven manifest under its own `records-<…>-<run_id>-<attempt>`
     // tag — the webhook's per-run check still resolves — instead of
     // validating and pushing a second build (stow#877, stow#1627).
-    if let Some(signed_manifest) = published_manifest(task, &session, &trust).await? {
+    if let Some(signed_manifest) =
+        published_manifest(task, &session, &trust, &verified.full_version, provisional).await?
+    {
         stow_oci::retag_records_with(
             &session,
             &task.rustc_version,
@@ -421,6 +445,8 @@ async fn publish(
         &stow_types::records::BuildRecords {
             artifacts: artifact_records.clone(),
             local_programs: output.programs.completed.clone(),
+            rustc_full_version: Some(verified.full_version.clone()),
+            provisional,
         },
     )
     .await?;
@@ -432,6 +458,8 @@ async fn publish(
         target = %task.target,
         artifact_records = artifact_records.len(),
         records_tag = %records.tag,
+        provisional,
+        rustc_full_version = %verified.full_version,
         "publish stage completed"
     );
     Ok(upload_outcome.newly_pushed)
@@ -451,7 +479,16 @@ async fn validated_build_output(
     input_dir: &std::path::Path,
     cargo_home: &std::path::Path,
 ) -> stow_types::error::Result<stage::BuildOutput> {
+    let verified = task::probe_run_toolchain(task).await?;
+    let provisional = task::provisional_build_from_env()?;
     let output = stage::read_build_output(input_dir).await?;
+    if output.rustc_full_version != verified.full_version {
+        return Err(stow_types::stow_error!(
+            "build output was compiled with `{}` but publish toolchain reports `{}`",
+            output.rustc_full_version,
+            verified.full_version
+        ));
+    }
     let closure = closure::resolve(task, cargo_home).await?;
     // Every cache-consumption claim is only as good as the signed index
     // vouching for it — the publisher pulls the slices itself rather than
@@ -470,6 +507,8 @@ async fn validated_build_output(
                 .consumed
                 .iter()
                 .any(|claim| claim.kind == stow_types::artifact::ArtifactKind::BuildScript),
+            provisional,
+            &verified.full_version,
         )
         .await
         .map_err(|error| error.wrap_err("fetch index slices to verify consumed artifact claims"))?
@@ -736,5 +775,44 @@ mod tests {
         }));
         let error = task_from_event_file(event.path()).unwrap_err().to_string();
         assert!(error.contains("inputs.task"), "{error}");
+    }
+
+    #[test]
+    fn marker_rejects_mismatched_compiler_commit_or_provisional_state() {
+        let prerelease_a = stow_types::records::BuildRecords {
+            artifacts: Vec::new(),
+            local_programs: Vec::new(),
+            rustc_full_version: Some("rustc 1.99.0 (aaaaaaaaa 2026-08-17)".to_owned()),
+            provisional: true,
+        };
+        assert!(super::marker_matches_build(
+            &prerelease_a,
+            "rustc 1.99.0 (aaaaaaaaa 2026-08-17)",
+            true
+        ));
+        assert!(
+            !super::marker_matches_build(
+                &prerelease_a,
+                "rustc 1.99.0 (bbbbbbbbb 2026-08-19)",
+                true
+            ),
+            "dev-static respin must invalidate provisional marker"
+        );
+        assert!(
+            !super::marker_matches_build(
+                &prerelease_a,
+                "rustc 1.99.0 (bbbbbbbbb 2026-08-19)",
+                false
+            ),
+            "shipped respin must invalidate provisional marker"
+        );
+        assert!(
+            !super::marker_matches_build(
+                &prerelease_a,
+                "rustc 1.99.0 (aaaaaaaaa 2026-08-17)",
+                false
+            ),
+            "live build must not reuse a provisional marker"
+        );
     }
 }

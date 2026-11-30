@@ -65,9 +65,24 @@ pub async fn slices_for_task(
     config: &ConsumeConfig,
     task: &BuildTaskPayload,
     has_scripts: bool,
+    provisional: bool,
+    rustc_full_version: &str,
 ) -> stow_types::error::Result<Vec<IndexSlice>> {
     slices_for_task_with(task, has_scripts, |target, rustc_version| {
-        Box::pin(async move { build_consume::ensure_slice(config, &target, &rustc_version).await })
+        let expected_full = rustc_full_version.to_owned();
+        Box::pin(async move {
+            if provisional {
+                build_consume::ensure_provisional_slice(
+                    config,
+                    &target,
+                    &rustc_version,
+                    &expected_full,
+                )
+                .await
+            } else {
+                build_consume::ensure_slice(config, &target, &rustc_version).await
+            }
+        })
     })
     .await
 }
@@ -121,6 +136,8 @@ pub async fn prefetch(
     task: &BuildTaskPayload,
     scripts: Vec<dep_scan::ConsumablePackage>,
     store_dir: &Path,
+    provisional: bool,
+    rustc_full_version: &str,
 ) -> stow_types::error::Result<Consumption> {
     // Everything past here is the CLI's verified-download chain, and that
     // chain's HTTP client resolves DNS through a Tokio reactor. The build
@@ -130,8 +147,18 @@ pub async fn prefetch(
     // suit one step of it.
     let task = task.clone();
     let store_dir = store_dir.to_path_buf();
-    on_a_tokio_runtime(move || async move { stage_candidates(&task, &scripts, &store_dir).await })
-        .await?
+    let rustc_full_version = rustc_full_version.to_owned();
+    on_a_tokio_runtime(move || async move {
+        stage_candidates(
+            &task,
+            &scripts,
+            &store_dir,
+            provisional,
+            &rustc_full_version,
+        )
+        .await
+    })
+    .await?
 }
 
 /// Run `work` on a Tokio runtime of its own, on a blocking thread.
@@ -171,13 +198,22 @@ async fn stage_candidates(
     task: &BuildTaskPayload,
     scripts: &[dep_scan::ConsumablePackage],
     store_dir: &Path,
+    provisional: bool,
+    rustc_full_version: &str,
 ) -> stow_types::error::Result<Consumption> {
     // Every slice named here holds a dependency the scheduler saw
     // published before it dispatched the task, so failing to set
     // consumption up is not a cold cache: building on would compile what
     // the task was promised it would be served.
     let config = ConsumeConfig::load().wrap_err("load the cache-consumption config")?;
-    let slices = slices_for_task(&config, task, !scripts.is_empty()).await?;
+    let slices = slices_for_task(
+        &config,
+        task,
+        !scripts.is_empty(),
+        provisional,
+        rustc_full_version,
+    )
+    .await?;
     let dependencies = pinned_dependency_ids(task)?;
     let mut local_programs = Vec::new();
     for program in slices.iter().flat_map(|slice| &slice.index.local_programs) {
@@ -454,6 +490,8 @@ pub mod test_support {
                     format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
                     target: TargetTriple::parse(SLICE_TARGET).unwrap(),
                     rustc_version: WireRustcVersion::parse("1.99.0").unwrap(),
+                    rustc_full_version: None,
+                    provisional: false,
                     generated_at: String::new(),
                     generation: 1,
                     row_count: rows.len() as u64,

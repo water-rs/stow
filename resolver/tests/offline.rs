@@ -130,7 +130,7 @@ fn publish_with_build_deps(
             .unwrap();
     }
     tar.into_inner().unwrap().finish().unwrap();
-    let cksum = format!("{:x}", Sha256::digest(std::fs::read(&tarball).unwrap()));
+    let cksum = hex::encode(Sha256::digest(std::fs::read(&tarball).unwrap()));
 
     let deps = index_deps(fixture, build_deps);
     let mut line = serde_json::to_string(&json!({

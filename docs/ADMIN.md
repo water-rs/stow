@@ -196,14 +196,16 @@ accept nothing else. See [`DEPLOYMENT.md`](DEPLOYMENT.md#operator-mutations).
   `--dirs` resolves directories on the operator's machine and is
   refused there — submit the same crates with `--crates` or
   `--projects`.
-- `stow-admin index export --out-dir <dir>` /
+- `stow-admin index export --out-dir <dir> --rustc-version <r> [--full] [--provisional --rustc-full-version <v>] [--rustc-full-version <v> --promote-provisional]` /
+  `index promote --out-dir <dir> --rustc-version <r> [--rustc-full-version <v>]` /
   `index publish --dir <dir>` / `index join` /
-  `index report --file <index>` / `index reconcile --rustc-version <r>` /
+  `index report --file <index>` / `index reconcile --rustc-version <r> [--provisional]` /
   `index publish-lookup` / `index sync-lookup` / `index ensure-lookup-rules` /
-  `index resign` / `index migrate-records` / `index targets` — export
+  `index migrate-records` / `index targets` — export
   every changed index slice in one pass from the registry's verified
   records artifacts (each `index.<t>.<r>` plus its `folded.<t>.<r>`
-  companion, ordered host slices before cross slices, plus
+  companion, or `provisional-index.<t>.<r>` / `provisional-folded.<t>.<r>`
+  under `--provisional`, ordered host slices before cross slices, plus
   `shared-tags.json` for multi-slice records; only the records tags no
   folded set covers are pulled), push and sign all `index.*` tags first
   (skipping cross slices whose runner host failed) and then each
@@ -212,7 +214,19 @@ accept nothing else. See [`DEPLOYMENT.md`](DEPLOYMENT.md#operator-mutations).
   publish-index` and `publish-folded`), publish slim per-target site lookup
   JSONs to the `stow-lookup` R2 bucket (`publish-lookup`/`sync-lookup`, with
   `ensure-lookup-rules` managing the WAF allowlist and Cache Rule), and report
-  each live slice's membership to the scheduler. `index-publish.yml`
+  each live slice's membership to the scheduler.
+  Provisional pre-release slices (built against `dev-static.rust-lang.org`
+  before release day) stay isolated under `provisional-index.*` and are
+  never served to consumers or uploaded to R2 while provisional. On release
+  day, `index promote` compares every provisional slice's recorded
+  `rustc_full_version` (commit hash) against `static.rust-lang.org`'s
+  `channel-rust-<r>.toml`: a matching batch promotes into live `index.*`
+  slices immediately (`outcome: "promoted"`) so release day starts warm,
+  while a commit mismatch (release respin) discards every provisional row,
+  emits empty live slices with the discarded tags marked folded
+  (`outcome: "discarded"`, `needs_preheat: true`), and `index-publish.yml`
+  clears the scheduler with `--full` and dispatches `preheat-admin.yml`
+  against `static.rust-lang.org`. `index-publish.yml`
   runs this loop after every `build-crate` run, preceded by `index
   reconcile`, which replays every published slice whose generation
   the scheduler does not hold from the generation it does hold, one

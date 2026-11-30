@@ -188,6 +188,7 @@ impl Sweeper<'_> {
         if repacked == 0 {
             return Ok(0);
         }
+        let first_records = &pulled.first().expect("nonempty records").records;
         let published = stow_oci::push_records_with(
             self.session,
             self.rustc_version,
@@ -195,12 +196,9 @@ impl Sweeper<'_> {
             self.build,
             &stow_types::records::BuildRecords {
                 artifacts: rows,
-                local_programs: pulled
-                    .first()
-                    .expect("nonempty records")
-                    .records
-                    .local_programs
-                    .clone(),
+                local_programs: first_records.local_programs.clone(),
+                rustc_full_version: first_records.rustc_full_version.clone(),
+                provisional: first_records.provisional,
             },
             sign_detached,
         )

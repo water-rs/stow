@@ -25,11 +25,13 @@ use stow_types::error::Context;
 use stow_types::upload_plan::{PlannedArtifact, PlannedArtifactOutput};
 
 use crate::dep_scan::{ConsumedArtifact, ScanReport};
+use crate::object_arch::{self, ExpectedArch};
 
 const TASK_FILE: &str = "task.json";
 const SCAN_FILE: &str = "scan.json";
 const CONSUMED_FILE: &str = "consumed.json";
 const PLAN_FILE: &str = "upload-plan.json";
+const RUSTC_VERSION_FILE: &str = "rustc-version.txt";
 const BLOBS_DIR: &str = "blobs";
 
 /// A build job's output, read back with every path made absolute and every
@@ -42,6 +44,9 @@ pub struct BuildOutput {
     /// The cache-consumption claims the build made — every one still has to
     /// match the signed index before it counts as covered.
     pub consumed: Vec<ConsumedArtifact>,
+    /// Exact `rustc --version` line the untrusted build stage compiled with
+    /// (stow#282); the publish stage checks it against its own toolchain.
+    pub rustc_full_version: String,
 }
 
 /// Write the build job's output directory. Planned output paths are rewritten
@@ -51,6 +56,7 @@ pub async fn write_build_output(
     task: &BuildTaskPayload,
     scanned: &ScanReport,
     plan: &[PlannedArtifact],
+    rustc_full_version: &str,
 ) -> stow_types::error::Result<()> {
     let blobs_dir = dir.join(BLOBS_DIR);
     create_dir_all(&blobs_dir)
@@ -60,11 +66,7 @@ pub async fn write_build_output(
     let mut relocated = Vec::with_capacity(plan.len());
     for artifact in plan {
         let mut artifact = artifact.clone();
-        for output in artifact
-            .outputs
-            .iter_mut()
-            .chain(artifact.native_archive.as_mut())
-        {
+        for output in &mut artifact.outputs {
             let blob_name = blob_name(output)?;
             let destination = blobs_dir.join(&blob_name);
             // Blobs are named by digest, so one already written holds these
@@ -111,6 +113,7 @@ pub async fn write_build_output(
     )
     .await?;
     write(dir.join(PLAN_FILE), serde_json::to_vec_pretty(&relocated)?).await?;
+    write(dir.join(RUSTC_VERSION_FILE), rustc_full_version.as_bytes()).await?;
     tracing::info!(
         output_dir = %dir.display(),
         artifacts = relocated.len(),
@@ -120,8 +123,9 @@ pub async fn write_build_output(
 }
 
 /// Read a build output directory back. Every planned output path must be a
-/// single `blobs/<sha256>` component pair, and the blob's bytes must hash to
-/// both that name and the digest the plan records for it.
+/// single `blobs/<sha256>` component pair, the blob's bytes must hash to
+/// both that name and the digest the plan records for it, and every object
+/// member must match the artifact's target machine and Apple platform.
 pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOutput> {
     let task_json = read_to_string(dir.join(TASK_FILE))
         .await
@@ -135,11 +139,12 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
         serde_json::from_str(&plan_json).wrap_err_with(|| format!("parse {PLAN_FILE}"))?;
 
     for artifact in &mut plan {
-        for output in artifact
-            .outputs
-            .iter_mut()
-            .chain(artifact.native_archive.as_mut())
-        {
+        let expected_arch = if artifact.outputs.is_empty() {
+            None
+        } else {
+            Some(ExpectedArch::of_triple(artifact.target.as_str())?)
+        };
+        for output in &mut artifact.outputs {
             let relative = output.path.clone();
             let expected_name = blob_name(output)?;
             if relative != PathBuf::from(BLOBS_DIR).join(&expected_name) {
@@ -164,6 +169,12 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
                     output.bundle_file.file_name
                 ));
             }
+            // Enforce the machine check on the trusted publish side as well as
+            // the untrusted plan stage — the bytes are already in memory here.
+            if let Some(expected) = expected_arch {
+                object_arch::check(&bytes, &output.bundle_file.file_name, expected)
+                    .wrap_err_with(|| format!("artifact {}", artifact.oci_reference))?;
+            }
             output.path = absolute;
         }
     }
@@ -173,12 +184,24 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
         .wrap_err_with(|| format!("read {CONSUMED_FILE} from {}", dir.display()))?;
     let consumed: Vec<ConsumedArtifact> =
         serde_json::from_str(&consumed_json).wrap_err_with(|| format!("parse {CONSUMED_FILE}"))?;
+    let rustc_full_version = read_to_string(dir.join(RUSTC_VERSION_FILE))
+        .await
+        .wrap_err_with(|| format!("read {RUSTC_VERSION_FILE} from {}", dir.display()))?
+        .trim()
+        .to_owned();
+    if rustc_full_version.is_empty() {
+        return Err(stow_types::stow_error!(
+            "{RUSTC_VERSION_FILE} in {} is empty",
+            dir.display()
+        ));
+    }
 
     Ok(BuildOutput {
         programs: serde_json::from_slice(&read(dir.join("programs.json")).await?)?,
         task,
         plan,
         consumed,
+        rustc_full_version,
     })
 }
 
@@ -210,9 +233,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use stow_types::api::BuildTaskPayload;
     use stow_types::artifact::{ArtifactKind, RustCrateType};
-    use stow_types::bundle::{
-        ArtifactBundleFile, STOW_NATIVE_ARCHIVE_MEDIA_TYPE, STOW_RLIB_MEDIA_TYPE,
-    };
+    use stow_types::bundle::{ArtifactBundleFile, STOW_RLIB_MEDIA_TYPE};
     use stow_types::identity::{
         CMetadata, CrateName, CrateVersion, DependencyCMetadataJson, FeaturesJson, TargetTriple,
         WireRustcVersion,
@@ -296,10 +317,11 @@ mod tests {
                 },
             }],
             native: None,
-            native_archive: None,
             node_profile: stow_types::node_profile::NodeProfile::Dev,
         }
     }
+
+    const TEST_RUSTC_FULL: &str = "rustc 1.91.1 (04b871bb4 2026-01-01)";
 
     #[tokio::test]
     async fn round_trips_blobs_content_addressed() {
@@ -309,12 +331,19 @@ mod tests {
         std::fs::write(&rlib, b"rlib bytes").unwrap();
         let plan = vec![planned(rlib, b"rlib bytes")];
 
-        write_build_output(output_dir.path(), &task(), &EMPTY_SCAN, &plan)
-            .await
-            .unwrap();
+        write_build_output(
+            output_dir.path(),
+            &task(),
+            &EMPTY_SCAN,
+            &plan,
+            TEST_RUSTC_FULL,
+        )
+        .await
+        .unwrap();
         let output = read_build_output(output_dir.path()).await.unwrap();
 
         assert_eq!(output.task, task());
+        assert_eq!(output.rustc_full_version, TEST_RUSTC_FULL);
         let path = &output.plan[0].outputs[0].path;
         assert!(path.is_absolute());
         assert!(path.starts_with(output_dir.path().join("blobs")));
@@ -338,7 +367,7 @@ mod tests {
             consumed: Vec::new(),
         };
 
-        write_build_output(output_dir.path(), &task(), &report, &[])
+        write_build_output(output_dir.path(), &task(), &report, &[], TEST_RUSTC_FULL)
             .await
             .unwrap();
 
@@ -357,9 +386,15 @@ mod tests {
         let rlib = source.path().join("libdemo.rlib");
         std::fs::write(&rlib, b"rlib bytes").unwrap();
         let plan = vec![planned(rlib, b"rlib bytes")];
-        write_build_output(output_dir.path(), &task(), &EMPTY_SCAN, &plan)
-            .await
-            .unwrap();
+        write_build_output(
+            output_dir.path(),
+            &task(),
+            &EMPTY_SCAN,
+            &plan,
+            TEST_RUSTC_FULL,
+        )
+        .await
+        .unwrap();
         let blob = output_dir
             .path()
             .join("blobs")
@@ -371,46 +406,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_archive_is_content_addressed_like_every_output() {
-        let source = tempfile::tempdir().unwrap();
-        let output_dir = tempfile::tempdir().unwrap();
-        let rlib = source.path().join("libdemo.rlib");
-        std::fs::write(&rlib, b"rlib bytes").unwrap();
-        let archive = source.path().join("native.tar");
-        std::fs::write(&archive, b"archive bytes").unwrap();
-        let mut artifact = planned(rlib, b"rlib bytes");
-        artifact.native_archive = Some(PlannedArtifactOutput {
-            path: archive,
-            bundle_file: ArtifactBundleFile {
-                file_name: "native.tar".to_owned(),
-                media_type: STOW_NATIVE_ARCHIVE_MEDIA_TYPE.to_owned(),
-                sha256: hex::encode(Sha256::digest(b"archive bytes")),
-            },
-        });
-        write_build_output(output_dir.path(), &task(), &EMPTY_SCAN, &[artifact])
-            .await
-            .unwrap();
-
-        let output = read_build_output(output_dir.path()).await.unwrap();
-        let archive_path = &output.plan[0].native_archive.as_ref().unwrap().path;
-        assert!(archive_path.starts_with(output_dir.path().join("blobs")));
-        assert_eq!(std::fs::read(archive_path).unwrap(), b"archive bytes");
-
-        std::fs::write(archive_path, b"tampered").unwrap();
-        let error = read_build_output(output_dir.path()).await.unwrap_err();
-        assert!(error.to_string().contains("hashes to"), "{error}");
-    }
-
-    #[tokio::test]
     async fn rejects_plan_path_outside_blobs() {
         let source = tempfile::tempdir().unwrap();
         let output_dir = tempfile::tempdir().unwrap();
         let rlib = source.path().join("libdemo.rlib");
         std::fs::write(&rlib, b"rlib bytes").unwrap();
         let plan = vec![planned(rlib, b"rlib bytes")];
-        write_build_output(output_dir.path(), &task(), &EMPTY_SCAN, &plan)
-            .await
-            .unwrap();
+        write_build_output(
+            output_dir.path(),
+            &task(),
+            &EMPTY_SCAN,
+            &plan,
+            TEST_RUSTC_FULL,
+        )
+        .await
+        .unwrap();
         let plan_path = output_dir.path().join("upload-plan.json");
         let rewritten = std::fs::read_to_string(&plan_path)
             .unwrap()
@@ -428,5 +438,142 @@ mod tests {
                 .contains("not the content-addressed blob path"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_build_output_refuses_wrong_architecture_and_platform_rlib_members() {
+        use crate::object_arch::{gnu_archive, macho_object_with_platform, relocatable_object};
+        use object::{Architecture, BinaryFormat, macho};
+
+        let cases = [
+            (
+                "aarch64-pc-windows-msvc",
+                relocatable_object(BinaryFormat::Coff, Architecture::X86_64),
+                "lz4.o",
+                "X86_64",
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                relocatable_object(BinaryFormat::Elf, Architecture::X86_64),
+                "native.o",
+                "X86_64",
+            ),
+            (
+                "aarch64-apple-darwin",
+                relocatable_object(BinaryFormat::MachO, Architecture::X86_64),
+                "darwin.o",
+                "X86_64",
+            ),
+            (
+                "aarch64-apple-ios",
+                macho_object_with_platform(Architecture::Aarch64, macho::PLATFORM_MACOS),
+                "ios_fallback.o",
+                "macOS",
+            ),
+        ];
+
+        for (target, object_bytes, member_name, expected_needle) in cases {
+            let source = tempfile::tempdir().unwrap();
+            let output_dir = tempfile::tempdir().unwrap();
+            let rlib_bytes = gnu_archive(&[("lib.rmeta", b"rmeta"), (member_name, &object_bytes)]);
+            let rlib = source.path().join("libdemo.rlib");
+            std::fs::write(&rlib, &rlib_bytes).unwrap();
+            let mut artifact = planned(rlib, &rlib_bytes);
+            artifact.target = TargetTriple::parse(target).unwrap();
+            let mut target_task = task();
+            target_task.target = TargetTriple::parse(target).unwrap();
+
+            write_build_output(
+                output_dir.path(),
+                &target_task,
+                &EMPTY_SCAN,
+                &[artifact],
+                TEST_RUSTC_FULL,
+            )
+            .await
+            .unwrap();
+
+            let error = read_build_output(output_dir.path())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("libdemo.rlib({member_name})")),
+                "names the archive member ({target}): {error}"
+            );
+            assert!(
+                error.contains(expected_needle),
+                "names the offending machine or platform ({target}): {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_build_output_accepts_matching_native_and_pure_rust_rlibs() {
+        use crate::object_arch::{gnu_archive, macho_object_with_platform, relocatable_object};
+        use object::{Architecture, BinaryFormat, macho};
+
+        let cases = [
+            (
+                "aarch64-pc-windows-msvc",
+                gnu_archive(&[
+                    ("lib.rmeta", b"rmeta"),
+                    (
+                        "lz4.o",
+                        &relocatable_object(BinaryFormat::Coff, Architecture::Aarch64),
+                    ),
+                ]),
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                gnu_archive(&[
+                    ("lib.rmeta", b"rmeta"),
+                    (
+                        "native.o",
+                        &relocatable_object(BinaryFormat::Elf, Architecture::Aarch64),
+                    ),
+                ]),
+            ),
+            (
+                "aarch64-apple-ios",
+                gnu_archive(&[
+                    ("lib.rmeta", b"rmeta"),
+                    (
+                        "device.o",
+                        &macho_object_with_platform(Architecture::Aarch64, macho::PLATFORM_IOS),
+                    ),
+                ]),
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                gnu_archive(&[("lib.rmeta", b"pure rust metadata")]),
+            ),
+        ];
+
+        for (target, rlib_bytes) in cases {
+            let source = tempfile::tempdir().unwrap();
+            let output_dir = tempfile::tempdir().unwrap();
+            let rlib = source.path().join("libdemo.rlib");
+            std::fs::write(&rlib, &rlib_bytes).unwrap();
+            let mut artifact = planned(rlib, &rlib_bytes);
+            artifact.target = TargetTriple::parse(target).unwrap();
+            let mut target_task = task();
+            target_task.target = TargetTriple::parse(target).unwrap();
+
+            write_build_output(
+                output_dir.path(),
+                &target_task,
+                &EMPTY_SCAN,
+                &[artifact],
+                TEST_RUSTC_FULL,
+            )
+            .await
+            .unwrap();
+
+            let output = read_build_output(output_dir.path())
+                .await
+                .unwrap_or_else(|error| panic!("matching rlib for {target} refused: {error}"));
+            assert_eq!(output.plan.len(), 1);
+        }
     }
 }

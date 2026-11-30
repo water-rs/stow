@@ -23,6 +23,19 @@ pub struct BuildRecords {
     /// Proc macros whose compile reads `CARGO_MANIFEST_DIR` and which
     /// consumers must compile in their own source directory.
     pub local_programs: Vec<LocalProcMacro>,
+    /// Full `rustc --version` string (including commit hash and date, e.g.
+    /// `"rustc 1.99.0 (a1b2c3d4e 2026-08-17)"`) of the compiler that built
+    /// this batch. Recorded by `stow-build publish` so pre-release batches
+    /// can be verified against the shipped release on release day (stow#282).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustc_full_version: Option<String>,
+    /// Whether this build ran against a pre-release toolchain from
+    /// `dev-static.rust-lang.org` rather than a shipped `static.rust-lang.org`
+    /// release (stow#282). Provisional records never enter a live
+    /// `index.<target>.<rustc>` slice until promoted against a matching
+    /// shipped `rustc_full_version`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
 }
 
 /// A completed proc-macro unit whose binary cannot leave its source tree.
@@ -531,5 +544,27 @@ mod tests {
         assert!(is_records_tag("records-anything"));
         assert!(!is_records_tag("index.x86_64-unknown-linux-gnu.1.91.1"));
         assert!(!is_records_tag("serde.1.0.0.bundle"));
+    }
+
+    #[test]
+    fn build_records_round_trips_provisional_and_rustc_full_version() {
+        let live = BuildRecords::default();
+        let live_json = serde_json::to_string(&live).expect("serialize live");
+        assert!(!live_json.contains("provisional"), "{live_json}");
+        assert!(!live_json.contains("rustc_full_version"), "{live_json}");
+
+        let provisional = BuildRecords {
+            artifacts: Vec::new(),
+            local_programs: Vec::new(),
+            rustc_full_version: Some("rustc 1.99.0 (a1b2c3d4e 2026-08-17)".to_owned()),
+            provisional: true,
+        };
+        let encoded = serde_json::to_string(&provisional).expect("serialize provisional");
+        let decoded: BuildRecords = serde_json::from_str(&encoded).expect("decode provisional");
+        assert!(decoded.provisional);
+        assert_eq!(
+            decoded.rustc_full_version.as_deref(),
+            Some("rustc 1.99.0 (a1b2c3d4e 2026-08-17)")
+        );
     }
 }

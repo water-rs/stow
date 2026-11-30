@@ -1860,6 +1860,8 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
             stow_types::records::BuildRecords::default()
         };
         records.local_programs = output.programs.completed;
+        records.rustc_full_version = Some(output.rustc_full_version);
+        records.provisional = crate::task::provisional_build_from_env()?;
         async_fs::write(&layout.records_path, serde_json::to_vec(&records)?).await?;
     }
     push_records(

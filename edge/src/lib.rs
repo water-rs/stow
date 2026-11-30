@@ -37,6 +37,8 @@ mod no_store;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod periodic;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod records_verify;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod registry_auth;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod rust_channel;

@@ -5388,6 +5388,12 @@ pub struct BuildEnrichment {
     /// early return — so a denied unit waits out the commit once, never
     /// the task's whole lifetime (stow#788).
     pub(crate) policy_ready: Option<crate::facade::ServeMapWaiters>,
+    /// The full analysis cell's completion guard: dropped right after
+    /// `cell.set(...)` lands `unit_nodes` and `prefetch_candidates` — or on
+    /// early return — so a cold-build unit whose exact `c_metadata` misses a
+    /// slice that carries candidate rows for its `(crate, version)` waits out
+    /// the graph once instead of falling back to local compilation.
+    pub(crate) analysis_ready: Option<crate::facade::ServeMapWaiters>,
     /// Held until the session's first compile-unit frame says
     /// cargo's resolution is over: only then may this task's own
     /// `--unit-graph` cargo take the package-cache lock — before that
@@ -5643,6 +5649,7 @@ async fn run_build_enrichment(mut work: BuildEnrichment) -> stow_types::error::R
             "the analysis cell is written once per build; a deferred build's enrichment is its \
              only writer",
         );
+    drop(work.analysis_ready.take());
     // The prefetch is the last step and best-effort: the artifacts it
     // warms are what the plan path serves, and a unit reached before its
     // artifact lands still fetches on demand.
@@ -6702,6 +6709,8 @@ mod tests {
                         .expect("target"),
                     rustc_version: stow_types::identity::WireRustcVersion::parse("1.91.1")
                         .expect("rustc"),
+                    rustc_full_version: None,
+                    provisional: false,
                     generated_at: "2026-10-19T00:00:00Z".to_owned(),
                     generation: 1,
                     row_count: rows.len() as u64,
@@ -7225,17 +7234,22 @@ mod tests {
             .expect("first sync");
         assert_eq!(m1.root(), mirror_dir.as_path());
         assert!(mirror_dir.join("extra.txt").exists());
-        let backdate = filetime::FileTime::from_unix_time(1_700_000_000, 0);
-        filetime::set_file_mtime(mirror_dir.join("Cargo.lock"), backdate).expect("backdate lock");
+        let backdate = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::set_times(
+            mirror_dir.join("Cargo.lock"),
+            std::fs::FileTimes::new().set_modified(backdate),
+        )
+        .expect("backdate lock");
 
         std::fs::remove_file(ws.path().join("extra.txt")).expect("remove extra");
         super::sync_persistent_workspace_mirror(&facts, ws.path(), &mirror_dir, lock_v1)
             .await
             .expect("second sync with unchanged lock");
         assert!(!mirror_dir.join("extra.txt").exists());
-        let kept = filetime::FileTime::from_last_modification_time(
-            &std::fs::metadata(mirror_dir.join("Cargo.lock")).expect("lock metadata"),
-        );
+        let kept = std::fs::metadata(mirror_dir.join("Cargo.lock"))
+            .expect("lock metadata")
+            .modified()
+            .expect("lock mtime");
         assert_eq!(kept, backdate, "unchanged Cargo.lock must not bump mtime");
 
         super::sync_persistent_workspace_mirror(&facts, ws.path(), &mirror_dir, "version = 3\n")

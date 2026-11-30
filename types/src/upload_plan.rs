@@ -68,12 +68,8 @@ pub struct PlannedArtifact {
     pub unit_shape: crate::public_cache::UnitShape,
     /// Both Cargo invocations produced this same verified compiler artifact.
     pub shared_invocations: bool,
-    /// Optional native (C/C++) artifacts captured from the build script.
+    /// Optional build-script directives recorded for semantic superset checks.
     pub native: Option<NativeArtifacts>,
-    /// The packed `OUT_DIR` tree for `native`, pushed as an extra OCI layer
-    /// after `outputs`.
-    #[serde(default)]
-    pub native_archive: Option<PlannedArtifactOutput>,
 }
 
 impl PlannedArtifact {

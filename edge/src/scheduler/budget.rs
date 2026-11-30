@@ -168,7 +168,16 @@ pub async fn run(
     let shape = FixtureShape { queue_rows };
     // Every run starts from the canonical graph: reseeding restores
     // what earlier runs, passes and the callback lane moved.
-    fixture::seed(db, graph, shape, &settings, super::object::now_ms()).await?;
+    let seed_now = super::object::now_ms();
+    fixture::seed(db, graph, shape, &settings, seed_now).await?;
+    // Mark the post-seed CI reconcile current so steady-state `"alarm pass"`
+    // measures pure dispatch without probing the 30 synthetic fixture runs;
+    // lost-delivery reconciliation is measured by its own dedicated drive.
+    let _ = graph.take_reconcile();
+    graph
+        .loaded()
+        .expect("probe graph loaded")
+        .with(|graph| graph.reconcile_failed(seed_now));
     let ctx = drives::DriveContext::worker(env, graph.clone(), alarm);
     // Seed the cached installation token once, outside any measured
     // window: the probe dispatches to the local-CI endpoint, so no real

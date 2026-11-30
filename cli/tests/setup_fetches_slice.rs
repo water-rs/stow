@@ -552,6 +552,8 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
             format_version: ARTIFACT_INDEX_FORMAT_VERSION,
             target: TargetTriple::parse(&unit.target).expect("target"),
             rustc_version: WireRustcVersion::parse(&unit.rustc_version).expect("rustc version"),
+            rustc_full_version: None,
+            provisional: false,
             generated_at: "2026-10-28T00:00:00Z".to_owned(),
             generation: 1,
             row_count: 1,
@@ -842,6 +844,8 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
                 target: TargetTriple::parse(&oc_unit.target).expect("target"),
                 rustc_version: WireRustcVersion::parse(&oc_unit.rustc_version)
                     .expect("rustc version"),
+                rustc_full_version: None,
+                provisional: false,
                 generated_at: "2026-10-28T00:00:00Z".to_owned(),
                 generation: 2,
                 row_count: 1,
@@ -972,6 +976,10 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
         let s_check_out = s_check
             .env("STOW_VERIFY_MODE", "mock-key")
             .env("STOW_MOCK_PUBLIC_KEY_PATH", &public_key_path)
+            // The resident daemon already holds `stack`'s slice in memory
+            // from `first_check` above; force it past its in-memory TTL so it
+            // reloads the refreshed `s_stack` slice.
+            .env("STOW_INDEX_REFRESH_SECS", "0")
             .output()
             .expect("superset check");
         assert!(
@@ -1013,6 +1021,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
         &[
             ("STOW_VERIFY_MODE", Path::new("mock-key")),
             ("STOW_MOCK_PUBLIC_KEY_PATH", public_key_path.as_path()),
+            ("STOW_INDEX_REFRESH_SECS", Path::new("0")),
         ],
     );
     let stderr = String::from_utf8_lossy(&build.stderr);
@@ -1074,6 +1083,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
         &[
             ("STOW_VERIFY_MODE", Path::new("mock-key")),
             ("STOW_MOCK_PUBLIC_KEY_PATH", public_key_path.as_path()),
+            ("STOW_INDEX_REFRESH_SECS", Path::new("0")),
         ],
     );
     assert!(

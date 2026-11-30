@@ -32,11 +32,11 @@ humantime = "2"
 serde_html_form = "0.4"
 semver.workspace = true
 blake3.workspace = true
-askama = "0.14"
+askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
 time = { version = "0.3", features = ["formatting", "parsing", "serde-well-known"] }
-toml = "1"
+toml.workspace = true
 url = "2"
-oci-client = { version = "0.16.1", default-features = false }
+oci-client = { version = "0.18.0", default-features = false }
 futures-util = "0.3"
 tempfile.workspace = true
 tokio = { version = "1", features = ["fs", "io-util", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
@@ -73,6 +73,10 @@ axum = "0.8"
 # The workflow-entrypoint harness parses the real Actions YAML (stow#593);
 # serde_yml is the maintained serde_yaml successor (serde_yaml is archived).
 serde_yml = "0.0.12"
+# Sigstore Fulcio/Rekor test fixtures for reconciliation verification tests (stow#526).
+base64 = "0.23"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls-pki-types = "1"
 
 [lints]
 workspace = true

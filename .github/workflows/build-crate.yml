@@ -43,10 +43,6 @@ run-name: ${{ format('{0}-{1}', fromJSON(inputs.task).rustc_version, fromJSON(in
 #             and `stow-build repack` refuses to sign under any other
 #             identity (`KeylessSigner`, checked before a signature is
 #             pushed).
-#   resign  — called by `resign.yml`, the one-time re-sign of a rustc's
-#             repository from the branch identity to this workflow's
-#             release-tag identity (`stow-build resign`, stow#1515). It
-#             compiles nothing and runs here for the reason `repack` does.
 #
 # Completion reaches the scheduler through GitHub itself: `run-name`
 # above stamps `<rustc>-<task_id>`, so the `workflow_run` `completed`
@@ -65,6 +61,16 @@ on:
         description: JSON-encoded BuildTaskPayload
         required: true
         type: string
+      dist_server:
+        description: Optional pre-release dist server (https://dev-static.rust-lang.org)
+        required: false
+        type: string
+        default: ''
+      expected_rustc_full_version:
+        description: Optional pinned full `rustc --version` string (including commit hash)
+        required: false
+        type: string
+        default: ''
   workflow_call:
     inputs:
       # The build jobs' `name:` reads `inputs.task` even when they are
@@ -74,6 +80,16 @@ on:
         required: false
         type: string
         default: '{}'
+      dist_server:
+        description: Optional pre-release dist server (https://dev-static.rust-lang.org)
+        required: false
+        type: string
+        default: ''
+      expected_rustc_full_version:
+        description: Optional pinned full `rustc --version` string (including commit hash)
+        required: false
+        type: string
+        default: ''
       repack_rustc:
         description: Rustc whose published nodes are repacked into the single-pack layout
         required: false
@@ -81,16 +97,6 @@ on:
         default: ''
       repack_concurrency:
         description: Tasks a repack run repacks at once
-        required: false
-        type: string
-        default: '4'
-      resign_rustc:
-        description: Rustc whose repository is re-signed under the release-tag identity
-        required: false
-        type: string
-        default: ''
-      resign_concurrency:
-        description: Tasks a re-sign run re-signs at once
         required: false
         type: string
         default: '4'
@@ -102,7 +108,7 @@ permissions: {}
 # of one rustc behind the one in flight: the same group on both levels
 # would block the call on its caller.
 concurrency:
-  group: ${{ inputs.repack_rustc != '' && format('repack-call-{0}', inputs.repack_rustc) || inputs.resign_rustc != '' && format('resign-call-{0}', inputs.resign_rustc) || format('build-crate-{0}', fromJSON(inputs.task).task_id) }}
+  group: ${{ inputs.repack_rustc != '' && format('repack-call-{0}', inputs.repack_rustc) || format('build-crate-{0}', fromJSON(inputs.task).task_id) }}
   cancel-in-progress: false
 
 env:
@@ -116,7 +122,7 @@ env:
 # `env`, so the map is inline in both jobs.
 jobs:
   build:
-    if: inputs.repack_rustc == '' && inputs.resign_rustc == ''
+    if: inputs.repack_rustc == ''
     name: build ${{ fromJSON(inputs.task).crate_name }} ${{ fromJSON(inputs.task).version }} (${{ fromJSON(inputs.task).target }})
     outputs:
       records-exist: ${{ steps.records-exist.outputs.found }}
@@ -136,6 +142,8 @@ jobs:
         with:
           task: ${{ inputs.task }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          dist-server: ${{ inputs.dist_server }}
+          expected-rustc-full-version: ${{ inputs.expected_rustc_full_version }}
       # stow#877: a duplicate dispatch — two submitters naming the same
       # task, or the concurrency group re-running a queued run — must not
       # compile twice. `records-exist` reads the task's
@@ -175,15 +183,6 @@ jobs:
           path: ${{ runner.temp }}/stow-build-output/failure-candidate.json
           if-no-files-found: warn
           retention-days: 1
-      # The sandboxed phases' network audit log — uploaded even when the build
-      # fails, since the attempts themselves are the evidence.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
-        with:
-          name: build-network-audit
-          path: ${{ runner.temp }}/stow-build-output/network-audit.jsonl
-          if-no-files-found: warn
-          retention-days: 1
       # The host-loaded ELFs this leg produced are what stow#336 gates —
       # print the highest GLIBC_x.y any of them needs so a real run shows
       # the 2.28 baseline held. The publish stage hard-fails on anything
@@ -215,7 +214,7 @@ jobs:
     needs: build
     # A build that failed for any other reason has nothing to replay, and a
     # job that could only fail would hold a runner and keep the run open.
-    if: always() && inputs.repack_rustc == '' && inputs.resign_rustc == '' && needs.build.result == 'failure' && needs.build.outputs.failure-candidate != ''
+    if: always() && inputs.repack_rustc == '' && needs.build.result == 'failure' && needs.build.outputs.failure-candidate != ''
     runs-on: ${{ fromJSON('{"aarch64-apple-darwin":"macos-26","aarch64-apple-ios":"macos-26","aarch64-apple-ios-sim":"macos-26","aarch64-linux-android":"ubuntu-26.04","x86_64-unknown-linux-gnu":"ubuntu-26.04","aarch64-unknown-linux-gnu":"ubuntu-26.04","x86_64-pc-windows-msvc":"windows-latest","aarch64-pc-windows-msvc":"windows-latest","wasm32-unknown-unknown":"ubuntu-26.04"}')[fromJSON(inputs.task).target] }}
     permissions:
       contents: read
@@ -233,6 +232,8 @@ jobs:
         with:
           task: ${{ inputs.task }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          dist-server: ${{ inputs.dist_server }}
+          expected-rustc-full-version: ${{ inputs.expected_rustc_full_version }}
       - name: Replay without cached artifacts
         shell: bash
         run: |
@@ -252,7 +253,7 @@ jobs:
   publish:
     name: publish
     needs: build
-    if: always() && inputs.repack_rustc == '' && inputs.resign_rustc == '' && needs.build.result == 'success'
+    if: always() && inputs.repack_rustc == '' && needs.build.result == 'success'
     runs-on: ${{ fromJSON('{"aarch64-apple-darwin":"macos-26","aarch64-apple-ios":"macos-26","aarch64-apple-ios-sim":"macos-26","aarch64-linux-android":"ubuntu-26.04","x86_64-unknown-linux-gnu":"ubuntu-26.04","aarch64-unknown-linux-gnu":"ubuntu-26.04","x86_64-pc-windows-msvc":"windows-latest","aarch64-pc-windows-msvc":"windows-latest","wasm32-unknown-unknown":"ubuntu-26.04"}')[fromJSON(inputs.task).target] }}
     permissions:
       contents: read
@@ -272,6 +273,23 @@ jobs:
         with:
           binaries: stow-build
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      # Resolve whether the task's rustc comes from static.rust-lang.org or
+      # dev-static.rust-lang.org before installing it so publish validates
+      # against the exact same compiler commit and stamps `provisional`
+      # honestly (stow#282).
+      - name: Resolve toolchain dist server and provisional state
+        shell: bash
+        env:
+          TASK_RUSTC: ${{ fromJSON(inputs.task).rustc_version }}
+          INPUT_DIST_SERVER: ${{ inputs.dist_server }}
+          INPUT_EXPECTED_RUSTC_FULL: ${{ inputs.expected_rustc_full_version }}
+        run: |
+          set -euo pipefail
+          py="$(command -v python3 || command -v python)"
+          "$py" .github/actions/build-environment/resolve-toolchain-source.py \
+            --rustc-version "$TASK_RUSTC" \
+            --dist-server "$INPUT_DIST_SERVER" \
+            --expected-rustc-full-version "$INPUT_EXPECTED_RUSTC_FULL"
       # The publish stage re-resolves the task's closure under the pinned
       # toolchain (ci/src/closure.rs) and refuses a rustc that is not the pin.
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
@@ -315,35 +333,3 @@ jobs:
           REPACK_RUSTC: ${{ inputs.repack_rustc }}
           REPACK_CONCURRENCY: ${{ inputs.repack_concurrency }}
         run: stow-build repack --rustc-version "$REPACK_RUSTC" --concurrency "$REPACK_CONCURRENCY"
-
-  # The one-time re-sign of a rustc's repository under the release-tag
-  # identity, called by `resign.yml` (stow#1515). It runs here for the same
-  # reason `repack` does: the identity clients trust is this file at a
-  # release tag. The tool is removed once the operator's run has finished.
-  resign:
-    name: resign ${{ inputs.resign_rustc }}
-    if: inputs.resign_rustc != ''
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-    # A run is idempotent and resumes where the last stopped, so the
-    # job's bound is GitHub's own job limit rather than an estimate of
-    # the registry's size.
-    timeout-minutes: 350
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/stow-toolchain
-        with:
-          binaries: stow-build
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Re-sign the published records and nodes
-        env:
-          GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RESIGN_RUSTC: ${{ inputs.resign_rustc }}
-          RESIGN_CONCURRENCY: ${{ inputs.resign_concurrency }}
-        run: stow-build resign --rustc-version "$RESIGN_RUSTC" --concurrency "$RESIGN_CONCURRENCY"
