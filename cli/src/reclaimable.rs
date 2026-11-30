@@ -210,8 +210,12 @@ mod platform {
             return Err(error);
         }
         // SAFETY: `statfs` succeeded and filled the struct.
-        let filesystem = unsafe { stat.assume_init() }.f_type;
-        Ok(filesystem == libc::BTRFS_SUPER_MAGIC || filesystem == libc::XFS_SUPER_MAGIC)
+        // `f_type` is `c_long` on glibc and `c_ulong` on musl.
+        #[allow(clippy::cast_possible_wrap, clippy::unnecessary_cast)]
+        let filesystem = unsafe { stat.assume_init() }.f_type as libc::c_long;
+        #[allow(clippy::unnecessary_cast)]
+        Ok(filesystem == libc::BTRFS_SUPER_MAGIC as libc::c_long
+            || filesystem == libc::XFS_SUPER_MAGIC as libc::c_long)
     }
 
     pub(super) fn file_shared_bytes(path: &Path, len: u64) -> io::Result<u64> {

@@ -452,7 +452,9 @@ mod linux {
             return None;
         }
         // SAFETY: `statfs` succeeded and initialized the struct.
-        Some(unsafe { stat.assume_init() }.f_type)
+        // `f_type` is `c_long` on glibc and `c_ulong` on musl.
+        #[allow(clippy::cast_possible_wrap, clippy::unnecessary_cast)]
+        Some(unsafe { stat.assume_init() }.f_type as libc::c_long)
     }
 
     fn lazy_unmount(mountpoint: &Path) -> io::Result<()> {
