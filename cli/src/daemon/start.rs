@@ -321,10 +321,15 @@ pub fn stop_if_running(exe: &Path, settings: Settings) -> Result<bool> {
     let endpoint = run_dir.endpoint();
     let lock_path = run_dir.daemon_lock();
     let mut waited_for_retire = false;
+    // The daemon's own retirement drain can wait up to `drain + answer` before
+    // `accept_loop` returns, and then checkpoints SQLite and unmounts FUSE
+    // before dropping `daemon.lock`; carry one extra `answer` of teardown
+    // headroom so a cut build never causes a false lock-release timeout.
+    let release_bound = settings.drain + settings.answer * 2;
     loop {
         match try_connect(&endpoint, settings.answer)? {
             Attempt::Down => {
-                return wait_for_daemon_lock_release(&lock_path, settings.drain + settings.answer)
+                return wait_for_daemon_lock_release(&lock_path, release_bound)
                     .map(|()| waited_for_retire);
             }
             Attempt::Connected(stream) => {
@@ -340,7 +345,7 @@ pub fn stop_if_running(exe: &Path, settings: Settings) -> Result<bool> {
                 };
                 match outcome? {
                     StopOutcome::Draining => {
-                        wait_for_daemon_lock_release(&lock_path, settings.drain + settings.answer)?;
+                        wait_for_daemon_lock_release(&lock_path, release_bound)?;
                         return Ok(true);
                     }
                     StopOutcome::Retiring { until } => {
