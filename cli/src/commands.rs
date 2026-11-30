@@ -396,7 +396,10 @@ fn render_setup_complete(outcome: &SetupOutcome, palette: Palette) -> String {
                 let note = if *activated {
                     String::new()
                 } else {
-                    format!(" {}", palette.dim("(unit written; no systemd user bus)"))
+                    format!(
+                        " {}",
+                        palette.dim("(unit written; not activated in systemd --user)")
+                    )
                 };
                 push_kv(
                     &mut out,

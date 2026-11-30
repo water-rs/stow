@@ -283,7 +283,7 @@ class Lab:
         setup_daemon = self.fresh("setup-daemon")
         try:
             subprocess.run(
-                [self.stow, "setup", "--no-install-skill", "--yes"],
+                [self.stow, "setup", "--no-install-skill", "--no-schedule", "--yes"],
                 cwd=self.project,
                 env=dict(
                     self.base,

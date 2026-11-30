@@ -55,6 +55,13 @@ pub fn render(runtime_executable: &Path) -> Result<String> {
 /// The `launchctl` operations `stow setup` needs, so a test can stand in
 /// for launchd.
 pub trait Launchctl {
+    /// Whether `launchd` in `gui/<uid>` should manage plists written into
+    /// `agents_dir`. Returns `false` when `HOME` is redirected away from the
+    /// user's login home so isolated runs never overwrite or boot out the
+    /// host user's live `LaunchAgents`.
+    fn manages_agents_dir(&self, _agents_dir: &Path, _uid: u32) -> bool {
+        true
+    }
     /// Whether the agent is loaded in the user's GUI domain.
     fn is_loaded(&self, uid: u32) -> Result<bool>;
     /// `launchctl bootstrap gui/<uid> <plist>`.
@@ -68,6 +75,7 @@ pub trait Launchctl {
 pub struct SystemLaunchctl {
     program: OsString,
     label: String,
+    overridden: bool,
 }
 
 impl SystemLaunchctl {
@@ -82,9 +90,10 @@ impl SystemLaunchctl {
     /// `label`.
     #[must_use]
     pub fn for_label(label: impl Into<String>) -> Self {
+        let override_bin = std::env::var_os(STOW_LAUNCHCTL_ENV);
         Self {
-            program: std::env::var_os(STOW_LAUNCHCTL_ENV)
-                .unwrap_or_else(|| OsString::from("launchctl")),
+            overridden: override_bin.is_some(),
+            program: override_bin.unwrap_or_else(|| OsString::from("launchctl")),
             label: label.into(),
         }
     }
@@ -119,7 +128,90 @@ fn domain(uid: u32) -> OsString {
     OsString::from(format!("gui/{uid}"))
 }
 
+fn passwd_home_dir(uid: u32) -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    // 4 KiB covers macOS passwd entries; retry with a larger buffer on ERANGE.
+    let mut buf = vec![0u8; 4096];
+    let mut result = std::ptr::null_mut();
+    loop {
+        // SAFETY: `pwd`, `buf`, and `result` are valid pointers for `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &raw mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 65_536 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: `result` is non-null and points to initialized `pwd`.
+        let dir_ptr = unsafe { (*result).pw_dir };
+        if dir_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `pw_dir` is a NUL-terminated C string inside `buf`.
+        let bytes = unsafe { CStr::from_ptr(dir_ptr) }.to_bytes();
+        return Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut tail = Vec::new();
+    let mut current = path;
+    while let Some(name) = current.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+        if let Ok(mut canonical) = std::fs::canonicalize(current) {
+            for component in tail.into_iter().rev() {
+                canonical.push(component);
+            }
+            return canonical;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn agents_dir_matches_home(agents_dir: &Path, real_home: &Path) -> bool {
+    let expected = real_home.join("Library").join("LaunchAgents");
+    agents_dir == expected || normalize_path(agents_dir) == normalize_path(&expected)
+}
+
 impl Launchctl for SystemLaunchctl {
+    fn manages_agents_dir(&self, agents_dir: &Path, uid: u32) -> bool {
+        if self.overridden {
+            return true;
+        }
+        let Some(real_home) = passwd_home_dir(uid) else {
+            return true;
+        };
+        let managed = agents_dir_matches_home(agents_dir, &real_home);
+        if !managed {
+            tracing::debug!(
+                agents_dir = %agents_dir.display(),
+                real_home = %real_home.display(),
+                label = %self.label,
+                "LaunchAgents directory is outside the login home; skipping launchctl"
+            );
+        }
+        managed
+    }
+
     fn is_loaded(&self, uid: u32) -> Result<bool> {
         // `print` of an unknown service exits non-zero; that is the
         // answer, not a failure of the command.
@@ -184,6 +276,12 @@ pub fn install(
             .wrap_err_with(|| format!("create {}", agents_dir.display()))?;
         std::fs::write(&plist, &content).wrap_err_with(|| format!("write {}", plist.display()))?;
     }
+    if !launchctl.manages_agents_dir(agents_dir, uid) {
+        return Ok(Installed {
+            plist,
+            loaded: false,
+        });
+    }
     let loaded = launchctl.is_loaded(uid)?;
     if loaded && changed {
         launchctl.bootout(uid)?;
@@ -207,12 +305,13 @@ pub fn install(
 /// Removing an existing plist fails or `launchctl bootout` fails.
 pub fn uninstall(agents_dir: &Path, uid: u32, launchctl: &impl Launchctl) -> Result<bool> {
     let plist = agents_dir.join(format!("{LABEL}.plist"));
-    let mut removed = if launchctl.is_loaded(uid)? {
-        launchctl.bootout(uid)?;
-        true
-    } else {
-        false
-    };
+    let mut removed =
+        if launchctl.manages_agents_dir(agents_dir, uid) && launchctl.is_loaded(uid)? {
+            launchctl.bootout(uid)?;
+            true
+        } else {
+            false
+        };
     match std::fs::remove_file(&plist) {
         Ok(()) => removed = true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -234,11 +333,16 @@ mod tests {
 
     #[derive(Default)]
     struct Recorder {
+        unmanaged: bool,
         loaded: bool,
         calls: RefCell<Vec<String>>,
     }
 
     impl Launchctl for Recorder {
+        fn manages_agents_dir(&self, _agents_dir: &Path, _uid: u32) -> bool {
+            !self.unmanaged
+        }
+
         fn is_loaded(&self, uid: u32) -> stow_types::error::Result<bool> {
             self.calls.borrow_mut().push(format!("print {uid}"));
             Ok(self.loaded)
@@ -335,5 +439,43 @@ mod tests {
             install(dir.path(), Path::new("stow"), 501, &Recorder::default()).is_err(),
             "launchd runs from `/`, so a relative path would name nothing"
         );
+    }
+
+    #[test]
+    fn isolated_agents_dir_writes_and_removes_plist_without_calling_launchctl() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agents = dir.path().join("Library/LaunchAgents");
+        let exe = PathBuf::from("/opt/stow/bin/stow-cli");
+        let launchctl = Recorder {
+            unmanaged: true,
+            loaded: true,
+            ..Recorder::default()
+        };
+
+        let installed = install(&agents, &exe, 501, &launchctl).expect("install");
+        assert!(!installed.loaded);
+        assert!(installed.plist.is_file());
+        assert!(launchctl.calls.borrow().is_empty());
+
+        assert!(super::uninstall(&agents, 501, &launchctl).expect("uninstall"));
+        assert!(!installed.plist.exists());
+        assert!(launchctl.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn agents_dir_matching_distinguishes_login_home_from_isolated_home() {
+        let real_home = tempfile::tempdir().expect("real home");
+        let isolated = tempfile::tempdir().expect("isolated home");
+        let real_agents = real_home.path().join("Library/LaunchAgents");
+        let isolated_agents = isolated.path().join("Library/LaunchAgents");
+
+        assert!(super::agents_dir_matches_home(
+            &real_agents,
+            real_home.path()
+        ));
+        assert!(!super::agents_dir_matches_home(
+            &isolated_agents,
+            real_home.path()
+        ));
     }
 }

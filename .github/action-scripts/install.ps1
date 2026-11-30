@@ -60,5 +60,5 @@ if ($LASTEXITCODE -ne 0) { throw 'stow setup --github-env failed' }
 # The linker selection cannot ride in the job environment; setup
 # writes it into the runner's global cargo config while leaving
 # Cargo's standard `target/` layout untouched.
-& (Join-Path $dest 'stow.exe') setup --no-build-dir --no-install-skill
+& (Join-Path $dest 'stow.exe') setup --no-build-dir --no-install-skill --no-schedule
 if ($LASTEXITCODE -ne 0) { throw 'stow setup failed' }
