@@ -36,13 +36,78 @@ function isRegularFile(filePath) {
   }
 }
 
-function computeRustcHash() {
+function resolveExecutableOnPath(command, env) {
+  if (!command) return null;
+  if (command.includes("/") || command.includes("\\") || path.isAbsolute(command)) {
+    return isRegularFile(command) ? path.resolve(command) : null;
+  }
+  const pathEnv = env.PATH ?? env.Path ?? "";
+  const dirs = pathEnv.split(path.delimiter).filter((dir) => dir !== "");
+  const isWin = process.platform === "win32";
+  const exts = isWin
+    ? (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+        .split(";")
+        .filter((ext) => ext !== "")
+    : [""];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, `${command}${ext}`);
+      if (isRegularFile(candidate)) {
+        return path.resolve(candidate);
+      }
+    }
+  }
+  return null;
+}
+
+function resolveHostCcIdentity(env = process.env) {
+  const configured = (env.CC ?? "").trim();
+  const driver = configured !== "" ? configured : process.platform === "win32" ? "" : "cc";
+  if (driver === "") {
+    return "";
+  }
+  // `CC` may carry trailing flags (e.g. "ccache gcc" or "gcc -m64"); split out
+  // the executable token while keeping the raw setting in the hash.
+  const firstToken = driver.split(/\s+/)[0];
+  const resolved = resolveExecutableOnPath(firstToken, env);
+  let realPath = resolved ?? firstToken;
+  if (resolved !== null) {
+    try {
+      realPath = realpathSync(resolved);
+    } catch {
+      realPath = resolved;
+    }
+  }
+  let version = "";
+  try {
+    version = execFileSync(resolved ?? firstToken, ["--version"], {
+      encoding: "utf8",
+      env,
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .replace(/\r\n/g, "\n")
+      .trim();
+  } catch {
+    version = "";
+  }
+  return `cc-raw\0${driver}\0cc-real\0${realPath}\0cc-ver\0${version}`;
+}
+
+export function computeToolchainHash(env = process.env) {
   try {
     const out = execFileSync("rustc", ["-vV"], {
       encoding: "utf8",
+      env,
       stdio: ["ignore", "pipe", "ignore"],
     }).replace(/\r\n/g, "\n");
-    return createHash("sha256").update(out).digest("hex").slice(0, 16);
+    const hash = createHash("sha256");
+    hash.update(out);
+    const hostCc = resolveHostCcIdentity(env);
+    if (hostCc !== "") {
+      hash.update("\0");
+      hash.update(hostCc);
+    }
+    return hash.digest("hex").slice(0, 16);
   } catch {
     return "no-rustc";
   }
@@ -550,7 +615,7 @@ function main() {
   const cargoHome = resolveCargoHome(homeDir);
   const runnerOs = sanitizeSegment(process.env.RUNNER_OS ?? process.platform);
   const runnerArch = sanitizeSegment(process.env.RUNNER_ARCH ?? process.arch);
-  const rustcHash = computeRustcHash();
+  const toolchainHash = computeToolchainHash();
   const sharedKey = (process.env.STOW_SHARED_KEY ?? "").trim();
   const extraKey = (process.env.STOW_EXTRA_KEY ?? "").trim();
   const jobScope = sanitizeSegment(
@@ -567,20 +632,17 @@ function main() {
   ].join("\n");
   const localCratesIoPath = path.join(stowCacheDir, "local-crates-io");
 
-  const localPrefix = `stow-v1-local-${runnerOs}-${runnerArch}-${rustcHash}`;
+  const localPrefix = `stow-v1-local-${runnerOs}-${runnerArch}-${toolchainHash}`;
   const localScopedPrefix = `${localPrefix}-${scopeSlug}-`;
-  const localCratesIoPrefix = `stow-v1-local-crates-io-${runnerOs}-${runnerArch}-${rustcHash}`;
+  const localCratesIoPrefix = `stow-v1-local-crates-io-${runnerOs}-${runnerArch}-${toolchainHash}`;
   const localCratesIoScopedPrefix = `${localCratesIoPrefix}-${scopeSlug}-`;
 
   writeOutput("local-paths", localPaths);
   writeOutput("local-crates-io-path", localCratesIoPath);
   writeOutput("local-key", `${localScopedPrefix}${lockHash}`);
-  writeOutput("local-restore-keys", `${localScopedPrefix}\n${localPrefix}-`);
+  writeOutput("local-restore-keys", localScopedPrefix);
   writeOutput("local-crates-io-key", `${localCratesIoScopedPrefix}${lockHash}`);
-  writeOutput(
-    "local-crates-io-restore-keys",
-    `${localCratesIoScopedPrefix}\n${localCratesIoPrefix}-`,
-  );
+  writeOutput("local-crates-io-restore-keys", localCratesIoScopedPrefix);
 }
 
 function isEntrypoint() {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -14,6 +15,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   computeLockHash,
+  computeToolchainHash,
   extractProfileSections,
   stripTomlCommentsAndBlanks,
 } from "./cache-keys.mjs";
@@ -516,6 +518,100 @@ opt-level = 1
         });
         assert.equal(computeLockHash(".", dirLf), computeLockHash(".", dirCrlf));
       });
+    });
+  });
+});
+
+describe("restore-keys scoping and host C toolchain identity (#1771, #1768)", () => {
+  it("keeps local-restore-keys and local-crates-io-restore-keys inside the job/shared-key scope", () => {
+    withTempDir((dir) => {
+      writeFiles(dir, { "Cargo.lock": SAMPLE_LOCK });
+      const nixScope = runScript(dir, {
+        GITHUB_JOB: "reachability",
+        STOW_SHARED_KEY: "reachability-linux",
+        STOW_EXTRA_KEY: "",
+      });
+      const cliScope = runScript(dir, {
+        GITHUB_JOB: "cli",
+        STOW_SHARED_KEY: "cli-linux",
+        STOW_EXTRA_KEY: "",
+      });
+      const extraScope = runScript(dir, {
+        GITHUB_JOB: "cli",
+        STOW_SHARED_KEY: "cli-linux",
+        STOW_EXTRA_KEY: "v2",
+      });
+
+      for (const out of [nixScope, cliScope, extraScope]) {
+        assert.equal(
+          out["local-restore-keys"].split("\n").length,
+          1,
+          "local-restore-keys must not emit an unscoped fallback line",
+        );
+        assert.equal(
+          out["local-crates-io-restore-keys"].split("\n").length,
+          1,
+          "local-crates-io-restore-keys must not emit an unscoped fallback line",
+        );
+        assert.ok(out["local-key"].startsWith(out["local-restore-keys"]));
+        assert.ok(
+          out["local-crates-io-key"].startsWith(
+            out["local-crates-io-restore-keys"],
+          ),
+        );
+      }
+
+      assert.notEqual(
+        nixScope["local-restore-keys"],
+        cliScope["local-restore-keys"],
+      );
+      assert.notEqual(
+        nixScope["local-crates-io-restore-keys"],
+        cliScope["local-crates-io-restore-keys"],
+      );
+      assert.notEqual(
+        cliScope["local-restore-keys"],
+        extraScope["local-restore-keys"],
+      );
+      assert.ok(nixScope["local-restore-keys"].endsWith("-reachability-linux-"));
+      assert.ok(cliScope["local-restore-keys"].endsWith("-cli-linux-"));
+      assert.ok(extraScope["local-restore-keys"].endsWith("-cli-linux-v2-"));
+    });
+  });
+
+  it("separates toolchain hashes when host CC realpath or version differs (e.g. Nix vs host libc)", () => {
+    if (process.platform === "win32") return;
+    withTempDir((dir) => {
+      writeFiles(dir, { "Cargo.lock": SAMPLE_LOCK });
+      const hostCc = path.join(dir, "usr-bin", "gcc");
+      const nixCc = path.join(dir, "nix-store-abc-gcc-wrapper", "bin", "gcc");
+      writeFiles(dir, {
+        "usr-bin/gcc": "#!/bin/sh\necho 'gcc (Ubuntu 13.2.0) 13.2.0'\n",
+        "nix-store-abc-gcc-wrapper/bin/gcc":
+          "#!/bin/sh\necho 'gcc (GCC) 13.2.0 nix-wrapper'\n",
+      });
+      chmodSync(hostCc, 0o755);
+      chmodSync(nixCc, 0o755);
+
+      const hostHash = computeToolchainHash({ ...process.env, CC: hostCc });
+      const nixHash = computeToolchainHash({ ...process.env, CC: nixCc });
+      assert.notEqual(hostHash, nixHash);
+
+      const hostOut = runScript(dir, { CC: hostCc });
+      const nixOut = runScript(dir, { CC: nixCc });
+      assert.notEqual(hostOut["local-key"], nixOut["local-key"]);
+      assert.notEqual(
+        hostOut["local-crates-io-key"],
+        nixOut["local-crates-io-key"],
+      );
+      assert.notEqual(
+        hostOut["local-restore-keys"],
+        nixOut["local-restore-keys"],
+      );
+      assert.notEqual(
+        hostOut["local-crates-io-restore-keys"],
+        nixOut["local-crates-io-restore-keys"],
+      );
     });
   });
 });
