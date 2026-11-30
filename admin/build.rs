@@ -1,6 +1,6 @@
 //! Selects `scripts/signing-ld.sh` as the `stow-admin` binary's linker
 //! when `STOW_LOCAL_SIGNING_IDENTITY` is set on a macOS build — see
-//! `docs/USAGE.md`, "Local code signing". Unset, or on any other target
+//! `docs/ADMIN.md`, "Local code signing". Unset, or on any other target
 //! OS, the script emits nothing but the rerun trigger, so the compile is
 //! byte-for-byte what it is without this file.
 

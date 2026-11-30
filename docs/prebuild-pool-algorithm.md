@@ -198,7 +198,7 @@ permanent admission into the pool.
 Instead, misses are turned into prioritized overlay candidates and ranked
 against the rest of the queue.
 
-> **Queue ranking reworked in [#879](https://github.com/water-rs/stow/issues/879), demand application in [#522](https://github.com/water-rs/stow/issues/522), admission floor in [#525](https://github.com/water-rs/stow/issues/525); overlay feed not implemented — it is [#523](https://github.com/water-rs/stow/issues/523).** A ready node's rank is its priority times the time it has waited since it was first requested; the priority is set by its entry point (CLI miss, stow.waterui.dev, preheat, inexact-hit report, or the operations caller's own value), a node reached from several entry points keeps the highest, and equal ranks fall back to first-requested FIFO. There are no lane bands and no expected-cost term. `POST /demand` folds demand batches into each node's `demand`, which does not enter the rank; a same-input replay returns its stored count and writes nothing, a changed input fails. The `min_dispatch_value` floor keeps nodes whose priority is below it queued — the human lane is exempt. Turning misses into the demand batches that feed it is the hourly feed, tracked separately in #523.
+> **Queue ranking reworked in [#879](https://github.com/water-rs/stow/issues/879), demand application in [#522](https://github.com/water-rs/stow/issues/522), admission floor in [#525](https://github.com/water-rs/stow/issues/525), hourly demand feed implemented via `demand-feed.yml` / `stow-admin scheduler demand-feed`.** A ready node's rank is its priority times the time it has waited since it was first requested; the priority is set by its entry point (CLI miss, stow.waterui.dev, preheat, inexact-hit report, or the operations caller's own value), a node reached from several entry points keeps the highest, and equal ranks fall back to first-requested FIFO. There are no lane bands and no expected-cost term. `POST /demand` folds demand batches into each node's `demand`, which does not enter the rank; a same-input replay returns its stored count and writes nothing, a changed input fails. The `min_dispatch_value` floor keeps nodes whose priority is below it queued — the human lane is exempt.
 
 ## Candidate Identity
 
@@ -248,7 +248,7 @@ The implementation may use one or more of these simultaneously.
 
 ## Recommended Scoring Signals
 
-> **Not implemented.** Dispatch already orders ready nodes by priority × time waited, with first-requested FIFO ties (#879), `POST /demand` folds demand batches into the graph, and the `min_dispatch_value` floor keeps under-floor nodes queued (#522, #525); nothing below scores or budgets candidates yet — the demand feed is tracked separately in #523.
+> **Not implemented.** Dispatch already orders ready nodes by priority × time waited, with first-requested FIFO ties (#879), the hourly `demand-feed.yml` job feeds `POST /demand` batches into the graph, and the `min_dispatch_value` floor keeps under-floor nodes queued (#522, #525); nothing below scores or budgets candidates yet.
 
 Candidate ranking should combine signals from several sources:
 
