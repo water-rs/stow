@@ -366,7 +366,10 @@ impl Graph {
                 .iter()
                 .map(|bits| size_of_val(bits.as_slice()))
                 .sum(),
-            ready: ready_bytes(&self.ready) + ready_bytes(&self.ready_macos),
+            ready: ready_bytes(&self.ready)
+                + ready_bytes(&self.ready_macos)
+                + set_bytes::<(i64, u32)>(self.deferred.len())
+                + set_bytes::<(i64, u32)>(self.deferred_macos.len()),
             pending_index: map_bytes::<i64, u32>(self.pending_ages.len())
                 + set_bytes::<u32>(self.human_pending.len())
                 + set_bytes::<u32>(self.inflight.len()),
@@ -403,7 +406,9 @@ impl Graph {
             edges: self.edges.len(),
             strings: self.intern.len(),
             text: self.intern.text_len(),
-            ready: self.ready_sets().map(BTreeSet::len).sum(),
+            ready: self.ready_sets().map(BTreeSet::len).sum::<usize>()
+                + self.deferred.len()
+                + self.deferred_macos.len(),
         }
     }
 
