@@ -150,28 +150,49 @@ fetch_deb() {
         "$mirror"/pool/*) ;;
         *) fail "$file resolves to $url — outside $mirror/pool" ;;
     esac
-    [ -n "$expected_sha" ] || fail "$file: apt --print-uris reported no SHA256"
     curl --fail --silent --show-error --location \
         --retry 8 --retry-all-errors --retry-delay 2 \
         --connect-timeout 20 --max-time 180 \
         -o "$out.tmp" "$url" \
         || fail "download $url failed"
-    local actual_sha
-    actual_sha="$(sha256sum "$out.tmp" | awk '{print $1}')"
-    [ "$actual_sha" = "$expected_sha" ] \
-        || fail "$file: index SHA256 $expected_sha != fetched bytes' sha256 $actual_sha"
+    if [ -n "$expected_sha" ]; then
+        local actual_sha
+        actual_sha="$(sha256sum "$out.tmp" | awk '{print $1}')"
+        [ "$actual_sha" = "$expected_sha" ] \
+            || fail "$file: index SHA256 $expected_sha != fetched bytes' sha256 $actual_sha"
+    fi
     mv "$out.tmp" "$out"
 }
 export -f fetch_deb fail
 export debs_dir mirror
 
-xargs -r -P 12 -d '\n' -I {} bash -c 'IFS=$'\''\t'\'' read -r f u s <<< "$1"; fetch_deb "$f" "$u" "$s"' _ {} < "$work/unique.uris"
+cat > "$work/fetch-one.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\t' read -r f u s <<< "$1"
+fetch_deb "$f" "$u" "$s"
+EOF
+chmod +x "$work/fetch-one.sh"
+xargs -r -P 12 -d '\n' -I {} "$work/fetch-one.sh" {} < "$work/unique.uris"
 
-for d in res-libs-amd64 res-libs-arm64 res-tc-x86_64 res-tc-aarch64; do
+verify_set() {
+    local dest="$1"; shift
+    mkdir -p "$dest/partial"
     while IFS=$'\t' read -r f _u _s; do
-        ln "$debs_dir/$f" "$work/$d/$f"
-    done < "$work/$d.uris"
-done
+        ln "$debs_dir/$f" "$dest/$f"
+    done < "$dest.uris"
+    # Every deb is already staged in $dest; apt verifies each file's size
+    # and hash locally against the keyring-verified Packages index.
+    apt_get -o "Dir::Cache::archives=$dest" install \
+        -y --download-only --no-install-recommends "$@"
+    rm -rf "$dest/partial" "$dest/lock"
+    : > "$apt_dir/state/status"
+}
+
+verify_set "$work/res-libs-amd64" "${libs[@]/%/:amd64}"
+verify_set "$work/res-libs-arm64" "${libs[@]/%/:arm64}"
+verify_set "$work/res-tc-x86_64" "${tc_x64[@]}"
+verify_set "$work/res-tc-aarch64" "${tc_a64[@]}"
 
 # Per-deb facts, keyed by basename — the name the lock records.
 declare -A sha_of url_of pkg_of arch_of list_of
