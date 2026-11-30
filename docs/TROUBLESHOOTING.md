@@ -11,6 +11,7 @@ config file. Stow reads the file from
 
 - macOS: `~/Library/Application Support/stow/config.toml`
 - Linux: `~/.config/stow/config.toml` or `$XDG_CONFIG_HOME/stow/config.toml`
+- Windows: `%APPDATA%\stow\config.toml`
 
 `~/.config` on macOS is **not** what stow reads. See [`CONFIG.md`](CONFIG.md).
 
@@ -21,19 +22,21 @@ cache is keyed on rustc version, and stow refuses to attempt cache hits
 for non-stable toolchains because they invalidate the cache key. Run
 your benchmark on `rustup run stable stow check ...`.
 
-## `workspace dev profile enables LTO`
+## `warning: stow public cache is disabled for this build because [profile.dev] sets ...`
 
 Every profile knob rustc sees (`opt-level`, `debug`, `debug-assertions`,
 `overflow-checks`, `panic`, `strip`) is part of the compile identity, so a
 workspace that tunes `[profile.dev]` or `[profile.dev.package."*"]` is
 served whenever the pool holds artifacts built under that profile — which
-is what project-source seeding produces for a project. The one setting no
-identity expresses is `lto`: cargo then compiles every dependency with
-`-C linker-plugin-lto`, so no unit can hit and stow runs plain cargo
-instead of paying analysis overhead for guaranteed misses. Named-package
-overrides (`[profile.dev.package.some-crate]`) never disqualify the
-workspace. Set `lto = false` (or `"off"`) in the dev profile to opt back
-in.
+is what project-source seeding produces for a project. Three dev-profile
+settings disqualify the public cache because no public identity expresses
+them: `lto` (anything other than `false` or `"off"`), `codegen-units` (any
+value), and `split-debuginfo` (anything other than Cargo's default for the
+target). When any of those is set, stow disables the **public** cache for
+that build while the **local** cache continues to serve its own entries.
+Named-package overrides (`[profile.dev.package.some-crate]`) never
+disqualify the workspace. Remove or reset those keys in `[profile.dev]` to
+opt back in to the public cache.
 
 ## `stow check` is slower than `cargo check`
 
@@ -41,8 +44,8 @@ On a populated cache, the inject path beats compilation; the worst
 realistic warm path is roughly equal to vanilla warm. If you see a
 slowdown:
 
-1. Check `stow status` — look at `rust-cache: hits=N misses=M
-   errors=E`. If hits is 0 and misses is high, the wrapper is finding no
+1. Check `stow status` — look at `rust-cache: N hits, M misses (X.X% hit
+   rate), E errors`. If hits is 0 and misses is high, the wrapper is finding no
    rows in the cached index slice. Causes:
    - The index has rows for your deps but your lockfile resolves to a
      different `dependency_c_metadata_json` than the cached build. The
@@ -121,10 +124,9 @@ mv private.pkcs8.pem private.pem
 
 ## Mock setup: `Address already in use (127.0.0.1:8787)`
 
-`skyzen dev` defaults Wrangler to port 8787. If you have another
-service there (a `may rest --port 8787` process is the most common one
-on this codebase), invoke wrangler manually with `--port 8788` and
-point your CLI's `STOW_EDGE_URL` at the alternate port. See
+`skyzen dev` defaults Wrangler to port 8787. If another local service is
+already listening on that port, invoke wrangler manually with `--port 8788`
+and point your CLI's `STOW_EDGE_URL` at the alternate port. See
 [`MOCK.md`](MOCK.md).
 
 ## `wasm-bindgen` schema mismatch when running `skyzen dev`
