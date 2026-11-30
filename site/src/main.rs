@@ -208,7 +208,7 @@ mod tests {
     fn index_page_cites_the_audit_for_its_numbers() {
         let html = render();
         assert!(html.contains(AUDIT_URL));
-        for figure in ["2.88×", "4.76×", "234 s", "433 s", "61 s floor"] {
+        for figure in ["4.90×", "15.89×", "75.5 s", "420.6 s", "44.1 s floor"] {
             assert!(html.contains(figure), "rendered page shows {figure}");
         }
     }
@@ -264,8 +264,25 @@ mod tests {
     fn index_page_claims_the_clone_storage_advantage_exactly() {
         let html = render();
         assert!(html.contains("copy-on-write clone"));
+        assert!(html.contains("Linux FUSE virtual CoW"));
         assert!(html.contains("plain copy"));
         assert!(html.contains("sccache"));
+    }
+
+    #[test]
+    fn index_page_explains_default_heel_hardening_and_shared_target_boundary() {
+        let html = render();
+        for phrase in [
+            "Sandboxed by default",
+            "heel",
+            "Credential stores",
+            "persistence paths",
+            "fails closed",
+            "inherent to Cargo's shared <code>target/</code>",
+            "even without stow",
+        ] {
+            assert!(html.contains(phrase), "rendered page shows {phrase}");
+        }
     }
 
     #[test]
