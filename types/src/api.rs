@@ -4327,6 +4327,7 @@ mod tests {
             compile_key: format!("{c_metadata}{c_metadata}"),
             bundle_digest: format!("sha256:{c_metadata:0>64}"),
             bundle_size: 0,
+            compile_millis: 0,
             artifact_kind: ArtifactKind::Rlib,
             crate_types: vec![crate::artifact::RustCrateType::Rlib],
             profile: crate::platform::Profile {

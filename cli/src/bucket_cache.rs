@@ -1352,6 +1352,7 @@ mod tests {
             ),
             non_additive_cache: Arc::default(),
             stats_buffer: None,
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         }
     }
 

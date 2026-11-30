@@ -25,8 +25,8 @@ use super::{RunDir, Settings};
 use crate::daemon::session::handler::CONNECTION_DRAIN_BUDGET;
 use crate::daemon::session::os_bytes;
 use crate::daemon::wrapper::{
-    Answer, ArtifactNotifications, BuildEnvironment, CcCompiled, CcPlanRequest,
-    CcPreprocessedRequest, Compiled, Plan,
+    Answer, ArtifactNotifications, BuildEnvironment, BuildScriptPlanRequest,
+    BuildScriptRecordRequest, CcCompiled, CcPlanRequest, CcPreprocessedRequest, Compiled, Plan,
 };
 
 /// The variable a build's driver exports so its wrappers find the build's
@@ -994,6 +994,55 @@ impl WrapperConnection {
         }
     }
 
+    /// Ask the daemon whether a crates.io build-script execution can be served
+    /// from cache or should run locally.
+    ///
+    /// # Errors
+    ///
+    /// Transport failures and unexpected answer variants.
+    pub fn build_script_plan(
+        &mut self,
+        request: BuildScriptPlanRequest,
+    ) -> std::result::Result<BuildScriptDecision, String> {
+        match self
+            .exchange(&WrapperRequest::BuildScriptPlan(request))?
+            .ok_or_else(no_answer)?
+        {
+            Answer::BuildScriptHit { stdout } => Ok(BuildScriptDecision::Hit(stdout)),
+            Answer::BuildScriptRun => Ok(BuildScriptDecision::Run),
+            Answer::BuildScriptPassthrough | Answer::Failed { .. } => {
+                Ok(BuildScriptDecision::Passthrough)
+            }
+            other => Err(format!(
+                "the daemon answered a build-script plan with {other:?}"
+            )),
+        }
+    }
+
+    /// Report the completed crates.io build-script run after
+    /// [`BuildScriptDecision::Run`] and wait for the daemon's receipt.
+    ///
+    /// # Errors
+    ///
+    /// Transport failures and unexpected answer variants.
+    pub fn build_script_record(
+        &mut self,
+        success: bool,
+        stdout: Vec<u8>,
+    ) -> std::result::Result<(), String> {
+        let request = BuildScriptRecordRequest { success, stdout };
+        match self
+            .exchange(&WrapperRequest::BuildScriptRecord(request))?
+            .ok_or_else(no_answer)?
+        {
+            Answer::Received => Ok(()),
+            Answer::Failed { message } => Err(message),
+            other => Err(format!(
+                "the daemon answered a build-script record with {other:?}"
+            )),
+        }
+    }
+
     /// End the conversation, which ends the connection's flight on the
     /// daemon.
     ///
@@ -1111,6 +1160,17 @@ impl Conversation for WrapperConnection {
     fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String> {
         Self::exchange(self, request)?.ok_or_else(no_answer)
     }
+}
+
+/// What the daemon told a build-script thin-client wrapper to do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BuildScriptDecision {
+    /// Cached `OUT_DIR` has already been materialized; write `stdout` and exit 0.
+    Hit(Vec<u8>),
+    /// Cache miss on an eligible crates.io build script; run real binary and report back.
+    Run,
+    /// Ineligible or caching disabled; run real binary directly without reporting.
+    Passthrough,
 }
 
 /// The executable that starts the daemon: the runtime. A wrapper is the

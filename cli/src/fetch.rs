@@ -2,6 +2,38 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Cursor;
 use std::path::{Component, Path};
+use std::time::Duration;
+
+/// Floor on the per-unit compile-cost download deadline (stow#676): even a
+/// fast leaf crate gets enough room for a healthy edge round trip, without
+/// waiting out the full 15s `request_timeout` on a stalled network.
+pub const MIN_COMPILE_COST_DOWNLOAD_DEADLINE: Duration = Duration::from_millis(500);
+
+/// Multiplier applied to an index row's recorded `compile_millis` when
+/// bounding a wrapper's wait on a remote download or in-flight prefetch
+/// (`3 / 2 = 1.5x`, stow#676).
+const COMPILE_COST_DEADLINE_NUMERATOR: u64 = 3;
+const COMPILE_COST_DEADLINE_DENOMINATOR: u64 = 2;
+
+/// Compute the soft per-unit wrapper download wait deadline from an index row's
+/// recorded `compile_millis` (stow#676).
+///
+/// Returns `None` when `compile_millis == 0` or when the scaled/floored
+/// deadline is at least `request_timeout`, letting the HTTP client's own
+/// `request_timeout` govern so genuine network timeouts still record failures
+/// and feed the circuit breaker instead of being misclassified as a soft
+/// compile-cost yield. Otherwise scales `compile_millis` by `1.5x`, floored at
+/// `MIN_COMPILE_COST_DOWNLOAD_DEADLINE`.
+#[must_use]
+pub fn download_wait_deadline(compile_millis: u64, request_timeout: Duration) -> Option<Duration> {
+    if compile_millis == 0 {
+        return None;
+    }
+    let scaled_ms = compile_millis.saturating_mul(COMPILE_COST_DEADLINE_NUMERATOR)
+        / COMPILE_COST_DEADLINE_DENOMINATOR;
+    let deadline = Duration::from_millis(scaled_ms).max(MIN_COMPILE_COST_DOWNLOAD_DEADLINE);
+    (deadline < request_timeout).then_some(deadline)
+}
 
 use oci_spec::image::ImageManifest;
 use semver::Version;
@@ -309,6 +341,10 @@ pub enum FetchError {
     /// edge was already known unreachable, so the wait was abandoned
     /// rather than ridden out to `request_timeout` (stow#977).
     CircuitOpen,
+    /// The wrapper's per-unit compile-cost wait deadline expired before the
+    /// bundle arrived (stow#676). Soft bailout: compile locally without
+    /// tripping the circuit breaker.
+    CompileCostDeadline(Duration),
     Timeout,
     /// The edge answered with a status other than success or not-found;
     /// `retry_after` is the answer's `Retry-After` hint, when it carried
@@ -349,6 +385,7 @@ impl FetchError {
             | Self::Network(_)
             | Self::NotFound
             | Self::CircuitOpen
+            | Self::CompileCostDeadline(_)
             | Self::Digest { .. }
             | Self::Bundle(_)
             | Self::Other(_) => false,
@@ -370,6 +407,11 @@ impl std::fmt::Display for FetchError {
         match self {
             Self::NotFound => write!(f, "artifact not found"),
             Self::CircuitOpen => write!(f, "artifact fetch abandoned: circuit opened"),
+            Self::CompileCostDeadline(deadline) => write!(
+                f,
+                "artifact fetch exceeded compile-cost deadline ({}ms)",
+                deadline.as_millis()
+            ),
             Self::Timeout => write!(f, "artifact fetch timed out"),
             Self::Http { status, .. } => write!(f, "artifact fetch returned HTTP {status}"),
             Self::Network(message) => write!(f, "artifact fetch network error: {message}"),
@@ -992,6 +1034,7 @@ pub mod tests {
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         }
     }
 
@@ -1510,6 +1553,30 @@ pub mod tests {
             ("sigstore/payload-0.json".to_owned(), b"{}".to_vec()),
         ]);
         (manifest, files)
+    }
+
+    #[test]
+    fn download_wait_deadline_scales_with_compile_cost_and_clamps() {
+        let timeout = std::time::Duration::from_secs(15);
+        // Unmeasured row (0ms) defers to the HTTP client's request_timeout.
+        assert_eq!(super::download_wait_deadline(0, timeout), None);
+        // Tiny leaf crate (50ms) gets floored at MIN_COMPILE_COST_DOWNLOAD_DEADLINE (500ms).
+        assert_eq!(
+            super::download_wait_deadline(50, timeout),
+            Some(super::MIN_COMPILE_COST_DOWNLOAD_DEADLINE)
+        );
+        // Medium crate (2000ms) waits 1.5x = 3000ms.
+        assert_eq!(
+            super::download_wait_deadline(2_000, timeout),
+            Some(std::time::Duration::from_millis(3_000))
+        );
+        // Heavy crate (20_000ms) exceeds request_timeout (15_000ms), so no soft
+        // compile-cost timer races the hard HTTP request_timeout.
+        assert_eq!(super::download_wait_deadline(20_000, timeout), None);
+        // Very tight request_timeout shorter than the floor also defers to
+        // request_timeout so real network timeouts still feed the circuit breaker.
+        let tiny_timeout = std::time::Duration::from_millis(120);
+        assert_eq!(super::download_wait_deadline(50, tiny_timeout), None);
     }
 
     /// stow#678 (direction 1): a new bundle omits `native_archive` on the wire

@@ -388,6 +388,7 @@ pub fn record_to_index_row(record: &ArtifactRecord) -> ArtifactIndexRow {
         compile_key: record.compile_key.clone(),
         bundle_digest: record.bundle_digest.clone(),
         bundle_size: record.bundle_size,
+        compile_millis: record.compile_millis,
         artifact_kind: record.artifact_kind.clone(),
         crate_types: record.crate_types.clone(),
         profile: record.profile.clone(),

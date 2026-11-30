@@ -398,6 +398,14 @@ pub struct CompilerFingerprintKey {
     sorted_env_hash: [u8; 32],
 }
 
+impl CompilerFingerprintKey {
+    /// Resolved compiler executable path before canonicalization.
+    #[must_use]
+    pub fn invoked_path(&self) -> &Path {
+        &self.invoked_path
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStatStamp {
     #[cfg(unix)]
@@ -2866,6 +2874,7 @@ mod tests {
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         }
     }
 

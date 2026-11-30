@@ -1,12 +1,148 @@
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use futures_util::{StreamExt, stream};
 
-use crate::artifact_cache::{artifact_cache_key, filter_locally_cached_keys, prepare_local_cache};
+use crate::artifact_cache::{
+    StagedPrefetchBundle, artifact_cache_key, commit_staged_prefetched_bundles,
+    evict_entries_after_prefetch, filter_locally_cached_keys, prepare_local_cache,
+    stage_prefetched_bundle_files,
+};
 use crate::budget::{CacheBudget, MAX_BUDGET};
 use crate::config::StowConfig;
 use crate::fetch::{self, BundleRef, FetchError};
 use crate::verify;
+
+/// Identity of a remote bundle currently being prefetched or downloaded into
+/// the local `crates-io` cache.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InflightPrefetchKey {
+    pub target: String,
+    pub rustc_version: String,
+    pub c_metadata: String,
+}
+
+impl InflightPrefetchKey {
+    #[must_use]
+    pub fn new(target: &str, rustc_version: &str, c_metadata: &str) -> Self {
+        Self {
+            target: target.to_owned(),
+            rustc_version: rustc_version.to_owned(),
+            c_metadata: c_metadata.to_owned(),
+        }
+    }
+}
+
+/// Lifecycle state of an in-flight bundle download/prefetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InflightState {
+    InFlight,
+    Stored,
+    Failed,
+}
+
+/// Outcome of claiming an in-flight bundle download slot.
+#[derive(Debug)]
+pub enum InflightSlot {
+    /// Caller owns the download and must call [`InflightGuard::mark_stored`]
+    /// once committed to SQLite (or drop it on failure/cancellation).
+    Owner(InflightGuard),
+    /// Another prefetch or wrapper is already downloading this exact key.
+    Wait(tokio::sync::watch::Receiver<InflightState>),
+}
+
+/// RAII guard for an owned in-flight prefetch entry. Dropping without calling
+/// [`Self::mark_stored`] marks the entry failed and wakes every waiter.
+#[derive(Debug)]
+pub struct InflightGuard {
+    table: InflightPrefetches,
+    key: InflightPrefetchKey,
+    tx: tokio::sync::watch::Sender<InflightState>,
+    settled: bool,
+}
+
+impl InflightGuard {
+    /// Mark the bundle as committed to local SQLite and wake all waiting
+    /// wrappers so they can serve straight from local cache.
+    pub fn mark_stored(mut self) {
+        self.settled = true;
+        self.table.remove_if_same(&self.key, &self.tx);
+        let _ = self.tx.send(InflightState::Stored);
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.table.remove_if_same(&self.key, &self.tx);
+            let _ = self.tx.send(InflightState::Failed);
+        }
+    }
+}
+
+/// Cache-dir-scoped table of in-flight remote bundle fetches shared between
+/// background prefetches and wrapper lookups through [`StowConfig`].
+#[derive(Debug, Clone, Default)]
+pub struct InflightPrefetches {
+    entries: Arc<
+        std::sync::Mutex<HashMap<InflightPrefetchKey, tokio::sync::watch::Sender<InflightState>>>,
+    >,
+}
+
+impl InflightPrefetches {
+    /// Claim `key` for fetching or subscribe to an already-active fetch for
+    /// `key`.
+    #[must_use]
+    pub fn try_begin(&self, key: InflightPrefetchKey) -> InflightSlot {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = entries.get(&key) {
+            return InflightSlot::Wait(existing.subscribe());
+        }
+        let (tx, _rx) = tokio::sync::watch::channel(InflightState::InFlight);
+        entries.insert(key.clone(), tx.clone());
+        drop(entries);
+        InflightSlot::Owner(InflightGuard {
+            table: self.clone(),
+            key,
+            tx,
+            settled: false,
+        })
+    }
+
+    /// Subscribe to an in-flight fetch for `key` if one is currently active.
+    #[must_use]
+    pub fn subscribe(
+        &self,
+        key: &InflightPrefetchKey,
+    ) -> Option<tokio::sync::watch::Receiver<InflightState>> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.get(key).map(tokio::sync::watch::Sender::subscribe)
+    }
+
+    fn remove_if_same(
+        &self,
+        key: &InflightPrefetchKey,
+        tx: &tokio::sync::watch::Sender<InflightState>,
+    ) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries
+            .get(key)
+            .is_some_and(|existing| existing.same_channel(tx))
+        {
+            entries.remove(key);
+        }
+    }
+}
 
 // One edge byte-path GET per artifact, no batch envelope: the index already
 // resolved every key, so concurrency is the throughput knob — and eight was
@@ -84,6 +220,15 @@ pub async fn warm_exact_artifacts(
         )
         .await?,
     );
+    if summary.downloaded > 0
+        && let Err(error) = evict_entries_after_prefetch(config, &rustc_version).await
+    {
+        tracing::warn!(
+            error = %error,
+            rustc_version = %rustc_version,
+            "post-prefetch cache eviction failed"
+        );
+    }
 
     tracing::info!(
         target = %target,
@@ -169,6 +314,52 @@ async fn partition_local_requests(
 /// accelerate together.
 /// `missing_count` rides separately: `missing_local` is consumed into the
 /// stream before the loop needs the total for the deadline warning.
+struct PrefetchCommitJob {
+    staged: StagedPrefetchBundle,
+    guard: InflightGuard,
+    done: tokio::sync::oneshot::Sender<stow_types::error::Result<u128>>,
+}
+
+/// Drain staged prefetched bundles and commit each ready micro-batch into
+/// SQLite in a single transaction, waking waiting wrappers immediately upon
+/// commit.
+async fn run_prefetch_committer(
+    config: StowConfig,
+    mut rx: tokio::sync::mpsc::Receiver<PrefetchCommitJob>,
+) {
+    while let Some(first) = rx.recv().await {
+        let mut jobs = Vec::with_capacity(PREFETCH_CONCURRENCY);
+        jobs.push(first);
+        while jobs.len() < PREFETCH_CONCURRENCY {
+            match rx.try_recv() {
+                Ok(job) => jobs.push(job),
+                Err(_) => break,
+            }
+        }
+        let commit_started = Instant::now();
+        let mut staged = Vec::with_capacity(jobs.len());
+        let mut waiters = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            staged.push(job.staged);
+            waiters.push((job.guard, job.done));
+        }
+        let results = commit_staged_prefetched_bundles(&config, staged).await;
+        let commit_ms = commit_started.elapsed().as_millis();
+        for ((guard, done), (_key, result)) in waiters.into_iter().zip(results) {
+            match result {
+                Ok(()) => {
+                    guard.mark_stored();
+                    let _ = done.send(Ok(commit_ms));
+                }
+                Err(error) => {
+                    drop(guard);
+                    let _ = done.send(Err(error));
+                }
+            }
+        }
+    }
+}
+
 async fn drain_prefetch(
     config: &StowConfig,
     target: &str,
@@ -177,23 +368,36 @@ async fn drain_prefetch(
     missing_count: usize,
     budget: &CacheBudget,
 ) -> stow_types::error::Result<PrefetchSummary> {
-    let pulls = stream::iter(missing_local.into_iter().map(|request| {
-        process_prefetched_artifact(
-            config.clone(),
-            target.to_owned(),
-            rustc_version.to_owned(),
-            request,
-        )
-    }))
-    .buffer_unordered(PREFETCH_CONCURRENCY);
+    let (commit_tx, commit_rx) =
+        tokio::sync::mpsc::channel::<PrefetchCommitJob>(PREFETCH_CONCURRENCY * 2);
+    let committer = tokio::spawn(run_prefetch_committer(config.clone(), commit_rx));
+    let outcome = {
+        let config_for_pulls = config.clone();
+        let target_for_pulls = target.to_owned();
+        let rustc_for_pulls = rustc_version.to_owned();
+        let pulls = stream::iter(missing_local.into_iter().map(move |request| {
+            process_prefetched_artifact(
+                config_for_pulls.clone(),
+                target_for_pulls.clone(),
+                rustc_for_pulls.clone(),
+                request,
+                commit_tx.clone(),
+            )
+        }))
+        .buffer_unordered(PREFETCH_CONCURRENCY);
 
-    drain_pulls(
-        pulls,
-        async { verify::resolve_trust(config).await.map(|_| ()) },
-        missing_count,
-        budget,
-    )
-    .await
+        drain_pulls(
+            pulls,
+            async { verify::resolve_trust(config).await.map(|_| ()) },
+            missing_count,
+            budget,
+        )
+        .await
+    };
+    // Wait for any already-staged batch currently committing to SQLite so
+    // files on disk are not left unrecorded when the prefetch budget ends.
+    let _ = committer.await;
+    outcome
 }
 
 /// Drive `pulls` beside the trust root's load. The pulls start at once and
@@ -334,12 +538,42 @@ enum PrefetchOutcome {
 /// the index, then run the same parse → identity-validate →
 /// signature-verify → store pipeline the per-invocation download path
 /// uses.
+async fn await_coexisting_inflight(
+    mut rx: tokio::sync::watch::Receiver<InflightState>,
+    request: &PrefetchArtifact,
+) -> stow_types::error::Result<PrefetchOutcome> {
+    let state = rx
+        .wait_for(|state| *state != InflightState::InFlight)
+        .await
+        .map_or(InflightState::Failed, |state| *state);
+    match state {
+        InflightState::Stored => Ok(PrefetchOutcome::Stored(PrefetchedArtifactMetrics {
+            crate_name: request.crate_name.clone(),
+            c_metadata: request.c_metadata.clone(),
+            parse_ms: 0,
+            verify_ms: 0,
+            store_ms: 0,
+        })),
+        InflightState::Failed | InflightState::InFlight => Err(stow_types::stow_error!(
+            "co-existing in-flight fetch for {} {} did not store",
+            request.crate_name,
+            request.c_metadata
+        )),
+    }
+}
+
 async fn process_prefetched_artifact(
     config: StowConfig,
     target: String,
     rustc_version: String,
     request: PrefetchArtifact,
+    commit_tx: tokio::sync::mpsc::Sender<PrefetchCommitJob>,
 ) -> stow_types::error::Result<PrefetchOutcome> {
+    let inflight_key = InflightPrefetchKey::new(&target, &rustc_version, &request.c_metadata);
+    let guard = match config.inflight_prefetches.try_begin(inflight_key) {
+        InflightSlot::Owner(guard) => guard,
+        InflightSlot::Wait(rx) => return await_coexisting_inflight(rx, &request).await,
+    };
     let bundle_ref = BundleRef {
         target: &target,
         rustc_version: &rustc_version,
@@ -401,18 +635,15 @@ async fn process_prefetched_artifact(
             )
         })?;
     let verify_ms = verify_started.elapsed().as_millis();
-    let fetch_request = bundle_ref.fetch_request();
-    let store_started = Instant::now();
-    verify::store_downloaded_bundle_with_trust_marker(&config, &fetch_request, &bundle)
-        .await
-        .map_err(|error| {
-            stow_types::stow_error!(
-                "store prefetched bundle for {} {}: {error}",
-                request.crate_name,
-                request.c_metadata
-            )
-        })?;
-    let store_ms = store_started.elapsed().as_millis();
+    let store_ms = stage_and_commit_prefetched_bundle(
+        &config,
+        &bundle_ref,
+        &request,
+        bundle,
+        guard,
+        commit_tx,
+    )
+    .await?;
     Ok(PrefetchOutcome::Stored(PrefetchedArtifactMetrics {
         crate_name: request.crate_name,
         c_metadata: request.c_metadata,
@@ -420,6 +651,67 @@ async fn process_prefetched_artifact(
         verify_ms,
         store_ms,
     }))
+}
+
+async fn stage_and_commit_prefetched_bundle(
+    config: &StowConfig,
+    bundle_ref: &BundleRef<'_>,
+    request: &PrefetchArtifact,
+    bundle: fetch::ArtifactBundle,
+    guard: InflightGuard,
+    commit_tx: tokio::sync::mpsc::Sender<PrefetchCommitJob>,
+) -> stow_types::error::Result<u128> {
+    let fetch_request = bundle_ref.fetch_request();
+    let (marker_version, marker_policy) = verify::trust_marker_for(config);
+    let stage_started = Instant::now();
+    let staged = stage_prefetched_bundle_files(
+        config,
+        &fetch_request,
+        bundle,
+        marker_version,
+        marker_policy,
+    )
+    .await
+    .map_err(|error| {
+        stow_types::stow_error!(
+            "stage prefetched bundle for {} {}: {error}",
+            request.crate_name,
+            request.c_metadata
+        )
+    })?;
+    let stage_ms = stage_started.elapsed().as_millis();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    commit_tx
+        .send(PrefetchCommitJob {
+            staged,
+            guard,
+            done: done_tx,
+        })
+        .await
+        .map_err(|_| {
+            stow_types::stow_error!(
+                "prefetch committer stopped before storing {} {}",
+                request.crate_name,
+                request.c_metadata
+            )
+        })?;
+    let commit_ms = done_rx
+        .await
+        .map_err(|_| {
+            stow_types::stow_error!(
+                "prefetch committer dropped result for {} {}",
+                request.crate_name,
+                request.c_metadata
+            )
+        })?
+        .map_err(|error| {
+            stow_types::stow_error!(
+                "commit prefetched bundle for {} {}: {error}",
+                request.crate_name,
+                request.c_metadata
+            )
+        })?;
+    Ok(stage_ms + commit_ms)
 }
 
 #[cfg(test)]

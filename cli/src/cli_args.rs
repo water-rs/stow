@@ -151,6 +151,8 @@ pub enum Command {
     Rustc(WrapperCommandArgs),
     #[command(name = "cc", hide = true)]
     Cc(WrapperCommandArgs),
+    #[command(name = "build-script", hide = true)]
+    BuildScript(WrapperCommandArgs),
     #[command(name = "__purge-cache-dir", hide = true)]
     PurgeCacheDir(PurgeCacheDirArgs),
     /// `stow __drain-misses <target_dir>`: post the miss admissions a

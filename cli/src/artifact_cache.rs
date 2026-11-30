@@ -27,7 +27,17 @@ use crate::state_db::{CacheTier, db_int, now_millis};
 
 const BUNDLES_DIR: &str = "bundles";
 const CC_DIR: &str = "cc";
+pub const BUILD_SCRIPTS_DIR: &str = "build-scripts";
 const VERSION_LEASES_DIR: &str = "leases";
+
+/// Verified trust marker columns written atomically alongside a newly stored
+/// remote bundle row so callers never pay a second SQLite transaction to stamp
+/// the marker.
+#[derive(Debug, Clone, Copy)]
+pub struct TrustMarker<'a> {
+    pub version: u8,
+    pub policy: &'a str,
+}
 /// `<version_dir>/staging/` — beside `bundles/` and `locks/` on the same
 /// filesystem, so a staged entry's rename into place stays atomic. One
 /// subdirectory per storing process; `prepare_local_cache` sweeps the
@@ -891,10 +901,20 @@ fn read_entry_native(
     Ok(manifest.config.native)
 }
 
+#[cfg(test)]
 pub async fn store_downloaded_bundle(
     config: &StowConfig,
     request: &FetchRequest<'_>,
     bundle: &ArtifactBundle,
+) -> stow_types::error::Result<CachedArtifactBundle> {
+    store_downloaded_bundle_with_marker(config, request, bundle, None).await
+}
+
+pub async fn store_downloaded_bundle_with_marker(
+    config: &StowConfig,
+    request: &FetchRequest<'_>,
+    bundle: &ArtifactBundle,
+    trust_marker: Option<TrustMarker<'_>>,
 ) -> stow_types::error::Result<CachedArtifactBundle> {
     let request = OwnedFetchRequest::from(request);
     let bundle = bundle.clone();
@@ -939,6 +959,7 @@ pub async fn store_downloaded_bundle(
             &entry,
             entry_dir,
             write_lease,
+            trust_marker,
         )
         .await?;
         retire_superseded_local_crates_io_entry(config, &merged.rustc_version, &merged.cache_key)
@@ -965,7 +986,7 @@ pub async fn store_downloaded_bundle(
     .await
     .wrap_err("join store_downloaded_bundle file task")??;
 
-    replace_artifact_cache_metadata(
+    replace_artifact_cache_metadata_with_marker(
         &connection,
         &request.rustc_version,
         &cache_key,
@@ -973,6 +994,7 @@ pub async fn store_downloaded_bundle(
         size_bytes,
         now_millis(),
         &CacheEntryMetadata::remote(&bundle),
+        trust_marker,
     )
     .await?;
     drop(write_lease);
@@ -997,7 +1019,345 @@ pub async fn store_downloaded_bundle(
         cache_key,
         size_bytes,
         lease_lock,
+        trust_marker,
     ))
+}
+
+/// A verified prefetched bundle whose files have already been staged onto disk
+/// concurrently off the SQLite connection, awaiting batched catalog commit.
+#[derive(Debug)]
+pub struct StagedPrefetchBundle {
+    request: OwnedFetchRequest,
+    cache_key: String,
+    entry_relative_dir: PathBuf,
+    entry_dir: PathBuf,
+    bundle: ArtifactBundle,
+    /// `Some(size_bytes)` when staged fresh into a previously absent entry dir;
+    /// `None` when `entry_dir` already existed and needs a merge/orphan check
+    /// under SQLite.
+    staged_size_bytes: Option<u64>,
+    write_lease: FileLock,
+    marker_version: u8,
+    marker_policy: String,
+}
+
+/// Stage one verified prefetched bundle's files onto disk without acquiring the
+/// SQLite connection so all concurrent prefetch workers unpack and write in
+/// parallel.
+pub async fn stage_prefetched_bundle_files(
+    config: &StowConfig,
+    request: &FetchRequest<'_>,
+    bundle: ArtifactBundle,
+    marker_version: u8,
+    marker_policy: String,
+) -> stow_types::error::Result<StagedPrefetchBundle> {
+    let request = OwnedFetchRequest::from(request);
+    let tier = CacheTier::CratesIo;
+    let version_dir = config.tier_version_dir(tier, &request.rustc_version);
+    let bundles_dir = version_dir.join(BUNDLES_DIR);
+    async_fs::create_dir_all(&bundles_dir)
+        .await
+        .wrap_err_with(|| format!("create bundle cache directory {}", bundles_dir.display()))?;
+
+    let entry_relative_dir = entry_relative_dir_owned(&request);
+    let entry_dir = version_dir.join(&entry_relative_dir);
+    let entry_parent = entry_dir.parent().ok_or_else(|| {
+        stow_types::stow_error!(
+            "artifact cache entry dir {} has no parent",
+            entry_dir.display()
+        )
+    })?;
+    async_fs::create_dir_all(entry_parent)
+        .await
+        .wrap_err_with(|| format!("create artifact cache parent {}", entry_parent.display()))?;
+    let cache_key = cache_key_owned(&request);
+    let write_lease = acquire_entry_exclusive_lock_async(&version_dir, &cache_key).await?;
+
+    let staged_size_bytes = if entry_dir.exists() {
+        None
+    } else {
+        let staging_dir = config
+            .artifact_cache_staging_dir(tier, &request.rustc_version)
+            .await?;
+        let size = tokio::task::spawn_blocking({
+            let entry_dir = entry_dir.clone();
+            let bundle = bundle.clone();
+            let c_metadata = request.c_metadata.clone();
+            move || {
+                write_bundle_entry_blocking(staging_dir.path(), &entry_dir, &bundle, &c_metadata)
+            }
+        })
+        .await
+        .wrap_err("join stage_prefetched_bundle_files task")??;
+        Some(size)
+    };
+
+    Ok(StagedPrefetchBundle {
+        request,
+        cache_key,
+        entry_relative_dir,
+        entry_dir,
+        bundle,
+        staged_size_bytes,
+        write_lease,
+        marker_version,
+        marker_policy,
+    })
+}
+
+/// Commit a micro-batch of concurrently staged prefetched bundles into the
+/// `crates-io` catalog in a single SQLite transaction (including their verified
+/// trust markers), skipping per-entry shared lease locks and per-entry
+/// eviction.
+pub async fn commit_staged_prefetched_bundles(
+    config: &StowConfig,
+    staged_batch: Vec<StagedPrefetchBundle>,
+) -> Vec<(String, stow_types::error::Result<()>)> {
+    if staged_batch.is_empty() {
+        return Vec::new();
+    }
+    let connection = match config.tier_db_pool(CacheTier::CratesIo).await {
+        Ok(pool) => pool,
+        Err(error) => {
+            let message = error.to_string();
+            return staged_batch
+                .into_iter()
+                .map(|item| {
+                    (
+                        item.cache_key,
+                        Err(stow_types::stow_error!("open crates-io catalog: {message}")),
+                    )
+                })
+                .collect();
+        }
+    };
+
+    let mut fresh = Vec::new();
+    let mut merge_or_orphan = Vec::new();
+    for item in staged_batch {
+        if item.staged_size_bytes.is_some() {
+            fresh.push(item);
+        } else {
+            merge_or_orphan.push(item);
+        }
+    }
+
+    let mut outcomes = Vec::with_capacity(fresh.len() + merge_or_orphan.len());
+    let mut committed_keys: Vec<(String, String)> = Vec::new();
+
+    if !fresh.is_empty() {
+        let now = now_millis();
+        match commit_fresh_prefetch_transaction(&connection, &fresh, now).await {
+            Ok(()) => {
+                for item in fresh {
+                    committed_keys.push((item.request.rustc_version, item.cache_key.clone()));
+                    drop(item.write_lease);
+                    outcomes.push((item.cache_key, Ok(())));
+                }
+            }
+            Err(batch_error) => {
+                // Fall back to per-entry commits if one item in the batch failed
+                // so healthy siblings still commit cleanly.
+                tracing::debug!(
+                    error = %batch_error,
+                    count = fresh.len(),
+                    "batched prefetch commit failed; retrying entries individually"
+                );
+                for item in fresh {
+                    let key = item.cache_key.clone();
+                    let rustc = item.request.rustc_version.clone();
+                    let result = commit_single_fresh_prefetch(&connection, &item, now).await;
+                    drop(item.write_lease);
+                    if result.is_ok() {
+                        committed_keys.push((rustc, key.clone()));
+                    }
+                    outcomes.push((key, result));
+                }
+            }
+        }
+    }
+
+    for item in merge_or_orphan {
+        let key = item.cache_key.clone();
+        let rustc = item.request.rustc_version.clone();
+        let result = commit_existing_prefetch_entry(config, &connection, item).await;
+        if result.is_ok() {
+            committed_keys.push((rustc, key.clone()));
+        }
+        outcomes.push((key, result));
+    }
+
+    if !committed_keys.is_empty()
+        && let Ok(Some(local_pool)) = config.existing_tier_db_pool(CacheTier::LocalCratesIo).await
+    {
+        for (rustc_version, cache_key) in committed_keys {
+            let version_dir = config.tier_version_dir(CacheTier::LocalCratesIo, &rustc_version);
+            if let Err(error) =
+                remove_cached_bundle_locked(&local_pool, &version_dir, &rustc_version, &cache_key)
+                    .await
+            {
+                tracing::debug!(
+                    %error,
+                    rustc_version,
+                    cache_key,
+                    "deferred retiring superseded local-crates-io entry"
+                );
+            }
+        }
+    }
+
+    outcomes
+}
+
+async fn commit_fresh_prefetch_transaction(
+    connection: &sqlx::SqlitePool,
+    items: &[StagedPrefetchBundle],
+    now: u64,
+) -> stow_types::error::Result<()> {
+    let mut transaction = connection.begin().await?;
+    for item in items {
+        let size_bytes = item.staged_size_bytes.unwrap_or(0);
+        let relative_dir = path_to_string(&item.entry_relative_dir)?;
+        let metadata = CacheEntryMetadata::remote(&item.bundle);
+        let marker = TrustMarker {
+            version: item.marker_version,
+            policy: &item.marker_policy,
+        };
+        insert_artifact_cache_entry(
+            &mut transaction,
+            &item.request.rustc_version,
+            &item.cache_key,
+            &relative_dir,
+            size_bytes,
+            now,
+            &metadata,
+            Some(marker),
+        )
+        .await?;
+        insert_artifact_cache_outputs(
+            &mut transaction,
+            &item.request.rustc_version,
+            &item.cache_key,
+            metadata.outputs,
+        )
+        .await?;
+        insert_artifact_cache_sigstore_signatures(
+            &mut transaction,
+            &item.request.rustc_version,
+            &item.cache_key,
+            metadata.sigstore_signatures,
+        )
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn commit_single_fresh_prefetch(
+    connection: &sqlx::SqlitePool,
+    item: &StagedPrefetchBundle,
+    now: u64,
+) -> stow_types::error::Result<()> {
+    let size_bytes = item.staged_size_bytes.unwrap_or(0);
+    let relative_dir = path_to_string(&item.entry_relative_dir)?;
+    let metadata = CacheEntryMetadata::remote(&item.bundle);
+    let marker = TrustMarker {
+        version: item.marker_version,
+        policy: &item.marker_policy,
+    };
+    replace_artifact_cache_metadata_with_marker(
+        connection,
+        &item.request.rustc_version,
+        &item.cache_key,
+        &relative_dir,
+        size_bytes,
+        now,
+        &metadata,
+        Some(marker),
+    )
+    .await
+}
+
+async fn commit_existing_prefetch_entry(
+    config: &StowConfig,
+    connection: &sqlx::SqlitePool,
+    item: StagedPrefetchBundle,
+) -> stow_types::error::Result<()> {
+    let existing =
+        load_artifact_cache_entry(connection, &item.request.rustc_version, &item.cache_key).await?;
+    let marker = TrustMarker {
+        version: item.marker_version,
+        policy: &item.marker_policy,
+    };
+    if let Some(entry) = existing
+        && item.entry_dir.exists()
+    {
+        let recorded =
+            load_artifact_outputs(connection, &item.request.rustc_version, &item.cache_key).await?;
+        let merge = tokio::task::spawn_blocking({
+            let entry_dir = item.entry_dir.clone();
+            let bundle = item.bundle.clone();
+            let entry_bundle = format!("{}@{}", entry.oci_reference, entry.oci_digest);
+            move || merge_bundle_entry_files_blocking(&entry_dir, &bundle, &recorded, &entry_bundle)
+        })
+        .await
+        .wrap_err("join prefetch merge task")??;
+        merge_artifact_cache_outputs(
+            connection,
+            &item.request.rustc_version,
+            &item.cache_key,
+            &merge.added_outputs,
+            merge.size_bytes,
+            now_millis(),
+        )
+        .await?;
+        update_trust_marker_columns(
+            connection,
+            &item.request.rustc_version,
+            &item.cache_key,
+            marker,
+        )
+        .await?;
+        drop(item.write_lease);
+        return Ok(());
+    }
+    if item.entry_dir.exists() {
+        remove_orphaned_entry_dir(item.entry_dir.clone()).await?;
+    }
+    let staging_dir = config
+        .artifact_cache_staging_dir(CacheTier::CratesIo, &item.request.rustc_version)
+        .await?;
+    let size_bytes = tokio::task::spawn_blocking({
+        let entry_dir = item.entry_dir.clone();
+        let bundle = item.bundle.clone();
+        let c_metadata = item.request.c_metadata.clone();
+        move || write_bundle_entry_blocking(staging_dir.path(), &entry_dir, &bundle, &c_metadata)
+    })
+    .await
+    .wrap_err("join prefetch orphan rewrite task")??;
+    let relative_dir = path_to_string(&item.entry_relative_dir)?;
+    replace_artifact_cache_metadata_with_marker(
+        connection,
+        &item.request.rustc_version,
+        &item.cache_key,
+        &relative_dir,
+        size_bytes,
+        now_millis(),
+        &CacheEntryMetadata::remote(&item.bundle),
+        Some(marker),
+    )
+    .await?;
+    drop(item.write_lease);
+    Ok(())
+}
+
+/// Run a single eviction pass after a prefetch batch completes instead of
+/// scanning all three tier catalogs after every individual prefetched bundle.
+pub async fn evict_entries_after_prefetch(
+    config: &StowConfig,
+    rustc_version: &str,
+) -> stow_types::error::Result<()> {
+    evict_entries(config, rustc_version, &ProtectedEntry::None).await
 }
 
 /// Retire a transitional `local-crates-io/` entry once the published
@@ -1033,6 +1393,7 @@ fn cached_bundle_for_entry(
     cache_key: String,
     size_bytes: u64,
     lease_lock: FileLock,
+    trust_marker: Option<TrustMarker<'_>>,
 ) -> CachedArtifactBundle {
     CachedArtifactBundle {
         provenance: ArtifactProvenance::Remote,
@@ -1061,8 +1422,8 @@ fn cached_bundle_for_entry(
         entry_dir,
         rustc_version,
         cache_key,
-        verified_marker_version: None,
-        verified_marker_policy: None,
+        verified_marker_version: trust_marker.map(|marker| marker.version),
+        verified_marker_policy: trust_marker.map(|marker| marker.policy.to_owned()),
         _lease_lock: lease_lock,
     }
 }
@@ -1073,6 +1434,7 @@ fn cached_bundle_for_entry(
 /// row and gains the incoming bundle's names instead of replacing them.
 /// The merge runs entirely under the caller's exclusive entry lock, so no
 /// state ever names a file the directory does not hold (stow#1044).
+#[allow(clippy::too_many_arguments)]
 async fn merge_downloaded_bundle_into_entry(
     config: &StowConfig,
     connection: &sqlx::SqlitePool,
@@ -1081,6 +1443,7 @@ async fn merge_downloaded_bundle_into_entry(
     entry: &ArtifactCacheEntryRow,
     entry_dir: PathBuf,
     write_lease: FileLock,
+    trust_marker: Option<TrustMarker<'_>>,
 ) -> stow_types::error::Result<CachedArtifactBundle> {
     let tier = CacheTier::CratesIo;
     let version_dir = config.tier_version_dir(tier, &request.rustc_version);
@@ -1103,6 +1466,9 @@ async fn merge_downloaded_bundle_into_entry(
         now_millis(),
     )
     .await?;
+    if let Some(marker) = trust_marker {
+        update_trust_marker_columns(connection, &request.rustc_version, &cache_key, marker).await?;
+    }
     drop(write_lease);
     let lease_lock = tokio::task::spawn_blocking({
         let version_dir = version_dir.clone();
@@ -1124,6 +1490,7 @@ async fn merge_downloaded_bundle_into_entry(
         cache_key,
         merge.size_bytes,
         lease_lock,
+        trust_marker,
     ))
 }
 
@@ -2484,7 +2851,11 @@ fn prepare_tier_cache_blocking(
             continue;
         }
         let file_name = entry.file_name();
-        if file_name == rustc_version || file_name == VERSION_LEASES_DIR || file_name == CC_DIR {
+        if file_name == rustc_version
+            || file_name == VERSION_LEASES_DIR
+            || file_name == CC_DIR
+            || file_name == BUILD_SCRIPTS_DIR
+        {
             continue;
         }
         let stale_path = entry.path();
@@ -2611,7 +2982,7 @@ pub fn local_build_output_specs(
     if parsed.emit.contains("link")
         && (parsed.produces_dynamic_library() || parsed.is_build_script())
     {
-        let source = parsed
+        let mut source = parsed
             .output_linked_image_path(host)
             .map_err(stow_types::error::Error::msg)?
             .ok_or_else(|| {
@@ -2620,6 +2991,15 @@ pub fn local_build_output_specs(
                     parsed.crate_name
                 )
             })?;
+        // A crates.io build-script binary is wrapped before `Answer::Received`
+        // so Cargo executes the thin-client launcher immediately; capture the
+        // real compiled binary from its `.stow-real` sibling into the cache.
+        if parsed.is_build_script() {
+            let real_path = crate::wrapper_shim::build_script_real_path(&source);
+            if real_path.is_file() {
+                source = real_path;
+            }
+        }
         let file_name = output_file_name(
             &stable_parsed
                 .output_linked_image_path(host)
@@ -4657,6 +5037,30 @@ async fn replace_artifact_cache_metadata(
     last_accessed_ms: u64,
     metadata: &CacheEntryMetadata<'_>,
 ) -> stow_types::error::Result<()> {
+    replace_artifact_cache_metadata_with_marker(
+        connection,
+        rustc_version,
+        cache_key,
+        relative_dir,
+        size_bytes,
+        last_accessed_ms,
+        metadata,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replace_artifact_cache_metadata_with_marker(
+    connection: &sqlx::SqlitePool,
+    rustc_version: &str,
+    cache_key: &str,
+    relative_dir: &str,
+    size_bytes: u64,
+    last_accessed_ms: u64,
+    metadata: &CacheEntryMetadata<'_>,
+    trust_marker: Option<TrustMarker<'_>>,
+) -> stow_types::error::Result<()> {
     // One entry owns its child rows. Replacing the parent cascades the old
     // children away; a new entry has none to delete. Keep the replacement
     // and all its children on one connection in one atomic commit.
@@ -4669,6 +5073,7 @@ async fn replace_artifact_cache_metadata(
         size_bytes,
         last_accessed_ms,
         metadata,
+        trust_marker,
     )
     .await?;
     insert_artifact_cache_outputs(&mut transaction, rustc_version, cache_key, metadata.outputs)
@@ -4684,9 +5089,11 @@ async fn replace_artifact_cache_metadata(
     Ok(())
 }
 
-/// Insert or refresh the `artifact_cache_entries` row. A rewrite clears the
-/// verified-trust marker columns: the marker attests to the bytes that were
-/// verified, and a replacement entry has not been verified yet.
+/// Insert or refresh the `artifact_cache_entries` row. When `trust_marker` is
+/// `None`, clears the verified-trust marker columns so a replacement entry is
+/// not falsely marked verified; when `Some`, stamps the verified marker
+/// atomically in the same transaction.
+#[allow(clippy::too_many_arguments)]
 async fn insert_artifact_cache_entry(
     connection: &mut sqlx::SqliteConnection,
     rustc_version: &str,
@@ -4695,6 +5102,7 @@ async fn insert_artifact_cache_entry(
     size_bytes: u64,
     last_accessed_ms: u64,
     metadata: &CacheEntryMetadata<'_>,
+    trust_marker: Option<TrustMarker<'_>>,
 ) -> stow_types::error::Result<()> {
     // Delete-then-insert rather than `INSERT OR REPLACE`: a REPLACE's
     // implicit delete fires no delete trigger, and the triggers are what
@@ -4707,7 +5115,7 @@ async fn insert_artifact_cache_entry(
     sqlx::query(
         "INSERT INTO artifact_cache_entries \
          (rustc_version, cache_key, relative_dir, size_bytes, last_accessed_ms, oci_reference, oci_digest, compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, compile_millis, target, profile_json, emit_json, kind_json, crate_types_json, verified_marker_version, verified_marker_policy, provenance, reach) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(rustc_version)
     .bind(cache_key)
@@ -4736,6 +5144,8 @@ async fn insert_artifact_cache_entry(
     .bind(serde_json::to_string(metadata.emit)?)
     .bind(serde_json::to_string(metadata.kind)?)
     .bind(serde_json::to_string(metadata.crate_types)?)
+    .bind(trust_marker.map(|marker| i64::from(marker.version)))
+    .bind(trust_marker.map(|marker| marker.policy))
     .bind(metadata.provenance.as_column())
     .bind(metadata.reach.to_int())
     .execute(connection)
@@ -4845,16 +5255,34 @@ pub async fn persist_cached_bundle_trust_marker(
         ));
     }
     let connection = config.tier_db_pool(bundle.tier).await?;
+    update_trust_marker_columns(
+        &connection,
+        &bundle.rustc_version,
+        &bundle.cache_key,
+        TrustMarker {
+            version: marker_version,
+            policy: marker_policy,
+        },
+    )
+    .await
+}
+
+async fn update_trust_marker_columns(
+    connection: &sqlx::SqlitePool,
+    rustc_version: &str,
+    cache_key: &str,
+    marker: TrustMarker<'_>,
+) -> stow_types::error::Result<()> {
     let result = sqlx::query(
         "UPDATE artifact_cache_entries \
          SET verified_marker_version = ?, verified_marker_policy = ? \
          WHERE rustc_version = ? AND cache_key = ?",
     )
-    .bind(i64::from(marker_version))
-    .bind(marker_policy)
-    .bind(&bundle.rustc_version)
-    .bind(&bundle.cache_key)
-    .execute(&connection)
+    .bind(i64::from(marker.version))
+    .bind(marker.policy)
+    .bind(rustc_version)
+    .bind(cache_key)
+    .execute(connection)
     .await?;
     if result.rows_affected() != 1 {
         return Err(stow_types::stow_error!(
@@ -8586,6 +9014,7 @@ pub mod tests {
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         }
     }
 

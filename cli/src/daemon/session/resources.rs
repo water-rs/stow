@@ -34,8 +34,10 @@ pub struct CacheDirHandles {
     bucket_handles: BucketCacheHandles,
     fuse_mount: Arc<std::sync::Mutex<Option<Arc<FuseMount>>>>,
     cc_cache: crate::cc::CcDaemonCache,
+    build_script_cache: crate::build_script_cache::BuildScriptDaemonCache,
     non_additive_cache: NonAdditiveCache,
     stats_buffer: Arc<std::sync::Mutex<StatsDelta>>,
+    inflight_prefetches: crate::prefetch::InflightPrefetches,
 }
 
 impl Default for CacheDirHandles {
@@ -50,8 +52,10 @@ impl Default for CacheDirHandles {
             bucket_handles: BucketCacheHandles::default(),
             fuse_mount: Arc::default(),
             cc_cache: crate::cc::CcDaemonCache::default(),
+            build_script_cache: crate::build_script_cache::BuildScriptDaemonCache::default(),
             non_additive_cache: Arc::default(),
             stats_buffer: Arc::default(),
+            inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
         }
     }
 }
@@ -67,6 +71,7 @@ impl CacheDirHandles {
         config.bucket_handles = self.bucket_handles.clone();
         config.non_additive_cache = Arc::clone(&self.non_additive_cache);
         config.stats_buffer = Some(Arc::clone(&self.stats_buffer));
+        config.inflight_prefetches = self.inflight_prefetches.clone();
     }
 
     /// Flush buffered local usage statistics for this cache directory to
@@ -136,6 +141,13 @@ impl CacheDirHandles {
     #[must_use]
     pub const fn cc_cache(&self) -> &crate::cc::CcDaemonCache {
         &self.cc_cache
+    }
+
+    /// Daemon-shared build-script binary/header hash and `rustc -vV` memo for
+    /// this cache directory.
+    #[must_use]
+    pub const fn build_script_cache(&self) -> &crate::build_script_cache::BuildScriptDaemonCache {
+        &self.build_script_cache
     }
 }
 

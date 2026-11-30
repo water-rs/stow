@@ -238,6 +238,11 @@ pub struct ArtifactIndexRow {
     pub bundle_digest: String,
     /// Byte length of that blob.
     pub bundle_size: u64,
+    /// Wall-clock milliseconds the captured rustc invocation took (`0` when
+    /// absent on an older index row). Used by the CLI to bound per-unit
+    /// download waits against local compilation cost (stow#676).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub compile_millis: u64,
     /// Primary artifact kind (rlib / dylib / proc-macro).
     pub artifact_kind: ArtifactKind,
     /// Declared Rust crate types.
@@ -266,6 +271,11 @@ pub struct ArtifactIndexRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub min_glibc: Option<crate::glibc::GlibcVersion>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl ArtifactIndexRow {
@@ -815,6 +825,7 @@ mod tests {
             compile_key: format!("{c_metadata}{c_metadata}"),
             bundle_digest: format!("sha256:{c_metadata:0>64}"),
             bundle_size: 1234,
+            compile_millis: 0,
             artifact_kind: ArtifactKind::Rlib,
             crate_types: vec![RustCrateType::Rlib],
             profile: Profile {
