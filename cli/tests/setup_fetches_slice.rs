@@ -957,28 +957,6 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
                 .success()
         );
 
-        // Populate `lockfile_graph_cache` for `subset_dir` before `stow check`
-        // so `unit_nodes` and superset candidates are present ahead of cargo
-        // instead of racing background `--unit-graph` enrichment on a 1-crate
-        // project. `stow predict` runs in-process without contacting the
-        // resident daemon, so `s_check` below still exercises the daemon's
-        // slice reload under `STOW_INDEX_REFRESH_SECS=0`.
-        let mut s_predict = Command::new(env!("CARGO_BIN_EXE_stow-cli"));
-        s_predict
-            .arg("predict")
-            .current_dir(subset_dir.path())
-            .env("CARGO_HOME", cargo_home.path());
-        hermetic_stow_env(&mut s_predict, &s_stack.url, cache.path(), &home);
-        assert!(
-            s_predict
-                .env("STOW_VERIFY_MODE", "mock-key")
-                .env("STOW_MOCK_PUBLIC_KEY_PATH", &public_key_path)
-                .output()
-                .expect("subset stow predict")
-                .status
-                .success()
-        );
-
         let mut s_check = Command::new(env!("CARGO_BIN_EXE_stow-cli"));
         s_check
             .arg("check")
