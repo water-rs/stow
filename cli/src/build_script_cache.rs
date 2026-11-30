@@ -101,11 +101,41 @@ impl StatKey {
 /// Held inside `CacheDirHandles` (no global state).
 #[derive(Debug, Clone, Default)]
 pub struct BuildScriptDaemonCache {
+    binary_hashes: Arc<Mutex<HashMap<StatKey, String>>>,
     file_hashes: Arc<Mutex<HashMap<StatKey, String>>>,
     rustc_verbose: Arc<Mutex<HashMap<StatKey, Vec<u8>>>>,
 }
 
 impl BuildScriptDaemonCache {
+    /// Compute or reuse the BLAKE3 hex digest of an immutable build-script
+    /// binary at `path` (`.stow-real`, atomically renamed once and never edited
+    /// in place).
+    fn hash_immutable_binary(&self, path: &Path) -> std::io::Result<String> {
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        let key = StatKey::of_metadata(path.to_path_buf(), &meta);
+        if let Some(cached) = self
+            .binary_hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let digest = blake3_file_uncached(path)?;
+        self.binary_hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, digest.clone());
+        Ok(digest)
+    }
+
     /// Compute or reuse the SHA-256 hex digest of a regular file at `path`.
     fn sha256_file(&self, path: &Path) -> std::io::Result<String> {
         let meta = fs::metadata(path)?;
@@ -343,7 +373,7 @@ pub fn plan_build_script_blocking(
         return BuildScriptPlanDecision::Passthrough;
     };
 
-    let Ok(real_binary_sha256) = bs_cache.sha256_file(&eligible.real_exe) else {
+    let Ok(real_binary_sha256) = bs_cache.hash_immutable_binary(&eligible.real_exe) else {
         return BuildScriptPlanDecision::Passthrough;
     };
 
@@ -600,6 +630,8 @@ fn materialize_out_dir(
 ) -> stow_types::error::Result<()> {
     fs::create_dir_all(current_out_dir)
         .wrap_err_with(|| format!("create OUT_DIR {}", current_out_dir.display()))?;
+    let mut files: Vec<(&Path, bool)> = Vec::new();
+    let mut symlinks: Vec<(&Path, &Path)> = Vec::new();
     for entry in entries {
         if !is_safe_relative_path(&entry.relative_path) {
             return Err(stow_types::stow_error!(
@@ -614,22 +646,105 @@ fn materialize_out_dir(
                     .wrap_err_with(|| format!("create OUT_DIR subdir {}", dest.display()))?;
             }
             RecordedOutDirKind::File { executable } => {
-                if let Some(parent) = dest.parent() {
+                if let Some(parent) = dest.parent()
+                    && !parent.exists()
+                {
                     fs::create_dir_all(parent)
                         .wrap_err_with(|| format!("create OUT_DIR parent {}", parent.display()))?;
                 }
-                let src = cached_out.join(&entry.relative_path);
-                materialize_single_file(&src, &dest, *executable)?;
+                files.push((&entry.relative_path, *executable));
             }
             RecordedOutDirKind::Symlink { target } => {
-                if let Some(parent) = dest.parent() {
+                if let Some(parent) = dest.parent()
+                    && !parent.exists()
+                {
                     fs::create_dir_all(parent).wrap_err_with(|| {
                         format!("create OUT_DIR symlink parent {}", parent.display())
                     })?;
                 }
-                materialize_symlink(target, &dest)?;
+                symlinks.push((&entry.relative_path, target));
             }
         }
+    }
+    materialize_regular_files(cached_out, current_out_dir, &files)?;
+    for (rel, target) in symlinks {
+        materialize_symlink(target, &current_out_dir.join(rel))?;
+    }
+    Ok(())
+}
+
+/// Fan out regular-file materialization across `available_parallelism` threads
+/// when an `OUT_DIR` holds many files (e.g. `jemalloc-sys` / `libgit2-sys`).
+const PARALLEL_MATERIALIZE_THRESHOLD: usize = 16;
+
+fn materialize_regular_files(
+    cached_out: &Path,
+    current_out_dir: &Path,
+    files: &[(&Path, bool)],
+) -> stow_types::error::Result<()> {
+    if files.len() < PARALLEL_MATERIALIZE_THRESHOLD {
+        for &(rel, executable) in files {
+            materialize_single_file(
+                &cached_out.join(rel),
+                &current_out_dir.join(rel),
+                executable,
+            )?;
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(files.len());
+    if workers <= 1 {
+        for &(rel, executable) in files {
+            materialize_single_file(
+                &cached_out.join(rel),
+                &current_out_dir.join(rel),
+                executable,
+            )?;
+        }
+        return Ok(());
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let first_err: Mutex<Option<stow_types::error::Error>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some()
+                    {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(rel, executable)) = files.get(idx) else {
+                        break;
+                    };
+                    if let Err(err) = materialize_single_file(
+                        &cached_out.join(rel),
+                        &current_out_dir.join(rel),
+                        executable,
+                    ) {
+                        let mut guard = first_err
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Err(err);
     }
     Ok(())
 }
@@ -639,36 +754,39 @@ fn materialize_single_file(
     dest: &Path,
     executable: bool,
 ) -> stow_types::error::Result<()> {
-    let staged = crate::inject::stage_clone(src, dest).wrap_err_with(|| {
+    if fs::symlink_metadata(dest).is_ok() {
+        let _ = fs::remove_file(dest);
+    }
+    if !crate::fuse_cow::try_virtual_clone(src, dest).wrap_err_with(|| {
         format!(
-            "clone cached build-script output {} into {}",
+            "virtual-clone cached build-script output {} into {}",
             src.display(),
             dest.display()
         )
-    })?;
-    let (_, staged_path) = staged.into_parts();
+    })? && reflink_copy::reflink(src, dest).is_err()
+    {
+        fs::copy(src, dest).wrap_err_with(|| {
+            format!(
+                "copy cached build-script output {} into {}",
+                src.display(),
+                dest.display()
+            )
+        })?;
+    }
     #[cfg(unix)]
     if executable {
         use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = fs::metadata(&staged_path)
-            .wrap_err_with(|| format!("stat {}", staged_path.display()))?
+        let mut perms = fs::metadata(dest)
+            .wrap_err_with(|| format!("stat {}", dest.display()))?
             .permissions();
-        perms.set_mode(perms.mode() | 0o111);
-        fs::set_permissions(&staged_path, perms)
-            .wrap_err_with(|| format!("chmod +x {}", staged_path.display()))?;
+        if (perms.mode() & 0o111) == 0 {
+            perms.set_mode(perms.mode() | 0o111);
+            fs::set_permissions(dest, perms)
+                .wrap_err_with(|| format!("chmod +x {}", dest.display()))?;
+        }
     }
     #[cfg(not(unix))]
     let _ = executable;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&staged_path)
-        .or_else(|_| fs::File::open(&staged_path))
-        .wrap_err_with(|| format!("open staged output {}", staged_path.display()))?;
-    let _ = file.set_modified(SystemTime::now());
-    drop(file);
-    fs::rename(&staged_path, dest)
-        .wrap_err_with(|| format!("place materialized build-script output {}", dest.display()))?;
     Ok(())
 }
 
@@ -1180,6 +1298,13 @@ fn is_safe_relative_path(path: &Path) -> bool {
 fn pinned_slot_name(out_dir_str: &str) -> String {
     let digest = blake3::hash(out_dir_str.as_bytes()).to_hex();
     format!("pinned-{}", &digest.as_str()[..16])
+}
+
+fn blake3_file_uncached(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut file)?;
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn sha256_file_uncached(path: &Path) -> std::io::Result<String> {
