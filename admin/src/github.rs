@@ -18,7 +18,24 @@ use zenwave::{Client, ResponseExt};
 pub const REPO: &str = "water-rs/stow";
 
 pub const API_BASE: &str = "https://api.github.com";
+/// `STOW_GITHUB_API_BASE` — test-only loopback override of [`API_BASE`].
+/// Production never sets it; a mock/e2e harness points it at a loopback
+/// fixture.
+pub const API_BASE_ENV: &str = "STOW_GITHUB_API_BASE";
 pub const USER_AGENT: &str = "stow-admin";
+
+/// REST base GitHub calls target: [`API_BASE`], unless [`API_BASE_ENV`]
+/// names a loopback fixture.
+///
+/// # Errors
+/// The override is set but does not parse as a URL or names a
+/// non-loopback host.
+pub fn api_base() -> stow_types::error::Result<String> {
+    let Ok(base) = std::env::var(API_BASE_ENV) else {
+        return Ok(API_BASE.to_owned());
+    };
+    crate::cloudflare::loopback_base(API_BASE_ENV, &base)
+}
 /// Workflow file whose runs `runs failures`, `builds digest` and the
 /// watchdog's pipeline signals inspect — the batch workflow, whose
 /// runs carry every leg (stow#833). Spelled once in `stow_types` with
@@ -48,6 +65,33 @@ pub async fn get_path<T: serde::de::DeserializeOwned>(
     get_path_result(token, path, backoff)
         .await
         .map_err(|error| stow_error!("GET {url}: {error}"))
+}
+
+/// `GET` an absolute path under `api_base` (leading `/`) and decode the
+/// JSON body with the GitHub v3 media type.
+pub async fn get_at<T: serde::de::DeserializeOwned>(
+    api_base: &str,
+    token: &str,
+    path: &str,
+    backoff: Backoff,
+) -> stow_types::error::Result<T> {
+    let url = format!("{api_base}{path}");
+    let response = send_get(
+        Some(token),
+        &url,
+        Some("application/vnd.github+json"),
+        None,
+        backoff,
+    )
+    .await
+    .map_err(|error| stow_error!("GET {url}: {error}"))?;
+    response
+        .error_for_status()
+        .await
+        .map_err(|error| stow_error!("GET {url}: {error}"))?
+        .into_json()
+        .await
+        .map_err(|error| stow_error!("read {url}: {error}"))
 }
 
 /// `GET` an absolute `api.github.com` path (leading `/`) and decode the
@@ -447,10 +491,21 @@ pub async fn patch<T: serde::de::DeserializeOwned>(
     path: &str,
     body: &(impl serde::Serialize + Sync),
 ) -> stow_types::error::Result<T> {
+    patch_at(API_BASE, token, &format!("/repos/{REPO}/{path}"), body).await
+}
+
+/// `PATCH` an absolute path under `api_base` (leading `/`) with a JSON
+/// body and decode the JSON response.
+pub async fn patch_at<T: serde::de::DeserializeOwned>(
+    api_base: &str,
+    token: &str,
+    path: &str,
+    body: &(impl serde::Serialize + Sync),
+) -> stow_types::error::Result<T> {
     Ok(send_json(
         token,
         zenwave::Method::PATCH,
-        &format!("{API_BASE}/repos/{REPO}/{path}"),
+        &format!("{api_base}{path}"),
         Some(body),
     )
     .await?)

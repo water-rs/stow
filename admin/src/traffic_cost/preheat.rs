@@ -9,8 +9,13 @@
 //!
 //! ```text
 //! monthly = releases/month × (wave cost per node × production nodes + wave trigger)
-//!         + days/month    × (resubmit cost per node × production nodes + daily trigger)
+//!         + days/month    × (((1 - churn) × resubmit + churn × wave) × production nodes + daily trigger)
 //! ```
+//!
+//! Each daily resubmit also inserts a `churn` fraction of nodes that are new
+//! since the previous day (crates.io releases and lane list turnover,
+//! stow#1401); those new nodes build and pay the measured wave cost per node,
+//! while the remaining `1 - churn` fraction pays the unchanged resubmit cost.
 //!
 //! The per-node costs are the report's measured phase totals over the
 //! reduced wave's node count. That scaling is valid because the same
@@ -186,6 +191,9 @@ pub struct PreheatMonthly {
     pub releases_per_month: f64,
     /// Daily resubmits per month.
     pub resubmits_per_month: f64,
+    /// Fraction of `production_nodes` newly inserted on an average daily
+    /// resubmit between stable rustc releases (stow#1401).
+    pub daily_churn_rate: f64,
     /// One wave's cost per node.
     pub wave: PerNode,
     /// One resubmit's cost per node.
@@ -219,6 +227,12 @@ impl PreheatMonthly {
         }
         if production.nodes == 0 {
             return Err("production wave planned 0 nodes".to_owned());
+        }
+        let daily_churn_rate = model.cadence.daily_preheat_churn_rate;
+        if !daily_churn_rate.is_finite() || !(0.0..=1.0).contains(&daily_churn_rate) {
+            return Err(format!(
+                "daily_preheat_churn_rate must be within 0.0..=1.0, got {daily_churn_rate}"
+            ));
         }
         let preheat_run_deliveries = f64::from(RunForwards::DELIVERIES) + PREHEAT_JOB_DELIVERIES;
         Ok(Self {
@@ -255,6 +269,7 @@ impl PreheatMonthly {
             production_nodes: production.nodes,
             releases_per_month: model.monthly_stable_releases(),
             resubmits_per_month: model.monthly_resubmits(),
+            daily_churn_rate,
             wave: PerNode::of(
                 &report.wave,
                 report.nodes,
@@ -306,9 +321,18 @@ impl PreheatMonthly {
                 _ => return None,
             };
         let nodes = self.production_nodes as f64;
-        Some(self.resubmits_per_month.mul_add(
-            pick(&self.resubmit).mul_add(nodes, resubmit_fixed),
-            self.releases_per_month * pick(&self.wave).mul_add(nodes, wave_fixed),
+        let wave_equiv_nodes = self
+            .resubmits_per_month
+            .mul_add(self.daily_churn_rate, self.releases_per_month)
+            * nodes;
+        let unchanged_resubmit_nodes =
+            self.resubmits_per_month * (1.0 - self.daily_churn_rate) * nodes;
+        let fixed = self
+            .releases_per_month
+            .mul_add(wave_fixed, self.resubmits_per_month * resubmit_fixed);
+        Some(wave_equiv_nodes.mul_add(
+            pick(&self.wave),
+            unchanged_resubmit_nodes.mul_add(pick(&self.resubmit), fixed),
         ))
     }
 }
@@ -416,14 +440,31 @@ mod tests {
             .expect("priced phases");
         assert_eq!(preheat.wave.worker_cpu_ms, 33.9);
         assert_eq!(preheat.resubmit.worker_cpu_ms, 142.0);
-        let expected = preheat.releases_per_month.mul_add(
-            33_900.0 + preheat.wave_trigger_cpu.measured_ms,
-            preheat.resubmits_per_month * (142_000.0 + preheat.resubmit_trigger_cpu.measured_ms),
+        let churn = preheat.daily_churn_rate;
+        let wave_mult = preheat
+            .resubmits_per_month
+            .mul_add(churn, preheat.releases_per_month);
+        let resubmit_mult = preheat.resubmits_per_month * (1.0 - churn);
+        let expected = wave_mult.mul_add(
+            33_900.0,
+            resubmit_mult.mul_add(
+                142_000.0,
+                preheat.releases_per_month.mul_add(
+                    preheat.wave_trigger_cpu.measured_ms,
+                    preheat.resubmits_per_month * preheat.resubmit_trigger_cpu.measured_ms,
+                ),
+            ),
         );
         assert!((preheat.monthly("workers", "cpu_ms").expect("CPU") - expected).abs() < 1e-6);
-        let expected_budget = preheat.releases_per_month.mul_add(
-            57_800.0 + preheat.wave_trigger_cpu.budget_ms,
-            preheat.resubmits_per_month * (282_000.0 + preheat.resubmit_trigger_cpu.budget_ms),
+        let expected_budget = wave_mult.mul_add(
+            57_800.0,
+            resubmit_mult.mul_add(
+                282_000.0,
+                preheat.releases_per_month.mul_add(
+                    preheat.wave_trigger_cpu.budget_ms,
+                    preheat.resubmits_per_month * preheat.resubmit_trigger_cpu.budget_ms,
+                ),
+            ),
         );
         assert!(
             (preheat
@@ -462,9 +503,11 @@ mod tests {
     #[test]
     fn covered_cpu_scales_wave_and_resubmit_with_their_own_cadence() {
         let preheat = monthly(50, 5_000);
-        let expected = preheat
-            .releases_per_month
-            .mul_add(10_000.0, preheat.resubmits_per_month * 2_000.0);
+        let wave_mult = preheat
+            .resubmits_per_month
+            .mul_add(preheat.daily_churn_rate, preheat.releases_per_month);
+        let resubmit_mult = preheat.resubmits_per_month * (1.0 - preheat.daily_churn_rate);
+        let expected = wave_mult.mul_add(10_000.0, resubmit_mult * 2_000.0);
         let actual = preheat.monthly("workers", "cpu_ms").expect("covered CPU");
         assert!((actual - expected).abs() < 1e-6, "{actual}");
         assert_eq!(preheat.wave_trigger_cpu.measured_ms, 0.0);
@@ -492,12 +535,14 @@ mod tests {
                     .expect("fixed trigger prices");
             assert_eq!(preheat.wave_trigger_cpu.measured_ms, 32.0);
             assert_eq!(preheat.resubmit_trigger_cpu.measured_ms, 75.0);
-            let phase = preheat.releases_per_month.mul_add(
-                preheat.wave.worker_cpu_ms
-                    * f64::from(u32::try_from(nodes).expect("test node count")),
-                preheat.resubmits_per_month
-                    * preheat.resubmit.worker_cpu_ms
-                    * f64::from(u32::try_from(nodes).expect("test node count")),
+            let n = f64::from(u32::try_from(nodes).expect("test node count"));
+            let wave_mult = preheat
+                .resubmits_per_month
+                .mul_add(preheat.daily_churn_rate, preheat.releases_per_month);
+            let resubmit_mult = preheat.resubmits_per_month * (1.0 - preheat.daily_churn_rate);
+            let phase = wave_mult.mul_add(
+                preheat.wave.worker_cpu_ms * n,
+                resubmit_mult * preheat.resubmit.worker_cpu_ms * n,
             );
             let fixed = preheat
                 .releases_per_month
@@ -599,11 +644,104 @@ mod tests {
         // Worker lifecycle.
         assert!((preheat.wave.worker_requests - 12.2).abs() < 1e-12);
         assert_eq!(preheat.resubmit.worker_requests, 0.0);
-        let expected = preheat
+        let wave_mult = preheat
             .resubmits_per_month
-            .mul_add(13.0, preheat.releases_per_month * 12_207.0);
+            .mul_add(preheat.daily_churn_rate, preheat.releases_per_month);
+        let expected = wave_mult.mul_add(
+            12_200.0,
+            preheat
+                .releases_per_month
+                .mul_add(7.0, preheat.resubmits_per_month * 13.0),
+        );
         let requests = preheat.monthly("workers", "requests").expect("counted");
         assert!((requests - expected).abs() < 1e-6);
+    }
+
+    /// stow#1401: nodes new since the previous day's submission pay the wave's
+    /// per-node cost rather than the zero-change resubmit cost.
+    #[test]
+    fn inter_wave_churn_prices_new_daily_nodes_at_wave_cost() {
+        use crate::preheat_cost::report::{EventKind, KindCost};
+
+        let mut report = test_report(100);
+        report.report.wave.kinds = vec![KindCost {
+            kind: EventKind::Completion,
+            events: 100,
+            rows_read: 500,
+            rows_written: 200,
+        }];
+        report.report.wave.rows_read = 500;
+        report.report.wave.rows_written = 200;
+        // Zero-change resubmit builds nothing and sends a single submit batch.
+        report.report.resubmit.kinds = vec![KindCost {
+            kind: EventKind::Submit,
+            events: 1,
+            rows_read: 100,
+            rows_written: 0,
+        }];
+        report.report.resubmit.rows_read = 100;
+        report.report.resubmit.rows_written = 0;
+
+        let mut base_model = model();
+        base_model.cadence.daily_preheat_churn_rate = 0.0;
+        let zero = PreheatMonthly::new(
+            &base_model,
+            &report,
+            &test_production(10_000),
+            &fixture_cpu(|_| 0.0),
+        )
+        .expect("zero churn");
+
+        let mut churn_model = model();
+        churn_model.cadence.daily_preheat_churn_rate = 0.031;
+        let churn = PreheatMonthly::new(
+            &churn_model,
+            &report,
+            &test_production(10_000),
+            &fixture_cpu(|_| 0.0),
+        )
+        .expect("3.1% churn");
+
+        // 30 daily resubmits × 3.1% × 10,000 nodes = 9,300 new nodes/month,
+        // each moving from resubmit's 0.01 DO req/node to wave's 1.0 DO req/node.
+        let delta_req = churn.monthly("durable_objects", "requests").unwrap()
+            - zero.monthly("durable_objects", "requests").unwrap();
+        let expected_delta = 30.0 * 0.031 * 10_000.0 * (1.0 - 0.01);
+        assert!(
+            (delta_req - expected_delta).abs() < 1e-6,
+            "delta {delta_req} != {expected_delta}"
+        );
+
+        // At 100% daily churn, every daily resubmit's nodes pay full wave cost.
+        let mut full_model = model();
+        full_model.cadence.daily_preheat_churn_rate = 1.0;
+        let full = PreheatMonthly::new(
+            &full_model,
+            &report,
+            &test_production(10_000),
+            &fixture_cpu(|_| 0.0),
+        )
+        .expect("full churn");
+        let expected_full = (full.releases_per_month + full.resubmits_per_month) * 10_001.0;
+        assert!(
+            (full.monthly("durable_objects", "requests").unwrap() - expected_full).abs() < 1e-6
+        );
+
+        // Out-of-range churn rates fail fast.
+        for bad in [-0.01, 1.01, f64::NAN] {
+            let mut bad_model = model();
+            bad_model.cadence.daily_preheat_churn_rate = bad;
+            assert!(
+                PreheatMonthly::new(
+                    &bad_model,
+                    &report,
+                    &test_production(10_000),
+                    &fixture_cpu(|_| 0.0),
+                )
+                .is_err(),
+                "churn rate {bad} must fail"
+            );
+        }
     }
 
     #[test]

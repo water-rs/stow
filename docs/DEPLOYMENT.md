@@ -487,6 +487,30 @@ equivalent:
 skyzen deploy --provider cloudflare --manifest edge/Skyzen.toml
 ```
 
+### On-demand production rollback
+
+`.github/workflows/rollback.yml` rolls production back to a previous release
+tag (`v<MAJOR.MINOR.PATCH>`) in one `workflow_dispatch`, without certification,
+a canary split, or wait timers (stow#1532). It runs in the `operations`
+environment (release tags only) using the commit's signed `stow-admin` binary
+(`stow-admin deploy rollback`):
+
+- **`rollback_edge`** (default `true`): resolves `target_tag`'s Cloudflare
+  Worker version from Cloudflare's version/deployment metadata (`deploy-edge.yml`
+  stamps `deploy-edge: v<version>` on every promoted deployment; pass
+  `edge_version_id` to select an unannotated version explicitly) and creates a
+  100% deployment pointing directly at it.
+- **`rollback_cli`** (default `true`): marks the bad GitHub Release (`bad_tag`,
+  or the repository's current `latest` when omitted) as a prerelease and
+  promotes `target_tag`'s GitHub Release back to `latest`.
+
+Each half can run alone, and `dry_run=true` resolves targets and prints the
+plan without mutating Cloudflare or GitHub Releases.
+
+```sh
+gh workflow run rollback.yml --ref v0.21.6 -f target_tag=v0.21.6 -f reason="incident #..."
+```
+
 ## CI runner (GitHub Actions)
 
 Trusted builds are `.github/workflows/build-crate.yml` on a release tag

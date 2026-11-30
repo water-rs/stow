@@ -56,17 +56,18 @@ Validation happens once per command, before the resolve pool starts:
   repository moved — and the checkout's `HEAD` must equal it before
   anything else happens; an undeclared project resolves its
   default-branch HEAD. Each source is fetched by its exact commit the
-  same way projects are (shallow fetch plus recursive submodules).
+  same way projects are (shallow fetch plus reachable submodules,
+  reusing bare mirrors under `<resolve-root>/git-cache` when available).
 - **Acquisition-only.** Source fetches run during the project's own
   resolve, inside its scratch checkout, before the workspace resolve
   reads the tree — the source's `Cargo.lock` files are dropped under
-  the same rule as the project's. Nothing is persisted or cached
-  between resolves; scheduler, serving, and idle costs are unchanged.
+  the same rule as the project's. Scheduler, serving, and idle costs
+  are unchanged.
 - **Concurrency.** All of a project's destinations are created and
   proven disjoint first (a declaration that aliases an existing or
   sibling destination never gets half-fetched), then independent
-  source fetches fan out across at most four worker threads — so the
-  four-lane project pool bounds source fetches at sixteen in flight.
+  source fetches fan out across at most the host's available
+  parallelism in scoped threads.
 - **Ordering.** The project's manifest is selected on its own
   checkout before any source lands, so an imported tree's
   manifest+lockfile pair can never displace the manifest the project

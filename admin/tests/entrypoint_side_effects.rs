@@ -16,10 +16,10 @@ use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use serde_json::{Value, json};
 
 /// One inbound request the loopback server recorded.
@@ -518,4 +518,394 @@ fn a_submit_without_an_edge_fails_before_it_resolves() {
             "{lane:?} --yes stderr:\n{stderr}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// deploy rollback (stow#1532)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct RollbackRecorded {
+    method: String,
+    path: String,
+    auth: Option<String>,
+    body: String,
+}
+
+#[derive(Debug)]
+struct RollbackMock {
+    requests: Mutex<Vec<RollbackRecorded>>,
+}
+
+struct RollbackServer {
+    addr: std::net::SocketAddr,
+    state: Arc<RollbackMock>,
+    _thread: std::thread::JoinHandle<()>,
+}
+
+impl RollbackMock {
+    fn record(&self, method: &str, path: String, headers: &HeaderMap, body: String) {
+        self.requests.lock().unwrap().push(RollbackRecorded {
+            method: method.to_owned(),
+            path,
+            auth: headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            body,
+        });
+    }
+}
+
+async fn rb_versions(
+    State(st): State<Arc<RollbackMock>>,
+    Path((acct, script)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    st.record(
+        "GET",
+        format!("/accounts/{acct}/workers/scripts/{script}/versions"),
+        &headers,
+        String::new(),
+    );
+    Json(json!({
+        "success": true,
+        "errors": [],
+        "result": {
+            "items": [
+                { "id": "ver-217", "annotations": {} },
+                { "id": "ver-216", "annotations": {} }
+            ]
+        }
+    }))
+}
+
+async fn rb_deployments_get(
+    State(st): State<Arc<RollbackMock>>,
+    Path((acct, script)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    st.record(
+        "GET",
+        format!("/accounts/{acct}/workers/scripts/{script}/deployments"),
+        &headers,
+        String::new(),
+    );
+    Json(json!({
+        "success": true,
+        "errors": [],
+        "result": {
+            "deployments": [
+                {
+                    "id": "dep-217",
+                    "versions": [{ "version_id": "ver-217", "percentage": 100.0 }],
+                    "annotations": { "workers/message": "deploy-edge: v0.21.7" }
+                },
+                {
+                    "id": "dep-216",
+                    "versions": [{ "version_id": "ver-216", "percentage": 100.0 }],
+                    "annotations": { "workers/message": "deploy-edge: v0.21.6" }
+                }
+            ]
+        }
+    }))
+}
+
+async fn rb_deployments_post(
+    State(st): State<Arc<RollbackMock>>,
+    Path((acct, script)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: String,
+) -> impl IntoResponse {
+    st.record(
+        "POST",
+        format!("/accounts/{acct}/workers/scripts/{script}/deployments"),
+        &headers,
+        body,
+    );
+    Json(json!({
+        "success": true,
+        "errors": [],
+        "result": {
+            "id": "dep-rollback-42",
+            "versions": [{ "version_id": "ver-216", "percentage": 100.0 }],
+            "annotations": { "workers/message": "rollback: v0.21.6" }
+        }
+    }))
+}
+
+async fn rb_release_latest(
+    State(st): State<Arc<RollbackMock>>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    st.record(
+        "GET",
+        format!("/repos/{owner}/{repo}/releases/latest"),
+        &headers,
+        String::new(),
+    );
+    Json(json!({
+        "id": 700,
+        "tag_name": "v0.21.7",
+        "draft": false,
+        "prerelease": false
+    }))
+}
+
+async fn rb_release_by_tag(
+    State(st): State<Arc<RollbackMock>>,
+    Path((owner, repo, tag)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    st.record(
+        "GET",
+        format!("/repos/{owner}/{repo}/releases/tags/{tag}"),
+        &headers,
+        String::new(),
+    );
+    let id = match tag.as_str() {
+        "v0.21.7" => 700,
+        "v0.21.6" => 600,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    Json(json!({
+        "id": id,
+        "tag_name": tag,
+        "draft": false,
+        "prerelease": false
+    }))
+    .into_response()
+}
+
+async fn rb_release_patch(
+    State(st): State<Arc<RollbackMock>>,
+    Path((owner, repo, id)): Path<(String, String, u64)>,
+    headers: HeaderMap,
+    body: String,
+) -> impl IntoResponse {
+    st.record(
+        "PATCH",
+        format!("/repos/{owner}/{repo}/releases/{id}"),
+        &headers,
+        body,
+    );
+    Json(json!({
+        "id": id,
+        "tag_name": if id == 700 { "v0.21.7" } else { "v0.21.6" },
+        "draft": false,
+        "prerelease": id == 700
+    }))
+}
+
+impl RollbackServer {
+    fn spawn() -> Self {
+        let state = Arc::new(RollbackMock {
+            requests: Mutex::new(Vec::new()),
+        });
+        let router = Router::new()
+            .route(
+                "/accounts/{acct}/workers/scripts/{script}/versions",
+                get(rb_versions),
+            )
+            .route(
+                "/accounts/{acct}/workers/scripts/{script}/deployments",
+                get(rb_deployments_get).post(rb_deployments_post),
+            )
+            .route(
+                "/repos/{owner}/{repo}/releases/latest",
+                get(rb_release_latest),
+            )
+            .route(
+                "/repos/{owner}/{repo}/releases/tags/{tag}",
+                get(rb_release_by_tag),
+            )
+            .route(
+                "/repos/{owner}/{repo}/releases/{id}",
+                patch(rb_release_patch),
+            )
+            .with_state(state.clone());
+
+        let std_listener = StdListener::bind("127.0.0.1:0").expect("bind loopback");
+        std_listener.set_nonblocking(true).expect("nonblocking");
+        let addr = std_listener.local_addr().expect("addr");
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async move {
+                let listener =
+                    tokio::net::TcpListener::from_std(std_listener).expect("tokio listener");
+                axum::serve(listener, router).await.expect("serve");
+            });
+        });
+        Self {
+            addr,
+            state,
+            _thread: thread,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn requests(&self) -> Vec<RollbackRecorded> {
+        self.state.requests.lock().unwrap().drain(..).collect()
+    }
+}
+
+fn rollback_cmd(server: &RollbackServer, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_stow-admin"));
+    cmd.args(["deploy", "rollback"])
+        .args(args)
+        .env("STOW_CF_API_BASE", server.url())
+        .env("STOW_GITHUB_API_BASE", server.url())
+        .env("CLOUDFLARE_API_TOKEN", "test-cf-token")
+        .env("CLOUDFLARE_ACCOUNT_ID", "test-acct")
+        .env("GH_TOKEN", "test-gh-token");
+    cmd
+}
+
+#[test]
+fn rollback_both_halves_end_to_end() {
+    let server = RollbackServer::spawn();
+    let out = run(rollback_cmd(
+        &server,
+        &[
+            "--json",
+            "--edge",
+            "--cli",
+            "--target-tag",
+            "v0.21.6",
+            "--yes",
+        ],
+    ));
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).expect("json report");
+    assert_eq!(report["execute"], true);
+    assert_eq!(report["edge"]["target_version_id"], "ver-216");
+    assert_eq!(report["edge"]["applied"], true);
+    assert_eq!(report["edge"]["deployment_id"], "dep-rollback-42");
+    assert_eq!(report["cli"]["bad_tag"], "v0.21.7");
+    assert_eq!(report["cli"]["target_tag"], "v0.21.6");
+    assert_eq!(report["cli"]["applied"], true);
+
+    let reqs = server.requests();
+    let cf_post = reqs
+        .iter()
+        .find(|r| r.method == "POST")
+        .expect("Cloudflare deployment POST");
+    assert_eq!(
+        cf_post.path,
+        "/accounts/test-acct/workers/scripts/stow-edge/deployments"
+    );
+    assert_eq!(cf_post.auth.as_deref(), Some("Bearer test-cf-token"));
+    let cf_body: Value = serde_json::from_str(&cf_post.body).expect("cf body");
+    assert_eq!(cf_body["strategy"], "percentage");
+    assert_eq!(cf_body["versions"][0]["version_id"], "ver-216");
+    assert_eq!(cf_body["versions"][0]["percentage"], 100.0);
+
+    let gh_patches: Vec<_> = reqs.iter().filter(|r| r.method == "PATCH").collect();
+    assert_eq!(gh_patches.len(), 2, "{gh_patches:?}");
+    assert_eq!(gh_patches[0].path, "/repos/water-rs/stow/releases/700");
+    assert_eq!(gh_patches[0].auth.as_deref(), Some("Bearer test-gh-token"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&gh_patches[0].body).unwrap(),
+        json!({ "prerelease": true, "make_latest": "false" })
+    );
+    assert_eq!(gh_patches[1].path, "/repos/water-rs/stow/releases/600");
+    assert_eq!(
+        serde_json::from_str::<Value>(&gh_patches[1].body).unwrap(),
+        json!({ "prerelease": false, "make_latest": "true" })
+    );
+}
+
+#[test]
+fn rollback_each_half_independently_and_dry_run() {
+    let server = RollbackServer::spawn();
+
+    // Edge-only works without GH_TOKEN and touches only Cloudflare.
+    let mut edge_only = rollback_cmd(&server, &["--edge", "--target-tag", "v0.21.6", "--yes"]);
+    edge_only.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
+    let out = run(edge_only);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reqs = server.requests();
+    assert!(reqs.iter().any(|r| r.method == "POST"));
+    assert!(reqs.iter().all(|r| r.path.starts_with("/accounts/")));
+
+    // CLI-only works without CLOUDFLARE_API_TOKEN and touches only GitHub.
+    let mut cli_only = rollback_cmd(&server, &["--cli", "--target-tag", "v0.21.6", "--yes"]);
+    cli_only
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .env_remove("CLOUDFLARE_ACCOUNT_ID")
+        .env_remove("CF_ACCOUNT_ID");
+    let out = run(cli_only);
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reqs = server.requests();
+    assert_eq!(reqs.iter().filter(|r| r.method == "PATCH").count(), 2);
+    assert!(reqs.iter().all(|r| r.path.starts_with("/repos/")));
+
+    // Dry run (omitting `--yes`) plans both halves with zero mutations.
+    let out = run(rollback_cmd(
+        &server,
+        &["--edge", "--cli", "--target-tag", "v0.21.6"],
+    ));
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("dry run"));
+    let reqs = server.requests();
+    assert!(!reqs.is_empty());
+    assert!(reqs.iter().all(|r| r.method == "GET"), "{reqs:?}");
+}
+
+#[test]
+fn rollback_invalid_inputs_and_remote_base_fail_before_network() {
+    let server = RollbackServer::spawn();
+    for (args, needle) in [
+        (vec!["--target-tag", "v0.21.6"], "nothing to roll back"),
+        (
+            vec!["--cli", "--target-tag", "v0.21.6", "--bad-tag", "v0.21.6"],
+            "must differ",
+        ),
+        (
+            vec!["--edge", "--target-tag", "not-a-tag"],
+            "not a release tag",
+        ),
+    ] {
+        let out = run(rollback_cmd(&server, &args));
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{args:?} stderr:\n{stderr}");
+    }
+
+    let mut remote_cf = rollback_cmd(&server, &["--edge", "--target-tag", "v0.21.6"]);
+    remote_cf.env("STOW_CF_API_BASE", "https://evil.example");
+    let out = run(remote_cf);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must name a loopback host"));
+
+    let mut remote_gh = rollback_cmd(&server, &["--cli", "--target-tag", "v0.21.6"]);
+    remote_gh.env("STOW_GITHUB_API_BASE", "https://evil.example");
+    let out = run(remote_gh);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must name a loopback host"));
+
+    assert!(server.requests().is_empty());
 }

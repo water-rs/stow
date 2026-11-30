@@ -551,6 +551,20 @@ pub struct Graph {
     ready: ReadyClasses,
     /// The macOS family's share of the ready set.
     ready_macos: ReadyClasses,
+    /// Time-deferred dispatchable nodes (`not_before > promoted_through`),
+    /// ordered by `(not_before, ix)` so `promote_deferred(now)` pops only due
+    /// entries and `wake_plan` reads the earliest wake without scanning
+    /// (stow#597). Kept disjoint from `ready` / `ready_macos` so `claim`
+    /// never walks past backoff entries. Derived from node state and rebuilt
+    /// on load — not persisted.
+    deferred: BTreeSet<(i64, u32)>,
+    /// The macOS family's share of the time-deferred set.
+    deferred_macos: BTreeSet<(i64, u32)>,
+    /// Highest `now` passed to [`Self::promote_deferred`], derived in memory
+    /// (never persisted): dispatchable nodes with `not_before <=
+    /// promoted_through` sit in `ready`/`ready_macos`, while those with
+    /// `not_before > promoted_through` sit in `deferred`/`deferred_macos`.
+    promoted_through: i64,
     /// Dispatched and running nodes.
     inflight: BTreeSet<u32>,
     /// Nodes per [`Status`].
@@ -1013,11 +1027,9 @@ impl Graph {
             && (node.flags.lane() == Lane::Human || self.meets_floor(ix))
     }
 
-    /// Drop a node's ready-set entry, whatever class it sits in.
-    /// Call before mutating `priority` — the entry keys on
-    /// the operand, so the old key must come out while the operand is
-    /// still the one it was inserted under.
-    fn remove_ready(&mut self, ix: u32) {
+    /// Drop a node's entry from `ready` / `ready_macos` alone, whatever
+    /// class it sits in. Call before mutating `priority`.
+    fn remove_from_ready_classes(&mut self, ix: u32) {
         if !self.node(ix).status.has_state() {
             return;
         }
@@ -1036,40 +1048,134 @@ impl Graph {
         }
     }
 
+    /// Insert a dispatchable node into `ready` / `ready_macos` under its
+    /// current rank class.
+    fn insert_into_ready_classes(&mut self, ix: u32) {
+        let class = self.ready_class_of(ix);
+        let first = self.state(ix).first_requested;
+        let ready = if self.is_macos(ix) {
+            &mut self.ready_macos
+        } else {
+            &mut self.ready
+        };
+        ready.entry(class).or_default().insert((first, ix));
+    }
+
+    /// Drop a node's entry from `deferred` / `deferred_macos` using its
+    /// current `not_before` timestamp.
+    fn remove_from_deferred(&mut self, ix: u32) {
+        if !self.node(ix).status.has_state() {
+            return;
+        }
+        let not_before = self.not_before_of(ix);
+        if not_before == 0 {
+            return;
+        }
+        let deferred = if self.is_macos(ix) {
+            &mut self.deferred_macos
+        } else {
+            &mut self.deferred
+        };
+        deferred.remove(&(not_before, ix));
+    }
+
+    /// Drop a node's ready-set and deferred-set entries, whatever class it
+    /// sits in. Call before mutating `priority` or `not_before` — the entry
+    /// keys on the operand / `not_before`, so the old key must come out while
+    /// it is still the one it was inserted under.
+    fn remove_ready(&mut self, ix: u32) {
+        self.remove_from_ready_classes(ix);
+        self.remove_from_deferred(ix);
+    }
+
     /// Whether the node builds on the macOS runner family.
     fn is_macos(&self, ix: u32) -> bool {
         self.targets[usize::from(self.node(ix).target)].family == Some(RunnerFamily::MacOs)
     }
 
-    /// Whether any node is dispatchable.
+    /// Whether any node is dispatchable (immediately ready or time-deferred).
     fn has_ready(&self) -> bool {
-        !(self.ready.is_empty() && self.ready_macos.is_empty())
+        !(self.ready.is_empty()
+            && self.ready_macos.is_empty()
+            && self.deferred.is_empty()
+            && self.deferred_macos.is_empty())
     }
 
-    /// Every ready queue entry set, both families.
+    /// The earliest `not_before` among currently time-deferred nodes, if any.
+    fn earliest_deferred_ms(&self) -> Option<i64> {
+        [
+            self.deferred.first().map(|&(not_before, _)| not_before),
+            self.deferred_macos
+                .first()
+                .map(|&(not_before, _)| not_before),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Every ready queue entry set, both families (excludes time-deferred
+    /// nodes sitting in `deferred` / `deferred_macos`).
     fn ready_sets(&self) -> impl Iterator<Item = &BTreeSet<(i64, u32)>> {
         self.ready.values().chain(self.ready_macos.values())
     }
 
-    /// Dispatchable nodes across both families — a sum of queue lengths
-    /// over the rank-operand classes, never a walk of the arena.
+    /// Dispatchable nodes across both families (ready + time-deferred) — a
+    /// sum of queue lengths, never a walk of the arena.
     fn ready_count(&self) -> u32 {
-        u32::try_from(self.ready_sets().map(BTreeSet::len).sum::<usize>())
-            .expect("the ready sets index arena indexes, fewer than 2^32")
+        let count = self.ready_sets().map(BTreeSet::len).sum::<usize>()
+            + self.deferred.len()
+            + self.deferred_macos.len();
+        u32::try_from(count).expect("the ready sets index arena indexes, fewer than 2^32")
     }
 
-    /// Re-evaluate a node's ready-set membership: enters it under its
-    /// current operand when dispatchable, leaves it otherwise.
+    /// Promote every time-deferred node whose `not_before <= now` into
+    /// `ready` / `ready_macos` before claiming (stow#597).
+    fn promote_deferred(&mut self, now: i64) {
+        self.promoted_through = self.promoted_through.max(now);
+        for macos in [false, true] {
+            loop {
+                let next = if macos {
+                    self.deferred_macos.first().copied()
+                } else {
+                    self.deferred.first().copied()
+                };
+                let Some((not_before, ix)) = next else {
+                    break;
+                };
+                if not_before > now {
+                    break;
+                }
+                if macos {
+                    self.deferred_macos.pop_first();
+                } else {
+                    self.deferred.pop_first();
+                }
+                if self.dispatchable(ix) {
+                    self.insert_into_ready_classes(ix);
+                }
+            }
+        }
+    }
+
+    /// Re-evaluate a node's ready-set and deferred-set membership: enters it
+    /// into `deferred` when dispatchable with `not_before > promoted_through`,
+    /// into `ready` when dispatchable and due, and leaves both otherwise.
     fn refresh_ready(&mut self, ix: u32) {
         if self.dispatchable(ix) {
-            let class = self.ready_class_of(ix);
-            let first = self.state(ix).first_requested;
-            let ready = if self.is_macos(ix) {
-                &mut self.ready_macos
+            let not_before = self.not_before_of(ix);
+            if not_before > self.promoted_through {
+                self.remove_from_ready_classes(ix);
+                let deferred = if self.is_macos(ix) {
+                    &mut self.deferred_macos
+                } else {
+                    &mut self.deferred
+                };
+                deferred.insert((not_before, ix));
             } else {
-                &mut self.ready
-            };
-            ready.entry(class).or_default().insert((first, ix));
+                self.remove_from_deferred(ix);
+                self.insert_into_ready_classes(ix);
+            }
         } else {
             self.remove_ready(ix);
         }
@@ -1164,15 +1270,31 @@ impl Graph {
     }
 
     /// Run `edit` on the node's extra fields, creating the entry on
-    /// demand and dropping it again when nothing is left set.
+    /// demand and dropping it again when nothing is left set. Keeps the
+    /// deferred-set index consistent whenever `not_before` changes.
     fn edit_extra<R>(&mut self, ix: u32, edit: impl FnOnce(&mut Extra) -> R) -> R {
         self.touch(ix);
         let slot = self.node(ix).state;
         assert_ne!(slot, NO_STATE, "sparse state requires an unpublished node");
+        let old_not_before = self.extras.get(&slot).map_or(0, |extra| extra.not_before);
         let extra = self.extras.entry(slot).or_default();
         let result = edit(extra);
+        let new_not_before = extra.not_before;
         if extra.is_blank() {
             self.extras.remove(&slot);
+        }
+        if old_not_before != new_not_before {
+            if old_not_before != 0 {
+                let deferred = if self.is_macos(ix) {
+                    &mut self.deferred_macos
+                } else {
+                    &mut self.deferred
+                };
+                deferred.remove(&(old_not_before, ix));
+            }
+            if self.dispatchable(ix) {
+                self.refresh_ready(ix);
+            }
         }
         result
     }
@@ -1501,6 +1623,12 @@ impl Graph {
                             .collect(),
                     )
                 })
+                .collect();
+        }
+        for deferred in [&mut self.deferred, &mut self.deferred_macos] {
+            *deferred = std::mem::take(deferred)
+                .into_iter()
+                .map(|(not_before, ix)| (not_before, remap[ix as usize]))
                 .collect();
         }
         self.inflight = self
@@ -2724,6 +2852,7 @@ impl Graph {
         scans: &mut u64,
     ) -> Result<ClaimPass, QueueError> {
         self.recover_stale_leases(settings, now);
+        self.promote_deferred(now);
         if self.freeze.is_some() || self.ci_not_before > now {
             return Ok(ClaimPass::default());
         }
@@ -3968,6 +4097,91 @@ impl Graph {
             .min()
     }
 
+    /// The earliest instant `ix` may dispatch given its age gate, `not_before`,
+    /// and any active dispatch-rate release window.
+    fn node_eligible_at(
+        &self,
+        ix: u32,
+        not_before: i64,
+        min_age: i64,
+        rate_wake: Option<i64>,
+    ) -> i64 {
+        let age_gate = if self.node(ix).flags.lane() == Lane::Human {
+            0
+        } else {
+            min_age
+        };
+        (self.state(ix).first_requested + age_gate)
+            .max(not_before)
+            .max(rate_wake.unwrap_or(i64::MIN))
+    }
+
+    /// Fold `ready` / `ready_macos` and `deferred` / `deferred_macos` into the
+    /// wake plan. Returns `true` if any dispatchable node is already eligible
+    /// at `now` (short-circuiting to `AlarmPlan::At(now)`).
+    #[allow(clippy::too_many_arguments)]
+    fn fold_dispatchable_wake(
+        &self,
+        now: i64,
+        min_age: i64,
+        rate_wake: Option<i64>,
+        macos_free: u32,
+        yielding_bulk: bool,
+        wake: &mut Option<i64>,
+        bulk_wake: &mut Option<i64>,
+    ) -> bool {
+        let macos_queue = (macos_free > 0).then_some(&self.ready_macos);
+        for (&(operand, _profile), class) in self
+            .ready
+            .iter()
+            .chain(macos_queue.into_iter().flat_map(BTreeMap::iter))
+        {
+            let yielded = yielding_bulk && operand < queue::MISS_PRIORITY;
+            for &(_, ix) in class {
+                let eligible_at =
+                    self.node_eligible_at(ix, self.not_before_of(ix), min_age, rate_wake);
+                if yielded {
+                    if bulk_wake.is_none_or(|w| eligible_at < w) {
+                        *bulk_wake = Some(eligible_at);
+                    }
+                    continue;
+                }
+                if !yielding_bulk && wake.is_some_and(|w| self.state(ix).first_requested >= w) {
+                    break;
+                }
+                if eligible_at <= now {
+                    return true;
+                }
+                if wake.is_none_or(|w| eligible_at < w) {
+                    *wake = Some(eligible_at);
+                }
+            }
+        }
+        let macos_deferred = (macos_free > 0).then_some(&self.deferred_macos);
+        for deferred in std::iter::once(&self.deferred).chain(macos_deferred) {
+            for &(not_before, ix) in deferred {
+                if !yielding_bulk && wake.is_some_and(|w| not_before >= w) {
+                    break;
+                }
+                let (operand, _profile) = self.ready_class_of(ix);
+                let eligible_at = self.node_eligible_at(ix, not_before, min_age, rate_wake);
+                if yielding_bulk && operand < queue::MISS_PRIORITY {
+                    if bulk_wake.is_none_or(|w| eligible_at < w) {
+                        *bulk_wake = Some(eligible_at);
+                    }
+                    continue;
+                }
+                if eligible_at <= now {
+                    return true;
+                }
+                if wake.is_none_or(|w| eligible_at < w) {
+                    *wake = Some(eligible_at);
+                }
+            }
+        }
+        false
+    }
+
     /// The wake the graph plans: the earliest instant an alarm can make
     /// progress, or a delete when nothing can. Pending work counts only
     /// while a slot is free for it and it clears the floor, its
@@ -3982,11 +4196,14 @@ impl Graph {
                 .map_or(queue::AlarmPlan::Delete, queue::AlarmPlan::At);
         }
         if self.ci_not_before > now {
-            return if self.has_ready() || !self.inflight.is_empty() {
-                queue::AlarmPlan::At(self.ci_not_before)
-            } else {
-                queue::AlarmPlan::Delete
-            };
+            if !self.ready.is_empty() || !self.ready_macos.is_empty() || !self.inflight.is_empty() {
+                return queue::AlarmPlan::At(self.ci_not_before);
+            }
+            return self
+                .earliest_deferred_ms()
+                .map_or(queue::AlarmPlan::Delete, |at| {
+                    queue::AlarmPlan::At(self.ci_not_before.max(at))
+                });
         }
         // A due run-listing reconcile is timer work of its own: the
         // request passes that skip it — the completion's bounded pass
@@ -4006,48 +4223,30 @@ impl Graph {
         let rate_free = self.rate_free(now);
         let rate_wake = self.rate_release(now);
         let mut wake: Option<i64> = None;
-        let mut record_wake = |at: i64| {
+        let record_wake = |wake: &mut Option<i64>, at: i64| {
             if wake.is_none_or(|w| at < w) {
-                wake = Some(at);
+                *wake = Some(at);
             }
         };
         if rate_free > 0 || rate_wake.is_some() {
             let mut bulk_wake: Option<i64> = None;
-            if free > 0 {
-                let macos_queue = (macos_free > 0).then_some(&self.ready_macos);
-                for (&(operand, _profile), class) in self
-                    .ready
-                    .iter()
-                    .chain(macos_queue.into_iter().flat_map(BTreeMap::iter))
-                {
-                    let yielded = yielding_bulk && operand < queue::MISS_PRIORITY;
-                    for &(_, ix) in class {
-                        let node = self.node(ix);
-                        let age_gate = if node.flags.lane() == Lane::Human {
-                            0
-                        } else {
-                            min_age
-                        };
-                        let eligible_at = (self.state(ix).first_requested + age_gate)
-                            .max(self.not_before_of(ix))
-                            .max(rate_wake.unwrap_or(i64::MIN));
-                        if yielded {
-                            if bulk_wake.is_none_or(|w| eligible_at < w) {
-                                bulk_wake = Some(eligible_at);
-                            }
-                            continue;
-                        }
-                        if eligible_at <= now {
-                            return queue::AlarmPlan::At(now);
-                        }
-                        record_wake(eligible_at);
-                    }
-                }
+            if free > 0
+                && self.fold_dispatchable_wake(
+                    now,
+                    min_age,
+                    rate_wake,
+                    macos_free,
+                    yielding_bulk,
+                    &mut wake,
+                    &mut bulk_wake,
+                )
+            {
+                return queue::AlarmPlan::At(now);
             }
             if let Some(bulk_eligible_at) = bulk_wake
                 && let Some(expiry) = self.earliest_enterprise_expiry(now, |job| job.queued)
             {
-                record_wake(expiry.max(bulk_eligible_at));
+                record_wake(&mut wake, expiry.max(bulk_eligible_at));
             }
             if !matches!(settings.dispatch, queue::Dispatch::Paused) {
                 if free == 0
@@ -4055,20 +4254,20 @@ impl Graph {
                     && self.has_ready()
                     && let Some(expiry) = self.earliest_enterprise_expiry(now, |_| true)
                 {
-                    record_wake(expiry.max(rate_wake.unwrap_or(i64::MIN)));
+                    record_wake(&mut wake, expiry.max(rate_wake.unwrap_or(i64::MIN)));
                 } else if free > 0
                     && macos_free == 0
                     && enterprise_macos > 0
-                    && !self.ready_macos.is_empty()
+                    && (!self.ready_macos.is_empty() || !self.deferred_macos.is_empty())
                     && let Some(expiry) = self
                         .earliest_enterprise_expiry(now, |job| job.family == RunnerFamily::MacOs)
                 {
-                    record_wake(expiry.max(rate_wake.unwrap_or(i64::MIN)));
+                    record_wake(&mut wake, expiry.max(rate_wake.unwrap_or(i64::MIN)));
                 }
             }
         }
         if let Some(expiry) = self.earliest_inflight_expiry(now, stale) {
-            record_wake(expiry);
+            record_wake(&mut wake, expiry);
         }
         wake.map_or(queue::AlarmPlan::Delete, queue::AlarmPlan::At)
     }
@@ -4229,7 +4428,10 @@ impl Graph {
             + self.published.heap_bytes()
             + (self.ready.len() + self.ready_macos.len())
                 * (size_of::<i64>() + size_of::<BTreeSet<(i64, u32)>>())
-            + self.ready_sets().map(BTreeSet::len).sum::<usize>() * (size_of::<(i64, u32)>() + 32)
+            + (self.ready_sets().map(BTreeSet::len).sum::<usize>()
+                + self.deferred.len()
+                + self.deferred_macos.len())
+                * (size_of::<(i64, u32)>() + 32)
     }
 }
 
@@ -7074,9 +7276,9 @@ mod tests {
         graph.node_ix(&id(name)).map(|ix| graph.node(ix).status)
     }
 
-    /// Nodes in the ready set — the operand-class map's total entries.
+    /// Nodes in the ready and deferred sets — total dispatchable entries.
     fn ready_count(graph: &Graph) -> usize {
-        graph.ready_sets().map(BTreeSet::len).sum()
+        graph.ready_count() as usize
     }
 
     /// The pending index recomputed by walking the arena — what
@@ -8918,8 +9120,8 @@ mod tests {
         );
     }
 
-    /// stow#1052: entries not yet due are examined once per pass, not
-    /// once per pick.
+    /// stow#597 / stow#1052: time-deferred entries stay out of `ready` so
+    /// a claim pass does zero scans over deferred nodes.
     #[test]
     fn deferred_entries_are_scanned_once_per_pass() {
         let mut graph = Graph::default();
@@ -8932,6 +9134,11 @@ mod tests {
             let ix = graph.node_ix(task_id).expect("node");
             graph.edit_extra(ix, |extra| extra.not_before = 1_000_000);
         }
+        assert!(
+            graph.ready.is_empty() && graph.ready_macos.is_empty(),
+            "deferred nodes must not sit in ready"
+        );
+        assert_eq!(graph.deferred.len(), 500);
         graph
             .merge(
                 &forest(
@@ -8946,7 +9153,93 @@ mod tests {
             .claim_scanned(&claim_settings(30, 16), 10_000, u32::MAX, &mut scans)
             .expect("claim");
         assert_eq!(claimed.claims.len(), 30);
-        assert!(scans <= 500 + 30 + 30, "scans {scans}");
+        assert_eq!(scans, 30, "zero skipped scans on deferred nodes");
+        // Another pass while still before `not_before` scans nothing at all.
+        let mut empty_scans = 0;
+        let none = graph
+            .claim_scanned(&claim_settings(60, 16), 500_000, u32::MAX, &mut empty_scans)
+            .expect("claim before not_before");
+        assert!(none.claims.is_empty());
+        assert_eq!(empty_scans, 0, "empty ready set scans zero entries");
+    }
+
+    /// stow#597: backoff nodes live in `deferred`, drive `wake_plan` via
+    /// `earliest_deferred_ms()`, promote at `now >= not_before`, and leave
+    /// `deferred` cleanly on cancel or snapshot round-trip.
+    #[test]
+    fn deferred_backoff_nodes_promote_at_not_before_and_drive_wake_plan() {
+        let mut graph = Graph::default();
+        graph
+            .merge(
+                &forest(
+                    SubmissionSource::CacheMiss,
+                    vec![sub("first"), sub("second")],
+                ),
+                0,
+            )
+            .expect("merge");
+        let settings = claim_settings(45, 16);
+        // Past the 5-minute dispatch_min_age_minutes gate so `not_before`
+        // alone governs `wake_plan`.
+        let claimed = graph.claim(&settings, 400_000, u32::MAX).expect("claim");
+        assert_eq!(claimed.len(), 2);
+        // Fail dispatch at two different times so their backoffs stagger.
+        graph.mark_dispatch_failed(&claimed[0].task_id, claimed[0].generation, "err", 402_000);
+        graph.mark_dispatch_failed(&claimed[1].task_id, claimed[1].generation, "err", 405_000);
+
+        let ix0 = graph.node_ix(&claimed[0].task_id).expect("ix0");
+        let ix1 = graph.node_ix(&claimed[1].task_id).expect("ix1");
+        let nb0 = graph.not_before_of(ix0);
+        let nb1 = graph.not_before_of(ix1);
+        assert!(
+            nb0 > 402_000 && nb1 > nb0,
+            "staggered backoffs: {nb0} < {nb1}"
+        );
+        assert!(graph.ready.is_empty(), "backed-off nodes stay out of ready");
+        assert_eq!(graph.deferred.len(), 2);
+        assert_eq!(graph.earliest_deferred_ms(), Some(nb0));
+        assert_eq!(
+            graph.wake_plan(405_000, &settings),
+            queue::AlarmPlan::At(nb0)
+        );
+
+        // Round-trip through a snapshot while deferred: wake_plan still
+        // aims at `nb0`, and nothing scans before `nb0`.
+        let mut restored = round_trip(&graph);
+        assert!(restored.ready.is_empty());
+        assert_eq!(restored.deferred.len(), 2);
+        assert_eq!(restored.earliest_deferred_ms(), Some(nb0));
+        assert_eq!(
+            restored.wake_plan(405_000, &settings),
+            queue::AlarmPlan::At(nb0)
+        );
+        let mut scans = 0;
+        let early = restored
+            .claim_scanned(&settings, nb0 - 1, u32::MAX, &mut scans)
+            .expect("claim before nb0");
+        assert!(early.claims.is_empty());
+        assert_eq!(scans, 0);
+
+        // At `nb0`, only the first node promotes and claims; `nb1` stays
+        // deferred and drives the next alarm.
+        let mut at_nb0_scans = 0;
+        let due = restored
+            .claim_scanned(&settings, nb0, u32::MAX, &mut at_nb0_scans)
+            .expect("claim at nb0");
+        assert_eq!(due.claims.len(), 1);
+        assert_eq!(at_nb0_scans, 1);
+        assert_eq!(restored.deferred.len(), 1);
+        assert_eq!(restored.earliest_deferred_ms(), Some(nb1));
+        assert_eq!(
+            restored.wake_plan(nb0, &settings),
+            queue::AlarmPlan::At(nb1)
+        );
+
+        // Cancelling the remaining deferred node removes it from `deferred`
+        // so `wake_plan` does not keep a stale wakeup for it.
+        restored.mutate(MutationKind::Cancel, &[claimed[1].task_id.clone()], nb0);
+        assert!(restored.deferred.is_empty());
+        assert_eq!(restored.earliest_deferred_ms(), None);
     }
 
     /// stow#879: waited time is uncapped — a preheat node (operand 10)

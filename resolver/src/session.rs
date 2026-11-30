@@ -40,6 +40,7 @@ use tracing::{debug, info};
 
 use crate::emit::emit_units;
 use crate::enqueue::enqueue_requests_from_output;
+use crate::scope::ProjectResolve;
 use crate::select::select_ws_with_opts;
 use crate::units::{StowResolveOutput, StowUnitKind};
 use stow_types::node_profile::NodeProfile;
@@ -122,6 +123,11 @@ pub struct Resolver {
     /// resolves on a shared `Resolver` never rewrite a copy another
     /// thread may be executing.
     shims: HashMap<String, PathBuf>,
+    /// Shared bare-mirror cache directory for git fetches (stow#884).
+    /// Defaults to a session-owned subdirectory under `dir`; callers
+    /// with a persistent resolve root point it there so mirrors survive
+    /// across runs and workers.
+    git_cache: PathBuf,
 }
 
 impl Resolver {
@@ -261,6 +267,7 @@ impl Resolver {
         let version = semver::Version::parse(release)
             .with_context(|| format!("rustc release `{release}` is not semver"))?;
         info!(?rustc, %host_triple, %version, ?cargo_home, "resolver session");
+        let git_cache = dir.path().join("git-cache");
         let mut session = Self {
             dir,
             cargo_home,
@@ -270,6 +277,7 @@ impl Resolver {
             version,
             env: Self::sanitized_env(),
             shims: HashMap::new(),
+            git_cache,
         };
         // Every host triple a resolve can probe under: each CI runner
         // family's host, plus this machine's own as the fallback for a
@@ -286,6 +294,15 @@ impl Resolver {
             session.shims.insert(host, path);
         }
         Ok(session)
+    }
+
+    /// Point git fetches at a caller-owned bare-mirror cache directory
+    /// so repeated resolves across runs and workers avoid re-cloning
+    /// unchanged repositories (stow#884).
+    #[must_use]
+    pub fn with_git_cache(mut self, git_cache: PathBuf) -> Self {
+        self.git_cache = git_cache;
+        self
     }
 
     /// The pinned toolchain's release — verified to equal the
@@ -620,8 +637,12 @@ impl Resolver {
     }
 
     /// The admin projects lane: fetch a git tree (any https host,
-    /// depth-1), drop its `Cargo.lock`, and resolve into per-target
-    /// task batches.
+    /// depth-1, reusing bare mirrors under the session's git cache and
+    /// materializing only reachable submodules), classify deliberate
+    /// out-of-scope projects (nightly-pinned toolchains/config under a
+    /// stable wave, stow#574; missing generated vendor source
+    /// replacements, stow#575), drop its `Cargo.lock`, and resolve into
+    /// per-target task batches.
     ///
     /// The checkout lives in a scratch dir this invocation alone owns
     /// (stow#540): released on every return like the crate lane's, so
@@ -634,8 +655,8 @@ impl Resolver {
     /// [`crate::prepare::project_fetch_ref`] — and the checkout is
     /// verified against it before any extra acquisition; each declared
     /// source is fetched at its own pinned commit into its declared
-    /// missing-or-empty destination, all before
-    /// [`crate::fetch::prepare_project_tree`] runs.
+    /// missing-or-empty destination, all before scope classification
+    /// and [`crate::fetch::prepare_selected_manifest`] run.
     ///
     /// # Errors
     /// Fetch, manifest, resolve, or emission failures — plus a project
@@ -649,19 +670,33 @@ impl Resolver {
         rustc_version: &WireRustcVersion,
         downloads: u64,
         preparation: Option<&crate::prepare::SourcePreparation>,
-    ) -> CargoResult<SourceResolve> {
+    ) -> CargoResult<ProjectResolve> {
         let scratch = tempfile::Builder::new()
             .prefix("stow-src-git-")
             .tempdir()
             .context("git scratch dir")?;
-        let root = crate::fetch::fetch_git(url, git_ref, scratch.path())?;
+        let root = crate::fetch::fetch_git_with_cache(
+            url,
+            git_ref,
+            scratch.path(),
+            Some(&self.git_cache),
+        )?;
         // Selection runs on the project's own checkout, before any
         // declared source lands: an imported tree's manifest+lockfile
         // pair can never displace the manifest the project selects.
         let manifest_path = crate::fetch::select_manifest(&root)?;
         if let Some(preparation) = preparation {
             crate::prepare::verify_project_commit(&root, preparation)?;
-            crate::prepare::prepare_source_trees(&root, preparation)?;
+            crate::prepare::prepare_source_trees_with_cache(
+                &root,
+                preparation,
+                Some(&self.git_cache),
+            )?;
+        }
+        if let Some(out_of_scope) =
+            crate::scope::classify_project_scope(&root, &manifest_path, targets, &self.version)?
+        {
+            return Ok(ProjectResolve::OutOfScope(out_of_scope));
         }
         let tree = crate::fetch::prepare_selected_manifest(&manifest_path, true)?;
         let opts = ResolveOptions {
@@ -670,7 +705,11 @@ impl Resolver {
             ..ResolveOptions::default()
         };
         let outputs = self.resolve(&tree.manifest_path, &opts, targets)?;
-        Self::source_resolve(&outputs, rustc_version, downloads)
+        Ok(ProjectResolve::Resolved(Self::source_resolve(
+            &outputs,
+            rustc_version,
+            downloads,
+        )?))
     }
 
     /// The admin local-dirs lane: a project tree already on disk. Its
@@ -688,15 +727,25 @@ impl Resolver {
         targets: &[String],
         rustc_version: &WireRustcVersion,
         downloads: u64,
-    ) -> CargoResult<SourceResolve> {
-        let tree = crate::fetch::prepare_project_tree(dir, true)?;
+    ) -> CargoResult<ProjectResolve> {
+        let manifest_path = crate::fetch::select_manifest(dir)?;
+        if let Some(out_of_scope) =
+            crate::scope::classify_project_scope(dir, &manifest_path, targets, &self.version)?
+        {
+            return Ok(ProjectResolve::OutOfScope(out_of_scope));
+        }
+        let tree = crate::fetch::prepare_selected_manifest(&manifest_path, true)?;
         let opts = ResolveOptions {
             members_are_crates_io: false,
             dropped_lockfile: tree.dropped_lockfile,
             ..ResolveOptions::default()
         };
         let outputs = self.resolve(&tree.manifest_path, &opts, targets)?;
-        Self::source_resolve(&outputs, rustc_version, downloads)
+        Ok(ProjectResolve::Resolved(Self::source_resolve(
+            &outputs,
+            rustc_version,
+            downloads,
+        )?))
     }
 
     /// `source_resolve` parity: per-target unit outputs → per-target

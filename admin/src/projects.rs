@@ -211,6 +211,22 @@ pub struct SkippedRepo {
     pub reason: String,
 }
 
+/// A listed repository deliberately classified as out of scope for this
+/// wave — nightly-pinned under a stable wave (stow#574) or missing a
+/// generated vendor source replacement (stow#575) — rather than failing
+/// as a generic resolver error.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutOfScopeRepo {
+    /// The repository URL as the file carried it.
+    pub repo: String,
+    /// Structured classification explaining why the repository is out
+    /// of scope.
+    #[serde(flatten)]
+    pub classification: stow_resolver::ProjectOutOfScope,
+    /// Human-readable summary of `classification`.
+    pub reason: String,
+}
+
 /// One repository's contribution to the plan: its task count.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct RepoContribution {
@@ -232,12 +248,32 @@ pub struct ProjectsPlan {
     pub trees: Vec<stow_types::api::SubmissionTree>,
     /// How many requests each listed repository produced.
     pub per_repo: Vec<RepoContribution>,
+    /// Repositories deliberately classified out of scope for this wave
+    /// (stow#574, stow#575).
+    #[serde(default)]
+    pub out_of_scope: Vec<OutOfScopeRepo>,
     /// Repositories resolution failed on, with their reasons.
     pub skipped: Vec<SkippedRepo>,
     /// Repositories that resolved but whose submit POST failed — a
     /// different fault than a resolve skip, reported separately.
     /// Always empty in a dry run, which submits nothing.
     pub submit_failed: Vec<SkippedRepo>,
+}
+
+/// Outcome of resolving one repository or project directory in-process.
+#[derive(Debug)]
+pub enum RepositoryResolve {
+    /// The project resolved into enqueue requests and detected
+    /// non-additive features.
+    Resolved {
+        /// Flattened per-target enqueue requests.
+        tasks: Vec<EnqueueRequest>,
+        /// Non-additive features detected in resolved crate sources.
+        non_additive: NonAdditiveFeatures,
+    },
+    /// The project is deliberately out of scope for this wave
+    /// (stow#574, stow#575).
+    OutOfScope(stow_resolver::ProjectOutOfScope),
 }
 
 /// The aggregated answer of the chunked submits `apply` ran.
@@ -406,12 +442,12 @@ async fn generate(
 }
 
 /// `preheat projects submit` — resolve the list in-process (the pool's
-/// [`crate::resolve::RESOLVE_CONCURRENCY`] workers fetch each tree and
-/// run cargo's resolver on it), render the plan, and under `--yes`
-/// apply it repository by repository: each repository's tasks post to
-/// the scheduler as soon as its resolve lands, so a token or network
-/// failure mid-lane costs the wave only the repositories it never
-/// reached, never the work it already did.
+/// worker threads fetch each tree and run cargo's resolver on it),
+/// render the plan, and under `--yes` apply it repository by
+/// repository: each repository's tasks post to the scheduler as soon as
+/// its resolve lands, so a token or network failure mid-lane costs the
+/// wave only the repositories it never reached, never the work it
+/// already did.
 fn submit(edge: Option<&Edge>, args: &SubmitArgs, output: Output) -> stow_types::error::Result<()> {
     let rustc_version = WireRustcVersion::parse(args.rustc_version.clone())
         .map_err(|error| stow_error!("preheat rustc_version: {error}"))?;
@@ -438,6 +474,7 @@ fn submit(edge: Option<&Edge>, args: &SubmitArgs, output: Output) -> stow_types:
         file: args.file.display().to_string(),
         trees: Vec::new(),
         per_repo: Vec::with_capacity(repos.len()),
+        out_of_scope: Vec::new(),
         skipped: Vec::new(),
         submit_failed: Vec::new(),
     };
@@ -465,55 +502,17 @@ fn submit(edge: Option<&Edge>, args: &SubmitArgs, output: Output) -> stow_types:
                 trees.as_ref().and_then(|trees| trees.get(repo)),
             )
         },
-        |_index, repo, result| match result {
-            Ok((tasks, non_additive)) => {
-                tracing::info!(%repo, tasks = tasks.len(), "resolved");
-                // `edge` is present exactly when the run submits. One
-                // resolve is one submission tree (stow#878); contained
-                // feature sets are served from their superset (stow#881)
-                // — this lane's pool is the one tree it submits per
-                // repo.
-                let tree = match substituted_tree(&tasks, &published, &non_additive) {
-                    Ok(tree) => tree,
-                    Err(error) => {
-                        substitution_error.get_or_insert(error);
-                        return;
-                    }
-                };
-                if let Some(edge) = edge {
-                    match tokio::runtime::Handle::current().block_on(submit_chunked(
-                        edge,
-                        std::slice::from_ref(&tree),
-                        &coverage,
-                    )) {
-                        Ok(chunk_outcome) => {
-                            outcome.batches += chunk_outcome.batches;
-                            outcome.submitted += chunk_outcome.submitted;
-                            outcome.inserted += chunk_outcome.inserted;
-                            outcome.dropped += chunk_outcome.dropped;
-                        }
-                        Err(error) => {
-                            tracing::warn!(%repo, %error, "resolved tasks failed to submit");
-                            plan.submit_failed.push(SkippedRepo {
-                                repo: repo.clone(),
-                                reason: format!("submit failed: {error}"),
-                            });
-                        }
-                    }
-                }
-                plan.per_repo.push(RepoContribution {
-                    repo: repo.clone(),
-                    tasks: tasks.len(),
-                });
-                plan.trees.push(tree);
-            }
-            Err(error) => {
-                tracing::warn!(%repo, reason = %error, "skipped");
-                plan.skipped.push(SkippedRepo {
-                    repo: repo.clone(),
-                    reason: error,
-                });
-            }
+        |_index, repo, result| {
+            record_project_result(
+                edge,
+                repo,
+                result,
+                &published,
+                &coverage,
+                &mut plan,
+                &mut outcome,
+                &mut substitution_error,
+            );
         },
     )?;
     if let Some(error) = substitution_error {
@@ -525,6 +524,88 @@ fn submit(edge: Option<&Edge>, args: &SubmitArgs, output: Output) -> stow_types:
         result: edge.map(|_| outcome),
     };
     render::emit(output, &envelope, render_projects_plan)
+}
+
+/// Fold one resolved, out-of-scope, or failed repository into `plan`,
+/// submitting resolved batches immediately under `--yes`.
+#[allow(clippy::too_many_arguments)]
+fn record_project_result(
+    edge: Option<&Edge>,
+    repo: &str,
+    result: Result<RepositoryResolve, String>,
+    published: &[stow_types::api::PublishedIndexSlice],
+    coverage: &crate::manual::PublishedCoverage,
+    plan: &mut ProjectsPlan,
+    outcome: &mut SubmitOutcome,
+    substitution_error: &mut Option<stow_types::error::Error>,
+) {
+    match result {
+        Ok(RepositoryResolve::Resolved {
+            tasks,
+            non_additive,
+        }) => {
+            tracing::info!(%repo, tasks = tasks.len(), "resolved");
+            // `edge` is present exactly when the run submits. One
+            // resolve is one submission tree (stow#878); contained
+            // feature sets are served from their superset (stow#881)
+            // — this lane's pool is the one tree it submits per
+            // repo.
+            let tree = match substituted_tree(&tasks, published, &non_additive) {
+                Ok(tree) => tree,
+                Err(error) => {
+                    substitution_error.get_or_insert(error);
+                    return;
+                }
+            };
+            if let Some(edge) = edge {
+                match tokio::runtime::Handle::current().block_on(submit_chunked(
+                    edge,
+                    std::slice::from_ref(&tree),
+                    coverage,
+                )) {
+                    Ok(chunk_outcome) => {
+                        outcome.batches += chunk_outcome.batches;
+                        outcome.submitted += chunk_outcome.submitted;
+                        outcome.inserted += chunk_outcome.inserted;
+                        outcome.dropped += chunk_outcome.dropped;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%repo, %error, "resolved tasks failed to submit");
+                        plan.submit_failed.push(SkippedRepo {
+                            repo: repo.to_owned(),
+                            reason: format!("submit failed: {error}"),
+                        });
+                    }
+                }
+            }
+            plan.per_repo.push(RepoContribution {
+                repo: repo.to_owned(),
+                tasks: tasks.len(),
+            });
+            plan.trees.push(tree);
+        }
+        Ok(RepositoryResolve::OutOfScope(classification)) => {
+            let reason = classification.to_string();
+            tracing::info!(
+                %repo,
+                kind = classification.kind_label(),
+                %reason,
+                "out of scope"
+            );
+            plan.out_of_scope.push(OutOfScopeRepo {
+                repo: repo.to_owned(),
+                classification,
+                reason,
+            });
+        }
+        Err(error) => {
+            tracing::warn!(%repo, reason = %error, "skipped");
+            plan.skipped.push(SkippedRepo {
+                repo: repo.to_owned(),
+                reason: error,
+            });
+        }
+    }
 }
 
 /// One resolved repo's submission tree with its contained feature sets
@@ -580,20 +661,22 @@ async fn substitution_pool(
     crate::manual::published_slices(&pairs).await
 }
 
-/// The human render of a projects-lane run: the resolved/skipped
-/// counts, the per-repository task table, every remaining skip with its
-/// reason, and — under `--yes` — the submit totals plus any repository
-/// whose resolved batch failed to post.
+/// The human render of a projects-lane run: the resolved/out-of-scope/
+/// skipped counts, the per-repository task table, deliberate
+/// out-of-scope classifications (stow#574, stow#575), every remaining
+/// skip with its reason, and — under `--yes` — the submit totals plus
+/// any repository whose resolved batch failed to post.
 fn render_projects_plan(envelope: &render::Planned<ProjectsPlan, SubmitOutcome>) -> String {
     let plan = &envelope.plan;
     let mut out = format!(
-        "{} task(s) from {} repositories\nresolved {}, skipped {}",
+        "{} task(s) from {} repositories\nresolved {}, out of scope {}, skipped {}",
         plan.trees
             .iter()
             .map(|tree| tree.nodes.len())
             .sum::<usize>(),
         plan.per_repo.len(),
         plan.per_repo.len(),
+        plan.out_of_scope.len(),
         plan.skipped.len(),
     );
     if !plan.per_repo.is_empty() {
@@ -602,6 +685,17 @@ fn render_projects_plan(envelope: &render::Planned<ProjectsPlan, SubmitOutcome>)
             table.push([contribution.repo.clone(), contribution.tasks.to_string()]);
         }
         let _ = write!(out, "\n{}", table.render());
+    }
+    if !plan.out_of_scope.is_empty() {
+        let mut table = Table::new(&["repository", "category", "reason"]);
+        for entry in &plan.out_of_scope {
+            table.push([
+                entry.repo.clone(),
+                entry.classification.kind_label().to_owned(),
+                entry.reason.clone(),
+            ]);
+        }
+        let _ = write!(out, "\nout of scope\n{}", table.render());
     }
     if !plan.skipped.is_empty() {
         let mut table = Table::new(&["repository", "reason"]);
@@ -990,9 +1084,9 @@ pub fn resolve_repository(
     targets: &[TargetTriple],
     rustc_version: &WireRustcVersion,
     preparation: Option<&stow_resolver::SourcePreparation>,
-) -> Result<(Vec<EnqueueRequest>, NonAdditiveFeatures), String> {
+) -> Result<RepositoryResolve, String> {
     let git_ref = stow_resolver::project_fetch_ref(preparation);
-    let source = resolver
+    match resolver
         .resolve_git(
             repo,
             &git_ref,
@@ -1001,13 +1095,23 @@ pub fn resolve_repository(
             0,
             preparation,
         )
-        .map_err(|error| format!("resolve {repo}: {error:#}"))?;
-    let tasks = source
-        .targets
-        .into_iter()
-        .flat_map(|(_target, tasks)| tasks)
-        .collect();
-    Ok((tasks, source.non_additive_features))
+        .map_err(|error| format!("resolve {repo}: {error:#}"))?
+    {
+        stow_resolver::ProjectResolve::Resolved(source) => {
+            let tasks = source
+                .targets
+                .into_iter()
+                .flat_map(|(_target, tasks)| tasks)
+                .collect();
+            Ok(RepositoryResolve::Resolved {
+                tasks,
+                non_additive: source.non_additive_features,
+            })
+        }
+        stow_resolver::ProjectResolve::OutOfScope(reason) => {
+            Ok(RepositoryResolve::OutOfScope(reason))
+        }
+    }
 }
 
 /// Resolve one local project directory into its enqueue batch — the
@@ -1020,21 +1124,31 @@ pub fn resolve_project_dir(
     dir: &Path,
     targets: &[TargetTriple],
     rustc_version: &WireRustcVersion,
-) -> Result<(Vec<EnqueueRequest>, NonAdditiveFeatures), String> {
-    let source = resolver
+) -> Result<RepositoryResolve, String> {
+    match resolver
         .resolve_project_dir(
             dir,
             &crate::resolve::target_strings(targets),
             rustc_version,
             0,
         )
-        .map_err(|error| format!("resolve {}: {error:#}", dir.display()))?;
-    let tasks = source
-        .targets
-        .into_iter()
-        .flat_map(|(_target, tasks)| tasks)
-        .collect();
-    Ok((tasks, source.non_additive_features))
+        .map_err(|error| format!("resolve {}: {error:#}", dir.display()))?
+    {
+        stow_resolver::ProjectResolve::Resolved(source) => {
+            let tasks = source
+                .targets
+                .into_iter()
+                .flat_map(|(_target, tasks)| tasks)
+                .collect();
+            Ok(RepositoryResolve::Resolved {
+                tasks,
+                non_additive: source.non_additive_features,
+            })
+        }
+        stow_resolver::ProjectResolve::OutOfScope(reason) => {
+            Ok(RepositoryResolve::OutOfScope(reason))
+        }
+    }
 }
 
 /// POST the batch in bodies under the edge's request-body bound and sum
@@ -1314,6 +1428,60 @@ mod tests {
                 "https://github.com/b/two",
                 "https://github.com/c/three",
             ]
+        );
+    }
+
+    #[test]
+    fn projects_plan_renders_and_round_trips_out_of_scope_repos() {
+        let classification_nightly = stow_resolver::ProjectOutOfScope::NightlyToolchain {
+            channel: "nightly-2026-04-10".to_owned(),
+            source: "rust-toolchain.toml".to_owned(),
+        };
+        let classification_vendor = stow_resolver::ProjectOutOfScope::MissingSourceReplacement {
+            replaced_source: "crates-io".to_owned(),
+            replacement: "vendored-sources".to_owned(),
+            directory: ".pnpm/crates".to_owned(),
+            source: ".cargo/config.toml".to_owned(),
+        };
+        let plan = ProjectsPlan {
+            file: "preheat/projects.toml".to_owned(),
+            trees: Vec::new(),
+            per_repo: vec![RepoContribution {
+                repo: "https://github.com/BurntSushi/ripgrep".to_owned(),
+                tasks: 42,
+            }],
+            out_of_scope: vec![
+                OutOfScopeRepo {
+                    repo: "https://github.com/swc-project/swc".to_owned(),
+                    reason: classification_nightly.to_string(),
+                    classification: classification_nightly,
+                },
+                OutOfScopeRepo {
+                    repo: "https://github.com/pnpm/pnpm".to_owned(),
+                    reason: classification_vendor.to_string(),
+                    classification: classification_vendor,
+                },
+            ],
+            skipped: Vec::new(),
+            submit_failed: Vec::new(),
+        };
+        let json = serde_json::to_string(&plan).expect("plan serializes");
+        let parsed: ProjectsPlan = serde_json::from_str(&json).expect("plan deserializes");
+        assert_eq!(parsed.out_of_scope, plan.out_of_scope);
+
+        let rendered = render_projects_plan(&render::Planned {
+            dry_run: true,
+            plan: parsed,
+            result: None,
+        });
+        assert!(
+            rendered.contains("resolved 1, out of scope 2, skipped 0"),
+            "rendered summary counts out-of-scope separately: {rendered}"
+        );
+        assert!(rendered.contains("nightly-toolchain"), "{rendered}");
+        assert!(
+            rendered.contains("missing-source-replacement"),
+            "{rendered}"
         );
     }
 }
