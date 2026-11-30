@@ -19,6 +19,7 @@ pub mod enqueue;
 pub mod fetch;
 mod lockfile;
 pub mod prepare;
+pub mod scope;
 mod select;
 mod session;
 pub mod shim;
@@ -31,6 +32,7 @@ pub use enqueue::{
 pub use prepare::{
     GitCommit, PreparedSourceTree, RelativeSourcePath, SourcePreparation, project_fetch_ref,
 };
+pub use scope::{ProjectOutOfScope, ProjectResolve};
 pub use session::{ResolveOptions, Resolver, SourceResolve};
 pub use stow_types::unit_graph::{TaskGraph, TaskNode};
 pub use units::{

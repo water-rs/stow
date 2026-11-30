@@ -1515,13 +1515,17 @@ fn repeated_and_concurrent_fetches_resolve_independent_trees() {
             // the lib target is still reported — semantics intact.
             let main = resolver
                 .resolve_git(url.as_str(), "main", &targets, rustc, 0, None)
-                .unwrap();
+                .unwrap()
+                .into_resolved()
+                .expect("in scope");
             assert!(main.has_library);
             assert!(!main.has_binary);
             assert_eq!(requested_crates(&main), vec!["dep_a".to_owned()]);
             let side = resolver
                 .resolve_git(url.as_str(), "side", &targets, rustc, 0, None)
-                .unwrap();
+                .unwrap()
+                .into_resolved()
+                .expect("in scope");
             assert_eq!(requested_crates(&side), vec!["dep_b".to_owned()]);
             assert_eq!(
                 stow_src_dirs(),
@@ -1537,8 +1541,18 @@ fn repeated_and_concurrent_fetches_resolve_independent_trees() {
                     .spawn(|| resolver.resolve_git(url.as_str(), "main", &targets, rustc, 0, None));
                 let b = scope
                     .spawn(|| resolver.resolve_git(url.as_str(), "side", &targets, rustc, 0, None));
-                let main = a.join().unwrap().unwrap();
-                let side = b.join().unwrap().unwrap();
+                let main = a
+                    .join()
+                    .unwrap()
+                    .unwrap()
+                    .into_resolved()
+                    .expect("in scope");
+                let side = b
+                    .join()
+                    .unwrap()
+                    .unwrap()
+                    .into_resolved()
+                    .expect("in scope");
                 assert_eq!(requested_crates(&main), vec!["dep_a".to_owned()]);
                 assert_eq!(requested_crates(&side), vec!["dep_b".to_owned()]);
             });
@@ -1886,7 +1900,9 @@ fn submodule_workspace_members_resolve() {
         let (_sub, _parent, parent_url) = submodule_workspace(work.path(), "dep_a");
         let out = resolver
             .resolve_git(parent_url.as_str(), "main", &targets, rustc, 0, None)
-            .expect("the submodule member's manifest resolves");
+            .expect("the submodule member's manifest resolves")
+            .into_resolved()
+            .expect("in scope");
         assert_eq!(requested_crates(&out), vec!["dep_a".to_owned()]);
     });
 }
@@ -1911,7 +1927,9 @@ fn submodules_resolve_the_pinned_gitlink_not_head() {
 
         let out = resolver
             .resolve_git(parent_url.as_str(), "main", &targets, rustc, 0, None)
-            .expect("the pinned gitlink resolves");
+            .expect("the pinned gitlink resolves")
+            .into_resolved()
+            .expect("in scope");
         assert_eq!(
             requested_crates(&out),
             vec!["dep_a".to_owned()],
@@ -1997,7 +2015,9 @@ fn nested_submodules_resolve_via_relative_urls() {
 
         let out = resolver
             .resolve_git(repo_url(&parent).as_str(), "main", &targets, rustc, 0, None)
-            .expect("the nested relative-url gitlink resolves");
+            .expect("the nested relative-url gitlink resolves")
+            .into_resolved()
+            .expect("in scope");
         assert_eq!(requested_crates(&out), vec!["dep_a".to_owned()]);
     });
 }
@@ -2038,7 +2058,9 @@ fn deleted_branch_git_pins_resolve_by_sha() {
 
         let out = resolver
             .resolve_project_dir(&dir, &targets, rustc, 0)
-            .expect("the lockfile's sha pins the git dep");
+            .expect("the lockfile's sha pins the git dep")
+            .into_resolved()
+            .expect("in scope");
         assert_eq!(
             requested_crates(&out),
             vec!["dep_a".to_owned()],
@@ -2099,7 +2121,9 @@ fn deleted_branch_git_patch_pins_resolve_by_sha() {
 
         let out = resolver
             .resolve_project_dir(&dir, &targets, rustc, 0)
-            .expect("the lockfile's sha pins the git patch");
+            .expect("the lockfile's sha pins the git patch")
+            .into_resolved()
+            .expect("in scope");
         assert_eq!(
             requested_crates(&out),
             vec!["dep_b".to_owned()],
@@ -2185,7 +2209,9 @@ fn unused_git_patch_pins_resolve_by_sha() {
 
         let out = resolver
             .resolve_project_dir(&dir, &targets, rustc, 0)
-            .expect("the lockfile's unused-patch pin loads the patch source");
+            .expect("the lockfile's unused-patch pin loads the patch source")
+            .into_resolved()
+            .expect("in scope");
         assert_eq!(
             requested_crates(&out),
             vec!["dep_a".to_owned()],
@@ -2259,7 +2285,9 @@ fn deleted_branch_transitive_git_pins_resolve_by_sha() {
 
         let out = resolver
             .resolve_project_dir(&dir, &targets, rustc, 0)
-            .expect("the lockfile's shas pin the whole git chain");
+            .expect("the lockfile's shas pin the whole git chain")
+            .into_resolved()
+            .expect("in scope");
         assert_eq!(
             requested_crates(&out),
             vec!["dep_a".to_owned()],
@@ -2299,7 +2327,9 @@ fn declared_source_trees_materialize_missing_inputs() {
         let prep = source_preparation(&parent_sha, "vendor/sub", &sub_url, &sub_sha);
         let out = resolver
             .resolve_git(parent_url.as_str(), "main", &targets, rustc, 0, Some(&prep))
-            .expect("the declared source resolves the path dep");
+            .expect("the declared source resolves the path dep")
+            .into_resolved()
+            .expect("in scope");
         assert_eq!(
             requested_crates(&out),
             vec!["dep_a".to_owned()],
@@ -2395,7 +2425,9 @@ fn a_declared_project_resolves_its_declared_commit() {
                 0,
                 Some(&prep),
             )
-            .expect("the declared commit resolves");
+            .expect("the declared commit resolves")
+            .into_resolved()
+            .expect("in scope");
         assert_eq!(
             requested_crates(&out),
             vec!["dep_a".to_owned()],
@@ -2700,7 +2732,9 @@ fn a_lockless_parent_keeps_its_manifest_over_a_locked_child() {
             let prep = source_preparation(&parent_sha, "vendor/sub", &sub_url, &sub_sha);
             let out = resolver
                 .resolve_git(parent_url.as_str(), "main", &targets, rustc, 0, Some(&prep))
-                .expect("the parent's own manifest still roots the resolve");
+                .expect("the parent's own manifest still roots the resolve")
+                .into_resolved()
+                .expect("in scope");
             let mut requested = requested_crates(&out);
             requested.sort();
             assert_eq!(
@@ -2905,7 +2939,9 @@ fn two_disjoint_source_trees_materialize_through_the_fanout() {
             .unwrap();
             let out = resolver
                 .resolve_git(parent_url.as_str(), "main", &targets, rustc, 0, Some(&prep))
-                .expect("both declared trees resolve the path deps");
+                .expect("both declared trees resolve the path deps")
+                .into_resolved()
+                .expect("in scope");
             let mut requested = requested_crates(&out);
             requested.sort();
             assert_eq!(
@@ -3324,5 +3360,348 @@ fn a_registry_crate_over_a_patched_package_mints_no_node() {
         minted,
         ["arrayvec", "base64"],
         "rust_decimal links the patched postgres-types, so only the crates around it mint"
+    );
+}
+
+/// stow#974: unreachable submodules (like llvm-project or gcc in
+/// rust-lang/rust) are never initialized or fetched — even when their
+/// recorded URL is unfetchable — while reachable workspace members
+/// still materialize.
+#[test]
+fn unreachable_submodules_are_never_fetched() {
+    isolated_scratch("unreachable_submodules_are_never_fetched", || {
+        let work = tempfile::tempdir().unwrap();
+        let reg = work.path().join("registry");
+        publish_deps(&reg);
+        let (_home, resolver) = resolver_at(&reg);
+        let targets = vec!["x86_64-unknown-linux-gnu".to_owned()];
+        let rustc = pinned_rustc_version();
+
+        let (sub, parent, parent_url) = submodule_workspace(work.path(), "dep_a");
+        // Add a second submodule not referenced by Cargo.toml, then
+        // break its recorded URL so any attempt to fetch it fails.
+        add_submodule(&parent, repo_url(&sub).as_str(), "src/llvm-project");
+        git_in(
+            &parent,
+            &[
+                "config",
+                "--file",
+                ".gitmodules",
+                "submodule.src/llvm-project.url",
+                "file:///stow-974-unreachable-submodule",
+            ],
+        );
+        git_in(&parent, &["add", "-A"]);
+        git_in(&parent, &["commit", "-qm", "add unreachable submodule"]);
+
+        let out = resolver
+            .resolve_git(parent_url.as_str(), "main", &targets, rustc, 0, None)
+            .expect("unreachable broken submodule must not be fetched")
+            .into_resolved()
+            .expect("in scope");
+        assert_eq!(requested_crates(&out), vec!["dep_a".to_owned()]);
+    });
+}
+
+/// stow#974: workspace `members` globs materialize matching submodules
+/// while respecting `[workspace] exclude` and skipping unreferenced
+/// submodules.
+#[test]
+fn workspace_glob_members_materialize_only_non_excluded_submodules() {
+    isolated_scratch(
+        "workspace_glob_members_materialize_only_non_excluded_submodules",
+        || {
+            let work = tempfile::tempdir().unwrap();
+            let reg = work.path().join("registry");
+            publish_deps(&reg);
+            let (_home, resolver) = resolver_at(&reg);
+            let targets = vec!["x86_64-unknown-linux-gnu".to_owned()];
+            let rustc = pinned_rustc_version();
+
+            let included = work.path().join("included");
+            git_origin(&included);
+            commit_pkg_manifest(&included, "included", &json!({ "dep_a": "1" }));
+
+            let parent = work.path().join("parent");
+            git_origin(&parent);
+            std::fs::write(
+                parent.join("Cargo.toml"),
+                toml_document(&json!({
+                    "workspace": {
+                        "members": ["crates/*"],
+                        "exclude": ["crates/ignored"],
+                    },
+                })),
+            )
+            .unwrap();
+            add_submodule(&parent, repo_url(&included).as_str(), "crates/included");
+            add_submodule(&parent, repo_url(&included).as_str(), "crates/ignored");
+            add_submodule(&parent, repo_url(&included).as_str(), "src/gcc");
+            for broken in ["crates/ignored", "src/gcc"] {
+                git_in(
+                    &parent,
+                    &[
+                        "config",
+                        "--file",
+                        ".gitmodules",
+                        &format!("submodule.{broken}.url"),
+                        "file:///stow-974-never-fetched",
+                    ],
+                );
+            }
+            git_in(&parent, &["add", "-A"]);
+            git_in(&parent, &["commit", "-qm", "glob workspace"]);
+
+            let out = resolver
+                .resolve_git(repo_url(&parent).as_str(), "main", &targets, rustc, 0, None)
+                .expect("excluded and unreferenced submodules are skipped")
+                .into_resolved()
+                .expect("in scope");
+            assert_eq!(requested_crates(&out), vec!["dep_a".to_owned()]);
+        },
+    );
+}
+
+/// stow#974: nested submodules inside a reachable submodule are gated
+/// by the same reachability check — a referenced nested submodule
+/// materializes while an unreferenced broken sibling is never fetched.
+#[test]
+fn nested_unreachable_submodule_is_not_fetched() {
+    isolated_scratch("nested_unreachable_submodule_is_not_fetched", || {
+        let work = tempfile::tempdir().unwrap();
+        let reg = work.path().join("registry");
+        publish_deps(&reg);
+        let (_home, resolver) = resolver_at(&reg);
+        let targets = vec!["x86_64-unknown-linux-gnu".to_owned()];
+        let rustc = pinned_rustc_version();
+
+        let deep = work.path().join("deep");
+        git_origin(&deep);
+        commit_pkg_manifest(&deep, "deep", &json!({ "dep_a": "1" }));
+
+        let mid = work.path().join("mid");
+        git_origin(&mid);
+        commit_pkg_manifest(&mid, "mid", &json!({ "deep": { "path": "nested/deep" } }));
+        add_submodule(&mid, "../deep", "nested/deep");
+        add_submodule(&mid, "../deep", "nested/unused");
+        git_in(
+            &mid,
+            &[
+                "config",
+                "--file",
+                ".gitmodules",
+                "submodule.nested/unused.url",
+                "file:///stow-974-nested-unused",
+            ],
+        );
+        git_in(&mid, &["add", "-A"]);
+        git_in(&mid, &["commit", "-qm", "mid"]);
+
+        let parent = work.path().join("parent");
+        git_origin(&parent);
+        std::fs::write(
+            parent.join("Cargo.toml"),
+            toml_document(&json!({ "workspace": { "members": ["libs/mid"] } })),
+        )
+        .unwrap();
+        add_submodule(&parent, repo_url(&mid).as_str(), "libs/mid");
+        git_in(&parent, &["add", "-A"]);
+        git_in(&parent, &["commit", "-qm", "parent"]);
+
+        let out = resolver
+            .resolve_git(repo_url(&parent).as_str(), "main", &targets, rustc, 0, None)
+            .expect("nested unreachable submodule is skipped while reachable one resolves")
+            .into_resolved()
+            .expect("in scope");
+        assert_eq!(requested_crates(&out), vec!["dep_a".to_owned()]);
+    });
+}
+
+/// stow#574: a repository pinning a nightly toolchain (and carrying
+/// nightly `-Z` rustflags like swc/turborepo) is classified explicitly
+/// as out of scope for a stable wave instead of failing in the rustc
+/// target probe.
+#[test]
+fn nightly_toolchain_project_is_classified_out_of_scope() {
+    isolated_scratch(
+        "nightly_toolchain_project_is_classified_out_of_scope",
+        || {
+            let work = tempfile::tempdir().unwrap();
+            let reg = work.path().join("registry");
+            publish_deps(&reg);
+            let (_home, resolver) = resolver_at(&reg);
+            let targets = vec!["x86_64-unknown-linux-gnu".to_owned()];
+            let rustc = pinned_rustc_version();
+
+            let repo = work.path().join("nightly-proj");
+            git_origin(&repo);
+            std::fs::create_dir_all(repo.join(".cargo")).unwrap();
+            std::fs::write(
+                repo.join("rust-toolchain.toml"),
+                "[toolchain]\nchannel = \"nightly-2026-04-10\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                repo.join(".cargo/config.toml"),
+                "[build]\nrustflags = [\"-Zshare-generics=y\"]\n",
+            )
+            .unwrap();
+            commit_pkg_manifest(&repo, "swc", &json!({ "dep_a": "1" }));
+
+            let outcome = resolver
+                .resolve_git(repo_url(&repo).as_str(), "main", &targets, rustc, 0, None)
+                .expect("nightly-pinned project classifies cleanly rather than erroring");
+            match outcome {
+                stow_resolver::ProjectResolve::OutOfScope(
+                    stow_resolver::ProjectOutOfScope::NightlyToolchain { channel, source },
+                ) => {
+                    assert_eq!(channel, "nightly-2026-04-10");
+                    assert_eq!(source, "rust-toolchain.toml");
+                }
+                other => panic!("expected NightlyToolchain classification, got {other:?}"),
+            }
+        },
+    );
+}
+
+/// stow#574: a repository carrying `[unstable]` in `.cargo/config.toml`
+/// (polars' shape, even without a `rust-toolchain.toml`) is classified
+/// as out of scope for a stable wave.
+#[test]
+fn nightly_cargo_config_project_is_classified_out_of_scope() {
+    isolated_scratch(
+        "nightly_cargo_config_project_is_classified_out_of_scope",
+        || {
+            let work = tempfile::tempdir().unwrap();
+            let reg = work.path().join("registry");
+            publish_deps(&reg);
+            let (_home, resolver) = resolver_at(&reg);
+            let targets = vec!["x86_64-unknown-linux-gnu".to_owned()];
+            let rustc = pinned_rustc_version();
+
+            let repo = work.path().join("polars-shape");
+            git_origin(&repo);
+            std::fs::create_dir_all(repo.join(".cargo")).unwrap();
+            std::fs::write(
+                repo.join(".cargo/config.toml"),
+                "[unstable]\nmin-publish-age = true\n",
+            )
+            .unwrap();
+            commit_pkg_manifest(&repo, "polars", &json!({ "dep_a": "1" }));
+
+            let outcome = resolver
+                .resolve_git(repo_url(&repo).as_str(), "main", &targets, rustc, 0, None)
+                .expect("nightly config classifies cleanly rather than erroring");
+            match outcome {
+                stow_resolver::ProjectResolve::OutOfScope(
+                    stow_resolver::ProjectOutOfScope::NightlyConfig { detail, source },
+                ) => {
+                    assert!(detail.contains("min-publish-age"), "got {detail}");
+                    assert_eq!(source, ".cargo/config.toml");
+                }
+                other => panic!("expected NightlyConfig classification, got {other:?}"),
+            }
+        },
+    );
+}
+
+/// stow#575: a repository whose `.cargo/config.toml` replaces `crates-io`
+/// with a missing generated directory source (pnpm's `.pnpm/crates/`)
+/// is classified explicitly as out of scope without dropping its source
+/// replacement.
+#[test]
+fn missing_generated_source_replacement_is_classified_out_of_scope() {
+    isolated_scratch(
+        "missing_generated_source_replacement_is_classified_out_of_scope",
+        || {
+            let work = tempfile::tempdir().unwrap();
+            let reg = work.path().join("registry");
+            publish_deps(&reg);
+            let (_home, resolver) = resolver_at(&reg);
+            let targets = vec!["x86_64-unknown-linux-gnu".to_owned()];
+            let rustc = pinned_rustc_version();
+
+            let repo = work.path().join("pnpm-shape");
+            git_origin(&repo);
+            std::fs::create_dir_all(repo.join(".cargo")).unwrap();
+            std::fs::write(
+                repo.join(".cargo/config.toml"),
+                r#"
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = ".pnpm/crates"
+"#,
+            )
+            .unwrap();
+            commit_pkg_manifest(&repo, "pnpm", &json!({ "dep_a": "1" }));
+
+            let outcome = resolver
+                .resolve_git(repo_url(&repo).as_str(), "main", &targets, rustc, 0, None)
+                .expect("missing generated vendor source classifies cleanly");
+            match outcome {
+                stow_resolver::ProjectResolve::OutOfScope(
+                    stow_resolver::ProjectOutOfScope::MissingSourceReplacement {
+                        replaced_source,
+                        replacement,
+                        directory,
+                        source,
+                    },
+                ) => {
+                    assert_eq!(replaced_source, "crates-io");
+                    assert_eq!(replacement, "vendored-sources");
+                    assert_eq!(directory, ".pnpm/crates");
+                    assert_eq!(source, ".cargo/config.toml");
+                }
+                other => panic!("expected MissingSourceReplacement, got {other:?}"),
+            }
+        },
+    );
+}
+
+/// stow#884: two separate `Resolver` instances sharing a `git_cache`
+/// directory reuse the bare mirror — after the first resolver populates
+/// the mirror for a pinned commit SHA, deleting the origin repository
+/// still lets the second resolver resolve from the cached mirror.
+#[test]
+fn shared_git_cache_reuses_bare_mirror_across_resolvers() {
+    isolated_scratch(
+        "shared_git_cache_reuses_bare_mirror_across_resolvers",
+        || {
+            let work = tempfile::tempdir().unwrap();
+            let reg = work.path().join("registry");
+            publish_deps(&reg);
+            let git_cache = work.path().join("shared-git-cache");
+            let targets = vec!["x86_64-unknown-linux-gnu".to_owned()];
+            let rustc = pinned_rustc_version();
+
+            let repo = work.path().join("cached-proj");
+            git_origin(&repo);
+            commit_pkg_manifest(&repo, "cached-proj", &json!({ "dep_a": "1" }));
+            let sha = git_head(&repo);
+            let url = repo_url(&repo);
+
+            let (_home1, resolver1) = resolver_at(&reg);
+            let resolver1 = resolver1.with_git_cache(git_cache.clone());
+            let first = resolver1
+                .resolve_git(url.as_str(), &sha, &targets, rustc, 0, None)
+                .expect("first resolve populates bare mirror")
+                .into_resolved()
+                .expect("in scope");
+            assert_eq!(requested_crates(&first), vec!["dep_a".to_owned()]);
+
+            // Remove the origin completely; a second resolver pointing
+            // at the same git_cache resolves the exact SHA offline.
+            std::fs::remove_dir_all(&repo).unwrap();
+            let (_home2, resolver2) = resolver_at(&reg);
+            let resolver2 = resolver2.with_git_cache(git_cache);
+            let second = resolver2
+                .resolve_git(url.as_str(), &sha, &targets, rustc, 0, None)
+                .expect("second resolve reuses cached bare mirror")
+                .into_resolved()
+                .expect("in scope");
+            assert_eq!(requested_crates(&second), vec!["dep_a".to_owned()]);
+        },
     );
 }
