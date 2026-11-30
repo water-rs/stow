@@ -1258,7 +1258,7 @@ impl MetadataArgs {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 struct ResolvedDependency {
     package_key: PackageKey,
     crate_name: String,
@@ -1267,7 +1267,7 @@ struct ResolvedDependency {
     depth: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct WorkspacePrediction {
     current_cached: usize,
     current_total: usize,
@@ -1316,7 +1316,7 @@ impl WorkspacePrediction {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CompatibleUpgrade {
     package_key: PackageKey,
     crate_name: String,
@@ -1353,17 +1353,38 @@ async fn analyze_workspace_prediction(
     );
     let expanded = expanded?;
     let (slice, host_slice) = consumer_slices?;
-    analyze_workspace_prediction_from(
+    let slice_digest = slice.manifest_digest.clone();
+    let host_slice_digest = host_slice.as_ref().and_then(|s| s.manifest_digest.clone());
+    let local_manifests = expanded.local_manifests.clone();
+    let local_units = locally_covered_units_or_warn(config, &project.rustc_version)
+        .await
+        .unwrap_or_default();
+    let mut prediction = analyze_workspace_prediction_from_units(
         project,
-        config,
         AnalysisInputs {
             slice: Some(slice),
             host_slice,
             expanded: Some(expanded),
             slice_pending: false,
         },
+        &[],
     )
-    .await
+    .await?;
+    if let Ok(expanded_cache_key) = expanded_graph_cache_key(project, env).await
+        && let Ok(Some(graph_inserted_at)) =
+            crate::lockfile_graph_cache::inserted_at(config, &expanded_cache_key).await
+    {
+        let key = prediction_cache_key(
+            &expanded_cache_key,
+            graph_inserted_at,
+            slice_digest.as_deref(),
+            host_slice_digest.as_deref(),
+            project,
+        );
+        store_prediction_cache(config, &key, &local_manifests, &prediction).await;
+    }
+    overlay_local_units_on_serve_map(&mut prediction, project, &local_units);
+    Ok(prediction)
 }
 
 /// The filesystem-only workspace prediction: the serve map the full
@@ -1378,30 +1399,268 @@ async fn analyze_workspace_prediction(
 /// are read, once on a blocking thread, only when the map has units a
 /// missing graph cannot name: the local listing's units or a slice's
 /// index rows (stow#608, stow#617, stow#805).
+///
+/// Warm incremental builds short-circuit via an on-disk prediction cache
+/// keyed by `(expanded_cache_key, graph_inserted_at, slice_digest,
+/// host_slice_digest, target, rustc_version)` and overlay current
+/// `local_units` onto the cached `ServeMap` so unchanged inputs skip slice
+/// decompression and graph analysis even as local cache entries grow (stow#705).
+struct LitePredictionProbe {
+    expanded_cache_key: String,
+    pred_key: Option<String>,
+    slice_pending: bool,
+    local_units: Vec<(String, String, String)>,
+}
+
+async fn probe_lite_prediction_inputs(
+    project: &ProjectFacts,
+    env: &SessionEnv,
+    config: &StowConfig,
+) -> stow_types::error::Result<LitePredictionProbe> {
+    let host_target = stow_types::api::runner_family(&project.target)
+        .map(|family| family.host_triple().to_owned())
+        .filter(|host| *host != project.target);
+    let host_digest_fut = async {
+        match host_target.as_deref() {
+            Some(target) => {
+                index::cached_slice_pointer_digest(config, target, &project.rustc_version)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        }
+    };
+    let host_pending_fut = async {
+        match host_target.as_deref() {
+            Some(target) => index::slice_fetch_pending(config, target, &project.rustc_version)
+                .await
+                .unwrap_or(false),
+            None => false,
+        }
+    };
+    let (
+        expanded_cache_key,
+        slice_digest,
+        host_slice_digest,
+        target_pending,
+        host_pending,
+        local_units,
+    ) = tokio::join!(
+        expanded_graph_cache_key(project, env),
+        index::cached_slice_pointer_digest(config, &project.target, &project.rustc_version),
+        host_digest_fut,
+        index::slice_fetch_pending(config, &project.target, &project.rustc_version),
+        host_pending_fut,
+        locally_covered_units_or_warn(config, &project.rustc_version),
+    );
+    let expanded_cache_key = expanded_cache_key?;
+    let slice_digest = slice_digest.ok().flatten();
+    let slice_pending = target_pending.unwrap_or(false) || host_pending;
+    let local_units = local_units.unwrap_or_default();
+    let graph_inserted_at = crate::lockfile_graph_cache::inserted_at(config, &expanded_cache_key)
+        .await
+        .ok()
+        .flatten();
+    let pred_key = graph_inserted_at.map(|ts| {
+        prediction_cache_key(
+            &expanded_cache_key,
+            ts,
+            slice_digest.as_deref(),
+            host_slice_digest.as_deref(),
+            project,
+        )
+    });
+    Ok(LitePredictionProbe {
+        expanded_cache_key,
+        pred_key,
+        slice_pending,
+        local_units,
+    })
+}
+
 async fn analyze_workspace_prediction_lite(
     project: &ProjectFacts,
     env: &SessionEnv,
     config: &StowConfig,
 ) -> stow_types::error::Result<WorkspacePrediction> {
+    let probe = probe_lite_prediction_inputs(project, env, config).await?;
+    if let Some(pred_key) = probe.pred_key.as_deref()
+        && let Some(mut cached) = load_prediction_cache(config, pred_key).await
+    {
+        overlay_local_units_on_serve_map(&mut cached, project, &probe.local_units);
+        if let Some(map) = cached.servable_units.as_mut() {
+            map.pending = probe.slice_pending;
+        }
+        return Ok(cached);
+    }
+
     let (expanded, slices) = tokio::join!(
-        expanded_graph_cached(config, project, env)
-            .instrument(tracing::debug_span!("stow.precargo.expanded_graph_load")),
+        async {
+            match crate::lockfile_graph_cache::load(config, &probe.expanded_cache_key).await {
+                Ok(graph) => Ok::<_, stow_types::error::Error>(graph),
+                Err(error) => {
+                    tracing::warn!(%error, "lockfile_graph_cache load failed; treating as no cached graph");
+                    Ok(None)
+                }
+            }
+        }
+        .instrument(tracing::debug_span!("stow.precargo.expanded_graph_load")),
         cached_consumer_slices(config, project)
             .instrument(tracing::debug_span!("stow.precargo.cached_slices")),
     );
     let expanded = expanded?;
+    let has_expanded = expanded.is_some();
+    let local_manifests = expanded
+        .as_ref()
+        .map_or_default(|graph| graph.local_manifests.clone());
     let (slice, host_slice, slice_pending) = slices?;
-    analyze_workspace_prediction_from(
+    if !has_expanded {
+        return analyze_workspace_prediction_from_units(
+            project,
+            AnalysisInputs {
+                slice,
+                host_slice,
+                expanded: None,
+                slice_pending,
+            },
+            &probe.local_units,
+        )
+        .await;
+    }
+    let mut prediction = analyze_workspace_prediction_from_units(
         project,
-        config,
         AnalysisInputs {
             slice,
             host_slice,
             expanded,
             slice_pending,
         },
+        &[],
     )
+    .await?;
+    if let Some(pred_key) = probe.pred_key.as_deref() {
+        store_prediction_cache(config, pred_key, &local_manifests, &prediction).await;
+    }
+    overlay_local_units_on_serve_map(&mut prediction, project, &probe.local_units);
+    Ok(prediction)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedPredictionEntry {
+    local_manifests: Vec<workspace_deps::LocalManifestHash>,
+    prediction: WorkspacePrediction,
+}
+
+const PREDICTION_CACHE_DIR: &str = "prediction-cache";
+const PREDICTION_CACHE_MAX_ENTRIES: usize = 64;
+
+fn prediction_cache_key(
+    expanded_cache_key: &str,
+    graph_inserted_at: i64,
+    slice_digest: Option<&str>,
+    host_slice_digest: Option<&str>,
+    project: &ProjectFacts,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stow-prediction-cache-v2:");
+    hasher.update(expanded_cache_key.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&graph_inserted_at.to_le_bytes());
+    for digest in [slice_digest, host_slice_digest] {
+        match digest {
+            Some(value) => {
+                hasher.update(&[1]);
+                hasher.update(value.as_bytes());
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        hasher.update(&[0]);
+    }
+    hasher.update(project.target.as_bytes());
+    hasher.update(&[u8::from(project.target_given)]);
+    hasher.update(project.host_target.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(project.rustc_version.as_bytes());
+    hasher.update(&[0]);
+    if let Some(glibc) = resolve::host_glibc() {
+        hasher.update(&[1]);
+        hasher.update(glibc.to_string().as_bytes());
+    } else {
+        hasher.update(&[0]);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+async fn load_prediction_cache(config: &StowConfig, key: &str) -> Option<WorkspacePrediction> {
+    let path = config
+        .cache_dir
+        .join(PREDICTION_CACHE_DIR)
+        .join(format!("{key}.json"));
+    smol::unblock(move || {
+        let bytes = std::fs::read(&path).ok()?;
+        let entry: CachedPredictionEntry = serde_json::from_slice(&bytes).ok()?;
+        entry
+            .local_manifests
+            .iter()
+            .all(workspace_deps::LocalManifestHash::verify)
+            .then_some(entry.prediction)
+    })
     .await
+}
+
+async fn store_prediction_cache(
+    config: &StowConfig,
+    key: &str,
+    local_manifests: &[workspace_deps::LocalManifestHash],
+    prediction: &WorkspacePrediction,
+) {
+    let dir = config.cache_dir.join(PREDICTION_CACHE_DIR);
+    let path = dir.join(format!("{key}.json"));
+    let entry = CachedPredictionEntry {
+        local_manifests: local_manifests.to_vec(),
+        prediction: prediction.clone(),
+    };
+    smol::unblock(move || {
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&entry) else {
+            return;
+        };
+        let Ok(mut temp) = tempfile::NamedTempFile::new_in(&dir) else {
+            return;
+        };
+        if std::io::Write::write_all(&mut temp, &bytes).is_ok() {
+            let _ = temp.persist(&path);
+            prune_prediction_cache_dir(&dir);
+        }
+    })
+    .await;
+}
+
+fn prune_prediction_cache_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    if files.len() <= PREDICTION_CACHE_MAX_ENTRIES {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    let to_remove = files.len() - PREDICTION_CACHE_MAX_ENTRIES;
+    for (_, path) in files.into_iter().take(to_remove) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// The artifact cache's own listing of covered units. A broken local
@@ -1446,11 +1705,20 @@ async fn analyze_workspace_prediction_from(
     let local_units = locally_covered_units_or_warn(config, &project.rustc_version)
         .await
         .unwrap_or_default();
+    analyze_workspace_prediction_from_units(project, inputs, &local_units).await
+}
+
+async fn analyze_workspace_prediction_from_units(
+    project: &ProjectFacts,
+    inputs: AnalysisInputs,
+    local_units: &[(String, String, String)],
+) -> stow_types::error::Result<WorkspacePrediction> {
     // Everything past the local listing is synchronous work over the
     // index slices, the unit graph and the lockfile — input that grows
     // with the project and the published index — so it runs on a
     // blocking thread, under the caller's span (stow#624).
     let project = project.clone();
+    let local_units = local_units.to_vec();
     let span = tracing::Span::current();
     smol::unblock(move || span.in_scope(|| predict_from_inputs(&project, inputs, &local_units)))
         .await
@@ -1567,6 +1835,12 @@ fn predict_from_inputs(
         .flatten()
         .flat_map(|slice| slice.index.local_programs.iter().cloned())
         .collect::<Vec<_>>();
+    let unit_nodes = expanded
+        .as_ref()
+        .map(|expanded| {
+            expanded.unit_node_table(project.target_given.then_some(project.target.as_str()))
+        })
+        .transpose()?;
     let rows: &[stow_types::index::ArtifactIndexRow] = slice
         .as_ref()
         .map_or(&[], |slice| slice.index.rows.as_slice());
@@ -1576,6 +1850,7 @@ fn predict_from_inputs(
             rows,
             host_slice.as_ref(),
             &expanded_in,
+            unit_nodes.as_ref(),
             local_units,
             &lockfile_packages,
         )
@@ -1609,15 +1884,6 @@ fn predict_from_inputs(
         &local_programs,
         &non_additive,
     )?;
-
-    // The wrapper's decision path resolves each compiled unit against
-    // the per-side node table — the entries' cargo-resolved feature sets
-    // plus whether the graph's invocation spelled `--target` (stow#615).
-    let unit_nodes = Some(crate::unit_node::UnitNodeTable::from_expanded(
-        &expanded.entries,
-        &expanded.node_profiles(project.target_given.then_some(project.target.as_str()))?,
-        project.target_given,
-    ));
     // stow#882: the inexact report carries the exact chain — each
     // node the analysis marked superset-served plus every direct-dep
     // entry above it (the edge re-derives the enqueue set; the
@@ -1684,15 +1950,39 @@ fn predict_from_inputs(
 /// to name (stow#608), and a lockfile cargo has not written yet reads
 /// as an empty set — no fallback, no error — so the in-build enrichment
 /// covers such a build as today.
-fn build_serve_map(
-    project: &ProjectFacts,
-    consumer_rows: &[stow_types::index::ArtifactIndexRow],
-    host: Option<&index::IndexSlice>,
+struct ServeMapKnownUnits {
+    consumer: BTreeSet<(String, String)>,
+    host: BTreeSet<(String, String)>,
+    consumer_local: BTreeSet<(String, String)>,
+    host_local: BTreeSet<(String, String)>,
+}
+
+type UnitPairSet = BTreeSet<(String, String)>;
+
+fn unit_node_local_known_pairs(
+    table: &crate::unit_node::UnitNodeTable,
+) -> (UnitPairSet, UnitPairSet) {
+    let mut consumer = BTreeSet::new();
+    let mut host = BTreeSet::new();
+    for node in &table.nodes {
+        let pair = (
+            crate::canonical_crate_name(node.crate_name.as_str()),
+            node.version.to_string(),
+        );
+        if node.host_side {
+            host.insert(pair);
+        } else {
+            consumer.insert(pair);
+        }
+    }
+    (consumer, host)
+}
+
+fn serve_map_known_units(
     expanded_entries: &[ResolvedDependencyGraphEntry],
-    local_units: &[(String, String, String)],
+    unit_nodes: Option<&crate::unit_node::UnitNodeTable>,
     lockfile_packages: &BTreeSet<(String, semver::Version)>,
-) -> crate::facade::ServeMap {
-    let host_glibc = resolve::host_glibc();
+) -> ServeMapKnownUnits {
     let unit_pairs = |host_side: bool| -> BTreeSet<(String, String)> {
         expanded_entries
             .iter()
@@ -1705,23 +1995,136 @@ fn build_serve_map(
             })
             .collect()
     };
-    let consumer_units = unit_pairs(false);
-    let host_units = unit_pairs(true);
     // The units this build compiles as far as the map can prove: the
     // expanded graph's own sets when one is cached, and the lockfile's
     // registry packages on both sides when it is not (stow#617).
+    // For the local half (`local-crates-io`), unnamed-profile units (such
+    // as `[profile.dev.package."*"] opt-level = 3`) are compiled locally
+    // and cached locally even though they have no named-profile entry in
+    // `expanded_entries`, so local coverage checks against `unit_nodes`
+    // (named + unnamed) when available.
     let lockfile_units = canonical_lockfile_packages(lockfile_packages);
-    let (consumer_known, host_known) = if expanded_entries.is_empty() {
-        (&lockfile_units, &lockfile_units)
+    let (consumer, host) = if expanded_entries.is_empty() && unit_nodes.is_none() {
+        (lockfile_units.clone(), lockfile_units.clone())
     } else {
-        (&consumer_units, &host_units)
+        (unit_pairs(false), unit_pairs(true))
     };
-    let consumer_known_names: std::collections::HashSet<&str> = consumer_known
+    let (consumer_local, host_local) = unit_nodes.map_or_else(
+        || {
+            if expanded_entries.is_empty() {
+                (lockfile_units.clone(), lockfile_units)
+            } else {
+                (consumer.clone(), host.clone())
+            }
+        },
+        unit_node_local_known_pairs,
+    );
+    ServeMapKnownUnits {
+        consumer,
+        host,
+        consumer_local,
+        host_local,
+    }
+}
+
+/// Overlay `local_units` (both exact `(crate, version)` pairs and name
+/// wildcards) onto a cached base [`WorkspacePrediction`]'s [`crate::facade::ServeMap`]
+/// using `prediction.unit_nodes` so `prediction_cache` stays decoupled from
+/// global local-cache state.
+fn overlay_local_units_on_serve_map(
+    prediction: &mut WorkspacePrediction,
+    project: &ProjectFacts,
+    local_units: &[(String, String, String)],
+) {
+    if local_units.is_empty() {
+        return;
+    }
+    let (Some(map), Some(unit_nodes)) = (
+        prediction.servable_units.as_mut(),
+        prediction.unit_nodes.as_ref(),
+    ) else {
+        return;
+    };
+    let (consumer_local, host_local) = unit_node_local_known_pairs(unit_nodes);
+    let host_target = stow_types::api::runner_family(&project.target)
+        .map(|family| family.host_triple().to_owned());
+    let mut target: BTreeSet<(String, String)> = map.target.iter().cloned().collect();
+    let mut host: BTreeSet<(String, String)> = map.host.iter().cloned().collect();
+    insert_local_units_into_serve_map_sets(
+        &mut target,
+        &mut host,
+        project.target_given,
+        &project.target,
+        host_target.as_deref(),
+        local_units,
+        &consumer_local,
+        &host_local,
+    );
+    map.target = target.into_iter().collect();
+    map.host = host.into_iter().collect();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_local_units_into_serve_map_sets(
+    target: &mut BTreeSet<(String, String)>,
+    host: &mut BTreeSet<(String, String)>,
+    consumer_spelled: bool,
+    project_target: &str,
+    host_target: Option<&str>,
+    local_units: &[(String, String, String)],
+    consumer_local: &BTreeSet<(String, String)>,
+    host_local: &BTreeSet<(String, String)>,
+) {
+    let consumer_local_known_names: std::collections::HashSet<&str> = consumer_local
         .iter()
         .map(|(name, _)| name.as_str())
         .collect();
-    let host_known_names: std::collections::HashSet<&str> =
-        host_known.iter().map(|(name, _)| name.as_str()).collect();
+    let host_local_known_names: std::collections::HashSet<&str> =
+        host_local.iter().map(|(name, _)| name.as_str()).collect();
+    for (crate_name, crate_version, unit_target) in local_units {
+        let name = crate::canonical_crate_name(crate_name);
+        let pair = (name.clone(), crate_version.clone());
+        if unit_target == project_target {
+            let dest = if consumer_spelled {
+                &mut *target
+            } else {
+                &mut *host
+            };
+            if consumer_local.contains(&pair) {
+                dest.insert(pair.clone());
+            }
+            if consumer_local_known_names.contains(name.as_str()) {
+                dest.insert((name.clone(), "*".to_owned()));
+            }
+        }
+        if Some(unit_target.as_str()) == host_target {
+            if host_local.contains(&pair) {
+                host.insert(pair);
+            }
+            if host_local_known_names.contains(name.as_str()) {
+                host.insert((name, "*".to_owned()));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_serve_map(
+    project: &ProjectFacts,
+    consumer_rows: &[stow_types::index::ArtifactIndexRow],
+    host: Option<&index::IndexSlice>,
+    expanded_entries: &[ResolvedDependencyGraphEntry],
+    unit_nodes: Option<&crate::unit_node::UnitNodeTable>,
+    local_units: &[(String, String, String)],
+    lockfile_packages: &BTreeSet<(String, semver::Version)>,
+) -> crate::facade::ServeMap {
+    fn known_names(pairs: &BTreeSet<(String, String)>) -> std::collections::HashSet<&str> {
+        pairs.iter().map(|(name, _)| name.as_str()).collect()
+    }
+    let host_glibc = resolve::host_glibc();
+    let known = serve_map_known_units(expanded_entries, unit_nodes, lockfile_packages);
+    let consumer_known_names = known_names(&known.consumer);
+    let host_known_names = known_names(&known.host);
     // The set a facade consults is keyed on whether ITS invocation spells
     // `--target`, and cargo spells it for consumer units only when the
     // user asked. On a `--target` build the split is the unit graph's two
@@ -1753,11 +2156,13 @@ fn build_serve_map(
     };
     let consumer_index_names: BTreeSet<&String> = consumer_index_names_owned.iter().collect();
     let host_index_names: BTreeSet<&String> = host_index_names_owned.iter().collect();
-    let consumer_servable: BTreeSet<(String, String)> = consumer_known
+    let consumer_servable: BTreeSet<(String, String)> = known
+        .consumer
         .intersection(&consumer_index_pairs)
         .cloned()
         .collect();
-    let host_servable: BTreeSet<(String, String)> = host_known
+    let host_servable: BTreeSet<(String, String)> = known
+        .host
         .intersection(&host_index_pairs)
         .cloned()
         .collect();
@@ -1769,34 +2174,23 @@ fn build_serve_map(
             consumer_servable.union(&host_servable).cloned().collect(),
         )
     };
-    for (crate_name, crate_version, unit_target) in local_units {
-        let pair = (
-            crate::canonical_crate_name(crate_name),
-            crate_version.clone(),
-        );
-        if unit_target == &project.target && consumer_known.contains(&pair) {
-            if consumer_spelled {
-                target.insert(pair.clone());
-            } else {
-                host.insert(pair.clone());
-            }
-        }
-        if Some(unit_target.as_str()) == host_target.as_deref() && host_known.contains(&pair) {
-            host.insert(pair);
-        }
-    }
-    serve_map_wildcards(
+    serve_map_index_wildcards(
         &mut target,
         &mut host,
         consumer_spelled,
         expanded_entries,
-        local_units,
-        &project.target,
-        host_target.as_deref(),
         &consumer_index_names,
         &host_index_names,
-        consumer_known,
-        host_known,
+    );
+    insert_local_units_into_serve_map_sets(
+        &mut target,
+        &mut host,
+        consumer_spelled,
+        &project.target,
+        host_target.as_deref(),
+        local_units,
+        &known.consumer_local,
+        &known.host_local,
     );
     crate::facade::ServeMap {
         target: target.into_iter().collect(),
@@ -1847,28 +2241,16 @@ fn canonical_lockfile_packages(
         .collect()
 }
 
-/// The wildcard half of the serve map: a `("name", "*")` entry says this
-/// crate may serve under another version, so the facade still asks the
-/// plan path. Covers the units an exact pair cannot name — semantic
-/// fallback candidates and name-scoped local hits.
-///
-/// `consumer_known`/`host_known` are the build's units as far as the
-/// map can prove them — the expanded graph's sets when one is cached,
-/// the lockfile's registry packages on both sides when it is not
-/// (stow#617).
-#[allow(clippy::too_many_arguments)]
-fn serve_map_wildcards(
+/// The index wildcard half of the serve map: a `("name", "*")` entry says
+/// this crate may serve under another semver-compatible version, so the
+/// facade still asks the plan path.
+fn serve_map_index_wildcards(
     target: &mut BTreeSet<(String, String)>,
     host: &mut BTreeSet<(String, String)>,
     consumer_spelled: bool,
     expanded_entries: &[ResolvedDependencyGraphEntry],
-    local_units: &[(String, String, String)],
-    project_target: &str,
-    host_target: Option<&str>,
     consumer_index_names: &BTreeSet<&String>,
     host_index_names: &BTreeSet<&String>,
-    consumer_known: &BTreeSet<(String, String)>,
-    host_known: &BTreeSet<(String, String)>,
 ) {
     // The side a unit's invocation arrives on: spelled `--target` units
     // read `target`, every unspelled unit reads `host` — which is all of
@@ -1895,18 +2277,6 @@ fn serve_map_wildcards(
             wildcard(entry.host_side, name);
         }
     }
-    // A local serve answers by name — the store's version key is not
-    // one a facade can reproduce — so every known unit the local cache
-    // holds at all wildcards the side it would run on.
-    for (crate_name, _, unit_target) in local_units {
-        let name = crate::canonical_crate_name(crate_name);
-        if unit_target == project_target && consumer_known.iter().any(|(n, _)| *n == name) {
-            wildcard(false, name.clone());
-        }
-        if Some(unit_target.as_str()) == host_target && host_known.iter().any(|(n, _)| *n == name) {
-            wildcard(true, name);
-        }
-    }
 }
 
 /// The prefetch ledger's crate names as serve-map wildcards on both
@@ -1917,11 +2287,18 @@ fn prefetch_servable_wildcards(
     servable_units: &mut crate::facade::ServeMap,
     prefetch_artifacts: &[PrefetchArtifact],
 ) {
+    if prefetch_artifacts.is_empty() {
+        return;
+    }
     for artifact in prefetch_artifacts {
         let name = crate::canonical_crate_name(&artifact.crate_name);
         servable_units.target.push((name.clone(), "*".to_owned()));
         servable_units.host.push((name, "*".to_owned()));
     }
+    servable_units.target.sort();
+    servable_units.target.dedup();
+    servable_units.host.sort();
+    servable_units.host.dedup();
 }
 
 /// Fetch the index slices a consumer's lookups read: the project's own
@@ -5011,6 +5388,12 @@ pub struct BuildEnrichment {
     /// early return — so a denied unit waits out the commit once, never
     /// the task's whole lifetime (stow#788).
     pub(crate) policy_ready: Option<crate::facade::ServeMapWaiters>,
+    /// The full analysis cell's completion guard: dropped right after
+    /// `cell.set(...)` lands `unit_nodes` and `prefetch_candidates` — or on
+    /// early return — so a cold-build unit whose exact `c_metadata` misses a
+    /// slice that carries candidate rows for its `(crate, version)` waits out
+    /// the graph once instead of falling back to local compilation.
+    pub(crate) analysis_ready: Option<crate::facade::ServeMapWaiters>,
     /// Held until the session's first compile-unit frame says
     /// cargo's resolution is over: only then may this task's own
     /// `--unit-graph` cargo take the package-cache lock — before that
@@ -5266,6 +5649,7 @@ async fn run_build_enrichment(mut work: BuildEnrichment) -> stow_types::error::R
             "the analysis cell is written once per build; a deferred build's enrichment is its \
              only writer",
         );
+    drop(work.analysis_ready.take());
     // The prefetch is the last step and best-effort: the artifacts it
     // warms are what the plan path serves, and a unit reached before its
     // artifact lands still fetches on demand.
@@ -5627,6 +6011,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: std::sync::Arc::default(),
+            stats_buffer: None,
         }
     }
 
@@ -6134,6 +6520,7 @@ mod tests {
             &[],
             None,
             expanded_entries,
+            None,
             &local_units,
             &lockfile_packages,
         )
@@ -6358,6 +6745,7 @@ mod tests {
             consumer_rows,
             host_slice.as_ref(),
             &[],
+            None,
             &[],
             &lockfile_packages,
         )
@@ -6497,6 +6885,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: std::sync::Arc::default(),
+            stats_buffer: None,
         }
     }
 
@@ -7084,5 +7474,273 @@ mod tests {
             &files_v2,
         );
         assert_ne!(d1, d2);
+    }
+
+    /// `[profile.dev.package."*"] opt-level = 3` (like `bottom`): target deps
+    /// have no named profile, so `expanded_entries` holds only host proc-macros
+    /// while `unit_nodes` holds both named host units and unnamed target units.
+    /// `build_serve_map` must still admit locally cached unnamed-profile target
+    /// units so warm builds hit `local-crates-io` instead of ruling all of them
+    /// out before lookup.
+    #[test]
+    fn build_serve_map_covers_locally_cached_unnamed_profile_units() {
+        let project = project_facts();
+        let host_entry = stow_types::api::ResolvedDependencyGraphEntry {
+            crate_name: stow_types::identity::CrateName::parse("proc-macro2").unwrap(),
+            version: semver::Version::parse("1.0.95").unwrap(),
+            features: vec!["default".to_owned()],
+            host_side: true,
+            profile: stow_types::node_profile::NodeProfile::Dev,
+            dependencies: Vec::new(),
+            dependency_subgraph: stow_types::api::TaskSubgraph::default(),
+            explicit_spelling: stow_types::public_cache::ExplicitSpelling::KeysAsNative,
+        };
+        let unit_nodes = crate::unit_node::UnitNodeTable {
+            consumer_spelled_target: false,
+            nodes: vec![
+                crate::unit_node::UnitNode {
+                    crate_name: stow_types::identity::CrateName::parse("proc-macro2").unwrap(),
+                    version: semver::Version::parse("1.0.95").unwrap(),
+                    host_side: true,
+                    features: vec!["default".to_owned()],
+                    profile: None,
+                    named: true,
+                },
+                crate::unit_node::UnitNode {
+                    crate_name: stow_types::identity::CrateName::parse("ratatui").unwrap(),
+                    version: semver::Version::parse("0.29.0").unwrap(),
+                    host_side: false,
+                    features: vec!["crossterm".to_owned()],
+                    profile: Some(stow_types::platform::Profile {
+                        opt_level: "3".to_owned(),
+                        debuginfo: 2,
+                        debug_assertions: true,
+                        overflow_checks: true,
+                        panic: stow_types::platform::PanicStrategy::Unwind,
+                        strip: stow_types::platform::StripLevel::None,
+                    }),
+                    named: false,
+                },
+            ],
+        };
+        let local_units = vec![(
+            "ratatui".to_owned(),
+            "0.29.0".to_owned(),
+            project.target.clone(),
+        )];
+        let map = build_serve_map(
+            &project,
+            &[],
+            None,
+            &[host_entry],
+            Some(&unit_nodes),
+            &local_units,
+            &std::collections::BTreeSet::new(),
+        );
+        assert!(
+            map.covers(false, "ratatui", "0.29.0"),
+            "unnamed-profile locally cached target unit must be covered in ServeMap: {map:?}"
+        );
+    }
+
+    /// stow#705: on-disk prediction cache round-trips and invalidates when any
+    /// recorded workspace manifest changes.
+    #[tokio::test]
+    async fn prediction_cache_round_trips_and_invalidates_on_manifest_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest = dir.path().join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write manifest");
+        let hash = blake3::hash(&std::fs::read(&manifest).expect("read manifest"))
+            .to_hex()
+            .to_string();
+        let manifests = vec![crate::workspace_deps::LocalManifestHash {
+            path: manifest.clone(),
+            blake3: hash,
+        }];
+        let config = test_config(&dir.path().join("cache"));
+        let prediction = super::WorkspacePrediction::serve_map_only(crate::facade::ServeMap {
+            target: Vec::new(),
+            host: vec![("serde".to_owned(), "1.0.219".to_owned())],
+            pending: false,
+        });
+        let key = "test-prediction-key";
+        super::store_prediction_cache(&config, key, &manifests, &prediction).await;
+
+        let loaded = super::load_prediction_cache(&config, key)
+            .await
+            .expect("unchanged manifest hits prediction cache");
+        assert!(
+            loaded
+                .servable_units
+                .as_ref()
+                .is_some_and(|map| map.covers(false, "serde", "1.0.219"))
+        );
+
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+        )
+        .expect("modify manifest");
+        assert!(
+            super::load_prediction_cache(&config, key).await.is_none(),
+            "modified manifest must invalidate cached prediction"
+        );
+    }
+
+    fn overlay_test_unit_graph(dir: &Path, platform_json: &str) -> String {
+        let root_url = url::Url::from_file_path(dir).expect("root url");
+        let src_path = serde_json::to_string(&dir.join("src/lib.rs")).expect("src_path json");
+        format!(
+            r#"{{
+                "version": 1,
+                "units": [
+                    {{
+                        "pkg_id": "path+{root_url}#demo@0.1.0",
+                        "target": {{"kind": ["lib"], "crate_types": ["lib"], "name": "demo", "src_path": {src_path}}},
+                        "profile": {{"name": "dev", "opt_level": "0", "debuginfo": 2, "debug_assertions": true, "overflow_checks": true, "panic": "unwind", "strip": {{"deferred": "None"}}}},
+                        "features": [],
+                        "platform": {platform_json},
+                        "mode": "build",
+                        "dependencies": [
+                            {{"index": 1, "extern_crate_name": "serde"}},
+                            {{"index": 2, "extern_crate_name": "ratatui"}},
+                            {{"index": 3, "extern_crate_name": "proc_macro2"}}
+                        ]
+                    }},
+                    {{
+                        "pkg_id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.219",
+                        "target": {{"kind": ["lib"], "crate_types": ["lib"], "name": "serde"}},
+                        "profile": {{"name": "dev", "opt_level": "0", "debuginfo": 2, "debug_assertions": true, "overflow_checks": true, "panic": "unwind", "strip": {{"deferred": "None"}}}},
+                        "features": ["default", "std"],
+                        "platform": {platform_json},
+                        "mode": "build",
+                        "dependencies": []
+                    }},
+                    {{
+                        "pkg_id": "registry+https://github.com/rust-lang/crates.io-index#ratatui@0.29.0",
+                        "target": {{"kind": ["lib"], "crate_types": ["lib"], "name": "ratatui"}},
+                        "profile": {{"name": "dev", "opt_level": "3", "debuginfo": 2, "debug_assertions": true, "overflow_checks": true, "panic": "unwind", "strip": {{"deferred": "None"}}}},
+                        "features": ["crossterm"],
+                        "platform": {platform_json},
+                        "mode": "build",
+                        "dependencies": []
+                    }},
+                    {{
+                        "pkg_id": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.95",
+                        "target": {{"kind": ["proc-macro"], "crate_types": ["proc-macro"], "name": "proc-macro2"}},
+                        "profile": {{"name": "dev", "opt_level": "0", "debuginfo": 2, "debug_assertions": true, "overflow_checks": true, "panic": "unwind", "strip": {{"deferred": "None"}}}},
+                        "features": ["default"],
+                        "platform": null,
+                        "mode": "build",
+                        "dependencies": []
+                    }}
+                ],
+                "roots": [0]
+            }}"#,
+        )
+    }
+
+    #[tokio::test]
+    async fn prediction_cache_overlay_matches_fresh_predict_from_inputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest = dir.path().join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write manifest");
+        let config = test_config(&dir.path().join("cache"));
+        let rustc = stow_types::identity::WireRustcVersion::parse("1.91.1").expect("rustc");
+
+        for (target, target_given, platform_json) in [
+            ("x86_64-unknown-linux-gnu", false, "null"),
+            ("wasm32-unknown-unknown", true, "\"wasm32-unknown-unknown\""),
+        ] {
+            let unit_graph_json = overlay_test_unit_graph(dir.path(), platform_json);
+            let mut expanded = crate::workspace_deps::expanded_dependency_graph(
+                unit_graph_json.as_bytes(),
+                target_given.then_some(target),
+                "x86_64-unknown-linux-gnu",
+                &rustc,
+            )
+            .expect("expand unit graph");
+            expanded.raw_unit_graph = unit_graph_json.into_bytes();
+
+            let project = ProjectFacts {
+                workspace_root: dir.path().to_path_buf(),
+                current_dir: dir.path().to_path_buf(),
+                manifest_path: manifest.clone(),
+                target: target.to_owned(),
+                target_given,
+                host_target: "x86_64-unknown-linux-gnu".to_owned(),
+                rustc_version: "1.91.1".to_owned(),
+                ..project_facts()
+            };
+            let local_units = vec![
+                ("serde".to_owned(), "1.0.219".to_owned(), target.to_owned()),
+                ("serde".to_owned(), "1.0.218".to_owned(), target.to_owned()),
+                ("ratatui".to_owned(), "0.29.0".to_owned(), target.to_owned()),
+                (
+                    "proc-macro2".to_owned(),
+                    "1.0.95".to_owned(),
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                ),
+                (
+                    "unrelated".to_owned(),
+                    "0.1.0".to_owned(),
+                    target.to_owned(),
+                ),
+                (
+                    "unrelated".to_owned(),
+                    "0.1.0".to_owned(),
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                ),
+            ];
+
+            let fresh = super::predict_from_inputs(
+                &project,
+                super::AnalysisInputs {
+                    slice: None,
+                    host_slice: None,
+                    expanded: Some(expanded.clone()),
+                    slice_pending: false,
+                },
+                &local_units,
+            )
+            .expect("fresh prediction");
+            let base = super::predict_from_inputs(
+                &project,
+                super::AnalysisInputs {
+                    slice: None,
+                    host_slice: None,
+                    expanded: Some(expanded.clone()),
+                    slice_pending: false,
+                },
+                &[],
+            )
+            .expect("base prediction");
+
+            let key = super::prediction_cache_key("expanded-key", 1234, None, None, &project);
+            super::store_prediction_cache(&config, &key, &expanded.local_manifests, &base).await;
+            let mut cached = super::load_prediction_cache(&config, &key)
+                .await
+                .expect("prediction cache hit");
+            super::overlay_local_units_on_serve_map(&mut cached, &project, &local_units);
+
+            assert_eq!(
+                cached.servable_units, fresh.servable_units,
+                "cached + overlay ServeMap must match fresh predict_from_inputs for target={target} target_given={target_given}"
+            );
+            let map = cached.servable_units.as_ref().expect("serve map");
+            assert!(map.covers(target_given, "serde", "1.0.219"));
+            assert!(map.covers(target_given, "ratatui", "0.29.0"));
+            assert!(map.covers(false, "proc_macro2", "1.0.95"));
+            assert!(!map.covers(target_given, "unrelated", "0.1.0"));
+            assert!(!map.covers(false, "unrelated", "0.1.0"));
+        }
     }
 }

@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn a_job_off_a_release_tag_does_not_sign() {
         for github_ref in [
-            "refs/heads/main",
+            "refs/heads/feature",
             "refs/tags/stow-cli-v1.2.3",
             "refs/tags/v1.2",
             "v1.2.3",

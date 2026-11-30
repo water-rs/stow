@@ -201,7 +201,7 @@ accept nothing else. See [`DEPLOYMENT.md`](DEPLOYMENT.md#operator-mutations).
   `index publish --dir <dir>` / `index join` /
   `index report --file <index>` / `index reconcile --rustc-version <r> [--provisional]` /
   `index publish-lookup` / `index sync-lookup` / `index ensure-lookup-rules` /
-  `index resign` / `index migrate-records` / `index targets` — export
+  `index migrate-records` / `index targets` — export
   every changed index slice in one pass from the registry's verified
   records artifacts (each `index.<t>.<r>` plus its `folded.<t>.<r>`
   companion, or `provisional-index.<t>.<r>` / `provisional-folded.<t>.<r>`

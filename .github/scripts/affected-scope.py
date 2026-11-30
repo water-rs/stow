@@ -69,6 +69,9 @@ def main() -> None:
                 "packages": "",
                 "package-args": "",
                 "doc-package-args": "",
+                "mock-verify-args": "",
+                "mock-verify-cli": "false",
+                "mock-compile": "false",
                 "workspace": "false",
                 "has-scope": "false",
                 "wasm-edge": "false",
@@ -98,12 +101,21 @@ def main() -> None:
     has_scope = workspace or bool(affected)
     wasm_edge = workspace or ("stow-edge" in affected_set)
     edge_idle = wasm_edge
+    mock_verify_pkgs = ["stow-oci", "stow-cli"] if workspace else [
+        pkg for pkg in ("stow-oci", "stow-cli") if pkg in affected_set
+    ]
+    mock_verify_args = " ".join(f"-p {pkg}" for pkg in mock_verify_pkgs)
+    mock_verify_cli = workspace or ("stow-cli" in affected_set)
+    mock_compile = workspace or ("stow-build" in affected_set)
 
     emit(
         {
             "packages": packages,
             "package-args": package_args,
             "doc-package-args": doc_package_args,
+            "mock-verify-args": mock_verify_args,
+            "mock-verify-cli": bool_str(mock_verify_cli),
+            "mock-compile": bool_str(mock_compile),
             "workspace": bool_str(workspace),
             "has-scope": bool_str(has_scope),
             "wasm-edge": bool_str(wasm_edge),

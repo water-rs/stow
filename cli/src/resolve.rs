@@ -43,7 +43,7 @@ const MAX_EXPANDED_TASKS: usize = 4096;
 /// cache encodes `BTreeMap<PackageKey, _>` and `serde_json` admits only
 /// string keys. `@` can never appear in a crates.io name, so the split is
 /// unambiguous.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackageKey {
     /// Crate name as published on crates.io.
     pub crate_name: CrateName,
@@ -237,23 +237,42 @@ pub fn analyze_dependency_graph_with_non_additive(
     // The analysis entries' feature key is cargo's recorded feature
     // set — the same identity the expanded entries carry — while
     // coverage and enqueue identity come from the expanded graph.
-    let mut crate_names = BTreeSet::<String>::new();
+    let mut crate_names = HashSet::<&str>::with_capacity(entries.len());
     let mut exact_entries = Vec::<ExactDependencyEntry>::with_capacity(entries.len());
     for entry in entries {
         let resolved = normalize_feature_set(entry.features.clone())?;
-        crate_names.insert(entry.crate_name.as_str().to_owned());
+        crate_names.insert(entry.crate_name.as_str());
         exact_entries.push(ExactDependencyEntry {
             dependency: entry.clone(),
             features_json: serialize_feature_set(&resolved)?,
         });
     }
 
-    let catalog_rows = rows
+    // Index only rows belonging to crates in this project's direct or
+    // expanded graph once, eliminating repeated O(N) scans across catalog
+    // construction and superset candidate selection (stow#705).
+    let mut needed_crates = crate_names.clone();
+    for key in exact_graph.feature_json_by_key.keys() {
+        needed_crates.insert(key.crate_name.as_str());
+    }
+    let mut rows_by_crate =
+        HashMap::<&str, Vec<&ArtifactIndexRow>>::with_capacity(needed_crates.len());
+    for row in rows {
+        if needed_crates.contains(row.crate_name.as_str()) {
+            rows_by_crate
+                .entry(row.crate_name.as_str())
+                .or_default()
+                .push(row);
+        }
+    }
+
+    let catalog_rows = crate_names
         .iter()
-        .filter(|row| crate_names.contains(row.crate_name.as_str()))
+        .filter_map(|name| rows_by_crate.get(name))
+        .flat_map(|bucket| bucket.iter().copied())
         .collect::<Vec<_>>();
-    let semantic_catalog = build_semantic_catalog(&catalog_rows)?;
-    let exact_artifacts = build_exact_artifact_catalog(&catalog_rows)?;
+    let mut canonical_cache = HashMap::<*const ArtifactIndexRow, bool>::new();
+    let (semantic_catalog, exact_artifacts) = build_catalogs(&catalog_rows, &mut canonical_cache)?;
     let response_entries = exact_entries
         .iter()
         .map(|entry| {
@@ -296,6 +315,8 @@ pub fn analyze_dependency_graph_with_non_additive(
     let plan = expanded_scheduler_plan(
         &exact_graph,
         rows,
+        &rows_by_crate,
+        &mut canonical_cache,
         host_glibc,
         local_programs,
         &non_additive_by_key,
@@ -315,15 +336,19 @@ pub fn analyze_dependency_graph_with_non_additive(
 /// chain-referenced rows — is subsumed: the slice already holds every
 /// canonical row the target/rustc pair can serve, so a referenced
 /// `c_metadata` that is absent here is simply absent.
-fn expanded_scheduler_plan(
+fn expanded_scheduler_plan<'a>(
     exact_graph: &ExactExpandedGraph,
-    rows: &[ArtifactIndexRow],
+    rows: &'a [ArtifactIndexRow],
+    rows_by_crate: &HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
+    canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
     host_glibc: Option<GlibcVersion>,
     local_programs: &[stow_types::records::LocalProcMacro],
     non_additive: &BTreeMap<PackageKey, BTreeSet<String>>,
 ) -> stow_types::error::Result<ExpandedSchedulerPlan> {
     let cached = cached_artifacts(
         rows,
+        rows_by_crate,
+        canonical_cache,
         &exact_graph.feature_json_by_key,
         &exact_graph.dependency_identity_by_key,
         &exact_graph.root_keys,
@@ -557,8 +582,11 @@ struct CachedArtifacts {
 /// servable row for the slice is already resident, so the
 /// crate-name-`IN` query and the chain-completion fetch collapse to one
 /// pass over the slice.
-fn cached_artifacts(
-    rows: &[ArtifactIndexRow],
+#[allow(clippy::too_many_arguments)]
+fn cached_artifacts<'a>(
+    rows: &'a [ArtifactIndexRow],
+    rows_by_crate: &HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
+    canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
     feature_json_by_key: &BTreeMap<PackageKey, String>,
     dependency_identity_by_key: &BTreeMap<PackageKey, DependencyIdentity>,
     root_keys: &BTreeSet<PackageKey>,
@@ -578,10 +606,13 @@ fn cached_artifacts(
         });
     }
 
-    let reachable = resolve_reachable_cached_rows_with_non_additive(
+    let row_refs: Vec<&'a ArtifactIndexRow> = rows.iter().collect();
+    let reachable = resolve_reachable_cached_row_refs(
         &key_pairs,
         dependency_identity_by_key,
-        rows,
+        &row_refs,
+        Some(rows_by_crate),
+        canonical_cache,
         local_programs,
         non_additive,
     )?;
@@ -635,6 +666,8 @@ fn cached_artifacts(
             &key_pairs,
             dependency_identity_by_key,
             &servable_rows,
+            None,
+            canonical_cache,
             local_programs,
             non_additive,
         )?;
@@ -668,6 +701,7 @@ fn resolve_reachable_cached_rows<'a>(
     )
 }
 
+#[cfg(test)]
 fn resolve_reachable_cached_rows_with_non_additive<'a>(
     key_pairs: &BTreeSet<(PackageKey, String)>,
     dependency_identity_by_key: &BTreeMap<PackageKey, DependencyIdentity>,
@@ -676,10 +710,13 @@ fn resolve_reachable_cached_rows_with_non_additive<'a>(
     non_additive: &BTreeMap<PackageKey, BTreeSet<String>>,
 ) -> stow_types::error::Result<ReachableRows<'a>> {
     let row_refs: Vec<&'a ArtifactIndexRow> = rows.iter().collect();
+    let mut canonical_cache = HashMap::new();
     resolve_reachable_cached_row_refs(
         key_pairs,
         dependency_identity_by_key,
         &row_refs,
+        None,
+        &mut canonical_cache,
         local_programs,
         non_additive,
     )
@@ -848,6 +885,7 @@ impl<'a> ReachabilityIndex<'a> {
         key_pairs: &BTreeSet<(PackageKey, String)>,
         dependency_identity_by_key: &BTreeMap<PackageKey, DependencyIdentity>,
         rows: &[&'a ArtifactIndexRow],
+        canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
         local_programs: &[stow_types::records::LocalProcMacro],
     ) -> stow_types::error::Result<Self> {
         // Fast lookup of requested (crate_name, version) pairs so non-project rows
@@ -862,7 +900,6 @@ impl<'a> ReachabilityIndex<'a> {
         let mut candidate_by_c_metadata = HashMap::<&'a str, Vec<usize>>::new();
         let mut rows_by_c_metadata =
             HashMap::<&'a str, Vec<&'a ArtifactIndexRow>>::with_capacity(rows.len());
-        let mut canonical_cache = HashMap::<*const ArtifactIndexRow, bool>::new();
 
         for &row in rows {
             rows_by_c_metadata
@@ -873,8 +910,14 @@ impl<'a> ReachabilityIndex<'a> {
             if !requested_packages.contains(&(row.crate_name.as_str(), row.version.as_semver())) {
                 continue;
             }
-            let canonical = cached_row_has_canonical_metadata(row)?;
-            canonical_cache.insert(std::ptr::from_ref(row), canonical);
+            let ptr = std::ptr::from_ref(row);
+            let canonical = if let Some(&cached) = canonical_cache.get(&ptr) {
+                cached
+            } else {
+                let value = cached_row_has_canonical_metadata(row)?;
+                canonical_cache.insert(ptr, value);
+                value
+            };
             if !canonical {
                 continue;
             }
@@ -937,7 +980,7 @@ impl<'a> ReachabilityIndex<'a> {
             rows_by_c_metadata,
             local_programs: local_program_tables.rows,
             local_programs_by_c_metadata: local_program_tables.by_c_metadata,
-            canonical_cache,
+            canonical_cache: std::mem::take(canonical_cache),
             c_metadata_state: HashMap::new(),
             reachable_candidates: BTreeSet::new(),
             reachable_chain_keys: HashSet::new(),
@@ -1050,11 +1093,18 @@ fn resolve_reachable_cached_row_refs<'a>(
     key_pairs: &BTreeSet<(PackageKey, String)>,
     dependency_identity_by_key: &BTreeMap<PackageKey, DependencyIdentity>,
     rows: &[&'a ArtifactIndexRow],
+    rows_by_crate: Option<&HashMap<&'a str, Vec<&'a ArtifactIndexRow>>>,
+    canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
     local_programs: &[stow_types::records::LocalProcMacro],
     non_additive: &BTreeMap<PackageKey, BTreeSet<String>>,
 ) -> stow_types::error::Result<ReachableRows<'a>> {
-    let mut solver =
-        ReachabilityIndex::build(key_pairs, dependency_identity_by_key, rows, local_programs)?;
+    let mut solver = ReachabilityIndex::build(
+        key_pairs,
+        dependency_identity_by_key,
+        rows,
+        canonical_cache,
+        local_programs,
+    )?;
     solver.run_initial_reachability(key_pairs, local_programs)?;
 
     // stow#881: a node whose exact chain is not published may still be
@@ -1073,6 +1123,7 @@ fn resolve_reachable_cached_row_refs<'a>(
             key_pairs,
             &covered,
             rows,
+            rows_by_crate,
             &solver.rows_by_c_metadata,
             &mut solver.canonical_cache,
             non_additive,
@@ -1097,6 +1148,7 @@ fn resolve_reachable_cached_row_refs<'a>(
         }
     }
 
+    *canonical_cache = std::mem::take(&mut solver.canonical_cache);
     Ok(solver.into_reachable_rows())
 }
 
@@ -1172,11 +1224,62 @@ fn deduplicate_cached_candidate(
 /// node's own package is the one that moves, so its feature set is
 /// exempt from the request but not from those chains. Nodes are taken in
 /// key order, so the outcome is a function of the request and the slice.
+/// Collect canonical target-side rows belonging to `uncovered_packages`,
+/// using the pre-built per-crate index when available (stow#705).
+fn collect_uncovered_published_rows<'a>(
+    uncovered_packages: &HashSet<(&str, &Version)>,
+    rows: &[&'a ArtifactIndexRow],
+    rows_by_crate: Option<&HashMap<&'a str, Vec<&'a ArtifactIndexRow>>>,
+    canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
+) -> stow_types::error::Result<HashMap<(&'a str, &'a Version), Vec<&'a ArtifactIndexRow>>> {
+    let mut published = HashMap::<(&'a str, &'a Version), Vec<&'a ArtifactIndexRow>>::new();
+    let mut consider_row = |row: &'a ArtifactIndexRow| -> stow_types::error::Result<()> {
+        if row.unit_shape.side != UnitSide::Target
+            || !uncovered_packages.contains(&(row.crate_name.as_str(), row.version.as_semver()))
+        {
+            return Ok(());
+        }
+        let ptr = std::ptr::from_ref(row);
+        let canonical = if let Some(v) = canonical_cache.get(&ptr).copied() {
+            v
+        } else {
+            let v = cached_row_has_canonical_metadata(row)?;
+            canonical_cache.insert(ptr, v);
+            v
+        };
+        if canonical {
+            published
+                .entry((row.crate_name.as_str(), row.version.as_semver()))
+                .or_default()
+                .push(row);
+        }
+        Ok(())
+    };
+    if let Some(by_crate) = rows_by_crate {
+        let uncovered_crates: HashSet<&str> =
+            uncovered_packages.iter().map(|(name, _)| *name).collect();
+        for crate_name in uncovered_crates {
+            if let Some(bucket) = by_crate.get(crate_name) {
+                for &row in bucket {
+                    consider_row(row)?;
+                }
+            }
+        }
+    } else {
+        for &row in rows {
+            consider_row(row)?;
+        }
+    }
+    Ok(published)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn add_superset_candidates<'a>(
     candidates: &mut Vec<ReachableCandidateRow<'a>>,
     key_pairs: &BTreeSet<(PackageKey, String)>,
     covered: &BTreeSet<SemanticKey>,
     rows: &[&'a ArtifactIndexRow],
+    rows_by_crate: Option<&HashMap<&'a str, Vec<&'a ArtifactIndexRow>>>,
     rows_by_c_metadata: &HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
     non_additive: &BTreeMap<PackageKey, BTreeSet<String>>,
@@ -1190,36 +1293,22 @@ fn add_superset_candidates<'a>(
         return Ok(());
     }
 
-    // Collect only canonical target-side rows belonging to uncovered packages
-    // instead of decoding every row in the slice.
-    let mut published = HashMap::<(&'a str, &'a Version), Vec<&'a ArtifactIndexRow>>::new();
-    for &row in rows {
-        if row.unit_shape.side != UnitSide::Target
-            || !uncovered_packages.contains(&(row.crate_name.as_str(), row.version.as_semver()))
-        {
-            continue;
-        }
-        let ptr = std::ptr::from_ref(row);
-        let canonical = if let Some(v) = canonical_cache.get(&ptr).copied() {
-            v
-        } else {
-            let v = cached_row_has_canonical_metadata(row)?;
-            canonical_cache.insert(ptr, v);
-            v
-        };
-        if !canonical {
-            continue;
-        }
-        published
-            .entry((row.crate_name.as_str(), row.version.as_semver()))
-            .or_default()
-            .push(row);
-    }
+    let published = collect_uncovered_published_rows(
+        &uncovered_packages,
+        rows,
+        rows_by_crate,
+        canonical_cache,
+    )?;
 
     // What the build asks of each package and each compatibility range,
     // and what the chains accepted so far hold (stow#1470, stow#1487).
-    let requested_features = requested_features(key_pairs);
-    let requested_sets = requested_agreement(&requested_features);
+    // Pre-parse each requested feature list once and reuse it below (stow#705).
+    let parsed_requested = requested_features(key_pairs);
+    let requested_by_key: HashMap<(&PackageKey, &str), &[String]> = parsed_requested
+        .iter()
+        .map(|(key, raw, features)| ((*key, *raw), features.as_slice()))
+        .collect();
+    let requested_sets = requested_agreement(&parsed_requested);
     let mut pinned = ClosureAgreement::default();
     let mut added = BTreeSet::<(String, SemanticKey)>::new();
     for key_pair in key_pairs {
@@ -1230,19 +1319,19 @@ fn add_superset_candidates<'a>(
         else {
             continue;
         };
-        let Ok(requested) = serde_json::from_str::<Vec<String>>(key_pair.1.as_str()) else {
+        let Some(&requested) = requested_by_key.get(&(&key_pair.0, key_pair.1.as_str())) else {
             continue;
         };
         let empty = BTreeSet::new();
         let forbidden = non_additive.get(&key_pair.0).unwrap_or(&empty);
         let Some(serving) = stow_types::feature_sets::smallest_containing_set_respecting(
-            &requested,
+            requested,
             pkg_rows.iter().map(|row| row.features_json.features()),
             forbidden,
         ) else {
             continue;
         };
-        if serving == requested.as_slice() {
+        if serving == requested {
             // The node's own set is published; only its chain was
             // unreachable — a superset move is never warranted over an
             // existing exact artifact.
@@ -1297,26 +1386,26 @@ type PackageClosureKey<'a> = ClosureKey<&'a CrateName, &'a Version, ()>;
 /// What a package holds under a [`PackageClosureKey`].
 type PackageClosureHeld<'a> = ClosureHeld<&'a Version, &'a [String]>;
 
-/// Each requested package with its decoded feature set.
+/// Each requested package with its raw JSON and decoded feature set.
 fn requested_features(
     key_pairs: &BTreeSet<(PackageKey, String)>,
-) -> Vec<(&PackageKey, Vec<String>)> {
+) -> Vec<(&PackageKey, &str, Vec<String>)> {
     key_pairs
         .iter()
         .filter_map(|(key, features_json)| {
             serde_json::from_str::<Vec<String>>(features_json)
                 .ok()
-                .map(|features| (key, features))
+                .map(|features| (key, features_json.as_str(), features))
         })
         .collect()
 }
 
 /// What the build asks of each package and each compatibility range.
 fn requested_agreement<'a>(
-    requested: &'a [(&'a PackageKey, Vec<String>)],
+    requested: &'a [(&'a PackageKey, &'a str, Vec<String>)],
 ) -> ClosureAgreement<PackageClosureKey<'a>, PackageClosureHeld<'a>> {
     let mut agreement = ClosureAgreement::default();
-    for (key, features) in requested {
+    for (key, _, features) in requested {
         for (closure_key, held) in package_members(&key.crate_name, &key.version, features) {
             agreement.replace(closure_key, held);
         }
@@ -1611,34 +1700,62 @@ fn semantic_key(crate_name: &str, version: &Version, features_json: &str) -> Cat
     )
 }
 
-/// Build the per-`(name, version, features)` artifact counts and the
-/// `(name, features) → versions` upgrade index over the catalog rows —
-/// canonical rows only, sorted by `(crate_name, version, features_json,
-/// compile_key, c_metadata)` exactly as the edge's `ORDER BY` produced.
-fn build_semantic_catalog(
-    rows: &[&ArtifactIndexRow],
-) -> stow_types::error::Result<SemanticCatalog> {
-    let mut artifact_counts = BTreeMap::<(String, Version, String), u32>::new();
-    let mut feature_versions = BTreeMap::<(String, String), Vec<CachedVersion>>::new();
-    let mut seen_c_metadatas = BTreeSet::<(CatalogKey, &str)>::new();
-
-    for row in sorted_catalog_rows(rows) {
-        if !cached_row_has_canonical_metadata(row)? {
+/// Build both the semantic catalog and exact-artifact catalog in one pass over
+/// pre-sorted catalog rows, precomputing string sort keys once and sharing
+/// `canonical_cache` with reachability (stow#705).
+fn build_catalogs<'a>(
+    rows: &[&'a ArtifactIndexRow],
+    canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
+) -> stow_types::error::Result<(SemanticCatalog, ExactArtifactCatalog)> {
+    let mut keyed = Vec::<(String, String, &'a ArtifactIndexRow)>::with_capacity(rows.len());
+    for &row in rows {
+        let ptr = std::ptr::from_ref(row);
+        let canonical = if let Some(&cached) = canonical_cache.get(&ptr) {
+            cached
+        } else {
+            let value = cached_row_has_canonical_metadata(row)?;
+            canonical_cache.insert(ptr, value);
+            value
+        };
+        if !canonical {
             continue;
         }
+        keyed.push((row.version.to_string(), row.features_json.raw(), row));
+    }
+    keyed.sort_by(|left, right| {
+        left.2
+            .crate_name
+            .as_str()
+            .cmp(right.2.crate_name.as_str())
+            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.compile_key.cmp(&right.2.compile_key))
+            .then_with(|| left.2.c_metadata.as_str().cmp(right.2.c_metadata.as_str()))
+    });
+
+    let mut artifact_counts = BTreeMap::<(String, Version, String), u32>::new();
+    let mut feature_versions = BTreeMap::<(String, String), Vec<CachedVersion>>::new();
+    let mut artifacts = ExactArtifactCatalog::new();
+    let mut seen_c_metadatas = BTreeSet::<(CatalogKey, &str)>::new();
+
+    for (_, features_json_raw, row) in keyed {
         let artifact_key = semantic_key(
             row.crate_name.as_str(),
             row.version.as_semver(),
-            &row.features_json.raw(),
+            &features_json_raw,
         );
         // One physical unit can publish a row per unit shape under the same
-        // `c_metadata`; coverage counts distinct unit identities, matching
-        // the exact catalog's dedup so `AnalysisEntry` stays consistent.
+        // `c_metadata`; coverage and exact artifacts keep one entry per
+        // physical unit identity regardless of row order.
         if !seen_c_metadatas.insert((artifact_key.clone(), row.c_metadata.as_str())) {
             continue;
         }
-        let artifact_count = artifact_counts.entry(artifact_key).or_insert(0);
+        let artifact_count = artifact_counts.entry(artifact_key.clone()).or_insert(0);
         *artifact_count = artifact_count.saturating_add(1);
+        artifacts
+            .entry(artifact_key)
+            .or_default()
+            .push(row.c_metadata.clone());
     }
 
     for ((crate_name, cached_version, features_json), artifact_count) in &artifact_counts {
@@ -1660,55 +1777,13 @@ fn build_semantic_catalog(
         });
     }
 
-    Ok(SemanticCatalog {
-        artifact_counts,
-        feature_versions,
-    })
-}
-
-fn build_exact_artifact_catalog(
-    rows: &[&ArtifactIndexRow],
-) -> stow_types::error::Result<ExactArtifactCatalog> {
-    let mut artifacts = ExactArtifactCatalog::new();
-    let mut seen_c_metadatas = BTreeSet::<(CatalogKey, &str)>::new();
-
-    for row in sorted_catalog_rows(rows) {
-        if !cached_row_has_canonical_metadata(row)? {
-            continue;
-        }
-        let key = semantic_key(
-            row.crate_name.as_str(),
-            row.version.as_semver(),
-            &row.features_json.raw(),
-        );
-        // A row per unit shape can share one `c_metadata`; the catalog keeps
-        // one entry per physical unit identity regardless of row order.
-        if !seen_c_metadatas.insert((key.clone(), row.c_metadata.as_str())) {
-            continue;
-        }
-        artifacts
-            .entry(key)
-            .or_default()
-            .push(row.c_metadata.clone());
-    }
-
-    Ok(artifacts)
-}
-
-/// Rows in the order the edge's `ORDER BY crate_name, version,
-/// features_json, compile_key, c_metadata` produced.
-fn sorted_catalog_rows<'a>(rows: &[&'a ArtifactIndexRow]) -> Vec<&'a ArtifactIndexRow> {
-    let mut sorted = rows.to_vec();
-    sorted.sort_by(|left, right| {
-        left.crate_name
-            .as_str()
-            .cmp(right.crate_name.as_str())
-            .then(left.version.to_string().cmp(&right.version.to_string()))
-            .then(left.features_json.raw().cmp(&right.features_json.raw()))
-            .then(left.compile_key.cmp(&right.compile_key))
-            .then(left.c_metadata.as_str().cmp(right.c_metadata.as_str()))
-    });
-    sorted
+    Ok((
+        SemanticCatalog {
+            artifact_counts,
+            feature_versions,
+        },
+        artifacts,
+    ))
 }
 
 fn best_upgrade_for(
@@ -1771,27 +1846,52 @@ pub fn semantic_identity_match(
     request: &SemanticFetchRequest,
     allowed_superset_c_metadatas: Option<&BTreeSet<String>>,
 ) -> bool {
-    let features_match = if row.features_json.raw() == request.features_json {
-        true
-    } else if allowed_superset_c_metadatas.is_some_and(|set| set.contains(row.c_metadata.as_str()))
+    let Ok(version) = Version::parse(&request.version) else {
+        return false;
+    };
+    let parsed_features = if allowed_superset_c_metadatas.is_some() {
+        serde_json::from_str::<Vec<String>>(&request.features_json).ok()
+    } else {
+        None
+    };
+    semantic_identity_match_preparsed(
+        row,
+        request,
+        &version,
+        parsed_features.as_deref(),
+        allowed_superset_c_metadatas,
+    )
+}
+
+fn semantic_identity_match_preparsed(
+    row: &ArtifactIndexRow,
+    request: &SemanticFetchRequest,
+    requested_version: &Version,
+    requested_features: Option<&[String]>,
+    allowed_superset_c_metadatas: Option<&BTreeSet<String>>,
+) -> bool {
+    if row.crate_name.as_str() != request.crate_name
+        || row.version.as_semver() != requested_version
+        || row.artifact_kind != request.kind
+        || row.crate_types != request.crate_types
+        || row.profile != request.profile
+        || row.dependency_c_metadata_json.raw() != request.dependency_c_metadata_json
     {
-        serde_json::from_str::<Vec<String>>(&request.features_json).is_ok_and(|requested| {
+        return false;
+    }
+    if row.features_json.raw() == request.features_json {
+        return true;
+    }
+    if allowed_superset_c_metadatas.is_some_and(|set| set.contains(row.c_metadata.as_str())) {
+        return requested_features.is_some_and(|requested| {
             stow_types::feature_sets::contains_additively(
                 row.features_json.features(),
-                &requested,
+                requested,
                 &request.non_additive_features,
             )
-        })
-    } else {
-        false
-    };
-    row.crate_name.as_str() == request.crate_name
-        && Version::parse(&request.version).is_ok_and(|version| row.version.as_semver() == &version)
-        && features_match
-        && row.dependency_c_metadata_json.raw() == request.dependency_c_metadata_json
-        && row.artifact_kind == request.kind
-        && row.crate_types == request.crate_types
-        && row.profile == request.profile
+        });
+    }
+    false
 }
 
 /// The wrapper's semantic lookup, resolved locally: the index row whose
@@ -1813,7 +1913,7 @@ pub fn semantic_identity_match(
 /// `emit` list is not sorted and deduplicated — the canonical shape
 /// rustc-arg parsing produces.
 pub fn find_semantic_artifact<'a>(
-    rows: &'a [ArtifactIndexRow],
+    rows: impl IntoIterator<Item = &'a ArtifactIndexRow>,
     request: &SemanticFetchRequest,
     allowed_superset_c_metadatas: Option<&BTreeSet<String>>,
     host_glibc: Option<GlibcVersion>,
@@ -1825,13 +1925,22 @@ pub fn find_semantic_artifact<'a>(
             request.version
         )
     })?;
+    let requested_features = if allowed_superset_c_metadatas.is_some() {
+        serde_json::from_str::<Vec<String>>(&request.features_json).ok()
+    } else {
+        None
+    };
 
     let mut candidates = rows
-        .iter()
+        .into_iter()
         .filter(|row| {
-            semantic_identity_match(row, request, allowed_superset_c_metadatas)
-                && row.version.as_semver() == &requested_version
-                && row_servable_on_host(row, host_glibc)
+            semantic_identity_match_preparsed(
+                row,
+                request,
+                &requested_version,
+                requested_features.as_deref(),
+                allowed_superset_c_metadatas,
+            ) && row_servable_on_host(row, host_glibc)
                 && emit_covers_request(&row.emit, &request.emit)
         })
         .collect::<Vec<_>>();
@@ -1899,9 +2008,9 @@ mod tests {
     use stow_types::platform::{PanicStrategy, Profile, StripLevel};
 
     use super::{
-        PackageKey, analyze_dependency_graph, build_exact_artifact_catalog, build_semantic_catalog,
-        exact_graph_from_request, find_exact_artifact, find_semantic_artifact,
-        resolve_reachable_cached_rows, row_servable_on_host, semantic_identity_match,
+        PackageKey, analyze_dependency_graph, build_catalogs, exact_graph_from_request,
+        find_exact_artifact, find_semantic_artifact, resolve_reachable_cached_rows,
+        row_servable_on_host, semantic_identity_match,
     };
     use crate::fetch::SemanticFetchRequest;
 
@@ -2484,7 +2593,9 @@ mod tests {
         ];
         let catalog_rows = rows.iter().collect::<Vec<_>>();
 
-        let semantic_catalog = build_semantic_catalog(&catalog_rows).unwrap();
+        let mut canonical_cache = std::collections::HashMap::new();
+        let (semantic_catalog, exact_catalog) =
+            build_catalogs(&catalog_rows, &mut canonical_cache).unwrap();
         let semantic_key = (
             "proc-macro2".to_owned(),
             Version::parse("1.0.106").unwrap(),
@@ -2495,7 +2606,6 @@ mod tests {
             Some(&1)
         );
 
-        let exact_catalog = build_exact_artifact_catalog(&catalog_rows).unwrap();
         let artifacts = exact_catalog.get(&semantic_key).unwrap();
         assert_eq!(artifacts.len(), 1);
         assert_eq!(artifacts[0].as_str(), "1234567890abcdef");

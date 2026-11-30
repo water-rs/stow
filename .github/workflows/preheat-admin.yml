@@ -109,7 +109,8 @@ jobs:
           print("rustc " + raw)
           '
           }
-          mapfile -t stable_info < <(curl -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml | parse_channel)
+          curl_retry=(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300)
+          mapfile -t stable_info < <("${curl_retry[@]}" https://static.rust-lang.org/dist/channel-rust-stable.toml | parse_channel)
           stable_version="${stable_info[0]}"
           stable_full="${stable_info[1]}"
           if [ "$PRERELEASE" = "true" ]; then
@@ -121,7 +122,7 @@ jobs:
               echo "::error::unsupported pre-release dist_server '$DIST_SERVER' (must be https://dev-static.rust-lang.org)"
               exit 1
             fi
-            mapfile -t dev_info < <(curl -fsS https://dev-static.rust-lang.org/dist/channel-rust-stable.toml | parse_channel)
+            mapfile -t dev_info < <("${curl_retry[@]}" https://dev-static.rust-lang.org/dist/channel-rust-stable.toml | parse_channel)
             dev_version="${dev_info[0]}"
             dev_full="${dev_info[1]}"
             if [ "$dev_version" != "$RUSTC_VERSION" ]; then

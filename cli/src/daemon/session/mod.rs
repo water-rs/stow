@@ -313,49 +313,26 @@ impl<O: Origin> Session<O> {
                 .ensure_fuse_mounted(&config.cache_dir, config.fuse)
                 .await;
         }
-        let has_policy = seed.cache_policy_entries.is_some();
-        let (allow_writer, allowed) = seed.cache_policy_entries.as_ref().map_or_else(
-            || (None, None),
-            |entries| {
-                let (writer, set) = cache_policy::allow_cell(entries);
-                (Some(writer), Some(set))
-            },
-        );
-        // A map still `pending` arms the waiters' signal alongside: plans
-        // for units it cannot cover hold until the final write lands
-        // rather than compiling what the in-flight fetch may cover.
-        let serve_map_ready = Arc::new(crate::facade::ServeMapSignal::pending());
-        let mut serve_waiters = seed
-            .serve_map
-            .as_ref()
-            .filter(|map| map.pending)
-            .map(|_| crate::facade::ServeMapWaiters::new(Arc::clone(&serve_map_ready)));
-        let (serve_map_writer, serve_map) = {
-            let (writer, view) = crate::facade::serve_map_cell(seed.serve_map.clone());
-            (seed.serve_map.as_ref().map(|_| writer), view)
-        };
-        arm_or_settle_serve_map_ready(seed, config.is_some(), &serve_map_ready, &mut serve_waiters);
-        let policy_ready = policy_ready_signal(has_policy && seed.deferred);
-        let analysis = seeded_analysis(seed);
-        let in_flight = InFlightUnits::default();
+        let channels = SessionChannels::new(seed, config.is_some(), origin.driver().is_some());
         let resolution_done = ResolutionDone::pending();
         let ctx = BuildContext {
-            // Every session records its locally built crates: a session
-            // with no cache policy still serves remote artifacts, so a
-            // dependent of a locally built crate must be found and kept
-            // off the cache.
-            marks_dir: Some(dir.path().to_owned()),
-            allowed,
+            // Every session records its locally built crates in daemon
+            // memory (stow#651): a session with no cache policy still serves
+            // remote artifacts, so a dependent of a locally built crate must
+            // be found and kept off the cache.
+            local_marks: Some(Arc::new(crate::provenance::LocalBuildMarks::default())),
+            allowed: channels.allowed,
             public_cache_target: build.public_cache_target.clone(),
             public_cache_disabled: build.public_cache_disabled,
             cache: config
                 .as_ref()
                 .map_or_else(crate::config::CacheLayers::default, |config| config.cache),
-            analysis: Arc::clone(&analysis),
-            serve_map,
-            serve_map_ready: Arc::clone(&serve_map_ready),
-            policy_ready: Arc::clone(&policy_ready),
-            in_flight,
+            analysis: Arc::clone(&channels.analysis),
+            serve_map: channels.serve_map,
+            serve_map_ready: channels.serve_map_ready,
+            policy_ready: channels.policy_ready,
+            analysis_ready: channels.analysis_ready,
+            in_flight: InFlightUnits::default(),
             registry_sources: build.registry_sources.clone(),
         };
         spawn_build_dir_bookkeeping(&span, config.as_ref(), &build.roots, origin.manifests());
@@ -367,12 +344,12 @@ impl<O: Origin> Session<O> {
             config,
             env,
             circuit: env_cache.circuit.clone(),
-            cell: analysis,
-            map: serve_map_writer,
-            allow: allow_writer,
-            readiness: serve_waiters,
-            policy_ready: (!policy_ready.has_completed())
-                .then(|| crate::facade::ServeMapWaiters::new(Arc::clone(&policy_ready))),
+            cell: channels.analysis,
+            map: channels.serve_map_writer,
+            allow: channels.allow_writer,
+            readiness: channels.serve_waiters,
+            policy_ready: channels.policy_waiters,
+            analysis_ready: channels.analysis_waiters,
             resolution_done: resolution_done.clone(),
             slices: handles.slice_fetches(),
         });
@@ -449,6 +426,7 @@ impl<O: Origin> Session<O> {
     pub(crate) async fn end(&self) -> Result<SessionEnd> {
         self.stop_enrichment().await;
         self.reports.drain(CONNECTION_DRAIN_BUDGET).await;
+        self.flush_stats().await;
         let journal_written = self.write_journal();
         self.record_manifests().await;
         self.spawn_post_session_gc();
@@ -465,6 +443,15 @@ impl<O: Origin> Session<O> {
             refusals,
             journal_written,
         })
+    }
+
+    async fn flush_stats(&self) {
+        let Some(config) = self.env_cache.config() else {
+            return;
+        };
+        if let Err(error) = self.handles.flush_stats(&config.cache_dir).await {
+            tracing::warn!(error = %error, "failed to flush buffered local usage statistics");
+        }
     }
 
     async fn ensure_fuse_mounted(&self) {
@@ -520,6 +507,7 @@ impl<O: Origin> Session<O> {
     pub(crate) async fn abort(&self) -> Result<()> {
         self.stop_enrichment().await;
         self.reports.drain(CONNECTION_DRAIN_BUDGET).await;
+        self.flush_stats().await;
         self.record_manifests().await;
         self.spawn_post_session_gc();
         let removed = self.remove_dir().await;
@@ -783,7 +771,7 @@ impl<O: Origin> Handler for Session<O> {
                 .target
                 .clone()
                 .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
-            record_local_build_mark(&parsed, &target, self.ctx.marks_dir.as_deref()).await;
+            record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
             return Decision::Compile(Box::new(PostCompile {
                 parsed: Some(parsed),
                 env: invocation_env,
@@ -836,6 +824,66 @@ impl<O: Origin> Handler for Session<O> {
     }
 }
 
+struct SessionChannels {
+    allowed: Option<cache_policy::AllowSet>,
+    allow_writer: Option<cache_policy::AllowWriter>,
+    serve_map: crate::facade::ServeMapView,
+    serve_map_writer: Option<crate::facade::ServeMapWriter>,
+    serve_map_ready: Arc<crate::facade::ServeMapSignal>,
+    serve_waiters: Option<crate::facade::ServeMapWaiters>,
+    policy_ready: Arc<crate::facade::ServeMapSignal>,
+    policy_waiters: Option<crate::facade::ServeMapWaiters>,
+    analysis_ready: Arc<crate::facade::ServeMapSignal>,
+    analysis_waiters: Option<crate::facade::ServeMapWaiters>,
+    analysis: Arc<std::sync::OnceLock<AnalysisFacts>>,
+}
+
+impl SessionChannels {
+    fn new(seed: &Seed, has_config: bool, has_driver: bool) -> Self {
+        let has_policy = seed.cache_policy_entries.is_some();
+        let (allow_writer, allowed) = seed.cache_policy_entries.as_ref().map_or_else(
+            || (None, None),
+            |entries| {
+                let (writer, set) = cache_policy::allow_cell(entries);
+                (Some(writer), Some(set))
+            },
+        );
+        // A map still `pending` arms the waiters' signal alongside: plans
+        // for units it cannot cover hold until the final write lands
+        // rather than compiling what the in-flight fetch may cover.
+        let serve_map_ready = Arc::new(crate::facade::ServeMapSignal::pending());
+        let mut serve_waiters = seed
+            .serve_map
+            .as_ref()
+            .filter(|map| map.pending)
+            .map(|_| crate::facade::ServeMapWaiters::new(Arc::clone(&serve_map_ready)));
+        let (serve_map_writer, serve_map) = {
+            let (writer, view) = crate::facade::serve_map_cell(seed.serve_map.clone());
+            (seed.serve_map.as_ref().map(|_| writer), view)
+        };
+        arm_or_settle_serve_map_ready(seed, has_config, &serve_map_ready, &mut serve_waiters);
+        let policy_ready = policy_ready_signal(has_policy && seed.deferred);
+        let policy_waiters = (!policy_ready.has_completed())
+            .then(|| crate::facade::ServeMapWaiters::new(Arc::clone(&policy_ready)));
+        let analysis_ready = policy_ready_signal(seed.deferred && has_config && has_driver);
+        let analysis_waiters = (!analysis_ready.has_completed())
+            .then(|| crate::facade::ServeMapWaiters::new(Arc::clone(&analysis_ready)));
+        Self {
+            allowed,
+            allow_writer,
+            serve_map,
+            serve_map_writer,
+            serve_map_ready,
+            serve_waiters,
+            policy_ready,
+            policy_waiters,
+            analysis_ready,
+            analysis_waiters,
+            analysis: seeded_analysis(seed),
+        }
+    }
+}
+
 struct SessionBackground<'a> {
     span: &'a tracing::Span,
     seed: &'a Seed,
@@ -848,6 +896,7 @@ struct SessionBackground<'a> {
     allow: Option<cache_policy::AllowWriter>,
     readiness: Option<crate::facade::ServeMapWaiters>,
     policy_ready: Option<crate::facade::ServeMapWaiters>,
+    analysis_ready: Option<crate::facade::ServeMapWaiters>,
     resolution_done: ResolutionDone,
     slices: crate::index::SliceFetches,
 }
@@ -869,12 +918,14 @@ fn spawn_session_background(bg: SessionBackground<'_>) -> Option<tokio::task::Jo
                 allow: bg.allow,
                 readiness: bg.readiness,
                 policy_ready: bg.policy_ready,
+                analysis_ready: bg.analysis_ready,
                 resolution_done: bg.resolution_done,
                 slices: bg.slices,
             },
         ));
     }
     drop(bg.readiness);
+    drop(bg.analysis_ready);
     let config = bg.config.filter(|cfg| cfg.cache.reaches_network())?;
     let artifacts = bg
         .seed
@@ -1117,6 +1168,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: Arc::default(),
+            stats_buffer: None,
         }
     }
 
@@ -1229,7 +1282,7 @@ mod tests {
         );
         let dependent = rustc_args::ParsedRustcArgs::parse(&dependent).expect("parse dependent");
         assert!(
-            crate::must_build_locally(&dependent, HOST_TARGET, Some(session.dir.path())),
+            crate::must_build_locally(&dependent, HOST_TARGET, session.ctx.local_marks.as_deref()),
             "a dependent of a locally built crate must build locally"
         );
         session.end().await.expect("end the session");

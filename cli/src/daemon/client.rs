@@ -15,12 +15,12 @@ use tokio::sync::{oneshot, watch};
 use super::events::SpanMirror;
 use super::peer::server_pid;
 use super::protocol::{
-    ControlRequest, Event, Hello, Response, Role, SessionRef, WrapperRequest, can_retire, encode,
-    read_frame_async, read_response,
+    ControlRequest, Event, Frame, Hello, Response, Role, SessionRef, SyncReadError, WrapperRequest,
+    can_retire, encode, read_frame_async, read_frame_sync, read_response,
 };
 use super::relay::{RELAY_METHOD, RelayBody, RelayCall, mint_connection_id};
 use super::session::{SessionEnd, SessionFacts, SessionId};
-use super::start::{Succession, describe_daemon, end_too_old, status_of};
+use super::start::{Succession, SyncStream, connect_sync, describe_daemon, end_too_old, status_of};
 use super::{RunDir, Settings};
 use crate::daemon::session::handler::CONNECTION_DRAIN_BUDGET;
 use crate::daemon::session::os_bytes;
@@ -284,15 +284,15 @@ pub enum Exchanged {
     },
 }
 
-/// A wrapper's conversation with its session: its first request carries
-/// the `Hello`, and every request is answered with one answer, however
-/// long the decision takes — the daemon says it is still working.
+/// A wrapper's async conversation with its session (used by the sandbox
+/// relay): its first request carries the `Hello`, and every request is
+/// answered with one answer, however long the decision takes — the daemon
+/// says it is still working.
 #[derive(Debug)]
 pub struct WrapperStream<S> {
     stream: S,
     greeting: Option<Hello>,
     answer: Duration,
-    reach: Option<Reach>,
 }
 
 /// Where the daemon a wrapper talks to lives: what every failure to get an
@@ -310,13 +310,14 @@ pub struct Reach {
 const NO_BUILD_WITHOUT_DAEMON: &str = "every compile of a cargo build through stow's wrapper is answered by the stow daemon, so the build cannot run where the daemon cannot be reached";
 
 impl Reach {
-    /// The daemon of this user's run directory.
+    /// The daemon of this user's run directory, located synchronously for the
+    /// thin-client wrapper fast path (stow#610).
     ///
     /// # Errors
     ///
     /// The run directory cannot be located or created.
-    pub async fn locate() -> Result<Self> {
-        let run_dir = run_dir().await?;
+    pub fn locate_sync() -> Result<Self> {
+        let run_dir = RunDir::prepare(RunDir::locate()?)?;
         Ok(Self {
             endpoint: run_dir.endpoint(),
             run_dir: run_dir.path().to_owned(),
@@ -348,15 +349,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> WrapperStream<S> {
             stream,
             greeting: Some(Hello::new(Role::Wrapper { session }, executable)),
             answer,
-            reach: None,
         }
-    }
-
-    /// Name the daemon in every failure of this conversation.
-    #[must_use]
-    pub fn reaching(mut self, reach: Reach) -> Self {
-        self.reach = Some(reach);
-        self
     }
 
     /// Send `request` and read its answer. A daemon that has no session
@@ -374,12 +367,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> WrapperStream<S> {
     ) -> std::result::Result<Answer, String> {
         match self.exchange_replayable(request).await? {
             Exchanged::Answer(answer) => Ok(answer),
-            Exchanged::Retiring { stow_version, .. } => Err(self.explain(&format!(
+            Exchanged::Retiring { stow_version, .. } => Err(format!(
                 "the stow daemon (stow {stow_version}) is giving way to another stow and did not serve the request"
-            ))),
-            Exchanged::TooOld { reason, .. } => Err(self.explain(&format!(
-                "the stow daemon refused the request: {reason}"
-            ))),
+            )),
+            Exchanged::TooOld { reason, .. } => {
+                Err(format!("the stow daemon refused the request: {reason}"))
+            }
         }
     }
 
@@ -395,15 +388,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> WrapperStream<S> {
         &mut self,
         request: &WrapperRequest,
     ) -> std::result::Result<Exchanged, String> {
-        self.converse(request)
-            .await
-            .map_err(|failure| self.explain(&failure))
-    }
-
-    fn explain(&self, failure: &str) -> String {
-        self.reach
-            .as_ref()
-            .map_or_else(|| failure.to_owned(), |reach| reach.explain(failure))
+        self.converse(request).await
     }
 
     async fn send(&mut self, request: &WrapperRequest) -> std::result::Result<(), String> {
@@ -477,19 +462,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> WrapperStream<S> {
             }
         }
     }
-
-    /// End the conversation: the daemon reads the stream's end and ends
-    /// the connection's flight.
-    ///
-    /// # Errors
-    ///
-    /// The stream cannot be shut down.
-    pub async fn close(mut self) -> std::result::Result<(), String> {
-        self.stream
-            .shutdown()
-            .await
-            .map_err(|error| format!("close the stow daemon connection: {error}"))
-    }
 }
 
 /// What the daemon decided for a keyed C/C++ invocation.
@@ -544,11 +516,257 @@ pub enum Decision {
     },
 }
 
+/// Blocking transport used by [`SyncWrapperStream`] on the wrapper fast path
+/// (stow#610): a Unix domain socket on Unix, a named pipe on Windows, or a
+/// loopback TCP stream in tests.
+pub trait BlockingFrameStream: Sized {
+    /// Write all bytes and flush.
+    ///
+    /// # Errors
+    ///
+    /// Any write or flush failure.
+    fn write_all_and_flush(&mut self, bytes: &[u8]) -> std::result::Result<(), String>;
+
+    /// Read the next protocol frame, enforcing `answer` as the read timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncReadError::TimedOut`] when `answer` elapses, or
+    /// [`SyncReadError::Failed`] on framing/transport errors.
+    fn read_next_frame(
+        &mut self,
+        answer: Duration,
+    ) -> std::result::Result<Option<Frame>, SyncReadError>;
+
+    /// Close the underlying stream cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Any shutdown failure.
+    fn close_stream(self) -> std::result::Result<(), String>;
+}
+
+#[cfg(unix)]
+impl BlockingFrameStream for std::os::unix::net::UnixStream {
+    fn write_all_and_flush(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+        use std::io::Write as _;
+        self.write_all(bytes)
+            .and_then(|()| self.flush())
+            .map_err(|error| format!("send a request to the stow daemon: {error}"))
+    }
+
+    fn read_next_frame(
+        &mut self,
+        _answer: Duration,
+    ) -> std::result::Result<Option<Frame>, SyncReadError> {
+        read_frame_sync(self)
+    }
+
+    fn close_stream(self) -> std::result::Result<(), String> {
+        match self.shutdown(std::net::Shutdown::Both) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(()),
+            Err(error) => Err(format!("close the stow daemon connection: {error}")),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl BlockingFrameStream for std::fs::File {
+    fn write_all_and_flush(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+        use std::io::Write as _;
+        self.write_all(bytes)
+            .and_then(|()| self.flush())
+            .map_err(|error| format!("send a request to the stow daemon: {error}"))
+    }
+
+    fn read_next_frame(
+        &mut self,
+        answer: Duration,
+    ) -> std::result::Result<Option<Frame>, SyncReadError> {
+        let mut cloned = self
+            .try_clone()
+            .map_err(|error| SyncReadError::Failed(format!("clone daemon pipe: {error}")))?;
+        match super::start::with_deadline(answer, move || match read_frame_sync(&mut cloned) {
+            Ok(frame) => Ok(Ok(frame)),
+            Err(error) => Ok(Err(error)),
+        }) {
+            Ok(result) => result,
+            Err(_) => Err(SyncReadError::TimedOut),
+        }
+    }
+
+    fn close_stream(self) -> std::result::Result<(), String> {
+        drop(self);
+        Ok(())
+    }
+}
+
+impl BlockingFrameStream for std::net::TcpStream {
+    fn write_all_and_flush(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+        use std::io::Write as _;
+        self.write_all(bytes)
+            .and_then(|()| self.flush())
+            .map_err(|error| format!("send a request to the stow daemon: {error}"))
+    }
+
+    fn read_next_frame(
+        &mut self,
+        _answer: Duration,
+    ) -> std::result::Result<Option<Frame>, SyncReadError> {
+        read_frame_sync(self)
+    }
+
+    fn close_stream(self) -> std::result::Result<(), String> {
+        match self.shutdown(std::net::Shutdown::Both) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(()),
+            Err(error) => Err(format!("close the stow daemon connection: {error}")),
+        }
+    }
+}
+
+/// Synchronous wrapper conversation over a blocking stream: zero async
+/// runtime, zero extra threads on Unix (stow#610).
+#[derive(Debug)]
+pub struct SyncWrapperStream<S> {
+    stream: S,
+    greeting: Option<Hello>,
+    answer: Duration,
+    reach: Option<Reach>,
+}
+
+impl<S: BlockingFrameStream> SyncWrapperStream<S> {
+    /// Start a synchronous wrapper conversation over `stream`.
+    pub fn new(stream: S, session: SessionRef, answer: Duration, executable: &Path) -> Self {
+        Self {
+            stream,
+            greeting: Some(Hello::new(Role::Wrapper { session }, executable)),
+            answer,
+            reach: None,
+        }
+    }
+
+    /// Name the daemon in every failure of this conversation.
+    #[must_use]
+    pub fn reaching(mut self, reach: Reach) -> Self {
+        self.reach = Some(reach);
+        self
+    }
+
+    /// Send `request` and read its answer synchronously.
+    ///
+    /// # Errors
+    ///
+    /// The daemon closes the connection, goes quiet for longer than the
+    /// answer bound, refuses the request, or is giving way to another stow.
+    pub fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String> {
+        match self.exchange_replayable(request)? {
+            Exchanged::Answer(answer) => Ok(answer),
+            Exchanged::Retiring { stow_version, .. } => Err(self.explain(&format!(
+                "the stow daemon (stow {stow_version}) is giving way to another stow and did not serve the request"
+            ))),
+            Exchanged::TooOld { reason, .. } => Err(self.explain(&format!(
+                "the stow daemon refused the request: {reason}"
+            ))),
+        }
+    }
+
+    /// [`Self::exchange`], reporting retiring/too-old daemons so a caller
+    /// that can reconnect replays the request.
+    ///
+    /// # Errors
+    ///
+    /// The daemon closes the connection, times out, or refuses the request.
+    pub fn exchange_replayable(
+        &mut self,
+        request: &WrapperRequest,
+    ) -> std::result::Result<Exchanged, String> {
+        self.converse(request)
+            .map_err(|failure| self.explain(&failure))
+    }
+
+    fn explain(&self, failure: &str) -> String {
+        self.reach
+            .as_ref()
+            .map_or_else(|| failure.to_owned(), |reach| reach.explain(failure))
+    }
+
+    fn send(&mut self, request: &WrapperRequest) -> std::result::Result<(), String> {
+        let mut bytes = match self.greeting.take() {
+            Some(hello) => encode(&hello).map_err(|error| error.to_string())?,
+            None => Vec::new(),
+        };
+        bytes.extend(encode(request).map_err(|error| error.to_string())?);
+        self.stream.write_all_and_flush(&bytes)
+    }
+
+    fn converse(&mut self, request: &WrapperRequest) -> std::result::Result<Exchanged, String> {
+        self.send(request)?;
+        loop {
+            let frame = match self.stream.read_next_frame(self.answer) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    return Err(
+                        "the stow daemon closed the connection without answering".to_owned()
+                    );
+                }
+                Err(SyncReadError::TimedOut) => {
+                    return Err(format!(
+                        "the stow daemon did not answer or report progress within {} s",
+                        self.answer.as_secs()
+                    ));
+                }
+                Err(SyncReadError::Failed(error)) => return Err(error),
+            };
+            match read_response(&frame).map_err(|error| error.to_string())? {
+                Response::Event(Event::Log(record)) => record_wrapper_log(&record),
+                Response::Working | Response::Event(_) => {}
+                Response::Answer(Answer::Describe) => {
+                    let environment = BuildEnvironment::current()?;
+                    self.send(&WrapperRequest::Describe(environment))?;
+                }
+                Response::Answer(answer) => return Ok(Exchanged::Answer(answer)),
+                Response::Retiring {
+                    stow_version,
+                    until_millis,
+                } => {
+                    return Ok(Exchanged::Retiring {
+                        stow_version,
+                        until: Duration::from_millis(until_millis),
+                    });
+                }
+                Response::Rejected { reason } if !can_retire(frame.protocol) => {
+                    return Ok(Exchanged::TooOld {
+                        protocol: frame.protocol,
+                        reason,
+                    });
+                }
+                Response::Rejected { reason } => {
+                    return Err(format!("the stow daemon refused the request: {reason}"));
+                }
+                other => {
+                    return Err(format!("the stow daemon answered a request with {other:?}"));
+                }
+            }
+        }
+    }
+
+    /// End the synchronous conversation.
+    ///
+    /// # Errors
+    ///
+    /// The stream cannot be shut down.
+    pub fn close(self) -> std::result::Result<(), String> {
+        self.stream.close_stream()
+    }
+}
+
 /// A conversation with the daemon, with what it takes to start it again
 /// on a new connection: a daemon that gives way to another stow answers
 /// the first request with nothing done, and the wrapper makes it again.
 pub struct DirectConnection {
-    stream: WrapperStream<Stream>,
+    stream: SyncWrapperStream<SyncStream>,
     session: SessionRef,
     exe: PathBuf,
     settings: Settings,
@@ -556,45 +774,39 @@ pub struct DirectConnection {
 }
 
 impl DirectConnection {
-    async fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String> {
+    fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String> {
         let mut succession = Succession::new(self.settings, &self.exe);
         let mut ended = None;
         loop {
-            let (stow_version, until) = match self.stream.exchange_replayable(request).await? {
+            let (stow_version, until) = match self.stream.exchange_replayable(request)? {
                 Exchanged::Answer(answer) => return Ok(answer),
                 Exchanged::Retiring {
                     stow_version,
                     until,
                 } => (stow_version, until),
                 Exchanged::TooOld { protocol, reason } => {
-                    // The daemon at the other end cannot retire: it is
-                    // ended, and the start path starts this stow's.
                     let pid = server_pid(&self.stream.stream).ok();
-                    let settings = self.settings;
-                    ended =
-                        smol::unblock(move || end_too_old(ended, protocol, &reason, pid, settings))
-                            .await
-                            .map_err(|error| self.reach.explain(&format!("{error:#}")))?;
-                    self.reconnect().await?;
+                    ended = end_too_old(ended, protocol, &reason, pid, self.settings)
+                        .map_err(|error| self.reach.explain(&format!("{error:#}")))?;
+                    self.reconnect()?;
                     continue;
                 }
             };
             let pause = succession
                 .retiring(std::time::Instant::now(), &stow_version, until)
                 .map_err(|error| self.reach.explain(&format!("{error:#}")))?;
-            tokio::time::sleep(pause).await;
-            self.reconnect().await?;
+            std::thread::sleep(pause);
+            self.reconnect()?;
         }
     }
 
     /// A new conversation with whichever daemon serves now, which says
     /// hello again: the request that follows is the one made before,
     /// byte for byte.
-    async fn reconnect(&mut self) -> std::result::Result<(), String> {
-        let stream = connect(self.exe.clone(), self.settings)
-            .await
+    fn reconnect(&mut self) -> std::result::Result<(), String> {
+        let stream = connect_sync(&self.exe, self.settings)
             .map_err(|error| self.reach.explain(&format!("{error:#}")))?;
-        self.stream = WrapperStream::new(
+        self.stream = SyncWrapperStream::new(
             stream,
             self.session.clone(),
             self.settings.answer,
@@ -605,23 +817,21 @@ impl DirectConnection {
     }
 }
 
-/// A wrapper's connection to its build's session, kept open across the
-/// plan and the report so the compile's outcome reaches the same
-/// conversation.
+/// A wrapper's synchronous connection to its build's session, kept open
+/// across the plan and the report so the compile's outcome reaches the same
+/// conversation — pure std, zero async runtime (stow#610).
 pub enum WrapperConnection {
     /// Straight to the daemon.
     Direct(Box<DirectConnection>),
-    /// Through the driver's relay inside a sandbox. The client leaves its
-    /// slot while a call blocks on the worker thread and is always put
-    /// back, so a call never finds it gone.
+    /// Through the driver's relay inside a sandbox.
     Relay {
-        client: Option<heel::IpcClient>,
+        client: heel::IpcClient,
         connection: u64,
     },
 }
 
 impl WrapperConnection {
-    /// Connect to the session `link` names.
+    /// Connect to the session `link` names synchronously.
     ///
     /// # Errors
     ///
@@ -629,31 +839,25 @@ impl WrapperConnection {
     /// environment names that cannot be reached means the daemon is gone,
     /// and a build that quietly stops using the cache is the failure that
     /// hides.
-    pub async fn open(link: &SessionLink) -> std::result::Result<Self, String> {
+    pub fn open(link: &SessionLink) -> std::result::Result<Self, String> {
         match link {
-            SessionLink::Direct(id) => Self::open_direct(SessionRef::Id(*id)).await,
-            SessionLink::Cargo => {
-                Self::open_direct(SessionRef::Cargo {
-                    cargo: std::env::var_os("CARGO").map(|cargo| os_bytes::encode(&cargo)),
-                    // A wrapper that does not trace takes the warnings the
-                    // daemon returns to it and nothing more.
-                    rust_log: crate::wrapper_tracing_requested(
-                        std::env::var_os(crate::STOW_TRACE_WRAPPED_COMPILERS_ENV).as_deref(),
-                    )
-                    .then(|| std::env::var("RUST_LOG").ok())
-                    .flatten(),
-                })
-                .await
-            }
+            SessionLink::Direct(id) => Self::open_direct(SessionRef::Id(*id)),
+            SessionLink::Cargo => Self::open_direct(SessionRef::Cargo {
+                cargo: std::env::var_os("CARGO").map(|cargo| os_bytes::encode(&cargo)),
+                // A wrapper that does not trace takes the warnings the
+                // daemon returns to it and nothing more.
+                rust_log: crate::wrapper_tracing_requested(
+                    std::env::var_os(crate::STOW_TRACE_WRAPPED_COMPILERS_ENV).as_deref(),
+                )
+                .then(|| std::env::var("RUST_LOG").ok())
+                .flatten(),
+            }),
             SessionLink::Relay(path) => {
-                let path = path.clone();
-                let client = smol::unblock(move || heel::IpcClient::connect(path))
-                    .await
-                    .map_err(|error| {
-                        format!("connect to the build's relay over heel IPC: {error}")
-                    })?;
+                let client = heel::IpcClient::connect(path.clone()).map_err(|error| {
+                    format!("connect to the build's relay over heel IPC: {error}")
+                })?;
                 Ok(Self::Relay {
-                    client: Some(client),
+                    client,
                     connection: mint_connection_id(),
                 })
             }
@@ -662,18 +866,16 @@ impl WrapperConnection {
 
     /// A conversation with the daemon, started from the runtime executable
     /// when it is down.
-    async fn open_direct(session: SessionRef) -> std::result::Result<Self, String> {
+    fn open_direct(session: SessionRef) -> std::result::Result<Self, String> {
         let exe = runtime_executable()?;
         let settings = Settings::from_env().map_err(|error| error.to_string())?;
         // With no run directory there is no endpoint, log or pid to name.
-        let reach = Reach::locate()
-            .await
+        let reach = Reach::locate_sync()
             .map_err(|error| format!("{error:#} ({NO_BUILD_WITHOUT_DAEMON})"))?;
-        let stream = connect(exe.clone(), settings)
-            .await
-            .map_err(|error| reach.explain(&format!("{error:#}")))?;
+        let stream =
+            connect_sync(&exe, settings).map_err(|error| reach.explain(&format!("{error:#}")))?;
         Ok(Self::Direct(Box::new(DirectConnection {
-            stream: WrapperStream::new(stream, session.clone(), settings.answer, &exe)
+            stream: SyncWrapperStream::new(stream, session.clone(), settings.answer, &exe)
                 .reaching(reach.clone()),
             session,
             exe,
@@ -689,13 +891,12 @@ impl WrapperConnection {
     /// # Errors
     ///
     /// Transport failures and unexpected response variants.
-    pub async fn cc_plan(
+    pub fn cc_plan(
         &mut self,
         request: CcPlanRequest,
     ) -> std::result::Result<CcPlanDecision, String> {
         match self
-            .exchange(&WrapperRequest::CcPlan(request))
-            .await?
+            .exchange(&WrapperRequest::CcPlan(request))?
             .ok_or_else(no_answer)?
         {
             Answer::CcDirectHit {
@@ -747,13 +948,12 @@ impl WrapperConnection {
     /// # Errors
     ///
     /// Transport failures and unexpected response variants.
-    pub async fn cc_preprocessed(
+    pub fn cc_preprocessed(
         &mut self,
         request: CcPreprocessedRequest,
     ) -> std::result::Result<CcDecision, String> {
         match self
-            .exchange(&WrapperRequest::CcPreprocessed(request))
-            .await?
+            .exchange(&WrapperRequest::CcPreprocessed(request))?
             .ok_or_else(no_answer)?
         {
             Answer::CcHit { object } => os_bytes::decode(&object)
@@ -777,7 +977,7 @@ impl WrapperConnection {
     /// daemon refuses — an output outside the build's target directory — is
     /// `Ok(Some(reason))`: the compile succeeded and only the cache did not
     /// take it.
-    pub async fn cc_report(
+    pub fn cc_report(
         &mut self,
         cache_key: &str,
         output_path: &Path,
@@ -785,8 +985,7 @@ impl WrapperConnection {
     ) -> std::result::Result<Option<String>, String> {
         let report = CcCompiled::new(cache_key.to_owned(), output_path, success);
         match self
-            .exchange(&WrapperRequest::CcCompiled(report))
-            .await?
+            .exchange(&WrapperRequest::CcCompiled(report))?
             .ok_or_else(no_answer)?
         {
             Answer::Received => Ok(None),
@@ -796,70 +995,53 @@ impl WrapperConnection {
     }
 
     /// End the conversation, which ends the connection's flight on the
-    /// daemon. No wrapper leaves through `std::process::exit` with a
-    /// connection in hand (stow#682), so a drop releases it too; the close
-    /// stays explicit because it ends the stream in order and reports a
-    /// shutdown that fails, where a drop reports nothing.
+    /// daemon.
     ///
     /// # Errors
     ///
     /// A stream that cannot be shut down, or a close the relay could not
-    /// deliver — the conversation's flight then stays until the build ends
-    /// instead of completing now.
-    pub async fn close(self) -> std::result::Result<(), String> {
+    /// deliver.
+    pub fn close(self) -> std::result::Result<(), String> {
         match self {
-            Self::Direct(direct) => direct.stream.close().await,
-            Self::Relay { client, connection } => {
-                let Some(mut client) = client else {
-                    return Ok(());
-                };
+            Self::Direct(direct) => direct.stream.close(),
+            Self::Relay {
+                mut client,
+                connection,
+            } => {
                 let call = RelayCall {
                     connection,
                     body: RelayBody::Close,
                 };
-                smol::unblock(move || {
-                    client
-                        .call::<_, Option<Answer>>(RELAY_METHOD, &call)
-                        .map(|_| ())
-                        .map_err(|error| format!("close the relay conversation: {error}"))
-                })
-                .await
+                client
+                    .call::<_, Option<Answer>>(RELAY_METHOD, &call)
+                    .map(|_| ())
+                    .map_err(|error| format!("close the relay conversation: {error}"))
             }
         }
     }
 
-    async fn exchange(
+    fn exchange(
         &mut self,
         request: &WrapperRequest,
     ) -> std::result::Result<Option<Answer>, String> {
         match self {
-            Self::Direct(direct) => direct.exchange(request).await.map(Some),
+            Self::Direct(direct) => direct.exchange(request).map(Some),
             Self::Relay { client, connection } => {
-                let mut ipc = client
-                    .take()
-                    .expect("the IPC client is restored after every call");
                 let call = RelayCall {
                     connection: *connection,
                     body: RelayBody::Request(request.clone()),
                 };
-                let (ipc, answer) = smol::unblock(move || {
-                    let answer = ipc
-                        .call::<_, Option<Answer>>(RELAY_METHOD, &call)
-                        .map_err(|error| format!("relay IPC call: {error}"));
-                    (ipc, answer)
-                })
-                .await;
-                *client = Some(ipc);
-                answer
+                client
+                    .call::<_, Option<Answer>>(RELAY_METHOD, &call)
+                    .map_err(|error| format!("relay IPC call: {error}"))
             }
         }
     }
 }
 
-/// A wrapper's conversation with its session on the daemon, as a rustc
-/// wrapper has it: ask what to do with an invocation, and report the
-/// compile the answer sent it to run. A wrapper's own code is written
-/// against this, so a test can run it over a stream it holds both ends of.
+/// A wrapper's synchronous conversation with its session on the daemon, as a
+/// rustc wrapper has it: ask what to do with an invocation, and report the
+/// compile the answer sent it to run.
 pub trait Conversation {
     /// Send `request` and wait for the daemon's answer.
     ///
@@ -867,7 +1049,7 @@ pub trait Conversation {
     ///
     /// The daemon closes the connection, goes quiet for longer than the
     /// answer bound, or refuses the request.
-    async fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String>;
+    fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String>;
 
     /// Ask what to do with one rustc invocation.
     ///
@@ -875,7 +1057,7 @@ pub trait Conversation {
     ///
     /// Transport failures, and a daemon that answers with a failure of its
     /// own.
-    async fn plan(
+    fn plan(
         &mut self,
         executable: &std::ffi::OsStr,
         args: &[OsString],
@@ -885,7 +1067,7 @@ pub trait Conversation {
             args,
             crate::daemon::wrapper::InvocationEnv::current(),
         );
-        match Conversation::exchange(self, &WrapperRequest::Plan(plan)).await? {
+        match Conversation::exchange(self, &WrapperRequest::Plan(plan))? {
             Answer::Served(notifications) => Ok(Decision::Served(notifications)),
             Answer::Compile(command) => Ok(Decision::Compile {
                 executable: command.executable()?,
@@ -906,16 +1088,12 @@ pub trait Conversation {
     /// # Errors
     ///
     /// Transport failures, and a daemon that refuses the report.
-    async fn report(
-        &mut self,
-        success: bool,
-        compile_time: Duration,
-    ) -> std::result::Result<(), String> {
+    fn report(&mut self, success: bool, compile_time: Duration) -> std::result::Result<(), String> {
         let report = Compiled {
             success,
             compile_millis: crate::duration_millis(compile_time),
         };
-        match Conversation::exchange(self, &WrapperRequest::Compiled(report)).await? {
+        match Conversation::exchange(self, &WrapperRequest::Compiled(report))? {
             Answer::Received => Ok(()),
             Answer::Failed { message } => Err(message),
             other => Err(format!("the daemon answered a report with {other:?}")),
@@ -923,15 +1101,15 @@ pub trait Conversation {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conversation for WrapperStream<S> {
-    async fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String> {
-        Self::exchange(self, request).await
+impl<S: BlockingFrameStream> Conversation for SyncWrapperStream<S> {
+    fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String> {
+        Self::exchange(self, request)
     }
 }
 
 impl Conversation for WrapperConnection {
-    async fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String> {
-        Self::exchange(self, request).await?.ok_or_else(no_answer)
+    fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String> {
+        Self::exchange(self, request)?.ok_or_else(no_answer)
     }
 }
 
@@ -1189,6 +1367,23 @@ async fn read_events(
     )));
 }
 
+/// Record an event the daemon sent back to a wrapper. When tracing was not
+/// initialized (the default wrapper fast path, stow#610), warnings and errors
+/// still reach stderr directly without constructing a tracing subscriber.
+fn record_wrapper_log(record: &super::events::LogRecord) {
+    use super::events::LogLevel;
+
+    if tracing::dispatcher::has_been_set() {
+        record_log(record);
+        return;
+    }
+    match record.level {
+        LogLevel::Error => eprintln!("ERROR {} daemon_target={}", record.text, record.target),
+        LogLevel::Warn => eprintln!("WARN {} daemon_target={}", record.text, record.target),
+        LogLevel::Info | LogLevel::Debug | LogLevel::Trace => {}
+    }
+}
+
 /// Record an event the daemon's session task logged, at the level it was
 /// logged at. The module that logged it rides as a field: a target is a
 /// compile-time constant of the call site.
@@ -1251,11 +1446,23 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_refused_request_names_the_daemon() {
+    fn loopback_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let client = std::net::TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        (client, server)
+    }
+
+    #[test]
+    fn a_refused_request_names_the_daemon() {
+        use std::io::Write as _;
         let dir = tempfile::tempdir().expect("dir");
-        let (client, mut daemon_end) = tokio::io::duplex(1 << 16);
-        let mut stream = super::WrapperStream::new(
+        let (client, mut daemon_end) = loopback_pair();
+        let mut stream = super::SyncWrapperStream::new(
             client,
             super::SessionRef::Cargo {
                 cargo: None,
@@ -1269,12 +1476,9 @@ mod tests {
             reason: "no such cargo".to_owned(),
         })
         .expect("encode");
-        tokio::io::AsyncWriteExt::write_all(&mut daemon_end, &refusal)
-            .await
-            .expect("write");
+        daemon_end.write_all(&refusal).expect("write");
         let error = stream
             .exchange(&super::WrapperRequest::CcPolicy)
-            .await
             .expect_err("refused");
         assert!(
             error.contains("no such cargo") && error.contains("pid 4242"),
@@ -1329,8 +1533,9 @@ mod tests {
 
     /// A daemon that gives way acted on nothing: the wrapper that can
     /// reconnect is told so, and one that cannot fails naming the daemon.
-    #[tokio::test]
-    async fn a_daemon_that_gives_way_is_reported_to_the_caller_that_can_replay() {
+    #[test]
+    fn a_daemon_that_gives_way_is_reported_to_the_caller_that_can_replay() {
+        use std::io::Write as _;
         let dir = tempfile::tempdir().expect("dir");
         let retiring = super::encode(&super::Response::Retiring {
             stow_version: "0.1.0".to_owned(),
@@ -1338,8 +1543,8 @@ mod tests {
         })
         .expect("encode");
         for replayable in [true, false] {
-            let (client, mut daemon_end) = tokio::io::duplex(1 << 16);
-            let mut stream = super::WrapperStream::new(
+            let (client, mut daemon_end) = loopback_pair();
+            let mut stream = super::SyncWrapperStream::new(
                 client,
                 super::SessionRef::Cargo {
                     cargo: None,
@@ -1349,14 +1554,10 @@ mod tests {
                 std::path::Path::new("/stow"),
             )
             .reaching(reach(dir.path()));
-            tokio::io::AsyncWriteExt::write_all(&mut daemon_end, &retiring)
-                .await
-                .expect("write");
+            daemon_end.write_all(&retiring).expect("write");
             if replayable {
                 assert_eq!(
-                    stream
-                        .exchange_replayable(&super::WrapperRequest::CcPolicy)
-                        .await,
+                    stream.exchange_replayable(&super::WrapperRequest::CcPolicy),
                     Ok(super::Exchanged::Retiring {
                         stow_version: "0.1.0".to_owned(),
                         until: std::time::Duration::from_millis(2_500),
@@ -1365,7 +1566,6 @@ mod tests {
             } else {
                 let error = stream
                     .exchange(&super::WrapperRequest::CcPolicy)
-                    .await
                     .expect_err("this caller cannot replay");
                 assert!(
                     error.contains("giving way") && error.contains("pid 4242"),

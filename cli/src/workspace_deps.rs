@@ -31,11 +31,20 @@ pub struct SelectedRegistryDependency {
     pub host_side: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct PackageKey {
     pub(crate) crate_name: String,
     pub(crate) version: Version,
     pub(crate) source: Option<String>,
+}
+
+/// Non-additive features detected in one unpacked crates.io package
+/// referenced by an [`ExpandedDependencyGraph`] (stow#1668).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PackageNonAdditiveFeatures {
+    pub crate_name: stow_types::identity::CrateName,
+    pub version: Version,
+    pub features: BTreeSet<String>,
 }
 
 /// The units cargo compiles for the wrapped command — one
@@ -59,6 +68,11 @@ pub struct ExpandedDependencyGraph {
     /// (stow#588). Empty on rows decoded from a pre-588 cache.
     #[serde(default)]
     pub raw_unit_graph: Vec<u8>,
+    /// Per-package non-additive features detected from unpacked registry
+    /// package directories when this graph was expanded (stow#1668).
+    /// Stored directly so warm builds reading this graph never re-walk
+    /// registry source trees.
+    pub non_additive_features: Vec<PackageNonAdditiveFeatures>,
 }
 
 impl ExpandedDependencyGraph {
@@ -68,38 +82,15 @@ impl ExpandedDependencyGraph {
     pub fn non_additive_features(
         &self,
     ) -> BTreeMap<(stow_types::identity::CrateName, semver::Version), BTreeSet<String>> {
-        let mut out = BTreeMap::new();
-        let Ok(graph) = serde_json::from_slice::<UnitGraph<'_>>(&self.raw_unit_graph) else {
-            return out;
-        };
-        let mut seen = BTreeSet::new();
-        for unit in &graph.units {
-            let (name, version, crates_io) = parse_pkg_id(unit.pkg_id);
-            if !crates_io {
-                continue;
-            }
-            let (Ok(crate_name), Ok(semver_ver)) = (
-                stow_types::identity::CrateName::parse(name),
-                semver::Version::parse(version),
-            ) else {
-                continue;
-            };
-            let key = (crate_name, semver_ver);
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let Some(src_path) = unit.target.src_path.as_deref() else {
-                continue;
-            };
-            let Some(pkg_dir) = stow_types::non_additive::enclosing_package_dir(src_path) else {
-                continue;
-            };
-            let found = stow_types::non_additive::non_additive_features_in_package_dir(&pkg_dir);
-            if !found.is_empty() {
-                out.insert(key, found);
-            }
-        }
-        out
+        self.non_additive_features
+            .iter()
+            .map(|entry| {
+                (
+                    (entry.crate_name.clone(), entry.version.clone()),
+                    entry.features.clone(),
+                )
+            })
+            .collect()
     }
 
     /// The units cargo's unit graph compiled, in the shared task-unit
@@ -187,6 +178,41 @@ impl ExpandedDependencyGraph {
             ));
         }
         unit_node_profiles(&graph, target)
+    }
+
+    /// Build the [`crate::unit_node::UnitNodeTable`] for this graph in one
+    /// pass over `raw_unit_graph`, populating cargo's resolved features for
+    /// unnamed-profile units (e.g. `[profile.dev.package."*"] opt-level = 3`)
+    /// so local-cache (`local-crates-io`) storage and serving work cleanly.
+    ///
+    /// # Errors
+    /// As [`ExpandedDependencyGraph::node_profiles`].
+    pub fn unit_node_table(
+        &self,
+        target: Option<&str>,
+    ) -> stow_types::error::Result<crate::unit_node::UnitNodeTable> {
+        if self.raw_unit_graph.is_empty() {
+            return Err(stow_types::stow_error!(
+                "expanded dependency graph carries no raw unit graph (a pre-588 cached row) — cannot derive node profiles"
+            ));
+        }
+        let graph: UnitGraph<'_> = serde_json::from_slice(&self.raw_unit_graph)
+            .wrap_err("parse cargo --unit-graph JSON")?;
+        if graph.version != 1 {
+            return Err(stow_types::stow_error!(
+                "cargo --unit-graph reported version {}; only version 1 is understood",
+                graph.version
+            ));
+        }
+        let (profiles, features) = unit_node_profiles_and_features(&graph, target)?;
+        Ok(
+            crate::unit_node::UnitNodeTable::from_expanded_with_unnamed_features(
+                &self.entries,
+                &profiles,
+                &features,
+                target.is_some(),
+            ),
+        )
     }
 }
 
@@ -514,6 +540,7 @@ pub fn expanded_dependency_graph(
     }
     let (entries, direct_dependencies, local_manifests) =
         emit_expanded_graph(&graph, target, host_triple, rustc_version)?;
+    let non_additive_features = collect_non_additive_features(&graph);
     Ok(ExpandedDependencyGraph {
         entries,
         direct_dependencies,
@@ -523,7 +550,44 @@ pub fn expanded_dependency_graph(
         // `task_units` fails on it rather than answering without the
         // raw graph.
         raw_unit_graph: Vec::new(),
+        non_additive_features,
     })
+}
+
+fn collect_non_additive_features(graph: &UnitGraph<'_>) -> Vec<PackageNonAdditiveFeatures> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for unit in &graph.units {
+        let (name, version, crates_io) = parse_pkg_id(unit.pkg_id);
+        if !crates_io {
+            continue;
+        }
+        let (Ok(crate_name), Ok(semver_ver)) = (
+            stow_types::identity::CrateName::parse(name),
+            semver::Version::parse(version),
+        ) else {
+            continue;
+        };
+        let key = (crate_name.clone(), semver_ver.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        let Some(src_path) = unit.target.src_path.as_deref() else {
+            continue;
+        };
+        let Some(pkg_dir) = stow_types::non_additive::enclosing_package_dir(src_path) else {
+            continue;
+        };
+        let features = stow_types::non_additive::non_additive_features_in_package_dir(&pkg_dir);
+        if !features.is_empty() {
+            out.push(PackageNonAdditiveFeatures {
+                crate_name,
+                version: semver_ver,
+                features,
+            });
+        }
+    }
+    out
 }
 
 /// The cargo subcommand whose unit graph each wrapped action compiles:
@@ -1124,9 +1188,19 @@ fn unit_node_profiles(
     graph: &UnitGraph<'_>,
     target: Option<&str>,
 ) -> stow_types::error::Result<crate::unit_node::NodeProfiles> {
+    Ok(unit_node_profiles_and_features(graph, target)?.0)
+}
+
+type NodeFeatureSets = BTreeMap<(stow_types::identity::CrateName, Version, bool), Vec<String>>;
+
+fn unit_node_profiles_and_features(
+    graph: &UnitGraph<'_>,
+    target: Option<&str>,
+) -> stow_types::error::Result<(crate::unit_node::NodeProfiles, NodeFeatureSets)> {
     let infos = unit_infos(graph)?;
     let sides = unit_sides(graph, target)?;
     let mut profiles = crate::unit_node::NodeProfiles::new();
+    let mut features = NodeFeatureSets::new();
     for (index, (unit, info)) in graph.units.iter().zip(infos.iter()).enumerate() {
         let Some((crate_name, version)) = info.library.clone() else {
             continue;
@@ -1140,11 +1214,17 @@ fn unit_node_profiles(
             if side == HOST && sides[index] & TARGET != 0 {
                 continue;
             }
+            let key = (crate_name.clone(), version.clone(), side == HOST);
             let profile = unit.profile.normalized(unit.pkg_id)?;
-            profiles.insert((crate_name.clone(), version.clone(), side == HOST), profile);
+            profiles.insert(key.clone(), profile);
+            let mut unit_features: Vec<String> =
+                unit.features.iter().map(|f| (*f).to_owned()).collect();
+            unit_features.sort();
+            unit_features.dedup();
+            features.insert(key, unit_features);
         }
     }
-    Ok(profiles)
+    Ok((profiles, features))
 }
 /// The named profile a task unit carries. Only a crates.io unit under a named
 /// profile mints a node, so only its profile is read; any other unit is a way
@@ -1910,7 +1990,15 @@ fn resolve_observed_unit<'r>(
             profile: observation.profile.clone(),
         },
     ) {
-        Ok(node) => Some(node),
+        Ok(crate::unit_node::ResolvedUnitNode::Named(node)) => Some(node),
+        Ok(crate::unit_node::ResolvedUnitNode::LocalOnly(_)) => {
+            tracing::debug!(
+                crate_name = %observation.crate_name,
+                crate_version = %observation.crate_version,
+                "observed unit is under no named profile; not minting it as a public miss"
+            );
+            None
+        }
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -3627,7 +3715,7 @@ mod unit_graph_tests {
         let profiles = graph.node_profiles(None).expect("node profiles");
         let table =
             crate::unit_node::UnitNodeTable::from_expanded(&graph.entries, &profiles, false);
-        let resolved_node = crate::unit_node::resolve_unit_node(
+        let resolved_node = match crate::unit_node::resolve_unit_node(
             table.coordinates(),
             table.consumer_spelled_target,
             &crate::unit_node::UnitEvidence {
@@ -3642,7 +3730,13 @@ mod unit_graph_tests {
                     .expect("probe-dep's target node has a profile"),
             },
         )
-        .expect("the inflated scan resolves to the graph's node");
+        .expect("the inflated scan resolves to the graph's node")
+        {
+            crate::unit_node::ResolvedUnitNode::Named(node) => node,
+            crate::unit_node::ResolvedUnitNode::LocalOnly(_) => {
+                panic!("probe-dep is under a named profile")
+            }
+        };
         assert_eq!(resolved_node.features, node.features.as_slice());
     }
 
@@ -3889,8 +3983,20 @@ mod unit_graph_tests {
                 },
             )
         };
-        assert!(compile(false).is_err(), "the target compile has no node");
-        assert!(compile(true).expect("the host compile's node").host_side);
+        assert!(
+            matches!(
+                compile(false).expect("unnamed profile resolves as local-only"),
+                crate::unit_node::ResolvedUnitNode::LocalOnly(node) if !node.host_side
+            ),
+            "the target compile is local-only (no public node)"
+        );
+        assert!(
+            matches!(
+                compile(true).expect("the host compile's node"),
+                crate::unit_node::ResolvedUnitNode::Named(node) if node.host_side
+            ),
+            "the host compile resolves to its named node"
+        );
     }
 
     /// The wrapped action picks the cargo subcommand whose unit graph it
@@ -4407,6 +4513,78 @@ mod unit_graph_tests {
         assert!(
             direct.is_empty(),
             "the root's one registry dep mints no node: {direct:?}"
+        );
+    }
+
+    #[test]
+    fn non_additive_features_are_precomputed_and_survive_json_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(root.join("src")).expect("app src");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("app manifest");
+
+        let pkg_dir = dir.path().join("registry").join("weird-1.0.0");
+        std::fs::create_dir_all(pkg_dir.join("src")).expect("pkg src");
+        std::fs::write(
+            pkg_dir.join("Cargo.toml"),
+            "[package]\nname = \"weird\"\nversion = \"1.0.0\"\n\n[features]\ndlopen = []\n",
+        )
+        .expect("pkg manifest");
+        let pkg_lib = pkg_dir.join("src/lib.rs");
+        std::fs::write(
+            &pkg_lib,
+            "#[cfg(not(feature = \"dlopen\"))]\npub fn static_link() {}\n",
+        )
+        .expect("pkg lib");
+
+        let json = serde_json::json!({
+            "version": 1,
+            "roots": [0],
+            "units": [
+                {
+                    "pkg_id": format!("path+{}#app@0.1.0", url::Url::from_file_path(&root).expect("root url")),
+                    "target": { "kind": ["lib"], "crate_types": ["lib"], "name": "app", "src_path": root.join("src/lib.rs") },
+                    "profile": { "name": "dev", "opt_level": "0", "debuginfo": 2, "debug_assertions": true, "overflow_checks": true, "panic": "unwind", "strip": { "deferred": "None" } },
+                    "features": [],
+                    "platform": null,
+                    "mode": "build",
+                    "dependencies": [{ "index": 1, "extern_crate_name": "weird" }]
+                },
+                {
+                    "pkg_id": "registry+https://github.com/rust-lang/crates.io-index#weird@1.0.0",
+                    "target": { "kind": ["lib"], "crate_types": ["lib"], "name": "weird", "src_path": pkg_lib },
+                    "profile": { "name": "dev", "opt_level": "0", "debuginfo": 2, "debug_assertions": true, "overflow_checks": true, "panic": "unwind", "strip": { "deferred": "None" } },
+                    "features": [],
+                    "platform": null,
+                    "mode": "build",
+                    "dependencies": []
+                }
+            ]
+        });
+        let raw = serde_json::to_vec(&json).expect("serialize unit graph");
+        let expanded =
+            super::expanded_dependency_graph(&raw, None, "x86_64-unknown-linux-gnu", rustc_test())
+                .expect("expand");
+
+        // Remove the package directory so any filesystem re-walk would yield empty.
+        std::fs::remove_dir_all(&pkg_dir).expect("remove pkg dir");
+
+        let serialized = serde_json::to_string(&expanded).expect("serialize expanded");
+        let decoded: super::ExpandedDependencyGraph =
+            serde_json::from_str(&serialized).expect("deserialize expanded");
+        let found = decoded.non_additive_features();
+        let key = (
+            stow_types::identity::CrateName::parse("weird").expect("crate name"),
+            semver::Version::parse("1.0.0").expect("version"),
+        );
+        assert_eq!(
+            found.get(&key),
+            Some(&std::collections::BTreeSet::from(["dlopen".to_owned()])),
+            "precomputed non-additive features must survive JSON round-trip without re-walking disk"
         );
     }
 }

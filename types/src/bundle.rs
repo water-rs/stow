@@ -237,14 +237,17 @@ pub struct ArtifactBlobConfig {
     pub crate_types: Vec<RustCrateType>,
     /// Files in this bundle.
     pub outputs: Vec<ArtifactBundleFile>,
-    /// Optional native artifacts.
+    /// Optional build-script directives (`cargo_directives`) recorded for
+    /// semantic superset checks (`stow#1047`); `OUT_DIR` files are no longer
+    /// captured or packed (`stow#678`).
     pub native: Option<NativeArtifacts>,
-    /// The bundle file carrying `native`'s `OUT_DIR` tree, when there is one.
+    /// Legacy packed `OUT_DIR` member from bundles published before `stow#678`.
     ///
-    /// Kept out of `outputs` because those are rustc products with a
-    /// materialization path in the target directory; this is replay input for
-    /// a build script. It rides in the pack after the outputs, so the cosign
-    /// signature covers it exactly as it covers every other file.
+    /// New builds never capture or publish a native archive (`None`, omitted
+    /// on the wire, which released CLIs already accept via `#[serde(default)]`).
+    /// Retained on deserialization alone so already-published bundles whose
+    /// signed packs include a trailing native archive still pass pack digest
+    /// verification on newer CLIs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_archive: Option<ArtifactBundleFile>,
 }

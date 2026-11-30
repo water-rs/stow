@@ -35,7 +35,6 @@ mod mock_compile;
 mod object_arch;
 mod plan;
 mod repack;
-mod resign;
 mod rlib_members;
 mod runners;
 mod shapes;
@@ -110,22 +109,6 @@ enum Stage {
         #[arg(long)]
         concurrency: std::num::NonZeroUsize,
     },
-    /// The one-time re-sign of one rustc's repository: every records
-    /// artifact, `built-` marker and node signed under the old branch
-    /// identity gains a signature under this run's release-tag identity,
-    /// and each task whose nodes were republished gets a new records
-    /// artifact naming their new bundles. Rerun-safe: what already
-    /// verifies under the new identity is left alone. Index slices are
-    /// re-signed by `stow-admin index resign`.
-    Resign {
-        /// The rustc whose repository is re-signed.
-        #[arg(long)]
-        rustc_version: String,
-        /// Tasks re-signed at once; the registry side is bounded by
-        /// `STOW_GHCR_WRITES_PER_MINUTE` and Sigstore's rate limits.
-        #[arg(long)]
-        concurrency: std::num::NonZeroUsize,
-    },
     /// Print `true` or `false` — whether the dispatched task's signed
     /// records already exist under its `built-<rustc>-<task_id hash>`
     /// marker (stow#877). `build-crate.yml` runs this before the
@@ -169,10 +152,6 @@ fn main() -> stow_types::error::Result<()> {
             rustc_version,
             concurrency,
         } => tokio_runtime()?.block_on(repack_stage(&rustc_version, concurrency.get())),
-        Stage::Resign {
-            rustc_version,
-            concurrency,
-        } => tokio_runtime()?.block_on(resign_stage(&rustc_version, concurrency.get())),
         Stage::RecordsExist => tokio_runtime()?.block_on(records_exist_stage()),
         Stage::Serve { listen } => tokio_runtime()?.block_on(serve_stage(listen)),
     }
@@ -198,7 +177,7 @@ async fn build_stage(output_dir: &std::path::Path) -> stow_types::error::Result<
     let task = load_task_payload()?;
     let verified = task::probe_run_toolchain(&task).await?;
     async_fs::create_dir_all(output_dir).await?;
-    let built = match task::build(&task, output_dir).await? {
+    let built = match task::build(&task).await? {
         Ok(built) => built,
         Err(candidate) => {
             async_fs::write(
@@ -259,7 +238,7 @@ async fn verify_failure_stage(
     let build = build_run_from_env()?;
     let candidate = report.for_run(build)?;
     async_fs::create_dir_all(output_dir).await?;
-    let verified = task::verify_source_failure(&task, candidate, output_dir).await?;
+    let verified = task::verify_source_failure(&task, candidate).await?;
     async_fs::write(
         output_dir.join("verified-source-failure.json"),
         serde_json::to_vec(&failure::VerifiedFailureReport {
@@ -288,16 +267,6 @@ async fn repack_stage(rustc_version: &str, concurrency: usize) -> stow_types::er
     let rustc_version = stow_types::identity::WireRustcVersion::parse(rustc_version)
         .map_err(|error| stow_types::stow_error!("--rustc-version: {error}"))?;
     let sweep = repack::run(&rustc_version, concurrency, build_run_from_env()?).await?;
-    println!("{}", serde_json::to_string(&sweep)?);
-    Ok(())
-}
-
-/// The `build-crate.yml` re-sign job: re-sign one rustc's repository and
-/// print the run's counts as JSON.
-async fn resign_stage(rustc_version: &str, concurrency: usize) -> stow_types::error::Result<()> {
-    let rustc_version = stow_types::identity::WireRustcVersion::parse(rustc_version)
-        .map_err(|error| stow_types::stow_error!("--rustc-version: {error}"))?;
-    let sweep = resign::run(&rustc_version, concurrency, build_run_from_env()?).await?;
     println!("{}", serde_json::to_string(&sweep)?);
     Ok(())
 }

@@ -2,7 +2,7 @@
 //!
 //! A node's `<tag>.bundle` carries the signed manifest and config byte for
 //! byte, the signature material and the layer bytes, so an operator tool
-//! that re-reads a node (repack, re-sign) checks everything the signature
+//! that re-reads a node (repack) checks everything the signature
 //! covers from the bundle alone.
 
 use std::collections::BTreeMap;

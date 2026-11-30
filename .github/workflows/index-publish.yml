@@ -30,11 +30,6 @@ name: Index publish
 on:
   workflow_dispatch:
     inputs:
-      resign:
-        description: "Re-sign the scoped rustc's published slices under this release tag's identity before the export (the one-time run of stow#1515; rerun-safe)"
-        required: false
-        default: false
-        type: boolean
       migrate_records:
         description: "Inline existing .sig signatures onto legacy records-* and built-* manifests of the scoped rustc before the export (the one-time run of stow#1627; rerun-safe)"
         required: false
@@ -78,7 +73,7 @@ jobs:
   resolve-rustc:
     if: inputs.rustc_version == ''
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       rustc_version: ${{ steps.resolve.outputs.rustc_version }}
     steps:
@@ -86,7 +81,7 @@ jobs:
         id: resolve
         run: |
           set -euo pipefail
-          stable_rustc="$(curl -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml \
+          stable_rustc="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 https://static.rust-lang.org/dist/channel-rust-stable.toml \
             | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
           echo "rustc_version=$stable_rustc" >> "$GITHUB_OUTPUT"
 
@@ -101,9 +96,9 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-latest
     # Incremental runs finish in minutes; full exports and one-time sweeps
-    # (`migrate_records`, `resign`) scan the whole rustc repository and need
-    # the 350-minute sweep ceiling (`build-crate.yml`'s `resign` / `repack`).
-    timeout-minutes: ${{ fromJSON((inputs.migrate_records || inputs.full || inputs.resign) && '350' || '30') }}
+    # (`migrate_records`) scan the whole rustc repository and need
+    # the 350-minute sweep ceiling (`build-crate.yml`'s `repack`).
+    timeout-minutes: ${{ fromJSON((inputs.migrate_records || inputs.full) && '350' || '30') }}
     steps:
       - name: Refuse to sign under any identity but a release tag
         env:
@@ -140,7 +135,7 @@ jobs:
           INPUT_RUSTC: ${{ inputs.rustc_version }}
         run: |
           set -euo pipefail
-          stable_rustc="$(curl -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml \
+          stable_rustc="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 https://static.rust-lang.org/dist/channel-rust-stable.toml \
             | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
           if [ -n "$INPUT_RUSTC" ]; then
             rustc_version="$INPUT_RUSTC"
@@ -250,17 +245,6 @@ jobs:
                   print("::error::failed to dispatch preheat-admin.yml after respin discard", flush=True)
                   sys.exit(1)
           EOF
-      # The one-time re-sign of the slices signed before the release-tag
-      # switch (stow#1515): the export below verifies each previous slice
-      # under the release-tag identity, so the slices gain it first.
-      - name: Re-sign the published slices
-        if: inputs.resign
-        env:
-          GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          stow-admin index resign --rustc-version "$RUSTC_VERSION"
       - name: Migrate legacy records signatures inline
         if: inputs.migrate_records
         env:
