@@ -16,10 +16,28 @@ pub const API_BASE: &str = "https://api.cloudflare.com/client/v4";
 /// The environment variable carrying the account API token.
 pub const API_TOKEN_ENV: &str = "CLOUDFLARE_API_TOKEN";
 
+/// `STOW_CF_API_BASE` — test-only override of [`API_BASE`] for REST calls
+/// (e.g. `deploy rollback`). Production never sets it; a mock/e2e harness
+/// points it at a loopback fixture.
+pub const REST_BASE_ENV: &str = "STOW_CF_API_BASE";
+
 /// `STOW_CF_ANALYTICS_SQL_BASE` — test-only override of the REST base
 /// Analytics Engine SQL POSTs target. Production never sets it; a
 /// mock/e2e harness points it at a loopback fixture.
 pub const ANALYTICS_SQL_BASE_ENV: &str = "STOW_CF_ANALYTICS_SQL_BASE";
+
+/// REST base Cloudflare v4 calls target: [`API_BASE`], unless
+/// [`REST_BASE_ENV`] names a loopback fixture.
+///
+/// # Errors
+/// The override is set but does not parse as a URL or names a
+/// non-loopback host.
+pub fn rest_base() -> stow_types::error::Result<String> {
+    let Ok(base) = std::env::var(REST_BASE_ENV) else {
+        return Ok(API_BASE.to_owned());
+    };
+    loopback_base(REST_BASE_ENV, &base)
+}
 
 /// REST base the `analytics_engine/sql` POSTs target: [`API_BASE`],
 /// unless [`ANALYTICS_SQL_BASE_ENV`] names a loopback fixture. The
@@ -33,13 +51,17 @@ pub fn analytics_sql_base() -> stow_types::error::Result<String> {
     let Ok(base) = std::env::var(ANALYTICS_SQL_BASE_ENV) else {
         return Ok(API_BASE.to_owned());
     };
-    loopback_sql_base(&base)
+    loopback_base(ANALYTICS_SQL_BASE_ENV, &base)
 }
 
-/// The `STOW_CF_ANALYTICS_SQL_BASE` loopback pin on one candidate URL.
-fn loopback_sql_base(base: &str) -> stow_types::error::Result<String> {
-    let parsed = url::Url::parse(base)
-        .map_err(|error| stow_error!("{ANALYTICS_SQL_BASE_ENV} {base:?}: {error}"))?;
+/// Loopback pin for test-only REST base overrides carrying credentials in
+/// `Authorization`.
+///
+/// # Errors
+/// `base` does not parse as a URL or names a non-loopback host.
+pub fn loopback_base(env_name: &str, base: &str) -> stow_types::error::Result<String> {
+    let parsed =
+        url::Url::parse(base).map_err(|error| stow_error!("{env_name} {base:?}: {error}"))?;
     let loopback = match parsed.host() {
         Some(url::Host::Domain(domain)) => domain == "localhost",
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -48,7 +70,7 @@ fn loopback_sql_base(base: &str) -> stow_types::error::Result<String> {
     };
     if !loopback {
         return Err(stow_error!(
-            "{ANALYTICS_SQL_BASE_ENV} must name a loopback host, got {base:?}"
+            "{env_name} must name a loopback host, got {base:?}"
         ));
     }
     Ok(base.trim_end_matches('/').to_owned())
@@ -279,17 +301,17 @@ mod tests {
     #[test]
     fn analytics_sql_base_override_is_loopback_only() {
         assert_eq!(
-            super::loopback_sql_base("http://127.0.0.1:9000/").unwrap(),
+            super::loopback_base(super::ANALYTICS_SQL_BASE_ENV, "http://127.0.0.1:9000/").unwrap(),
             "http://127.0.0.1:9000"
         );
-        super::loopback_sql_base("http://localhost:1").unwrap();
-        super::loopback_sql_base("http://[::1]:1").unwrap();
+        super::loopback_base(super::ANALYTICS_SQL_BASE_ENV, "http://localhost:1").unwrap();
+        super::loopback_base(super::ANALYTICS_SQL_BASE_ENV, "http://[::1]:1").unwrap();
         for remote in [
             "https://api.cloudflare.com/client/v4",
             "http://10.0.0.1",
             "not a url",
         ] {
-            super::loopback_sql_base(remote).expect_err(remote);
+            super::loopback_base(super::ANALYTICS_SQL_BASE_ENV, remote).expect_err(remote);
         }
     }
 }

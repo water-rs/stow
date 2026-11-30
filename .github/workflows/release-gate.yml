@@ -237,24 +237,24 @@ jobs:
           path: ${{ runner.temp }}/stow-mock-e2e/logs
           if-no-files-found: ignore
 
-  # The traffic-cost test (stow#772): one mock stack — the edge under
-  # `wrangler dev` (workerd), the mock GHCR and the stubbed dispatch
-  # endpoint — answers whether launch user traffic fits the Cloudflare
-  # allowance without overloading the scheduler. It measures every
-  # scheduler drive's billed rows at the 100k and 1M fixtures and Worker
-  # CPU per traffic lane through the isolate's CPU profiler, then drives
-  # every lane at the launch model's peak rate for thirty minutes and
-  # measures the drives again. `scripts/traffic-cost.sh` fails on a row
-  # or CPU budget breach, a drive whose rows grow with the stored bulk,
-  # peak serialized Durable Object wall above its bound, and any overload
-  # signal or 5xx under the drive. Its reports are what the `Monthly
-  # projection` job prices the month from.
+  # The traffic-cost test (stow#772, stow#1526): independent phases run in
+  # parallel on their own mock stacks — `population` (1M rows + restart
+  # memory), `large` (480k fixture budget), `cpu` (Worker CPU per lane on
+  # the 100k fixture), and `peak` (100k fixture + 30-minute peak drive +
+  # post-load budget pass, kept together because they share fixture state).
+  # `traffic-cost-verdict` then runs `stow-admin traffic-cost verdict` over
+  # the `small`, `large` and `after` budget reports. Coverage and every
+  # budget stay identical to a serial `scripts/traffic-cost.sh` run.
   traffic-cost:
     needs: [resolve, tools]
     if: github.ref_type != 'tag'
-    name: Traffic cost
+    name: Traffic cost (${{ matrix.phase }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 110
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [population, large, cpu, peak]
     permissions:
       # The local edge authenticates its trusted endpoints against the
       # credential's own repo permissions — GITHUB_TOKEN needs push
@@ -278,7 +278,7 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install -g wrangler@4
-      - run: scripts/traffic-cost.sh
+      - run: scripts/traffic-cost.sh --phase "${{ matrix.phase }}"
         env:
           STOW_TRAFFIC_WORK_DIR: ${{ runner.temp }}/stow-traffic
           STOW_TRAFFIC_MAX_JOBS: ${{ inputs.capacity_jobs }}
@@ -286,41 +286,70 @@ jobs:
           STOW_TRAFFIC_RATE_SCALE: ${{ inputs.traffic_rate_scale }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # The reports are the run's numbers — kept on a pass too, so the
-      # budgets can be calibrated from them.
+      # budgets can be calibrated from them and `traffic-cost-verdict` can
+      # judge the growth and peak serialized DO wall bounds.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: traffic-cost-reports
+          name: traffic-cost-reports-${{ matrix.phase }}
           path: ${{ runner.temp }}/stow-traffic/reports
           if-no-files-found: ignore
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure() || cancelled()
         with:
-          name: traffic-cost-logs
+          name: traffic-cost-logs-${{ matrix.phase }}
           path: ${{ runner.temp }}/stow-traffic/logs
           if-no-files-found: ignore
 
-  # The preheat-cost test (stow#773): the same mock stack drives a real
-  # preheat wave through the scheduler — the production lanes submit the
-  # resolved popular-crate graph across every CI target, every dispatch
-  # runs the real build and publish stages with rustc answered by the
-  # mock compiler, publish rounds release the graph layer by layer, and
-  # the same lists are resubmitted the way the daily cron does.
-  # `scripts/preheat-cost.sh` fails on a per-event cost that grows from
-  # the first layer to the last, a node dispatched before its dependencies
-  # were published, a node left unpublished, a resubmit that rebuilds, and
-  # any overloaded answer. Monthly projection gates the combined cost.
-  # The production wave's size is not counted here: resolving the
-  # production lanes outran this job's timeout beside the wave's builds,
-  # so the `Production wave` job counts it.
+  # Cross-phase traffic-cost verdict (stow#1526): judges row budgets,
+  # bulk-row growth (`small` → `large`), and peak serialized DO wall
+  # (`small` and `after`) over the parallel `traffic-cost` legs' reports.
+  traffic-cost-verdict:
+    needs: [resolve, tools, traffic-cost]
+    if: github.ref_type != 'tag'
+    name: Traffic cost verdict
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/gate-tools
+        with:
+          variant: production
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: traffic-cost-reports-large
+          path: ${{ runner.temp }}/traffic-cost/large
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: traffic-cost-reports-peak
+          path: ${{ runner.temp }}/traffic-cost/peak
+      - name: Judge row budgets, bulk growth, and peak DO wall
+        run: |
+          set -euo pipefail
+          "$STOW_GATE_BIN_DIR/stow-admin" traffic-cost verdict \
+            --small "${{ runner.temp }}/traffic-cost/peak/budget-small.json" \
+            --large "${{ runner.temp }}/traffic-cost/large/budget-large.json" \
+            --after "${{ runner.temp }}/traffic-cost/peak/budget-after.json" \
+            --model launch-model.toml
+
+  # The preheat-cost test (stow#773, stow#1526): sharded across the three
+  # disjoint `RunnerFamily` target sets (`linux`, `macos`, `windows`) — each
+  # family has its own target triples and host triple, so their dependency
+  # graphs share no nodes and every `CI_TARGET_TRIPLES` entry still runs
+  # through the full wave + resubmit + report checks.
   preheat-cost:
     needs: [resolve, tools]
     if: github.ref_type != 'tag'
-    name: Preheat cost
+    name: Preheat cost (${{ matrix.family }})
     runs-on: ubuntu-26.04
-    # The full wave keeps the runner's four cores busy for 40 to 45
-    # minutes (#1344); tool compilation runs separately.
-    timeout-minutes: 60
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [linux, macos, windows]
     permissions:
       # The local edge authenticates its trusted endpoints against the
       # credential's own repo permissions — GITHUB_TOKEN needs push
@@ -344,7 +373,7 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install -g wrangler@4
-      - run: scripts/preheat-cost.sh
+      - run: scripts/preheat-cost.sh --family "${{ matrix.family }}"
         env:
           STOW_PREHEAT_COST_WORK_DIR: ${{ runner.temp }}/stow-preheat-cost
           STOW_PREHEAT_COST_MAX_JOBS: ${{ inputs.capacity_jobs }}
@@ -353,12 +382,11 @@ jobs:
           STOW_PREHEAT_COST_PROJECTS: 0
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # The report is the run's numbers — kept on a pass too, so the
-      # budgets can be calibrated from it; the monthly projection job
-      # downloads it.
+      # budgets can be calibrated from it.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: preheat-cost-report
+          name: preheat-cost-report-${{ matrix.family }}
           path: |
             ${{ runner.temp }}/stow-preheat-cost/preheat-cost-report.json
             ${{ runner.temp }}/stow-preheat-cost/cost
@@ -366,7 +394,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure() || cancelled()
         with:
-          name: preheat-cost-logs
+          name: preheat-cost-logs-${{ matrix.family }}
           path: ${{ runner.temp }}/stow-preheat-cost/logs
           if-no-files-found: ignore
 
@@ -418,6 +446,7 @@ jobs:
       - mock-e2e
       - release-flow
       - traffic-cost
+      - traffic-cost-verdict
       - preheat-cost
     if: always() && github.ref_type != 'tag'
     name: Release gate
@@ -500,6 +529,7 @@ jobs:
       - mock-e2e
       - release-flow
       - traffic-cost
+      - traffic-cost-verdict
       - preheat-cost
       - gate
     if: always() && inputs.nightly && github.ref_type != 'tag'

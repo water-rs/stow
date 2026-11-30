@@ -55,6 +55,9 @@
 # no callback ever meets a registry that is already gone.
 #
 # Tunables (env):
+#   STOW_TRAFFIC_PHASE          measurement phase to run (default "all";
+#                               one of all, population, large, cpu, peak;
+#                               also selectable via `--phase <phase>`)
 #   STOW_TRAFFIC_WORK_DIR       work dir instead of a fresh mktemp
 #   STOW_E2E_TOOLCHAIN          rustup toolchain (default: stable)
 #   STOW_E2E_READY_DEADLINE     seconds to wait for the edge (default 600)
@@ -82,6 +85,32 @@ set -euo pipefail
 set -m
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+PHASE="${STOW_TRAFFIC_PHASE:-all}"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --phase)
+            [ "$#" -ge 2 ] || { echo "[traffic] ERROR: --phase requires a value" >&2; exit 1; }
+            PHASE="$2"
+            shift 2
+            ;;
+        --phase=*)
+            PHASE="${1#--phase=}"
+            shift
+            ;;
+        *)
+            echo "[traffic] ERROR: unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+case "$PHASE" in
+    all|population|large|cpu|peak) ;;
+    *)
+        echo "[traffic] ERROR: unknown phase '$PHASE' (expected: all, population, large, cpu, peak)" >&2
+        exit 1
+        ;;
+esac
 
 EDGE_PORT="${STOW_TRAFFIC_EDGE_PORT:-8788}"
 INSPECTOR_PORT="${STOW_TRAFFIC_INSPECTOR_PORT:-9230}"
@@ -304,6 +333,7 @@ LARGE="${size_list[1]}"
 SEG_SECS=$((DURATION_SECS / SEGMENTS))
 [ "$SEG_SECS" -ge 60 ] || die "STOW_TRAFFIC_DURATION_SECS=$DURATION_SECS too small for $SEGMENTS segments"
 
+echo "[traffic] phase: $PHASE"
 echo "[traffic] work dir: $WORK_DIR"
 echo "[traffic] dispatch caps: probe=$DISPATCH_LIMIT mock=$MOCK_MAX_JOBS macos=${STOW_TRAFFIC_MAX_MACOS_JOBS:-default}"
 
@@ -490,139 +520,181 @@ budget_pass() {
         || die "memory observation $label failed — see $LOG_DIR/memory-$label.log"
 }
 
-# The large fixture first, so the CPU pass and the peak drive run on the
-# small one the last reseed leaves.
-# One million fixture rows start with 600k pending nodes, covering the
-# 572,283 pending tasks observed in incident #1233. Keep both existing
-# scale-comparison cases and their budgets unchanged.
-budget_pass "population" --queue-rows 1000000
+run_population() {
+    # One million fixture rows start with 600k pending nodes, covering the
+    # 572,283 pending tasks observed in incident #1233. Keep both existing
+    # scale-comparison cases and their budgets unchanged.
+    budget_pass "population" --queue-rows 1000000
 
-# Restart the edge over the persisted population and wake the scheduler
-# with a status read: the wake logs the graph's occupancy and the Wasm
-# linear memory. `traffic-cost restart` judges the traced JavaScript
-# heap through the population pass, its snapshot write and the wake
-# against the empty scheduler's, and the wake's linear memory against
-# the graph storage it accounts for (stow#1380).
-echo "[traffic] restart over the persisted population"
-RESTART_LOG_BYTES="$(edge_log_bytes)"
-stop_tree "$EDGE_PID"
-start_edge
-curl -sf --max-time "$READY_DEADLINE" "$SCHEDULER_URL/status" >/dev/null \
-    || die "scheduler status read after the restart failed — see $LOG_DIR/edge.log"
-fg admin --json traffic-cost restart --edge-log "$LOG_DIR/edge.log" \
-    --empty-bytes "$EMPTY_LOG_BYTES" --restart-bytes "$RESTART_LOG_BYTES" \
-    >"$REPORT_DIR/restart-memory.json" 2>"$LOG_DIR/restart-memory.log" \
-    || { cat "$LOG_DIR/restart-memory.log" >&2; \
-         die "restart memory over its bounds — see $REPORT_DIR/restart-memory.json"; }
-jq -r '"restart memory: JS heap in use peak \(.run_heap_peak_mib) MiB (empty scheduler \(.empty_heap_peak_mib) MiB, bound +\(.heap_bound_mib) MiB); wasm linear \(.wake.wasm_linear_bytes) B vs accounted \(.wake.accounted_storage_bytes) B (bound +\(.linear_bound_bytes) B)"' \
-    "$REPORT_DIR/restart-memory.json"
+    # Restart the edge over the persisted population and wake the scheduler
+    # with a status read: the wake logs the graph's occupancy and the Wasm
+    # linear memory. `traffic-cost restart` judges the traced JavaScript
+    # heap through the population pass, its snapshot write and the wake
+    # against the empty scheduler's, and the wake's linear memory against
+    # the graph storage it accounts for (stow#1380).
+    echo "[traffic] restart over the persisted population"
+    RESTART_LOG_BYTES="$(edge_log_bytes)"
+    stop_tree "$EDGE_PID"
+    start_edge
+    curl -sf --max-time "$READY_DEADLINE" "$SCHEDULER_URL/status" >/dev/null \
+        || die "scheduler status read after the restart failed — see $LOG_DIR/edge.log"
+    fg admin --json traffic-cost restart --edge-log "$LOG_DIR/edge.log" \
+        --empty-bytes "$EMPTY_LOG_BYTES" --restart-bytes "$RESTART_LOG_BYTES" \
+        >"$REPORT_DIR/restart-memory.json" 2>"$LOG_DIR/restart-memory.log" \
+        || { cat "$LOG_DIR/restart-memory.log" >&2; \
+             die "restart memory over its bounds — see $REPORT_DIR/restart-memory.json"; }
+    jq -r '"restart memory: JS heap in use peak \(.run_heap_peak_mib) MiB (empty scheduler \(.empty_heap_peak_mib) MiB, bound +\(.heap_bound_mib) MiB); wasm linear \(.wake.wasm_linear_bytes) B vs accounted \(.wake.accounted_storage_bytes) B (bound +\(.linear_bound_bytes) B)"' \
+        "$REPORT_DIR/restart-memory.json"
+}
 
-budget_pass "large" --queue-rows "$LARGE"
-budget_pass "small" --queue-rows "$SMALL"
+run_large() {
+    budget_pass "large" --queue-rows "$LARGE"
+}
 
-# The callback lane reports the fixture's in-flight tasks `completed`:
-# each in-flight row is its own one-task run, bound to a `build-crate.yml`
-# run this local CI never dispatched. In production the run's jobs page
-# and the task's records artifact exist before the `completed` delivery
-# does, and the alarm resolves the task from both — without them every
-# completion would defer against a 404 jobs page until its ceiling. So
-# the local CI records each bound run as a finished success and publishes
-# the task's records artifact under the run's per-build tag
-# `records-<rustc>-<hash>-<run id>-1`, at the task's own rustc.
-# `traffic-cost fixture-runs` owns the shape math.
-fg admin --json traffic-cost fixture-runs --queue-rows "$SMALL" \
-    >"$WORK_DIR/fixture-runs.json" 2>"$LOG_DIR/fixture-runs.log" \
-    || die "traffic-cost fixture-runs failed — see $LOG_DIR/fixture-runs.log"
-curl -sf --max-time 60 -X POST -H 'Content-Type: application/json' \
-    --data-binary @"$WORK_DIR/fixture-runs.json" \
-    "http://${LOCAL_CI_ADDR}/seeded-runs" >>"$LOG_DIR/fixture-runs.log" \
-    || die "local CI refused the fixture's runs — see $LOG_DIR/local-ci.log"
-echo "[traffic] recorded $(jq '.runs | length' "$WORK_DIR/fixture-runs.json") in-flight fixture task runs and their records artifacts"
+LANE_ARGS=()
+prepare_small_lanes() {
+    budget_pass "small" --queue-rows "$SMALL"
 
-INDEX_PUBLISH_TOKEN_FILE="$WORK_DIR/index-publish-token"
-(umask 077; "$BIN/stow-mock-registry" oidc-token --workflow index-publish.yml \
-    --lifetime-secs 7200 > "$INDEX_PUBLISH_TOKEN_FILE")
-RESOLVE_TOKEN_FILE="$WORK_DIR/resolve-token"
-(umask 077; "$BIN/stow-mock-registry" oidc-token --workflow resolve-request.yml \
-    --lifetime-secs 7200 > "$RESOLVE_TOKEN_FILE")
+    # The callback lane reports the fixture's in-flight tasks `completed`:
+    # each in-flight row is its own one-task run, bound to a `build-crate.yml`
+    # run this local CI never dispatched. In production the run's jobs page
+    # and the task's records artifact exist before the `completed` delivery
+    # does, and the alarm resolves the task from both — without them every
+    # completion would defer against a 404 jobs page until its ceiling. So
+    # the local CI records each bound run as a finished success and publishes
+    # the task's records artifact under the run's per-build tag
+    # `records-<rustc>-<hash>-<run id>-1`, at the task's own rustc.
+    # `traffic-cost fixture-runs` owns the shape math.
+    fg admin --json traffic-cost fixture-runs --queue-rows "$SMALL" \
+        >"$WORK_DIR/fixture-runs.json" 2>"$LOG_DIR/fixture-runs.log" \
+        || die "traffic-cost fixture-runs failed — see $LOG_DIR/fixture-runs.log"
+    curl -sf --max-time 60 -X POST -H 'Content-Type: application/json' \
+        --data-binary @"$WORK_DIR/fixture-runs.json" \
+        "http://${LOCAL_CI_ADDR}/seeded-runs" >>"$LOG_DIR/fixture-runs.log" \
+        || die "local CI refused the fixture's runs — see $LOG_DIR/local-ci.log"
+    echo "[traffic] recorded $(jq '.runs | length' "$WORK_DIR/fixture-runs.json") in-flight fixture task runs and their records artifacts"
 
-PREHEAT_CRON="$(bun -e 'console.log(Bun.TOML.parse(await Bun.file(process.argv[1]).text()).cloudflare.vars.STOW_PERIODIC_WORKFLOWS)' \
-    "$REPO_ROOT/edge/Skyzen.mock.toml" | jq -er '
-    to_entries | map(select(any(.value[]; . == "preheat-cron.yml")))
-    | if length == 1 then .[0].key else error("expected one preheat cron") end')"
-LANE_ARGS=(
-    --newreleases-secret "$(manifest_var Skyzen.mock.toml STOW_NEWRELEASES_WEBHOOK_SECRET)"
-    --preheat-cron "$PREHEAT_CRON"
-    --resolve-token-file "$RESOLVE_TOKEN_FILE"
-    --index-publish-token-file "$INDEX_PUBLISH_TOKEN_FILE"
-    --index-publish-rustc "$(rustc --version | awk '{print $2}')"
-    --stable-rustc "$STABLE_RUSTC"
-    --model "$REPO_ROOT/launch-model.toml"
-    --queue-rows "$SMALL"
-    --rustc "$RUSTC_VERSION"
-    --bundle-digest "$BUNDLE_DIGEST"
-    --scheduler
-    --webhook-secret "$WEBHOOK_SECRET"
-    --pow-secret "$POW_SECRET"
-)
+    INDEX_PUBLISH_TOKEN_FILE="$WORK_DIR/index-publish-token"
+    (umask 077; "$BIN/stow-mock-registry" oidc-token --workflow index-publish.yml \
+        --lifetime-secs 7200 > "$INDEX_PUBLISH_TOKEN_FILE")
+    RESOLVE_TOKEN_FILE="$WORK_DIR/resolve-token"
+    (umask 077; "$BIN/stow-mock-registry" oidc-token --workflow resolve-request.yml \
+        --lifetime-secs 7200 > "$RESOLVE_TOKEN_FILE")
 
-echo "[traffic] Worker CPU per lane"
+    PREHEAT_CRON="$(bun -e 'console.log(Bun.TOML.parse(await Bun.file(process.argv[1]).text()).cloudflare.vars.STOW_PERIODIC_WORKFLOWS)' \
+        "$REPO_ROOT/edge/Skyzen.mock.toml" | jq -er '
+        to_entries | map(select(any(.value[]; . == "preheat-cron.yml")))
+        | if length == 1 then .[0].key else error("expected one preheat cron") end')"
+    LANE_ARGS=(
+        --newreleases-secret "$(manifest_var Skyzen.mock.toml STOW_NEWRELEASES_WEBHOOK_SECRET)"
+        --preheat-cron "$PREHEAT_CRON"
+        --resolve-token-file "$RESOLVE_TOKEN_FILE"
+        --index-publish-token-file "$INDEX_PUBLISH_TOKEN_FILE"
+        --index-publish-rustc "$(rustc --version | awk '{print $2}')"
+        --stable-rustc "$STABLE_RUSTC"
+        --model "$REPO_ROOT/launch-model.toml"
+        --queue-rows "$SMALL"
+        --rustc "$RUSTC_VERSION"
+        --bundle-digest "$BUNDLE_DIGEST"
+        --scheduler
+        --webhook-secret "$WEBHOOK_SECRET"
+        --pow-secret "$POW_SECRET"
+    )
+}
+
 CPU_FAILED=0
-fg admin --json traffic-cost cpu "${LANE_ARGS[@]}" \
-    --inspector-url "$INSPECTOR_URL" \
-    >"$REPORT_DIR/worker-cpu.json" 2>"$LOG_DIR/worker-cpu.log" \
-    || {
-        cat "$LOG_DIR/worker-cpu.log" >&2
-        # A completed measurement can breach its budget without making
-        # the independent peak and post-load measurements unusable.
-        # Inspector, reference and transport errors produce no report.
-        jq -e 'any(.rows[]; .over_budget)' "$REPORT_DIR/worker-cpu.json" >/dev/null \
-            || die "Worker CPU measurement failed — see $LOG_DIR/worker-cpu.log"
-        CPU_FAILED=1
-        echo "[traffic] Worker CPU budget failed; collecting peak and post-load evidence before failing" >&2
-    }
-jq -r '"Worker CPU per event (idle window \(.idle_window_ms) ms collected \(.idle_cpu_ms) ms):",
-       "  reference workload \(.reference.cpu_ms * 100 | round / 100) ms (before \(.reference.rounds_before | map(.sampled_cpu_ms / .invocations * 100 | round / 100)), after \(.reference.rounds_after | map(.sampled_cpu_ms / .invocations * 100 | round / 100)))",
-       (.rows[] | "  \(.lane | . + " " * (20 - length)) \(.cpu_ms * 100 | round / 100) ms = \(.relative_cpu * 10000 | round / 10000) × reference (budget \(.budget_relative_cpu)) rounds \(.rounds_cpu_ms | map(. * 100 | round / 100))")' \
-    "$REPORT_DIR/worker-cpu.json"
-drain_builds "cpu"
-
-echo "[traffic] peak drive: ${DURATION_SECS}s at rate scale $RATE_SCALE in $SEGMENTS segments"
-for ((seg = 1; seg <= SEGMENTS; seg++)); do
-    seg_secs=$SEG_SECS
-    [ "$seg" -eq "$SEGMENTS" ] && seg_secs=$((DURATION_SECS - SEG_SECS * (SEGMENTS - 1)))
-    if [ "$seg" -gt 1 ]; then
-        echo "[traffic] edge tree rss before segment $seg restart: $(edge_rss_kb) KB"
-        drain_builds "before edge restart $seg"
-        stop_tree "$EDGE_PID"
-        start_edge
-    fi
-    echo "[traffic] segment $seg/$SEGMENTS: ${seg_secs}s"
-    fg admin --json traffic-cost peak "${LANE_ARGS[@]}" \
-        --duration-secs "$seg_secs" \
+run_cpu() {
+    echo "[traffic] Worker CPU per lane"
+    fg admin --json traffic-cost cpu "${LANE_ARGS[@]}" \
         --inspector-url "$INSPECTOR_URL" \
-        --cpu-out "$REPORT_DIR/peak-seg${seg}-cpu.json" \
-        --rate-scale "$RATE_SCALE" "${PEAK_RATE_ARGS[@]}" \
-        >"$REPORT_DIR/peak-seg${seg}.json" 2>"$LOG_DIR/peak-seg${seg}.log" \
-        || { cat "$LOG_DIR/peak-seg${seg}.log" >&2; \
-             die "peak drive segment $seg breached — see $REPORT_DIR/peak-seg${seg}.json"; }
-    jq -r '.lanes | to_entries[] | "  \(.key | . + " " * (20 - length)) reqs=\(.value.requests) p50=\(.value.p50_ms | round)ms p99=\(.value.p99_ms | round)ms 5xx=\(.value.server_errors) overloaded=\(.value.overloaded)"' \
-        "$REPORT_DIR/peak-seg${seg}.json"
-done
-echo "[traffic] edge tree rss after segment $SEGMENTS: $(edge_rss_kb) KB"
-drain_builds "after the peak drive"
+        >"$REPORT_DIR/worker-cpu.json" 2>"$LOG_DIR/worker-cpu.log" \
+        || {
+            cat "$LOG_DIR/worker-cpu.log" >&2
+            # A completed measurement can breach its budget without making
+            # the independent peak and post-load measurements unusable.
+            # Inspector, reference and transport errors produce no report.
+            jq -e 'any(.rows[]; .over_budget)' "$REPORT_DIR/worker-cpu.json" >/dev/null \
+                || die "Worker CPU measurement failed — see $LOG_DIR/worker-cpu.log"
+            CPU_FAILED=1
+            if [ "$PHASE" = "all" ]; then
+                echo "[traffic] Worker CPU budget failed; collecting peak and post-load evidence before failing" >&2
+            fi
+        }
+    jq -r '"Worker CPU per event (idle window \(.idle_window_ms) ms collected \(.idle_cpu_ms) ms):",
+           "  reference workload \(.reference.cpu_ms * 100 | round / 100) ms (before \(.reference.rounds_before | map(.sampled_cpu_ms / .invocations * 100 | round / 100)), after \(.reference.rounds_after | map(.sampled_cpu_ms / .invocations * 100 | round / 100)))",
+           (.rows[] | "  \(.lane | . + " " * (20 - length)) \(.cpu_ms * 100 | round / 100) ms = \(.relative_cpu * 10000 | round / 10000) × reference (budget \(.budget_relative_cpu)) rounds \(.rounds_cpu_ms | map(. * 100 | round / 100))")' \
+        "$REPORT_DIR/worker-cpu.json"
+    drain_builds "cpu"
+    if [ "$PHASE" != "all" ] && [ "$CPU_FAILED" -ne 0 ]; then
+        die "Worker CPU budget failed — see $REPORT_DIR/worker-cpu.json"
+    fi
+}
 
-# The loaded fixture, measured again — no reseed.
-budget_pass "after" --queue-rows "$SMALL"
+run_peak() {
+    echo "[traffic] peak drive: ${DURATION_SECS}s at rate scale $RATE_SCALE in $SEGMENTS segments"
+    for ((seg = 1; seg <= SEGMENTS; seg++)); do
+        seg_secs=$SEG_SECS
+        [ "$seg" -eq "$SEGMENTS" ] && seg_secs=$((DURATION_SECS - SEG_SECS * (SEGMENTS - 1)))
+        if [ "$seg" -gt 1 ]; then
+            echo "[traffic] edge tree rss before segment $seg restart: $(edge_rss_kb) KB"
+            drain_builds "before edge restart $seg"
+            stop_tree "$EDGE_PID"
+            start_edge
+        fi
+        echo "[traffic] segment $seg/$SEGMENTS: ${seg_secs}s"
+        fg admin --json traffic-cost peak "${LANE_ARGS[@]}" \
+            --duration-secs "$seg_secs" \
+            --inspector-url "$INSPECTOR_URL" \
+            --cpu-out "$REPORT_DIR/peak-seg${seg}-cpu.json" \
+            --rate-scale "$RATE_SCALE" "${PEAK_RATE_ARGS[@]}" \
+            >"$REPORT_DIR/peak-seg${seg}.json" 2>"$LOG_DIR/peak-seg${seg}.log" \
+            || { cat "$LOG_DIR/peak-seg${seg}.log" >&2; \
+                 die "peak drive segment $seg breached — see $REPORT_DIR/peak-seg${seg}.json"; }
+        jq -r '.lanes | to_entries[] | "  \(.key | . + " " * (20 - length)) reqs=\(.value.requests) p50=\(.value.p50_ms | round)ms p99=\(.value.p99_ms | round)ms 5xx=\(.value.server_errors) overloaded=\(.value.overloaded)"' \
+            "$REPORT_DIR/peak-seg${seg}.json"
+    done
+    echo "[traffic] edge tree rss after segment $SEGMENTS: $(edge_rss_kb) KB"
+    drain_builds "after the peak drive"
 
-fg admin traffic-cost verdict \
-    --small "$REPORT_DIR/budget-small.json" \
-    --large "$REPORT_DIR/budget-large.json" \
-    --after "$REPORT_DIR/budget-after.json" \
-    --model "$REPO_ROOT/launch-model.toml" \
-    || die "traffic cost over its bounds — see the verdict above"
+    # The loaded fixture, measured again — no reseed.
+    budget_pass "after" --queue-rows "$SMALL"
+}
 
-[ "$CPU_FAILED" -eq 0 ] \
-    || die "Worker CPU budget failed — see $REPORT_DIR/worker-cpu.json; peak and post-load reports collected"
-
-echo "[traffic] OK — within every budget and bound; reports for the projection: $REPORT_DIR"
+case "$PHASE" in
+    all)
+        # The large fixtures first, so the CPU pass and the peak drive run on
+        # the small one the last reseed leaves.
+        run_population
+        run_large
+        prepare_small_lanes
+        run_cpu
+        run_peak
+        fg admin traffic-cost verdict \
+            --small "$REPORT_DIR/budget-small.json" \
+            --large "$REPORT_DIR/budget-large.json" \
+            --after "$REPORT_DIR/budget-after.json" \
+            --model "$REPO_ROOT/launch-model.toml" \
+            || die "traffic cost over its bounds — see the verdict above"
+        [ "$CPU_FAILED" -eq 0 ] \
+            || die "Worker CPU budget failed — see $REPORT_DIR/worker-cpu.json; peak and post-load reports collected"
+        echo "[traffic] OK — within every budget and bound; reports for the projection: $REPORT_DIR"
+        ;;
+    population)
+        run_population
+        echo "[traffic] OK (phase=population) — reports: $REPORT_DIR"
+        ;;
+    large)
+        run_large
+        echo "[traffic] OK (phase=large) — reports: $REPORT_DIR"
+        ;;
+    cpu)
+        prepare_small_lanes
+        run_cpu
+        echo "[traffic] OK (phase=cpu) — reports: $REPORT_DIR"
+        ;;
+    peak)
+        prepare_small_lanes
+        run_peak
+        echo "[traffic] OK (phase=peak) — reports: $REPORT_DIR"
+        ;;
+esac

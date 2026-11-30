@@ -2436,3 +2436,176 @@ fn followup_ignores_non_repack_titles() {
         assert!(scn.calls_of("gh").is_empty(), "{title}: {:?}", scn.calls());
     }
 }
+
+// ===========================================================================
+// rollback.yml (stow#1532)
+// ===========================================================================
+
+fn rollback_wf() -> serde_yml::Value {
+    load_workflow("rollback.yml")
+}
+
+fn rollback_runner<'a>(scn: &'a Scenario, inputs: &[(&str, Val)]) -> support::Runner<'a> {
+    let mut ctx = actions_ctx();
+    for (key, value) in [
+        ("github.actor", "octo-operator"),
+        ("secrets.GITHUB_TOKEN", "test-github-token"),
+        ("secrets.CLOUDFLARE_API_TOKEN", "test-cloudflare-token"),
+        ("secrets.CLOUDFLARE_ACCOUNT_ID", "test-cf-account"),
+    ] {
+        set_path(&mut ctx, key, Val::Str(value.to_owned()));
+    }
+    let mut ctx = with_inputs(ctx, inputs);
+    let wf = rollback_wf();
+    apply_dispatch_defaults(&mut ctx, &wf);
+    run_job(scn, &wf, "rollback", ctx, base_env(&[]))
+}
+
+#[test]
+fn rollback_both_halves_and_secret_scoping() {
+    let scn = Scenario::new();
+    let runner = rollback_runner(
+        &scn,
+        &[
+            ("target_tag", Val::Str("v0.21.6".to_owned())),
+            ("reason", Val::Str("bad index parser".to_owned())),
+        ],
+    );
+    assert_eq!(runner.status(), Status::Ok, "{:?}", runner.outcomes);
+    let calls = scn.calls_of("stow-admin");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+
+    assert_eq!(
+        calls[0].argv,
+        [
+            "deploy",
+            "rollback",
+            "--edge",
+            "--target-tag",
+            "v0.21.6",
+            "--script",
+            "stow-edge",
+            "--reason",
+            "bad index parser (by octo-operator)",
+            "--yes",
+        ]
+    );
+    assert_eq!(
+        calls[0].env.get("CLOUDFLARE_API_TOKEN").map(String::as_str),
+        Some("<set>")
+    );
+    assert_eq!(
+        calls[0].env.get("GH_TOKEN").map(String::as_str),
+        Some("<empty>")
+    );
+
+    assert_eq!(
+        calls[1].argv,
+        [
+            "deploy",
+            "rollback",
+            "--cli",
+            "--target-tag",
+            "v0.21.6",
+            "--repo",
+            "water-rs/stow",
+            "--yes",
+        ]
+    );
+    assert_eq!(
+        calls[1].env.get("GH_TOKEN").map(String::as_str),
+        Some("<set>")
+    );
+    assert_eq!(
+        calls[1].env.get("CLOUDFLARE_API_TOKEN").map(String::as_str),
+        Some("<empty>")
+    );
+}
+
+#[test]
+fn rollback_each_half_independently_and_dry_run() {
+    // Edge-only with explicit version override.
+    let scn = Scenario::new();
+    let runner = rollback_runner(
+        &scn,
+        &[
+            ("target_tag", Val::Str("v0.21.6".to_owned())),
+            ("rollback_edge", Val::Bool(true)),
+            ("rollback_cli", Val::Bool(false)),
+            ("edge_version_id", Val::Str("ver-216".to_owned())),
+        ],
+    );
+    assert_eq!(runner.status(), Status::Ok, "{:?}", runner.outcomes);
+    assert_eq!(
+        runner.outcome_of("Roll back CLI GitHub Release"),
+        &Outcome::Skipped
+    );
+    let calls = scn.calls_of("stow-admin");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].argv.iter().any(|a| a == "--edge"));
+    assert_eq!(
+        flag_value(&calls[0].argv, "--edge-version-id").as_deref(),
+        Some("ver-216")
+    );
+    assert!(calls[0].argv.iter().any(|a| a == "--yes"));
+
+    // CLI-only with explicit bad_tag and dry_run=true.
+    let scn = Scenario::new();
+    let runner = rollback_runner(
+        &scn,
+        &[
+            ("target_tag", Val::Str("v0.21.6".to_owned())),
+            ("bad_tag", Val::Str("v0.21.7".to_owned())),
+            ("rollback_edge", Val::Bool(false)),
+            ("rollback_cli", Val::Bool(true)),
+            ("dry_run", Val::Bool(true)),
+        ],
+    );
+    assert_eq!(runner.status(), Status::Ok, "{:?}", runner.outcomes);
+    assert_eq!(
+        runner.outcome_of("Roll back edge Worker"),
+        &Outcome::Skipped
+    );
+    let calls = scn.calls_of("stow-admin");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].argv.iter().any(|a| a == "--cli"));
+    assert_eq!(
+        flag_value(&calls[0].argv, "--bad-tag").as_deref(),
+        Some("v0.21.7")
+    );
+    assert!(!calls[0].argv.iter().any(|a| a == "--yes"));
+}
+
+#[test]
+fn rollback_refuses_invalid_inputs_before_secrets() {
+    for inputs in [
+        vec![("target_tag", Val::Str("main".to_owned()))],
+        vec![
+            ("target_tag", Val::Str("v0.21.6".to_owned())),
+            ("rollback_edge", Val::Bool(false)),
+            ("rollback_cli", Val::Bool(false)),
+        ],
+        vec![
+            ("target_tag", Val::Str("v0.21.6".to_owned())),
+            ("bad_tag", Val::Str("v0.21.6".to_owned())),
+        ],
+        vec![
+            ("target_tag", Val::Str("v0.21.6".to_owned())),
+            ("rollback_cli", Val::Bool(false)),
+            ("bad_tag", Val::Str("v0.21.7".to_owned())),
+        ],
+        vec![
+            ("target_tag", Val::Str("v0.21.6".to_owned())),
+            ("rollback_edge", Val::Bool(false)),
+            ("edge_version_id", Val::Str("ver-216".to_owned())),
+        ],
+    ] {
+        let scn = Scenario::new();
+        let runner = rollback_runner(&scn, &inputs);
+        assert_eq!(runner.status(), Status::Failed, "{inputs:?}");
+        assert!(
+            scn.calls_of("stow-admin").is_empty(),
+            "{inputs:?} reached stow-admin"
+        );
+    }
+}
