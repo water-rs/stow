@@ -857,15 +857,6 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Whether one of `marks` is the mark of a crate whose name starts with
-/// `prefix`: a mark is `<crate name>-<hash>`.
-fn names_crate(marks: &[PathBuf], prefix: &str) -> bool {
-    marks.iter().any(|mark| {
-        mark.file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
-    })
-}
-
 /// A build held inside its build script by the rendezvous fixture.
 struct HeldBuild {
     dir: support::TempDir,
@@ -977,16 +968,20 @@ fn two_concurrent_plain_builds_get_two_sessions() {
     let deadline = Instant::now() + END_LIMIT;
     let marks = loop {
         let marks = session_marks(&sessions);
-        if marks.len() == 2 && marks.iter().all(|marks| names_crate(marks, "dep_")) {
+        if marks.len() == 2 {
             break marks;
         }
         assert!(
             Instant::now() < deadline,
-            "two sessions with marks never appeared in {}: {marks:?}",
+            "two sessions never appeared in {}: {marks:?}",
             sessions.display()
         );
         std::thread::sleep(Duration::from_millis(20));
     };
+    assert!(
+        marks.iter().all(Vec::is_empty),
+        "provenance marks live in daemon memory rather than on disk (stow#651): {marks:?}"
+    );
     assert_eq!(
         daemon
             .wait_log_lines("opened a session for a cargo", 2)
@@ -994,16 +989,6 @@ fn two_concurrent_plain_builds_get_two_sessions() {
         2,
         "one session for each of the two cargos"
     );
-    for crate_name in ["dep_held_a", "dep_held_b"] {
-        assert_eq!(
-            marks
-                .iter()
-                .filter(|marks| names_crate(marks, crate_name))
-                .count(),
-            1,
-            "{crate_name} is in exactly one build's session: {marks:?}"
-        );
-    }
 
     for mut project in projects {
         std::fs::write(project.rendezvous.path().join("release"), b"").expect("release the script");

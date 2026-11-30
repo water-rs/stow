@@ -1378,8 +1378,8 @@ fn record_wrapper_log(record: &super::events::LogRecord) {
         return;
     }
     match record.level {
-        LogLevel::Error => eprintln!("ERROR {}: {}", record.target, record.text),
-        LogLevel::Warn => eprintln!("WARN {}: {}", record.target, record.text),
+        LogLevel::Error => eprintln!("ERROR {} daemon_target={}", record.text, record.target),
+        LogLevel::Warn => eprintln!("WARN {} daemon_target={}", record.text, record.target),
         LogLevel::Info | LogLevel::Debug | LogLevel::Trace => {}
     }
 }
