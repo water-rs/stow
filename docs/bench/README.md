@@ -6,34 +6,29 @@ the bench serves bundle bytes from the mock registry, so `stow-mock-registry` is
 the only service the lane needs.
 
 ```
-cargo build --release -p stow-cli -p stow-build -p stow-mock-registry
+cargo build --release -p stow-cli --features mock-verify -p stow-build --features mock-verify -p stow-mock-registry -p stow-admin
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out keys/mock.key
-./pipeline.sh                      # clone -> capture -> populate -> index -> benchmark -> purge
-python3 report.py                  # render results.jsonl as a table
+openssl pkey -in keys/mock.key -pubout -out keys/mock.pub
 ```
 
-`pipeline.sh` processes one project at a time and purges its registry and
-artifact cache afterwards, so peak disk stays flat regardless of list length.
+`docs/bench/projects.txt` (`name|version|git url|tag`) lists the 13 audited
+projects. Each project's full dependency graph is resolved into topological
+waves (`stow-admin --json submit --preserve-lockfile`), compiled wave by wave
+with `stow-build build`, materialized into a local `stow-mock-registry`
+(`populate`), and folded into a signed `index.<target>.<rustc>` slice
+(`index-from-records`). `stow-mock-registry serve` then answers the CLI's OCI
+index and bundle pulls over loopback HTTP with no edge running.
 
-- `capture.sh` runs the trusted CI builder against an existing checkout with
-  `preserve_lockfile: true` and `features_json: ["default"]`, so the captured
-  artifacts match what the user's own `cargo build` produces.
-- `prepare.sh` materializes the captured artifacts into the mock registry
-  (`populate`) and emits `records.json`.
-- `index-from-records` signs those records into the
-  `index.<target>.<rustc>` slice inside the registry root — the bench
-  counterpart of `stow-admin index export` + `index publish`, which need a
-  live edge catalog the lane does not run.
-- `stow-mock-registry serve` exposes the root over GHCR's anonymous token
-  exchange; `run_bench.sh` points `STOW_REGISTRY_BASE_URL` at it and runs
-  `stow index refresh` before measuring.
-- `run_bench.sh` measures `cargo build`, `stow build`, `stow build
-  --no-stow-resolver`, and the deps-prebuilt floor, each from a clean target
-  directory.
-- `projects.txt` is `name|version|git url|tag`.
+When measuring warm runs on a clean build directory, remove **both** `target/`
+and `$STOW_CACHE_DIR/build-dir/` (since `stow setup` places managed build
+intermediates under `$STOW_CACHE_DIR/build-dir/`). Measure `cargo build`,
+deps-prebuilt `floor`, cold remote pull (fresh `$STOW_CACHE_DIR` + `stow index
+refresh`), and warm artifact cache across multiple rounds with
+`CARGO_INCREMENTAL=0`, `STOW_NO_ANALYTICS=1`, and default build isolation
+(`protect` on Linux/macOS).
 
 Gotcha when comparing by hand: `stow build` has the wrapper append a
 `--remap-path-prefix` to every rustc unit's argv — the build's session
 adds it, not `RUSTFLAGS`, where cargo's precedence rules would discard a user's `.cargo/config.toml` rustflags — so a plain
 `cargo build` in the same `target/` recompiles everything.
-`run_bench.sh` keeps them in separate target directories.
+Keep plain `cargo` and `stow` target directories separate.

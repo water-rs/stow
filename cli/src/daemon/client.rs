@@ -25,7 +25,8 @@ use super::{RunDir, Settings};
 use crate::daemon::session::handler::CONNECTION_DRAIN_BUDGET;
 use crate::daemon::session::os_bytes;
 use crate::daemon::wrapper::{
-    Answer, ArtifactNotifications, BuildEnvironment, CcCompiled, CcLookup, Compiled, Plan,
+    Answer, ArtifactNotifications, BuildEnvironment, CcCompiled, CcPlanRequest,
+    CcPreprocessedRequest, Compiled, Plan,
 };
 
 /// The variable a build's driver exports so its wrappers find the build's
@@ -475,6 +476,28 @@ pub enum CcDecision {
     Bypass(String),
 }
 
+/// What the daemon decided for an unpreprocessed C/C++ invocation.
+#[derive(Debug)]
+pub enum CcPlanDecision {
+    /// Direct-mode hit: write any depfile, clone `object` to `output_path`,
+    /// and exit 0 without spawning the compiler.
+    DirectHit {
+        object: PathBuf,
+        output_path: PathBuf,
+        depfile: Option<(PathBuf, Vec<u8>)>,
+    },
+    /// Run `cc -E` (and `cc --version` only when `compiler_fingerprint` is
+    /// `None`), then send [`WrapperConnection::cc_preprocessed`].
+    Preprocess {
+        compiler_fingerprint: Option<Vec<u8>>,
+    },
+    /// Not cacheable or CC cache disabled: run the real compiler directly.
+    Passthrough,
+    /// The daemon could not consult the cache (the message says why): run
+    /// the compiler and report nothing.
+    Bypass(String),
+}
+
 /// What the daemon decided for a rustc invocation.
 #[derive(Debug)]
 pub enum Decision {
@@ -861,39 +884,76 @@ impl WrapperConnection {
         })))
     }
 
-    /// Whether the build's C/C++ object cache is on.
+    /// Ask the daemon to plan a C/C++ compile via its cached compiler
+    /// fingerprint and direct-mode header manifests before the wrapper spawns
+    /// `--version` or `-E`.
     ///
     /// # Errors
     ///
-    /// Transport failures and an answer that is not a policy.
-    pub fn cc_enabled(&mut self) -> std::result::Result<bool, String> {
+    /// Transport failures and unexpected response variants.
+    pub fn cc_plan(
+        &mut self,
+        request: CcPlanRequest,
+    ) -> std::result::Result<CcPlanDecision, String> {
         match self
-            .exchange(&WrapperRequest::CcPolicy)?
+            .exchange(&WrapperRequest::CcPlan(request))?
             .ok_or_else(no_answer)?
         {
-            Answer::CcPolicy { enabled } => Ok(enabled),
-            Answer::Failed { message } => Err(message),
+            Answer::CcDirectHit {
+                object,
+                output_path,
+                depfile,
+            } => {
+                let object = os_bytes::decode(&object)
+                    .map(PathBuf::from)
+                    .map_err(|error| {
+                        format!("the daemon named an undecodable object path: {error}")
+                    })?;
+                let output_path =
+                    os_bytes::decode(&output_path)
+                        .map(PathBuf::from)
+                        .map_err(|error| {
+                            format!("the daemon named an undecodable output path: {error}")
+                        })?;
+                let depfile = depfile
+                    .map(|write| {
+                        let path = write.path().map_err(|error| {
+                            format!("the daemon named an undecodable depfile path: {error}")
+                        })?;
+                        Ok::<_, String>((path, write.contents))
+                    })
+                    .transpose()?;
+                Ok(CcPlanDecision::DirectHit {
+                    object,
+                    output_path,
+                    depfile,
+                })
+            }
+            Answer::CcPreprocess {
+                compiler_fingerprint,
+            } => Ok(CcPlanDecision::Preprocess {
+                compiler_fingerprint,
+            }),
+            Answer::CcPassthrough => Ok(CcPlanDecision::Passthrough),
+            Answer::Failed { message } => Ok(CcPlanDecision::Bypass(message)),
             other => Err(format!(
-                "the daemon answered a C/C++ policy request with {other:?}"
+                "the daemon answered a C/C++ plan with {other:?}, which is not a C/C++ plan decision"
             )),
         }
     }
 
-    /// Ask whether the object cache holds the object a keyed C/C++
-    /// invocation would produce. A hit's records are written after the
-    /// answer, so the wrapper clones the object without waiting for them.
+    /// Report preprocessed C/C++ cache-key and direct-mode header metadata
+    /// after [`CcPlanDecision::Preprocess`].
     ///
     /// # Errors
     ///
-    /// Transport failures and an answer that is not a cache decision. A
-    /// daemon that cannot look the key up is [`CcDecision::Bypass`]: the
-    /// cache failing is not the build failing.
-    pub fn cc_lookup(&mut self, cache_key: &str) -> std::result::Result<CcDecision, String> {
-        let lookup = CcLookup {
-            cache_key: cache_key.to_owned(),
-        };
+    /// Transport failures and unexpected response variants.
+    pub fn cc_preprocessed(
+        &mut self,
+        request: CcPreprocessedRequest,
+    ) -> std::result::Result<CcDecision, String> {
         match self
-            .exchange(&WrapperRequest::CcLookup(lookup))?
+            .exchange(&WrapperRequest::CcPreprocessed(request))?
             .ok_or_else(no_answer)?
         {
             Answer::CcHit { object } => os_bytes::decode(&object)
@@ -902,7 +962,7 @@ impl WrapperConnection {
             Answer::CcMiss => Ok(CcDecision::Miss),
             Answer::Failed { message } => Ok(CcDecision::Bypass(message)),
             other => Err(format!(
-                "the daemon answered a C/C++ lookup with {other:?}, which is not a cache decision"
+                "the daemon answered a preprocessed C/C++ lookup with {other:?}, which is not a cache decision"
             )),
         }
     }

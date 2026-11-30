@@ -3363,59 +3363,53 @@ fn run_cc_wrapper(
     run_cc_session(&link, &compiler, &command.wrapped_args)
 }
 
-/// Ask the session about the object, then do what it says. The only work
-/// here is the compiler's: the key, the clone of a hit onto the output and
-/// the compile itself. The cache lookup, the store, the LRU stamp and the
-/// statistics are the daemon's, against its own state database — this
-/// process never opens one.
-fn run_cc_session(
-    link: &daemon::client::SessionLink,
+fn run_cc_preprocessed_step(
+    connection: &mut daemon::client::WrapperConnection,
     compiler: &cc::ResolvedCompiler,
     compiler_args: &[OsString],
+    cwd: &Path,
+    out_dir: Option<&std::ffi::OsStr>,
+    compiler_fingerprint: Option<Vec<u8>>,
 ) -> stow_types::error::Result<std::process::ExitStatus> {
-    let mut connection = daemon::client::WrapperConnection::open(link)
-        .map_err(|error| stow_types::stow_error!("{error}"))?;
-    // Whether the C/C++ layer is on is the session's answer, asked before
-    // the compiler is spent on a key nothing would use.
-    if !connection
-        .cc_enabled()
-        .map_err(|error| stow_types::stow_error!("{error}"))?
-    {
-        connection
-            .close()
-            .map_err(|error| stow_types::stow_error!("{error}"))?;
-        return run_passthrough_status(&compiler.program, &compiler.env, compiler_args);
-    }
-    let (cache_key, output_path) =
-        match futures_lite::future::block_on(cc::plan_compile(compiler, compiler_args)) {
-            Ok(cc::CcPlan::Keyed {
-                cache_key,
-                output_path,
-            }) => (cache_key, output_path),
-            Ok(cc::CcPlan::Passthrough) => {
-                return run_passthrough_status(&compiler.program, &compiler.env, compiler_args);
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "stow C/C++ cache failed, bypassing cache");
-                return run_passthrough_status(&compiler.program, &compiler.env, compiler_args);
-            }
-        };
+    let prepared = match futures_lite::future::block_on(cc::preprocess_for_daemon(
+        compiler,
+        compiler_args,
+        cwd,
+        out_dir,
+        compiler_fingerprint,
+    )) {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => {
+            return run_passthrough_status(&compiler.program, &compiler.env, compiler_args);
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "stow C/C++ cache failed, bypassing cache");
+            return run_passthrough_status(&compiler.program, &compiler.env, compiler_args);
+        }
+    };
+    let cache_key = prepared.cache_key;
+    let output_path = prepared.output_path;
+    let prep_request = daemon::wrapper::CcPreprocessedRequest {
+        cache_key: cache_key.clone(),
+        learned_fingerprint: prepared.learned_fingerprint,
+        direct: prepared.direct,
+    };
     let decision = connection
-        .cc_lookup(&cache_key)
+        .cc_preprocessed(prep_request)
         .map_err(|error| stow_types::stow_error!("{error}"))?;
-    let status = match decision {
+    match decision {
         daemon::client::CcDecision::Hit(object) => {
             match futures_lite::future::block_on(cc::serve_cached_object(&object, &output_path)) {
-                Ok(()) => std::process::ExitStatus::default(),
+                Ok(()) => Ok(std::process::ExitStatus::default()),
                 Err(error) => {
                     tracing::warn!(error = %error, "stow C/C++ cache failed, bypassing cache");
-                    run_passthrough_status(&compiler.program, &compiler.env, compiler_args)?
+                    run_passthrough_status(&compiler.program, &compiler.env, compiler_args)
                 }
             }
         }
         daemon::client::CcDecision::Bypass(reason) => {
             tracing::warn!(%reason, "stow C/C++ cache failed, bypassing cache");
-            run_passthrough_status(&compiler.program, &compiler.env, compiler_args)?
+            run_passthrough_status(&compiler.program, &compiler.env, compiler_args)
         }
         daemon::client::CcDecision::Miss => {
             let status = run_passthrough_status(&compiler.program, &compiler.env, compiler_args)?;
@@ -3429,8 +3423,80 @@ fn run_cc_session(
             {
                 tracing::warn!(%reason, "the build's session did not take the C/C++ object");
             }
-            status
+            Ok(status)
         }
+    }
+}
+
+/// Ask the session about the object, then do what it says. On a warm direct
+/// hit the daemon reuses its cached compiler fingerprint and verifies the
+/// source and included headers against its manifest, so this process spawns
+/// neither `cc --version` nor `cc -E`. Only on a miss does the wrapper run
+/// the preprocessor (skipping `--version` whenever the daemon already cached
+/// it) and, if the object itself is absent, the real compiler.
+fn run_cc_session(
+    link: &daemon::client::SessionLink,
+    compiler: &cc::ResolvedCompiler,
+    compiler_args: &[OsString],
+) -> stow_types::error::Result<std::process::ExitStatus> {
+    let mut connection = daemon::client::WrapperConnection::open(link)
+        .map_err(|error| stow_types::stow_error!("{error}"))?;
+
+    let cwd = std::env::current_dir().wrap_err("read the compiler working directory")?;
+    let out_dir = std::env::var_os("OUT_DIR");
+    let path_env = std::env::var_os("PATH");
+    let ambient_env = cc::collect_compiler_ambient_env();
+    let plan_request = daemon::wrapper::CcPlanRequest::new(
+        &compiler.program,
+        &compiler.env,
+        &ambient_env,
+        path_env.as_deref(),
+        compiler_args,
+        &cwd,
+        out_dir.as_deref(),
+    );
+
+    let plan_decision = connection
+        .cc_plan(plan_request)
+        .map_err(|error| stow_types::stow_error!("{error}"))?;
+
+    let status = match plan_decision {
+        daemon::client::CcPlanDecision::Passthrough => {
+            run_passthrough_status(&compiler.program, &compiler.env, compiler_args)?
+        }
+        daemon::client::CcPlanDecision::Bypass(reason) => {
+            tracing::warn!(%reason, "stow C/C++ cache failed, bypassing cache");
+            run_passthrough_status(&compiler.program, &compiler.env, compiler_args)?
+        }
+        daemon::client::CcPlanDecision::DirectHit {
+            object,
+            output_path,
+            depfile,
+        } => {
+            let served = futures_lite::future::block_on(async {
+                if let Some((dep_path, dep_bytes)) = depfile {
+                    cc::write_depfile(&dep_path, &dep_bytes).await?;
+                }
+                cc::serve_cached_object(&object, &output_path).await
+            });
+            match served {
+                Ok(()) => std::process::ExitStatus::default(),
+                Err(error) => {
+                    tracing::warn!(error = %error, "stow C/C++ direct cache failed, bypassing cache");
+                    run_passthrough_status(&compiler.program, &compiler.env, compiler_args)?
+                }
+            }
+        }
+        daemon::client::CcPlanDecision::Preprocess {
+            compiler_fingerprint,
+        } => run_cc_preprocessed_step(
+            &mut connection,
+            compiler,
+            compiler_args,
+            &cwd,
+            out_dir.as_deref(),
+            compiler_fingerprint,
+        )?,
     };
     connection
         .close()

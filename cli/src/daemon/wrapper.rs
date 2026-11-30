@@ -35,6 +35,15 @@ pub enum Request {
     /// wrapper spends the compiler on a cache key. Answered with
     /// [`Answer::CcPolicy`].
     CcPolicy,
+    /// One C/C++ compile invocation the wrapper asks the daemon to decide via
+    /// cached compiler fingerprint and direct-mode header manifests. Answered
+    /// with [`Answer::CcDirectHit`], [`Answer::CcPreprocess`], or
+    /// [`Answer::CcPassthrough`].
+    CcPlan(CcPlanRequest),
+    /// The result of preprocessing a C/C++ compile after
+    /// [`Answer::CcPreprocess`]. Answered with [`Answer::CcHit`] or
+    /// [`Answer::CcMiss`].
+    CcPreprocessed(CcPreprocessedRequest),
     /// The environment the wrapper runs in, sent once because the daemon
     /// asked for it with [`Answer::Describe`]. The daemon opens the build's
     /// session from it and then answers the request it was holding.
@@ -269,6 +278,220 @@ impl CcCompiled {
     }
 }
 
+/// One C/C++ compile invocation the wrapper sends to the daemon before running
+/// `--version` or `-E`.
+///
+/// The daemon answers with a direct hit, a preprocess instruction (carrying a
+/// cached compiler fingerprint when available), or a passthrough decision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CcPlanRequest {
+    /// The resolved compiler executable (`ResolvedCompiler::program`), OS-encoded.
+    pub compiler: Vec<u8>,
+    /// Explicit toolchain environment (`ResolvedCompiler::env`), OS-encoded.
+    pub compiler_env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Sorted compiler-affecting ambient environment variables present in the
+    /// wrapper (`SDKROOT`, `DEVELOPER_DIR`, `CPATH`, ...), OS-encoded.
+    pub env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The wrapper's `PATH`, OS-encoded, used to resolve bare compiler names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_env: Option<Vec<u8>>,
+    /// Raw compiler arguments as the wrapper received them, OS-encoded.
+    pub args: Vec<Vec<u8>>,
+    /// The wrapper's working directory, OS-encoded.
+    pub cwd: Vec<u8>,
+    /// The wrapper's `OUT_DIR`, if set, OS-encoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_dir: Option<Vec<u8>>,
+}
+
+impl CcPlanRequest {
+    /// Encode a C/C++ plan request from OS values.
+    #[must_use]
+    pub fn new(
+        compiler: &std::ffi::OsStr,
+        compiler_env: &[(OsString, OsString)],
+        env: &[(OsString, OsString)],
+        path_env: Option<&std::ffi::OsStr>,
+        args: &[OsString],
+        cwd: &std::path::Path,
+        out_dir: Option<&std::ffi::OsStr>,
+    ) -> Self {
+        Self {
+            compiler: os_bytes::encode(compiler),
+            compiler_env: compiler_env
+                .iter()
+                .map(|(k, v)| (os_bytes::encode(k), os_bytes::encode(v)))
+                .collect(),
+            env: env
+                .iter()
+                .map(|(k, v)| (os_bytes::encode(k), os_bytes::encode(v)))
+                .collect(),
+            path_env: path_env.map(os_bytes::encode),
+            args: args.iter().map(|arg| os_bytes::encode(arg)).collect(),
+            cwd: os_bytes::encode(cwd.as_os_str()),
+            out_dir: out_dir.map(os_bytes::encode),
+        }
+    }
+
+    /// Decode the compiler program.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn compiler(&self) -> Result<OsString, String> {
+        os_bytes::decode(&self.compiler)
+    }
+
+    /// Decode the explicit toolchain environment.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn compiler_env(&self) -> Result<Vec<(OsString, OsString)>, String> {
+        self.compiler_env
+            .iter()
+            .map(|(k, v)| Ok((os_bytes::decode(k)?, os_bytes::decode(v)?)))
+            .collect()
+    }
+
+    /// Decode the compiler-affecting ambient environment.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn env(&self) -> Result<Vec<(OsString, OsString)>, String> {
+        self.env
+            .iter()
+            .map(|(k, v)| Ok((os_bytes::decode(k)?, os_bytes::decode(v)?)))
+            .collect()
+    }
+
+    /// Decode the wrapper's `PATH`.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn path_env(&self) -> Result<Option<OsString>, String> {
+        self.path_env.as_deref().map(os_bytes::decode).transpose()
+    }
+
+    /// Decode the raw compiler arguments.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn args(&self) -> Result<Vec<OsString>, String> {
+        self.args.iter().map(|arg| os_bytes::decode(arg)).collect()
+    }
+
+    /// Decode the wrapper's working directory.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn cwd(&self) -> Result<std::path::PathBuf, String> {
+        os_bytes::decode(&self.cwd).map(std::path::PathBuf::from)
+    }
+
+    /// Decode the wrapper's `OUT_DIR`.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn out_dir(&self) -> Result<Option<OsString>, String> {
+        self.out_dir.as_deref().map(os_bytes::decode).transpose()
+    }
+}
+
+/// A depfile the wrapper must materialize alongside a direct-mode hit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CcDepfileWrite {
+    /// Target depfile path as resolved from the invocation, OS-encoded.
+    pub path: Vec<u8>,
+    /// Exact depfile bytes previously emitted by `cc -E -MD/-MMD`.
+    pub contents: Vec<u8>,
+}
+
+impl CcDepfileWrite {
+    /// Encode a depfile write payload.
+    #[must_use]
+    pub fn new(path: &std::path::Path, contents: Vec<u8>) -> Self {
+        Self {
+            path: os_bytes::encode(path.as_os_str()),
+            contents,
+        }
+    }
+
+    /// Decode the depfile path.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn path(&self) -> Result<std::path::PathBuf, String> {
+        os_bytes::decode(&self.path).map(std::path::PathBuf::from)
+    }
+}
+
+/// Direct-mode metadata extracted from `cc -E` output so the daemon can
+/// persist a direct manifest alongside the cached object.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CcDirectPreprocessData {
+    /// Included header paths extracted from `# <line> "<path>"` markers, OS-encoded.
+    pub included_paths: Vec<Vec<u8>>,
+    /// Whether any non-marker line of the preprocessed output contained an
+    /// `OUT_DIR` prefix (e.g. from `__FILE__` inside `OUT_DIR`).
+    pub embeds_out_dir: bool,
+    /// Exact depfile bytes emitted by `cc -E` when `-MD`/`-MMD` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depfile_bytes: Option<Vec<u8>>,
+}
+
+impl CcDirectPreprocessData {
+    /// Encode direct-mode preprocessing metadata.
+    #[must_use]
+    pub fn new(
+        included_paths: &[std::path::PathBuf],
+        embeds_out_dir: bool,
+        depfile_bytes: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            included_paths: included_paths
+                .iter()
+                .map(|path| os_bytes::encode(path.as_os_str()))
+                .collect(),
+            embeds_out_dir,
+            depfile_bytes,
+        }
+    }
+
+    /// Decode the included file paths.
+    ///
+    /// # Errors
+    ///
+    /// When the peer's encoding is not decodable on this platform.
+    pub fn included_paths(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        self.included_paths
+            .iter()
+            .map(|path| os_bytes::decode(path).map(std::path::PathBuf::from))
+            .collect()
+    }
+}
+
+/// The wrapper reporting the result of `cc -E` (and `--version` if needed)
+/// after [`Answer::CcPreprocess`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CcPreprocessedRequest {
+    /// The preprocessed object's cache key.
+    pub cache_key: String,
+    /// Present when the wrapper had to run `cc --version` because the daemon
+    /// did not have the compiler fingerprint cached yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned_fingerprint: Option<Vec<u8>>,
+    /// Direct-mode metadata extracted from `cc -E`, when direct caching applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<CcDirectPreprocessData>,
+}
+
 /// The rustc artifact-notification lines a served invocation owes cargo.
 ///
 /// Each entry is one complete `{"$message_type":"artifact",…}` line —
@@ -361,6 +584,29 @@ pub enum Answer {
         /// The build's C/C++ object cache is on.
         enabled: bool,
     },
+    /// Direct-mode hit: the object cache already holds `object` and every
+    /// included header matched. The wrapper writes any `depfile`, clones
+    /// `object` to `output_path`, and exits 0 without spawning the compiler.
+    CcDirectHit {
+        /// The cached object's path, OS-encoded.
+        object: Vec<u8>,
+        /// The invocation's output path, OS-encoded.
+        output_path: Vec<u8>,
+        /// Depfile to materialize alongside the object, if requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depfile: Option<CcDepfileWrite>,
+    },
+    /// Direct mode missed or was ineligible: the wrapper runs `cc -E` (and
+    /// `cc --version` only when `compiler_fingerprint` is `None`) and sends
+    /// [`Request::CcPreprocessed`].
+    CcPreprocess {
+        /// Cached `cc --version` stdout when the daemon already holds it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compiler_fingerprint: Option<Vec<u8>>,
+    },
+    /// The C/C++ invocation is not cacheable or CC caching is disabled: run
+    /// the real compiler directly.
+    CcPassthrough,
     /// No session exists for this build yet: the wrapper answers with
     /// [`Request::Describe`] and keeps waiting for the answer to the
     /// request it sent.

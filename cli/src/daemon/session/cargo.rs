@@ -245,7 +245,11 @@ impl Opener {
                 executable: plan.executable()?,
                 args: plan.args()?,
             }),
-            Request::CcPolicy | Request::CcLookup(_) | Request::CcCompiled(_) => Ok(Self::Cc),
+            Request::CcPolicy
+            | Request::CcPlan(_)
+            | Request::CcPreprocessed(_)
+            | Request::CcLookup(_)
+            | Request::CcCompiled(_) => Ok(Self::Cc),
             Request::Compiled(_) | Request::Describe(_) => {
                 Err("a wrapper's first request must ask for a decision, not report one".to_owned())
             }

@@ -76,6 +76,18 @@ The local cache stores crates.io and git dependencies. Workspace and path
 crates compile locally. The remote, local crates.io and local git layers
 can each be disabled; see [Cache layers](docs/USAGE.md#cache-layers).
 
+**Sandboxed builds by default.** `stow check`, `stow build`, `stow test`, and
+the rest of the cargo driver family confine `cargo`, `rustc`, every build
+script, proc-macro, and linker inside a `heel` OS-level sandbox (`protect` by
+default on macOS and Linux, `strict` on Windows). As long as you build through
+stow without turning isolation off, credential stores (SSH/GPG, cloud and
+registry tokens, browser profiles, macOS keychains) cannot be read, persistence
+locations (shell profiles, `.git/hooks`, launchd/systemd units) cannot be
+written, credential environment variables are stripped, outbound traffic goes
+through an audited proxy (or is blocked completely under `--isolation offline`),
+and confinement fails closed with no weaker fallback. See
+[Build isolation](docs/USAGE.md#build-isolation).
+
 **It works offline.** With the network, GHCR or stow.waterui.dev down, a
 build serves what the local cache holds and stores what it compiles; the
 missing pieces compile locally. Cargo still needs the dependency sources

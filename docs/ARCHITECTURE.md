@@ -49,10 +49,13 @@ anyone integrating with or modifying the trust-critical paths.
   emits the per-target unit set plus the `EnqueueRequest` conversion
   the lanes share.
 - `admin/` (`stow-admin`): the operations CLI — index
-  export/publish/sync, preheat lanes (`preheat manual` resolves
+  export/publish/report/reconcile/publish-lookup/sync-lookup, preheat lanes (`preheat manual` resolves
   in-process and submits a whole wave to the scheduler), `request resolve` (the
   Actions half of the request lane), queue mutations and the scheduler
   reset. Every lane resolves in-process with `stow-resolver`.
+- `site/` (`stow-site`): static site generator for the Cloudflare Pages landing,
+  request-status, and stats pages (`site/templates/`), reading the slim R2 lookup
+  index directly from `stow-index.waterui.dev`.
 - `mock-registry/` (`stow-mock-registry`): the local mock OCI registry
   for simulation and tests.
 - `types/` (`stow-types`): shared API and artifact key types —
@@ -149,15 +152,10 @@ reach the edge: the CLI resolves them locally against the index slice.
 
 A miss whose admission is redeemed enters the scheduler directly:
 `POST /api/v1/enqueue` verifies the challenge and proof-of-work, then
-forwards the tree — a failed send is the request's own error, not a row
-a drain would retry
-for failed sends (restoring the marker if the send fails again). Rows
-queued more than 7 days ago are pruned opportunistically, as are
-never-admitted rows older than 30 days (left over from when analysis
-persisted every miss). Composite uniqueness key:
-`(crate_name, version, features_json, target, rustc_version, host_side)` —
-a host-side miss and a target-side miss at one semantic identity are two
-rows.
+forwards the tree — a failed send is the request's own error, never a
+persisted retry row. Nodes are deduplicated in the scheduler graph by
+full task identity (so host-side and target-side builds of the same crate
+remain distinct nodes).
 
 Enqueue admissions are stateless — the edge keeps no per-request record.
 An `/api/v1/admissions` response mints an `EnqueueAdmission` per uncovered
@@ -238,10 +236,10 @@ Two hard caps bound what one Turnstile token can spend:
 uncovered closure exceeds it — checked in the resolve job, where an
 overspending request lands as a `failed` record naming the limit — and
 `STOW_HUMAN_DAILY_TASK_BUDGET` limits human-lane tasks enqueued per UTC
-day — the scheduler Durable Object keeps the counter
-(`human_daily_task_budget`, one row per UTC date, charged atomically in
-`enqueue`) and refuses an overspending submit with 429; the edge answers
-`Retry-After` in seconds until 00:00 UTC.
+day — the scheduler Durable Object keeps the per-UTC-day counter in its
+in-memory state (persisted via the event log and snapshots, charged
+atomically in `enqueue`) and refuses an overspending submit with 429;
+the edge answers `Retry-After` in seconds until 00:00 UTC.
 
 Dispatch is additionally capped per GitHub Actions runner family —
 `stow_types::api::runner_family` maps each `CI_TARGET_TRIPLES` member
@@ -275,7 +273,8 @@ gives its place back.
 The handler resolves the requested version (newest non-prerelease,
 non-yanked release when the body omits it) and the current stable rustc,
 then hands the request to the scheduler's `POST /requests` — the
-request record (`requests` table) is born `accepted` and dispatched
+request record is born `accepted` in the scheduler's in-memory graph
+(logged to `event_log`) and dispatched
 there to `resolve-request.yml` on the edge's release tag through the same GitHub App
 `workflow_dispatch` arm `dispatch_task` uses for `build-crate.yml`.
 `resolve-request.yml` runs `stow-admin request resolve`: `stow-resolver`
@@ -363,11 +362,11 @@ lockfile-preserving overlay build is a different artifact.
 Completion is not what releases a waiting dependent, though: completed
 is not servable. The `index-publish` workflow reports each signed
 slice's semantic membership to the edge after a publish lands
-(`POST /api/v1/admin/index/published`, forwarded into the
-scheduler's `published_slice_rows` tables), and the dependency gate in
-`DEPENDENCY_NOT_BLOCKED_SQL` lets a pending row claim only when every
-edge resolves to a row the latest report for that dependency's own
-`(target, rustc_version)` serves. Ordering here is correctness, not a
+(`POST /api/v1/admin/index/published`, persisted in the scheduler's
+`published` table and mirrored in its in-memory published mask), and the
+scheduler's in-memory dependency gate lets a pending node claim only when
+every edge resolves to a node served by the latest report for that
+dependency's own `(target, rustc_version)`. Ordering here is correctness, not a
 cache-locality optimization — a dependent dispatched before its
 dependency is servable compiles the dependency itself. A failed
 dependency keeps its dependents waiting while it retries — each
@@ -603,11 +602,10 @@ Four layers, and one of them is deliberately outside this repository:
    scheduler queue is full, miss-lane tickets get 429 and a
    `Retry-After`. This is the precise form of back-pressure — it says the
    queue is full instead of making every client mine harder.
-3. **Identity canonicalization and deduplication**: the queue's
-   `UNIQUE(crate_name, version, features_json, target, rustc_version)`
-   with `task_id` as primary key, `is_ci_target` on
-   redemption, and the resolver dropping feature names the crate does not
-   declare. A client cannot mint identities from arbitrary strings, so
+3. **Identity canonicalization and deduplication**: the scheduler graph
+   deduplicates every node by its canonical `task_id` (enforcing
+   `is_ci_target` on redemption and dropping feature names the crate does
+   not declare). A client cannot mint identities from arbitrary strings, so
    every task it can create is a legitimate one that will serve real
    users.
 4. **The zone maintenance rules** (`stow-admin maintenance`).
@@ -677,7 +675,7 @@ What each hop is allowed to do:
 
 The edge's remaining crates.io reads are the request route's version and
 rustc lookups, the site pickers (`crates/search`, `crates/{name}/versions`,
-`crates/{name}/{version}/features`), and the admissions coverage diff —
+`crates/{name}/versions/{version}/features`), and the admissions coverage diff —
 none of them resolves a dependency graph: every lane that posts tasks
 (preheat via `stow-resolver`, the request lane via its outcome route)
 submits resolver-canonical requests, which land verbatim.
@@ -819,11 +817,16 @@ certificate therefore cannot sign anything after that certificate expires.
 ## Local artifact cache
 
 The wrapper doubles as a local artifact cache so a remote miss never costs
-the same compile twice. When a registry crate's `rustc` invocation misses
-both caches, the CLI runs `rustc` normally, then — on success — stores the
-outputs as a **local** entry under the same identity a remote bundle would
-carry (`v3/{target}/{c_metadata}` on disk, keyed by the same `compile_key` /
-`c_metadata` from `stable_registry_artifact_identity`). The next worktree,
+the same compile twice. On disk, the cache is split into three self-contained
+tiers under `<cache_dir>`: `crates-io/` (downloaded public bundles),
+`local-crates-io/` (locally compiled crates.io units), and `local/` (locally
+compiled git dependencies and C/C++ objects under `local/cc/`). Each Rust
+artifact tier stores entries under `<tier>/<rustc>/v3/{target}/{c_metadata}`
+with its own catalog database (`cli/src/tier-catalog-schema.sql`), keyed by
+the same `compile_key` / `c_metadata` from
+`stable_registry_artifact_identity`. When a registry or git crate's `rustc`
+invocation misses, the CLI runs `rustc` normally and — on success — stores
+the outputs in `local-crates-io/` or `local/`. The next worktree,
 `cargo clean`, or branch switch hits the local entry instead of recompiling.
 
 ### Provenance
@@ -872,10 +875,12 @@ private size, btrfs and XFS `FIEMAP_EXTENT_SHARED` extents; nothing is
 shared elsewhere). Shares are measured lazily: a logical total within the
 cap reads only the maintained totals; over it, a store re-measures up to
 64 shares per table recorded more than a minute ago, and the pass measures
-each candidate before evicting it. Entries a clone shares go last, a remote
-entry goes before a local one, and `last_accessed_ms` breaks ties. C/C++
-objects under `cache_dir/cc/` share the same budget and ordering through
-their `cc_cache_entries` rows, as local entries.
+each candidate before evicting it. Entries a clone shares go last; across the
+three tiers, eviction reclaims `crates-io` before `local-crates-io` before
+`local` (cheapest to re-fetch first, hardest to rebuild last), and
+`last_accessed_ms` breaks ties within a tier. C/C++ objects under
+`<cache_dir>/local/cc/` share the same budget and ordering through their
+`cc_cache_entries` rows inside the `local` tier.
 
 ### Trust
 
@@ -891,7 +896,7 @@ local bundle instead of displacing it.
 
 The cache identity pins the exact stable `rustc_version`, so every stable
 release invalidates the whole pool and it has to be re-heated from zero.
-Four workflows keep it warm:
+Five workflows keep it warm:
 
 - `preheat-admin.yml` (manual, Actions-OIDC authenticated) seeds the
   shared base pool directly against the scheduler: `preheat
@@ -912,10 +917,11 @@ Four workflows keep it warm:
   `channel-rust-stable.toml` and dispatches `preheat-admin.yml`
   (the top binaries and the projects lane) once per UTC day, and
   immediately when the stable channel moves — the two things that
-  change what the pool should hold. An `actions/cache` entry keyed
-  `preheat-<version>-<day>` is the already-dispatched marker, so the
-  manual re-runs the same day are no-ops and a
-  failed dispatch retries on the next day's tick or a manual run. Re-submitting the
+  change what the pool should hold. To avoid duplicate dispatches on the
+  same day it checks `actions/workflows/preheat-cron.yml/runs` for a
+  same-day successful run (rather than using `actions/cache`), so manual
+  re-runs the same day are no-ops and a failed dispatch retries on the
+  next tick or a manual run. Re-submitting the
   whole list is cheap: `enqueue` deduplicates on task identity and
   leaves a completed task completed, so a wave builds only what is
   missing — a failed build retries on its own `not_before` backoff.
@@ -1016,7 +1022,7 @@ unauthorized POSTs short-circuit before deserialization.
 | POST `/api/v1/build-report` | none | `BuildReport` | 204 | One install's daily usage counters — at most one report per install per UTC day, one `stow_events` `build` point per accepted report |
 | GET `/api/v1/bundles/{rustc_version}/{digest}` | none | — | the `<tag>.bundle` blob, streamed | Byte fetch — the only artifact-serving route; the `{rustc_version}` segment names the artifact's GHCR package and the `sha256:<64 hex>` segment is the index row's `bundle_digest`, served from GHCR behind Workers Cache |
 | GET `/api/v1/admin/dispatch-freeze` | Bearer: repo-workflow OIDC or push user | — | `DispatchFreeze` | Read the dispatch freeze: flag plus the stored record (what tripped it, whether the alert got out) |
-| POST `/api/v1/admin/dispatch-freeze` | Bearer: `operations.yml` OIDC on the edge's release tag | `DispatchFreeze` | `DispatchFreeze` | The manual transition — engage the freeze, or lift it and resume dispatch of misses queued during it (`stow-admin dispatch-freeze status\|engage\|clear`) |
+| POST `/api/v1/admin/dispatch-freeze` | Bearer: `operations.yml` OIDC on the edge's release tag (`watchdog.yml` may also set `enabled = true`) | `DispatchFreeze` | `DispatchFreeze` | The manual or watchdog transition — engage the freeze, or lift it and resume dispatch of misses queued during it (`stow-admin dispatch-freeze status\|engage\|clear`) |
 | GET `/api/v1/admin/dispatch-cap` | Bearer: repo-workflow OIDC or push user | — | `DispatchCaps` | The dispatch caps in force plus the operator setting behind them (stow#1039) |
 | POST `/api/v1/admin/dispatch-cap` | Bearer: `operations.yml` OIDC on the edge's release tag | `DispatchCapSet` | `DispatchCaps` | The operator's `set` — replaces the cap bindings at claim time until the next `set` (`stow-admin dispatch-cap status\|set`) |
 | GET `/api/v1/admin/dispatch-rate` | Bearer: repo-workflow OIDC or push user | — | `DispatchRate` | The runs-per-minute bound in force plus the runs started in the last minute (stow#1568) |
@@ -1030,9 +1036,6 @@ unauthorized POSTs short-circuit before deserialization.
 | GET `/api/v1/admin/status` | Bearer: repo-workflow OIDC or push user | — | `AdminStatus` | Operator view: lane depths, oldest pending age, in-flight rows with GitHub run ids, per-target 24 h outcomes — `stow-admin status` |
 | GET `/api/v1/admin/queue?task_ids=…&status=&target=&rustc=&crate=&older_than=&limit=` | Bearer: repo-workflow OIDC or push user | — | `Vec<QueueTask>` | Selector-filtered queue rows (≤500), newest transition first — `queue list` and the mutation preview |
 | POST `/api/v1/admin/queue/{retry\|cancel\|promote\|purge}` | Bearer: `operations.yml` OIDC on the edge's release tag | `QueueSelector` | `QueueMutationResult` | Queue transitions; the verb's domain predicates conjoin with the selector — `queue retry\|cancel\|promote\|purge` |
-| GET `/api/v1/admin/coverage/{crate_name}?version=&target=` | Bearer: repo-workflow OIDC or push user | — | `CrateCoverage` | Per-CI-target servable identities for one crate — `coverage` |
-| GET `/api/v1/admin/artifacts?rustc_version=&target=&crate=&limit=` | Bearer: repo-workflow OIDC or push user | — | `Vec<ArtifactRecord>` | Bounded catalog listing (≤1000) — the prune preview |
-| GET `/api/v1/admin/artifacts/{target}/{rustc_version}/{c_metadata}` | Bearer: repo-workflow OIDC or push user | — | `ArtifactInspection` | Catalog row plus the bundle's OCI manifest from GHCR — `artifacts inspect` |
 | POST `/api/v1/admissions` | none | `AdmissionRequest` | `Vec<EnqueueAdmission>` | Mint enqueue admissions for a posted miss or inexact-hit report (`source`) — the only call that ships the dependency graph off the machine |
 | POST `/api/v1/enqueue` | HMAC challenge + proof-of-work | `EnqueueTicket` | `OkResponse` | Redeem a miss admission into a scheduler enqueue |
 | POST `/api/v1/requests` | Cloudflare Turnstile token | `CrateRequest` | `CrateRequestStatus` | Human request: admit and dispatch a `resolve-request.yml` run that enqueues the crate's closure on every CI target in the human lane |
@@ -1045,9 +1048,11 @@ unauthorized POSTs short-circuit before deserialization.
 | POST `/api/v1/scheduler/tasks/submit` | Bearer: `operations.yml`, `preheat-admin.yml` or `preheat-missed.yml` OIDC on the edge's release tag | `Vec<SubmissionTree>` | `SchedulerSubmitResponse` | Submit one task batch |
 | POST `/api/v1/scheduler/tasks/submit-ids` | Bearer: `operations.yml` or `preheat-admin.yml` OIDC on the edge's release tag | `SubmitTaskIdsRequest` | `SubmitTaskIdsResponse` | Submit stored subgraphs by task id — `preheat projects submit` |
 | POST `/api/v1/admin/scheduler/reset` | Bearer: `operations.yml` OIDC on the edge's release tag | — | `SchedulerResetReport` | Drop and recreate the scheduler store — `scheduler reset` |
+| GET `/api/v1/admin/scheduler/demand-feed/status` | Bearer: repo-workflow OIDC or push user | — | `DemandFeedStatus` | Inspect the hourly demand-feed cursor and watermark |
 | POST `/api/v1/admin/scheduler/demand`, `…/demand-feed/{query\|begin\|page\|complete\|cleanup\|deliver}` | Bearer: `operations.yml` or `demand-feed.yml` OIDC on the edge's release tag | demand-feed request types | demand-feed reports | The demand ledger's input lane — `scheduler demand-feed` |
 | POST `/api/v1/admin/index/published` | Bearer: `index-publish.yml` OIDC on the edge's release tag | `PublishedRunReport` | `OkResponse` | One body of a publish run's slice membership (a large full report arrives as several, in order) — `index report`, `index reconcile` |
-| POST `/api/v1/github/workflow-run` | `X-Hub-Signature-256` HMAC (`STOW_GITHUB_WEBHOOK_SECRET`) | GitHub `workflow_run` webhook payload | `OkResponse` | GitHub reports a `build-crate.yml` run completed; the edge parses `display_title` (`<rustc>-<task_id>`) → task id and forwards the run's identity to the scheduler's `POST /tasks/complete-run`; the alarm's resolution completes the task only once the records artifact its publish job pushed verifies in GHCR |
+| POST `/api/v1/github/workflow-run` | `X-Hub-Signature-256` HMAC (`STOW_GITHUB_WEBHOOK_SECRET` for `workflow_run`, `WORKFLOW_WEBHOOK_SECRET` for `workflow_job`) | GitHub `workflow_run` / `workflow_job` webhook payload | `OkResponse` | GitHub reports `build-crate.yml` / `resolve-request.yml` run and job transitions; on build `completed`, the edge parses `display_title` (`<rustc>-<task_id>`) and forwards to the scheduler's `POST /tasks/complete-run`, completing a `success` only once the records artifact verifies in GHCR |
+| POST `/api/v1/newreleases/release` | `X-Newreleases-Signature` HMAC (`STOW_NEWRELEASES_WEBHOOK_SECRET`) | newreleases.io webhook payload | `OkResponse` | Notifies the edge of a new `rust-lang/rust` release, triggering preheat confirmation against the official stable channel manifest |
 | GET `/api/v1/scheduler/status` | none | — | `EdgeSchedulerStatus` | Queue introspection — lane depths for `stow-admin status --watch` (stow#853) and the answering edge's own `release_tag`, the ref `stow-admin` dispatches `operations.yml` on; `Cache-Control: no-store` |
 | GET `/api/v1/scheduler/health` | none | — | `SchedulerHealth` | Uncached liveness for uptime monitors (stow#860): worker/scheduler verdict, dispatch-freeze state and last `workflow_run` delivery age; any unhealthy component answers 503, all under `Cache-Control: no-store` |
 
@@ -1073,8 +1078,8 @@ the `waterui.dev` zone's `http_request_firewall_custom` phase (created
 disabled by `stow-admin maintenance ensure` in `deploy-edge.yml`,
 matched by description, so a redeploy never stomps a live toggle):
 `stow maintenance: anonymous` blocks every route on the edge host
-except the trusted `/api/v1/admin/*` and `/api/v1/scheduler/*`
-prefixes; `stow maintenance: scheduler lanes` blocks exactly the public
+except the trusted `/api/v1/admin/*`, `/api/v1/scheduler/*`, and
+`/api/v1/github/*` prefixes; `stow maintenance: scheduler lanes` blocks exactly the public
 routes whose handlers reach the scheduler Durable Object
 (`scheduler_lanes` in `types/src/api.rs`) — the partial reopening where
 bundle bytes keep serving; and `stow maintenance: all` blocks the
@@ -1095,8 +1100,9 @@ The zone's WAF maintenance rules protect the worker; the **dispatch freeze** pro
 runner allowance and the Cloudflare bill. The object is event-driven —
 nothing polls, nothing wakes on a timer: two trips evaluate on the events
 that change their inputs. A task's completion — applied when the
-task's resolution settles it — upserts one
-five-minute bucket in `attempt_outcome_buckets` per target — retried
+task's resolution settles it — updates one
+in-memory five-minute outcome bucket per target (persisted through the
+event log and snapshots) — retried
 attempts keep counting — and the object sums the trailing window's
 buckets (at most `window / 5min` per target whatever the traffic) and
 trips when a
@@ -1111,7 +1117,8 @@ the graph's in-memory day meter, checkpointed to the one-row `meter`
 table at each wake and snapshot; the moment a UTC day's totals pass (80% of the monthly
 included allowance / 30 × `STOW_COST_BUDGET_MULTIPLIER`), dispatch
 freezes on the operation that crossed it. On a trip the
-object writes a `dispatch_freeze` record into `settings` — a different
+object appends a `dispatch_freeze` transition to its event log and
+in-memory state — a different
 flag, storage key, and purpose from the WAF maintenance rules — and `dispatch_pending`
 gates on it, so the queue keeps accepting misses while nothing more is
 handed to runners. While frozen, the work-submitting routes
@@ -1175,8 +1182,8 @@ is unset or malformed.
 | `STOW_POW_CHALLENGE_SECRET` | required (secret) | HMAC key minting and verifying enqueue-admission challenges |
 | `STOW_POW_MIN_BITS` | `12` | Leading-zero bits of enqueue proof-of-work, minted into every admission and required of every ticket. About 0.27 ms of expected work at a measured 66 ns/hash. Capped at 24 bits, which guards a misconfiguration rather than load |
 | `STOW_MAX_QUEUE_PENDING` | `2000` | Miss-lane pending depth (other lanes' backlog not counted) at which miss-lane enqueues are refused (429 + `Retry-After: 600`); checked in the edge handler and in the scheduler object. Human-lane and trusted submits are exempt |
-| `STOW_HUMAN_MAX_CLOSURE` | `150` | Largest dependency closure `POST /api/v1/requests` accepts per target; larger closures get 422 |
-| `STOW_HUMAN_DAILY_TASK_BUDGET` | `2000` | Human-lane tasks accepted per UTC day, counted in the scheduler object's `human_daily_task_budget` table; overspending submits get 429 + `Retry-After` to 00:00 UTC |
+| `STOW_HUMAN_MAX_CLOSURE` | `150` | Largest uncovered dependency closure per target accepted by `resolve-request.yml`; larger closures settle the request as `status = "failed"` naming the limit |
+| `STOW_HUMAN_DAILY_TASK_BUDGET` | `2000` | Human-lane tasks accepted per UTC day, tracked in the scheduler object's logged per-day counter; overspending submits get 429 + `Retry-After` to 00:00 UTC |
 | `TURNSTILE_SITE_KEY` | `0x4AAAAAAE8LjhnMsqdVhiSp` | Public site key of the request widget — baked into the Pages build in `site/` (env override at render time), not a Worker binding |
 | `TURNSTILE_SECRET_KEY` | required (secret) | Turnstile secret `POST /api/v1/requests` verifies tokens against |
 | `STOW_FREEZE_WINDOW_MINUTES` | `60` | Trailing window the dispatch-freeze trip counts terminal outcomes over; long enough to see the measured failure-wave rate decisively, short enough that a stale burst cannot haunt the next day |

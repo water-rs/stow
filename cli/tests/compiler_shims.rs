@@ -263,6 +263,187 @@ fn an_explicit_toolchain_survives_setup() {
     );
 }
 
+#[cfg(unix)]
+struct DirectCcHarness {
+    dir: support::TempDir,
+    cc_shim: String,
+    home: std::path::PathBuf,
+    cache_dir: std::path::PathBuf,
+    daemon: support::PrivateDaemon,
+    log_file: std::path::PathBuf,
+    counting_cc: std::path::PathBuf,
+    out_dir: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl DirectCcHarness {
+    fn new() -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if Command::new("cc").arg("--version").output().is_err() {
+            return None;
+        }
+        let dir = support::tempdir().expect("temp dir");
+        let config = setup_in(dir.path());
+        let cc_shim = scoped_env_value(&config, "CC").to_owned();
+        let home = dir.path().join("stow-home");
+        let cache_dir = home.join("stow-cache");
+        let daemon = support::PrivateDaemon::in_home(&home);
+        let log_file = dir.path().join("cc-calls.log");
+        let counting_cc = dir.path().join("counting-cc.sh");
+        std::fs::write(
+            &counting_cc,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec cc \"$@\"\n",
+                log_file.display()
+            ),
+        )
+        .expect("write counting-cc.sh");
+        std::fs::set_permissions(&counting_cc, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod counting-cc.sh");
+        let out_dir = dir
+            .path()
+            .join("target")
+            .join("debug")
+            .join("build")
+            .join("direct-0123456789abcdef")
+            .join("out");
+        std::fs::create_dir_all(&out_dir).expect("create out_dir");
+        Some(Self {
+            dir,
+            cc_shim,
+            home,
+            cache_dir,
+            daemon,
+            log_file,
+            counting_cc,
+            out_dir,
+        })
+    }
+
+    fn run_cc(&self, args: &[&str]) {
+        let mut command = Command::new(&self.cc_shim);
+        hermetic_stow_env(&mut command, &refused_url(), &self.cache_dir, &self.home);
+        command
+            .env_remove("CARGO")
+            .env("OUT_DIR", &self.out_dir)
+            .env("RUSTC", "rustc")
+            .env("TARGET", host_triple())
+            .env("STOW_REAL_CC", &self.counting_cc)
+            .current_dir(self.dir.path())
+            .args(args);
+        let output = command.output().expect("run stow-cc");
+        assert!(
+            output.status.success(),
+            "stow-cc failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log_file)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// End-to-end daemon + `stow-cc` direct-mode verification with a counting
+/// compiler wrapper: warm hit serves `.o` and `-MMD -MF` depfile with ZERO
+/// compiler spawns, header edits invalidate direct mode without re-running
+/// `--version`, and `__DATE__` bypasses direct mode safely.
+#[cfg(unix)]
+#[test]
+fn cc_direct_mode_skips_version_and_preprocess_on_warm_hit() {
+    let Some(fx) = DirectCcHarness::new() else {
+        return;
+    };
+    let header = fx.dir.path().join("defs.h");
+    let source = fx.dir.path().join("demo.c");
+    std::fs::write(&header, "#define ANSWER 42\n").expect("write defs.h");
+    std::fs::write(
+        &source,
+        "#include \"defs.h\"\nint answer(void) { return ANSWER; }\n",
+    )
+    .expect("write demo.c");
+
+    let object = fx.out_dir.join("demo.o");
+    let depfile = fx.out_dir.join("deps").join("demo.d");
+    let obj_str = object.to_str().expect("utf8 object");
+    let dep_str = depfile.to_str().expect("utf8 depfile");
+    let compile_args = ["-O2", "-MMD", "-MF", dep_str, "-c", "demo.c", "-o", obj_str];
+
+    // 1) Cold compile stores `.o` + direct manifest.
+    fx.run_cc(&compile_args);
+    assert!(object.exists() && depfile.exists());
+    assert_eq!(
+        fx.daemon
+            .wait_log_lines("stored C/C++ compilation", 1)
+            .len(),
+        1,
+        "cold compile must store C/C++ object"
+    );
+    let cold_calls = fx.calls();
+    assert_eq!(cold_calls.len(), 3, "cold calls: {cold_calls:?}");
+
+    // 2) Warm rebuild after deleting outputs: DIRECT HIT with ZERO cc spawns.
+    std::fs::remove_dir_all(&fx.out_dir).expect("clean out_dir");
+    std::fs::create_dir_all(&fx.out_dir).expect("recreate out_dir");
+    fx.run_cc(&compile_args);
+    assert!(object.exists() && depfile.exists());
+    let dep_text = std::fs::read_to_string(&depfile).expect("read depfile");
+    assert!(dep_text.contains("defs.h") && dep_text.contains(&format!("{obj_str}:")));
+    assert_eq!(
+        fx.daemon
+            .wait_log_lines("served C/C++ compilation", 1)
+            .len(),
+        1,
+        "warm rebuild must serve from cache"
+    );
+    let after_hit = fx.calls();
+    assert_eq!(
+        after_hit.len(),
+        cold_calls.len(),
+        "warm direct hit must spawn ZERO compiler processes: {:?}",
+        &after_hit[cold_calls.len()..]
+    );
+
+    // 3) Edit included header: direct mode misses, falls back to -E + -c (NO --version).
+    std::fs::write(&header, "#define ANSWER 100\n").expect("modify defs.h");
+    fx.run_cc(&compile_args);
+    assert!(
+        fx.daemon
+            .wait_log_lines("stored C/C++ compilation", 2)
+            .len()
+            >= 2
+    );
+    let edit_calls = &fx.calls()[after_hit.len()..];
+    assert_eq!(edit_calls.len(), 2, "edit calls: {edit_calls:?}");
+    assert!(!edit_calls.iter().any(|call| call.contains("--version")));
+
+    // 4) Source using `__DATE__` skips direct mode safely (runs -E, no --version).
+    let date_src = fx.dir.path().join("dated.c");
+    std::fs::write(&date_src, "const char *d(void) { return __DATE__; }\n").expect("write dated.c");
+    let date_obj = fx.out_dir.join("dated.o");
+    let date_args = ["-c", "dated.c", "-o", date_obj.to_str().expect("utf8")];
+    fx.run_cc(&date_args);
+    assert!(
+        fx.daemon
+            .wait_log_lines("stored C/C++ compilation", 3)
+            .len()
+            >= 3
+    );
+    let after_dated_first = fx.calls().len();
+    std::fs::remove_file(&date_obj).expect("remove dated.o");
+    fx.run_cc(&date_args);
+    assert!(date_obj.exists());
+    let dated_second = &fx.calls()[after_dated_first..];
+    assert!(dated_second.iter().any(|call| call.contains("-E")));
+    assert!(!dated_second.iter().any(|call| call.contains("--version")));
+}
+
 /// The rustc host triple, the same answer `stow setup` scopes `CC`/`CXX`
 /// under — `TARGET` is what the shim reads to pick the msvc toolchain.
 fn host_triple() -> String {
