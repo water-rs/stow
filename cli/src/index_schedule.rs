@@ -142,6 +142,12 @@ pub fn install_macos(
             .wrap_err_with(|| format!("create {}", agents_dir.display()))?;
         std::fs::write(&plist, &content).wrap_err_with(|| format!("write {}", plist.display()))?;
     }
+    if !launchctl.manages_agents_dir(agents_dir, uid) {
+        return Ok(InstalledAgent {
+            plist,
+            loaded: false,
+        });
+    }
     let loaded = launchctl.is_loaded(uid)?;
     if loaded && changed {
         launchctl.bootout(uid)?;
@@ -165,12 +171,13 @@ pub fn install_macos(
 #[cfg(target_os = "macos")]
 pub fn uninstall_macos(agents_dir: &Path, uid: u32, launchctl: &impl Launchctl) -> Result<bool> {
     let plist = agents_dir.join(format!("{MACOS_LABEL}.plist"));
-    let mut removed = if launchctl.is_loaded(uid)? {
-        launchctl.bootout(uid)?;
-        true
-    } else {
-        false
-    };
+    let mut removed =
+        if launchctl.manages_agents_dir(agents_dir, uid) && launchctl.is_loaded(uid)? {
+            launchctl.bootout(uid)?;
+            true
+        } else {
+            false
+        };
     match std::fs::remove_file(&plist) {
         Ok(()) => removed = true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -268,6 +275,18 @@ pub enum SystemctlOutcome {
 /// The `systemctl --user` operations needed by install/uninstall, abstracted
 /// for unit testing.
 pub trait Systemctl {
+    /// Whether the active `systemd --user` instance searches `units_dir`.
+    ///
+    /// Returns [`SystemctlOutcome::Unavailable`] when no user D-Bus session
+    /// exists or when `HOME`/`XDG_CONFIG_HOME` was redirected outside the
+    /// live daemon's `UnitPath` (so isolated runs never fail with
+    /// "Unit does not exist" or mutate the login user's live timer).
+    ///
+    /// # Errors
+    ///
+    /// Spawning `systemctl` fails, or it exits with an error other than an
+    /// absent user session.
+    fn manages_units_dir(&self, units_dir: &Path) -> Result<SystemctlOutcome>;
     /// Run `systemctl --user daemon-reload`.
     ///
     /// # Errors
@@ -357,7 +376,84 @@ fn is_systemd_session_unavailable(stderr: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+fn parse_systemd_unit_paths(stdout: &str) -> Vec<PathBuf> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    let mut start = 0;
+    for (boundary, _) in trimmed.match_indices(" /") {
+        let entry = trimmed[start..boundary].trim();
+        if !entry.is_empty() {
+            paths.push(PathBuf::from(entry));
+        }
+        start = boundary + 1;
+    }
+    let tail = trimmed[start..].trim();
+    if !tail.is_empty() {
+        paths.push(PathBuf::from(tail));
+    }
+    paths
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
 impl Systemctl for SystemSystemctl {
+    fn manages_units_dir(&self, units_dir: &Path) -> Result<SystemctlOutcome> {
+        let output = match Command::new(&self.program)
+            .args(["--user", "show", "--property=UnitPath", "--value"])
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SystemctlOutcome::Unavailable);
+            }
+            Err(error) => {
+                return Err(error)
+                    .wrap_err_with(|| format!("run {}", self.program.to_string_lossy()));
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if is_systemd_session_unavailable(&stderr) {
+                tracing::debug!(
+                    stderr = stderr.trim(),
+                    "no systemd user session available; skipping systemctl activation"
+                );
+                return Ok(SystemctlOutcome::Unavailable);
+            }
+            return Err(stow_types::stow_error!(
+                "{} --user show --property=UnitPath --value failed with {}: {}",
+                self.program.to_string_lossy(),
+                output.status,
+                stderr.trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let search_paths = parse_systemd_unit_paths(&stdout);
+        // A no-op stub (e.g. `STOW_SYSTEMCTL=/usr/bin/true` in tests) exits 0
+        // with empty stdout; a real `systemd --user` always reports UnitPath.
+        if search_paths.is_empty()
+            || search_paths
+                .iter()
+                .any(|candidate| paths_match(candidate, units_dir))
+        {
+            return Ok(SystemctlOutcome::Applied);
+        }
+        tracing::debug!(
+            units_dir = %units_dir.display(),
+            "systemd --user UnitPath does not include target units directory; skipping systemctl activation"
+        );
+        Ok(SystemctlOutcome::Unavailable)
+    }
+
     fn daemon_reload(&self) -> Result<SystemctlOutcome> {
         self.run_user(&["daemon-reload"])
     }
@@ -441,10 +537,13 @@ pub fn install_systemd(
     write_if_changed(&service, &service_content)?;
     write_if_changed(&timer, &timer_content)?;
 
-    let activated = match systemctl.daemon_reload()? {
-        SystemctlOutcome::Applied => {
-            systemctl.enable_now(SYSTEMD_TIMER)? == SystemctlOutcome::Applied
-        }
+    let activated = match systemctl.manages_units_dir(units_dir)? {
+        SystemctlOutcome::Applied => match systemctl.daemon_reload()? {
+            SystemctlOutcome::Applied => {
+                systemctl.enable_now(SYSTEMD_TIMER)? == SystemctlOutcome::Applied
+            }
+            SystemctlOutcome::Unavailable => false,
+        },
         SystemctlOutcome::Unavailable => false,
     };
     Ok(InstalledSystemd {
@@ -464,7 +563,9 @@ pub fn uninstall_systemd(units_dir: &Path, systemctl: &impl Systemctl) -> Result
     let service = units_dir.join(SYSTEMD_SERVICE);
     let timer = units_dir.join(SYSTEMD_TIMER);
     let mut removed = false;
-    if timer.exists() || service.exists() {
+    let managed = (timer.exists() || service.exists())
+        && systemctl.manages_units_dir(units_dir)? == SystemctlOutcome::Applied;
+    if managed {
         let _ = systemctl.disable_now(SYSTEMD_TIMER)?;
     }
     for path in [&timer, &service] {
@@ -476,7 +577,7 @@ pub fn uninstall_systemd(units_dir: &Path, systemctl: &impl Systemctl) -> Result
             }
         }
     }
-    if removed {
+    if removed && managed {
         let _ = systemctl.daemon_reload()?;
     }
     Ok(removed)
@@ -710,12 +811,17 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[derive(Default)]
     struct MockLaunchctl {
+        unmanaged: bool,
         loaded: RefCell<bool>,
         calls: RefCell<Vec<String>>,
     }
 
     #[cfg(target_os = "macos")]
     impl Launchctl for MockLaunchctl {
+        fn manages_agents_dir(&self, _agents_dir: &Path, _uid: u32) -> bool {
+            !self.unmanaged
+        }
+
         fn is_loaded(&self, uid: u32) -> Result<bool> {
             self.calls.borrow_mut().push(format!("print {uid}"));
             Ok(*self.loaded.borrow())
@@ -781,13 +887,47 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_isolated_home_writes_and_removes_plist_without_calling_launchctl() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agents = dir.path().join("LaunchAgents");
+        let exe = Path::new("/opt/stow/bin/stow-cli");
+        let ctl = MockLaunchctl {
+            unmanaged: true,
+            loaded: RefCell::new(true),
+            ..MockLaunchctl::default()
+        };
+
+        let installed = install_macos(&agents, exe, 501, &ctl).expect("install");
+        assert!(!installed.loaded);
+        assert!(installed.plist.is_file());
+        assert!(ctl.calls.borrow().is_empty());
+
+        assert!(uninstall_macos(&agents, 501, &ctl).expect("uninstall"));
+        assert!(!installed.plist.exists());
+        assert!(ctl.calls.borrow().is_empty());
+    }
+
     #[derive(Default)]
     struct MockSystemctl {
         unavailable: bool,
+        outside_unit_path: bool,
         calls: RefCell<Vec<String>>,
     }
 
     impl Systemctl for MockSystemctl {
+        fn manages_units_dir(&self, units_dir: &Path) -> Result<SystemctlOutcome> {
+            self.calls
+                .borrow_mut()
+                .push(format!("manages {}", units_dir.display()));
+            Ok(if self.unavailable || self.outside_unit_path {
+                SystemctlOutcome::Unavailable
+            } else {
+                SystemctlOutcome::Applied
+            })
+        }
+
         fn daemon_reload(&self) -> Result<SystemctlOutcome> {
             self.calls.borrow_mut().push("daemon-reload".to_owned());
             Ok(if self.unavailable {
@@ -870,6 +1010,55 @@ mod tests {
         assert!(!installed.activated);
         assert!(installed.service.is_file());
         assert!(installed.timer.is_file());
+    }
+
+    #[test]
+    fn systemd_install_and_uninstall_skip_systemctl_when_units_dir_outside_unit_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let units = dir.path().join("isolated/systemd/user");
+        let exe = dir.path().join("stow-cli");
+        let ctl = MockSystemctl {
+            outside_unit_path: true,
+            ..MockSystemctl::default()
+        };
+
+        let installed = install_systemd(&units, &exe, &ctl).expect("install outside UnitPath");
+        assert!(!installed.activated);
+        assert!(installed.service.is_file());
+        assert!(installed.timer.is_file());
+        assert_eq!(
+            *ctl.calls.borrow(),
+            vec![format!("manages {}", units.display())],
+            "must not call daemon-reload or enable when units_dir is outside UnitPath"
+        );
+
+        assert!(uninstall_systemd(&units, &ctl).expect("uninstall outside UnitPath"));
+        assert!(!installed.service.exists() && !installed.timer.exists());
+        assert_eq!(
+            *ctl.calls.borrow(),
+            vec![
+                format!("manages {}", units.display()),
+                format!("manages {}", units.display()),
+            ],
+            "must not disable the login user's live timer when uninstalling an isolated dir"
+        );
+    }
+
+    #[test]
+    fn parse_systemd_unit_paths_handles_standard_and_spaced_entries() {
+        let raw = "/home/runner/.config/systemd/user /home/alice smith/.config/systemd/user /etc/systemd/user\n";
+        assert_eq!(
+            parse_systemd_unit_paths(raw),
+            vec![
+                PathBuf::from("/home/runner/.config/systemd/user"),
+                PathBuf::from("/home/alice smith/.config/systemd/user"),
+                PathBuf::from("/etc/systemd/user"),
+            ]
+        );
+        assert_eq!(
+            parse_systemd_unit_paths("   \n"),
+            [] as [std::path::PathBuf; 0]
+        );
     }
 
     #[derive(Default)]
