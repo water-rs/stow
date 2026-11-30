@@ -98,6 +98,11 @@ time = { version = "0.3.55", default-features = false, features = [
 ] }
 skyzen-services = { git = "https://github.com/zen-rs/skyzen", branch = "main", default-features = false }
 skyzen-s3 = { git = "https://github.com/zen-rs/skyzen", branch = "main", default-features = false }
+# Platform schedule and service templates (launchd plists, systemd user units,
+# and Windows Task Scheduler XML under `cli/templates/`): rendered via
+# compile-time templates, never concatenated. Already in the lockfile for the
+# edge and the admin.
+askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -110,13 +115,6 @@ fiemap = { version = "0.2.1", default-features = false }
 # (`fuse = true` / `STOW_FUSE=1`, stow#1704). Pure-Rust `/dev/fuse` without a
 # C `libfuse` build dependency.
 fuser = { version = "0.19.0", default-features = false }
-
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
-# The launch agent plist (`cli/templates/launch_agent.xml`) and the
-# Windows scheduled task (`cli/templates/scheduled_task.xml`): XML-escaped
-# by a template, never concatenated. Already in the lockfile for the edge
-# and the admin.
-askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 find-msvc-tools = "0.1.13"

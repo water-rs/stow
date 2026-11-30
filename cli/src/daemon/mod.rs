@@ -53,7 +53,7 @@ pub use start::StatusReply;
 pub use start::{DaemonProbe, probe_if_running, stop_if_running};
 mod table;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 pub mod wrapper;
 
 /// Overrides the runtime directory.
