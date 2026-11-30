@@ -32,14 +32,25 @@ accept nothing else. See [`DEPLOYMENT.md`](DEPLOYMENT.md#operator-mutations).
   swept. `retry` returns `failed` rows — builds that exhausted their
   automatic retries or were operator-cancelled — to `pending` with a
   fresh `attempt`, e.g. `--status failed --rustc V --target T`.
-- `stow-admin coverage <crate>[@version] [--target T]` — which servable
+- `stow-admin coverage <crate>[@version] [--target T] [--rustc R]` — which servable
   identities exist per CI target, and which targets have none.
 - `stow-admin runs failures --since 24h` — classify the failed tasks of
   `build-crate.yml` runs from their job logs, grouped by failure class.
+- `stow-admin builds digest` — summarize daily failed-build clusters into the
+  `Daily failed builds` issue.
 - `stow-admin artifacts inspect <c_metadata> --target T --rustc V`
   — the artifact row read from the verified signed index slice.
 - `stow-admin cache stats` / `cache clear --prefix <p> --yes` — the
   repository's GitHub Actions cache quota and prefix eviction.
+- `stow-admin dispatch-freeze status|engage|clear [--yes]` — inspect, engage,
+  or lift the scheduler's dispatch freeze.
+- `stow-admin scheduler reset --yes` / `scheduler demand-feed [--hour YYYY-MM-DDTHH]` /
+  `scheduler budget` — reset the scheduler store, run the hourly demand feed
+  from `stow_cache_misses`, or inspect scheduler row budgets.
+- `stow-admin deploy` / `launch-model` / `traffic-cost` / `request` / `login` —
+  release verdict evaluation (`deploy`), launch-model export (`launch-model`),
+  traffic-cost probe/projection (`traffic-cost`), request resolution (`request`),
+  and GitHub operator sign-in (`login`).
 - `stow-admin maintenance ensure|on|off|status [--scope anonymous|lanes|all] [--yes]`
   — the zone WAF maintenance rules; `ensure` creates the entrypoint and
   any missing rule disabled (`ensure`/`on`/`off` are mutations). Every
@@ -178,9 +189,10 @@ accept nothing else. See [`DEPLOYMENT.md`](DEPLOYMENT.md#operator-mutations).
   refused there — submit the same crates with `--crates` or
   `--projects`.
 - `stow-admin index export --out-dir <dir>` /
-  `index publish --dir <dir>` /
+  `index publish --dir <dir>` / `index join` /
   `index report --file <index>` / `index reconcile --rustc-version <r>` /
-  `index targets` — export
+  `index publish-lookup` / `index sync-lookup` / `index ensure-lookup-rules` /
+  `index resign` / `index migrate-records` / `index targets` — export
   every changed index slice in one pass from the registry's verified
   records artifacts (each `index.<t>.<r>` plus its `folded.<t>.<r>`
   companion, ordered host slices before cross slices, plus
@@ -189,8 +201,10 @@ accept nothing else. See [`DEPLOYMENT.md`](DEPLOYMENT.md#operator-mutations).
   (skipping cross slices whose runner host failed) and then each
   succeeded slice's `folded.*` tag excluding any shared tag that named a
   failed slice (mock deploys delegate to `stow-mock-registry
-  publish-index` and `publish-folded`), and report each live slice's
-  membership to the scheduler. `index-publish.yml`
+  publish-index` and `publish-folded`), publish slim per-target site lookup
+  JSONs to the `stow-lookup` R2 bucket (`publish-lookup`/`sync-lookup`, with
+  `ensure-lookup-rules` managing the WAF allowlist and Cache Rule), and report
+  each live slice's membership to the scheduler. `index-publish.yml`
   runs this loop after every `build-crate` run, preceded by `index
   reconcile`, which replays every published slice whose generation
   the scheduler does not hold from the generation it does hold, one

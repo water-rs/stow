@@ -1,27 +1,42 @@
 #!/usr/bin/env python3
-"""Render the benchmark summary as a table."""
-import json, sys
+"""Render the benchmark summary in results.jsonl as a table."""
+from pathlib import Path
+import json
+import statistics
+import sys
 
-rows = [json.loads(l) for l in open('/home/user/bench/results/summary.jsonl') if l.strip()]
-hdr = f"{'project':<12}{'artifacts':>10}{'cargo':>9}{'stow':>9}{'stow -nr':>10}{'floor':>8}   {'stow gain':>10}{'nr gain':>9}"
-print(hdr); print('-'*len(hdr))
+path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("results.jsonl")
+rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+hdr = (
+    f"{'project':<12}{'cargo':>8}{'cold':>8}{'warm':>8}{'floor':>8}"
+    f"   {'cold gain':>10}{'warm gain':>10}"
+)
+print(hdr)
+print("-" * len(hdr))
 # A build that fails exits early and looks fast. Never let that read as a win.
-failed = [r for r in rows if any(r[k] for k in ('plain_rc','floor_rc','stow_rc','stow_nr_rc'))]
-rows = [r for r in rows if r not in failed]
-for r in rows:
-    g = r['plain_s']/r['stow_s'] if r['stow_s'] else 0
-    gn = r['plain_s']/r['stow_nr_s'] if r['stow_nr_s'] else 0
-    print(f"{r['project']:<12}{r['cached_artifacts']:>10}{r['plain_s']:>9.1f}{r['stow_s']:>9.1f}"
-          f"{r['stow_nr_s']:>10.1f}{r['floor_s']:>8.1f}   {g:>9.2f}x{gn:>8.2f}x")
+failed = [
+    r for r in rows if any(r.get(k, 0) for k in ("plain_rc", "floor_rc", "cold_rc", "warm_rc"))
+]
+ok = [r for r in rows if r not in failed]
+for r in ok:
+    cg = r["plain_s"] / r["cold_s"] if r["cold_s"] else 0.0
+    wg = r["plain_s"] / r["warm_s"] if r["warm_s"] else 0.0
+    print(
+        f"{r['project']:<12}{r['plain_s']:>8.2f}{r['cold_s']:>8.2f}"
+        f"{r['warm_s']:>8.2f}{r['floor_s']:>8.2f}   {cg:>9.2f}x{wg:>9.2f}x"
+    )
 for r in failed:
-    which = ', '.join(k[:-3] for k in ('plain_rc','floor_rc','stow_rc','stow_nr_rc') if r[k])
-    print(f"{r['project']:<12}{r['cached_artifacts']:>10}{'':>36}   BUILD FAILED ({which})")
-if rows:
-    import statistics
-    print('-'*len(hdr))
-    print(f"{'median':<12}{'':>10}{statistics.median(r['plain_s'] for r in rows):>9.1f}"
-          f"{statistics.median(r['stow_s'] for r in rows):>9.1f}"
-          f"{statistics.median(r['stow_nr_s'] for r in rows):>10.1f}"
-          f"{statistics.median(r['floor_s'] for r in rows):>8.1f}"
-          f"   {statistics.median(r['plain_s']/r['stow_s'] for r in rows):>9.2f}x"
-          f"{statistics.median(r['plain_s']/r['stow_nr_s'] for r in rows):>8.2f}x")
+    which = ", ".join(
+        k[:-3] for k in ("plain_rc", "floor_rc", "cold_rc", "warm_rc") if r.get(k, 0)
+    )
+    print(f"{r['project']:<12}{'':>32}   BUILD FAILED ({which})")
+if ok:
+    print("-" * len(hdr))
+    print(
+        f"{'median':<12}{statistics.median(r['plain_s'] for r in ok):>8.2f}"
+        f"{statistics.median(r['cold_s'] for r in ok):>8.2f}"
+        f"{statistics.median(r['warm_s'] for r in ok):>8.2f}"
+        f"{statistics.median(r['floor_s'] for r in ok):>8.2f}"
+        f"   {statistics.median(r['plain_s'] / r['cold_s'] for r in ok):>9.2f}x"
+        f"{statistics.median(r['plain_s'] / r['warm_s'] for r in ok):>9.2f}x"
+    )
