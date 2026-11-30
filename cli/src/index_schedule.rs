@@ -703,7 +703,7 @@ pub fn unregister_windows_task(run_dir: &Path) -> Result<bool> {
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use super::*;
 
@@ -755,14 +755,14 @@ mod tests {
     fn macos_install_is_idempotent_and_uninstall_removes_plist() {
         let dir = tempfile::tempdir().expect("tempdir");
         let agents = dir.path().join("LaunchAgents");
-        let exe = PathBuf::from("/opt/stow/bin/stow-cli");
+        let exe = Path::new("/opt/stow/bin/stow-cli");
         let ctl = MockLaunchctl::default();
 
-        let first = install_macos(&agents, &exe, 501, &ctl).expect("first install");
+        let first = install_macos(&agents, exe, 501, &ctl).expect("first install");
         assert!(first.loaded);
         assert!(first.plist.is_file());
 
-        let second = install_macos(&agents, &exe, 501, &ctl).expect("second install");
+        let second = install_macos(&agents, exe, 501, &ctl).expect("second install");
         assert!(
             !second.loaded,
             "repeated install must leave the agent alone"
