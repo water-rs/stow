@@ -1414,7 +1414,9 @@ fn deploy_edge_applies_triggers_after_promotion() {
             .position(|s| run_of(s).contains(needle))
             .unwrap_or_else(|| panic!("promote has no step running `{needle}`"))
     };
-    let promote = position("versions deploy --name stow-edge --yes \"$CANDIDATE_VERSION@100%\"");
+    let promote = position(
+        "versions deploy --name stow-edge --message \"deploy-edge: ${{ github.ref_name }}\" --yes \"$CANDIDATE_VERSION@100%\"",
+    );
     let triggers = position("wrangler triggers deploy");
     assert!(
         triggers > promote,
