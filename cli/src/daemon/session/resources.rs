@@ -6,7 +6,7 @@
 //! database is one pool per directory, and two sessions with different
 //! cache directories must never share a pool. The verified index slices a
 //! session fetched are held here too, so the next build on the directory
-//! does not read them again.
+//! reuses them in memory as long as the on-disk slice pointer still matches.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

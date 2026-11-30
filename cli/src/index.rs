@@ -208,11 +208,12 @@ type SliceCell = Arc<tokio::sync::OnceCell<IndexSlice>>;
 /// The verified slices a long-lived process holds across builds of one
 /// cache directory, by `(target, rustc_version)`.
 ///
-/// A held slice serves a later build for as long as the cached slice's
-/// pointer would have: inside `index_refresh_interval` of when this process
-/// obtained it, which is the rule [`ensure_slice`] serves a cached slice
-/// from disk by. Past that the next build asks the registry as it always
-/// did, and holds the answer.
+/// A held slice serves a later build inside `index_refresh_interval` as long
+/// as the on-disk slice pointer's `manifest_digest` still matches what this
+/// process holds — avoiding re-reading and decoding the slice blob when
+/// nothing changed, while picking up an out-of-process `stow index refresh`,
+/// `stow setup`, or `stow clean` on the very next build. Past the interval
+/// the next build asks the registry as it always did, and holds the answer.
 #[derive(Debug, Clone, Default)]
 pub struct HeldSlices {
     slices: Arc<std::sync::Mutex<BTreeMap<(String, String), HeldSlice>>>,
@@ -274,6 +275,8 @@ impl SliceFetches {
         cell.get_or_try_init(|| async {
             if let Some(held) = &self.held
                 && let Some(slice) = held.fresh(&key, config.index_refresh_interval)
+                && cached_slice_pointer_digest(config, target, rustc_version).await?
+                    == slice.manifest_digest
             {
                 return Ok(slice);
             }
@@ -1591,11 +1594,12 @@ mod tests {
     }
 
     /// A process that outlives builds holds the slice one build fetched:
-    /// the next build's memo answers from it inside the refresh interval
-    /// without reading the cache again, and fetches for itself once the
-    /// interval has passed.
+    /// the next build reuses the held `Arc` inside the refresh interval when
+    /// the on-disk pointer still names the same manifest digest, picks up an
+    /// out-of-process refresh (`stow index refresh`) immediately when the
+    /// pointer moves, and bypasses the held entry when the interval is zero.
     #[tokio::test]
-    async fn a_held_slice_serves_the_next_build_within_the_refresh_interval() {
+    async fn a_held_slice_serves_the_next_build_until_pointer_moves_or_interval_expires() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
         let dir = slice_dir(&config, TARGET, RUSTC);
@@ -1625,17 +1629,43 @@ mod tests {
             .expect("fetch");
         assert_eq!(first.manifest_digest.as_deref(), Some("sha256:aaaa"));
 
-        seed("sha256:bbbb", "bbbb").await;
-        let next_build = SliceFetches::backed_by(held.clone())
+        // With the on-disk pointer unchanged, the next build reuses the exact
+        // held Arc without re-reading or decoding the slice blob.
+        let reused = SliceFetches::backed_by(held.clone())
             .ensure(&config, TARGET, RUSTC)
             .await
             .expect("held");
-        assert_eq!(
-            next_build.manifest_digest.as_deref(),
-            Some("sha256:aaaa"),
-            "the next build is answered from the slice the process holds"
+        assert!(
+            Arc::ptr_eq(&first.index, &reused.index),
+            "unchanged pointer must reuse the held Arc without re-decoding"
         );
 
+        // An out-of-process `stow index refresh` commits a new pointer digest
+        // to disk; the next build through the resident daemon must observe it
+        // immediately rather than serving the stale held slice until TTL.
+        seed("sha256:bbbb", "bbbb").await;
+        let after_refresh = SliceFetches::backed_by(held.clone())
+            .ensure(&config, TARGET, RUSTC)
+            .await
+            .expect("reloaded after refresh");
+        assert_eq!(
+            after_refresh.manifest_digest.as_deref(),
+            Some("sha256:bbbb"),
+            "an updated on-disk pointer must invalidate the stale held slice"
+        );
+        assert!(!Arc::ptr_eq(&first.index, &after_refresh.index));
+
+        // Subsequent builds with the new pointer unchanged reuse the new Arc.
+        let reused_after_refresh = SliceFetches::backed_by(held.clone())
+            .ensure(&config, TARGET, RUSTC)
+            .await
+            .expect("held after refresh");
+        assert!(Arc::ptr_eq(
+            &after_refresh.index,
+            &reused_after_refresh.index
+        ));
+
+        // A zero interval never short-circuits on the held entry.
         let mut eager = test_config(tempdir.path());
         eager.index_refresh_interval = Duration::ZERO;
         let refetched = SliceFetches::backed_by(held)
@@ -1647,6 +1677,7 @@ mod tests {
             Some("sha256:bbbb"),
             "a zero interval holds nothing past the build that fetched it"
         );
+        assert!(!Arc::ptr_eq(&after_refresh.index, &refetched.index));
     }
 
     /// stow#817: with a cached slice and a registry that cannot confirm
