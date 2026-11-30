@@ -10,38 +10,54 @@ name: Measure acceleration
 on:
   workflow_dispatch:
     inputs:
+      preset:
+        description: Project preset (ripgrep, cargo-nextest, or custom — explicit project/ref/touch override the preset)
+        required: false
+        default: ripgrep
+        type: choice
+        options:
+          - ripgrep
+          - cargo-nextest
+          - custom
+      runner:
+        description: GitHub-hosted runner label
+        required: false
+        default: ubuntu-latest
+        type: string
       project:
-        description: Repository to build, as owner/name
-        required: true
-        default: BurntSushi/ripgrep
+        description: Repository to build, as owner/name or git URL (overrides preset; required for custom)
+        required: false
+        default: ""
         type: string
       ref:
-        description: Tag or commit of the project
-        required: true
+        description: Tag or commit of the project (overrides preset; required for custom)
+        required: false
+        default: ""
         type: string
       cargo-args:
-        description: Arguments after `cargo build`
+        description: Arguments after `cargo build` (overrides preset)
         required: false
         default: ""
         type: string
       touch:
-        description: Workspace source file touched before each incremental build, relative to the project root
-        required: true
+        description: Workspace source file touched before each incremental build, relative to the project root (overrides preset; required for custom)
+        required: false
+        default: ""
         type: string
       rustc:
-        description: Toolchain every arm builds with — the one the published index was built for
-        required: true
-        default: "1.99.0"
+        description: Toolchain every arm builds with (empty resolves the runner's current stable rustc)
+        required: false
+        default: ""
         type: string
       rounds:
         description: How many times every arm runs its full build
         required: true
-        default: "3"
+        default: 3
         type: number
       increments:
         description: Incremental builds after each full build
         required: true
-        default: "5"
+        default: 5
         type: number
       prepare:
         description: Shell command run once in the project before measuring, for the system packages it needs
@@ -49,64 +65,151 @@ on:
         default: ""
         type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   measure:
-    name: ${{ inputs.project }}
-    runs-on: ubuntu-latest
+    name: ${{ inputs.project || inputs.preset }}
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
     # A large workspace builds five times per round; the bound is GitHub's
     # own six hours less the time to report.
     timeout-minutes: 350
     steps:
+      - name: Resolve target project
+        id: resolve
+        env:
+          PRESET: ${{ inputs.preset }}
+          INPUT_PROJECT: ${{ inputs.project }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_CARGO_ARGS: ${{ inputs.cargo-args }}
+          INPUT_TOUCH: ${{ inputs.touch }}
+        run: |
+          set -euo pipefail
+          case "$PRESET" in
+            ripgrep)
+              project="BurntSushi/ripgrep"
+              ref="16.0.0"
+              cargo_args=""
+              touch_file="crates/core/main.rs"
+              ;;
+            cargo-nextest)
+              project="nextest-rs/nextest"
+              ref="cargo-nextest-0.9.152"
+              cargo_args="--package cargo-nextest --no-default-features --features default-no-update"
+              touch_file="cargo-nextest/src/main.rs"
+              ;;
+            custom)
+              project=""
+              ref=""
+              cargo_args=""
+              touch_file=""
+              ;;
+            *)
+              echo "unknown preset: $PRESET" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ -n "$INPUT_PROJECT" ]; then project="$INPUT_PROJECT"; fi
+          if [ -n "$INPUT_REF" ]; then ref="$INPUT_REF"; fi
+          if [ -n "$INPUT_CARGO_ARGS" ]; then cargo_args="$INPUT_CARGO_ARGS"; fi
+          if [ -n "$INPUT_TOUCH" ]; then touch_file="$INPUT_TOUCH"; fi
+
+          if [ -z "$project" ] || [ -z "$ref" ] || [ -z "$touch_file" ]; then
+            echo "project, ref, and touch must all be non-empty (got project='$project', ref='$ref', touch='$touch_file')" >&2
+            exit 1
+          fi
+
+          is_url="false"
+          case "$project" in
+            *://* | git@*) is_url="true" ;;
+          esac
+
+          {
+            echo "project=$project"
+            echo "ref=$ref"
+            echo "cargo_args=$cargo_args"
+            echo "touch=$touch_file"
+            echo "is_url=$is_url"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
+
       - name: Build the CLI under measurement
         run: cargo build --release -p stow-cli
+
       - name: Install the toolchain the arms build with
+        id: rustc
         env:
-          RUSTC: ${{ inputs.rustc }}
-        run: rustup toolchain install "$RUSTC" --profile minimal
+          INPUT_RUSTC: ${{ inputs.rustc }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_RUSTC" ]; then
+            version="$INPUT_RUSTC"
+          else
+            version="$(rustc --version | awk '{print $2}')"
+          fi
+          rustup toolchain install "$version" --profile minimal
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.resolve.outputs.is_url == 'false'
         with:
-          repository: ${{ inputs.project }}
-          ref: ${{ inputs.ref }}
+          repository: ${{ steps.resolve.outputs.project }}
+          ref: ${{ steps.resolve.outputs.ref }}
           path: project
           persist-credentials: false
+
+      - name: Clone custom git URL
+        if: steps.resolve.outputs.is_url == 'true'
+        env:
+          PROJECT_URL: ${{ steps.resolve.outputs.project }}
+          PROJECT_REF: ${{ steps.resolve.outputs.ref }}
+        run: |
+          set -euo pipefail
+          git init project
+          git -C project fetch --depth 1 "$PROJECT_URL" "$PROJECT_REF"
+          git -C project checkout --detach FETCH_HEAD
+
       - name: Prepare the project
         if: inputs.prepare != ''
         working-directory: project
         env:
           PREPARE: ${{ inputs.prepare }}
         run: bash -euo pipefail -c "$PREPARE"
+
       - name: Measure
         env:
-          PROJECT: ${{ inputs.project }}
-          RUSTC: ${{ inputs.rustc }}
-          TOUCH: ${{ inputs.touch }}
+          PROJECT: ${{ steps.resolve.outputs.project }}
+          RUSTC_VERSION: ${{ steps.rustc.outputs.version }}
+          TOUCH: ${{ steps.resolve.outputs.touch }}
           ROUNDS: ${{ inputs.rounds }}
           INCREMENTS: ${{ inputs.increments }}
-          CARGO_ARGS: ${{ inputs.cargo-args }}
+          CARGO_ARGS: ${{ steps.resolve.outputs.cargo_args }}
         run: |
           python3 scripts/measure-acceleration.py \
             --stow "$PWD/target/release/stow-cli" \
             --project "$PWD/project" \
             --project-name "$PROJECT" \
-            --rustc "$RUSTC" \
+            --rustc "$RUSTC_VERSION" \
             --touch "$TOUCH" \
             --rounds "$ROUNDS" \
             --increments "$INCREMENTS" \
             --cargo-args="$CARGO_ARGS" \
             --out "$RUNNER_TEMP/measure" \
             --summary "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

@@ -705,3 +705,71 @@ fn rollback_workflow_secret_scoping_and_deploy_edge_tag_message() {
         "promote must stamp release tag in deployment message: {promote_run}"
     );
 }
+
+#[test]
+fn measure_acceleration_workflow_is_manual_only_and_bounded() {
+    let wf = load_yaml(".github/workflows/measure-acceleration.yml");
+
+    // `workflow_dispatch`-only — never fires on push/pull_request/schedule.
+    let triggers: BTreeSet<String> = field(&wf, "on")
+        .and_then(Value::as_mapping)
+        .expect("on mapping")
+        .keys()
+        .map(scalar)
+        .collect();
+    assert_eq!(triggers, BTreeSet::from(["workflow_dispatch".to_owned()]));
+
+    // Top-level permissions stay empty; the job grants only contents:read.
+    let top_permissions = field(&wf, "permissions")
+        .and_then(Value::as_mapping)
+        .expect("top-level permissions mapping");
+    assert!(
+        top_permissions.is_empty(),
+        "top-level permissions must be empty: {top_permissions:?}"
+    );
+    assert_eq!(
+        at(&wf, "jobs.measure.permissions.contents")
+            .map(scalar)
+            .as_deref(),
+        Some("read")
+    );
+
+    let timeout = at(&wf, "jobs.measure.timeout-minutes")
+        .and_then(Value::as_i64)
+        .expect("measure timeout-minutes");
+    assert!(
+        (1..=360).contains(&timeout),
+        "unexpected timeout: {timeout}"
+    );
+
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.preset.default")
+            .map(scalar)
+            .as_deref(),
+        Some("ripgrep")
+    );
+    let presets: BTreeSet<String> =
+        string_list(at(&wf, "on.workflow_dispatch.inputs.preset.options"))
+            .into_iter()
+            .collect();
+    assert_eq!(
+        presets,
+        BTreeSet::from([
+            "ripgrep".to_owned(),
+            "cargo-nextest".to_owned(),
+            "custom".to_owned(),
+        ])
+    );
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.runner.default")
+            .map(scalar)
+            .as_deref(),
+        Some("ubuntu-latest")
+    );
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.rounds.default")
+            .map(scalar)
+            .as_deref(),
+        Some("3")
+    );
+}
