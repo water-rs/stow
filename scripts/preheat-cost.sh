@@ -71,6 +71,11 @@
 #                                  preheat-admin.yml value)
 #   STOW_PREHEAT_COST_PROJECTS     submit only the first N repositories of
 #                                  preheat/projects.toml (default: all)
+#   STOW_PREHEAT_COST_FAMILY       runner family shard (default "all";
+#                                  one of all, linux, macos, windows; also
+#                                  selectable via `--family <family>`,
+#                                  mutually exclusive with
+#                                  STOW_PREHEAT_COST_TARGETS)
 #   STOW_PREHEAT_COST_TARGETS      comma-separated targets for every lane
 #                                  (default: every CI_TARGET_TRIPLES entry)
 #   STOW_PREHEAT_COST_MAX_JOBS     scheduler dispatch cap (default 45 —
@@ -99,6 +104,32 @@ set -m
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+FAMILY="${STOW_PREHEAT_COST_FAMILY:-all}"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --family)
+            [ "$#" -ge 2 ] || { echo "[preheat-cost] ERROR: --family requires a value" >&2; exit 1; }
+            FAMILY="$2"
+            shift 2
+            ;;
+        --family=*)
+            FAMILY="${1#--family=}"
+            shift
+            ;;
+        *)
+            echo "[preheat-cost] ERROR: unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+case "$FAMILY" in
+    all|linux|macos|windows) ;;
+    *)
+        echo "[preheat-cost] ERROR: unknown family '$FAMILY' (expected: all, linux, macos, windows)" >&2
+        exit 1
+        ;;
+esac
+
 EDGE_PORT=8790
 INSPECTOR_PORT=9232
 # The mock manifest pins the registry and local CI to these ports
@@ -122,6 +153,27 @@ READY_DEADLINE="${STOW_E2E_READY_DEADLINE:-600}"
 LIMIT="${STOW_PREHEAT_COST_LIMIT:-100}"
 PROJECTS="${STOW_PREHEAT_COST_PROJECTS:-}"
 TARGETS="${STOW_PREHEAT_COST_TARGETS:-}"
+if [ "$FAMILY" != "all" ]; then
+    if [ -n "$TARGETS" ]; then
+        echo "[preheat-cost] ERROR: cannot set both --family/STOW_PREHEAT_COST_FAMILY='$FAMILY' and STOW_PREHEAT_COST_TARGETS" >&2
+        exit 1
+    fi
+    # Exact partition of `stow_types::api::RunnerFamily::targets()` — the
+    # three runner families share no target or host triple, so their waves
+    # are independent; `admin/tests/release_gate.rs` pins these lists equal
+    # to `CI_TARGET_TRIPLES`.
+    case "$FAMILY" in
+        linux)
+            TARGETS="aarch64-linux-android,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,wasm32-unknown-unknown"
+            ;;
+        macos)
+            TARGETS="aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim"
+            ;;
+        windows)
+            TARGETS="x86_64-pc-windows-msvc,aarch64-pc-windows-msvc"
+            ;;
+    esac
+fi
 MAX_JOBS="${STOW_PREHEAT_COST_MAX_JOBS:-45}"
 MAX_MACOS_JOBS="${STOW_PREHEAT_COST_MAX_MACOS_JOBS:-11}"
 PHASE_DEADLINE="${STOW_PREHEAT_COST_DEADLINE:-21600}"
@@ -315,7 +367,7 @@ if [ -n "$TARGETS" ]; then
 fi
 
 log "work dir: $WORK_DIR"
-log "rustc $RUSTC_VERSION; top-binaries limit $LIMIT; projects ${PROJECTS:-all}; targets ${TARGETS:-every CI target}"
+log "rustc $RUSTC_VERSION; family $FAMILY; top-binaries limit $LIMIT; projects ${PROJECTS:-all}; targets ${TARGETS:-every CI target}"
 log "dispatch caps: $MAX_JOBS ($MAX_MACOS_JOBS macOS)"
 
 cd "$REPO_ROOT"

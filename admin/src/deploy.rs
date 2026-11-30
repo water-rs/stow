@@ -68,6 +68,9 @@ pub enum DeployCommand {
     /// Compare a deploy window's metrics against the pre-deploy baseline
     /// window and print a promote/rollback verdict.
     Verdict(VerdictArgs),
+    /// Roll production back to a previous release tag (edge Worker version
+    /// and/or CLI GitHub Release `latest`), with no canary or wait timer.
+    Rollback(crate::rollback::RollbackArgs),
 }
 
 /// Which half of a split deployment the verdict is judging. The metrics
@@ -690,6 +693,7 @@ const PROMOTED_QUERY: &str = include_str!("../queries/deploy-promoted.graphql");
 pub async fn run(args: DeployArgs, output: Output) -> stow_types::error::Result<()> {
     match args.command {
         DeployCommand::Verdict(args) => verdict(args, output).await,
+        DeployCommand::Rollback(args) => crate::rollback::run(args, output).await,
     }
 }
 

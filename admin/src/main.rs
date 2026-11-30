@@ -34,6 +34,7 @@ mod queue;
 mod render;
 mod request;
 mod resolve;
+mod rollback;
 mod runs;
 mod rust_channel;
 mod scheduler;
