@@ -20,7 +20,8 @@ use tracing::Instrument as _;
 
 use super::invocation::{Refusal, RefusalPolicy, VerifiedInvocation};
 use crate::daemon::wrapper::{
-    Answer, ArtifactNotifications, CcCompiled, CcLookup, CompileCommand, Compiled, Plan, Request,
+    Answer, ArtifactNotifications, CcCompiled, CcDepfileWrite, CcLookup, CcPlanRequest,
+    CcPreprocessedRequest, CompileCommand, Compiled, Plan, Request,
 };
 use crate::toolchain::BuildToolchain;
 
@@ -65,6 +66,12 @@ pub trait Handler: Send + Sync + 'static {
     /// the database themselves. `None` — the default — when the handler
     /// has no C/C++ cache to answer from.
     fn cc_config(self: &Arc<Self>) -> Option<&crate::config::StowConfig> {
+        None
+    }
+
+    /// Daemon-shared in-memory C/C++ compiler fingerprint cache and
+    /// settled-file hash memo for direct-mode lookups.
+    fn cc_cache(self: &Arc<Self>) -> Option<&crate::cc::CcDaemonCache> {
         None
     }
 
@@ -385,11 +392,19 @@ impl Drop for Completion {
 /// the unit in flight until the report's bookkeeping ends. A connection
 /// that ends first drops it, completing the unit, so no dependent waits
 /// on bookkeeping that will never run (stow#618).
-pub struct Flight<P> {
-    pending: P,
-    /// `None` for a compile that records nothing — a refused request
-    /// compiled uncached, or an invocation whose outputs cannot be named.
-    completion: Option<Completion>,
+pub struct Flight<P>(FlightKind<P>);
+
+enum FlightKind<P> {
+    /// An in-flight rustc compile awaiting [`Request::Compiled`].
+    Rustc {
+        pending: P,
+        /// `None` for a compile that records nothing — a refused request
+        /// compiled uncached, or an invocation whose outputs cannot be named.
+        completion: Option<Completion>,
+    },
+    /// An in-flight C/C++ compile between [`Request::CcPlan`],
+    /// [`Request::CcPreprocessed`], and [`Request::CcCompiled`].
+    Cc(Box<crate::cc::CcFlight>),
 }
 
 /// The output paths a locally-compiled unit's bookkeeping records in
@@ -464,7 +479,9 @@ pub async fn finish_report<H: Handler>(handler: &Arc<H>, work: ReportWork<H::Pen
         } => handler.compiled(pending, success, compile_time).await,
         ReportKind::Cc(record) => {
             if let Some(config) = handler.cc_config() {
-                crate::cc::write_record(config, record).await;
+                let fallback_cache = crate::cc::CcDaemonCache::default();
+                let cc_cache = handler.cc_cache().unwrap_or(&fallback_cache);
+                crate::cc::write_record(config, cc_cache, record).await;
             }
         }
     }
@@ -522,11 +539,212 @@ pub async fn answer_request<H: Handler>(
                 .cc_config()
                 .is_some_and(|config| config.cache.uses_cc_cache()),
         }),
+        Request::CcPlan(plan) => answer_cc_plan(handler, flight, plan).await,
+        Request::CcPreprocessed(prep) => answer_cc_preprocessed(handler, flight, prep).await,
         Request::CcLookup(lookup) => answer_cc_lookup(handler, lookup).await,
-        Request::CcCompiled(report) => answer_cc_compiled(handler, report).await,
+        Request::CcCompiled(report) => answer_cc_compiled(handler, flight, report).await,
         Request::Describe(_) => {
             Reply::failed("the build's session is open, so the daemon asked nothing to describe")
         }
+    }
+}
+
+/// Locate a cached C/C++ object locally or via the optional remote bucket.
+async fn locate_or_pull_cc_object(
+    config: &crate::config::StowConfig,
+    cache_key: &str,
+) -> stow_types::error::Result<Option<std::path::PathBuf>> {
+    match crate::cc::locate_cached_object(config, cache_key).await {
+        Ok(Some(object)) => Ok(Some(object)),
+        Ok(None) => match Box::pin(crate::bucket_cache::pull_cc_object(config, cache_key)).await {
+            Ok(found) => Ok(found),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    cache_key = %cache_key,
+                    "remote bucket C/C++ cache pull failed; falling back to local compile"
+                );
+                Ok(None)
+            }
+        },
+        Err(error) => Err(error),
+    }
+}
+
+/// Plan a C/C++ compile in the daemon: reuse a cached compiler fingerprint and
+/// try a direct-mode header manifest lookup before asking the wrapper to run
+/// `cc -E` (or `cc --version`).
+async fn answer_cc_plan<H: Handler>(
+    handler: &Arc<H>,
+    flight: &mut Option<Flight<H::Pending>>,
+    plan: CcPlanRequest,
+) -> Reply<H::Pending> {
+    if flight.is_some() {
+        return Reply::failed("a C/C++ plan arrived on a connection whose compile is unreported");
+    }
+    let Some(config) = handler.cc_config() else {
+        return Reply::answer(Answer::CcPassthrough);
+    };
+    if !config.cache.uses_cc_cache() {
+        return Reply::answer(Answer::CcPassthrough);
+    }
+    let (compiler, compiler_env, ambient_env, path_env, args, cwd, out_dir) = match (
+        plan.compiler(),
+        plan.compiler_env(),
+        plan.env(),
+        plan.path_env(),
+        plan.args(),
+        plan.cwd(),
+        plan.out_dir(),
+    ) {
+        (Ok(c), Ok(ce), Ok(ae), Ok(pe), Ok(a), Ok(cwd), Ok(od)) => (c, ce, ae, pe, a, cwd, od),
+        (Err(e), _, _, _, _, _, _)
+        | (_, Err(e), _, _, _, _, _)
+        | (_, _, Err(e), _, _, _, _)
+        | (_, _, _, Err(e), _, _, _)
+        | (_, _, _, _, Err(e), _, _)
+        | (_, _, _, _, _, Err(e), _)
+        | (_, _, _, _, _, _, Err(e)) => return Reply::failed(e),
+    };
+
+    let config_owned = config.clone();
+    let cc_cache = handler.cc_cache().cloned().unwrap_or_default();
+    let decision = smol::unblock(move || {
+        crate::cc::plan_cc_in_daemon_blocking(
+            &config_owned,
+            &cc_cache,
+            &compiler,
+            compiler_env,
+            ambient_env,
+            path_env.as_deref(),
+            &args,
+            cwd,
+            out_dir,
+        )
+    })
+    .await;
+
+    match decision {
+        crate::cc::DaemonCcPlan::Passthrough => Reply::answer(Answer::CcPassthrough),
+        crate::cc::DaemonCcPlan::DirectCandidate {
+            matched,
+            flight: cc_flight,
+        } => match locate_or_pull_cc_object(config, &matched.cache_key).await {
+            Ok(Some(object)) => {
+                let output_path = super::os_bytes::encode(cc_flight.parsed.output_path.as_os_str());
+                let depfile = matched
+                    .depfile
+                    .map(|(path, contents)| CcDepfileWrite::new(&path, contents));
+                Reply {
+                    answer: Answer::CcDirectHit {
+                        object: super::os_bytes::encode(object.as_os_str()),
+                        output_path,
+                        depfile,
+                    },
+                    work: Some(ReportWork {
+                        completion: None,
+                        kind: ReportKind::Cc(crate::cc::CcRecord::Hit {
+                            cache_key: matched.cache_key,
+                            direct: true,
+                            direct_manifest: None,
+                        }),
+                    }),
+                }
+            }
+            Ok(None) => {
+                // Object was evicted while the manifest remained: fall back to
+                // `cc -E`, still reusing the cached compiler fingerprint.
+                let compiler_fingerprint = cc_flight.compiler_fingerprint.clone();
+                *flight = Some(Flight(FlightKind::Cc(cc_flight)));
+                Reply::answer(Answer::CcPreprocess {
+                    compiler_fingerprint,
+                })
+            }
+            Err(error) => Reply::failed(format!("C/C++ direct cache lookup failed: {error}")),
+        },
+        crate::cc::DaemonCcPlan::NeedPreprocess { flight: cc_flight } => {
+            let compiler_fingerprint = cc_flight.compiler_fingerprint.clone();
+            *flight = Some(Flight(FlightKind::Cc(cc_flight)));
+            Reply::answer(Answer::CcPreprocess {
+                compiler_fingerprint,
+            })
+        }
+    }
+}
+
+/// Finish the lookup half of a C/C++ compile after the wrapper ran `cc -E`
+/// (and `cc --version` if needed). Caches any newly learned compiler
+/// fingerprint and schedules direct-manifest recording on hit or after compile.
+async fn answer_cc_preprocessed<H: Handler>(
+    handler: &Arc<H>,
+    flight: &mut Option<Flight<H::Pending>>,
+    prep: CcPreprocessedRequest,
+) -> Reply<H::Pending> {
+    let Some(config) = handler.cc_config() else {
+        return Reply::failed("the build has no config for the C/C++ cache");
+    };
+    if !config.cache.uses_cc_cache() {
+        return Reply::failed("the C/C++ cache layer is off for this build");
+    }
+    if !crate::cc::is_cache_key(&prep.cache_key) {
+        return Reply::failed("malformed C/C++ cache key");
+    }
+    let Some(Flight(FlightKind::Cc(mut cc_flight))) = flight.take() else {
+        return Reply::failed("the connection has no C/C++ plan awaiting preprocessing");
+    };
+    if let Some(learned) = prep.learned_fingerprint {
+        if let Some(ref key) = cc_flight.fingerprint_key
+            && let Some(cc_cache) = handler.cc_cache()
+        {
+            cc_cache.insert_fingerprint(key.clone(), learned.clone());
+        }
+        cc_flight.compiler_fingerprint = Some(learned);
+    }
+
+    let pending_manifest = if cc_flight.parsed.direct_eligible
+        && let Some(ref compiler_fingerprint) = cc_flight.compiler_fingerprint
+        && let Some(direct) = prep.direct
+    {
+        match direct.included_paths() {
+            Ok(included_paths) => Some(Box::new(crate::cc::PendingDirectManifest {
+                cache_key: prep.cache_key.clone(),
+                compiler_fingerprint: compiler_fingerprint.clone(),
+                compiler_env: cc_flight.compiler_env.clone(),
+                ambient_env: cc_flight.ambient_env.clone(),
+                parsed: cc_flight.parsed.clone(),
+                cwd: cc_flight.cwd.clone(),
+                out_dir: cc_flight.out_dir.clone(),
+                out_dir_prefixes: cc_flight.out_dir_prefixes.clone(),
+                included_paths,
+                embeds_out_dir: direct.embeds_out_dir,
+                depfile_bytes: direct.depfile_bytes,
+            })),
+            Err(error) => return Reply::failed(error),
+        }
+    } else {
+        None
+    };
+
+    match locate_or_pull_cc_object(config, &prep.cache_key).await {
+        Ok(Some(object)) => Reply {
+            answer: Answer::CcHit {
+                object: super::os_bytes::encode(object.as_os_str()),
+            },
+            work: Some(ReportWork {
+                completion: None,
+                kind: ReportKind::Cc(crate::cc::CcRecord::Hit {
+                    cache_key: prep.cache_key,
+                    direct: false,
+                    direct_manifest: pending_manifest,
+                }),
+            }),
+        },
+        Ok(None) => {
+            cc_flight.pending_manifest = pending_manifest.map(|boxed| *boxed);
+            *flight = Some(Flight(FlightKind::Cc(cc_flight)));
+            Reply::answer(Answer::CcMiss)
+        }
+        Err(error) => Reply::failed(format!("C/C++ cache lookup failed: {error}")),
     }
 }
 
@@ -544,27 +762,7 @@ async fn answer_cc_lookup<H: Handler>(handler: &Arc<H>, lookup: CcLookup) -> Rep
     if !crate::cc::is_cache_key(&lookup.cache_key) {
         return Reply::failed("malformed C/C++ cache key");
     }
-    let located = match crate::cc::locate_cached_object(config, &lookup.cache_key).await {
-        Ok(Some(object)) => Ok(Some(object)),
-        Ok(None) => match Box::pin(crate::bucket_cache::pull_cc_object(
-            config,
-            &lookup.cache_key,
-        ))
-        .await
-        {
-            Ok(found) => Ok(found),
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    cache_key = %lookup.cache_key,
-                    "remote bucket C/C++ cache pull failed; falling back to local compile"
-                );
-                Ok(None)
-            }
-        },
-        Err(error) => Err(error),
-    };
-    match located {
+    match locate_or_pull_cc_object(config, &lookup.cache_key).await {
         Ok(Some(object)) => Reply {
             answer: Answer::CcHit {
                 object: super::os_bytes::encode(object.as_os_str()),
@@ -573,6 +771,8 @@ async fn answer_cc_lookup<H: Handler>(handler: &Arc<H>, lookup: CcLookup) -> Rep
                 completion: None,
                 kind: ReportKind::Cc(crate::cc::CcRecord::Hit {
                     cache_key: lookup.cache_key,
+                    direct: false,
+                    direct_manifest: None,
                 }),
             }),
         },
@@ -586,7 +786,22 @@ async fn answer_cc_lookup<H: Handler>(handler: &Arc<H>, lookup: CcLookup) -> Rep
 /// the wrapper's output file may be rewritten as soon as the compiler's
 /// caller moves on — and the publish, the LRU row, the eviction pass and
 /// the statistic follow it.
-async fn answer_cc_compiled<H: Handler>(handler: &Arc<H>, report: CcCompiled) -> Reply<H::Pending> {
+async fn answer_cc_compiled<H: Handler>(
+    handler: &Arc<H>,
+    flight: &mut Option<Flight<H::Pending>>,
+    report: CcCompiled,
+) -> Reply<H::Pending> {
+    let direct_manifest = match flight.take() {
+        Some(Flight(FlightKind::Cc(cc_flight))) => cc_flight
+            .pending_manifest
+            .filter(|pending| pending.cache_key == report.cache_key)
+            .map(Box::new),
+        Some(other) => {
+            *flight = Some(other);
+            None
+        }
+        None => None,
+    };
     let Some(config) = handler.cc_config() else {
         return Reply::failed("the build has no config for the C/C++ cache");
     };
@@ -628,6 +843,7 @@ async fn answer_cc_compiled<H: Handler>(handler: &Arc<H>, report: CcCompiled) ->
         crate::cc::CcRecord::Compiled {
             cache_key: report.cache_key,
             staged,
+            direct_manifest,
         }
     } else {
         crate::cc::CcRecord::Failed {
@@ -722,10 +938,10 @@ async fn answer_plan<H: Handler>(
                 // a pending that does no bookkeeping, and no unit is
                 // registered for a compile nothing recorded.
                 Settled::CompileUncached => {
-                    *flight = Some(Flight {
+                    *flight = Some(Flight(FlightKind::Rustc {
                         pending: H::Pending::default(),
                         completion: None,
-                    });
+                    }));
                     Answer::Compile(as_requested)
                 }
             };
@@ -742,10 +958,10 @@ async fn answer_plan<H: Handler>(
             // The wrapper was told to compile: the unit is in flight
             // until the `Compiled` report's bookkeeping — or this
             // connection's end — completes it (stow#618).
-            *flight = Some(Flight {
+            *flight = Some(Flight(FlightKind::Rustc {
                 pending,
                 completion: recordable_paths.map(|paths| in_flight.register(paths)),
-            });
+            }));
             Answer::Compile(command)
         }
     }
@@ -781,10 +997,10 @@ fn settle_refusal<H: Handler>(handler: &Arc<H>, refusal: Refusal, request: &str)
 /// the session cannot use is refused — the wrapper is listening for the
 /// receipt.
 fn accept_report<P>(flight: &mut Option<Flight<P>>, report: &Compiled) -> Reply<P> {
-    let Some(Flight {
+    let Some(Flight(FlightKind::Rustc {
         pending,
         completion,
-    }) = flight.take()
+    })) = flight.take()
     else {
         return Reply::failed("the connection has no compile awaiting a report");
     };
