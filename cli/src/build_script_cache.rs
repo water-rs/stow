@@ -352,7 +352,7 @@ pub fn plan_build_script_blocking(
         toolchain.release(),
         toolchain.host_target(),
     );
-    let cc_fingerprint = lookup_cached_cc_fingerprint(cc_cache, &invocation_env, cwd);
+    let cc_fingerprint = lookup_or_probe_cc_fingerprint(cc_cache, &invocation_env, cwd);
     let cache_key = compute_cache_key(
         &real_binary_sha256,
         &eligible.pkg_name,
@@ -922,13 +922,14 @@ fn compute_cache_key(
     if let Some(fp) = cc_fingerprint {
         hash_field(&mut hasher, b"cc_fp", fp);
     }
+    let heel_sandboxed = lookup_env(invocation_env, "HEEL_IPC_ENDPOINT").is_some();
     let mut sorted_env: Vec<(&[u8], std::borrow::Cow<'_, [u8]>)> = invocation_env
         .iter()
         .filter(|(k, _)| !is_excluded_env_var(k))
         .map(|(k, v)| {
             (
                 k.as_encoded_bytes(),
-                normalize_env_value_for_key(k, v, output_roots),
+                normalize_env_value_for_key(k, v, output_roots, heel_sandboxed),
             )
         })
         .collect();
@@ -946,17 +947,54 @@ fn hash_field(hasher: &mut blake3::Hasher, tag: &[u8], bytes: &[u8]) {
     hasher.update(bytes);
 }
 
+/// Sentinel replacing `heel`'s ephemeral loopback audit proxy URL
+/// (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) in proxy env vars
+/// when running inside a `heel` sandbox.
+const HEEL_LOOPBACK_PROXY_SENTINEL: &[u8] = b"__STOW_HEEL_LOOPBACK_PROXY__";
+
+const fn is_proxy_env_var(name: &str) -> bool {
+    name.eq_ignore_ascii_case("HTTP_PROXY") || name.eq_ignore_ascii_case("HTTPS_PROXY")
+}
+
+fn is_loopback_http_proxy(value: &OsStr) -> bool {
+    let Some(text) = value.to_str() else {
+        return false;
+    };
+    let Some(rest) = text
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| text.strip_prefix("http://[::1]:"))
+    else {
+        return false;
+    };
+    let port = rest.strip_suffix('/').unwrap_or(rest);
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_heel_shim_path_entry(entry: &Path) -> bool {
+    entry
+        .components()
+        .any(|comp| comp.as_os_str() == OsStr::new(".heel"))
+}
+
 /// Cargo prepends `<build_dir>/<profile>/deps` and `<build_dir>/<profile>` to
 /// the dynamic loader search path (`DYLD_FALLBACK_LIBRARY_PATH` /
-/// `LD_LIBRARY_PATH` / `PATH` on Windows) before spawning a build script.
-/// Strip entries under `output_roots` so portable entries hit across clean
-/// target directories while preserving every system, sysroot, and custom
-/// directory entry.
+/// `LD_LIBRARY_PATH` / `PATH` on Windows) before spawning a build script, and
+/// `heel` prepends its per-sandbox `.heel/wrappers` dir to `PATH` and sets
+/// loopback proxy env vars with an ephemeral port per sandbox. Normalize those
+/// ephemeral per-invocation segments while preserving every system, sysroot,
+/// and user-configured directory or proxy.
 fn normalize_env_value_for_key<'a>(
     name: &OsStr,
     value: &'a OsStr,
     output_roots: &OutputRoots,
+    heel_sandboxed: bool,
 ) -> std::borrow::Cow<'a, [u8]> {
+    if heel_sandboxed
+        && name.to_str().is_some_and(is_proxy_env_var)
+        && is_loopback_http_proxy(value)
+    {
+        return std::borrow::Cow::Borrowed(HEEL_LOOPBACK_PROXY_SENTINEL);
+    }
     let is_loader_path = name.to_str().is_some_and(|s| {
         s.eq_ignore_ascii_case("PATH")
             || matches!(
@@ -970,7 +1008,10 @@ fn normalize_env_value_for_key<'a>(
     let mut kept = Vec::new();
     let mut stripped_any = false;
     for entry in std::env::split_paths(value) {
-        if !entry.as_os_str().is_empty() && path_within_output_roots(&entry, output_roots) {
+        if !entry.as_os_str().is_empty()
+            && (path_within_output_roots(&entry, output_roots)
+                || (heel_sandboxed && is_heel_shim_path_entry(&entry)))
+        {
             stripped_any = true;
         } else {
             kept.push(entry);
@@ -1002,17 +1043,23 @@ fn is_excluded_env_var(name: &OsStr) -> bool {
     if s.len() >= 5 && s[..5].eq_ignore_ascii_case("STOW_") {
         return true;
     }
+    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("HEEL_") {
+        return true;
+    }
     matches!(
         s,
         "OUT_DIR"
             | "NUM_JOBS"
             | "CARGO_MAKEFLAGS"
             | "MAKEFLAGS"
+            | "MFLAGS"
+            | "MAKELEVEL"
             | "PWD"
             | "OLDPWD"
             | "SHLVL"
             | "_"
             | "TMPDIR"
+            | "TEMPDIR"
             | "TEMP"
             | "TMP"
             | "CARGO_TARGET_TMPDIR"
@@ -1021,17 +1068,50 @@ fn is_excluded_env_var(name: &OsStr) -> bool {
     )
 }
 
-fn lookup_cached_cc_fingerprint(
+fn is_stow_cc_shim(raw: &OsStr) -> bool {
+    Path::new(raw)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|stem| {
+            stem.eq_ignore_ascii_case("stow-cc")
+                || stem.eq_ignore_ascii_case("stow-cxx")
+                || stem.eq_ignore_ascii_case("stow-cc-launcher")
+        })
+}
+
+fn lookup_or_probe_cc_fingerprint(
     cc_cache: &CcDaemonCache,
     invocation_env: &[(OsString, OsString)],
     cwd: &Path,
 ) -> Option<Vec<u8>> {
-    let cc_raw =
-        lookup_env(invocation_env, "STOW_REAL_CC").or_else(|| lookup_env(invocation_env, "CC"))?;
+    let cc_raw = lookup_env(invocation_env, "STOW_REAL_CC")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            lookup_env(invocation_env, "CC").filter(|v| !v.is_empty() && !is_stow_cc_shim(v))
+        })
+        .or_else(|| {
+            #[cfg(unix)]
+            {
+                Some(OsStr::new("cc"))
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        })?;
     let path_env = lookup_env(invocation_env, "PATH");
     let key =
         crate::cc::resolve_compiler_fingerprint_key(cc_raw, &[], invocation_env, path_env, cwd)?;
-    cc_cache.get_fingerprint(&key)
+    if let Some(cached) = cc_cache.get_fingerprint(&key) {
+        return Some(cached);
+    }
+    let output = std::process::Command::new(key.invoked_path())
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    cc_cache.insert_fingerprint(key, output.stdout.clone());
+    Some(output.stdout)
 }
 
 fn lookup_env<'a>(env: &'a [(OsString, OsString)], key: &str) -> Option<&'a OsStr> {
@@ -1693,6 +1773,63 @@ mod tests {
         assert_ne!(
             key_b, key_custom,
             "custom library path entries must remain part of the key"
+        );
+    }
+
+    #[test]
+    fn cache_key_normalizes_heel_ephemeral_endpoint_proxy_and_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let roots = OutputRoots::new(dir.path().to_path_buf(), None);
+        let key_for = |sandbox: &str, http_proxy: &str, https_proxy: &str| {
+            let path = std::env::join_paths([
+                dir.path().join(format!("{sandbox}/.heel/wrappers")),
+                PathBuf::from("/usr/bin"),
+            ])
+            .expect("join path");
+            let env = vec![
+                (
+                    OsString::from("HEEL_IPC_ENDPOINT"),
+                    OsString::from(format!("/tmp/{sandbox}/ipc.sock")),
+                ),
+                (OsString::from("HTTP_PROXY"), OsString::from(http_proxy)),
+                (OsString::from("https_proxy"), OsString::from(https_proxy)),
+                (OsString::from("PATH"), path),
+            ];
+            super::compute_cache_key(
+                "binsha",
+                "jemalloc-sys",
+                "0.5.4",
+                "jemalloc-sys",
+                "0.5.4",
+                "index.crates.io-0123abcd",
+                b"rustc 1.100.0",
+                Some(b"gcc 13"),
+                &env,
+                &roots,
+            )
+        };
+        let key_1 = key_for(
+            "sandbox-1",
+            "http://127.0.0.1:41234",
+            "http://127.0.0.1:41234",
+        );
+        let key_2 = key_for(
+            "sandbox-2",
+            "http://127.0.0.1:59876",
+            "http://127.0.0.1:59876",
+        );
+        let key_corp = key_for(
+            "sandbox-2",
+            "http://proxy.corp.internal:8080",
+            "http://127.0.0.1:59876",
+        );
+        assert_eq!(
+            key_1, key_2,
+            "ephemeral heel endpoint, loopback proxy ports, and .heel/wrappers PATH must normalize identically"
+        );
+        assert_ne!(
+            key_2, key_corp,
+            "non-loopback corporate proxy must remain part of the key"
         );
     }
 }

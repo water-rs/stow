@@ -759,10 +759,17 @@ impl<O: Origin> Session<O> {
         {
             return None;
         }
-        parsed
+        let exe = parsed
             .output_binary_path(self.env_cache.toolchain.host_target())
             .ok()
-            .flatten()
+            .flatten()?;
+        Some(if exe.is_absolute() {
+            exe
+        } else if let Ok(Some(cwd)) = invocation_env.cwd() {
+            cwd.join(exe)
+        } else {
+            exe
+        })
     }
 
     /// Wrap an eligible crates.io build-script binary with the thin-client
@@ -797,13 +804,24 @@ impl<O: Origin> Session<O> {
 
     /// Remove any stale build-script launcher symlink before rustc compiles a
     /// build script into `exe_path`.
-    fn unwrap_build_script_before_compile(&self, parsed: &stow_types::rustc::ParsedRustcArgs) {
+    fn unwrap_build_script_before_compile(
+        &self,
+        parsed: &stow_types::rustc::ParsedRustcArgs,
+        invocation_env: &InvocationEnv,
+    ) {
         if !parsed.is_build_script() {
             return;
         }
-        let Ok(Some(exe_path)) = parsed.output_binary_path(self.env_cache.toolchain.host_target())
+        let Ok(Some(exe)) = parsed.output_binary_path(self.env_cache.toolchain.host_target())
         else {
             return;
+        };
+        let exe_path = if exe.is_absolute() {
+            exe
+        } else if let Ok(Some(cwd)) = invocation_env.cwd() {
+            cwd.join(exe)
+        } else {
+            exe
         };
         if let Err(error) =
             crate::wrapper_shim::unwrap_build_script_executable_if_wrapped(&exe_path)
@@ -890,7 +908,7 @@ impl<O: Origin> Handler for Session<O> {
             // before the compile waits on a dependency's records either.
             // The marker is the one a `Compile` decision writes before
             // rustc runs, for the reason `compile` states.
-            self.unwrap_build_script_before_compile(&parsed);
+            self.unwrap_build_script_before_compile(&parsed, &invocation_env);
             let target = parsed
                 .target
                 .clone()
@@ -923,7 +941,7 @@ impl<O: Origin> Handler for Session<O> {
             }
             Outcome::Compile(post) => {
                 if let Some(parsed) = post.parsed.as_ref() {
-                    self.unwrap_build_script_before_compile(parsed);
+                    self.unwrap_build_script_before_compile(parsed, &post.env);
                 }
                 Decision::Compile(post)
             }
