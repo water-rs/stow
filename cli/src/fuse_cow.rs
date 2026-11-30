@@ -199,19 +199,14 @@ mod linux {
         }
 
         /// Explicitly unmount this FUSE session, falling back to lazy
-        /// `fusermount3 -uz` if the mountpoint is still busy.
+        /// `fusermount3 -uz` if the mountpoint is still busy after
+        /// `fuser::BackgroundSession::drop` finishes its bounded unmount wait.
         pub fn unmount(&self) {
             let session = self
                 .session
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            if session.is_some()
-                && (is_fuse_mount(&self.mountpoint) || is_stale_fuse_mount(&self.mountpoint))
-                && unmount_clean(&self.mountpoint).is_err()
-            {
-                let _ = lazy_unmount(&self.mountpoint);
-            }
             if let Some(session) = session {
                 drop(session);
             }
@@ -460,30 +455,22 @@ mod linux {
         Some(unsafe { stat.assume_init() }.f_type)
     }
 
-    fn run_fusermount(mountpoint: &Path, flag: &str) -> io::Result<()> {
+    fn lazy_unmount(mountpoint: &Path) -> io::Result<()> {
         let tool = find_fusermount().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "neither fusermount3 nor fusermount found",
             )
         })?;
-        let status = Command::new(tool).arg(flag).arg(mountpoint).status()?;
+        let status = Command::new(tool).arg("-uz").arg(mountpoint).status()?;
         if status.success() {
             Ok(())
         } else {
             Err(io::Error::other(format!(
-                "fusermount {flag} {} exited with {status}",
+                "fusermount -uz {} exited with {status}",
                 mountpoint.display()
             )))
         }
-    }
-
-    fn unmount_clean(mountpoint: &Path) -> io::Result<()> {
-        run_fusermount(mountpoint, "-u")
-    }
-
-    fn lazy_unmount(mountpoint: &Path) -> io::Result<()> {
-        run_fusermount(mountpoint, "-uz")
     }
 
     /// Try to materialize `source` at the not-yet-existing `staged` path as a

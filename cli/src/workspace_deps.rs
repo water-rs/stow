@@ -357,6 +357,7 @@ async fn unit_graph_command(
     let subcommand = unit_graph_subcommand(action)?;
     let translated = unit_graph_args(action, cargo_args);
     let mut unit_graph = env.command("cargo")?;
+    clear_stow_rustc_wrappers(&mut unit_graph, current_dir, env);
     unit_graph
         .arg(subcommand)
         // Before the user's args: never lands behind a `--` terminator.
@@ -397,6 +398,72 @@ async fn unit_graph_command(
     }
     unit_graph.args(&translated);
     Ok((unit_graph, subcommand))
+}
+
+/// Clear `RUSTC_WRAPPER` / `RUSTC_WORKSPACE_WRAPPER` on an internal `cargo
+/// --unit-graph` child whenever the resolved cargo configuration points them
+/// at stow's own shim.
+///
+/// The shim passes cargo's `--print` / `-vV` probes through unchanged, so the
+/// unit graph is identical, while running probes through stow's wrapper would
+/// connect back to the daemon — or respawn a fresh daemon from a detached
+/// `__drain-misses` re-derivation right as `stow daemon stop` is waiting for
+/// `daemon.lock` to release. A user-configured wrapper stays untouched because
+/// it can legitimately change rustc's probe answers (same rule as
+/// `mold::link_eval_config`).
+fn clear_stow_rustc_wrappers(command: &mut Command, current_dir: &Path, env: &SessionEnv) {
+    let (clear_wrapper, clear_workspace_wrapper) = stow_wrappers_to_clear(current_dir, env);
+    if clear_wrapper {
+        command
+            .env("RUSTC_WRAPPER", "")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+    }
+    if clear_workspace_wrapper {
+        command
+            .env("RUSTC_WORKSPACE_WRAPPER", "")
+            .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER");
+    }
+}
+
+fn stow_wrappers_to_clear(current_dir: &Path, env: &SessionEnv) -> (bool, bool) {
+    let options = cargo_config2::ResolveOptions::default()
+        .cargo_home(env.cargo_home().map(Path::to_path_buf))
+        .env(env.environ().iter().cloned());
+    match cargo_config2::Config::load_with_options(current_dir, options) {
+        Ok(config) => (
+            config
+                .build
+                .rustc_wrapper
+                .as_deref()
+                .and_then(Path::to_str)
+                .is_some_and(crate::commands::is_stow_owned_value),
+            config
+                .build
+                .rustc_workspace_wrapper
+                .as_deref()
+                .and_then(Path::to_str)
+                .is_some_and(crate::commands::is_stow_owned_value),
+        ),
+        Err(_) => (
+            ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"]
+                .into_iter()
+                .any(|key| {
+                    env.var_os(key)
+                        .and_then(std::ffi::OsStr::to_str)
+                        .is_some_and(crate::commands::is_stow_owned_value)
+                }),
+            [
+                "RUSTC_WORKSPACE_WRAPPER",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            ]
+            .into_iter()
+            .any(|key| {
+                env.var_os(key)
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(crate::commands::is_stow_owned_value)
+            }),
+        ),
+    }
 }
 
 /// The read half of [`resolve_exact_dependency_graph`]'s run: the
@@ -4585,6 +4652,50 @@ mod unit_graph_tests {
             found.get(&key),
             Some(&std::collections::BTreeSet::from(["dlopen".to_owned()])),
             "precomputed non-additive features must survive JSON round-trip without re-walking disk"
+        );
+    }
+
+    #[test]
+    fn unit_graph_clears_stow_rustc_wrapper_and_preserves_user_wrapper() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cargo_home = dir.path().join("cargo-home");
+        std::fs::create_dir_all(&cargo_home).expect("create cargo home");
+        std::fs::write(
+            cargo_home.join("config.toml"),
+            "[build]\nrustc-wrapper = \"/opt/stow/tools/stow-rustc-wrapper\"\n",
+        )
+        .expect("write config.toml");
+
+        let stow_env = SessionEnv::new(
+            vec![(
+                OsString::from("CARGO_HOME"),
+                cargo_home.as_os_str().to_os_string(),
+            )],
+            dir.path().to_path_buf(),
+        );
+        assert_eq!(
+            super::stow_wrappers_to_clear(dir.path(), &stow_env),
+            (true, false),
+            "stow-owned build.rustc-wrapper in CARGO_HOME/config.toml must be cleared for --unit-graph"
+        );
+
+        let user_env = SessionEnv::new(
+            vec![
+                (
+                    OsString::from("CARGO_HOME"),
+                    cargo_home.as_os_str().to_os_string(),
+                ),
+                (
+                    OsString::from("RUSTC_WRAPPER"),
+                    OsString::from("/usr/local/bin/custom-wrapper"),
+                ),
+            ],
+            dir.path().to_path_buf(),
+        );
+        assert_eq!(
+            super::stow_wrappers_to_clear(dir.path(), &user_env),
+            (false, false),
+            "user-configured non-stow RUSTC_WRAPPER must stay intact for --unit-graph"
         );
     }
 }

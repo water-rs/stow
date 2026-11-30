@@ -251,15 +251,22 @@ class Lab:
             STOW_DAEMON_DIR=str(daemon_dir),
             STOW_NO_ANALYTICS="1",
         )
-        subprocess.run(
+        result = subprocess.run(
             [self.stow, "daemon", "stop"],
             cwd=self.project,
             env=env,
-            check=check,
+            check=False,
             timeout=120,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
         )
+        if check and result.returncode != 0:
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+            raise subprocess.CalledProcessError(
+                result.returncode, result.args, stderr=result.stderr
+            )
 
     def prepare(self):
         """Everything a sample must not pay for: sources and stow's setup."""
@@ -480,7 +487,7 @@ class Lab:
                     cache,
                     daemon_dir,
                     STOW_EDGE_URL=refused,
-                    STOW_REGISTRY_BASE_URL=f"{refused}/water-rs/stow",
+                    STOW_REGISTRY_BASE_URL=refused,
                 ),
                 0,
                 keep_daemon_between=False,
