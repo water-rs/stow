@@ -37,7 +37,7 @@ irm https://stow.waterui.dev/install.ps1 | iex
 ## 2. Running Builds and Maximizing Hit Rate
 
 - **After `stow setup`:** ordinary `cargo check`, `cargo build`, and `cargo test` automatically route through the per-user `stow` daemon.
-- **Driver commands (with or without `stow setup`):** `stow check`, `stow build`, and `stow test` accept Cargo flags (`--release`, `--manifest-path`, `--target`, `-p`, `--bin`), synthesize a cache-pinned `Cargo.lock` in a persistent per-workspace mirror, warm covered bundles asynchronously inside the daemon while Cargo runs, confine build scripts/proc-macros under `heel`, and fall back to plain Cargo if the toolchain is unsupported (e.g. nightly) or the edge is unreachable.
+- **Driver commands (with or without `stow setup`):** `stow check`, `stow build`, and `stow test` accept Cargo flags (`--release`, `--manifest-path`, `--target`, `-p`, `--bin`), synthesize a non-downgrading cache-pinned `Cargo.lock` in a persistent per-workspace mirror only when it strictly reduces uncovered units over the workspace's own lockfile, warm covered bundles asynchronously inside the daemon while Cargo runs, confine build scripts/proc-macros under `heel`, and fall back to plain Cargo if the toolchain is unsupported (e.g. nightly) or the edge is unreachable.
 - **Non-interactive compatible upgrades:** the public cache builds the latest patch on each semver-compatible line. In agent sessions and CI, pass `--silent-compatible-upgrades` (`stow check --silent-compatible-upgrades`) so recommended patch upgrades apply in a workspace mirror without blocking on an interactive prompt. Pass `--no-stow-resolver` when Cargo must use the exact unmodified `Cargo.lock` without lockfile synthesis.
 - **Check coverage first (read-only, zero network posts, evaluates `stow-resolver` synthesis unless `--no-stow-resolver` is passed):**
   ```sh
@@ -45,7 +45,7 @@ irm https://stow.waterui.dev/install.ps1 | iex
   ```
 - **Profile & toolchain caveats:**
   - Public prebuilts target the two most recent **stable** Rust releases (`rustup run stable ...`).
-  - `[profile.dev] lto = true` forces `-C linker-plugin-lto` on every dependency and disables public hits; set `lto = false` (or `"off"`) on `profile.dev` if fast dev builds are wanted.
+  - `[profile.dev]` settings not expressed by public identities (`lto` other than `false`/`"off"`, any `codegen-units`, or non-default `split-debuginfo`) disable the public cache for that build while the local cache continues to serve; remove or reset them on `profile.dev` if public hits are wanted.
   - On Linux, `mold` is required on both sides of the cache for linked units (proc-macros, dylibs); `stow setup` and `stow build` provision a pinned `mold` automatically without root.
 
 ## 3. Agent Sandboxes and the `stow` Daemon (Critical)

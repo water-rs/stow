@@ -22,9 +22,9 @@ edge. Detailed trust analysis lives in
 
 The production manifest is [`edge/Skyzen.toml`](../edge/Skyzen.toml). It
 declares the `Scheduler` Durable Object with its
-`v1` class declaration, the seven runtime `[[secret]]` names (never values), the
-non-secret `vars`, and the `stow.waterui.dev` Workers Custom Domain via
-`[cloudflare.raw]` routes.
+`v1` class declaration, the eight runtime `[[secret]]` names (never values), the
+non-secret `vars`, and the path-scoped `stow.waterui.dev/api/*` Worker route via
+`[cloudflare.raw]` routes (Cloudflare Pages owns the `stow.waterui.dev` custom domain).
 
 1. Set the Worker secrets. Each name must be declared in `[[secret]]`
    first, which the manifest already does:
@@ -32,9 +32,10 @@ non-secret `vars`, and the `stow.waterui.dev` Workers Custom Domain via
    ```sh
    skyzen secret set GITHUB_APP_PRIVATE_KEY  # stow-ci GitHub App PEM; same key as the STOW_APP_PRIVATE_KEY repository secret
    skyzen secret set STOW_POW_CHALLENGE_SECRET  # HMAC key for enqueue-admission challenges
-   skyzen secret set TURNSTILE_SECRET_KEY       # Turnstile secret key paired with the TURNSTILE_SITE_KEY var
+   skyzen secret set TURNSTILE_SECRET_KEY       # Turnstile secret key paired with the site's Turnstile site key
    skyzen secret set CF_ANALYTICS_TOKEN         # API token with Analytics Engine read, used by GET /api/v1/stats
-   skyzen secret set STOW_GITHUB_WEBHOOK_SECRET # HMAC key verifying GitHub's workflow_run webhook (below)
+   skyzen secret set STOW_GITHUB_WEBHOOK_SECRET # HMAC key verifying GitHub's repository workflow_run webhook (below)
+   skyzen secret set WORKFLOW_WEBHOOK_SECRET    # HMAC key verifying GitHub's org/enterprise workflow_job webhook (below)
    skyzen secret set STOW_NEWRELEASES_WEBHOOK_SECRET # HMAC key verifying newreleases.io deliveries (below)
    skyzen secret set STOW_STATS_SALT_SECRET     # key for the daily install-hash salt of the usage statistics
    ```
@@ -46,11 +47,12 @@ non-secret `vars`, and the `stow.waterui.dev` Workers Custom Domain via
    queries against the Analytics Engine SQL API. The `CF_ACCOUNT_ID`
    var in the manifest names the account those queries run under.
 
-   The one shared secret on the edge write surface is
-   `STOW_GITHUB_WEBHOOK_SECRET` — it verifies GitHub's own
-   `workflow_run` deliveries, which only GitHub can send. Every
-   operator/CI-facing trusted endpoint still authenticates a GitHub
-   identity, never a shared token (see
+   The shared webhook secrets on the edge write surface are
+   `STOW_GITHUB_WEBHOOK_SECRET` (repository `workflow_run` deliveries),
+   `WORKFLOW_WEBHOOK_SECRET` (organization/enterprise `workflow_job`
+   deliveries), and `STOW_NEWRELEASES_WEBHOOK_SECRET` (newreleases.io
+   channel-release notifications). Every operator/CI-facing trusted endpoint
+   still authenticates a GitHub identity, never a shared token (see
    [Trusted-endpoint authentication](#trusted-endpoint-authentication)),
    and every mutation runs through `operations.yml` (see
    [Operator mutations](#operator-mutations)).
@@ -216,16 +218,16 @@ non-secret `vars`, and the `stow.waterui.dev` Workers Custom Domain via
    `/api/v1/bundles/`, 60 requests per 10 seconds per IP, block for
    10 seconds.
 
-8. **Maintenance rules (the breaker, stow#453).** Three WAF custom
+6. **Maintenance rules (the breaker, stow#453).** Three WAF custom
    rules live on the zone's `http_request_firewall_custom` phase and are
    the anonymous-traffic breaker — a blocked request never invokes the
    Worker, so the shed costs nothing and a broken edge cannot keep it
    open:
 
    - `stow maintenance: anonymous` —
-     `http.host eq "<edge host>" and not starts_with(http.request.uri.path, "/api/v1/admin") and not starts_with(http.request.uri.path, "/api/v1/scheduler")`,
-     action `block`. Sheds every public route while the trusted CI and
-     admin lanes keep working.
+     `http.host eq "<edge host>" and not starts_with(http.request.uri.path, "/api/v1/admin") and not starts_with(http.request.uri.path, "/api/v1/scheduler") and not starts_with(http.request.uri.path, "/api/v1/github")`,
+     action `block`. Sheds every public route while the trusted CI, webhook,
+     and admin lanes keep working.
    - `stow maintenance: scheduler lanes` —
      `http.host eq "<edge host>" and (starts_with(http.request.uri.path, "<lane>") or …)`,
      action `block`, over exactly the public routes whose handlers reach
@@ -470,6 +472,13 @@ Required GitHub Actions secrets:
   the HMAC key of the repository's `workflow_run` webhook (see GitHub
   webhook below); the repository secret and the webhook's secret hold
   the same value.
+- `WORKFLOW_WEBHOOK_SECRET` → Worker `WORKFLOW_WEBHOOK_SECRET` — the HMAC key
+  of the organization/enterprise `workflow_job` webhook delivered to
+  `/api/v1/github/workflow-run`.
+- `STOW_NEWRELEASES_WEBHOOK_SECRET` → Worker `STOW_NEWRELEASES_WEBHOOK_SECRET` —
+  signing secret for newreleases.io `rust-lang/rust` release notifications.
+- `STOW_STATS_SALT_SECRET` → Worker `STOW_STATS_SALT_SECRET` — daily salt
+  key for anonymous install-count hashing.
 
 Deploying by hand (with the same environment variables exported) is
 equivalent:
@@ -536,9 +545,12 @@ see [Release tag protection](#release-tag-protection)), so a signature under
 it means the commit the tag points to went through the release flow.
 
 `index-publish.yml` (the artifact-index lane) folds the signed
-records artifacts into per-`(target, rustc)` slices and pushes them to
+records artifacts into per-`(target, rustc)` slices, pushes them to
 GHCR under the same keyless identity scheme (the pinned
-`index-publish.yml` certificate identity). Its `report` dispatch input
+`index-publish.yml` certificate identity), and uploads the slim per-target
+lookup JSON for the current stable rustc (`stow-admin index publish-lookup`)
+to the public `stow-lookup` R2 bucket (`stow-index.waterui.dev`) that the
+Pages site reads directly. Its `report` dispatch input
 (boolean, default `false`) is optional: when set, the job also reports
 each slice's membership to the edge named by the `STOW_EDGE_URL`
 repository variable (`POST /api/v1/admin/index/published`, the report
@@ -629,8 +641,8 @@ grant), and the next tick retries. While the watchdog's breaker has
 Cost: one Worker invocation per fired cron, and per due workflow one
 scheduler-object request, at most one token mint and one dispatch POST.
 Workflows a day: 96 watchdog, 144 index-publish-cron, 24 demand-feed, 1
-each of preheat-cron, build-failure-digest, test and release-gate, plus two a week —
-268 a day, so at most 536 subrequests a day, about 8,100 Worker requests
+each of preheat-cron, build-failure-digest and release-gate, plus two a week —
+267 a day (plus 2 a week), so at most 534 subrequests a day, about 8,100 Worker requests
 and 8,100 object requests a month (0.08% of 10M and 0.8% of 1M included),
 and no stored rows. The eight distinct cron expressions sit far under
 the Workers Paid account allowance of 250 Cron Triggers
@@ -638,13 +650,16 @@ the Workers Paid account allowance of 250 Cron Triggers
 Cron Triggers per account"). The `POST /periodic/dispatch` drive in
 `edge/src/scheduler/drives.rs` pins the zero-row budget.
 
-### GitHub webhook — `workflow_run`
+### GitHub webhooks — `workflow_run` and `workflow_job`
 
 Task completion reaches the scheduler through GitHub's webhook, not
 through CI: `build-crate.yml` sets `run-name` to `<rustc>-<task_id>` and a
-repository webhook POSTs `workflow_run` `completed` events to
-`https://stow.waterui.dev/api/v1/github/workflow-run`. Configure it once
-in the repo settings:
+repository webhook POSTs `workflow_run` `completed` (and unowned
+`in_progress`) events to `https://stow.waterui.dev/api/v1/github/workflow-run`
+(verified with `STOW_GITHUB_WEBHOOK_SECRET`), while organization/enterprise
+`workflow_job` deliveries share the same endpoint (verified with
+`WORKFLOW_WEBHOOK_SECRET`). Configure the repository webhook once in repo
+settings:
 
 - **Payload URL:** `https://stow.waterui.dev/api/v1/github/workflow-run`
 - **Content type:** `application/json`
@@ -739,7 +754,8 @@ lists live in `edge/src/api.rs` (the
 
 | Routes | Workflows |
 |---|---|
-| `POST /api/v1/admin/dispatch-freeze`, `POST /api/v1/admin/dispatch-cap`, `POST /api/v1/admin/dispatch-rate`, `POST /api/v1/admin/min-cli-version`, `POST /api/v1/admin/queue/{retry,cancel,promote,purge}`, `POST /api/v1/admin/scheduler/reset`, the mock-only `POST /api/v1/admin/scheduler/budget[/seed,/rearm]` | `operations.yml` |
+| `POST /api/v1/admin/dispatch-freeze` | `operations.yml` (`watchdog.yml` may also set `enabled = true`) |
+| `POST /api/v1/admin/dispatch-cap`, `POST /api/v1/admin/dispatch-rate`, `POST /api/v1/admin/release-priority`, `POST /api/v1/admin/min-cli-version`, `POST /api/v1/admin/memory-line`, `POST /api/v1/admin/queue/{retry,cancel,promote,purge}`, `POST /api/v1/admin/scheduler/reset`, the mock-only `POST /api/v1/admin/scheduler/budget[/seed,/rearm]` | `operations.yml` |
 | `POST /api/v1/scheduler/tasks/submit` | `operations.yml`, `preheat-admin.yml`, `preheat-missed.yml` |
 | `POST /api/v1/scheduler/tasks/submit-ids` | `operations.yml`, `preheat-admin.yml` |
 | `POST /api/v1/admin/scheduler/demand`, `POST /api/v1/admin/scheduler/demand-feed/{query,begin,page,complete,cleanup,deliver}` | `operations.yml`, `demand-feed.yml` |
@@ -783,7 +799,8 @@ rest get the edge URL and audience alone.
 `stow-admin` dispatches the workflow for these mutating commands, each
 under `--yes` where the command takes it: `scheduler reset`,
 `scheduler demand-feed`, `queue retry|cancel|promote|purge`,
-`dispatch-freeze engage|clear`, `dispatch-cap set`, `dispatch-rate set`, `min-cli-version set`, `submit`,
+`dispatch-freeze engage|clear`, `dispatch-cap set`, `dispatch-rate set`,
+`release-priority set`, `min-cli-version set`, `memory-line set`, `submit`,
 `maintenance ensure|on|off|status`,
 `watchdog` (not `--dry-run`), `preheat binary|top-binaries|missed|manual`
 and `preheat projects submit`. It sends the argument list as a JSON array
@@ -1042,7 +1059,8 @@ ships. The flow:
 4. **Everything else runs from the tag `v<version>`.** Its push triggers
    `release.yml` (cargo-dist), which builds `stow-cli` for
    `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-   `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`, then creates the
+   `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, and
+   `aarch64-pc-windows-msvc`, then creates the
    GitHub Release and attaches the archives, the shell and PowerShell
    installers, and `sha256` checksums; and `toolchain-publish.yml`, which
    publishes the signed toolchain for H and then dispatches

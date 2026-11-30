@@ -3,8 +3,9 @@
 Every `stow` subcommand looks for a TOML config in the OS-standard
 config directory. On macOS that's `~/Library/Application Support/stow/config.toml`;
 on Linux it's `~/.config/stow/config.toml` (or `$XDG_CONFIG_HOME/stow/config.toml`
-when set). Stow resolves the directory via the [`dirs` crate](https://docs.rs/dirs)
-so the path follows your OS's conventions exactly.
+when set); on Windows it's `%APPDATA%\stow\config.toml`. Stow resolves the
+directory via the [`dirs` crate](https://docs.rs/dirs) so the path follows
+your OS's conventions exactly.
 
 Environment variables (see [`ENVIRONMENT.md`](ENVIRONMENT.md)) override
 file values. A key the file does not model fails the command.
@@ -124,6 +125,22 @@ local_git = true
 # connect_timeout_secs = 3             # Default 3
 # read_timeout_secs = 10               # Default 10
 # operation_timeout_secs = 30          # Default 30
+
+# Build-time sandbox isolation enforced via heel for `stow check|build|test|run|clippy|doc|bench|nextest`.
+# See USAGE.md ("Build isolation") for full semantics and platform requirements.
+# [isolation]
+# level = "protect"                    # "protect" (default on macOS/Linux), "strict" (default on Windows), "offline", or "off"
+# audit_files = 30                     # Daily network-audit / denied-access log files retained. Default 30.
+# audit_file_read_denials = false      # Linux only: also log regular-file read denials through seccomp (Landlock enforces them in-kernel either way). Default false.
+#
+# Per-crate allowlist grants applied at `strict` and `offline` when the crate
+# appears in the build's `Cargo.lock`. Paths must be absolute.
+# [[isolation.grant]]
+# crate = "openssl-sys"
+# read = ["/opt/homebrew/opt/openssl"]
+# write = []
+# exec = []
+# env = ["OPENSSL_DIR"]
 ```
 
 ## Resolution order
