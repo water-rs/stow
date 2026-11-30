@@ -197,7 +197,7 @@ async fn build_stage(output_dir: &std::path::Path) -> stow_types::error::Result<
     }
     let task = load_task_payload()?;
     async_fs::create_dir_all(output_dir).await?;
-    let built = match task::build(&task, output_dir).await? {
+    let built = match task::build(&task).await? {
         Ok(built) => built,
         Err(candidate) => {
             async_fs::write(
@@ -251,7 +251,7 @@ async fn verify_failure_stage(
     let build = build_run_from_env()?;
     let candidate = report.for_run(build)?;
     async_fs::create_dir_all(output_dir).await?;
-    let verified = task::verify_source_failure(&task, candidate, output_dir).await?;
+    let verified = task::verify_source_failure(&task, candidate).await?;
     async_fs::write(
         output_dir.join("verified-source-failure.json"),
         serde_json::to_vec(&failure::VerifiedFailureReport {

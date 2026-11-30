@@ -1,6 +1,5 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -94,9 +93,6 @@ pub async fn build_upload_plan(
             unit_shape: artifact.unit_shape,
             shared_invocations: artifact.shared_invocations,
             native: artifact.native.clone(),
-            native_archive: build_native_archive(artifact, expected)
-                .await
-                .wrap_err_with(|| format!("artifact {}", artifact.crate_name))?,
         };
         let dedup_key = (
             plan.compile_key.clone(),
@@ -395,119 +391,12 @@ fn bundle_files_match(left: &ArtifactBundleFile, right: &ArtifactBundleFile) -> 
 fn expected_object_arch(
     artifact: &ScannedArtifact,
 ) -> stow_types::error::Result<Option<ExpectedArch>> {
-    let has_files = !artifact.outputs.is_empty()
-        || artifact
-            .native
-            .as_ref()
-            .is_some_and(|native| !native.out_dir_files.is_empty());
-    if !has_files {
+    if artifact.outputs.is_empty() {
         return Ok(None);
     }
     Ok(Some(match artifact.unit_shape.side {
         UnitSide::Host => ExpectedArch::of_host()?,
         UnitSide::Target => ExpectedArch::of_triple(&artifact.target)?,
-    }))
-}
-
-/// Pack the build script's `OUT_DIR` into a tar beside the artifact's output
-/// snapshots, so it travels as a normal zstd-compressed OCI layer.
-///
-/// The bytes used to ride hex-encoded inside `ArtifactBlobConfig`, which the
-/// edge writes twice per bundle and never compresses. For jemalloc-sys that
-/// turned a ~333 MB `OUT_DIR` into a 1.27 GB download — more than nine times
-/// the compiled output of fd's entire dependency graph.
-async fn build_native_archive(
-    artifact: &ScannedArtifact,
-    expected: Option<ExpectedArch>,
-) -> stow_types::error::Result<Option<PlannedArtifactOutput>> {
-    let (Some(native), Some(out_dir)) = (
-        artifact.native.as_ref(),
-        artifact.build_script_out_dir.as_ref(),
-    ) else {
-        return Ok(None);
-    };
-    if native.out_dir_files.is_empty() {
-        return Ok(None);
-    }
-    // Snapshots already outlive the build tree, and the upload step reads
-    // planned paths from disk possibly in a later process.
-    let snapshot_dir = artifact
-        .outputs
-        .first()
-        .and_then(|output| output.source_path.parent())
-        .ok_or_else(|| {
-            stow_types::stow_error!(
-                "artifact {} has native artifacts but no output snapshot to place them beside",
-                artifact.crate_name
-            )
-        })?
-        .to_path_buf();
-    let file_name = format!("stow-native-{}.tar", artifact.c_metadata);
-    let archive_path = snapshot_dir.join(&file_name);
-
-    let out_dir = out_dir.clone();
-    let files = native.out_dir_files.clone();
-    let archive_path_for_task = archive_path.clone();
-    let bytes = smol::unblock(move || {
-        // The tree is untrusted build output: open the root without following
-        // a symlink and every file relative to it, checked against the digest
-        // taken at capture, so a path swapped in between cannot escape.
-        let root = stow_types::native_capture::OutDirRoot::open(&out_dir)?.ok_or_else(|| {
-            stow_types::stow_error!("native out dir {} is gone since capture", out_dir.display())
-        })?;
-        let mut builder = tar::Builder::new(Vec::new());
-        // `out_dir_files` is already sorted by relative path, so the archive
-        // is byte-identical across runs with identical inputs.
-        for captured in &files {
-            let relative_path = captured.relative_path.as_str();
-            let mut file = root.open_verified(relative_path, &captured.sha256)?;
-            // What a consumer links out of an `OUT_DIR` is its static
-            // libraries; loose objects and helper programs beside them
-            // are never on a link line, and a build script may build
-            // those for the host.
-            if let Some(expected) = expected
-                && stow_types::native_capture::is_static_library(Path::new(relative_path))
-            {
-                let mut contents = Vec::new();
-                file.read_to_end(&mut contents).map_err(|error| {
-                    stow_types::stow_error!("read native out dir file {relative_path}: {error}")
-                })?;
-                object_arch::check(&contents, relative_path, expected)?;
-                file.seek(std::io::SeekFrom::Start(0)).map_err(|error| {
-                    stow_types::stow_error!("rewind native out dir file {relative_path}: {error}")
-                })?;
-            }
-            builder
-                .append_file(relative_path, &mut file)
-                .map_err(|error| {
-                    stow_types::stow_error!(
-                        "append native out dir file {relative_path} to archive: {error}"
-                    )
-                })?;
-        }
-        let bytes = builder.into_inner().map_err(|error| {
-            stow_types::stow_error!(
-                "finish native archive {}: {error}",
-                archive_path_for_task.display()
-            )
-        })?;
-        std::fs::write(&archive_path_for_task, &bytes).map_err(|error| {
-            stow_types::stow_error!(
-                "write native archive {}: {error}",
-                archive_path_for_task.display()
-            )
-        })?;
-        Ok::<_, stow_types::error::Error>(bytes)
-    })
-    .await?;
-
-    Ok(Some(PlannedArtifactOutput {
-        path: archive_path,
-        bundle_file: ArtifactBundleFile {
-            file_name,
-            media_type: stow_types::bundle::STOW_NATIVE_ARCHIVE_MEDIA_TYPE.to_owned(),
-            sha256: hex::encode(Sha256::digest(&bytes)),
-        },
     }))
 }
 
@@ -1014,43 +903,28 @@ mod tests {
         fs::remove_file(parent_output_path).expect("remove parent artifact bytes");
     }
 
-    /// stow#708's gate: a build script that compiled C for the wrong
-    /// machine is refused at plan time — an `OUT_DIR` static library
-    /// takes the same check the published outputs take.
+    /// stow#708's gate: a unit whose `.rlib` embeds an object compiled for the
+    /// wrong machine is refused at plan time.
     #[tokio::test]
     async fn a_unit_is_refused_when_its_objects_are_for_another_machine() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let out_dir = dir.path().join("out");
-        fs::create_dir_all(&out_dir).expect("out dir");
         let object_bytes = crate::object_arch::relocatable_object(
             object::BinaryFormat::Coff,
             object::Architecture::X86_64,
         );
-        let library_bytes = crate::object_arch::gnu_archive(&[("probe.o", &object_bytes)]);
-        fs::write(out_dir.join("probe.lib"), &library_bytes).expect("write probe library");
+        let rlib_bytes = crate::object_arch::gnu_archive(&[("probe.o", &object_bytes)]);
         let output_path = dir.path().join("libwinarm_probe-0123456789abcdef.rlib");
-        fs::write(&output_path, b"winarm-probe-artifact").expect("write artifact bytes");
+        fs::write(&output_path, &rlib_bytes).expect("write artifact bytes");
 
         let mut artifact = scanned_lib_artifact(
             "winarm-probe",
             "1.0.0",
             "captured-winarm-probe",
             "0123456789abcdef",
-            20,
+            u64::try_from(rlib_bytes.len()).expect("rlib len"),
             output_path,
         );
         artifact.target = "aarch64-pc-windows-msvc".to_owned();
-        artifact.build_script_out_dir = Some(out_dir.clone());
-        artifact.native = Some(stow_types::artifact::NativeArtifacts {
-            static_libs: Vec::new(),
-            cargo_directives: Vec::new(),
-            dep_env_vars: std::collections::BTreeMap::new(),
-            out_dir_files: vec![stow_types::artifact::OutDirFile {
-                relative_path: "probe.lib".to_owned(),
-                sha256: hex::encode(Sha256::digest(&library_bytes)),
-            }],
-            original_out_dir: out_dir,
-        });
 
         let error = build_upload_plan(
             &[artifact],
@@ -1067,8 +941,8 @@ mod tests {
             "names the crate: {message}"
         );
         assert!(
-            message.contains("probe.lib(probe.o)"),
-            "names the library and its member: {message}"
+            message.contains("libwinarm_probe-0123456789abcdef.rlib(probe.o)"),
+            "names the archive and its member: {message}"
         );
     }
 }

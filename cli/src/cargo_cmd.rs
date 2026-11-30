@@ -5388,6 +5388,12 @@ pub struct BuildEnrichment {
     /// early return — so a denied unit waits out the commit once, never
     /// the task's whole lifetime (stow#788).
     pub(crate) policy_ready: Option<crate::facade::ServeMapWaiters>,
+    /// The full analysis cell's completion guard: dropped right after
+    /// `cell.set(...)` lands `unit_nodes` and `prefetch_candidates` — or on
+    /// early return — so a cold-build unit whose exact `c_metadata` misses a
+    /// slice that carries candidate rows for its `(crate, version)` waits out
+    /// the graph once instead of falling back to local compilation.
+    pub(crate) analysis_ready: Option<crate::facade::ServeMapWaiters>,
     /// Held until the session's first compile-unit frame says
     /// cargo's resolution is over: only then may this task's own
     /// `--unit-graph` cargo take the package-cache lock — before that
@@ -5643,6 +5649,7 @@ async fn run_build_enrichment(mut work: BuildEnrichment) -> stow_types::error::R
             "the analysis cell is written once per build; a deferred build's enrichment is its \
              only writer",
         );
+    drop(work.analysis_ready.take());
     // The prefetch is the last step and best-effort: the artifacts it
     // warms are what the plan path serves, and a unit reached before its
     // artifact lands still fetches on demand.

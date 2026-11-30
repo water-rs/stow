@@ -882,7 +882,7 @@ async fn load_upload_plan(path: &Path) -> stow_types::error::Result<Vec<PlannedA
         stow_types::stow_error!("upload plan {} has no parent directory", path.display())
     })?;
     for plan in &mut plans {
-        for output in plan.outputs.iter_mut().chain(plan.native_archive.as_mut()) {
+        for output in &mut plan.outputs {
             output.path = base.join(&output.path);
         }
     }
@@ -970,17 +970,13 @@ async fn write_mock_registry_entry(
             .map(|output| output.bundle_file.clone())
             .collect(),
         native: plan.native.clone(),
-        native_archive: plan
-            .native_archive
-            .as_ref()
-            .map(|archive| archive.bundle_file.clone()),
+        native_archive: None,
     };
     let config_bytes = serde_json::to_vec(&config)?;
     let config_digest = sha256_digest(&config_bytes);
 
-    // Same order as CI packs: outputs, then the native archive.
-    let mut named = Vec::with_capacity(plan.outputs.len() + 1);
-    for output in plan.outputs.iter().chain(plan.native_archive.as_ref()) {
+    let mut named = Vec::with_capacity(plan.outputs.len());
+    for output in &plan.outputs {
         let bytes = read(&output.path).await.map_err(|error| {
             stow_types::stow_error!("read artifact output {}: {error}", output.path.display())
         })?;
@@ -3446,7 +3442,6 @@ mod tests {
                 },
             }],
             native: None,
-            native_archive: None,
             node_profile: stow_types::node_profile::NodeProfile::Dev,
         }
     }

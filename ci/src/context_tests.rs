@@ -1626,6 +1626,24 @@ async fn capture_task_invocation(
     capture: &Path,
     invocation: task::CargoInvocation,
 ) -> Vec<stow_types::capture::CapturedRustcArtifact> {
+    capture_task_invocations(cargo_home, reg, task, runtime, capture, &[invocation])
+        .await
+        .pop()
+        .expect("single invocation result")
+}
+
+/// Run one or more invocations against the same workspace and a single
+/// `phase_sandbox` — mirrors `compile_task` so multi-invocation tests do not
+/// pay multiple Windows `AppContainer` ACL passes or duplicate `cargo fetch`es
+/// (stow#431, stow#1458).
+async fn capture_task_invocations(
+    cargo_home: &Path,
+    reg: &Path,
+    task: &BuildTaskPayload,
+    runtime: &Path,
+    capture: &Path,
+    invocations: &[task::CargoInvocation],
+) -> Vec<Vec<stow_types::capture::CapturedRustcArtifact>> {
     let (root, workspace) = wrapper_workspace(reg, task).await;
     let capture_dir = root.path().join(".stow-rustc-capture");
     std::fs::create_dir_all(&capture_dir).expect("capture dir");
@@ -1633,13 +1651,11 @@ async fn capture_task_invocation(
     task::fetch_workspace_dependencies(cargo_home, task, &workspace)
         .await
         .expect("fetch deps");
-    let target_dir = TempDir::new().expect("target dir");
+    let run_dir = TempDir::new().expect("run dir");
     let tools_dir = TempDir::new().expect("tools dir");
     let wrappers = stow_shim::materialize_wrapper_shims(tools_dir.path(), runtime, capture)
         .expect("materialize wrapper shims");
     let (mut collector, capture_command) = CaptureCollector::channel();
-    let audit_log =
-        heel::NetworkAuditLog::file(root.path().join("network-audit.jsonl")).expect("audit log");
     let setup = PhaseSetup {
         workspace: &workspace,
         cargo_home,
@@ -1647,13 +1663,12 @@ async fn capture_task_invocation(
         runtime_wrapper: runtime,
         capture_wrapper: capture,
         capture_command: &capture_command,
-        audit_log: &audit_log,
         rustflags: "",
         target: task.target.as_str(),
         consume_store: None,
     };
     let msvc = task::MsvcToolchain::resolve(task.target.as_str()).expect("MSVC toolchain");
-    let sandbox = phase_sandbox(&setup, target_dir.path(), &msvc)
+    let sandbox = phase_sandbox(&setup, run_dir.path(), &msvc)
         .await
         .expect("phase sandbox");
     let ipc_endpoint = sandbox
@@ -1666,18 +1681,33 @@ async fn capture_task_invocation(
         ipc_endpoint: &ipc_endpoint,
         msvc: &msvc,
     };
-    let failure = run_sandboxed_phase(
-        &run,
-        task,
-        CargoSubcommand::Check,
-        invocation,
-        &target_dir.path().join("target"),
-        &mut collector,
-    )
-    .await
-    .expect("sandboxed check phase");
-    assert!(failure.is_none(), "sandboxed check compiled successfully");
-    collector.into_records().expect("capture records")
+    let mut target_dirs = Vec::with_capacity(invocations.len());
+    for (index, &invocation) in invocations.iter().enumerate() {
+        let target_dir = run_dir.path().join(format!("target-{index}"));
+        let failure = run_sandboxed_phase(
+            &run,
+            task,
+            CargoSubcommand::Check,
+            invocation,
+            &target_dir,
+            &mut collector,
+        )
+        .await
+        .expect("sandboxed check phase");
+        assert!(failure.is_none(), "sandboxed check compiled successfully");
+        target_dirs.push(target_dir);
+    }
+    let records = collector.into_records().expect("capture records");
+    target_dirs
+        .into_iter()
+        .map(|target_dir| {
+            records
+                .iter()
+                .filter(|record| record.target_dir == target_dir)
+                .cloned()
+                .collect()
+        })
+        .collect()
 }
 
 #[test]
@@ -2418,16 +2448,20 @@ fn native_equivalent_library_produces_both_script_shapes_without_recompiling_its
             "native check/build plus one script-only phase"
         );
         assert!(phases.contains_key("check explicit --target compile-time dependencies"));
-        let native = capture_task_units(cargo_home.path(), &reg, &owner, &runtime, &capture).await;
-        let explicit = capture_task_invocation(
+        let mut invocations = capture_task_invocations(
             cargo_home.path(),
             &reg,
             &owner,
             &runtime,
             &capture,
-            task::CargoInvocation::ExplicitCompileTime,
+            &[
+                task::CargoInvocation::Task,
+                task::CargoInvocation::ExplicitCompileTime,
+            ],
         )
         .await;
+        let explicit = invocations.pop().expect("explicit invocation records");
+        let native = invocations.pop().expect("native invocation records");
         let native_script = native
             .iter()
             .find(|r| r.crate_name == "build_script_build")
