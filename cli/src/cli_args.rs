@@ -118,6 +118,9 @@ pub enum Command {
     /// Write stow's wrapper wiring into the global cargo config, so
     /// every `cargo` invocation routes through the wrappers.
     Setup(SetupArgs),
+    /// Remove stow's global cargo config wiring, daemon login service, and
+    /// periodic index-refresh scheduled task.
+    Uninstall,
     /// Update this install to the latest stow-cli release.
     Update,
     /// Print Cargo wrapper wiring, remote and daemon state, stale per-project
@@ -340,6 +343,7 @@ impl SkillSetupArgs {
 }
 
 #[derive(Debug, Clone, Args, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SetupArgs {
     /// Print the wrapper wiring as `KEY=VALUE` lines on stdout instead of
     /// writing the global cargo config, for CI systems that configure the
@@ -352,6 +356,9 @@ pub struct SetupArgs {
     /// runners.
     #[arg(long)]
     pub no_build_dir: bool,
+    /// Skip installing the periodic `stow index refresh` scheduled task.
+    #[arg(long)]
+    pub no_schedule: bool,
     /// Apply the setup plan without prompting for confirmation on an
     /// interactive terminal.
     #[arg(short = 'y', long)]

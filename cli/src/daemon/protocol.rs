@@ -538,6 +538,56 @@ pub async fn write_frame_async<W: AsyncWrite + Unpin + Send, T: Serialize + Sync
     write_stamped(writer, at.protocol(), message).await
 }
 
+/// Whether an I/O error means the peer abruptly closed or reset its side of
+/// the connection (for example `ECONNRESET` on Linux when a killed driver left
+/// unread event bytes in its Unix socket receive buffer, `EPIPE` on write, or
+/// a closed named pipe on Windows).
+pub(crate) fn is_peer_gone_io(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+    ) || {
+        #[cfg(windows)]
+        {
+            // ERROR_BROKEN_PIPE (109), ERROR_NO_DATA (232),
+            // ERROR_PIPE_NOT_CONNECTED (233).
+            matches!(error.raw_os_error(), Some(109 | 232 | 233))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+/// Write `message` stamped with `at`, returning `Ok(false)` when the peer has
+/// already closed or reset the connection instead of failing with a transport
+/// error.
+///
+/// # Errors
+///
+/// Encoding fails, or the write fails with an error other than a gone peer.
+pub async fn try_write_frame_async<W: AsyncWrite + Unpin + Send, T: Serialize + Sync>(
+    writer: &mut W,
+    at: Negotiated,
+    message: &T,
+) -> Result<bool> {
+    let frame = encode_at(at.protocol(), message)?;
+    match writer.write_all(&frame).await {
+        Ok(()) => {}
+        Err(error) if is_peer_gone_io(&error) => return Ok(false),
+        Err(error) => return Err(error).wrap_err("write a daemon frame"),
+    }
+    match writer.flush().await {
+        Ok(()) => Ok(true),
+        Err(error) if is_peer_gone_io(&error) => Ok(false),
+        Err(error) => Err(error).wrap_err("flush a daemon frame"),
+    }
+}
+
 /// Write the core response `response` stamped with the protocol of a peer
 /// that has not been admitted, so the peer reads it.
 ///
@@ -583,7 +633,7 @@ pub async fn read_frame_async<R: AsyncRead + Unpin + Send>(
     let mut header = [0; HEADER_BYTES];
     match reader.read_exact(&mut header[..1]).await {
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) if is_peer_gone_io(&error) => return Ok(None),
         Err(error) => return Err(error).wrap_err("read a daemon frame header"),
     }
     reader

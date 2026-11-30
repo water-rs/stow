@@ -11,13 +11,16 @@
 //!   drain probes it (`try_lock_exclusive`, released at once) and a
 //!   failed probe means such a command is present.
 //! - `derive/<pid>` — one pointer file per drain that may be deriving,
-//!   holding the encoded [`Endpoint`] of that drain's stop listener.
+//!   holding the encoded [`Endpoint`] and a 128-bit random token that
+//!   identifies that slot.
 //!
-//! The stop protocol carries no frames: a connection to a drain's
-//! listener *is* the stop request, and the drain's closing it is the
-//! acknowledgement — it closes only after its cargo child is killed and
-//! reaped, so a released command never queues behind a drain cargo that
-//! still holds the lock.
+//! A connection to a drain's listener *is* the stop request. Upon accepting,
+//! the drain writes its slot token immediately (proving the listener is
+//! that drain rather than an unrelated process that reused a dropped
+//! loopback port on Windows, stow#1491) and holds the stream open until its
+//! cargo child is killed and reaped; closing the stream is the final
+//! acknowledgement, so a released command never queues behind a drain cargo
+//! that still holds the lock.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +46,52 @@ const STOP_DEADLINE: Duration = Duration::from_secs(2);
 /// which Windows reports for a loopback port only after its own
 /// connect retries, about as long as the whole stop deadline.
 const CONNECT_DEADLINE: Duration = Duration::from_millis(250);
+
+/// The bound a peer has to echo the slot's random token after TCP/socket
+/// connect succeeds. A real drain writes the token immediately upon
+/// accepting; a stranger that reused a dropped Windows loopback port never
+/// knows it and is rejected here instead of holding the command for
+/// [`STOP_DEADLINE`] (stow#1491).
+const HANDSHAKE_DEADLINE: Duration = Duration::from_millis(250);
+
+/// Byte length of the lowercase hex slot token (16 random bytes = 32 hex chars).
+const TOKEN_HEX_LEN: usize = 32;
+
+/// Parsed contents of a `derive/<pid>` pointer file.
+struct Pointer {
+    endpoint: Endpoint,
+    token: String,
+}
+
+impl Pointer {
+    fn encode(&self) -> String {
+        format!("{}\n{}", self.endpoint.encode(), self.token)
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let mut lines = raw.trim().lines();
+        let endpoint = Endpoint::parse(lines.next()?.trim()).ok()?;
+        let token = lines.next()?.trim();
+        if lines.next().is_some()
+            || token.len() != TOKEN_HEX_LEN
+            || !token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return None;
+        }
+        Some(Self {
+            endpoint,
+            token: token.to_owned(),
+        })
+    }
+}
+
+fn mint_token() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the operating system's randomness is available");
+    hex::encode(bytes)
+}
 
 /// A stow command's claim on the package-cache lock's next holder:
 /// while it is held, no miss drain starts a cargo of its own
@@ -149,11 +198,13 @@ async fn list_pointers(gate_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 /// One stop exchange: read the pointer, connect — the connection
-/// itself is the stop request — and read until the drain closes,
-/// which it does only after its cargo child is dead and reaped. A
-/// pointer whose drain is gone, that cannot be read or parsed, or
-/// whose endpoint refuses the connection belongs to a dead drain:
-/// remove it and move on.
+/// itself is the stop request — verify the slot token the drain writes on
+/// accept, and read until the drain closes, which it does only after its
+/// cargo child is dead and reaped. A pointer whose drain is gone, that
+/// cannot be read or parsed, whose endpoint refuses the connection, or
+/// whose peer does not echo the slot token (e.g. an unrelated listener on a
+/// reused Windows loopback port) belongs to a dead drain: remove it and
+/// move on.
 async fn stop_derivation(pointer: &Path) {
     // The pointer is named after its drain's pid. A dead drain is never
     // connected to: where the endpoint is a port, whoever listens there
@@ -167,7 +218,7 @@ async fn stop_derivation(pointer: &Path) {
         remove_pointer(pointer).await;
         return;
     }
-    let Some(endpoint) = read_pointer(pointer).await else {
+    let Some(target) = read_pointer(pointer).await else {
         return;
     };
     // Bound the network exchange, not local filesystem work. A timed
@@ -176,11 +227,22 @@ async fn stop_derivation(pointer: &Path) {
     // pointer has actually been removed.
     let deadline = tokio::time::Instant::now() + STOP_DEADLINE;
     let Ok(Ok(mut stream)) =
-        tokio::time::timeout(CONNECT_DEADLINE, local_socket::connect(&endpoint)).await
+        tokio::time::timeout(CONNECT_DEADLINE, local_socket::connect(&target.endpoint)).await
     else {
         remove_pointer(pointer).await;
         return;
     };
+    if !matches!(
+        tokio::time::timeout(
+            HANDSHAKE_DEADLINE,
+            verify_token(&mut stream, target.token.as_bytes()),
+        )
+        .await,
+        Ok(true)
+    ) {
+        remove_pointer(pointer).await;
+        return;
+    }
     if tokio::time::timeout_at(deadline, read_until_close(&mut stream))
         .await
         .is_err()
@@ -192,19 +254,19 @@ async fn stop_derivation(pointer: &Path) {
     }
 }
 
-/// The endpoint `pointer` names. A pointer that cannot be read or
-/// parsed belongs to a dead drain and is removed.
-async fn read_pointer(pointer: &Path) -> Option<Endpoint> {
+/// The endpoint and slot token `pointer` names. A pointer that cannot be
+/// read or parsed belongs to a dead drain and is removed.
+async fn read_pointer(pointer: &Path) -> Option<Pointer> {
     let path = pointer.to_path_buf();
     let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
         .await
         .ok()
         .and_then(Result::ok);
-    let Some(endpoint) = raw.and_then(|raw| Endpoint::parse(raw.trim()).ok()) else {
+    let Some(parsed) = raw.and_then(|raw| Pointer::parse(&raw)) else {
         remove_pointer(pointer).await;
         return None;
     };
-    Some(endpoint)
+    Some(parsed)
 }
 
 /// Remove a dead drain's pointer; a removal error is ignored — the
@@ -212,6 +274,41 @@ async fn read_pointer(pointer: &Path) -> Option<Endpoint> {
 async fn remove_pointer(pointer: &Path) {
     let path = pointer.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&path)).await;
+}
+
+/// Read the drain's slot token handshake: returns `true` only when the peer
+/// immediately sends the exact bytes recorded in the pointer file.
+async fn verify_token(stream: &mut Stream, expected: &[u8]) -> bool {
+    use tokio::io::AsyncReadExt as _;
+    let mut received = vec![0u8; expected.len()];
+    let read = match stream {
+        #[cfg(unix)]
+        Stream::Unix(stream) => stream.read_exact(&mut received).await,
+        Stream::Loopback(stream) => stream.read_exact(&mut received).await,
+    };
+    read.is_ok() && received == expected
+}
+
+/// Write the slot token to an accepted stop stream and flush it.
+async fn write_token(stream: &mut Stream, token: &[u8]) {
+    use tokio::io::AsyncWriteExt as _;
+    let _ = match stream {
+        #[cfg(unix)]
+        Stream::Unix(stream) => {
+            async {
+                stream.write_all(token).await?;
+                stream.flush().await
+            }
+            .await
+        }
+        Stream::Loopback(stream) => {
+            async {
+                stream.write_all(token).await?;
+                stream.flush().await
+            }
+            .await
+        }
+    };
 }
 
 /// Read the drain's stream until it closes — the acknowledgement. A
@@ -279,10 +376,11 @@ impl DerivationGate {
 }
 
 /// The open gate: this drain's stop listener, the endpoint its pointer
-/// advertises, and the pointer's path.
+/// advertises, the slot token, and the pointer's path.
 pub struct DerivationSlot {
     listener: Listener,
     endpoint: Endpoint,
+    token: String,
     pointer: PathBuf,
     /// The accepted stop request, held so the requester stays parked
     /// on its read until this slot drops it — which happens only after
@@ -292,11 +390,15 @@ pub struct DerivationSlot {
 
 impl DerivationSlot {
     /// Resolve when a stow command connects — the connection is the
-    /// stop request, and it is kept inside the slot so the requester
-    /// stays parked until the slot drops it.
+    /// stop request. Writes the slot token immediately so the requester
+    /// knows it reached this drain, and keeps the stream inside the slot so
+    /// the requester stays parked until the slot drops it.
     pub async fn stop_requested(&mut self) {
         match self.listener.accept().await {
-            Ok(stream) => self.stop = Some(stream),
+            Ok(mut stream) => {
+                write_token(&mut stream, self.token.as_bytes()).await;
+                self.stop = Some(stream);
+            }
             // The only peer that ever connects is a command asking the
             // drain to stop; if accepting it fails the drain cannot
             // hear the request at all, so resolve the same way.
@@ -327,13 +429,18 @@ fn open_slot_blocking(gate_dir: &Path) -> Result<OpenAttempt, String> {
         .map_err(|error| format!("create {}: {error}", derive.display()))?;
     let listener = local_socket::bind("stow-derive-")?;
     let endpoint = listener.endpoint();
+    let token = mint_token();
     let pid = std::process::id();
     let pointer = derive.join(pid.to_string());
+    let encoded = Pointer {
+        endpoint: endpoint.clone(),
+        token: token.clone(),
+    }
+    .encode();
     // The pointer lands by rename: a reader either sees the finished
     // file or nothing, never a half-written one.
     let tmp = derive.join(format!(".{pid}.tmp"));
-    if let Err(error) =
-        std::fs::write(&tmp, endpoint.encode()).and_then(|()| std::fs::rename(&tmp, &pointer))
+    if let Err(error) = std::fs::write(&tmp, encoded).and_then(|()| std::fs::rename(&tmp, &pointer))
     {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("write {}: {error}", pointer.display()));
@@ -350,6 +457,7 @@ fn open_slot_blocking(gate_dir: &Path) -> Result<OpenAttempt, String> {
         Ok(Some(_released_at_once)) => Ok(OpenAttempt::Ready(DerivationSlot {
             listener,
             endpoint,
+            token,
             pointer,
             stop: None,
         })),
@@ -477,7 +585,7 @@ mod tests {
 
     /// A pointer whose endpoint refuses the connection names a dead
     /// drain: the sweep removes it and the command is not delayed.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_dead_drains_pointer_is_removed() {
         let dir = tempfile::tempdir().expect("temp dir");
         let gate_dir = dir.path().join("gate");
@@ -489,10 +597,18 @@ mod tests {
         let listener = local_socket::bind("stow-derive-").expect("bind");
         let endpoint = listener.endpoint();
         let pointer = derive.join(std::process::id().to_string());
-        std::fs::write(&pointer, endpoint.encode()).expect("write pointer");
+        std::fs::write(
+            &pointer,
+            Pointer {
+                endpoint,
+                token: mint_token(),
+            }
+            .encode(),
+        )
+        .expect("write pointer");
         drop(listener);
 
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let hold = ForegroundHold::enter(&gate_dir).await.expect("enter");
         assert!(
             !pointer.exists(),
@@ -508,7 +624,7 @@ mod tests {
     /// A pointer left by a drain that no longer runs is removed
     /// without a connection: whoever listens on its endpoint now is
     /// not that drain.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_gone_drains_endpoint_is_never_connected_to() {
         let dir = tempfile::tempdir().expect("temp dir");
         let gate_dir = dir.path().join("gate");
@@ -519,9 +635,17 @@ mod tests {
         let listener = local_socket::bind("stow-derive-").expect("bind");
         let endpoint = listener.endpoint();
         let pointer = derive.join(crate::miss_journal::dead_pid().to_string());
-        std::fs::write(&pointer, endpoint.encode()).expect("write pointer");
+        std::fs::write(
+            &pointer,
+            Pointer {
+                endpoint,
+                token: mint_token(),
+            }
+            .encode(),
+        )
+        .expect("write pointer");
 
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let hold = ForegroundHold::enter(&gate_dir).await.expect("enter");
         assert!(
             started.elapsed() < STOP_DEADLINE,
@@ -545,10 +669,11 @@ mod tests {
         hold.release();
     }
 
-    /// A drain that accepts and never answers cannot hold a command's
-    /// start past the exchange deadline.
+    /// A stranger listening on a reused port accepts TCP without sending
+    /// the slot's token: it is rejected after `HANDSHAKE_DEADLINE` (far
+    /// under `STOP_DEADLINE`) and its stale pointer is removed (stow#1491).
     #[tokio::test(start_paused = true)]
-    async fn a_silent_listener_costs_at_most_the_deadline() {
+    async fn a_stranger_on_a_reused_port_is_rejected_without_waiting_the_stop_deadline() {
         let dir = tempfile::tempdir().expect("temp dir");
         let gate_dir = dir.path().join("gate");
         let derive = gate_dir.join(DERIVE_DIR);
@@ -556,8 +681,16 @@ mod tests {
         let listener = local_socket::bind("stow-derive-").expect("bind");
         let endpoint = listener.endpoint();
         let pointer = derive.join(std::process::id().to_string());
-        std::fs::write(&pointer, endpoint.encode()).expect("write pointer");
-        let _serving = tokio::spawn(async move {
+        std::fs::write(
+            &pointer,
+            Pointer {
+                endpoint,
+                token: mint_token(),
+            }
+            .encode(),
+        )
+        .expect("write pointer");
+        let _stranger = tokio::spawn(async move {
             if let Ok(_stream) = listener.accept().await {
                 std::future::pending::<()>().await;
             }
@@ -566,10 +699,52 @@ mod tests {
         let started = tokio::time::Instant::now();
         let hold = ForegroundHold::enter(&gate_dir).await.expect("enter");
         assert!(
-            started.elapsed() >= STOP_DEADLINE,
-            "the silent listener cost the whole deadline, no more"
+            started.elapsed() < STOP_DEADLINE,
+            "a stranger listener held the command for the full stop deadline"
         );
-        assert!(pointer.exists(), "a silent live drain keeps its pointer");
+        assert!(
+            !pointer.exists(),
+            "a stale pointer to a stranger listener must be removed"
+        );
+        hold.release();
+    }
+
+    /// A real drain that acknowledges the stop (writes its slot token) and
+    /// then stalls before closing cannot hold a command's start past the
+    /// exchange deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_listener_costs_at_most_the_deadline() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let gate_dir = dir.path().join("gate");
+        let derive = gate_dir.join(DERIVE_DIR);
+        std::fs::create_dir_all(&derive).expect("derive dir");
+        let listener = local_socket::bind("stow-derive-").expect("bind");
+        let endpoint = listener.endpoint();
+        let token = mint_token();
+        let pointer = derive.join(std::process::id().to_string());
+        std::fs::write(
+            &pointer,
+            Pointer {
+                endpoint,
+                token: token.clone(),
+            }
+            .encode(),
+        )
+        .expect("write pointer");
+        let _serving = tokio::spawn(async move {
+            if let Ok(mut stream) = listener.accept().await {
+                write_token(&mut stream, token.as_bytes()).await;
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let hold = ForegroundHold::enter(&gate_dir).await.expect("enter");
+        assert!(
+            started.elapsed() >= STOP_DEADLINE,
+            "the stalled live drain cost the whole deadline, no more"
+        );
+        assert!(pointer.exists(), "a stalled live drain keeps its pointer");
         hold.release();
     }
 }

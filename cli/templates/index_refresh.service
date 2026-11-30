@@ -1,0 +1,6 @@
+[Unit]
+Description=Refresh the stow verified artifact index slice for the active rustc toolchain
+
+[Service]
+Type=oneshot
+ExecStart={{ exec_start }}

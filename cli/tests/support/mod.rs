@@ -133,38 +133,44 @@ pub fn denied_registry() -> String {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 1024];
-            while !request.ends_with(b"\r\n\r\n") {
-                let read = std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0);
-                if read == 0 {
-                    break;
+            let realm = realm.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
                 }
-                request.extend_from_slice(&buffer[..read]);
-            }
-            let path = request
-                .split(|byte| *byte == b' ')
-                .nth(1)
-                .unwrap_or_default();
-            // `/v2` may sit under the registry base URL's path prefix
-            // (`{base}/v2/…`): match it wherever it lands. `/token`
-            // and everything else take the DENIED answer.
-            if path.windows(3).any(|window| window == b"/v2") {
-                let _ = stream.write_all(
-                    format!(
-                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{realm}/token\",service=\"mock\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    )
-                    .as_bytes(),
-                );
-            } else {
-                let _ = stream.write_all(
-                    format!(
-                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{DENIED_BODY}",
-                        DENIED_BODY.len()
-                    )
-                    .as_bytes(),
-                );
-            }
+                let path = request
+                    .split(|byte| *byte == b' ')
+                    .nth(1)
+                    .unwrap_or_default();
+                // `/v2` may sit under the registry base URL's path prefix
+                // (`{base}/v2/…`): match it wherever it lands. `/token`
+                // and everything else take the DENIED answer.
+                if path.windows(3).any(|window| window == b"/v2") {
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{realm}/token\",service=\"mock\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{DENIED_BODY}",
+                            DENIED_BODY.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            });
         }
     });
     url
@@ -214,11 +220,14 @@ pub fn sealed_home_env(command: &mut Command, home: &Path) {
         // test's own runs under its home, where [`PrivateDaemon`] finds and
         // stops it.
         .env("STOW_DAEMON_DIR", PrivateDaemon::run_dir_of(home))
-        // `stow setup` installs the daemon's login trigger through
-        // `launchctl` on macOS (stow#1435); a test must never reach the
-        // developer's launchd. `true` answers every query as "loaded", so
-        // setup runs the code path and changes nothing.
+        // `stow setup` installs the daemon's login trigger and index-refresh
+        // schedule through `launchctl` on macOS (stow#1435, stow#1035) and
+        // `systemctl --user` on Linux: a test must never reach the
+        // developer's launchd or systemd user session. `true` answers every
+        // query as "loaded/applied", so setup runs the code path and changes
+        // nothing on the host.
         .env("STOW_LAUNCHCTL", "/usr/bin/true")
+        .env("STOW_SYSTEMCTL", "/usr/bin/true")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CC")
@@ -513,6 +522,7 @@ impl Drop for PrivateDaemon {
         #[cfg(windows)]
         if self.run_dir.exists() {
             let _ = stow_cli::scheduled_task::unregister(&self.run_dir);
+            let _ = stow_cli::index_schedule::unregister_windows_task(&self.run_dir);
         }
     }
 }

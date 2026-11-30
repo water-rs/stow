@@ -148,7 +148,36 @@ pub async fn ensure_slice(
     target: &str,
     rustc_version: &str,
 ) -> Result<IndexSlice, SliceFetchError> {
-    fetch_slice(config, target, rustc_version, Revalidation::PastInterval).await
+    fetch_slice(
+        config,
+        target,
+        rustc_version,
+        Revalidation::PastInterval,
+        false,
+    )
+    .await
+}
+
+/// Like [`ensure_slice`], using the patient registry transport policy so
+/// one-shot setup rides out transient connect stalls instead of failing on
+/// a single 2 s connect timeout (stow#1478).
+///
+/// # Errors
+///
+/// Returns the same errors as [`ensure_slice`].
+pub async fn ensure_slice_patient(
+    config: &StowConfig,
+    target: &str,
+    rustc_version: &str,
+) -> Result<IndexSlice, SliceFetchError> {
+    fetch_slice(
+        config,
+        target,
+        rustc_version,
+        Revalidation::PastInterval,
+        true,
+    )
+    .await
 }
 
 /// The slices one build has fetched, by `(target, rustc_version)`: a
@@ -303,7 +332,7 @@ pub async fn refresh_slice(
     target: &str,
     rustc_version: &str,
 ) -> Result<IndexSlice, SliceFetchError> {
-    fetch_slice(config, target, rustc_version, Revalidation::Always).await
+    fetch_slice(config, target, rustc_version, Revalidation::Always, true).await
 }
 
 /// The build prefetch's slice: the registry's current answer and nothing
@@ -322,7 +351,7 @@ pub async fn confirmed_slice(
     target: &str,
     rustc_version: &str,
 ) -> Result<IndexSlice, SliceFetchError> {
-    fetch_slice(config, target, rustc_version, Revalidation::Required).await
+    fetch_slice(config, target, rustc_version, Revalidation::Required, false).await
 }
 
 /// How much of the cached slice [`fetch_slice`] may serve without the
@@ -409,6 +438,7 @@ async fn fetch_slice(
     target: &str,
     rustc_version: &str,
     revalidation: Revalidation,
+    patient: bool,
 ) -> Result<IndexSlice, SliceFetchError> {
     let dir = slice_dir(config, target, rustc_version);
     let pointer = read_pointer(&dir).await?;
@@ -427,7 +457,11 @@ async fn fetch_slice(
 
     let tag = index_tag(target, rustc_version);
     let base = stow_oci::RegistryBase::parse(&config.registry_base_url)?;
-    let http = config.registry_http().await?;
+    let http = if patient {
+        config.patient_registry_http().await?
+    } else {
+        config.registry_http().await?
+    };
     let repository = cache_repository(
         &WireRustcVersion::parse(rustc_version)
             .map_err(|error| stow_types::stow_error!("rustc version {rustc_version}: {error}"))?,
@@ -1227,9 +1261,10 @@ mod tests {
             "a read waits while a commit holds the slice"
         );
         drop(writer);
-        probe
-            .try_lock()
+        let acquired = FileLock::try_exclusive(probe)
+            .expect("probe the released slice lock")
             .expect("the slice is free once both release it");
+        drop(acquired);
     }
 
     #[tokio::test]

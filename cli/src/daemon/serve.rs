@@ -34,7 +34,7 @@ use super::owner::{self, CargoOwner, OsProcesses, Processes};
 use super::protocol::{
     Admission, ControlRequest, Event, Frame, Hello, HelloCore, Negotiated, PROTOCOL,
     PROTOCOL_FLOOR, Response, Role, SessionRef, WrapperRequest, negotiate, read_frame_async,
-    write_core_async, write_frame_async,
+    try_write_frame_async, write_core_async, write_frame_async,
 };
 use super::retire::{Busy, Held, Installed, Pending, Retirement, is_newer};
 use super::session::{
@@ -1173,9 +1173,9 @@ where
     // have recorded: those wait in `events` until the drive loop forwards
     // them.
     let answered =
-        write_frame_async(&mut write, at, &Response::SessionOpened { session: id }).await;
+        try_write_frame_async(&mut write, at, &Response::SessionOpened { session: id }).await;
     let driven = match answered {
-        Ok(()) => {
+        Ok(true) => {
             drive_session(
                 &mut read,
                 &mut write,
@@ -1186,6 +1186,7 @@ where
             )
             .await
         }
+        Ok(false) => Ok(Driven::DriverGone),
         Err(error) => Err(error),
     };
     // Removed first, so a wrapper arriving from here on is refused rather
@@ -1213,6 +1214,7 @@ where
 }
 
 /// How a session's control connection ended.
+#[derive(Debug, PartialEq, Eq)]
 enum Driven {
     /// The driver asked for the end and was answered.
     Ended,
@@ -1308,11 +1310,15 @@ where
                     }
                 }
                 Some(event) = events.recv() => {
-                    write_frame_async(write, at, &Response::Event(event)).await?;
+                    if !try_write_frame_async(write, at, &Response::Event(event)).await? {
+                        return Ok(Driven::DriverGone);
+                    }
                 }
                 () = resolution_done.wait(), if !resolution_sent => {
                     resolution_sent = true;
-                    write_frame_async(write, at, &Response::Event(Event::ResolutionDone)).await?;
+                    if !try_write_frame_async(write, at, &Response::Event(Event::ResolutionDone)).await? {
+                        return Ok(Driven::DriverGone);
+                    }
                 }
                 () = retirement.cut() => {
                     let message = match retirement.pending().map(|pending| pending.target) {
@@ -3101,5 +3107,106 @@ mod tests {
             current >= 1024 || current == previous,
             "expected raised soft limit, got previous={previous} current={current}"
         );
+    }
+
+    #[test]
+    fn peer_gone_classifies_reset_and_broken_pipe() {
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::NotConnected,
+        ] {
+            let error = std::io::Error::new(kind, "peer gone");
+            assert!(
+                crate::daemon::protocol::is_peer_gone_io(&error),
+                "{kind:?} must classify as peer gone"
+            );
+        }
+        let other = std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt");
+        assert!(!crate::daemon::protocol::is_peer_gone_io(&other));
+    }
+
+    #[tokio::test]
+    async fn connection_reset_and_broken_pipe_end_session_as_driver_gone() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct FailReader(std::io::ErrorKind);
+        impl tokio::io::AsyncRead for FailReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(self.0, "reset")))
+            }
+        }
+
+        struct FailWriter(std::io::ErrorKind);
+        impl tokio::io::AsyncWrite for FailWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Err(std::io::Error::new(self.0, "broken pipe")))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let sessions = tempfile::tempdir().expect("sessions");
+        let target = tempfile::tempdir().expect("target");
+        let facts = facts(target.path()).await;
+        let handles = super::CacheDirHandles::default();
+        let session = super::Session::open(SessionId::mint(), facts, &handles, sessions.path())
+            .await
+            .expect("open session");
+        let at = Negotiated::for_tests();
+        let retirement = Retirement::new(Duration::from_secs(30));
+
+        // 1. ECONNRESET on control read (driver killed with unread events in socket buffer).
+        let mut reader = FailReader(std::io::ErrorKind::ConnectionReset);
+        let mut sink = tokio::io::sink();
+        let (_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let driven = super::drive_session(
+            &mut reader,
+            &mut sink,
+            at,
+            &session,
+            &mut events,
+            &retirement,
+        )
+        .await
+        .expect("connection reset must yield DriverGone");
+        assert_eq!(driven, super::Driven::DriverGone);
+
+        // 2. EPIPE on event write while reader is still pending.
+        let (mut pending_read, _keep_write) = tokio::io::duplex(64);
+        let mut writer = FailWriter(std::io::ErrorKind::BrokenPipe);
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(super::Event::ResolutionDone).expect("send event");
+        let driven = super::drive_session(
+            &mut pending_read,
+            &mut writer,
+            at,
+            &session,
+            &mut events,
+            &retirement,
+        )
+        .await
+        .expect("broken pipe on event write must yield DriverGone");
+        assert_eq!(driven, super::Driven::DriverGone);
     }
 }

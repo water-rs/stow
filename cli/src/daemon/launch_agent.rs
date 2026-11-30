@@ -67,15 +67,25 @@ pub trait Launchctl {
 #[derive(Debug)]
 pub struct SystemLaunchctl {
     program: OsString,
+    label: String,
 }
 
 impl SystemLaunchctl {
-    /// `launchctl`, or the executable `STOW_LAUNCHCTL` names.
+    /// `launchctl`, or the executable `STOW_LAUNCHCTL` names, targeting
+    /// [`LABEL`].
     #[must_use]
     pub fn from_env() -> Self {
+        Self::for_label(LABEL)
+    }
+
+    /// `launchctl`, or the executable `STOW_LAUNCHCTL` names, targeting
+    /// `label`.
+    #[must_use]
+    pub fn for_label(label: impl Into<String>) -> Self {
         Self {
             program: std::env::var_os(STOW_LAUNCHCTL_ENV)
                 .unwrap_or_else(|| OsString::from("launchctl")),
+            label: label.into(),
         }
     }
 
@@ -99,14 +109,14 @@ impl SystemLaunchctl {
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
+
+    fn service(&self, uid: u32) -> OsString {
+        OsString::from(format!("gui/{uid}/{}", self.label))
+    }
 }
 
 fn domain(uid: u32) -> OsString {
     OsString::from(format!("gui/{uid}"))
-}
-
-fn service(uid: u32) -> OsString {
-    OsString::from(format!("gui/{uid}/{LABEL}"))
 }
 
 impl Launchctl for SystemLaunchctl {
@@ -114,7 +124,7 @@ impl Launchctl for SystemLaunchctl {
         // `print` of an unknown service exits non-zero; that is the
         // answer, not a failure of the command.
         Ok(self
-            .run(&[OsString::from("print"), service(uid)])?
+            .run(&[OsString::from("print"), self.service(uid)])?
             .status
             .success())
     }
@@ -128,7 +138,7 @@ impl Launchctl for SystemLaunchctl {
     }
 
     fn bootout(&self, uid: u32) -> Result<()> {
-        self.checked(&[OsString::from("bootout"), service(uid)])
+        self.checked(&[OsString::from("bootout"), self.service(uid)])
     }
 }
 
@@ -186,6 +196,31 @@ pub fn install(
         plist,
         loaded: load,
     })
+}
+
+/// Unload the daemon's agent if loaded and remove its plist from `agents_dir`.
+/// Idempotent: returns `Ok(false)` when neither a loaded agent nor a plist was
+/// present.
+///
+/// # Errors
+///
+/// Removing an existing plist fails or `launchctl bootout` fails.
+pub fn uninstall(agents_dir: &Path, uid: u32, launchctl: &impl Launchctl) -> Result<bool> {
+    let plist = agents_dir.join(format!("{LABEL}.plist"));
+    let mut removed = if launchctl.is_loaded(uid)? {
+        launchctl.bootout(uid)?;
+        true
+    } else {
+        false
+    };
+    match std::fs::remove_file(&plist) {
+        Ok(()) => removed = true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("remove {}", plist.display()));
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

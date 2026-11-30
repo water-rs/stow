@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use target_lexicon::{Architecture, BinaryFormat, OperatingSystem, Triple};
+use target_lexicon::{Architecture, BinaryFormat, Environment, OperatingSystem, Triple};
 
 use crate::platform::{PanicStrategy, Profile, StripLevel};
 
@@ -198,7 +198,11 @@ impl ParsedRustcArgs {
         target: &str,
     ) -> UnitClass {
         let extra_codegen = self.extra_codegen_for(target);
-        if !(self.produces_dynamic_library() || self.produces_rlib() || self.is_build_script()) {
+        if !(self.produces_dynamic_library()
+            || self.produces_rlib()
+            || self.produces_staticlib()
+            || self.is_build_script())
+        {
             return UnitClass::Uncached(UncachedReason::UnrestorableCrateType(
                 self.crate_types.join(","),
             ));
@@ -206,7 +210,10 @@ impl ParsedRustcArgs {
         if self.c_metadata.is_none() || self.out_dir.is_none() {
             return UnitClass::Uncached(UncachedReason::NoMetadataOrOutDir);
         }
-        if primary_package {
+        // Primary packages cache library/rlib/dylib/proc-macro/staticlib units
+        // when incremental compilation is off (stow#978), never their own
+        // build-script compilations.
+        if primary_package && self.is_build_script() {
             return UnitClass::Uncached(UncachedReason::PrimaryPackage);
         }
         for option in &extra_codegen {
@@ -219,10 +226,21 @@ impl ParsedRustcArgs {
         }
         match source {
             Err(reason) => UnitClass::Uncached(reason),
-            Ok(source) => UnitClass::Keyed {
-                source,
-                extra_codegen,
-            },
+            Ok(source) => {
+                let local_only = !extra_codegen.is_empty()
+                    || primary_package
+                    || self.produces_staticlib()
+                    || matches!(
+                        source,
+                        crate::public_cache::UnitSource::Git { .. }
+                            | crate::public_cache::UnitSource::Path { .. }
+                    );
+                UnitClass::Keyed {
+                    source,
+                    extra_codegen,
+                    local_only,
+                }
+            }
         }
     }
 
@@ -268,11 +286,14 @@ impl ParsedRustcArgs {
     }
 
     /// Whether the invocation produces an artifact stow can restore: an
-    /// rlib, a dynamic library or a build-script executable with both
-    /// `-C metadata` and `--out-dir` present.
+    /// rlib, a dynamic library, a staticlib or a build-script executable with
+    /// both `-C metadata` and `--out-dir` present.
     #[must_use]
     pub fn is_restorable_artifact(&self) -> bool {
-        (self.produces_rlib() || self.produces_dynamic_library() || self.is_build_script())
+        (self.produces_rlib()
+            || self.produces_dynamic_library()
+            || self.produces_staticlib()
+            || self.is_build_script())
             && self.c_metadata.is_some()
             && self.out_dir.is_some()
     }
@@ -297,6 +318,12 @@ impl ParsedRustcArgs {
         self.crate_types
             .iter()
             .any(|kind| kind == "proc-macro" || kind == "dylib")
+    }
+
+    /// Whether any `--crate-type` is `staticlib`.
+    #[must_use]
+    pub fn produces_staticlib(&self) -> bool {
+        self.crate_types.iter().any(|kind| kind == "staticlib")
     }
 
     /// Whether any `--crate-type` is `bin`.
@@ -434,13 +461,37 @@ impl ParsedRustcArgs {
         ))))
     }
 
-    /// Path of the artifact a downstream crate would link against: the
-    /// `.rlib`, then the binary, then the dynamic library.
+    /// Path of the emitted `staticlib` archive under `--out-dir`
+    /// (`<name><extra-filename>.lib` on Windows MSVC;
+    /// `lib<name><extra-filename>.a` elsewhere), or `Ok(None)` when the
+    /// invocation produces no staticlib.
     ///
     /// # Errors
-    /// Propagates [`Self::output_binary_path`]'s and
-    /// [`Self::output_dynamic_library_path`]'s errors when the triple the
-    /// output is named under is unparseable or its format unsupported.
+    /// Returns an error when a staticlib is produced without `--out-dir` or
+    /// the target triple is unparseable.
+    pub fn output_staticlib_path(&self, host: &str) -> Result<Option<PathBuf>, String> {
+        if !self.produces_staticlib() {
+            return Ok(None);
+        }
+        let out_dir = self
+            .out_dir
+            .as_ref()
+            .ok_or_else(|| "staticlib output requires --out-dir".to_owned())?;
+        let (prefix, extension) = staticlib_naming(self.target.as_deref().unwrap_or(host))?;
+        Ok(Some(out_dir.join(format!(
+            "{prefix}{}{}.{}",
+            self.crate_name, self.extra_filename, extension
+        ))))
+    }
+
+    /// Path of the artifact a downstream crate would link against: the
+    /// `.rlib`, then the binary, then the dynamic library, then the staticlib.
+    ///
+    /// # Errors
+    /// Propagates [`Self::output_binary_path`]'s,
+    /// [`Self::output_dynamic_library_path`]'s and
+    /// [`Self::output_staticlib_path`]'s errors when the triple the output is
+    /// named under is unparseable or its format unsupported.
     pub fn output_link_path(&self, host: &str) -> Result<Option<PathBuf>, String> {
         if let Some(path) = self.output_rlib_path() {
             return Ok(Some(path));
@@ -448,7 +499,10 @@ impl ParsedRustcArgs {
         if let Some(path) = self.output_binary_path(host)? {
             return Ok(Some(path));
         }
-        self.output_dynamic_library_path(host)
+        if let Some(path) = self.output_dynamic_library_path(host)? {
+            return Ok(Some(path));
+        }
+        self.output_staticlib_path(host)
     }
 
     /// The profile this invocation compiles with, absent flags defaulting
@@ -508,6 +562,9 @@ pub enum UnitClass {
         /// The sorted, normalized `-C`/`-Z` options the registry
         /// identity does not model — folded into the compile key.
         extra_codegen: Vec<String>,
+        /// Whether this unit's own identity restricts it to the local cache
+        /// (git/path source, extra codegen, primary package, or staticlib).
+        local_only: bool,
     },
     /// The cache never holds this unit — never stored, never served.
     Uncached(UncachedReason),
@@ -515,19 +572,12 @@ pub enum UnitClass {
 
 impl UnitClass {
     /// Whether the unit's own identity already forbids a remote lookup —
-    /// a git source or extra codegen the builder never publishes — before
-    /// its dependencies' reach is even folded in.
+    /// a git/path source, extra codegen, primary package, or staticlib —
+    /// before its dependencies' reach is even folded in.
     #[must_use]
     pub const fn source_local_only(&self) -> bool {
         match self {
-            Self::Keyed {
-                source,
-                extra_codegen,
-                ..
-            } => {
-                !extra_codegen.is_empty()
-                    || matches!(source, crate::public_cache::UnitSource::Git { .. })
-            }
+            Self::Keyed { local_only, .. } => *local_only,
             Self::Uncached(_) => false,
         }
     }
@@ -753,6 +803,19 @@ fn dynamic_library_naming(target: &str) -> Result<(&'static str, &'static str), 
             "unsupported binary format `{}` for dynamic library output",
             other.into_str()
         )),
+    }
+}
+
+fn staticlib_naming(target: &str) -> Result<(&'static str, &'static str), String> {
+    let triple: Triple = target
+        .parse()
+        .map_err(|error| format!("parse target triple `{target}`: {error}"))?;
+    if triple.operating_system == OperatingSystem::Windows
+        && triple.environment == Environment::Msvc
+    {
+        Ok(("", "lib"))
+    } else {
+        Ok(("lib", "a"))
     }
 }
 
@@ -1474,9 +1537,16 @@ mod tests {
         .expect("parser should succeed");
 
         assert!(keyed(&parsed));
-        assert_eq!(
-            parsed.unit_class(Ok(test_source()), true, "x86_64-unknown-linux-gnu"),
-            UnitClass::Uncached(UncachedReason::PrimaryPackage)
+        let primary_class = parsed.unit_class(Ok(test_source()), true, "x86_64-unknown-linux-gnu");
+        assert!(
+            matches!(
+                primary_class,
+                UnitClass::Keyed {
+                    local_only: true,
+                    ..
+                }
+            ),
+            "non-incremental primary library should be keyed local-only: {primary_class:?}"
         );
     }
 

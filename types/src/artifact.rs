@@ -78,6 +78,8 @@ pub enum ArtifactKind {
     /// Dynamic library for proc-macro crates (compiled for HOST).
     /// Contains .so (Linux), .dylib (macOS), or .dll (Windows).
     ProcMacro,
+    /// C-ABI static library (`lib*.a` / `*.lib`, local cache only).
+    Staticlib,
     /// A crate's build-script executable (compiled for the HOST): an
     /// output of the crate's node, keyed by the host it runs on and the
     /// crate's build-dependencies, never by the target the crate is
@@ -87,13 +89,14 @@ pub enum ArtifactKind {
 
 impl ArtifactKind {
     /// The lowercase wire string for this kind (`rlib`, `dylib`,
-    /// `proc-macro`, `build-script`).
+    /// `proc-macro`, `staticlib`, `build-script`).
     #[must_use]
     pub const fn as_str(&self) -> &str {
         match self {
             Self::Rlib => "rlib",
             Self::Dylib => "dylib",
             Self::ProcMacro => "proc-macro",
+            Self::Staticlib => "staticlib",
             Self::BuildScript => "build-script",
         }
     }
@@ -102,9 +105,15 @@ impl ArtifactKind {
     /// `artifacts.artifact_kind` column is read back.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        [Self::Rlib, Self::Dylib, Self::ProcMacro, Self::BuildScript]
-            .into_iter()
-            .find(|kind| kind.as_str() == value)
+        [
+            Self::Rlib,
+            Self::Dylib,
+            Self::ProcMacro,
+            Self::Staticlib,
+            Self::BuildScript,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == value)
     }
 }
 
@@ -208,6 +217,7 @@ mod tests {
             ArtifactKind::Rlib,
             ArtifactKind::Dylib,
             ArtifactKind::ProcMacro,
+            ArtifactKind::Staticlib,
             ArtifactKind::BuildScript,
         ] {
             assert_eq!(ArtifactKind::parse(kind.as_str()), Some(kind));
