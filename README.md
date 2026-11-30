@@ -68,13 +68,14 @@ under `~/.stow`, shared by every project and worktree on the machine. A
 second project using the same crate, a `cargo clean`, a new worktree or a
 branch switch hits it without the network. Hits are placed in `target/`
 as copy-on-write clones on APFS, Btrfs, reflink-enabled XFS and ReFS Dev Drive, so ten projects
-sharing a crate store its bytes once; on ext4 or NTFS they are plain
-copies. sccache, by comparison, expands every hit into a fresh copy per
-project.
+sharing a crate store its bytes once; on Linux ext4 stow mounts a FUSE virtual
+copy-on-write layer over `build-dir/` by default (falling back to plain copies
+when FUSE is unavailable, and on NTFS). sccache, by comparison, expands every
+hit into a fresh copy per project.
 
-The local cache stores crates.io and git dependencies. Workspace and path
-crates compile locally. The remote, local crates.io and local git layers
-can each be disabled; see [Cache layers](docs/USAGE.md#cache-layers).
+The local cache stores crates.io, git, and workspace/path units (plus local
+build-script outputs and C/C++ objects). The remote, local crates.io and local
+git layers can each be disabled; see [Cache layers](docs/USAGE.md#cache-layers).
 
 **Sandboxed builds by default.** `stow check`, `stow build`, `stow test`, and
 the rest of the cargo driver family confine `cargo`, `rustc`, every build
