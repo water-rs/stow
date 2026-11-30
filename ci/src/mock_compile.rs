@@ -497,14 +497,15 @@ mod tests {
         let outputs = planned_outputs(&parsed, LINUX_HOST).expect("plan");
         let names = outputs
             .iter()
-            .map(|output| output.path.to_string_lossy().into_owned())
+            .map(|output| output.path.clone())
             .collect::<Vec<_>>();
+        let out_dir = Path::new("/t/deps");
         assert_eq!(
             names,
             [
-                "/t/deps/serde-0123456789abcdef.d",
-                "/t/deps/libserde-0123456789abcdef.rmeta",
-                "/t/deps/libserde-0123456789abcdef.rlib",
+                out_dir.join("serde-0123456789abcdef.d"),
+                out_dir.join("libserde-0123456789abcdef.rmeta"),
+                out_dir.join("libserde-0123456789abcdef.rlib"),
             ]
         );
     }
@@ -527,10 +528,12 @@ mod tests {
         let outputs = planned_outputs(&parsed, LINUX_HOST).expect("plan");
         let link = outputs.last().expect("link output");
         assert!(link.kind == OutputKind::Executable);
+        assert_eq!(link.path.parent(), Some(Path::new("/t/build/x")));
         assert!(
             link.path
-                .to_string_lossy()
-                .starts_with("/t/build/x/build_script_build-aa")
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("build_script_build-aa"))
         );
     }
 
@@ -657,8 +660,8 @@ mod tests {
             let outputs = planned_outputs(&parsed, "x86_64-pc-windows-msvc").expect("plan");
             let link = outputs.last().expect("link output");
             assert_eq!(
-                link.path.to_string_lossy(),
-                format!("{out_dir}/build_script_build{extra_filename}.exe")
+                link.path,
+                Path::new(&out_dir).join(format!("build_script_build{extra_filename}.exe"))
             );
             // Cargo runs it under its own executable suffix, not the
             // emulated host's: the stub sits there too.
