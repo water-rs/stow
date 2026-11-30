@@ -8,18 +8,66 @@
 //! objects into outputs and `OUT_DIR` files that otherwise publish
 //! unexamined.
 
+use object::macho;
 use object::read::archive::ArchiveFile;
 use object::read::coff::ImportFile;
-use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
+use object::read::macho::{
+    FatArch, LoadCommandVariant, MachHeader, MachOFatFile32, MachOFatFile64, MachOFile,
+};
 use object::{Architecture, FileKind, Object as _};
 
-/// The machine a unit's objects must be for.
+/// The Apple Mach-O platform a unit's Mach-O objects must carry when they
+/// record a platform load command (`LC_BUILD_VERSION` or `LC_VERSION_MIN_*`).
+///
+/// `aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim`
+/// all share `Architecture::Aarch64`, so CPU architecture alone cannot tell
+/// a host macOS object compiled by a fallback `cc` from an iOS device or
+/// simulator object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExpectedArch(Architecture);
+enum MachOPlatform {
+    MacOs,
+    Ios,
+    IosSimulator,
+}
+
+impl std::fmt::Display for MachOPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MacOs => f.write_str("macOS"),
+            Self::Ios => f.write_str("iOS"),
+            Self::IosSimulator => f.write_str("iOS simulator"),
+        }
+    }
+}
+
+/// The platform a Mach-O object's load commands actually named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoundMachOPlatform {
+    Known(MachOPlatform),
+    Other(u32),
+}
+
+impl std::fmt::Display for FoundMachOPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Known(platform) => platform.fmt(f),
+            Self::Other(raw) => write!(f, "Mach-O platform {raw:#x}"),
+        }
+    }
+}
+
+/// The machine a unit's objects must be for, plus the expected Apple Mach-O
+/// platform when the triple names one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedArch {
+    architecture: Architecture,
+    macho_platform: Option<MachOPlatform>,
+}
 
 impl ExpectedArch {
     /// From a target triple's architecture component — the text before
-    /// its first `-`, spelled the way `std::env::consts::ARCH` spells it.
+    /// its first `-`, spelled the way `std::env::consts::ARCH` spells it —
+    /// and its Apple platform suffix when it targets macOS or iOS.
     ///
     /// # Errors
     /// Returns an error when the component names no architecture the
@@ -36,7 +84,10 @@ impl ExpectedArch {
                 ));
             }
         };
-        Ok(Self(architecture))
+        Ok(Self {
+            architecture,
+            macho_platform: macho_platform_of_triple(triple),
+        })
     }
 
     /// The builder's own machine, for a host-side unit.
@@ -45,7 +96,23 @@ impl ExpectedArch {
     /// Returns an error when the builder's architecture is one the check
     /// does not know.
     pub fn of_host() -> stow_types::error::Result<Self> {
-        Self::of_triple(std::env::consts::ARCH)
+        let mut expected = Self::of_triple(std::env::consts::ARCH)?;
+        if cfg!(target_os = "macos") {
+            expected.macho_platform = Some(MachOPlatform::MacOs);
+        }
+        Ok(expected)
+    }
+}
+
+fn macho_platform_of_triple(triple: &str) -> Option<MachOPlatform> {
+    if triple.ends_with("-apple-darwin") {
+        Some(MachOPlatform::MacOs)
+    } else if triple.ends_with("-apple-ios") {
+        Some(MachOPlatform::Ios)
+    } else if triple.ends_with("-apple-ios-sim") {
+        Some(MachOPlatform::IosSimulator)
+    } else {
+        None
     }
 }
 
@@ -57,10 +124,16 @@ impl ExpectedArch {
 /// generated sources beside its objects, and an rlib holds `lib.rmeta`.
 ///
 /// # Errors
-/// Returns an error when an object in `bytes` is built for a machine
-/// other than `expected`, or when recognised object bytes do not parse.
+/// Returns an error when an object in `bytes` is built for a machine or
+/// Apple platform other than `expected`, or when recognised object bytes
+/// do not parse.
 pub fn check(bytes: &[u8], what: &str, expected: ExpectedArch) -> stow_types::error::Result<()> {
     if let Ok(archive) = ArchiveFile::parse(bytes) {
+        if archive.is_thin() {
+            return Err(stow_types::stow_error!(
+                "{what} is a thin archive referencing external files and cannot be verified or published"
+            ));
+        }
         for member in archive.members() {
             let member = member
                 .map_err(|error| stow_types::stow_error!("read a member of {what}: {error}"))?;
@@ -81,36 +154,119 @@ fn check_one(bytes: &[u8], what: &str, expected: ExpectedArch) -> stow_types::er
     let Ok(kind) = FileKind::parse(bytes) else {
         return Ok(());
     };
-    let found = match kind {
-        FileKind::MachOFat32 => return check_fat(MachOFatFile32::parse(bytes), what, expected),
-        FileKind::MachOFat64 => return check_fat(MachOFatFile64::parse(bytes), what, expected),
+    match kind {
+        FileKind::MachOFat32 => check_fat(MachOFatFile32::parse(bytes), bytes, what, expected),
+        FileKind::MachOFat64 => check_fat(MachOFatFile64::parse(bytes), bytes, what, expected),
         // `object::File` has no COFF short-import variant.
-        FileKind::CoffImport => ImportFile::parse(bytes)
-            .map_err(|error| unparsable(what, &error))?
-            .architecture(),
-        _ => object::File::parse(bytes)
-            .map_err(|error| unparsable(what, &error))?
-            .architecture(),
-    };
-    if found != expected.0 {
-        return Err(wrong_machine(what, &format!("{found:?}"), expected));
+        FileKind::CoffImport => {
+            let found = ImportFile::parse(bytes)
+                .map_err(|error| unparsable(what, &error))?
+                .architecture();
+            if found != expected.architecture {
+                return Err(wrong_machine(what, &format!("{found:?}"), expected));
+            }
+            Ok(())
+        }
+        _ => {
+            let file = object::File::parse(bytes).map_err(|error| unparsable(what, &error))?;
+            let found = file.architecture();
+            if found != expected.architecture {
+                return Err(wrong_machine(what, &format!("{found:?}"), expected));
+            }
+            if let Some(expected_platform) = expected.macho_platform {
+                match &file {
+                    object::File::MachO32(macho) => {
+                        check_macho_platform(macho, what, expected_platform)?;
+                    }
+                    object::File::MachO64(macho) => {
+                        check_macho_platform(macho, what, expected_platform)?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
-/// A fat Mach-O serves this unit when one of its slices is the expected
-/// machine.
+/// A fat Mach-O serves this unit when at least one slice matches the
+/// expected machine (and Apple platform when present).
 fn check_fat<Fat: FatArch>(
     fat: object::read::Result<object::read::macho::MachOFatFile<'_, Fat>>,
+    bytes: &[u8],
     what: &str,
     expected: ExpectedArch,
 ) -> stow_types::error::Result<()> {
     let fat = fat.map_err(|error| unparsable(what, &error))?;
-    let slices: Vec<Architecture> = fat.arches().iter().map(FatArch::architecture).collect();
-    if slices.contains(&expected.0) {
-        return Ok(());
+    let mut matching_slices = fat
+        .arches()
+        .iter()
+        .filter(|slice| slice.architecture() == expected.architecture)
+        .peekable();
+    if matching_slices.peek().is_none() {
+        let slices: Vec<Architecture> = fat.arches().iter().map(FatArch::architecture).collect();
+        return Err(wrong_machine(what, &format!("{slices:?}"), expected));
     }
-    Err(wrong_machine(what, &format!("{slices:?}"), expected))
+    let mut last_error = None;
+    for slice in matching_slices {
+        let slice_bytes = slice
+            .data(bytes)
+            .map_err(|error| unparsable(what, &error))?;
+        match check(slice_bytes, what, expected) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.expect("at least one matching slice was checked"))
+}
+
+/// Check a Mach-O object's platform load command (`LC_BUILD_VERSION` or
+/// `LC_VERSION_MIN_*`) against `expected` when the object carries one.
+/// Objects without a platform load command (for example, bare assembly
+/// objects) pass on architecture alone.
+fn check_macho_platform<Mach: MachHeader>(
+    file: &MachOFile<'_, Mach>,
+    what: &str,
+    expected: MachOPlatform,
+) -> stow_types::error::Result<()> {
+    let endian = file.endian();
+    let mut commands = file
+        .macho_load_commands()
+        .map_err(|error| unparsable(what, &error))?;
+    while let Some(command) = commands.next().map_err(|error| unparsable(what, &error))? {
+        let found = match command
+            .variant()
+            .map_err(|error| unparsable(what, &error))?
+        {
+            LoadCommandVariant::BuildVersion(build_version) => {
+                match build_version.platform.get(endian) {
+                    macho::PLATFORM_MACOS => Some(FoundMachOPlatform::Known(MachOPlatform::MacOs)),
+                    macho::PLATFORM_IOS => Some(FoundMachOPlatform::Known(MachOPlatform::Ios)),
+                    macho::PLATFORM_IOSSIMULATOR => {
+                        Some(FoundMachOPlatform::Known(MachOPlatform::IosSimulator))
+                    }
+                    other => Some(FoundMachOPlatform::Other(other)),
+                }
+            }
+            LoadCommandVariant::VersionMin(version_min) => match version_min.cmd.get(endian) {
+                macho::LC_VERSION_MIN_MACOSX => {
+                    Some(FoundMachOPlatform::Known(MachOPlatform::MacOs))
+                }
+                macho::LC_VERSION_MIN_IPHONEOS => {
+                    Some(FoundMachOPlatform::Known(MachOPlatform::Ios))
+                }
+                other => Some(FoundMachOPlatform::Other(other)),
+            },
+            _ => None,
+        };
+        if let Some(found) = found {
+            if found != FoundMachOPlatform::Known(expected) {
+                return Err(wrong_macho_platform(what, found, expected));
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// `bytes` named a known object kind but did not parse — as loud a
@@ -122,8 +278,22 @@ fn unparsable(what: &str, error: &object::read::Error) -> stow_types::error::Err
 /// The refusal the whole check exists to deliver.
 fn wrong_machine(what: &str, found: &str, expected: ExpectedArch) -> stow_types::error::Error {
     stow_types::stow_error!(
-        "{what} is built for {found}, but this unit's objects must be for {expected:?}: \
-         a compiler for another machine produced it"
+        "{what} is built for {found}, but this unit's objects must be for {:?}: \
+         a compiler for another machine produced it",
+        expected.architecture
+    )
+}
+
+/// Refusal when a Mach-O object matches the CPU architecture but was built
+/// for a different Apple platform (for example, host macOS on an iOS task).
+fn wrong_macho_platform(
+    what: &str,
+    found: FoundMachOPlatform,
+    expected: MachOPlatform,
+) -> stow_types::error::Error {
+    stow_types::stow_error!(
+        "{what} is built for {found}, but this unit's Mach-O objects must be for {expected}: \
+         a compiler for another Apple platform produced it"
     )
 }
 
@@ -135,6 +305,51 @@ pub fn relocatable_object(format: object::BinaryFormat, architecture: Architectu
     let text = object.section_id(object::write::StandardSection::Text);
     object.append_section_data(text, &[], 1);
     object.write().expect("write fixture object")
+}
+
+/// A minimal Mach-O relocatable object tagged with an `LC_BUILD_VERSION`
+/// load command for `platform` (`object::macho::PLATFORM_*`).
+#[cfg(test)]
+pub fn macho_object_with_platform(architecture: Architecture, platform: u32) -> Vec<u8> {
+    let mut object = object::write::Object::new(
+        object::BinaryFormat::MachO,
+        architecture,
+        object::Endianness::Little,
+    );
+    let mut build_version = object::write::MachOBuildVersion::default();
+    build_version.platform = platform;
+    object.set_macho_build_version(build_version);
+    let text = object.section_id(object::write::StandardSection::Text);
+    object.append_section_data(text, &[], 1);
+    object.write().expect("write fixture Mach-O object")
+}
+
+/// A minimal 32-bit universal (fat) Mach-O holding `(cputype, slice_bytes)`
+/// entries.
+#[cfg(test)]
+pub fn fat_macho(slices: &[(u32, &[u8])]) -> Vec<u8> {
+    let header_len = 8 + slices.len() * 20;
+    let mut offset = u32::try_from(header_len).expect("fat header fits u32");
+    let mut out = Vec::new();
+    out.extend_from_slice(&macho::FAT_MAGIC.to_be_bytes());
+    out.extend_from_slice(
+        &u32::try_from(slices.len())
+            .expect("slice count")
+            .to_be_bytes(),
+    );
+    for &(cputype, data) in slices {
+        let size = u32::try_from(data.len()).expect("slice len fits u32");
+        out.extend_from_slice(&cputype.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&offset.to_be_bytes());
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        offset += size;
+    }
+    for &(_, data) in slices {
+        out.extend_from_slice(data);
+    }
+    out
 }
 
 /// A GNU `ar` archive holding the named members — written by hand
@@ -193,40 +408,133 @@ fn write_archive_member(archive: &mut Vec<u8>, name: &str, data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExpectedArch, check, gnu_archive, relocatable_object};
-    use object::{Architecture, BinaryFormat};
+    use super::{
+        ExpectedArch, check, fat_macho, gnu_archive, macho_object_with_platform, relocatable_object,
+    };
+    use object::{Architecture, BinaryFormat, macho};
 
     #[test]
     fn an_object_for_the_expected_machine_passes() {
-        for (format, architecture) in [
-            (BinaryFormat::Coff, Architecture::X86_64),
-            (BinaryFormat::Coff, Architecture::Aarch64),
-            (BinaryFormat::Elf, Architecture::X86_64),
-            (BinaryFormat::Elf, Architecture::Aarch64),
-            (BinaryFormat::MachO, Architecture::Aarch64),
+        for (format, triple) in [
+            (BinaryFormat::Coff, "x86_64-pc-windows-msvc"),
+            (BinaryFormat::Coff, "aarch64-pc-windows-msvc"),
+            (BinaryFormat::Elf, "x86_64-unknown-linux-gnu"),
+            (BinaryFormat::Elf, "aarch64-unknown-linux-gnu"),
+            (BinaryFormat::MachO, "aarch64-apple-darwin"),
         ] {
-            let bytes = relocatable_object(format, architecture);
-            check(&bytes, "fixture.o", ExpectedArch(architecture))
-                .unwrap_or_else(|error| panic!("{format:?}/{architecture:?} refused: {error}"));
+            let expected = ExpectedArch::of_triple(triple).expect("known triple");
+            let bytes = relocatable_object(format, expected.architecture);
+            check(&bytes, "fixture.o", expected)
+                .unwrap_or_else(|error| panic!("{format:?}/{triple} refused: {error}"));
         }
     }
 
     #[test]
     fn an_object_for_another_machine_is_refused() {
-        let bytes = relocatable_object(BinaryFormat::Coff, Architecture::X86_64);
-        let expected =
-            ExpectedArch::of_triple("aarch64-pc-windows-msvc").expect("arm64 expectation");
-        let error = check(&bytes, "probe.o", expected)
-            .expect_err("an x86-64 object must not serve an arm64 unit");
+        for (format, found_arch, triple, expected_name) in [
+            (
+                BinaryFormat::Coff,
+                Architecture::X86_64,
+                "aarch64-pc-windows-msvc",
+                "Aarch64",
+            ),
+            (
+                BinaryFormat::Elf,
+                Architecture::X86_64,
+                "aarch64-unknown-linux-gnu",
+                "Aarch64",
+            ),
+            (
+                BinaryFormat::Elf,
+                Architecture::X86_64,
+                "wasm32-unknown-unknown",
+                "Wasm32",
+            ),
+            (
+                BinaryFormat::MachO,
+                Architecture::X86_64,
+                "aarch64-apple-darwin",
+                "Aarch64",
+            ),
+        ] {
+            let bytes = relocatable_object(format, found_arch);
+            let expected = ExpectedArch::of_triple(triple).expect("known triple");
+            let error = check(&bytes, "probe.o", expected)
+                .expect_err("an object for another machine must be refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("X86_64"),
+                "names the machine found ({triple}): {message}"
+            );
+            assert!(
+                message.contains(expected_name),
+                "names the machine expected ({triple}): {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_macho_object_for_another_apple_platform_is_refused() {
+        let macos = macho_object_with_platform(Architecture::Aarch64, macho::PLATFORM_MACOS);
+        let ios = macho_object_with_platform(Architecture::Aarch64, macho::PLATFORM_IOS);
+        let ios_sim =
+            macho_object_with_platform(Architecture::Aarch64, macho::PLATFORM_IOSSIMULATOR);
+
+        let darwin_expected = ExpectedArch::of_triple("aarch64-apple-darwin").unwrap();
+        let ios_expected = ExpectedArch::of_triple("aarch64-apple-ios").unwrap();
+        let ios_sim_expected = ExpectedArch::of_triple("aarch64-apple-ios-sim").unwrap();
+
+        check(&macos, "host.o", darwin_expected).expect("macOS object serves darwin");
+        check(&ios, "device.o", ios_expected).expect("iOS object serves ios");
+        check(&ios_sim, "sim.o", ios_sim_expected).expect("iOS simulator object serves ios-sim");
+
+        let error = check(&macos, "fallback.o", ios_expected)
+            .expect_err("a host macOS arm64 object must not serve an iOS unit");
         let message = error.to_string();
+        assert!(message.contains("macOS"), "names found platform: {message}");
         assert!(
-            message.contains("X86_64"),
-            "names the machine found: {message}"
+            message.contains("iOS"),
+            "names expected platform: {message}"
         );
+
+        let error = check(&macos, "fallback.o", ios_sim_expected)
+            .expect_err("a host macOS arm64 object must not serve an iOS simulator unit");
         assert!(
-            message.contains("Aarch64"),
-            "names the machine expected: {message}"
+            error.to_string().contains("iOS simulator"),
+            "names expected simulator platform: {error}"
         );
+
+        let error = check(&ios, "device.o", ios_sim_expected)
+            .expect_err("an iOS device object must not serve an iOS simulator unit");
+        assert!(error.to_string().contains("iOS simulator"), "{error}");
+
+        let error = check(&ios_sim, "sim.o", ios_expected)
+            .expect_err("an iOS simulator object must not serve an iOS device unit");
+        assert!(error.to_string().contains("iOS simulator"), "{error}");
+    }
+
+    #[test]
+    fn a_fat_macho_checks_slice_architecture_and_platform() {
+        let x64_macos = macho_object_with_platform(Architecture::X86_64, macho::PLATFORM_MACOS);
+        let arm64_macos = macho_object_with_platform(Architecture::Aarch64, macho::PLATFORM_MACOS);
+
+        let universal_macos = fat_macho(&[
+            (macho::CPU_TYPE_X86_64, &x64_macos),
+            (macho::CPU_TYPE_ARM64, &arm64_macos),
+        ]);
+        let darwin_expected = ExpectedArch::of_triple("aarch64-apple-darwin").unwrap();
+        check(&universal_macos, "libuniversal.a", darwin_expected)
+            .expect("universal macOS Mach-O serves aarch64-apple-darwin");
+
+        let ios_expected = ExpectedArch::of_triple("aarch64-apple-ios").unwrap();
+        let error = check(&universal_macos, "libuniversal.a", ios_expected)
+            .expect_err("universal macOS Mach-O must not serve aarch64-apple-ios");
+        assert!(error.to_string().contains("macOS"), "{error}");
+
+        let x64_only = fat_macho(&[(macho::CPU_TYPE_X86_64, &x64_macos)]);
+        let error = check(&x64_only, "libx64.a", darwin_expected)
+            .expect_err("fat Mach-O lacking arm64 slice must be refused");
+        assert!(error.to_string().contains("X86_64"), "{error}");
     }
 
     #[test]
@@ -240,6 +548,16 @@ mod tests {
             check(&archive, "probe.a", expected).expect_err("a foreign member must be refused");
         let message = error.to_string();
         assert!(message.contains("x86.o"), "names the member: {message}");
+    }
+
+    #[test]
+    fn a_thin_archive_is_refused() {
+        let mut thin = b"!<thin>\n".to_vec();
+        super::write_archive_member(&mut thin, "external.o/", b"");
+        let expected = ExpectedArch::of_triple("aarch64-unknown-linux-gnu").unwrap();
+        let error = check(&thin, "libthin.a", expected)
+            .expect_err("a thin archive referencing external files must be refused");
+        assert!(error.to_string().contains("libthin.a"), "{error}");
     }
 
     #[test]
