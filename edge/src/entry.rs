@@ -176,6 +176,11 @@ fn worker(
         base_url: env_binding::optional_string(env, GHCR_BASE_URL_BINDING)
             .unwrap_or_else(|| ghcr::default_base_url().to_owned()),
         tokens: crate::registry_auth::RegistryTokens::default(),
+        trust_mode: if local_ci_url.is_some() {
+            crate::records_verify::TrustMode::MockEnvelope
+        } else {
+            crate::records_verify::TrustMode::FulcioBuildWorkflow
+        },
     };
     let resolver_settings = runtime_settings::ResolverSettings::from_env(env);
     let pow_admission = api::PowAdmission {
@@ -275,6 +280,7 @@ fn trusted_nodes(gate: &github_auth::TrustRateLimitGate) -> [RouteNode; 2] {
                 "/queue/cancel".post(api::admin_queue_cancel),
                 "/queue/promote".post(api::admin_queue_promote),
                 "/queue/purge".post(api::admin_queue_purge),
+                "/queue/complete-run".post(api::admin_queue_complete_run),
                 "/scheduler/reset".post(api::admin_scheduler_reset),
                 // Nested to stay under the router's route-tuple arity —
                 // the URLs are unchanged.

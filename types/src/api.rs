@@ -1053,6 +1053,12 @@ pub struct WorkflowRunComplete {
     /// `workflow_run` delivery always carries the run's `id`, so a
     /// report without one is not the webhook's shape.
     pub github_run_id: String,
+    /// Optional claimed dispatch generation — set by reconciliation so a
+    /// completion only applies when the live row still holds that exact
+    /// generation and a prior completed run never finishes a later retry
+    /// of the same task (stow#526).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 /// The `workflow_run` `in_progress` delivery for a `build-crate.yml`
@@ -3499,6 +3505,11 @@ pub struct AdminInFlight {
     /// GitHub Actions run id, once the run has reported back.
     #[serde(default)]
     pub github_run_id: Option<String>,
+    /// Claimed dispatch generation (`extra.generation`) — binds a
+    /// reconciled completion to this exact claim so a prior run never
+    /// finishes a later retry of the same task (stow#526).
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// Current per-target queue counts and trailing-day completion tallies.
@@ -7664,6 +7675,11 @@ pub enum SchedulerEvent {
         /// Failure description.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Optional claimed dispatch generation — set by reconciliation so
+        /// a completion only applies to the exact generation that dispatched
+        /// the run (stow#526).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
     },
     /// The first row of a store an operator reset — the reset drops
     /// every row before it, so this row is what carries the resetting

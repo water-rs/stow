@@ -218,6 +218,20 @@ pub fn authorize_freeze_mutation<'a>(
     Ok(actor)
 }
 
+/// Gate `POST /api/v1/admin/queue/complete-run` (stow#526):
+/// - [`OPERATIONS_WORKFLOW`] at [`release_ref`], or
+/// - [`WATCHDOG_WORKFLOW`] at [`release_ref`] or [`MAIN_REF`], on attempt 1.
+///
+/// # Errors
+/// [`AuthError::Unauthorized`] for any caller, ref, workflow or re-run
+/// attempt outside that policy.
+pub fn authorize_reconcile_mutation<'a>(
+    caller: &'a TrustedCaller,
+    repo: &str,
+) -> Result<&'a str, AuthError> {
+    authorize_freeze_mutation(caller, true, repo)
+}
+
 impl std::fmt::Display for TrustedCaller {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

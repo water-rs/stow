@@ -259,6 +259,10 @@ async fn measure_all(shape: FixtureShape) -> Vec<Measured> {
     )
     .await
     .expect("seed fixture");
+    let _ = cell.take_reconcile();
+    cell.loaded()
+        .expect("seeded")
+        .with(|graph| graph.reconcile_failed(drives::HOST_NOW_MS));
     // The fixture obeys the gate too: it is seeded with DML only.
     for statement in &log.lock().expect("log")[seed_base..] {
         assert!(
@@ -524,6 +528,10 @@ async fn rearm_restores_the_seeded_state() {
     )
     .await
     .expect("seed fixture");
+    let _ = cell.take_reconcile();
+    cell.loaded()
+        .expect("seeded")
+        .with(|graph| graph.reconcile_failed(drives::HOST_NOW_MS));
     let cell = cell.loaded().expect("seeded");
     let seeded = cell.with(|graph| graph.status());
     let run = shape.in_flight_run(0);
@@ -536,6 +544,7 @@ async fn rearm_restores_the_seeded_state() {
                 cancelled: false,
                 source_failure: None,
                 error: None,
+                generation: None,
             },
             drives::HOST_NOW_MS,
         )
@@ -566,6 +575,10 @@ async fn rearm_without_completions_keeps_snapshot_and_replays_refreshed_leases()
     )
     .await
     .expect("seed fixture");
+    let _ = cell.take_reconcile();
+    cell.loaded()
+        .expect("seeded")
+        .with(|graph| graph.reconcile_failed(drives::HOST_NOW_MS));
     let cell = cell.loaded().expect("seeded");
     let seeded = cell.with(|graph| graph.status());
     log.lock().expect("log").clear();

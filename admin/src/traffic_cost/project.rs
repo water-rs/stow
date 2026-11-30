@@ -49,7 +49,7 @@ use crate::preheat_cost::report::ProductionWave;
 use clap::Args;
 use stow_types::api::SchedulerBudgetReport;
 use stow_types::do_budgets::{
-    ALLOWANCE_FRACTION, DO_BILLED_GB, DO_DURATION_ALLOWANCE_FRACTION,
+    ALLOWANCE_FRACTION, CloudflareAllowances, DO_BILLED_GB, DO_DURATION_ALLOWANCE_FRACTION,
     DO_DURATION_CEILING_GB_S_MONTHLY, DO_OBJECTS, DO_REQUEST_ALLOWANCE_FRACTION,
     LONGEST_MONTH_SECONDS, SNAPSHOT_EVENT_THRESHOLD,
 };
@@ -60,10 +60,6 @@ use stow_types::stow_error;
 use super::cpu::WorkerCpuReport;
 use super::preheat::PreheatMonthly;
 use crate::render::{Output, Table, emit};
-use crate::watchdog::{
-    DO_DURATION_GB_S_MONTHLY, DO_REQUESTS_MONTHLY, DO_ROWS_READ_MONTHLY, DO_ROWS_WRITTEN_MONTHLY,
-    WORKER_CPU_MS_MONTHLY, WORKER_REQUESTS_MONTHLY,
-};
 
 /// The monthly projection — `stow-admin traffic-cost project`.
 #[derive(Debug, Args)]
@@ -756,6 +752,8 @@ pub struct GateEvaluation {
     /// Traffic and missing lifecycle CPU at lane budgets, plus captured
     /// preheat phase CPU; gated against the measured line's bound.
     pub worker_cpu_ms_at_budget: f64,
+    /// Monthly Worker CPU allowance this evaluation ran against.
+    pub worker_cpu_ms_allowance: f64,
     /// Empty on a pass.
     pub breaches: Vec<Breach>,
 }
@@ -796,6 +794,7 @@ fn fold_cpu(
     cost: &EventCost,
     cpu: &WorkerCpuReport,
     monthly: f64,
+    allowances: &CloudflareAllowances,
     projection: &mut Projection,
 ) -> Result<f64, String> {
     let mut kind_cpu_ms = 0.0;
@@ -814,8 +813,8 @@ fn fold_cpu(
                 measured_ms_per_event: kind_cpu_ms,
                 budget_ms_per_event: budget_ms,
                 projected_ms: monthly * kind_cpu_ms,
-                share: monthly * kind_cpu_ms / WORKER_CPU_MS_MONTHLY,
-                share_at_budget: monthly * budget_ms / WORKER_CPU_MS_MONTHLY,
+                share: monthly * kind_cpu_ms / allowances.worker_cpu_ms_monthly,
+                share_at_budget: monthly * budget_ms / allowances.worker_cpu_ms_monthly,
             });
         }
         CpuPricing::NoWorkerRequest => {
@@ -836,6 +835,7 @@ fn fold_kind(
     cost: &EventCost,
     drives: &Drives,
     cpu: &WorkerCpuReport,
+    allowances: &CloudflareAllowances,
     projection: &mut Projection,
 ) -> Result<(), String> {
     let monthly = model.monthly_events(cost.kind);
@@ -843,7 +843,7 @@ fn fold_kind(
     projection.do_requests = monthly.mul_add(cost.do_requests(), projection.do_requests);
     projection.diag_subrequests = monthly.mul_add(cost.subrequests, projection.diag_subrequests);
     projection.diag_r2_ops = monthly.mul_add(cost.r2_ops, projection.diag_r2_ops);
-    let kind_cpu_ms = fold_cpu(cost, cpu, monthly, projection)?;
+    let kind_cpu_ms = fold_cpu(cost, cpu, monthly, allowances, projection)?;
     projection.worker_cpu_ms = monthly.mul_add(kind_cpu_ms, projection.worker_cpu_ms);
     let kind = drives.event(cost)?;
     projection.do_rows_read = monthly.mul_add(kind.rows_read, projection.do_rows_read);
@@ -857,23 +857,23 @@ fn fold_kind(
     let shares = [
         (
             "do_requests",
-            monthly * cost.do_requests() / DO_REQUESTS_MONTHLY,
+            monthly * cost.do_requests() / allowances.do_requests_monthly,
         ),
         (
             "do_rows_read",
-            monthly * kind.rows_read / DO_ROWS_READ_MONTHLY,
+            monthly * kind.rows_read / allowances.do_rows_read_monthly,
         ),
         (
             "do_rows_written",
-            monthly * kind.rows_written / DO_ROWS_WRITTEN_MONTHLY,
+            monthly * kind.rows_written / allowances.do_rows_written_monthly,
         ),
         (
             "worker_requests",
-            monthly * cost.worker_requests / WORKER_REQUESTS_MONTHLY,
+            monthly * cost.worker_requests / allowances.worker_requests_monthly,
         ),
         (
             "worker_cpu_ms",
-            monthly * kind_cpu_ms / WORKER_CPU_MS_MONTHLY,
+            monthly * kind_cpu_ms / allowances.worker_cpu_ms_monthly,
         ),
     ];
     let (dimension, share) = shares
@@ -896,15 +896,22 @@ fn fold_kind(
     clippy::cast_precision_loss,
     reason = "SNAPSHOT_EVENT_THRESHOLD (8192) fits f64 exactly"
 )]
-fn fold_traffic_snapshots(drives: &Drives, projection: &mut Projection) {
+fn fold_traffic_snapshots(
+    drives: &Drives,
+    allowances: &CloudflareAllowances,
+    projection: &mut Projection,
+) {
     let snap = drives.snapshot_overhead(projection.traffic_appended_rows);
     projection.do_rows_read += snap.rows_read;
     projection.do_rows_written += snap.rows_written;
     let shares = [
-        ("do_rows_read", snap.rows_read / DO_ROWS_READ_MONTHLY),
+        (
+            "do_rows_read",
+            snap.rows_read / allowances.do_rows_read_monthly,
+        ),
         (
             "do_rows_written",
-            snap.rows_written / DO_ROWS_WRITTEN_MONTHLY,
+            snap.rows_written / allowances.do_rows_written_monthly,
         ),
     ];
     let (dimension, share) = shares
@@ -928,6 +935,7 @@ fn usage_lines(
     projection: &Projection,
     preheat: &PreheatMonthly,
     drives: &Drives,
+    allowances: &CloudflareAllowances,
 ) -> Vec<UsageLine> {
     let preheat_rows_written_base = preheat
         .monthly("durable_objects", "rows_written")
@@ -948,19 +956,19 @@ fn usage_lines(
             "workers",
             "requests",
             projection.worker_requests,
-            WORKER_REQUESTS_MONTHLY,
+            allowances.worker_requests_monthly,
         ),
         line(
             "workers",
             "cpu_ms",
             projection.worker_cpu_ms,
-            WORKER_CPU_MS_MONTHLY,
+            allowances.worker_cpu_ms_monthly,
         ),
         line(
             "durable_objects",
             "requests",
             projection.do_requests,
-            DO_REQUESTS_MONTHLY,
+            allowances.do_requests_monthly,
         ),
         UsageLine {
             product: "durable_objects",
@@ -970,21 +978,21 @@ fn usage_lines(
                 .monthly("durable_objects", "rows_read")
                 .expect("the Preheat cost report measures every gated dimension")
                 + preheat_snap.rows_read,
-            allowance: DO_ROWS_READ_MONTHLY,
+            allowance: allowances.do_rows_read_monthly,
         },
         UsageLine {
             product: "durable_objects",
             dimension: "rows_written",
             traffic: projection.do_rows_written,
             preheat: preheat_rows_written_base + preheat_snap.rows_written,
-            allowance: DO_ROWS_WRITTEN_MONTHLY,
+            allowance: allowances.do_rows_written_monthly,
         },
         UsageLine {
             product: "durable_objects",
             dimension: "duration_gb_s",
             traffic: DO_DURATION_CEILING_GB_S_MONTHLY,
             preheat: 0.0,
-            allowance: DO_DURATION_GB_S_MONTHLY,
+            allowance: allowances.do_duration_gb_s_monthly,
         },
     ]
 }
@@ -1047,21 +1055,22 @@ fn usage_breaches(usage: &[UsageLine], top_routes: &[RouteShare]) -> Vec<Breach>
 
 /// Project the launch model's monthly events against one report's
 /// measured rows, the measured Worker CPU, the preheat share and the
-/// watchdog allowance table.
-fn evaluate(
+/// runtime Cloudflare allowance settings (stow#1045).
+fn evaluate_with(
     model: &LaunchModel,
     report: &SchedulerBudgetReport,
     cpu: &WorkerCpuReport,
     preheat: &PreheatMonthly,
+    allowances: &CloudflareAllowances,
 ) -> Result<GateEvaluation, String> {
     let drives = Drives::new(model, report)?;
     let mut projection = Projection::default();
     for cost in EVENT_COSTS {
-        fold_kind(model, cost, &drives, cpu, &mut projection)?;
+        fold_kind(model, cost, &drives, cpu, allowances, &mut projection)?;
     }
-    fold_traffic_snapshots(&drives, &mut projection);
+    fold_traffic_snapshots(&drives, allowances, &mut projection);
 
-    let usage = usage_lines(&projection, preheat, &drives);
+    let usage = usage_lines(&projection, preheat, &drives, allowances);
     let diagnostics = diagnostic_lines(&projection);
 
     let mut top_routes = projection.per_route;
@@ -1073,7 +1082,7 @@ fn evaluate(
     // its whole budget and the month must still stay inside the bound,
     // so a budget raised past what the allowance carries fails here
     // whatever the run measured.
-    let cpu_bound = WORKER_CPU_MS_MONTHLY * ALLOWANCE_FRACTION;
+    let cpu_bound = allowances.worker_cpu_ms_monthly * ALLOWANCE_FRACTION;
     let preheat_cpu_at_budget = preheat
         .monthly("workers", "cpu_ms_at_lifecycle_budget")
         .expect("preheat carries captured CPU and lifecycle budgets");
@@ -1103,6 +1112,7 @@ fn evaluate(
         diagnostics,
         cpu_routes: projection.cpu_routes,
         worker_cpu_ms_at_budget: cpu_at_budget,
+        worker_cpu_ms_allowance: allowances.worker_cpu_ms_monthly,
         breaches,
     })
 }
@@ -1145,19 +1155,20 @@ impl ProjectionReport {
     }
 }
 
-/// Project both budget reports with the preheat share.
-fn project(
+/// Project both budget reports with the preheat share against `allowances`.
+fn project_with(
     model: &LaunchModel,
     small: &SchedulerBudgetReport,
     after: &SchedulerBudgetReport,
     cpu: &WorkerCpuReport,
     preheat_report: &MeasuredReport,
     production: &ProductionWave,
+    allowances: &CloudflareAllowances,
 ) -> Result<ProjectionReport, String> {
     let preheat = PreheatMonthly::new(model, preheat_report, production, cpu)?;
     Ok(ProjectionReport {
-        projection: evaluate(model, small, cpu, &preheat)?,
-        projection_after_load: evaluate(model, after, cpu, &preheat)?,
+        projection: evaluate_with(model, small, cpu, &preheat, allowances)?,
+        projection_after_load: evaluate_with(model, after, cpu, &preheat, allowances)?,
         preheat,
     })
 }
@@ -1320,7 +1331,7 @@ fn render_evaluation(title: &str, evaluation: &GateEvaluation) -> String {
         out,
         "Worker CPU at lane budgets + captured preheat CPU: {:.3e} ms/mo, {:.1}% of the allowance (bound {:.0}%)",
         evaluation.worker_cpu_ms_at_budget,
-        100.0 * evaluation.worker_cpu_ms_at_budget / WORKER_CPU_MS_MONTHLY,
+        100.0 * evaluation.worker_cpu_ms_at_budget / evaluation.worker_cpu_ms_allowance,
         100.0 * ALLOWANCE_FRACTION
     );
     out
@@ -1359,14 +1370,23 @@ fn render_projection(report: &ProjectionReport) -> String {
 /// `stow-admin traffic-cost project` — project and exit nonzero on any
 /// breach.
 pub async fn run(args: &ProjectArgs, output: Output) -> stow_types::error::Result<()> {
+    let allowances = CloudflareAllowances::from_env()?;
     let small: SchedulerBudgetReport = super::read_json("budget report", &args.small).await?;
     let after: SchedulerBudgetReport = super::read_json("budget report", &args.after).await?;
     let cpu: WorkerCpuReport = super::read_json("Worker CPU report", &args.cpu).await?;
     let preheat: MeasuredReport = super::read_json("preheat cost report", &args.preheat).await?;
     let production: ProductionWave = super::read_json("production wave", &args.production).await?;
     let model = super::read_model(&args.model).await?;
-    let report = project(&model, &small, &after, &cpu, &preheat, &production)
-        .map_err(|error| stow_error!("{error}"))?;
+    let report = project_with(
+        &model,
+        &small,
+        &after,
+        &cpu,
+        &preheat,
+        &production,
+        &allowances,
+    )
+    .map_err(|error| stow_error!("{error}"))?;
     emit(output, &report, render_projection)?;
     let failures = report.failures();
     if failures.is_empty() {
@@ -1382,13 +1402,49 @@ pub async fn run(args: &ProjectArgs, output: Output) -> stow_types::error::Resul
 #[cfg(test)]
 mod tests {
     use clap::Parser as _;
-    use stow_types::do_budgets::WORKER_CPU_BUDGETS;
+    use stow_types::do_budgets::{
+        CloudflareAllowances, DO_DURATION_CEILING_GB_S_MONTHLY, DO_DURATION_GB_S_MONTHLY,
+        STOW_CF_DO_REQUESTS_MONTHLY_ENV, STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV,
+        STOW_CF_WORKER_CPU_MS_MONTHLY_ENV, WORKER_CPU_BUDGETS, WORKER_CPU_MS_MONTHLY,
+    };
 
-    use stow_types::do_budgets::DO_DURATION_CEILING_GB_S_MONTHLY;
-
-    use super::{DO_DURATION_GB_S_MONTHLY, ProjectArgs, evaluate, project};
+    use super::{ProjectArgs, evaluate_with};
     use crate::traffic_cost::preheat::{PerNode, PreheatMonthly};
     use crate::traffic_cost::test_support::{fixture_cpu, fixture_report, model};
+
+    fn evaluate(
+        model: &stow_types::launch_model::LaunchModel,
+        report: &stow_types::api::SchedulerBudgetReport,
+        cpu: &crate::traffic_cost::cpu::WorkerCpuReport,
+        preheat: &PreheatMonthly,
+    ) -> Result<super::GateEvaluation, String> {
+        evaluate_with(
+            model,
+            report,
+            cpu,
+            preheat,
+            &CloudflareAllowances::default(),
+        )
+    }
+
+    fn project(
+        model: &stow_types::launch_model::LaunchModel,
+        small: &stow_types::api::SchedulerBudgetReport,
+        after: &stow_types::api::SchedulerBudgetReport,
+        cpu: &crate::traffic_cost::cpu::WorkerCpuReport,
+        preheat_report: &crate::preheat_cost::MeasuredReport,
+        production: &crate::preheat_cost::report::ProductionWave,
+    ) -> Result<super::ProjectionReport, String> {
+        super::project_with(
+            model,
+            small,
+            after,
+            cpu,
+            preheat_report,
+            production,
+            &CloudflareAllowances::default(),
+        )
+    }
 
     /// A preheat share with no cost — the traffic-only baseline the
     /// tests add to.
@@ -1727,7 +1783,7 @@ mod tests {
         let small = fixture_report(100_000, |_| 0.5);
         let after = fixture_report(100_000, |_| 0.5);
         let mut preheat = crate::traffic_cost::preheat::test_report(10);
-        preheat.cpu.wave.initial.cpu_ms = super::WORKER_CPU_MS_MONTHLY * 10.0;
+        preheat.cpu.wave.initial.cpu_ms = WORKER_CPU_MS_MONTHLY * 10.0;
         let report = project(
             &model(),
             &small,
@@ -1756,7 +1812,7 @@ mod tests {
             .iter_mut()
             .find(|row| row.lane == "build-requested")
             .expect("requested budget")
-            .budget_ms = super::WORKER_CPU_MS_MONTHLY;
+            .budget_ms = WORKER_CPU_MS_MONTHLY;
         let report = project(
             &model(),
             &budget,
@@ -2006,6 +2062,7 @@ mod tests {
         "alarm pass (floor claim)",
         "alarm pass (closure refusal)",
         "alarm pass (stale recovery)",
+        "alarm pass (lost-delivery reconcile)",
     ];
 
     /// Operator / admin CLI / scheduled demand-feed drives covered by the
@@ -2175,7 +2232,7 @@ mod tests {
         let report = fixture_report(100_000, |_| 0.5);
         let evaluation =
             evaluate(&model(), &report, &fixture_cpu(|_| 0.5), &no_preheat()).expect("evaluate");
-        let bound = super::WORKER_CPU_MS_MONTHLY * super::ALLOWANCE_FRACTION;
+        let bound = WORKER_CPU_MS_MONTHLY * super::ALLOWANCE_FRACTION;
         assert!(
             evaluation.worker_cpu_ms_at_budget <= bound,
             "WORKER_CPU_BUDGETS project {:.3e} ms/mo at budget, over the {bound:.3e} bound",
@@ -2303,5 +2360,67 @@ mod tests {
                 .any(|b| b.product == "durable_objects" && b.dimension == "requests"),
             "3.1%/day should breach 90% DO requests bound"
         );
+    }
+
+    /// stow#1045: changing runtime Cloudflare allowances moves both the
+    /// release gate's bounds and preheat-budget verdicts with no code change
+    /// and no ceiling.
+    #[test]
+    fn runtime_allowances_override_release_gate_and_preheat_bounds() {
+        let report = fixture_report(100_000, |_| 0.5);
+        let cpu = fixture_cpu(|_| 0.5);
+        let preheat = preheat_of(
+            PerNode {
+                requests: 50_000.0,
+                rows_written: 1_000_000.0,
+                ..PerNode::default()
+            },
+            PerNode::default(),
+        );
+
+        // Raising DO requests + rows written allowances lets the heavy preheat
+        // pass without a code change.
+        let generous = CloudflareAllowances::from_lookup(|name| match name {
+            STOW_CF_DO_REQUESTS_MONTHLY_ENV
+            | STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV
+            | STOW_CF_WORKER_CPU_MS_MONTHLY_ENV => Some("1e12".to_owned()),
+            _ => None,
+        })
+        .expect("generous allowances");
+        let passed = evaluate_with(&model(), &report, &cpu, &preheat, &generous).expect("evaluate");
+        assert!(
+            !passed.breaches.iter().any(|b| {
+                (b.product == "durable_objects"
+                    && matches!(b.dimension, "requests" | "rows_written"))
+                    || (b.product == "workers" && b.dimension == "cpu_ms_at_budget")
+            }),
+            "raised allowances clear DO and CPU bounds: {:?}",
+            passed.breaches
+        );
+
+        // Lowering DO requests and Worker CPU allowances trips both dimensions
+        // immediately on the next evaluation.
+        let tight = CloudflareAllowances::from_lookup(|name| match name {
+            STOW_CF_DO_REQUESTS_MONTHLY_ENV => Some("1000".to_owned()),
+            STOW_CF_WORKER_CPU_MS_MONTHLY_ENV => Some("100".to_owned()),
+            _ => None,
+        })
+        .expect("tight allowances");
+        let failed = evaluate_with(&model(), &report, &cpu, &preheat, &tight).expect("evaluate");
+        assert!(
+            failed
+                .breaches
+                .iter()
+                .any(|b| b.product == "durable_objects" && b.dimension == "requests"),
+            "lowered DO requests allowance must breach"
+        );
+        assert!(
+            failed
+                .breaches
+                .iter()
+                .any(|b| b.product == "workers" && b.dimension == "cpu_ms_at_budget"),
+            "lowered Worker CPU allowance must breach cpu_ms_at_budget"
+        );
+        assert!((failed.worker_cpu_ms_allowance - 100.0).abs() < f64::EPSILON);
     }
 }
