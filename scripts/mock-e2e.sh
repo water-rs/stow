@@ -1187,30 +1187,27 @@ if [ "$(uname -s)" = "Linux" ]; then
         "$REPO_ROOT/ci/glibc-sysroot/install.sh" "$SYSROOT" \
             || die "glibc sysroot install failed"
     fi
-    # stow#850: the library root the aarch64 build provisions — the
-    # lock's amd64 and arm64 debs extracted under one tree, verified
-    # against the lock's sha256; the debs cache keyed by lock hash
-    # like the sysroot's manifest does.
+    # stow#850: the native library root for this Linux host — verified
+    # against the lock's sha256; the debs cache keyed by lock hash like
+    # the sysroot's manifest does.
+    HOST_LINUX_TARGET="$(uname -m)-unknown-linux-gnu"
     SYS_LIBS="$WORK_DIR/stow-system-libs"
-    "$REPO_ROOT/ci/system-libs/install.sh" aarch64-unknown-linux-gnu \
+    "$REPO_ROOT/ci/system-libs/install.sh" "$HOST_LINUX_TARGET" \
         "${XDG_CACHE_HOME:-$HOME/.cache}/stow/system-debs-$(sha256sum \
             "$REPO_ROOT/ci/system-libs/lock.txt" | cut -d' ' -f1)" \
         "$SYS_LIBS" || die "system-libs install failed"
-    # The shims exec the GCC 12 pair, native and cross, plus mold —
-    # provisioned by Nix in CI (stow#1756) or on demand locally when Nix
-    # is installed.
+    # The shims exec the native GCC 12 pair plus mold — provisioned by
+    # Nix in CI (stow#1756) or on demand locally when Nix is installed.
     if ! command -v gcc-12 >/dev/null 2>&1 \
         || ! command -v g++-12 >/dev/null 2>&1 \
-        || ! command -v aarch64-linux-gnu-gcc-12 >/dev/null 2>&1 \
-        || ! command -v aarch64-linux-gnu-g++-12 >/dev/null 2>&1 \
         || ! command -v mold >/dev/null 2>&1; then
         if command -v nix >/dev/null 2>&1; then
             nix_tc="$(nix --extra-experimental-features 'nix-command flakes' \
-                build --no-link --print-out-paths "$REPO_ROOT#linux-aarch64-toolchain")" \
-                || die "nix build of linux-aarch64-toolchain failed"
+                build --no-link --print-out-paths "$REPO_ROOT#default")" \
+                || die "nix build of default Linux toolchain failed"
             export PATH="$nix_tc/bin:$PATH"
         else
-            die "missing GCC 12 / aarch64 cross toolchain / mold on PATH — provision via 'nix build .#linux-aarch64-toolchain' or run inside 'nix develop'"
+            die "missing GCC 12 / mold on PATH — provision via 'nix build .#default' or run inside 'nix develop'"
         fi
     fi
     "$REPO_ROOT/ci/glibc-sysroot/wrappers.sh" "$SYSROOT" "$SYS_LIBS" \

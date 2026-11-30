@@ -10,10 +10,9 @@
 #
 # Usage: ci/system-libs/install.sh <target-triple> <debs-dir> <root>
 #
-# <target-triple> picks the sets: the aarch64 leg extracts libs-amd64
-# (its host side — every Linux leg then presents the same host world)
-# and libs-arm64; the x86_64 leg extracts libs-amd64. Host and cross
-# compilers and mold come from Nix (`flake.nix`, stow#1756).
+# <target-triple> picks the native set: the aarch64 leg extracts
+# libs-arm64; the x86_64 leg extracts libs-amd64. Native compilers and
+# mold come from Nix (`flake.nix`, stow#1756).
 #
 # Integrity is the git commit's: <debs-dir> is an actions/cache entry
 # keyed on the lock hash, and a poisoned or truncated deb fails
@@ -34,7 +33,7 @@ fail() { echo "install.sh: $*" >&2; exit 1; }
 
 case "$target" in
     x86_64-unknown-linux-gnu)   libsets="libs-amd64";;
-    aarch64-unknown-linux-gnu)  libsets="libs-amd64 libs-arm64";;
+    aarch64-unknown-linux-gnu)  libsets="libs-arm64";;
     *) fail "$target is not a Linux target the builders provision";;
 esac
 [ -f "$lock" ] \

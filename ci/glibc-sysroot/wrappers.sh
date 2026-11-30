@@ -4,15 +4,12 @@
 # Usage: ci/glibc-sysroot/wrappers.sh <sysroot-dir>
 #
 # PATH shims named after the canonical drivers — rustc's `cc`
-# link driver, cc-rs's `cc`/`c++`/`gcc`/`g++` fallbacks, the
-# aarch64 leg's `aarch64-linux-gnu-*` toolchain (the published
-# compile key carries `linker=aarch64-linux-gnu-gcc` verbatim,
-# so PATH must deliver it — a renamed linker would re-key every
-# aarch64 unit). Each shim execs the real driver with the
-# sysroot's dirs first (-B wins over Debian's host multiarch
-# spec dirs, which -L and LIBRARY_PATH lose to) and its headers
-# in scope (--sysroot): ≥2.38 headers redirect sscanf/strtol
-# to `__isoc23_*` symbols 2.28 cannot serve.
+# link driver and cc-rs's `cc`/`c++`/`gcc`/`g++` fallbacks — for the
+# runner's native Linux architecture (`x86_64` or `aarch64`). Each shim
+# execs the real driver with the sysroot's dirs first (-B wins over
+# Debian's host multiarch spec dirs, which -L and LIBRARY_PATH lose to)
+# and its headers in scope (--sysroot): ≥2.38 headers redirect
+# sscanf/strtol to `__isoc23_*` symbols 2.28 cannot serve.
 #
 # Two header paths the flag alone leaves open. A TU naming
 # /usr/include literally (`-I` or `-isystem`, either argv
@@ -90,21 +87,14 @@
 # sysroot and a fresh extract wire the same way. The native
 # GCC 12 pair is required — a missing driver used to mean no
 # shim, and a build then compiled against the host outside
-# the sysroot — while the aarch64 pair stays optional (the
-# x86_64 leg has no cross toolchain to ask) but lands both
-# or neither.
+# the sysroot.
 #
 # <system-libs-root> is the lock-extracted tree install.sh
-# lands (stow#850): for each shim whose <triple> the root
+# lands (stow#850): for the shim whose <triple> the root
 # carries, the runner's last-resort dirs gain the root's own
 # ahead of them — the -L sits after argv (a vendored lib
 # keeps winning) but before /usr/lib/<triple>, and the
-# -idirafter pair before the runner's. When the root has an
-# arm64 half the script also writes the cross pkg-config
-# pkgconf:arm64 used to provide, aarch64-linux-gnu-pkg-config,
-# execing the native pkg-config with the root's arm64 .pc
-# dirs as PKG_CONFIG_LIBDIR (the image's /usr/share/pkgconfig
-# stays, as the personality's did).
+# -idirafter pair before the runner's.
 set -euo pipefail
 
 sysroot="${1:?usage: wrappers.sh <sysroot-dir> [<system-libs-root>]}"
@@ -276,45 +266,24 @@ write_wrapper() {
     chmod +x "$sysroot/bin/$shim"
 }
 
+case "$(uname -m)" in
+    x86_64)  host_arch=x86_64;  host_triple=x86_64-linux-gnu ;;
+    aarch64) host_arch=aarch64; host_triple=aarch64-linux-gnu ;;
+    *)
+        echo "wrappers.sh: unsupported Linux host architecture: $(uname -m)" >&2
+        exit 1
+        ;;
+esac
+
 host_cc="$(resolve_driver gcc-12 gcc-12)"
 host_cxx="$(resolve_driver g++-12 g++-12)"
-cxx_link x86_64 x86_64-linux-gnu
-arch_tools x86_64 ""
-host_specs="$(write_specs "$host_cc" x86_64)"
-write_wrapper cc  "$host_cc"  x86_64 x86_64-linux-gnu 0 "$host_specs"
-write_wrapper c++ "$host_cxx" x86_64 x86_64-linux-gnu 1 "$host_specs"
-write_wrapper gcc "$host_cc"  x86_64 x86_64-linux-gnu 0 "$host_specs"
-write_wrapper g++ "$host_cxx" x86_64 x86_64-linux-gnu 1 "$host_specs"
-
-cross_cc="$(command -v aarch64-linux-gnu-gcc-12 || true)"
-cross_cxx="$(command -v aarch64-linux-gnu-g++-12 || true)"
-if [ -n "$cross_cc" ] || [ -n "$cross_cxx" ]; then
-    # Both or neither — a half-installed cross toolchain is a
-    # broken sysroot, not a thinner one.
-    cross_cc="$(resolve_driver aarch64-linux-gnu-gcc-12 gcc-12-aarch64-linux-gnu)"
-    cross_cxx="$(resolve_driver aarch64-linux-gnu-g++-12 g++-12-aarch64-linux-gnu)"
-    cxx_link aarch64 aarch64-linux-gnu
-    arch_tools aarch64 "aarch64-linux-gnu-"
-    cross_specs="$(write_specs "$cross_cc" aarch64)"
-    write_wrapper aarch64-linux-gnu-gcc "$cross_cc"  aarch64 aarch64-linux-gnu 0 "$cross_specs"
-    write_wrapper aarch64-linux-gnu-g++ "$cross_cxx" aarch64 aarch64-linux-gnu 1 "$cross_specs"
-else
-    rm -f "$sysroot/bin/aarch64-linux-gnu-gcc" "$sysroot/bin/aarch64-linux-gnu-g++"
-fi
-
-# The cross pkg-config the arm64 .pc files probe through —
-# PKG_CONFIG_aarch64_unknown_linux_gnu names it in the job env —
-# exists only when the root carries the arm64 half.
-if [ -n "$syslibs" ] && [ -d "$syslibs/usr/lib/aarch64-linux-gnu" ]; then
-    cat > "$sysroot/bin/aarch64-linux-gnu-pkg-config" <<EOF
-#!/usr/bin/env bash
-# Written by wrappers.sh (stow#850): what pkgconf:arm64's personality
-# provided while the arm64 libraries were dpkg-installed — the arm64
-# multiarch .pc dirs, now the lock root's, plus /usr/share/pkgconfig.
-exec env PKG_CONFIG_LIBDIR="$syslibs/usr/lib/aarch64-linux-gnu/pkgconfig:$syslibs/usr/share/pkgconfig:/usr/share/pkgconfig" \
-    pkg-config "\$@"
-EOF
-    chmod +x "$sysroot/bin/aarch64-linux-gnu-pkg-config"
-else
-    rm -f "$sysroot/bin/aarch64-linux-gnu-pkg-config"
-fi
+cxx_link "$host_arch" "$host_triple"
+arch_tools "$host_arch" ""
+host_specs="$(write_specs "$host_cc" "$host_arch")"
+write_wrapper cc  "$host_cc"  "$host_arch" "$host_triple" 0 "$host_specs"
+write_wrapper c++ "$host_cxx" "$host_arch" "$host_triple" 1 "$host_specs"
+write_wrapper gcc "$host_cc"  "$host_arch" "$host_triple" 0 "$host_specs"
+write_wrapper g++ "$host_cxx" "$host_arch" "$host_triple" 1 "$host_specs"
+rm -f "$sysroot/bin/aarch64-linux-gnu-gcc" \
+    "$sysroot/bin/aarch64-linux-gnu-g++" \
+    "$sysroot/bin/aarch64-linux-gnu-pkg-config"

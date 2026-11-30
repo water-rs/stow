@@ -444,13 +444,19 @@ fn release_gate_parallelizes_cost_legs_without_dropping_coverage() {
             .collect();
     assert_eq!(
         preheat_families,
-        BTreeSet::from(["linux".to_owned(), "macos".to_owned(), "windows".to_owned(),])
+        BTreeSet::from([
+            "linux".to_owned(),
+            "linux-arm".to_owned(),
+            "macos".to_owned(),
+            "windows".to_owned(),
+        ])
     );
     let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/preheat-cost.sh");
     let script = std::fs::read_to_string(&script_path).expect("read scripts/preheat-cost.sh");
     let mut covered_targets = BTreeSet::new();
     for (family_name, family) in [
         ("linux", stow_types::api::RunnerFamily::Linux),
+        ("linux-arm", stow_types::api::RunnerFamily::LinuxArm),
         ("macos", stow_types::api::RunnerFamily::MacOs),
         ("windows", stow_types::api::RunnerFamily::Windows),
     ] {
@@ -793,6 +799,14 @@ fn linux_toolchain_publish_builds_static_musl() {
         field(linux, "target").map(scalar).as_deref(),
         Some("x86_64-unknown-linux-musl")
     );
+    let linux_arm = include
+        .iter()
+        .find(|entry| field(entry, "key").map(scalar).as_deref() == Some("linux-arm64"))
+        .expect("linux-arm64 matrix leg");
+    assert_eq!(
+        field(linux_arm, "target").map(scalar).as_deref(),
+        Some("aarch64-unknown-linux-musl")
+    );
 
     let steps = steps_of(&toolchain, "jobs.toolchain.steps");
     let rust_step = steps
@@ -827,6 +841,10 @@ fn linux_toolchain_publish_builds_static_musl() {
     assert!(build_run.contains("link-self-contained=yes"), "{build_run}");
     assert!(
         build_run.contains("CC_x86_64_unknown_linux_musl=musl-gcc"),
+        "{build_run}"
+    );
+    assert!(
+        build_run.contains("CC_aarch64_unknown_linux_musl=musl-gcc"),
         "{build_run}"
     );
 

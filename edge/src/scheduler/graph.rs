@@ -10682,9 +10682,10 @@ mod tests {
             }
             3..=4 => {
                 let job_id = (rng.next_u64() % 6) + 1;
-                let family = match rng.next_u64() % 3 {
+                let family = match rng.next_u64() % 4 {
                     0 => RunnerFamily::Linux,
-                    1 => RunnerFamily::MacOs,
+                    1 => RunnerFamily::LinuxArm,
+                    2 => RunnerFamily::MacOs,
                     _ => RunnerFamily::Windows,
                 };
                 let (active, queued) = match rng.next_u64() % 3 {
