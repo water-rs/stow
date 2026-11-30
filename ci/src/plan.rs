@@ -466,9 +466,10 @@ const fn output_media_type(
         ParsedFileKind::Rmeta => STOW_RMETA_MEDIA_TYPE,
         ParsedFileKind::DynamicLibrary => match artifact_kind {
             ArtifactKind::ProcMacro => STOW_PROC_MACRO_MEDIA_TYPE,
-            ArtifactKind::Dylib | ArtifactKind::Rlib | ArtifactKind::BuildScript => {
-                STOW_DYLIB_MEDIA_TYPE
-            }
+            ArtifactKind::Dylib
+            | ArtifactKind::Rlib
+            | ArtifactKind::BuildScript
+            | ArtifactKind::Staticlib => STOW_DYLIB_MEDIA_TYPE,
         },
         ParsedFileKind::Executable => STOW_BUILD_SCRIPT_MEDIA_TYPE,
     }
