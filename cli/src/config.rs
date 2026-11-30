@@ -379,7 +379,19 @@ pub struct StowConfig {
     /// write-behind uploader for this cache directory (stow#1700).
     #[serde(skip, default)]
     pub bucket_handles: crate::bucket_cache::BucketCacheHandles,
+    /// Daemon-shared cache of non-additive features scanned per unpacked
+    /// package directory so semantic lookups do not re-walk source trees.
+    #[serde(skip, default = "Arc::default")]
+    pub non_additive_cache: NonAdditiveCache,
+    /// Optional daemon-shared in-memory buffer for `stats.json` hit counters,
+    /// flushed on session end and daemon shutdown. `None` on standalone configs
+    /// so direct callers update `stats.json` immediately.
+    #[serde(skip, default)]
+    pub stats_buffer: Option<Arc<std::sync::Mutex<crate::stats::StatsDelta>>>,
 }
+
+pub type NonAdditiveCache =
+    Arc<std::sync::RwLock<std::collections::HashMap<PathBuf, std::collections::BTreeSet<String>>>>;
 
 pub type TierStaging = Arc<
     [tokio::sync::Mutex<std::collections::BTreeMap<String, Arc<crate::artifact_cache::StagingDir>>>;
@@ -649,6 +661,8 @@ impl StowConfig {
             artifact_cache_staging: default_tier_staging(),
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: Arc::default(),
+            stats_buffer: None,
         })
     }
 

@@ -449,6 +449,7 @@ impl<O: Origin> Session<O> {
     pub(crate) async fn end(&self) -> Result<SessionEnd> {
         self.stop_enrichment().await;
         self.reports.drain(CONNECTION_DRAIN_BUDGET).await;
+        self.flush_stats().await;
         let journal_written = self.write_journal();
         self.record_manifests().await;
         self.spawn_post_session_gc();
@@ -465,6 +466,15 @@ impl<O: Origin> Session<O> {
             refusals,
             journal_written,
         })
+    }
+
+    async fn flush_stats(&self) {
+        let Some(config) = self.env_cache.config() else {
+            return;
+        };
+        if let Err(error) = self.handles.flush_stats(&config.cache_dir).await {
+            tracing::warn!(error = %error, "failed to flush buffered local usage statistics");
+        }
     }
 
     async fn ensure_fuse_mounted(&self) {
@@ -520,6 +530,7 @@ impl<O: Origin> Session<O> {
     pub(crate) async fn abort(&self) -> Result<()> {
         self.stop_enrichment().await;
         self.reports.drain(CONNECTION_DRAIN_BUDGET).await;
+        self.flush_stats().await;
         self.record_manifests().await;
         self.spawn_post_session_gc();
         let removed = self.remove_dir().await;
@@ -1117,6 +1128,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: Arc::default(),
+            stats_buffer: None,
         }
     }
 

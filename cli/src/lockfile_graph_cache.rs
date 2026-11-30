@@ -149,7 +149,7 @@ pub struct KeyInputs<'a> {
 /// the build and the drain's memo check call.
 pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     let mut hasher = Hasher::new();
-    hasher.update(b"stow-lockfile-graph-cache-v8");
+    hasher.update(b"stow-lockfile-graph-cache-v9");
     hasher.update(project.action.as_bytes());
     hasher.update(&[0]);
     for arg in normalized_args(project.action, project.cargo_args) {

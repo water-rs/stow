@@ -36,8 +36,48 @@ pub enum HitSource {
     Downloaded,
 }
 
+/// Buffered local usage statistics accumulated in daemon memory and flushed
+/// to `<cache_dir>/stats.json` on session end and daemon shutdown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StatsDelta {
+    pub hits: u64,
+    pub cpu_millis_saved: u64,
+    pub bytes_served: u64,
+    pub bytes_downloaded: u64,
+}
+
+impl StatsDelta {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.hits == 0
+            && self.cpu_millis_saved == 0
+            && self.bytes_served == 0
+            && self.bytes_downloaded == 0
+    }
+
+    pub const fn record(&mut self, compile_millis: u64, bytes: u64, source: HitSource) {
+        self.hits = self.hits.saturating_add(1);
+        self.cpu_millis_saved = self.cpu_millis_saved.saturating_add(compile_millis);
+        self.bytes_served = self.bytes_served.saturating_add(bytes);
+        if matches!(source, HitSource::Downloaded) {
+            self.bytes_downloaded = self.bytes_downloaded.saturating_add(bytes);
+        }
+    }
+
+    pub const fn merge(&mut self, other: Self) {
+        self.hits = self.hits.saturating_add(other.hits);
+        self.cpu_millis_saved = self.cpu_millis_saved.saturating_add(other.cpu_millis_saved);
+        self.bytes_served = self.bytes_served.saturating_add(other.bytes_served);
+        self.bytes_downloaded = self.bytes_downloaded.saturating_add(other.bytes_downloaded);
+    }
+}
+
+fn stats_file_path_in(cache_dir: &std::path::Path) -> PathBuf {
+    cache_dir.join("stats.json")
+}
+
 fn stats_file_path(config: &StowConfig) -> PathBuf {
-    config.cache_dir.join("stats.json")
+    stats_file_path_in(&config.cache_dir)
 }
 
 /// Read `stats.json` under its lock, treating a missing file as zeroed
@@ -82,7 +122,55 @@ pub async fn record_served_bundle(
     bytes: u64,
     source: HitSource,
 ) -> stow_types::error::Result<()> {
-    let path = stats_file_path(config);
+    if let Some(buffer) = config.stats_buffer.as_deref() {
+        buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(compile_millis, bytes, source);
+        return Ok(());
+    }
+    let mut delta = StatsDelta::default();
+    delta.record(compile_millis, bytes, source);
+    apply_stats_delta(&config.cache_dir, delta).await
+}
+
+/// Flush any buffered local usage statistics in `buffer` to
+/// `<cache_dir>/stats.json` under its advisory lock. A no-op when no hits
+/// have accumulated.
+///
+/// # Errors
+///
+/// Whatever creating, locking, reading, or atomically replacing `stats.json`
+/// fails with. On error, the drained delta is merged back into `buffer` so
+/// counts are not lost.
+pub async fn flush_stats_buffer(
+    cache_dir: &std::path::Path,
+    buffer: &std::sync::Mutex<StatsDelta>,
+) -> stow_types::error::Result<()> {
+    let delta = {
+        let mut guard = buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    };
+    if delta.is_empty() {
+        return Ok(());
+    }
+    if let Err(error) = apply_stats_delta(cache_dir, delta).await {
+        buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .merge(delta);
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn apply_stats_delta(
+    cache_dir: &std::path::Path,
+    delta: StatsDelta,
+) -> stow_types::error::Result<()> {
+    let path = stats_file_path_in(cache_dir);
     if let Some(parent) = path.parent() {
         async_fs::create_dir_all(parent)
             .await
@@ -90,12 +178,14 @@ pub async fn record_served_bundle(
     }
     let _guard = lock_local_stats(&path).await?;
     let mut stats = read_stats_file(&path).await?;
-    stats.hits = stats.hits.saturating_add(1);
-    stats.cpu_millis_saved = stats.cpu_millis_saved.saturating_add(compile_millis);
-    stats.bytes_served = stats.bytes_served.saturating_add(bytes);
-    if source == HitSource::Downloaded {
-        stats.bytes_downloaded = stats.bytes_downloaded.saturating_add(bytes);
-    }
+    stats.hits = stats.hits.saturating_add(delta.hits);
+    stats.cpu_millis_saved = stats
+        .cpu_millis_saved
+        .saturating_add(delta.cpu_millis_saved);
+    stats.bytes_served = stats.bytes_served.saturating_add(delta.bytes_served);
+    stats.bytes_downloaded = stats
+        .bytes_downloaded
+        .saturating_add(delta.bytes_downloaded);
     let body = serde_json::to_vec_pretty(&stats).wrap_err("serialize stats.json")?;
     let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     async_fs::write(&temp, body)
@@ -715,6 +805,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: std::sync::Arc::default(),
+            stats_buffer: None,
         }
     }
 
@@ -819,6 +911,53 @@ mod tests {
         );
         // The temp file must not linger next to the real one.
         assert!(!tempdir.path().join("stats.json.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn buffered_stats_skip_disk_until_flushed() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(super::StatsDelta::default()));
+        let mut config = test_config(tempdir.path().to_path_buf());
+        config.stats_buffer = Some(std::sync::Arc::clone(&buffer));
+
+        record_served_bundle(&config, 4_200, 2_048, super::HitSource::Downloaded)
+            .await
+            .expect("first buffered hit");
+        record_served_bundle(&config, 800, 512, super::HitSource::Local)
+            .await
+            .expect("second buffered hit");
+
+        assert!(
+            !tempdir.path().join("stats.json").exists(),
+            "buffered hits must not write stats.json before flush"
+        );
+
+        super::flush_stats_buffer(&config.cache_dir, &buffer)
+            .await
+            .expect("flush stats");
+        assert_eq!(
+            read_local_stats(&config).await.expect("read stats"),
+            LocalStats {
+                hits: 2,
+                cpu_millis_saved: 5_000,
+                bytes_served: 2_560,
+                bytes_downloaded: 2_048,
+            }
+        );
+
+        // Second flush is a no-op and does not double-count.
+        super::flush_stats_buffer(&config.cache_dir, &buffer)
+            .await
+            .expect("empty flush");
+        assert_eq!(
+            read_local_stats(&config).await.expect("read stats again"),
+            LocalStats {
+                hits: 2,
+                cpu_millis_saved: 5_000,
+                bytes_served: 2_560,
+                bytes_downloaded: 2_048,
+            }
+        );
     }
 
     fn summary(hits: u64, misses: u64, errors: u64) -> StatsSummary {

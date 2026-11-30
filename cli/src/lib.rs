@@ -1748,7 +1748,7 @@ async fn try_serve_tier_exact_or_semantic(
     {
         return Some(notifications);
     }
-    if let Some(semantic_request) = env.semantic_request.as_ref() {
+    if let Some(semantic_request) = env.semantic_request(parsed, ctx).await {
         return try_serve_local_semantic_cached_bundle_in_tiers(
             &env.env_base.config,
             parsed,
@@ -1807,7 +1807,7 @@ async fn lookup_chain(
         return RemoteServe::Served(notifications);
     }
     if env.env_base.config.cache.remote
-        && let Some(semantic_request) = env.semantic_request.as_ref()
+        && let Some(semantic_request) = env.semantic_request(parsed, ctx).await
         && let Some(notifications) = try_serve_local_semantic_cached_bundle_in_tiers(
             &env.env_base.config,
             parsed,
@@ -1827,7 +1827,7 @@ async fn lookup_chain(
     // superseded; otherwise serve `local-crates-io/` immediately (L1, then
     // optional remote bucket L2).
     let remote_publishes_unit =
-        remote_slice_covers_unit(env, ctx, &request, exact_public_cache_allowed).await;
+        remote_slice_covers_unit(env, parsed, ctx, &request, exact_public_cache_allowed).await;
     if !remote_publishes_unit
         && env.env_base.config.cache.local_crates_io
         && let Some(notifications) =
@@ -1924,13 +1924,49 @@ struct WrapperEnvironment<'a> {
     /// The `c_metadata` to query with: the stable identity's when the
     /// invocation's own was rewritten, else the raw cargo one.
     request_c_metadata: String,
-    /// Semantic fallback request, only built when the build's analysis
-    /// found a semver upgrade to serve for.
-    semantic_request: Option<Box<fetch::SemanticFetchRequest>>,
+    /// Semantic fallback request, initialized lazily on the first semantic
+    /// lookup so exact local/prefetched cache hits avoid hashing `OUT_DIR`
+    /// and scanning package sources for non-additive features.
+    semantic_request: tokio::sync::OnceCell<Option<Box<fetch::SemanticFetchRequest>>>,
     /// The host's glibc release, read once and passed to every lookup —
     /// no global. `None` on musl and non-Linux hosts, where the index
     /// row's `min_glibc` is not applicable.
     host_glibc: Option<stow_types::glibc::GlibcVersion>,
+}
+
+impl WrapperEnvironment<'_> {
+    async fn semantic_request(
+        &self,
+        parsed: &rustc_args::ParsedRustcArgs,
+        ctx: &BuildContext,
+    ) -> Option<&fetch::SemanticFetchRequest> {
+        self.semantic_request
+            .get_or_init(|| async {
+                if !ctx.semantic_fallback_enabled() {
+                    return None;
+                }
+                match build_semantic_fetch_request(
+                    &self.env_base.config,
+                    parsed,
+                    &self.target,
+                    &self.rustc_version,
+                    ctx.unit_nodes(),
+                )
+                .await
+                {
+                    Ok(request) => request.map(Box::new),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "failed to build semantic fetch request, continuing without semantic fallback"
+                        );
+                        None
+                    }
+                }
+            })
+            .await
+            .as_deref()
+    }
 }
 
 /// One decoded index slice plus the lookup tables the per-invocation exact,
@@ -2527,25 +2563,6 @@ async fn prepare_unit_environment<'a>(
         .as_ref()
         .map_or(c_metadata, |(identity, _)| identity.c_metadata.as_str())
         .to_owned();
-    let semantic_request = if ctx.semantic_fallback_enabled() {
-        match build_semantic_fetch_request(
-            &env_base.config,
-            parsed,
-            &target,
-            &rustc_version,
-            ctx.unit_nodes(),
-        )
-        .await
-        {
-            Ok(request) => request.map(Box::new),
-            Err(error) => {
-                tracing::warn!(error = %error, "failed to build semantic fetch request, continuing without semantic fallback");
-                None
-            }
-        }
-    } else {
-        None
-    };
     Some(UnitPreparation::Public(WrapperEnvironment {
         env_base,
         env_cache,
@@ -2555,7 +2572,7 @@ async fn prepare_unit_environment<'a>(
         rustc_version,
         cache_key,
         request_c_metadata,
-        semantic_request,
+        semantic_request: tokio::sync::OnceCell::new(),
         host_glibc: resolve::host_glibc(),
     }))
 }
@@ -2753,7 +2770,7 @@ async fn serves_against_slice(
             outcome => return outcome,
         }
     }
-    if let Some(semantic_request) = env.semantic_request.as_ref() {
+    if let Some(semantic_request) = env.semantic_request(parsed, ctx).await {
         let allowed_supersets = ctx.prefetch_candidates().and_then(|candidates| {
             candidates.get(&canonical_crate_name(&semantic_request.crate_name))
         });
@@ -3656,6 +3673,7 @@ async fn try_serve_bucket_rust_artifact(
 /// `request` (exact or semantic) while the network circuit is closed.
 async fn remote_slice_covers_unit(
     env: &WrapperEnvironment<'_>,
+    parsed: &rustc_args::ParsedRustcArgs,
     ctx: &BuildContext,
     request: &FetchRequest<'_>,
     exact_public_cache_allowed: bool,
@@ -3681,24 +3699,26 @@ async fn remote_slice_covers_unit(
     if exact_public_cache_allowed && slice.exact_row(request.c_metadata).is_some() {
         return true;
     }
-    env.semantic_request.as_ref().is_some_and(|semantic| {
-        let Ok(version) = semver::Version::parse(&semantic.version) else {
-            return false;
-        };
-        let allowed_supersets = ctx
-            .prefetch_candidates()
-            .and_then(|candidates| candidates.get(&canonical_crate_name(&semantic.crate_name)));
-        semantic.consumer.is_publishable_shape()
-            && resolve::find_semantic_artifact(
-                slice.semantic_rows(&semantic.crate_name, &version),
-                semantic,
-                allowed_supersets,
-                env.host_glibc,
-            )
-            .ok()
-            .flatten()
-            .is_some()
-    })
+    env.semantic_request(parsed, ctx)
+        .await
+        .is_some_and(|semantic| {
+            let Ok(version) = semver::Version::parse(&semantic.version) else {
+                return false;
+            };
+            let allowed_supersets = ctx
+                .prefetch_candidates()
+                .and_then(|candidates| candidates.get(&canonical_crate_name(&semantic.crate_name)));
+            semantic.consumer.is_publishable_shape()
+                && resolve::find_semantic_artifact(
+                    slice.semantic_rows(&semantic.crate_name, &version),
+                    semantic,
+                    allowed_supersets,
+                    env.host_glibc,
+                )
+                .ok()
+                .flatten()
+                .is_some()
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5354,10 +5374,15 @@ async fn build_semantic_fetch_request(
     let profile = semantic_request_profile(parsed)?;
     let kind = parsed_artifact_kind(parsed)?;
     let crate_types = parsed_crate_types(parsed)?;
-    let build_script = stow_types::upload_plan::BuildScriptInputs::of_out_dir(
-        &parsed.crate_name,
-        parsed.build_script_out_dir.as_deref(),
-    )?;
+    let build_script = if let Some(out_dir) = parsed.build_script_out_dir.clone() {
+        let crate_name = parsed.crate_name.clone();
+        smol::unblock(move || {
+            stow_types::upload_plan::BuildScriptInputs::of_out_dir(&crate_name, Some(&out_dir))
+        })
+        .await?
+    } else {
+        stow_types::upload_plan::BuildScriptInputs::of_out_dir(&parsed.crate_name, None)?
+    };
     let consumer = stow_types::upload_plan::ConsumerInputs::of(parsed, &build_script, target);
     tracing::debug!(
         crate_name = %crate_name,
@@ -5372,11 +5397,14 @@ async fn build_semantic_fetch_request(
         crate_types = ?crate_types,
         "constructed semantic fetch request"
     );
-    let non_additive_features = parsed
+    let non_additive_features = match parsed
         .input_path
         .as_deref()
         .and_then(stow_types::non_additive::enclosing_package_dir)
-        .map_or_default(|dir| stow_types::non_additive::non_additive_features_in_package_dir(&dir));
+    {
+        Some(dir) => cached_non_additive_features(config, dir).await,
+        None => std::collections::BTreeSet::new(),
+    };
     Ok(Some(fetch::SemanticFetchRequest {
         crate_name,
         version,
@@ -5392,6 +5420,32 @@ async fn build_semantic_fetch_request(
         build_script,
         non_additive_features,
     }))
+}
+
+async fn cached_non_additive_features(
+    config: &StowConfig,
+    dir: PathBuf,
+) -> std::collections::BTreeSet<String> {
+    let cached = config
+        .non_additive_cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&dir)
+        .cloned();
+    if let Some(cached) = cached {
+        return cached;
+    }
+    let scan_dir = dir.clone();
+    let found = smol::unblock(move || {
+        stow_types::non_additive::non_additive_features_in_package_dir(&scan_dir)
+    })
+    .await;
+    config
+        .non_additive_cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(dir, found.clone());
+    found
 }
 
 async fn build_stable_exact_identity(
@@ -7176,6 +7230,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: std::sync::Arc::default(),
+            stats_buffer: None,
         }
     }
 
@@ -7424,7 +7480,7 @@ mod tests {
             rustc_version: rustc_version.to_owned(),
             cache_key: format!("{target}/{rustc_version}/{c_metadata}"),
             request_c_metadata: c_metadata.to_owned(),
-            semantic_request: None,
+            semantic_request: tokio::sync::OnceCell::new(),
             host_glibc: None,
             source: super::UnitSource::CratesIo {
                 package: "anyhow".to_owned(),
@@ -7808,6 +7864,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: std::sync::Arc::default(),
+            stats_buffer: None,
         };
         // A scan shaped like a build-script crate's: `default` resolved
         // plus `probe_from_build_script` the script printed itself.
@@ -7991,6 +8049,8 @@ mod tests {
                 version_leases: crate::artifact_cache::SharedVersionLeases::default(),
                 bucket: None,
                 bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+                non_additive_cache: std::sync::Arc::default(),
+                stats_buffer: None,
             }
         }
 
@@ -9193,6 +9253,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: std::sync::Arc::default(),
+            stats_buffer: None,
         }
     }
 

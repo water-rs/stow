@@ -1874,45 +1874,26 @@ pub async fn record_materialized_bundle_outputs(
     let stable_parsed =
         parsed_with_stable_identity(parsed, &stable_c_metadata, &stable_extra_filename);
 
+    let mut paths = Vec::with_capacity(bundle.outputs.len() * 3);
     for file in &bundle.outputs {
         let output_path = crate::inject::expected_output_path(parsed, out_dir, file, host)?;
-        record_materialized_output(
-            &connection,
-            &output_path,
-            dependency_identity,
-            &instance,
-            reach,
-            updated_at_ms,
-        )
-        .await?;
         let original_path = crate::inject::original_output_path(out_dir, file)?;
-        if original_path != output_path {
-            record_materialized_output(
-                &connection,
-                &original_path,
-                dependency_identity,
-                &instance,
-                reach,
-                updated_at_ms,
-            )
-            .await?;
-        }
         let stable_output_path =
             crate::inject::expected_output_path(&stable_parsed, out_dir, file, host)?;
-        if stable_output_path != output_path && stable_output_path != original_path {
-            record_materialized_output(
-                &connection,
-                &stable_output_path,
-                dependency_identity,
-                &instance,
-                reach,
-                updated_at_ms,
-            )
-            .await?;
-        }
+        paths.push(output_path);
+        paths.push(original_path);
+        paths.push(stable_output_path);
     }
 
-    Ok(())
+    record_materialized_outputs(
+        &connection,
+        &paths,
+        dependency_identity,
+        &instance,
+        reach,
+        updated_at_ms,
+    )
+    .await
 }
 
 /// Record `materialized_outputs` rows for a closure dependency's
@@ -1930,19 +1911,19 @@ pub async fn record_materialized_closure_outputs(
     let updated_at_ms: i64 = db_int(now_millis(), "materialized output timestamp")?;
     let instance =
         outputs_instance_digest(bundle.outputs.iter().map(|output| output.sha256.as_str()));
+    let mut paths = Vec::with_capacity(bundle.outputs.len());
     for file in &bundle.outputs {
-        let original_path = crate::inject::original_output_path(out_dir, file)?;
-        record_materialized_output(
-            &connection,
-            &original_path,
-            bundle.c_metadata.as_str(),
-            &instance,
-            bundle.reach,
-            updated_at_ms,
-        )
-        .await?;
+        paths.push(crate::inject::original_output_path(out_dir, file)?);
     }
-    Ok(())
+    record_materialized_outputs(
+        &connection,
+        &paths,
+        bundle.c_metadata.as_str(),
+        &instance,
+        bundle.reach,
+        updated_at_ms,
+    )
+    .await
 }
 
 /// The output paths a locally-compiled unit records in
@@ -2004,19 +1985,17 @@ pub async fn record_materialized_local_build_outputs(
             cargo_named.len()
         ));
     }
-    for path in cargo_named.iter().chain(&stable_named) {
-        record_materialized_output(
-            &connection,
-            path,
-            dependency_identity,
-            &instance,
-            build.reach,
-            updated_at_ms,
-        )
-        .await?;
-    }
-
-    Ok(())
+    let mut paths = cargo_named;
+    paths.extend(stable_named);
+    record_materialized_outputs(
+        &connection,
+        &paths,
+        dependency_identity,
+        &instance,
+        build.reach,
+        updated_at_ms,
+    )
+    .await
 }
 
 /// Resolve a set of `c_metadata` values to the artifact identities this
@@ -2244,30 +2223,85 @@ pub async fn resolve_dependency_c_metadata_json(
     ))
 }
 
-async fn record_materialized_output(
+const MATERIALIZED_OUTPUT_BATCH_SIZE: usize = 100;
+
+async fn record_materialized_outputs(
     connection: &sqlx::SqlitePool,
-    path: &Path,
+    paths: &[PathBuf],
     c_metadata: &str,
     instance: &str,
     reach: stow_types::public_cache::Reach,
     updated_at_ms: i64,
 ) -> stow_types::error::Result<()> {
-    sqlx::query(
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut unique = BTreeSet::new();
+    for path in paths {
+        unique.insert(path_to_string(path)?);
+    }
+    let unique: Vec<String> = unique.into_iter().collect();
+    let reach_int = reach.to_int();
+    if unique.len() <= MATERIALIZED_OUTPUT_BATCH_SIZE {
+        return execute_materialized_output_batch(
+            connection,
+            &unique,
+            c_metadata,
+            instance,
+            reach_int,
+            updated_at_ms,
+        )
+        .await;
+    }
+    let mut tx = connection.begin().await?;
+    for chunk in unique.chunks(MATERIALIZED_OUTPUT_BATCH_SIZE) {
+        execute_materialized_output_batch(
+            &mut *tx,
+            chunk,
+            c_metadata,
+            instance,
+            reach_int,
+            updated_at_ms,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn execute_materialized_output_batch<'e, E>(
+    executor: E,
+    paths: &[String],
+    c_metadata: &str,
+    instance: &str,
+    reach: i64,
+    updated_at_ms: i64,
+) -> stow_types::error::Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?)", paths.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
         "INSERT INTO materialized_outputs (output_path, c_metadata, instance, reach, updated_at_ms) \
-         VALUES (?, ?, ?, ?, ?) \
+         VALUES {placeholders} \
          ON CONFLICT(output_path) DO UPDATE SET \
              c_metadata = excluded.c_metadata, \
              instance = excluded.instance, \
              reach = excluded.reach, \
-             updated_at_ms = excluded.updated_at_ms",
-    )
-    .bind(path_to_string(path)?)
-    .bind(c_metadata)
-    .bind(instance)
-    .bind(reach.to_int())
-    .bind(updated_at_ms)
-    .execute(connection)
-    .await?;
+             updated_at_ms = excluded.updated_at_ms"
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for path in paths {
+        query = query
+            .bind(path)
+            .bind(c_metadata)
+            .bind(instance)
+            .bind(reach)
+            .bind(updated_at_ms);
+    }
+    query.execute(executor).await?;
     Ok(())
 }
 
@@ -8550,6 +8584,8 @@ pub mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: std::sync::Arc::default(),
+            stats_buffer: None,
         }
     }
 
