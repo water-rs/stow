@@ -25,6 +25,7 @@ use stow_types::error::Context;
 use stow_types::upload_plan::{PlannedArtifact, PlannedArtifactOutput};
 
 use crate::dep_scan::{ConsumedArtifact, ScanReport};
+use crate::object_arch::{self, ExpectedArch};
 
 const TASK_FILE: &str = "task.json";
 const SCAN_FILE: &str = "scan.json";
@@ -122,8 +123,9 @@ pub async fn write_build_output(
 }
 
 /// Read a build output directory back. Every planned output path must be a
-/// single `blobs/<sha256>` component pair, and the blob's bytes must hash to
-/// both that name and the digest the plan records for it.
+/// single `blobs/<sha256>` component pair, the blob's bytes must hash to
+/// both that name and the digest the plan records for it, and every object
+/// member must match the artifact's target machine and Apple platform.
 pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOutput> {
     let task_json = read_to_string(dir.join(TASK_FILE))
         .await
@@ -137,6 +139,11 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
         serde_json::from_str(&plan_json).wrap_err_with(|| format!("parse {PLAN_FILE}"))?;
 
     for artifact in &mut plan {
+        let expected_arch = if artifact.outputs.is_empty() {
+            None
+        } else {
+            Some(ExpectedArch::of_triple(artifact.target.as_str())?)
+        };
         for output in &mut artifact.outputs {
             let relative = output.path.clone();
             let expected_name = blob_name(output)?;
@@ -161,6 +168,12 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
                     output.bundle_file.sha256,
                     output.bundle_file.file_name
                 ));
+            }
+            // Enforce the machine check on the trusted publish side as well as
+            // the untrusted plan stage — the bytes are already in memory here.
+            if let Some(expected) = expected_arch {
+                object_arch::check(&bytes, &output.bundle_file.file_name, expected)
+                    .wrap_err_with(|| format!("artifact {}", artifact.oci_reference))?;
             }
             output.path = absolute;
         }
@@ -425,5 +438,142 @@ mod tests {
                 .contains("not the content-addressed blob path"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_build_output_refuses_wrong_architecture_and_platform_rlib_members() {
+        use crate::object_arch::{gnu_archive, macho_object_with_platform, relocatable_object};
+        use object::{Architecture, BinaryFormat, macho};
+
+        let cases = [
+            (
+                "aarch64-pc-windows-msvc",
+                relocatable_object(BinaryFormat::Coff, Architecture::X86_64),
+                "lz4.o",
+                "X86_64",
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                relocatable_object(BinaryFormat::Elf, Architecture::X86_64),
+                "native.o",
+                "X86_64",
+            ),
+            (
+                "aarch64-apple-darwin",
+                relocatable_object(BinaryFormat::MachO, Architecture::X86_64),
+                "darwin.o",
+                "X86_64",
+            ),
+            (
+                "aarch64-apple-ios",
+                macho_object_with_platform(Architecture::Aarch64, macho::PLATFORM_MACOS),
+                "ios_fallback.o",
+                "macOS",
+            ),
+        ];
+
+        for (target, object_bytes, member_name, expected_needle) in cases {
+            let source = tempfile::tempdir().unwrap();
+            let output_dir = tempfile::tempdir().unwrap();
+            let rlib_bytes = gnu_archive(&[("lib.rmeta", b"rmeta"), (member_name, &object_bytes)]);
+            let rlib = source.path().join("libdemo.rlib");
+            std::fs::write(&rlib, &rlib_bytes).unwrap();
+            let mut artifact = planned(rlib, &rlib_bytes);
+            artifact.target = TargetTriple::parse(target).unwrap();
+            let mut target_task = task();
+            target_task.target = TargetTriple::parse(target).unwrap();
+
+            write_build_output(
+                output_dir.path(),
+                &target_task,
+                &EMPTY_SCAN,
+                &[artifact],
+                TEST_RUSTC_FULL,
+            )
+            .await
+            .unwrap();
+
+            let error = read_build_output(output_dir.path())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("libdemo.rlib({member_name})")),
+                "names the archive member ({target}): {error}"
+            );
+            assert!(
+                error.contains(expected_needle),
+                "names the offending machine or platform ({target}): {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_build_output_accepts_matching_native_and_pure_rust_rlibs() {
+        use crate::object_arch::{gnu_archive, macho_object_with_platform, relocatable_object};
+        use object::{Architecture, BinaryFormat, macho};
+
+        let cases = [
+            (
+                "aarch64-pc-windows-msvc",
+                gnu_archive(&[
+                    ("lib.rmeta", b"rmeta"),
+                    (
+                        "lz4.o",
+                        &relocatable_object(BinaryFormat::Coff, Architecture::Aarch64),
+                    ),
+                ]),
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                gnu_archive(&[
+                    ("lib.rmeta", b"rmeta"),
+                    (
+                        "native.o",
+                        &relocatable_object(BinaryFormat::Elf, Architecture::Aarch64),
+                    ),
+                ]),
+            ),
+            (
+                "aarch64-apple-ios",
+                gnu_archive(&[
+                    ("lib.rmeta", b"rmeta"),
+                    (
+                        "device.o",
+                        &macho_object_with_platform(Architecture::Aarch64, macho::PLATFORM_IOS),
+                    ),
+                ]),
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                gnu_archive(&[("lib.rmeta", b"pure rust metadata")]),
+            ),
+        ];
+
+        for (target, rlib_bytes) in cases {
+            let source = tempfile::tempdir().unwrap();
+            let output_dir = tempfile::tempdir().unwrap();
+            let rlib = source.path().join("libdemo.rlib");
+            std::fs::write(&rlib, &rlib_bytes).unwrap();
+            let mut artifact = planned(rlib, &rlib_bytes);
+            artifact.target = TargetTriple::parse(target).unwrap();
+            let mut target_task = task();
+            target_task.target = TargetTriple::parse(target).unwrap();
+
+            write_build_output(
+                output_dir.path(),
+                &target_task,
+                &EMPTY_SCAN,
+                &[artifact],
+                TEST_RUSTC_FULL,
+            )
+            .await
+            .unwrap();
+
+            let output = read_build_output(output_dir.path())
+                .await
+                .unwrap_or_else(|error| panic!("matching rlib for {target} refused: {error}"));
+            assert_eq!(output.plan.len(), 1);
+        }
     }
 }
