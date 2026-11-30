@@ -76,7 +76,7 @@ JSON) and sends nothing.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `STOW_EDGE_URL` | _required for the edge-backed commands_ | Edge base URL the admin's trusted calls go to: scheduler task submits (including `request resolve`'s `/api/v1/scheduler/requests/{id}/outcome` post), `scheduler demand-feed` (the `/api/v1/admin/scheduler/demand-feed/*` input lane — see the demand-feed runbook below), `dispatch-freeze status\|engage\|clear` (the `/api/v1/admin/dispatch-freeze` switch), `dispatch-cap status\|set` (the `/api/v1/admin/dispatch-cap` caps), `release-priority status\|set` (the `/api/v1/admin/release-priority` multiplier), `memory-line status\|set` (the `/api/v1/admin/memory-line` lines) and `index report`/`index reconcile` (`/api/v1/admin/index/published`, and `reconcile` reads `/api/v1/admin/status`). Its host is also the `http.host` term `maintenance ensure`/`on`/`off` write into the zone's WAF rules. A command that dispatches `operations.yml` (every operator mutation run outside Actions — see `DEPLOYMENT.md`'s *Operator mutations*) requires it set and not loopback, but only as a guard: the workflow acts on the repository variable `STOW_EDGE_URL` whatever this says. `index export`/`publish` never read it — they run against GHCR only. `preheat manual` and the preheat lanes (`top-binaries`, `binary`, `missed`, `projects submit`, `plan`) read it only under `--yes`, when they submit: a plan-only run needs neither it nor an edge credential. |
+| `STOW_EDGE_URL` | _required for the edge-backed commands_ | Edge base URL the admin's trusted calls go to: scheduler task submits (including `request resolve`'s `/api/v1/scheduler/requests/{id}/outcome` post), `scheduler demand-feed` (the `/api/v1/admin/scheduler/demand-feed/*` input lane — see the demand-feed runbook below), `dispatch-freeze status\|engage\|clear` (the `/api/v1/admin/dispatch-freeze` switch), `dispatch-cap status\|set` (the `/api/v1/admin/dispatch-cap` caps), `dispatch-rate status\|set` (the `/api/v1/admin/dispatch-rate` rate cap), `release-priority status\|set` (the `/api/v1/admin/release-priority` multiplier), `min-cli-version status\|set` (the `/api/v1/admin/min-cli-version` floor), `memory-line status\|set` (the `/api/v1/admin/memory-line` lines) and `index report`/`index reconcile` (`/api/v1/admin/index/published`, and `reconcile` reads `/api/v1/admin/status`). Its host is also the `http.host` term `maintenance ensure`/`on`/`off` write into the zone's WAF rules. A command that dispatches `operations.yml` (every operator mutation run outside Actions — see `DEPLOYMENT.md`'s *Operator mutations*) requires it set and not loopback, but only as a guard: the workflow acts on the repository variable `STOW_EDGE_URL` whatever this says. `index export`/`publish` never read it — they run against GHCR only. `preheat manual` and the preheat lanes (`top-binaries`, `binary`, `missed`, `projects submit`, `plan`) read it only under `--yes`, when they submit: a plan-only run needs neither it nor an edge credential. |
 | `STOW_EDGE_VERSION_OVERRIDE` | _optional_ | Verbatim `Cloudflare-Workers-Version-Overrides` header value (e.g. `stow-edge="<version-id>"`) pinned onto every edge call — `deploy-edge.yml` sets it so trusted calls run on the uploaded candidate before traffic shifts. |
 | `GH_TOKEN` / `GITHUB_TOKEN` | edge: the `stow-admin login` token; GitHub REST: `gh auth token` | GitHub credential for the GitHub REST calls (`runs`, `builds`, `cache`, `preheat projects generate`), and when set and non-empty it replaces the `stow-admin login` token as the operator credential: it authenticates the edge's read routes and dispatches `operations.yml` for the mutating commands, so its owner needs push access to `water-rs/stow` and Actions read and write. A value that is a JWT (`eyJ…`, three segments) is an Actions OIDC identity instead — the mock stack's `stow-mock-registry oidc-token` — and makes the mutating commands call the edge directly rather than dispatch. `stow-admin` never forwards `gh auth token` to the edge. |
 | `CF_ACCOUNT_ID` | _required for `preheat missed`, `watchdog`, R2 lookup uploads, and `deploy rollback --edge` (fallback for `CLOUDFLARE_ACCOUNT_ID`)_ | Cloudflare account ID the Analytics Engine SQL API, Workers deployments API, and R2 REST URLs are built from. |
@@ -95,6 +95,8 @@ JSON) and sends nothing.
 | `STOW_OIDC_AUDIENCE` | _required in Actions_ | `aud` the admin requests when it mints a GitHub Actions OIDC token for an edge call; must equal the edge's `STOW_OIDC_AUDIENCE` var. Set from `vars.STOW_OIDC_AUDIENCE` in the workflow. |
 | `ACTIONS_ID_TOKEN_REQUEST_URL` / `ACTIONS_ID_TOKEN_REQUEST_TOKEN` | injected by Actions | Endpoint + bearer the runtime exposes for OIDC mints; the admin reads both to mint a fresh token per edge call. Absent them (outside Actions), the admin uses `GH_TOKEN`/`GITHUB_TOKEN`, else the `stow-admin login` token. `index publish` (outside the mock) also mints a `sigstore`-audience token from them for the Fulcio certificate it signs the slice under, and fails when they are absent. |
 | `GHCR_USERNAME` / `GHCR_TOKEN` | _required for `index publish` outside the mock_ | Registry credential `index publish` pushes the slice, the folded set and their signature images with. |
+| `GITHUB_REF` | _injected by Actions_ | Git ref (`refs/tags/v<version>`) `stow_oci::Publisher::from_env` checks during keyless signing on `index publish` and `index resign`. |
+| `STOW_MOCK_PRIVATE_KEY_PATH` / `STOW_MOCK_REGISTRY_ROOT` | unset | Mock cosign signing key and mock registry root `index publish` uses when publishing into a local mock registry (delegating to `stow-mock-registry publish-index`/`publish-folded`). |
 | `STOW_GHCR_WRITES_PER_MINUTE` | `1500` | Operator setting: registry writes (`POST`/`PUT`/`PATCH`) per minute the process sends to GHCR, held by one token bucket every push session in the process shares (refilled at this rate, holding one second of it; a retried write takes a token too). Default `1500`: three quarters of GHCR's 2000-a-minute namespace write cap, leaving 500 a minute to the build and index publishes writing into the same namespace while a repack sweep runs. Any positive whole number; no ceiling. `0` or a non-number fails the run. Read by `index publish`. |
 | `STOW_REGISTRY_BASE_URL` | production GHCR | OCI registry root (`scheme://host[:port]`, no path — the per-rustc repository is appended by code) `index export`/`index published-rustcs`/`preheat manual`/`preheat plan` pull records, bundles and published slices from — anonymously, signatures verified. Override for mock-registry runs. |
 | `STOW_MOCK_PUBLIC_KEY_PATH` | unset | Mock cosign key `index export`/`preheat manual`/`preheat plan` verify records and index slices against under a mock registry — the `mock-verify` code path, never production. |
@@ -135,21 +137,17 @@ is submitted.
 
 ## stow-build (CI runner)
 
-The runner has three subcommands. `stow-build build --output-dir <dir>` is
+The runner exposes subcommands for every CI build stage: `stow-build build --output-dir <dir>` is
 the untrusted stage (compiles the task's crate, writes task, plan and blobs
 into `<dir>`); `stow-build publish --input-dir <dir>` is the trusted stage
 (validates `<dir>`, then pushes and signs the bundle plus the task's
 records artifact into GHCR — GitHub's `workflow_run` webhook reports
-the run, so publish never calls the edge); `stow-build serve --listen
-<host:port>` is the dev-only local dispatch endpoint. Both stages read the
-task from the dispatch event file `GITHUB_EVENT_PATH` names
-(`.inputs.task`, a JSON `BuildTaskPayload`) — the dispatched
-`build-crate.yml` run's `workflow_dispatch`. `stow-build resign
---rustc-version <rustc> --concurrency <n>` is the one-time sweep that
-re-signs a rustc's repository under the release tag it runs at
-(`resign.yml`, `docs/DEPLOYMENT.md`); it takes the registry and signing
-variables of `publish` below and prints its counts as JSON. It is removed
-by stow#1517.
+the run, so publish never calls the edge); `stow-build verify-failure`,
+`stow-build records-exist`, `stow-build repack`, and `stow-build resign`
+handle failure classification, pre-build records checks, and registry sweeps;
+and `stow-build serve --listen <host:port>` is the dev-only local dispatch
+endpoint. `build` and `publish` read the task from the dispatch event file
+`GITHUB_EVENT_PATH` names (`.inputs.task`, a JSON `BuildTaskPayload`).
 
 | Variable | Stage | Purpose |
 |---|---|---|
@@ -159,6 +157,8 @@ by stow#1517.
 | `STOW_BUILD_RUSTC_CAPTURE_DIR` | build (set by the runner for its rustc wrapper) | Per-rustc-invocation capture sink for output snapshots and identity sidecars. |
 | `STOW_BUILD_CAPTURE_IPC` | build (set by the runner inside the heel sandbox) | IPC socket the rustc wrapper streams capture records to; the host collector, not the wrapper, owns record persistence. |
 | `STOW_BUILD_WRAPPER_CRATE_NAME` | build (set by the runner inside the heel sandbox) | Package name of the generated wrapper package the task crate builds under; the rustc wrapper records its units as observed scaffolding, never publishable artifacts. |
+| `STOW_BUILD_TARGET_DIR_REMAP` | build (set by the runner inside the heel sandbox) | Path-prefix remap target applied by the capture wrapper so build outputs carry canonical paths. |
+| `STOW_BUILD_CONSUME_STORE` | build (set by the runner inside the heel sandbox) | Directory holding materialized dependency artifacts the capture wrapper serves to Cargo during a node build. |
 | `STOW_BUILD_MOCK_COMPILE` | build (set by the `Preheat cost` lane's local CI) | `1` makes the capture wrapper answer every compiling rustc invocation with empty outputs at the paths rustc would write, instead of running rustc; probes (`--print`, stdin sources) still run the real compiler. Honoured only by a `stow-build` compiled with the `mock-compile` feature — any other build refuses to start when it is set. See `scripts/preheat-cost.sh`. |
 | `STOW_BUILD_MOCK_HOST` | build (set by the runner on the sandboxed phases and unit-graph resolves of a mock-compile build) | The host triple the mock-compile capture wrapper answers as: the host of the runner family the task's target is dispatched to, so one machine builds every CI target's host units as that target's runner would. `rustc -vV` reports it, target-less probes ask rustc about it, and target-less units are keyed and named for it. Required whenever `STOW_BUILD_MOCK_COMPILE=1` reaches the wrapper. |
 | `STOW_GLIBC_SYSROOT` | build (set by the Linux build of `build-crate.yml`) | Root of the glibc-2.28 sysroot the Linux build job installs under `$HOME/stow-glibc-2.28` — the heel sandbox grants the whole tree to the untrusted crate build so its compiles and links read the sysroot's headers and libraries. The job's PATH shim dir (`<root>/bin`, canonical driver names carrying `-B`/`--sysroot`) is reached through the `PATH` passthrough; `STOW_GLIBC_SYSROOT` itself rides the toolchain passthrough like every other `CC_*`/`CARGO_TARGET_*` variable. |
@@ -168,13 +168,12 @@ by stow#1517.
 | `ACTIONS_ID_TOKEN_REQUEST_URL` / `ACTIONS_ID_TOKEN_REQUEST_TOKEN` | publish, repack, resign | Endpoint + bearer Actions injects into a job granted `id-token: write`. The keyless signer mints the job's `sigstore`-audience OIDC token from them for each Fulcio certificate — one per validity window, reused by every signature the process makes while more than four minutes of it remain. Required; their absence fails the stage before anything is pushed. |
 | `STOW_GHCR_WRITES_PER_MINUTE` | publish, repack, resign, records-exist | Operator setting: registry writes (`POST`/`PUT`/`PATCH`) per minute the process sends to GHCR, held by one token bucket every push session in the process shares (refilled at this rate, holding one second of it; a retried write takes a token too). Default `1500`: three quarters of GHCR's 2000-a-minute namespace write cap, leaving 500 a minute to the build and index publishes writing into the same namespace while a repack sweep runs. Any positive whole number; no ceiling. `0` or a non-number fails the run. |
 | `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT` | publish, resign | Actions run identity the records artifact's per-build tag carries — `records-<rustc>-<task_id hash>-<run_id>-<run_attempt>`. Both must be numeric; the Actions runner injects them into every job's environment. Required. |
+| `GITHUB_REF` | publish, repack, resign | Actions release-tag ref (`refs/tags/v<version>`) verified by `stow_oci::Publisher::from_env` during keyless signing. Required. |
 | `STOW_CACHE_DIR` | publish, repack, resign, records-exist | Fulcio/Rekor trust material cache the records-marker signature verification and the keyless signer's check of its own signatures write through to. Default is `stow` under the platform cache directory (`~/Library/Caches/stow` on macOS, `$XDG_CACHE_HOME/stow` or `~/.cache/stow` on Linux, `%LOCALAPPDATA%\stow` on Windows) — `HOME` is never read, which a Windows runner has none of; the variable overrides it. |
 | `STOW_MOCK_PUBLIC_KEY_PATH` | records-exist | Mock cosign key the records-marker verification trusts under a mock registry — honoured only by a `stow-build` built with the `mock-verify` feature; a build without it errors when the variable is set. `publish` and `repack` refuse it: their keyless signer checks its signatures against the Fulcio/Rekor trust root, which the mock key is not. |
 | `STOW_EDGE_URL` | serve | Edge base URL the local server's `workflow_run` webhook POSTs to. Required. |
 | `STOW_GITHUB_WEBHOOK_SECRET` | serve | HMAC key the webhook signature is computed with — the same value the edge verifies `X-Hub-Signature-256` against. Required. |
 | `GITHUB_APP_SLUG` | serve | The App slug the server renders into `triggering_actor.login` (`<slug>[bot]`) on the `workflow_run` deliveries of every run it was dispatched — the value the edge's `GITHUB_APP_SLUG` binding names, so the webhook reads its own runs as dispatched by the App. Required. |
-| `STOW_NEWRELEASES_WEBHOOK_SECRET` | serve | Signing secret of the newreleases.io webhook on `rust-lang/rust` releases (stow#880) — the value the subscription's *Key* shows, which the edge verifies `X-Newreleases-Signature` (hex HMAC-SHA256 of `<X-Newreleases-Timestamp>.<body>`, timestamp inside ±300 s) against on `POST /api/v1/newreleases/release`. Required. |
-| `STOW_OIDC_AUDIENCE` | publish (Actions) | `aud` for the edge OIDC token minted when a publish step calls a trusted edge route (the publish's `index report`/`index reconcile`); unused when the run only pushes GHCR artifacts. |
 | `STOW_MOCK_PRIVATE_KEY_PATH` / `STOW_MOCK_REGISTRY_ROOT` | serve | Mock cosign signing key and mock registry root the local dispatcher populates. Required. |
 | `STOW_MOCK_GIT_ROOT` | serve | Optional. A directory of bare `<owner>/<repo>.git` repositories; when set, the server also answers the mock GitHub REST (`/api/v3/…`) and GraphQL (`/api/graphql`) endpoints `scripts/release-flow-e2e.sh` runs release-plz and the release scripts against (`docs/MOCK.md`). Unset, those routes are refused. |
 | `STOW_LOCAL_CI_STUB` | serve | **Mock/test-only.** When set (any value), the local CI server short-circuits each task's build and publish work — the dispatch POST the budget probe and the launch-load run measure stays real, while a stubbed run still pushes the task's (empty) records artifact and completes through the same signed `workflow_run` webhook. |
@@ -199,7 +198,7 @@ Repository variables (Settings, Actions, Variables), read by the workflow, not b
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `STOW_LOCAL_SIGNING_IDENTITY` | unset | Read by `admin/build.rs` on macOS targets only: set to a code-signing identity name (`stow-admin-local`, created once per machine by `scripts/local-signing-identity.sh`), the build script selects `scripts/signing-ld.sh` as the `stow-admin` binary's linker (`--ld-path`), which re-signs the link's output with that identity instead of keeping the ad-hoc signature `ld` leaves — a stable, certificate-based code requirement the keychain ACL still recognises after the next rebuild, which is what keeps `stow-admin login`'s "Always Allow" valid. Only the `stow-admin` bin target is signed. Unset, the build emits nothing and the link is identical to one without the mechanism; set to an identity `codesign` cannot find, the link fails. See `USAGE.md`'s local code signing section. |
+| `STOW_LOCAL_SIGNING_IDENTITY` | unset | Read by `admin/build.rs` on macOS targets only: set to a code-signing identity name (`stow-admin-local`, created once per machine by `scripts/local-signing-identity.sh`), the build script selects `scripts/signing-ld.sh` as the `stow-admin` binary's linker (`--ld-path`), which re-signs the link's output with that identity instead of keeping the ad-hoc signature `ld` leaves — a stable, certificate-based code requirement the keychain ACL still recognises after the next rebuild, which is what keeps `stow-admin login`'s "Always Allow" valid. Only the `stow-admin` bin target is signed. Unset, the build emits nothing and the link is identical to one without the mechanism; set to an identity `codesign` cannot find, the link fails. See `ADMIN.md`'s local code signing section. |
 
 ## scripts/preheat-cost.sh
 
@@ -225,8 +224,8 @@ auth token`); every edge call it makes carries a token from
 
 ## scripts/production-wave.sh
 
-The release gate's `Production wave` job: the three production preheat
-lanes resolved plan-only, concurrently, to count the production wave's
+The release gate's `Production wave` job: the two production preheat
+lanes (`top-binaries` and `projects submit`) resolved plan-only, concurrently, to count the production wave's
 distinct nodes for the monthly projection. No edge, mock stack or edge
 credential is involved (`docs/MOCK.md`).
 
@@ -305,15 +304,17 @@ no GitHub credential is needed (its edge calls carry a token from
 ## Deploy DO workload (`scripts/deploy-do-workload.sh`)
 
 `deploy-edge.yml` runs it on each side of the promoted verdict (see
-`DEPLOYMENT.md`); every variable is required.
+`DEPLOYMENT.md`).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `STOW_EDGE_URL` | — | Edge base URL the workload requests `/api/v1/scheduler/status` from. |
-| `STOW_DO_WORKLOAD_RPS` | — | Requests a second, on a fixed schedule. |
-| `STOW_DO_WORKLOAD_MINUTES` | — | Whole minutes the measured window lasts. |
-| `GITHUB_OUTPUT` | — | File the window bounds `do_window_from`/`do_window_to` are appended to. |
-| `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT` | — | Part of each probe's unique query string. |
+| `STOW_EDGE_URL` | _required_ | Edge base URL the workload requests `/api/v1/scheduler/status` from. |
+| `STOW_DO_WORKLOAD_RPS` | _required_ | Requests a second, on a fixed schedule. |
+| `STOW_DO_WORKLOAD_MINUTES` | _required_ | Whole minutes the measured window lasts. |
+| `STOW_DO_WORKLOAD_EXPECT_TAG` | unset | Optional release tag expected in `/api/v1/scheduler/status`'s `release_tag` field during the workload window. |
+| `STOW_DO_WORKLOAD_SETTLE_MINUTES` | `0` | Optional settle delay (minutes) before recording the measured window. |
+| `GITHUB_OUTPUT` | _required_ | File the window bounds `do_window_from`/`do_window_to` are appended to. |
+| `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT` | _required_ | Part of each probe's unique query string. |
 
 ## Traffic-cost test (`scripts/traffic-cost.sh`)
 
@@ -371,9 +372,9 @@ oidc-token`.
 | `STOW_SCHEDULER_SMALL_MEMORY_LINE` | `85000000` | Default until the first `stow-admin memory-line set --small`. Bytes of resident graph up to which a submission whose increment is within `STOW_SCHEDULER_SMALL_INCREMENT_BYTES` goes straight in. The 85 MB to 128 MB (the isolate's limit) that remains is left for transient snapshot and batch buffers, unflushed `published` overlay changes, the JavaScript heap and allocator fragmentation (production reached 121.6 MB of linear memory at 105.4 MB resident). A graph larger than this line fails to wake: every route answers `500` naming the line, and an alert mail is sent (once per isolate); `stow-admin memory-line set` with a larger `--small` (it needs no wake) or `stow-admin scheduler reset --yes` recovers it. `watchdog` alerts (`scheduler.memory`) at 80% of it. |
 | `STOW_SCHEDULER_SMALL_INCREMENT_BYTES` | `65536` | Default until the first `stow-admin memory-line set --small-increment`. Largest increment, in resident bytes, a submission may add between the two lines and still go straight in. |
 | `STOW_HUMAN_MAX_CLOSURE` | `150` | Largest single-target uncovered closure a request may need. The admitted value rides the `resolve-request.yml` dispatch; the job's resolve fails a request whose largest uncovered target closure exceeds it, so the record ends `failed` naming the size and the cap. |
-| `STOW_HUMAN_DAILY_TASK_BUDGET` | `2000` | Human-lane tasks the scheduler accepts per UTC day. The Durable Object keeps the counter (`human_daily_task_budget` table) and refuses an overspending submit with 429; the edge sets `Retry-After` to seconds until 00:00 UTC. |
+| `STOW_HUMAN_DAILY_TASK_BUDGET` | `2000` | Human-lane tasks the scheduler accepts per UTC day. The Durable Object tracks the per-day counter in its logged in-memory state and refuses an overspending submit with 429; the edge sets `Retry-After` to seconds until 00:00 UTC. |
 | `STOW_MIN_DISPATCH_VALUE` | `0` | Admission floor on a pending node's rank operand — its priority, the term `priority × time waited` multiplies (stow#879): a node claims only while its operand reaches the bound — under-floor work stays queued and listed, never built; the human lane is exempt. A nonnegative i64 decimal string in the operand's centi-units (`100` is the CLI miss's priority); the DO parses it when its settings initialize, so an overflow or negative value surfaces then, not at deploy time. |
-| `STOW_FREEZE_WINDOW_MINUTES` | `60` | Trailing window (minutes) the dispatch-freeze trip counts terminal attempt outcomes over (the DO's `attempt_outcome_buckets` counters — one five-minute bucket per target, so the read set is window-bounded whatever the traffic). |
+| `STOW_FREEZE_WINDOW_MINUTES` | `60` | Trailing window (minutes) the dispatch-freeze trip counts terminal attempt outcomes over (one five-minute in-memory bucket per target persisted through the event log and snapshots, so the read set is window-bounded whatever the traffic). |
 | `STOW_FREEZE_MIN_OUTCOMES` | `50` | Sample floor for the trip: a stream (the fleet aggregate or any single target) must reach this many terminal outcomes in the window before its failure ratio is read — below it nothing trips however bad the ratio. |
 | `STOW_FREEZE_FAIL_PERCENT` | `50` | Failure ratio (percent, integer-compared) a sufficiently-sampled stream must reach to freeze dispatch — the trip needs both the floor and the ratio, never either alone. |
 | `STOW_COST_BUDGET_MULTIPLIER` | `1.0` | Scales the scheduler DO's daily SQL budget — it self-meters `rowsRead`/`rowsWritten` off every statement's cursor and freezes dispatch the moment the day passes (80% of the monthly Workers Paid allowance / 30 — the stow#883 line's daily share) × this value; `0.5` trips at 40% of the allowance. `edge/Skyzen.mock.toml` inflates it (`10000`) so the budget probe's destructive fixture seeds — millions of billed writes — never trip the freeze; the production value lives in `edge/Skyzen.toml`. |
@@ -387,6 +388,9 @@ oidc-token`.
 | `GITHUB_APP_ID` / `GITHUB_APP_INSTALLATION_ID` | `4985635` / `162649982` | The `stow-ci` GitHub App's ID and its installation ID on `water-rs`. Required when `STOW_LOCAL_CI_URL` is unset. |
 | `GITHUB_APP_SLUG` | `stow-ci` | The App's slug — its bot login (`<slug>[bot]`) is the `triggering_actor` a scheduler-dispatched `build-crate.yml` run reports, which is how the webhook tells the scheduler's own runs from operator-dispatched ones (stow#940). Required always, including under `STOW_LOCAL_CI_URL`: the mock CI stamps the mock manifest's value on its dispatches, so the same check applies there. |
 | `GITHUB_APP_PRIVATE_KEY` | _required when STOW_LOCAL_CI_URL is unset_ (secret) | The App's private-key PEM. The scheduler signs an RS256 JWT with it (WebCrypto) and exchanges it for an installation token that authorizes `workflow_dispatch` — the App needs **Actions: Read and write** on `GITHUB_REPO` (deliberately no `issues`: the edge is untrusted serving infrastructure; the `incident` issue record is the watchdog's job). The token is cached in the Durable Object's SQL storage while more than 5 minutes of validity remain. Deploy jobs source it from the `STOW_APP_PRIVATE_KEY` repository secret — the same one release-plz uses. |
+| `STOW_GITHUB_WEBHOOK_SECRET` | _required_ (secret) | HMAC-SHA256 secret verifying GitHub repository `workflow_run` deliveries (`X-Hub-Signature-256`) on `POST /api/v1/github/workflow-run`. |
+| `WORKFLOW_WEBHOOK_SECRET` | _required_ (secret) | HMAC-SHA256 secret verifying GitHub organization/enterprise `workflow_job` deliveries (`X-Hub-Signature-256`) on `POST /api/v1/github/workflow-run`. |
+| `STOW_NEWRELEASES_WEBHOOK_SECRET` | _required_ (secret) | Signing secret of the newreleases.io webhook on `rust-lang/rust` releases (stow#880), verifying `X-Newreleases-Signature` (hex HMAC-SHA256 of `<X-Newreleases-Timestamp>.<body>`, timestamp inside ±300 s) on `POST /api/v1/newreleases/release`. |
 
 ### Demand feed (stow#523)
 
