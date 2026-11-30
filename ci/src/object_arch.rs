@@ -238,14 +238,14 @@ fn check_macho_platform<Mach: MachHeader>(
             .variant()
             .map_err(|error| unparsable(what, &error))?
         {
-            LoadCommandVariant::BuildVersion(build_version) => {
+            LoadCommandVariant::BuildVersion(build_version, _) => {
                 match build_version.platform.get(endian) {
                     macho::PLATFORM_MACOS => Some(FoundMachOPlatform::Known(MachOPlatform::MacOs)),
                     macho::PLATFORM_IOS => Some(FoundMachOPlatform::Known(MachOPlatform::Ios)),
                     macho::PLATFORM_IOSSIMULATOR => {
                         Some(FoundMachOPlatform::Known(MachOPlatform::IosSimulator))
                     }
-                    other => Some(FoundMachOPlatform::Other(other)),
+                    other => Some(FoundMachOPlatform::Other(other.0)),
                 }
             }
             LoadCommandVariant::VersionMin(version_min) => match version_min.cmd.get(endian) {
@@ -255,7 +255,7 @@ fn check_macho_platform<Mach: MachHeader>(
                 macho::LC_VERSION_MIN_IPHONEOS => {
                     Some(FoundMachOPlatform::Known(MachOPlatform::Ios))
                 }
-                other => Some(FoundMachOPlatform::Other(other)),
+                other => Some(FoundMachOPlatform::Other(other.0)),
             },
             _ => None,
         };
@@ -310,7 +310,10 @@ pub fn relocatable_object(format: object::BinaryFormat, architecture: Architectu
 /// A minimal Mach-O relocatable object tagged with an `LC_BUILD_VERSION`
 /// load command for `platform` (`object::macho::PLATFORM_*`).
 #[cfg(test)]
-pub fn macho_object_with_platform(architecture: Architecture, platform: u32) -> Vec<u8> {
+pub fn macho_object_with_platform(
+    architecture: Architecture,
+    platform: macho::Platform,
+) -> Vec<u8> {
     let mut object = object::write::Object::new(
         object::BinaryFormat::MachO,
         architecture,
@@ -327,7 +330,7 @@ pub fn macho_object_with_platform(architecture: Architecture, platform: u32) -> 
 /// A minimal 32-bit universal (fat) Mach-O holding `(cputype, slice_bytes)`
 /// entries.
 #[cfg(test)]
-pub fn fat_macho(slices: &[(u32, &[u8])]) -> Vec<u8> {
+pub fn fat_macho(slices: &[(macho::CpuType, &[u8])]) -> Vec<u8> {
     let header_len = 8 + slices.len() * 20;
     let mut offset = u32::try_from(header_len).expect("fat header fits u32");
     let mut out = Vec::new();
@@ -339,7 +342,7 @@ pub fn fat_macho(slices: &[(u32, &[u8])]) -> Vec<u8> {
     );
     for &(cputype, data) in slices {
         let size = u32::try_from(data.len()).expect("slice len fits u32");
-        out.extend_from_slice(&cputype.to_be_bytes());
+        out.extend_from_slice(&cputype.0.to_be_bytes());
         out.extend_from_slice(&0u32.to_be_bytes());
         out.extend_from_slice(&offset.to_be_bytes());
         out.extend_from_slice(&size.to_be_bytes());
