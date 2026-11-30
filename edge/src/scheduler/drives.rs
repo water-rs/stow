@@ -935,6 +935,8 @@ const TAG_RUN_UPDATE: u64 = 12;
 const TAG_RUN_STALE: u64 = 13;
 /// The dispatching complete-run drive's own node.
 const TAG_RUN_DISPATCH: u64 = 14;
+/// The lost-delivery reconcile drive's own node (stow#1071).
+const TAG_RUN_LOST_DELIVERY: u64 = 15;
 
 fn run_node_id(tag: u64) -> String {
     stow_types::fixture::named_task_id(
@@ -1032,6 +1034,7 @@ async fn complete_run_route(
         error: (!success).then(|| "failure".to_owned()),
         cancelled: false,
         github_run_id: bound.run.to_string(),
+        generation: None,
     };
     #[cfg(target_arch = "wasm32")]
     {
@@ -1056,6 +1059,70 @@ async fn complete_run_route(
             .await
             .map_err(text)?;
         schedule(ctx, db, settings).await
+    }
+}
+
+/// In-process CI transport for the `"alarm pass (lost-delivery reconcile)"`
+/// drive (stow#1071): answers `GET /repos/.../actions/runs/{run_id}` with
+/// one completed successful run so both host and workerd measure the exact
+/// SQLite cost of direct-probe recovery without depending on external runs.
+struct LostDeliveryDriveTransport {
+    run_id: u64,
+    title: String,
+}
+
+impl stow_types::ci::CiTransport for LostDeliveryDriveTransport {
+    fn send(
+        &self,
+        request: stow_types::ci::CiRequest,
+    ) -> impl std::future::Future<
+        Output = Result<stow_types::ci::CiResponse, stow_types::ci::DispatchError>,
+    > {
+        let suffix = format!("/actions/runs/{}", self.run_id);
+        let response = if request.method == "GET" && request.url.ends_with(&suffix) {
+            let body = serde_json::json!({
+                "id": self.run_id,
+                "display_title": self.title,
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": 1,
+                "path": ".github/workflows/build-crate.yml",
+                "event": "workflow_dispatch",
+                "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+                "html_url": format!("https://github.com/water-rs/stow/actions/runs/{}", self.run_id),
+            });
+            stow_types::ci::CiResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&body).expect("serialize run details"),
+            }
+        } else {
+            stow_types::ci::CiResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: br#"{"message":"Not Found"}"#.to_vec(),
+            }
+        };
+        std::future::ready(Ok(response))
+    }
+}
+
+/// Verified records stub for the `"alarm pass (lost-delivery reconcile)"`
+/// drive — cryptographic verification is covered by unit tests in
+/// `records_verify.rs`, `routes.rs`, and `stow-admin`.
+struct VerifiedRecordsDriveStub;
+
+impl crate::records_verify::RecordsVerifier for VerifiedRecordsDriveStub {
+    type Error = std::convert::Infallible;
+
+    fn verify_records_artifact(
+        &self,
+        _rustc_version: &str,
+        _task_id: &str,
+        _build: stow_types::records::BuildRun,
+    ) -> impl std::future::Future<Output = Result<crate::records_verify::RecordsVerdict, Self::Error>>
+    {
+        std::future::ready(Ok(crate::records_verify::RecordsVerdict::Verified))
     }
 }
 
@@ -3342,6 +3409,7 @@ pub const DRIVES: &[Drive] = &[
                         error: None,
                         cancelled: false,
                         github_run_id: RUN_UPDATE_RUN_ID.to_string(),
+                        generation: None,
                     },
                     now_ms(),
                 )
@@ -3436,6 +3504,76 @@ pub const DRIVES: &[Drive] = &[
             })
         }),
     },
+    Drive {
+        // Direct-probe recovery of one bound in-flight claim whose
+        // `completed` delivery was lost (stow#1071): the active CI run
+        // listing omits the bound run id, so `reconcile_missing_runs`
+        // mints the missing claim from `node_digests` (1 SELECT, 2 rows
+        // read on workerd), probes `GET /repos/.../actions/runs/{id}`,
+        // verifies its signed records manifest, and appends one
+        // generation-fenced `RunFinished` event (1 INSERT, 1 row read,
+        // 1 row written) — freeing the dispatch slot within one
+        // reconcile without waiting for the stale lease.
+        name: "alarm pass (lost-delivery reconcile)",
+        setup: Some(|db, _shape, settings, ctx| {
+            Box::pin(
+                async move { bind_fresh(ctx, db, settings, TAG_RUN_LOST_DELIVERY, now_ms()).await },
+            )
+        }),
+        run: |db, shape, _settings, ctx| {
+            Box::pin(async move {
+                let bound = ctx.bound_run()?;
+                let (inflight_before, _) = occupied_slots(ctx);
+                let listed: Vec<stow_types::ci::CiRunListing> = (0..FixtureShape::IN_FLIGHT_ROWS)
+                    .map(|k| {
+                        let run = shape.in_flight_run(k);
+                        let title = format!("{}-{}", run.rustc_version, run.task_id);
+                        let family = stow_types::ci::family_of_task_id(&run.task_id);
+                        stow_types::ci::CiRunListing {
+                            workflow_run_id: run.run_id,
+                            title,
+                            family,
+                            status: stow_types::ci::CiRunStatus::InProgress,
+                        }
+                    })
+                    .collect();
+                let now = now_ms();
+                ctx.loaded()
+                    .with(|graph| graph.reconcile_runs(&listed, now));
+                let interface = stow_types::ci::CiInterface::github(
+                    "water-rs/stow",
+                    "drive-token",
+                    LostDeliveryDriveTransport {
+                        run_id: bound.run,
+                        title: format!("{}-{}", stow_types::fixture::NAMED_RUSTC, bound.task),
+                    },
+                );
+                let outcome = routes::reconcile_missing_runs(
+                    ctx.loaded(),
+                    db,
+                    &interface,
+                    &VerifiedRecordsDriveStub,
+                    &listed,
+                    now,
+                )
+                .await
+                .map_err(text)?;
+                if outcome.probed != 1 || outcome.settled != 1 {
+                    return Err(format!(
+                        "expected lost-delivery reconcile to probe 1 and settle 1, got {outcome:?}"
+                    ));
+                }
+                let (inflight_after, _) = occupied_slots(ctx);
+                if inflight_after + 1 != inflight_before {
+                    return Err(format!(
+                        "lost-delivery reconcile did not free slot: before={inflight_before} after={inflight_after}"
+                    ));
+                }
+                Ok(())
+            })
+        },
+        cleanup: None,
+    },
     // The stow#940 dispatching request shapes: the request that frees a
     // slot or releases work runs the dispatch pass itself, so each is
     // priced at its own row — the route's append plus the pass's claim
@@ -3462,6 +3600,7 @@ pub const DRIVES: &[Drive] = &[
                     error: None,
                     cancelled: false,
                     github_run_id: bound.run.to_string(),
+                    generation: None,
                 };
                 #[cfg(target_arch = "wasm32")]
                 let claimed = {
@@ -4213,6 +4352,7 @@ pub const DRIVES: &[Drive] = &[
                         error: None,
                         cancelled: false,
                         github_run_id: SNAPSHOT_RUN_BASE.to_string(),
+                        generation: None,
                     },
                     now_ms(),
                 )

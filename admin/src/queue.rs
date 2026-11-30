@@ -295,7 +295,7 @@ struct QueueMutationPlan {
 
 /// `GET /api/v1/admin/queue?<flattened selector>` — the selector fields
 /// serialize flat (`task_ids=a&task_ids=b&status=…`).
-fn selector_path(selector: &QueueSelector) -> stow_types::error::Result<String> {
+pub fn selector_path(selector: &QueueSelector) -> stow_types::error::Result<String> {
     let query = serde_html_form::to_string(selector)
         .map_err(|error| stow_error!("serialize queue selector: {error}"))?;
     Ok(if query.is_empty() {

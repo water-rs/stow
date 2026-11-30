@@ -277,6 +277,11 @@ pub struct RunCompletion {
     pub cancelled: bool,
     pub source_failure: Option<stow_types::api::SourceFailureVerification>,
     pub error: Option<String>,
+    /// Optional claimed dispatch generation — set by reconciliation so a
+    /// completion only applies when the live claim still holds that exact
+    /// generation (stow#526).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 /// A node's attempt before any run counted against it.

@@ -49,11 +49,70 @@ use crate::errors::QueueError;
 /// — one table in `stow-types`, shared with the watchdog and the
 /// `Preheat cost` lane — and the daily derivation of the stow#883 line
 /// they are checked against.
-pub use stow_types::do_budgets::{DO_ROWS_READ_MONTHLY, DO_ROWS_WRITTEN_MONTHLY, daily_budget};
+pub use stow_types::do_budgets::{
+    DO_ROWS_READ_MONTHLY, DO_ROWS_WRITTEN_MONTHLY, STOW_CF_DO_ROWS_READ_MONTHLY_ENV,
+    STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV, daily_budget, parse_allowance,
+};
 
 /// `STOW_COST_BUDGET_MULTIPLIER`'s default — scales every daily
 /// budget, so a shared account can trip earlier by lowering it.
 pub const DEFAULT_COST_BUDGET_MULTIPLIER: f64 = 1.0;
+
+/// Runtime cost-breaker settings read from Worker bindings on every request
+/// and alarm so changing an allowance or multiplier takes effect on the next
+/// scheduler operation without a code change (stow#1045).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CostBudgetConfig {
+    /// Multiplier over the daily budget share (`STOW_COST_BUDGET_MULTIPLIER`).
+    pub multiplier: f64,
+    /// Monthly DO `rowsRead` allowance (`STOW_CF_DO_ROWS_READ_MONTHLY`).
+    pub do_rows_read_monthly: f64,
+    /// Monthly DO `rowsWritten` allowance (`STOW_CF_DO_ROWS_WRITTEN_MONTHLY`).
+    pub do_rows_written_monthly: f64,
+}
+
+impl Default for CostBudgetConfig {
+    fn default() -> Self {
+        Self {
+            multiplier: DEFAULT_COST_BUDGET_MULTIPLIER,
+            do_rows_read_monthly: DO_ROWS_READ_MONTHLY,
+            do_rows_written_monthly: DO_ROWS_WRITTEN_MONTHLY,
+        }
+    }
+}
+
+impl CostBudgetConfig {
+    /// Parse `STOW_COST_BUDGET_MULTIPLIER`, `STOW_CF_DO_ROWS_READ_MONTHLY`,
+    /// and `STOW_CF_DO_ROWS_WRITTEN_MONTHLY` from a key lookup closure.
+    ///
+    /// # Errors
+    /// Fails fast when any configured binding is malformed or non-positive.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, QueueError> {
+        let multiplier = match get("STOW_COST_BUDGET_MULTIPLIER") {
+            Some(raw) if !raw.trim().is_empty() => {
+                parse_f64_binding("STOW_COST_BUDGET_MULTIPLIER", &raw)?
+            }
+            _ => DEFAULT_COST_BUDGET_MULTIPLIER,
+        };
+        let do_rows_read_monthly = parse_allowance(
+            STOW_CF_DO_ROWS_READ_MONTHLY_ENV,
+            get(STOW_CF_DO_ROWS_READ_MONTHLY_ENV).as_deref(),
+            DO_ROWS_READ_MONTHLY,
+        )
+        .map_err(|error| QueueError::Invariant(error.to_string()))?;
+        let do_rows_written_monthly = parse_allowance(
+            STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV,
+            get(STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV).as_deref(),
+            DO_ROWS_WRITTEN_MONTHLY,
+        )
+        .map_err(|error| QueueError::Invariant(error.to_string()))?;
+        Ok(Self {
+            multiplier,
+            do_rows_read_monthly,
+            do_rows_written_monthly,
+        })
+    }
+}
 
 /// Parse a float-valued binding (`STOW_COST_BUDGET_MULTIPLIER`): a value
 /// that is set but unparseable is a misconfiguration, so the parse fails
@@ -255,12 +314,12 @@ impl Meter {
         &self,
         graph: LoadedGraph<'_>,
         now_ms: i64,
-        multiplier: f64,
+        budgets: CostBudgetConfig,
     ) -> Option<Vec<stow_types::api::DispatchFreezeCostEntry>> {
         let totals = self.settle(graph, now_ms)?;
         let mut over = Vec::new();
-        let read_budget = daily_budget(DO_ROWS_READ_MONTHLY, multiplier);
-        let write_budget = daily_budget(DO_ROWS_WRITTEN_MONTHLY, multiplier);
+        let read_budget = daily_budget(budgets.do_rows_read_monthly, budgets.multiplier);
+        let write_budget = daily_budget(budgets.do_rows_written_monthly, budgets.multiplier);
         if totals.rows_read as f64 > read_budget {
             over.push(stow_types::api::DispatchFreezeCostEntry {
                 metric: stow_types::api::CostMetric::DurableObjectRowsRead,
@@ -294,10 +353,10 @@ impl Meter {
         now_ms: i64,
         store: &(impl crate::freeze::FreezeStore + Sync),
         sink: &(impl crate::freeze::AlertSink + Sync),
-        multiplier: f64,
+        budgets: CostBudgetConfig,
         now: &str,
     ) -> Result<Option<crate::freeze::FreezeTransition>, QueueError> {
-        let Some(over) = self.budget_verdict(graph, now_ms, multiplier) else {
+        let Some(over) = self.budget_verdict(graph, now_ms, budgets) else {
             return Ok(None);
         };
         let trigger =
@@ -440,14 +499,13 @@ impl skyzen::middleware::Middleware for MeterGuard {
         } else {
             meter
         };
-        let multiplier = match &env {
-            Some(env) => super::object::cost_budget_multiplier(env)?,
-            None => DEFAULT_COST_BUDGET_MULTIPLIER,
+        let budgets = match &env {
+            Some(env) => super::object::cost_budget_config(env)?,
+            None => CostBudgetConfig::default(),
         };
         let response = next.run(request).await;
         if let Some(env) = env {
-            super::object::settle_meter(&self.graph, &db, &meter, &env, &residency, multiplier)
-                .await;
+            super::object::settle_meter(&self.graph, &db, &meter, &env, &residency, budgets).await;
         }
         response
     }
@@ -475,14 +533,14 @@ pub async fn trip_and_persist(
     meter: &Meter,
     graph: LoadedGraph<'_>,
     sink: &(impl crate::freeze::AlertSink + Sync),
-    multiplier: f64,
+    budgets: CostBudgetConfig,
     now_ms: i64,
     at: &str,
 ) -> Result<Option<crate::freeze::FreezeTransition>, QueueError> {
     aux.settle(graph, now_ms);
     let store = super::graph::GraphFreezeStore::new(graph, at.to_owned(), now_ms);
     let transition = meter
-        .settle_and_trip(graph, now_ms, &store, sink, multiplier, at)
+        .settle_and_trip(graph, now_ms, &store, sink, budgets, at)
         .await?;
     if let Err(error) = super::routes::persist_freeze(metered_db, &store, None, now_ms).await {
         tracing::error!(%error, "persist cost-trip freeze failed");
@@ -692,7 +750,10 @@ mod tests {
                 .await
                 .expect("append");
         }
-        let multiplier = 1.0e-9;
+        let budgets = super::CostBudgetConfig {
+            multiplier: 1.0e-9,
+            ..super::CostBudgetConfig::default()
+        };
         let freeze_store = GraphFreezeStore::new(cell, "2026-09-27T01:00:00Z".to_owned(), NOW_MS);
         let transition = meter
             .settle_and_trip(
@@ -700,7 +761,7 @@ mod tests {
                 NOW_MS,
                 &freeze_store,
                 &sink,
-                multiplier,
+                budgets,
                 "2026-09-27T01:00:00Z",
             )
             .await
@@ -737,7 +798,7 @@ mod tests {
                 NOW_MS,
                 &GraphFreezeStore::new(cell, "2026-09-27T01:00:00Z".to_owned(), NOW_MS),
                 &sink,
-                multiplier,
+                budgets,
                 "2026-09-27T01:05:00Z",
             )
             .await
@@ -760,7 +821,7 @@ mod tests {
                 NOW_MS,
                 &GraphFreezeStore::new(cell, "2026-09-27T01:00:00Z".to_owned(), NOW_MS),
                 &sink,
-                1.0,
+                super::CostBudgetConfig::default(),
                 "2026-09-27T01:00:00Z",
             )
             .await
@@ -771,6 +832,50 @@ mod tests {
             cell.with(|graph| graph.meter.day.clone()),
             super::super::graph::utc_day(NOW_MS)
         );
+    }
+
+    /// stow#1045: changing the runtime DO row allowances takes effect on
+    /// the very next settle/claim with no code change and no ceiling.
+    #[tokio::test]
+    async fn changing_runtime_do_allowances_changes_breaker_verdict() {
+        let owner = cell();
+        let (db, meter) = metered(&owner).await;
+        let cell = owner.loaded().expect("installed");
+        for _ in 0..5 {
+            store::append_events(&db, None, &[mutate()], NOW_MS)
+                .await
+                .expect("append");
+        }
+        // Lowering STOW_CF_DO_ROWS_WRITTEN_MONTHLY to 100 rows/mo puts the
+        // daily budget at 100 * 0.8 / 30 ≈ 2.67 rows, tripping on 5 writes
+        // while STOW_CF_DO_ROWS_READ_MONTHLY stays huge (no ceiling).
+        let tightened = super::CostBudgetConfig::from_lookup(|name| match name {
+            super::STOW_CF_DO_ROWS_READ_MONTHLY_ENV => Some("1e18".to_owned()),
+            super::STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV => Some("100".to_owned()),
+            _ => None,
+        })
+        .expect("custom allowances");
+        let over = meter
+            .budget_verdict(cell, NOW_MS, tightened)
+            .expect("tightened write allowance trips");
+        assert_eq!(over.len(), 1);
+        assert_eq!(
+            over[0].metric,
+            stow_types::api::CostMetric::DurableObjectRowsWritten
+        );
+        assert!((over[0].budget - daily_budget(100.0, 1.0)).abs() < f64::EPSILON);
+
+        // Raising STOW_CF_DO_ROWS_WRITTEN_MONTHLY keeps the next settle under budget.
+        store::append_events(&db, None, &[mutate()], NOW_MS)
+            .await
+            .expect("append");
+        let relaxed = super::CostBudgetConfig::from_lookup(|name| match name {
+            super::STOW_CF_DO_ROWS_READ_MONTHLY_ENV
+            | super::STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV => Some("1e18".to_owned()),
+            _ => None,
+        })
+        .expect("relaxed allowances");
+        assert!(meter.budget_verdict(cell, NOW_MS, relaxed).is_none());
     }
 
     #[tokio::test]

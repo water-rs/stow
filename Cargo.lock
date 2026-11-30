@@ -9614,6 +9614,7 @@ dependencies = [
  "askama 0.14.0",
  "async-tungstenite 0.34.1",
  "axum",
+ "base64 0.23.1",
  "blake3",
  "bytes",
  "clap",
@@ -9632,7 +9633,9 @@ dependencies = [
  "keyring-core",
  "linux-keyutils-keyring-store",
  "oci-client 0.16.1",
+ "rcgen",
  "rustls",
+ "rustls-pki-types",
  "semver",
  "serde",
  "serde_html_form",
@@ -9792,9 +9795,12 @@ dependencies = [
  "http",
  "js-sys",
  "orx-split-vec",
+ "p256 0.13.2",
+ "p384",
  "pem 4.0.0",
  "pkcs1",
  "pkcs8 0.10.2",
+ "rcgen",
  "rmp-serde",
  "semver",
  "serde",
@@ -9818,6 +9824,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "x509-cert",
 ]
 
 [[package]]

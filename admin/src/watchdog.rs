@@ -159,8 +159,8 @@ struct Signal {
 }
 
 // Monthly included allowances, per Cloudflare's published pricing
-// (verified against the docs 2026-09-28;  carries the
-// same table for the in-edge daily budgets):
+// (defaults in `stow_types::do_budgets`, overridden at run time via
+// `STOW_CF_*_MONTHLY` and `STOW_CF_BILLING_ANCHOR_DAY`, stow#1045):
 // - Workers Paid — 10M requests/mo, 30M CPU ms/mo. Per the Workers
 //   pricing footnote, subrequests are not billed, so `subrequests` is
 //   collected as diagnostic context only.
@@ -169,12 +169,13 @@ struct Signal {
 //   25G rows read/mo, 50M rows written/mo (SQLite storage billing).
 //   `activeTime` and `cpuTime` are collected as diagnostics.
 //   <https://developers.cloudflare.com/durable-objects/platform/pricing/>
-use stow_types::do_budgets::{ALLOWANCE_FRACTION, DO_REQUEST_ALLOWANCE_FRACTION};
-pub use stow_types::do_budgets::{DO_ROWS_READ_MONTHLY, DO_ROWS_WRITTEN_MONTHLY};
-pub const DO_REQUESTS_MONTHLY: f64 = 1e6;
-pub const DO_DURATION_GB_S_MONTHLY: f64 = 400e3;
-pub const WORKER_REQUESTS_MONTHLY: f64 = 10e6;
-pub const WORKER_CPU_MS_MONTHLY: f64 = 30e6;
+use stow_types::do_budgets::{
+    ALLOWANCE_FRACTION, BillingAnchor, CloudflareAllowances, DO_REQUEST_ALLOWANCE_FRACTION,
+};
+pub use stow_types::do_budgets::{
+    DO_DURATION_GB_S_MONTHLY, DO_REQUESTS_MONTHLY, DO_ROWS_READ_MONTHLY, DO_ROWS_WRITTEN_MONTHLY,
+    WORKER_CPU_MS_MONTHLY, WORKER_REQUESTS_MONTHLY,
+};
 
 /// One hour — the window of the health signals and of the hourly-pace
 /// usage alerts; point checks and the 15-minute health window are the
@@ -396,6 +397,15 @@ const SIGNALS: &[Signal] = &[
         min_sample: 1,
         threshold: 0.0,
         unit: "bytes",
+        effect: Effect::Alert,
+    },
+    Signal {
+        id: "edge.reconcile_drift",
+        label: "scheduler in-flight reconciliation and published-index drift",
+        window: Window::Now,
+        min_sample: 1,
+        threshold: 1.0,
+        unit: "findings",
         effect: Effect::Alert,
     },
     // The two liveness signals: a pipeline that does nothing raises no
@@ -701,6 +711,9 @@ impl Watcher<'_> {
         hourly: &HourlyAlertLevels,
         liveness: &LivenessLevels,
         history: &HistoryLevels,
+        allowances: &CloudflareAllowances,
+        billing_anchor: BillingAnchor,
+        dry_run: bool,
     ) -> (Vec<Reading>, Vec<CollectFailure>) {
         let mut readings = Vec::new();
         let mut failures = Vec::new();
@@ -718,10 +731,28 @@ impl Watcher<'_> {
                 }
             };
         }
-        gather!("cloudflare-usage", self.cf_readings(hourly));
+        gather!(
+            "cloudflare-usage",
+            self.cf_readings(hourly, allowances, billing_anchor)
+        );
         gather!("overloaded-events", self.overloaded_reading());
         gather!("pipeline", self.pipeline_readings());
-        gather!("queue", self.queue_readings(liveness));
+        let admin_status = match self.queue_readings(liveness).await {
+            Ok((group, status)) => {
+                readings.extend(group);
+                Some(status)
+            }
+            Err(error) => {
+                failures.push(CollectFailure {
+                    scope: "queue",
+                    error,
+                });
+                None
+            }
+        };
+        if let Some(status) = &admin_status {
+            gather!("reconcile", self.reconcile_reading(status, dry_run));
+        }
         gather!("preheat", self.preheat_reading(liveness));
         gather!("workflow-history", self.history_readings(history));
         gather!("dispatch-freeze", self.freeze_reading());
@@ -740,9 +771,14 @@ impl Watcher<'_> {
 
     /// Every Cloudflare reading: the month-to-date billed-usage trips,
     /// the last hour's pace alerts and the DO/Worker health alerts. One
-    /// GraphQL POST covers the hour and health windows; the month is
+    /// GraphQL POST covers the hour and health windows; the billing cycle is
     /// summed from day-bounded POSTs ([`Self::month_to_date`]).
-    async fn cf_readings(&self, hourly: &HourlyAlertLevels) -> Result<Vec<Reading>, String> {
+    async fn cf_readings(
+        &self,
+        hourly: &HourlyAlertLevels,
+        allowances: &CloudflareAllowances,
+        billing_anchor: BillingAnchor,
+    ) -> Result<Vec<Reading>, String> {
         let since_hour = self
             .now
             .checked_sub(time::Duration::seconds(
@@ -761,10 +797,10 @@ impl Watcher<'_> {
                 &format_time(since_quarter),
                 &format_time(self.now),
             ),
-            self.month_to_date(),
+            self.month_to_date(billing_anchor),
         )
         .await?;
-        Ok(recent.readings(&month, hourly, self.now))
+        recent.readings(&month, hourly, allowances, billing_anchor, self.now)
     }
 
     /// POST the hour/health query and decode it into a typed snapshot. A
@@ -787,14 +823,13 @@ impl Watcher<'_> {
         Ok(CfSnapshot::from(account))
     }
 
-    /// The billed dimensions summed from the start of the current UTC
-    /// month to now: one POST per UTC day, at most
-    /// [`MONTH_QUERY_CONCURRENCY`] in flight. Cloudflare publishes no
-    /// per-query time-range limit for these datasets, so no query asks
-    /// for more than a day; any failed day fails the whole read rather
-    /// than understating the month.
-    async fn month_to_date(&self) -> Result<MonthTotals, String> {
-        let windows = month_day_windows(self.now)?;
+    /// The billed dimensions summed from the configured billing-cycle anchor
+    /// to now: one POST per day, at most [`MONTH_QUERY_CONCURRENCY`] in flight.
+    /// Cloudflare publishes no per-query time-range limit for these datasets,
+    /// so no query asks for more than a day; any failed day fails the whole
+    /// read rather than understating the cycle.
+    async fn month_to_date(&self, billing_anchor: BillingAnchor) -> Result<MonthTotals, String> {
+        let windows = month_day_windows(self.now, billing_anchor)?;
         futures_util::stream::iter(windows.into_iter().map(|(since, until)| async move {
             let variables = MonthQueryVars {
                 account_tag: self.account.to_owned(),
@@ -1037,7 +1072,10 @@ impl Watcher<'_> {
     /// `GET /api/v1/admin/status` → oldest-pending age and the
     /// dispatch-stall check: pending work, free slots, and no in-flight
     /// row touched inside the window.
-    async fn queue_readings(&self, liveness: &LivenessLevels) -> Result<Vec<Reading>, String> {
+    async fn queue_readings(
+        &self,
+        liveness: &LivenessLevels,
+    ) -> Result<(Vec<Reading>, AdminStatus), String> {
         // The cap in force is the operator's to set, so a stall is
         // judged against it rather than against any fixed pool size.
         let (status, caps) = futures_util::join!(
@@ -1084,24 +1122,41 @@ impl Watcher<'_> {
             latest_build.as_ref().map(|(at, url)| (*at, url.as_str())),
             liveness.build_stall_hours,
         );
-        Ok(vec![
-            stalled_builds,
-            memory_reading(&status.memory),
-            Reading {
-                signal: signal("pipeline.oldest_pending"),
-                threshold: None,
-                sample: u64::from(status.oldest_pending_seconds.is_some()),
-                value: oldest_pending,
-                evidence: vec![format!("pending={pending}")],
-            },
-            Reading {
-                signal: signal("pipeline.dispatch_stall"),
-                threshold: None,
-                sample: u64::from(pending),
-                value: f64::from(u8::from(stalled)),
-                evidence: stall_evidence,
-            },
-        ])
+        Ok((
+            vec![
+                stalled_builds,
+                memory_reading(&status.memory),
+                Reading {
+                    signal: signal("pipeline.oldest_pending"),
+                    threshold: None,
+                    sample: u64::from(status.oldest_pending_seconds.is_some()),
+                    value: oldest_pending,
+                    evidence: vec![format!("pending={pending}")],
+                },
+                Reading {
+                    signal: signal("pipeline.dispatch_stall"),
+                    threshold: None,
+                    sample: u64::from(pending),
+                    value: f64::from(u8::from(stalled)),
+                    evidence: stall_evidence,
+                },
+            ],
+            status,
+        ))
+    }
+
+    // ----- scheduler reconciliation & published-index drift (stow#526) -----
+
+    async fn reconcile_reading(
+        &self,
+        status: &AdminStatus,
+        dry_run: bool,
+    ) -> Result<Vec<Reading>, String> {
+        let report =
+            crate::reconcile::run_watchdog_reconcile(self.edge, self.gh_token, status, dry_run)
+                .await
+                .map_err(|error| error.to_string())?;
+        Ok(vec![reconcile_drift_reading(&report)])
     }
 
     // ----- preheat freshness -----
@@ -1618,6 +1673,39 @@ fn memory_reading(memory: &stow_types::api::AdminMemory) -> Reading {
     }
 }
 
+/// `edge.reconcile_drift`: in-flight reconciliation errors, unapplied
+/// verification failures, and read-only published-index drift findings
+/// surfaced through the watchdog's existing `Effect::Alert` channel (stow#526).
+fn reconcile_drift_reading(report: &crate::reconcile::ReconcileReport) -> Reading {
+    const MAX_EVIDENCE_FINDINGS: usize = 20;
+    let mut evidence = vec![format!(
+        "in_flight_checked={} applied={} still_active={} slices_checked={} rows_sampled={}",
+        report.in_flight_checked,
+        report.applied.len(),
+        report.still_active,
+        report.slices_checked,
+        report.rows_sampled
+    )];
+    for finding in report.findings.iter().take(MAX_EVIDENCE_FINDINGS) {
+        evidence.push(finding.summary.clone());
+    }
+    if report.findings.len() > MAX_EVIDENCE_FINDINGS {
+        evidence.push(format!(
+            "+{} more drift finding(s)",
+            report.findings.len() - MAX_EVIDENCE_FINDINGS
+        ));
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let count = report.findings.len() as f64;
+    Reading {
+        signal: signal("edge.reconcile_drift"),
+        threshold: None,
+        sample: 1,
+        value: count,
+        evidence,
+    }
+}
+
 /// `pipeline.preheat_stale`: the age of the newest successful preheat
 /// run, `latest` being its `(finished, url)`. No successful run at all
 /// is an infinite age.
@@ -1744,29 +1832,21 @@ impl std::ops::Add for MonthTotals {
     }
 }
 
-/// The day-bounded `[since, until)` windows from the start of `now`'s
-/// UTC calendar month to `now` — the billing-month anchor: the code
-/// knows no account billing anchor, and Cloudflare's included
-/// allowances are stated per month, so the UTC calendar month is the
-/// month. The last window ends at `now`.
-fn month_day_windows(now: OffsetDateTime) -> Result<Vec<(OffsetDateTime, OffsetDateTime)>, String> {
-    let mut since = now
-        .replace_day(1)
-        .map_err(|error| error.to_string())?
-        .replace_time(time::Time::MIDNIGHT);
-    let mut windows = Vec::new();
-    while since < now {
-        let until = (since + time::Duration::days(1)).min(now);
-        windows.push((since, until));
-        since = until;
-    }
-    Ok(windows)
+/// The day-bounded `[since, until)` windows from the configured
+/// billing-cycle anchor to `now` (stow#1045). The last window ends at `now`.
+fn month_day_windows(
+    now: OffsetDateTime,
+    anchor: BillingAnchor,
+) -> Result<Vec<(OffsetDateTime, OffsetDateTime)>, String> {
+    anchor.day_windows(now).map_err(|error| error.to_string())
 }
 
-/// Hours in `now`'s UTC calendar month — the divisor of the hourly
+/// Hours in `now`'s billing cycle under `anchor` — the divisor of the hourly
 /// pace.
-fn hours_in_month(now: OffsetDateTime) -> f64 {
-    f64::from(time::util::days_in_month(now.month(), now.year())) * 24.0
+fn hours_in_month(now: OffsetDateTime, anchor: BillingAnchor) -> Result<f64, String> {
+    anchor
+        .hours_in_cycle(now)
+        .map_err(|error| error.to_string())
 }
 
 /// `now` minus `secs`, rendered the way SQL writes `datetime('now')` —
@@ -2035,20 +2115,27 @@ impl From<AccountGroups> for CfSnapshot {
     }
 }
 
-/// The month-to-date trip reading of one billed dimension.
+/// The month-to-date trip reading of one billed dimension against its
+/// runtime allowance (`allowance * fraction`, stow#1045).
 fn month_reading(id: &str, allowance: f64, total: f64) -> Reading {
     let signal = signal(id);
-    let line = signal.threshold;
+    let fraction = if id == "cf.do.requests" {
+        DO_REQUEST_ALLOWANCE_FRACTION
+    } else {
+        ALLOWANCE_FRACTION
+    };
+    let line = allowance * fraction;
     Reading {
         signal,
         sample: 1,
         value: total,
-        threshold: None,
+        threshold: Some(line),
         evidence: vec![format!(
-            "{:.1}% of the {:.0}% line this UTC month ({:.1}% of the allowance)",
+            "{:.1}% of the {:.0}% line this billing cycle ({:.1}% of the {:.3e} allowance)",
             total / line * 100.0,
-            line / allowance * 100.0,
-            total / allowance * 100.0
+            fraction * 100.0,
+            total / allowance * 100.0,
+            allowance,
         )],
     }
 }
@@ -2103,27 +2190,29 @@ impl CfSnapshot {
         &self,
         month: &MonthTotals,
         hourly: &HourlyAlertLevels,
+        allowances: &CloudflareAllowances,
+        billing_anchor: BillingAnchor,
         now: OffsetDateTime,
-    ) -> Vec<Reading> {
-        let hours = hours_in_month(now);
+    ) -> Result<Vec<Reading>, String> {
+        let hours = hours_in_month(now, billing_anchor)?;
         let dimensions = [
             (
                 "cf.do.rows_read",
-                DO_ROWS_READ_MONTHLY,
+                allowances.do_rows_read_monthly,
                 month.do_rows_read,
                 self.do_periodic.rows_read,
                 String::new(),
             ),
             (
                 "cf.do.rows_written",
-                DO_ROWS_WRITTEN_MONTHLY,
+                allowances.do_rows_written_monthly,
                 month.do_rows_written,
                 self.do_periodic.rows_written,
                 String::new(),
             ),
             (
                 "cf.do.duration_gb_s",
-                DO_DURATION_GB_S_MONTHLY,
+                allowances.do_duration_gb_s_monthly,
                 month.do_duration_gb_s,
                 self.do_periodic.duration,
                 format!(
@@ -2137,7 +2226,7 @@ impl CfSnapshot {
             ),
             (
                 "cf.do.requests",
-                DO_REQUESTS_MONTHLY,
+                allowances.do_requests_monthly,
                 month.do_requests,
                 self.do_invoke.requests,
                 format!(
@@ -2147,7 +2236,7 @@ impl CfSnapshot {
             ),
             (
                 "cf.worker.requests",
-                WORKER_REQUESTS_MONTHLY,
+                allowances.worker_requests_monthly,
                 month.worker_requests,
                 self.worker.requests,
                 format!(
@@ -2157,7 +2246,7 @@ impl CfSnapshot {
             ),
             (
                 "cf.worker.cpu_ms",
-                WORKER_CPU_MS_MONTHLY,
+                allowances.worker_cpu_ms_monthly,
                 month.worker_cpu_ms,
                 self.worker.cpu_time_us / 1000.0,
                 format!("errors={:.0}", self.worker.errors),
@@ -2171,7 +2260,7 @@ impl CfSnapshot {
             ));
         }
         usage.extend(self.health_readings());
-        usage
+        Ok(usage)
     }
 
     /// The DO/Worker health alerts over the last 15 minutes and hour.
@@ -3345,6 +3434,8 @@ async fn watch(edge: &Edge, dry_run: bool, output: Output) -> stow_types::error:
     let hourly_levels = HourlyAlertLevels::from_env()?;
     let liveness = LivenessLevels::from_env()?;
     let history = HistoryLevels::from_env()?;
+    let allowances = CloudflareAllowances::from_env()?;
+    let billing_anchor = BillingAnchor::from_env()?;
     let watcher = Watcher {
         edge,
         gh_token: &gh_token,
@@ -3356,7 +3447,16 @@ async fn watch(edge: &Edge, dry_run: bool, output: Output) -> stow_types::error:
         now: OffsetDateTime::now_utc(),
     };
 
-    let (readings, collect_failures) = watcher.collect(&hourly_levels, &liveness, &history).await;
+    let (readings, collect_failures) = watcher
+        .collect(
+            &hourly_levels,
+            &liveness,
+            &history,
+            &allowances,
+            billing_anchor,
+            dry_run,
+        )
+        .await;
     let decision = decide(&readings, &collect_failures);
     let mut outcome = ApplyOutcome::default();
     let now_text = format_time(watcher.now);
@@ -4148,7 +4248,15 @@ mod tests {
             do_duration_gb_s: 0.125 * 3600.0 * 24.0 * 30.0,
             ..MonthTotals::default()
         };
-        let readings = CfSnapshot::default().readings(&month, &levels(), october_29());
+        let readings = CfSnapshot::default()
+            .readings(
+                &month,
+                &levels(),
+                &CloudflareAllowances::default(),
+                BillingAnchor::default(),
+                october_29(),
+            )
+            .expect("readings");
         let tripped: Vec<_> = decide(&readings, &[])
             .tripped
             .iter()
@@ -4172,7 +4280,7 @@ mod tests {
     /// A snapshot whose last hour used `multiple` x the hourly pace of
     /// every DO and Worker dimension.
     fn hour_at(multiple: f64, now: OffsetDateTime) -> CfSnapshot {
-        let hours = hours_in_month(now);
+        let hours = hours_in_month(now, BillingAnchor::default()).expect("hours");
         let mut snapshot = CfSnapshot::default();
         snapshot.do_periodic.rows_read = DO_ROWS_READ_MONTHLY / hours * multiple;
         snapshot.do_periodic.rows_written = DO_ROWS_WRITTEN_MONTHLY / hours * multiple;
@@ -4199,7 +4307,15 @@ mod tests {
             worker_requests: WORKER_REQUESTS_MONTHLY * 0.08,
             worker_cpu_ms: WORKER_CPU_MS_MONTHLY * 0.08,
         };
-        let readings = hour_at(10.0, now).readings(&month, &levels(), now);
+        let readings = hour_at(10.0, now)
+            .readings(
+                &month,
+                &levels(),
+                &CloudflareAllowances::default(),
+                BillingAnchor::default(),
+                now,
+            )
+            .expect("readings");
         let decision = decide(&readings, &[]);
         assert_eq!(decision.tripped, [] as [usize; 0]);
         assert_eq!(decision.trip_scope, None);
@@ -4219,7 +4335,15 @@ mod tests {
         let now = october_29();
         let month = MonthTotals::default();
         let breaches = |multiple: f64, levels: &HourlyAlertLevels| {
-            let readings = hour_at(multiple, now).readings(&month, levels, now);
+            let readings = hour_at(multiple, now)
+                .readings(
+                    &month,
+                    levels,
+                    &CloudflareAllowances::default(),
+                    BillingAnchor::default(),
+                    now,
+                )
+                .expect("readings");
             let decision = decide(&readings, &[]);
             assert_eq!(decision.tripped, [] as [usize; 0]);
             decision
@@ -4231,7 +4355,7 @@ mod tests {
         assert_eq!(breaches(1.9, &levels()), []);
         let at_200 = breaches(2.5, &levels());
         assert_eq!(at_200.len(), 6);
-        let pace = DO_REQUESTS_MONTHLY / hours_in_month(now);
+        let pace = DO_REQUESTS_MONTHLY / hours_in_month(now, BillingAnchor::default()).unwrap();
         let requests = at_200
             .iter()
             .find(|(id, _)| *id == "cf.do.requests.hourly")
@@ -4255,7 +4379,7 @@ mod tests {
     #[test]
     fn month_windows_are_day_bounded_and_contiguous() {
         let now = october_29();
-        let windows = month_day_windows(now).unwrap();
+        let windows = month_day_windows(now, BillingAnchor::default()).unwrap();
         assert_eq!(windows.len(), 29);
         assert_eq!(
             windows[0].0,
@@ -4271,7 +4395,55 @@ mod tests {
         for (since, until) in &windows {
             assert!(*until - *since <= time::Duration::days(1));
         }
-        assert_eq!(hours_in_month(now), 31.0 * 24.0);
+        assert_eq!(
+            hours_in_month(now, BillingAnchor::default()).unwrap(),
+            31.0 * 24.0
+        );
+    }
+
+    /// stow#1045: changing runtime Cloudflare allowances and billing-cycle
+    /// anchor takes effect immediately on the next watchdog evaluation with
+    /// no code change and no ceiling.
+    #[test]
+    fn runtime_allowances_and_billing_anchor_govern_watchdog_verdict() {
+        let now = october_29();
+        let custom_allowances = CloudflareAllowances::from_lookup(|name| match name {
+            stow_types::do_budgets::STOW_CF_DO_REQUESTS_MONTHLY_ENV => Some("5000000".to_owned()),
+            stow_types::do_budgets::STOW_CF_WORKER_CPU_MS_MONTHLY_ENV => Some("1000".to_owned()),
+            _ => None,
+        })
+        .expect("custom allowances");
+        let anchor = BillingAnchor::parse(Some("20")).expect("anchor day 20");
+
+        // Billing window starts on Oct 20 00:00Z instead of Oct 1 00:00Z.
+        let windows = month_day_windows(now, anchor).expect("anchored windows");
+        assert_eq!(
+            windows[0].0,
+            time::Date::from_calendar_date(2026, time::Month::October, 20)
+                .unwrap()
+                .midnight()
+                .assume_utc()
+        );
+        assert_eq!(windows.len(), 10);
+
+        // 2M DO requests would trip the default 1M*0.9=900k line, but stays
+        // clear under the custom 5M allowance; meanwhile 850 ms Worker CPU
+        // trips the custom 1000*0.8=800 ms line.
+        let month = MonthTotals {
+            do_requests: 2_000_000.0,
+            worker_cpu_ms: 850.0,
+            ..MonthTotals::default()
+        };
+        let readings = CfSnapshot::default()
+            .readings(&month, &levels(), &custom_allowances, anchor, now)
+            .expect("readings");
+        let decision = decide(&readings, &[]);
+        let tripped: Vec<_> = decision
+            .tripped
+            .iter()
+            .map(|&i| readings[i].signal.id)
+            .collect();
+        assert_eq!(tripped, ["cf.worker.cpu_ms"]);
     }
 
     fn scope_of(ids: &[&str]) -> Option<MaintenanceScope> {
@@ -4385,7 +4557,15 @@ mod tests {
         let snapshot = CfSnapshot::from(account);
         // Read as the month so far: rows_read 40G is past the 20G line.
         let month = MonthTotals::from(&snapshot);
-        let readings = snapshot.readings(&month, &levels(), october_29());
+        let readings = snapshot
+            .readings(
+                &month,
+                &levels(),
+                &CloudflareAllowances::default(),
+                BillingAnchor::default(),
+                october_29(),
+            )
+            .expect("readings");
         let decision = decide(&readings, &[]);
         assert!(decision.incident);
         let tripped: Vec<_> = decision
@@ -5562,5 +5742,50 @@ mod tests {
         let run = page.workflow_runs.into_iter().next().unwrap();
         assert_eq!(run.display_title, r#"stow-admin ["queue"] (by a)"#);
         assert_eq!(run.conclusion.as_deref(), Some("failure"));
+    }
+
+    /// `edge.reconcile_drift` breaches as `Effect::Alert` (never tripping
+    /// maintenance or dispatch freeze) when drift findings exist, and stays
+    /// clear when findings are empty (stow#526).
+    #[test]
+    fn reconcile_drift_alerts_without_tripping() {
+        let clean = crate::reconcile::ReconcileReport {
+            in_flight_checked: 2,
+            applied: vec!["task-a".to_owned()],
+            still_active: 1,
+            slices_checked: 1,
+            rows_sampled: 10,
+            findings: Vec::new(),
+        };
+        let clean_readings = vec![reconcile_drift_reading(&clean)];
+        let clean_decision = decide(&clean_readings, &[]);
+        assert!(!clean_decision.incident);
+        assert_eq!(clean_decision.alerting, [] as [usize; 0]);
+        assert_eq!(clean_decision.tripped, [] as [usize; 0]);
+
+        let drifted = crate::reconcile::ReconcileReport {
+            in_flight_checked: 1,
+            applied: Vec::new(),
+            still_active: 0,
+            slices_checked: 1,
+            rows_sampled: 10,
+            findings: vec![crate::reconcile::DriftFinding {
+                kind: crate::reconcile::DriftKind::RecordsVerificationFailed,
+                summary: "task-b (gen 3) run 99 records verification failed".to_owned(),
+            }],
+        };
+        let drift_readings = vec![reconcile_drift_reading(&drifted)];
+        let drift_decision = decide(&drift_readings, &[]);
+        assert!(drift_decision.incident);
+        assert_eq!(drift_decision.tripped, [] as [usize; 0]);
+        assert_eq!(drift_decision.trip_scope, None);
+        assert_eq!(drift_decision.alerting, vec![0]);
+        assert_eq!(drift_readings[0].signal.id, "edge.reconcile_drift");
+        assert!(
+            drift_readings[0]
+                .evidence
+                .iter()
+                .any(|line| line.contains("records verification failed"))
+        );
     }
 }

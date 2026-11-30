@@ -815,6 +815,7 @@ async fn build_completed<S: SeedStore>(
                     success: true,
                     cancelled: false,
                     error: None,
+                    generation: None,
                 },
                 finished_at(now, n - completed_first),
             );
