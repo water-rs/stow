@@ -1082,7 +1082,7 @@ ships. The flow:
    its environment empty or `release`.
 4. **Everything else runs from the tag `v<version>`.** Its push triggers
    `release.yml` (cargo-dist), which builds `stow-cli` for
-   `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+   `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
    `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, and
    `aarch64-pc-windows-msvc`, then creates the
    GitHub Release and attaches the archives, the shell and PowerShell

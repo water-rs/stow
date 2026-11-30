@@ -452,7 +452,9 @@ mod linux {
             return None;
         }
         // SAFETY: `statfs` succeeded and initialized the struct.
-        Some(unsafe { stat.assume_init() }.f_type)
+        // `f_type` is `c_long` on glibc and `c_ulong` on musl.
+        #[allow(clippy::cast_possible_wrap, clippy::unnecessary_cast)]
+        Some(unsafe { stat.assume_init() }.f_type as libc::c_long)
     }
 
     fn lazy_unmount(mountpoint: &Path) -> io::Result<()> {
@@ -2025,8 +2027,11 @@ mod linux {
                     return Err(Errno::EINVAL);
                 };
                 // SAFETY: both paths are NUL-terminated and `AT_FDCWD` is valid.
+                // Invoke `SYS_renameat2` directly because musl does not export a
+                // `renameat2` C wrapper.
                 let rc = unsafe {
-                    libc::renameat2(
+                    libc::syscall(
+                        libc::SYS_renameat2,
                         libc::AT_FDCWD,
                         c_old.as_ptr(),
                         libc::AT_FDCWD,

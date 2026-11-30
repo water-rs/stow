@@ -154,12 +154,37 @@ pub fn host_glibc() -> Option<GlibcVersion> {
     text.parse().ok()
 }
 
-/// `None`: on musl and every non-Linux host the `min_glibc` field is not
-/// applicable and every row is servable.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+/// The glibc release this Linux host runs, probed via `getconf
+/// GNU_LIBC_VERSION`. A static musl `stow` binary does not link glibc
+/// itself yet still runs on glibc hosts where `rustc` loads
+/// glibc-linked proc-macros and build scripts (stow#948). On a pure
+/// musl host (e.g. Alpine) `getconf GNU_LIBC_VERSION` fails or omits
+/// the `glibc ` prefix, returning `None`.
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+#[must_use]
+pub fn host_glibc() -> Option<GlibcVersion> {
+    let output = std::process::Command::new("getconf")
+        .arg("GNU_LIBC_VERSION")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    parse_getconf_glibc_version(stdout)
+}
+
+/// `None`: on non-Linux hosts the `min_glibc` field is not applicable and
+/// every row is servable.
+#[cfg(not(target_os = "linux"))]
 #[must_use]
 pub const fn host_glibc() -> Option<GlibcVersion> {
     None
+}
+
+#[cfg(any(test, all(target_os = "linux", not(target_env = "gnu"))))]
+fn parse_getconf_glibc_version(stdout: &str) -> Option<GlibcVersion> {
+    stdout.trim().strip_prefix("glibc ")?.trim().parse().ok()
 }
 
 /// Analyze the workspace's dependency graph against the verified index
@@ -3084,5 +3109,37 @@ mod tests {
                 .any(|artifact| artifact.c_metadata.as_str() == "aaaaaaaaaaaaaaaa"),
             "the own-context root row is prefetched"
         );
+    }
+
+    #[test]
+    fn parse_getconf_glibc_version_reads_glibc_and_rejects_musl() {
+        use super::parse_getconf_glibc_version;
+
+        assert_eq!(
+            parse_getconf_glibc_version("glibc 2.28\n"),
+            Some(GlibcVersion {
+                major: 2,
+                minor: 28,
+                patch: 0,
+            })
+        );
+        assert_eq!(
+            parse_getconf_glibc_version("glibc 2.39\n"),
+            Some(GlibcVersion {
+                major: 2,
+                minor: 39,
+                patch: 0,
+            })
+        );
+        assert_eq!(
+            parse_getconf_glibc_version("glibc 2.2.5\n"),
+            Some(GlibcVersion {
+                major: 2,
+                minor: 2,
+                patch: 5,
+            })
+        );
+        assert_eq!(parse_getconf_glibc_version("musl 1.2.5\n"), None);
+        assert_eq!(parse_getconf_glibc_version(""), None);
     }
 }

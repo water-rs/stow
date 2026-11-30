@@ -2159,6 +2159,9 @@ pub(crate) struct WrapperEnvCache {
     parsed_dep_compile_keys: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Arc<[DependencyCompileKeyIdentity]>>,
     >,
+    /// The host's glibc release, probed once per session (on static musl
+    /// Linux this avoids spawning `getconf` on every rustc invocation).
+    host_glibc: tokio::sync::OnceCell<Option<stow_types::glibc::GlibcVersion>>,
 }
 
 /// The slice memoization key and cell shape: `(target, rustc)` to a
@@ -2259,7 +2262,15 @@ impl WrapperEnvCache {
             circuit: circuit::BuildCircuit::new(),
             git_commits: std::sync::Mutex::new(std::collections::HashMap::new()),
             parsed_dep_compile_keys: std::sync::Mutex::new(std::collections::HashMap::new()),
+            host_glibc: tokio::sync::OnceCell::new(),
         }
+    }
+
+    async fn host_glibc(&self) -> Option<stow_types::glibc::GlibcVersion> {
+        *self
+            .host_glibc
+            .get_or_init(|| async { smol::unblock(resolve::host_glibc).await })
+            .await
     }
 
     /// Parse `dependency_compile_keys_json` at most once per `compile_key`
@@ -2615,7 +2626,7 @@ async fn prepare_unit_environment<'a>(
         cache_key,
         request_c_metadata,
         semantic_request: tokio::sync::OnceCell::new(),
-        host_glibc: resolve::host_glibc(),
+        host_glibc: env_cache.host_glibc().await,
     }))
 }
 

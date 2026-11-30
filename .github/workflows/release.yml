@@ -127,6 +127,11 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       BUILD_MANIFEST_NAME: target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
+      # Ubuntu's `musl-tools` installs `musl-gcc` on both x86_64 and arm64,
+      # while cc-rs 1.4 only falls back from `<arch>-linux-musl-gcc` to
+      # `musl-gcc` on x86_64; point both Linux musl legs at `musl-gcc`.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
     steps:
       - name: enable windows longpaths
         run: |
@@ -159,6 +164,28 @@ jobs:
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
+      - name: Verify static Linux binaries
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TARGETS: ${{ join(matrix.targets, ' ') }}
+        run: |
+          set -euo pipefail
+          for target in $TARGETS; do
+            for bin in stow stow-cli cargo-stow; do
+              path="target/${target}/dist/${bin}"
+              if readelf -l "$path" | grep -q 'INTERP'; then
+                echo "::error::${path} has a dynamic interpreter (expected static musl)" >&2
+                readelf -l "$path" >&2
+                exit 1
+              fi
+              if readelf -d "$path" | grep -q '(NEEDED)'; then
+                echo "::error::${path} has dynamic library dependencies (expected static musl)" >&2
+                readelf -d "$path" >&2
+                exit 1
+              fi
+            done
+          done
       - id: cargo-dist
         name: Post-build
         # We force bash here just because github makes it really hard to get values up

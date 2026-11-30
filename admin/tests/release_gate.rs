@@ -779,3 +779,141 @@ fn measure_acceleration_workflow_is_manual_only_and_bounded() {
         Some("3")
     );
 }
+
+#[test]
+fn linux_toolchain_publish_builds_static_musl() {
+    let toolchain = load_yaml(".github/workflows/toolchain-publish.yml");
+    let include = at(&toolchain, "jobs.toolchain.strategy.matrix.include")
+        .and_then(Value::as_sequence)
+        .expect("toolchain matrix include");
+    let linux = include
+        .iter()
+        .find(|entry| field(entry, "key").map(scalar).as_deref() == Some("linux-x64"))
+        .expect("linux-x64 matrix leg");
+    assert_eq!(
+        field(linux, "os").map(scalar).as_deref(),
+        Some("ubuntu-latest"),
+        "linux toolchain build must not pin an older Ubuntu image for glibc"
+    );
+    assert_eq!(
+        field(linux, "target").map(scalar).as_deref(),
+        Some("x86_64-unknown-linux-musl")
+    );
+    let linux_arm = include
+        .iter()
+        .find(|entry| field(entry, "key").map(scalar).as_deref() == Some("linux-arm64"))
+        .expect("linux-arm64 matrix leg");
+    assert_eq!(
+        field(linux_arm, "target").map(scalar).as_deref(),
+        Some("aarch64-unknown-linux-musl")
+    );
+
+    let steps = steps_of(&toolchain, "jobs.toolchain.steps");
+    let rust_step = steps
+        .iter()
+        .find(|step| {
+            field(step, "uses")
+                .map(scalar)
+                .is_some_and(|u| u.starts_with("dtolnay/rust-toolchain@"))
+        })
+        .expect("rust-toolchain step");
+    assert_eq!(
+        at(rust_step, "with.targets").map(scalar).as_deref(),
+        Some("${{ matrix.target }}")
+    );
+    assert!(
+        steps
+            .iter()
+            .filter_map(|step| field(step, "run").map(scalar))
+            .any(|run| run.contains("musl-tools")),
+        "toolchain-publish.yml must install musl-tools on Linux"
+    );
+    let build_run = steps
+        .iter()
+        .find(|step| {
+            field(step, "name")
+                .map(scalar)
+                .is_some_and(|name| name.starts_with("Build "))
+        })
+        .and_then(|step| field(step, "run").map(scalar))
+        .expect("build step");
+    assert!(build_run.contains("+crt-static"), "{build_run}");
+    assert!(build_run.contains("link-self-contained=yes"), "{build_run}");
+    assert!(
+        build_run.contains("CC_x86_64_unknown_linux_musl=musl-gcc"),
+        "{build_run}"
+    );
+    assert!(
+        build_run.contains("CC_aarch64_unknown_linux_musl=musl-gcc"),
+        "{build_run}"
+    );
+
+    let publish_run = steps
+        .iter()
+        .find(|step| {
+            field(step, "name").map(scalar).as_deref() == Some("Publish the toolchain artifact")
+        })
+        .and_then(|step| field(step, "run").map(scalar))
+        .expect("publish step");
+    assert!(
+        publish_run.contains("target/${TARGET}/release"),
+        "{publish_run}"
+    );
+    assert!(publish_run.contains("readelf -l"), "{publish_run}");
+    assert!(publish_run.contains("readelf -d"), "{publish_run}");
+}
+
+#[test]
+fn distributed_cli_builds_static_musl() {
+    let dist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist-workspace.toml");
+    let dist_text = std::fs::read_to_string(&dist_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", dist_path.display()));
+    let dist: toml::Value = toml::from_str(&dist_text).expect("parse dist-workspace.toml");
+    let targets: BTreeSet<String> = dist
+        .get("dist")
+        .and_then(|table| table.get("targets"))
+        .and_then(toml::Value::as_array)
+        .expect("dist.targets array")
+        .iter()
+        .map(|item| item.as_str().expect("target string").to_owned())
+        .collect();
+    assert!(targets.contains("x86_64-unknown-linux-musl"), "{targets:?}");
+    assert!(
+        targets.contains("aarch64-unknown-linux-musl"),
+        "{targets:?}"
+    );
+    assert!(
+        targets
+            .iter()
+            .all(|target| !target.ends_with("-unknown-linux-gnu")),
+        "distributed CLI must not ship glibc-linked Linux targets: {targets:?}"
+    );
+
+    let release = load_yaml(".github/workflows/release.yml");
+    let local_env = at(&release, "jobs.build-local-artifacts.env")
+        .and_then(Value::as_mapping)
+        .expect("build-local-artifacts env");
+    assert_eq!(
+        local_env
+            .get("CC_x86_64_unknown_linux_musl")
+            .map(scalar)
+            .as_deref(),
+        Some("musl-gcc")
+    );
+    assert_eq!(
+        local_env
+            .get("CC_aarch64_unknown_linux_musl")
+            .map(scalar)
+            .as_deref(),
+        Some("musl-gcc")
+    );
+    let verify_run = steps_of(&release, "jobs.build-local-artifacts.steps")
+        .iter()
+        .find(|step| {
+            field(step, "name").map(scalar).as_deref() == Some("Verify static Linux binaries")
+        })
+        .and_then(|step| field(step, "run").map(scalar))
+        .expect("Verify static Linux binaries step");
+    assert!(verify_run.contains("readelf -l"), "{verify_run}");
+    assert!(verify_run.contains("readelf -d"), "{verify_run}");
+}

@@ -24,21 +24,36 @@ if [ "$version" = latest ]; then
   # The newest installable release: release-plz pushes the tag before
   # cargo-dist has attached the archives, so a release without assets
   # is still in flight and is skipped.
-  tag="$(gh api 'repos/water-rs/stow/releases?per_page=100' \
-    --jq '[.[] | select(.draft == false and .prerelease == false) | select(any(.assets[]; .name | startswith("stow-cli-"))) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty')"
-  if [ -z "$tag" ]; then
+  release_json="$(gh api 'repos/water-rs/stow/releases?per_page=100' \
+    --jq '[.[] | select(.draft == false and .prerelease == false) | select(any(.assets[]; .name | startswith("stow-cli-"))) | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty')"
+  if [ -z "$release_json" ]; then
     echo "::error::no installable v<version> release found on water-rs/stow" >&2
     exit 1
   fi
+  tag="$(jq -r '.tag_name' <<<"$release_json")"
+  assets="$(jq -r '.assets[].name' <<<"$release_json")"
 else
   version="${version#v}"
   tag="v${version}"
+  assets="$(gh release view "$tag" --repo water-rs/stow --json assets --jq '.assets[].name')"
 fi
 version="${tag#v}"
 
 case "${RUNNER_OS}-${RUNNER_ARCH}" in
-  Linux-X64) target=x86_64-unknown-linux-gnu ;;
-  Linux-ARM64) target=aarch64-unknown-linux-gnu ;;
+  Linux-X64)
+    if grep -Fxq "stow-cli-x86_64-unknown-linux-musl.tar.xz" <<<"$assets"; then
+      target=x86_64-unknown-linux-musl
+    else
+      target=x86_64-unknown-linux-gnu
+    fi
+    ;;
+  Linux-ARM64)
+    if grep -Fxq "stow-cli-aarch64-unknown-linux-musl.tar.xz" <<<"$assets"; then
+      target=aarch64-unknown-linux-musl
+    else
+      target=aarch64-unknown-linux-gnu
+    fi
+    ;;
   macOS-ARM64) target=aarch64-apple-darwin ;;
   *)
     echo "::error::no stow-cli release target for ${RUNNER_OS}-${RUNNER_ARCH}" >&2
