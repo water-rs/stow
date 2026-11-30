@@ -57,10 +57,7 @@ record's lifetime.
   "features_json": "[\"preserve_order\"]",
   "rustc_version": "1.98.1",
   "status": "accepted",
-  "targets": [],
-  "error": null,
-  "github_run_id": null,
-  "github_run_url": null
+  "targets": []
 }
 ```
 
@@ -128,7 +125,6 @@ target is `cached`.
     { "target": "aarch64-pc-windows-msvc", "state": "queued", "task_id": "serde_json-1.0.149-4f0a…-aarch64_pc_windows_msvc-1.98.1-d8f0a53…", "human_lane_position": 6 },
     { "target": "wasm32-unknown-unknown", "state": "queued", "task_id": "serde_json-1.0.149-4f0a…-wasm32_unknown_unknown-1.98.1-d2b9c6d…", "human_lane_position": 7 }
   ],
-  "error": null,
   "github_run_id": "123456789",
   "github_run_url": "https://github.com/water-rs/stow/actions/runs/123456789"
 }
@@ -250,9 +246,9 @@ ignoring query strings, and a zone WAF allowlist restricting paths to
 }
 ```
 
-## `GET /requests/{task_id}`
+## `GET /requests/{request_id}`
 
-The same state as `GET /api/v1/requests/{task_id}`, rendered for a
+The same state as `GET /api/v1/requests/{request_id}`, rendered for a
 person: the request form's result table links here. The page is a
 Cloudflare Pages shell (`_redirects` rewrites `/requests/*` to
 `request.html`) whose script reads the JSON route and polls it every 20
@@ -262,31 +258,40 @@ scheduler does not know the id.
 ## `GET /api/v1/stats`
 
 Response `200`: `UsageStats` — the anonymous usage aggregates the
-`/stats` page renders. Hit counts are scaled back up from the 1/10
-sample; `daily_active_installs_7d` is `null` below an average of 20
-distinct daily-salted install hashes per day.
+`/stats` page renders. `builds_24h`, `hits_24h`, `misses_24h`, and
+`cpu_hours_saved_30d` come from daily CLI build reports; `daily_active_installs_7d`
+is `null` below the minimum publication threshold of distinct daily-salted
+install hashes per day.
 
 | Field | Type | Notes |
 |---|---|---|
-| `daily_active_installs_7d` | `u64?` | Average distinct installs served per day over 7 days (sampled lower bound) |
-| `hits_24h` | `u64` | Cache hits served in 24 hours (sample-scaled) |
-| `misses_24h` | `u64` | Cache misses in 24 hours (unsampled) |
-| `hit_rate_24h` | `f64` | `hits_24h / (hits_24h + misses_24h)` |
-| `cpu_hours_saved_30d` | `f64` | Recorded compile time of served artifacts, sample-scaled, in hours |
-| `top_crates_30d` | `UsageStatEntry[]` | 10 most-served crates, `{name, hits}` |
-| `targets_30d` | `UsageStatEntry[]` | Hits per compilation target |
-| `cli_versions_30d` | `UsageStatEntry[]` | Hits per `stow-cli` version |
+| `daily_active_installs_7d` | `u64?` | Average distinct installs served a hit per day over 7 days (sampled lower bound) |
+| `builds_24h` | `u64` | Builds reported by CLIs in the last 24 hours |
+| `hits_24h` | `u64` | Artifacts served from cache in the last 24 hours |
+| `misses_24h` | `u64` | Artifacts compiled locally in the last 24 hours |
+| `hit_rate_24h` | `f64` | `hits_24h / (hits_24h + misses_24h)`; `0.0` when nothing was served |
+| `cpu_hours_saved_30d` | `f64` | Recorded compile time of served artifacts over 30 days, in hours |
+| `top_digests_30d` | `UsageStatEntry[]` | Most-served bundle digests over 30 days (edge-observed) |
+| `rustc_versions_30d` | `UsageStatEntry[]` | Edge-observed hits per rustc version over 30 days |
+| `cli_versions_30d` | `UsageStatEntry[]` | Reported activity per `stow-cli` version over 30 days |
+| `operating_systems_30d` | `UsageStatEntry[]` | Reported activity per operating system over 30 days |
+| `countries_30d` | `UsageStatEntry[]` | Reported activity per Cloudflare country code over 30 days |
+| `environments_30d` | `UsageStatEntry[]` | Reported activity split between CI and local builds over 30 days |
 
 ```json
 {
   "daily_active_installs_7d": 1320,
+  "builds_24h": 4200,
   "hits_24h": 48110,
   "misses_24h": 5210,
   "hit_rate_24h": 0.902,
   "cpu_hours_saved_30d": 118.4,
-  "top_crates_30d": [{ "name": "serde", "hits": 12940 }],
-  "targets_30d": [{ "name": "x86_64-unknown-linux-gnu", "hits": 30210 }],
-  "cli_versions_30d": [{ "name": "0.1.0", "hits": 45100 }]
+  "top_digests_30d": [{ "name": "sha256:...", "hits": 12940 }],
+  "rustc_versions_30d": [{ "name": "1.100.0", "hits": 30210 }],
+  "cli_versions_30d": [{ "name": "0.21.17", "hits": 45100 }],
+  "operating_systems_30d": [{ "name": "linux", "hits": 31000 }],
+  "countries_30d": [{ "name": "US", "hits": 19500 }],
+  "environments_30d": [{ "name": "ci", "hits": 29000 }]
 }
 ```
 

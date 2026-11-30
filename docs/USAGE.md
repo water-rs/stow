@@ -1,8 +1,8 @@
 # Stow CLI usage
 
 The user-facing binary is `stow`. It ships three personalities in one
-executable: a `cargo` driver (`stow check|build|test|predict`), a
-maintenance/setup CLI (`stow setup|update|status|stats|index|gc|clean|check-artifact|fetch-artifact`),
+executable: a `cargo` driver (`stow check|build|test|run|clippy|doc|bench|nextest|predict`), a
+maintenance/setup CLI (`stow setup|update|status|stats|daemon|index|gc|clean|check-artifact|fetch-artifact`),
 and a hidden `rustc`/`cc` wrapper invoked by Cargo through `RUSTC_WRAPPER`.
 
 ## Configuration
@@ -23,12 +23,15 @@ nightly toolchain, unreachable edge), it transparently falls back to
 vanilla Cargo — the command never fails just because the cache
 was unavailable.
 
-`--no-stow-resolver` skips the lockfile takeover: by default stow
-synthesizes a cache-optimized `Cargo.lock` locally — every package pins
-a version the index covers — and validates it with a `cargo metadata
---locked` dry run, so a synthesis that violates the workspace's semver or
-feature requirements is discarded and cargo's own resolver runs instead.
-Pass the flag to skip the takeover entirely.
+`--no-stow-resolver` skips the lockfile takeover: by default, when a workspace
+has no `Cargo.lock` or its existing `Cargo.lock` leaves dependency units
+uncovered, stow attempts to synthesize a cache-optimized `Cargo.lock` locally
+without downgrading any direct or transitive crate below its locked version on
+the same semver breaking line, validates it with a `cargo metadata --locked`
+dry run, and adopts it only when it strictly reduces uncovered units compared
+to the workspace's own `Cargo.lock` (a workspace whose `Cargo.lock` is already
+fully covered skips synthesis outright). Pass the flag to skip the takeover
+entirely.
 
 ```sh
 stow check --manifest-path /path/to/project/Cargo.toml
@@ -66,7 +69,8 @@ same session, cache layers and isolation as `stow check`/`build`/`test`.
 The cache has three layers, and each is switched off on its own. The `[cache]`
 table of the config file ([`CONFIG.md`](CONFIG.md)) sets them for every stow
 process (`stow build`, the rustc wrapper plain `cargo` runs, `stow stats`); a
-flag on `stow check`, `stow build`, `stow test` and `stow predict` turns a layer
+flag on `stow check`, `stow build`, `stow test`, `stow run`, `stow clippy`,
+`stow doc`, `stow bench`, `stow nextest` and `stow predict` turns a layer
 off for that run, over the file. A flag only turns a layer off.
 
 | Layer | Config | Flag | Off means |
@@ -103,9 +107,29 @@ on `stow daemon stop`.
 
 ## Build isolation
 
-Every cargo-running command confines the build — cargo, rustc, every build
-script, proc-macro and linker it spawns — at one of four levels. The level
-is independent of the cache layers: it holds with every layer on or off.
+Under the default configuration (`protect` on macOS and Linux, `strict` on
+Windows), every cargo-running stow command confines the entire build — `cargo`,
+`rustc`, every build script, proc-macro and linker it spawns — inside a `heel`
+OS-level sandbox. As long as the user keeps building through stow without
+switching isolation off, `cargo` and `rustc` retain these concrete protections
+at all times (independent of cache layers, even when every cache layer is off):
+
+- **Credential theft prevention:** kernel-enforced read blocking (Landlock on
+  Linux, Seatbelt on macOS, AppContainer allowlist on Windows) over SSH/GPG
+  keys and agents, forge/registry tokens, cloud credentials, browser profiles,
+  and macOS keychains, plus stripping credential environment variables from the
+  build environment.
+- **Persistence blocking:** writes to shell profiles, git config and
+  `.git/hooks`, user `bin/` directories, launch agents/daemons, and
+  systemd/autostart units are refused.
+- **Daemon boundary isolation:** the sandbox cannot read, write, or connect to
+  stow's daemon runtime directory or socket directly; wrappers reach the daemon
+  only through the driver's scoped IPC relay.
+- **Audited or blocked networking:** outbound traffic flows through `heel`'s
+  audited proxy (logging every destination under `<local data dir>/stow/audit`),
+  or is denied completely under `offline`, and every denied access is recorded.
+- **Fail-closed enforcement:** no isolation level ever silently falls back to a
+  weaker level or an unsandboxed build.
 
 | Level | Files | Network | Environment |
 | --- | --- | --- | --- |
@@ -193,16 +217,24 @@ another. A sandbox that cannot be set up fails the command.
 Isolation is best effort, not an absolute guarantee. Where confinement and
 a working build conflict, stow keeps the build working: `protect` is a
 denylist over an otherwise open machine, and code a build runs can still
-read and write everything the lists do not name.
+read and write everything the lists do not name. Under the default
+configuration, however, `cargo`, `rustc`, build scripts, proc macros and
+linkers still receive the full `heel` hardening described above (credential
+read blocking, persistence write blocking, credential env stripping, daemon
+socket isolation, and audited networking) for as long as stow and its
+isolation remain enabled.
 
-One weakness is known. The local cache is shared by every project a user
-builds, and what it stores for a crate is whatever the build left in the
-target directory. A build script or proc macro can therefore alter the
-artifact stored for another crate of the same build, and a later build of
-any project that needs that crate at the same identity reuses it — at any
-isolation level, `off` included. The public cache is not affected: it
-holds only artifacts built and signed by stow's CI. `stow clean` removes
-every locally stored artifact. This may be closed in a later release.
+One boundary caveat is shared with Cargo itself: every crate in one Cargo
+invocation shares a single target directory, so a malicious build script or
+proc macro can tamper with another crate's compiled output inside that same
+build — something that happens identically with plain `cargo build` without
+stow. Because stow's local cache is shared across projects on the machine and
+stores locally compiled outputs from that target directory, a tampered output
+from one build can enter the shared local cache and be reused by a later build
+of another project matching the same identity (at any isolation level, `off`
+included). The public cache is not affected: it holds only artifacts built and
+signed by stow's CI. `stow clean` removes every locally stored artifact. This
+may be closed in a later release.
 
 ## `stow predict`
 
@@ -374,8 +406,9 @@ wrapper started itself would end with the first cargo that is killed. Run
 `stow setup` once per user (and once for each `STOW_DAEMON_DIR` you use). A
 build that finds no daemon running and no task registered fails with an error
 naming the stow daemon and `stow setup`; it never starts the daemon any other
-way. The daemon the task starts reads `STOW_DAEMON_ANSWER_SECS` and
-`STOW_DAEMON_LOG_BYTES` from your user environment, not from the build's.
+way. The daemon the task starts reads `STOW_DAEMON_ANSWER_SECS`,
+`STOW_DAEMON_DRAIN_SECS` and `STOW_DAEMON_LOG_BYTES` from your user
+environment, not from the build's.
 
 A build whose sandbox allows neither fails. There is no fallback: a
 wrapper never decides anything on its own, so a build that cannot reach the
@@ -501,7 +534,7 @@ the checksum — a failed download or checksum fails the job — unpacks
 `STOW_EDGE_URL`, and `STOW_VERIFY_MODE` into `$GITHUB_ENV`
 (`STOW_REAL_CC`/`STOW_REAL_CXX` too, when the runner already had a
 toolchain configured) — then also
-runs plain `stow setup` — the linker selection cannot ride in the job
+runs `stow setup --no-build-dir --no-install-skill` — the linker selection cannot ride in the job
 environment (env rustflags would replace a project's configured
 rustflags wholesale), so it is written into the runner's
 `$CARGO_HOME/config.toml`, including the managed mold install on Linux.
@@ -629,9 +662,10 @@ wrapper degrades to plain cargo over.
 
 ## `stow check-artifact <target> <rustc_version> <c_metadata>`
 
-HEAD probe against the edge artifact endpoint. Useful for debugging
-"is this exact key in cache" questions without actually downloading
-the bundle.
+Looks up `<c_metadata>` in the locally verified signed index slice for
+`(<target>, <rustc_version>)` (fetching or revalidating the slice when needed).
+Useful for debugging "is this exact key in the public cache" questions without
+downloading the bundle.
 
 ## `stow fetch-artifact <target> <rustc_version> <c_metadata> <output_path> <crate_name>`
 
@@ -642,9 +676,9 @@ introspection workflows; the regular wrapper path doesn't need this.
 
 `stow rustc <real-rustc> <args>` and `stow cc <real-compiler> <args>`
 are how Cargo invokes the wrapper. End users should never call these
-directly. `stow __purge-cache-dir <paths>` is invoked by the parent
-`stow check` when the local cache exceeds its byte budget; never call
-it manually.
+directly. `stow __purge-cache-dir <paths>` and `stow __drain-misses <target_dir>`
+are internal helpers invoked by stow for cache eviction and miss draining;
+never call them manually.
 
 ## `cargo-stow`
 

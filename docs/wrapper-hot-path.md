@@ -56,13 +56,13 @@ in `cargo check`/`cargo build`. Keep them at `stow check` startup, on
 
 * **TLS handshake against a fresh remote.** Cache the connection pool in the
   parent if needed, or batch via prefetch.
-* **Sigstore TUF root refresh.** `SigstoreTrustRoot::new` already runs where
-  it belongs: once at `stow check`/`stow build`/`stow test` startup before
-  the prefetch budget clock starts (so a >1s refresh never eats the
-  per-artifact allowance), and once lazily on the first verification inside
-  a wrapper process. Keep it out of per-unit work.
-* **Full SQLite schema passes.** `state_db::connect` is fast on warm pools
-  but its column-parity pass should not run on every invocation.
+* **Sigstore TUF root refresh.** Signature verification and trust-root
+  loading (`verify::load_trust_material`) live exclusively in the daemon
+  and never run inside a wrapper process. Keep TUF refreshes out of
+  per-unit work.
+* **Full SQLite schema migrations or scans.** `state_db::connect` checks a
+  single `PRAGMA user_version` blake3 stamp and refuses mismatched schemas
+  up front — keep schema work off per-unit paths.
 * **`cargo metadata`.** Already removed; do not re-add. Use lockfile parsing
   via `workspace_deps::lockfile_registry_packages` instead.
 * **`rustc -vV` / `rustc --version` probes.** The build's session carries the
