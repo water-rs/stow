@@ -19,6 +19,7 @@ use std::process::{Command, Output};
 use askama::Template;
 use stow_types::error::{Context, Result};
 
+#[cfg(target_os = "macos")]
 use crate::daemon::launch_agent::{Installed as InstalledAgent, Launchctl};
 
 /// Periodic refresh cadence in seconds (4 hours).
@@ -114,6 +115,7 @@ pub fn render_macos_plist(runtime_executable: &Path) -> Result<String> {
 ///
 /// `runtime_executable` is not absolute, writing the plist fails, or
 /// `launchctl` fails.
+#[cfg(target_os = "macos")]
 pub fn install_macos(
     agents_dir: &Path,
     runtime_executable: &Path,
@@ -160,6 +162,7 @@ pub fn install_macos(
 /// # Errors
 ///
 /// `launchctl` or file removal fails.
+#[cfg(target_os = "macos")]
 pub fn uninstall_macos(agents_dir: &Path, uid: u32, launchctl: &impl Launchctl) -> Result<bool> {
     let plist = agents_dir.join(format!("{MACOS_LABEL}.plist"));
     let mut removed = if launchctl.is_loaded(uid)? {
@@ -704,12 +707,14 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[derive(Default)]
     struct MockLaunchctl {
         loaded: RefCell<bool>,
         calls: RefCell<Vec<String>>,
     }
 
+    #[cfg(target_os = "macos")]
     impl Launchctl for MockLaunchctl {
         fn is_loaded(&self, uid: u32) -> Result<bool> {
             self.calls.borrow_mut().push(format!("print {uid}"));
@@ -745,6 +750,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_install_is_idempotent_and_uninstall_removes_plist() {
         let dir = tempfile::tempdir().expect("tempdir");

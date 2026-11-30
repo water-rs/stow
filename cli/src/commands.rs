@@ -672,6 +672,10 @@ fn systemd_user_units_dir() -> stow_types::error::Result<PathBuf> {
     Ok(home.join(".config").join("systemd").join("user"))
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(clippy::unnecessary_wraps)
+)]
 fn planned_index_schedule(args: &SetupArgs) -> stow_types::error::Result<Option<SchedulePlan>> {
     if args.no_schedule {
         return Ok(None);
@@ -710,6 +714,10 @@ fn planned_index_schedule(args: &SetupArgs) -> stow_types::error::Result<Option<
     }
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(clippy::unused_async, clippy::unnecessary_wraps)
+)]
 async fn install_index_schedule(
     runtime_executable: &Path,
 ) -> stow_types::error::Result<Option<SchedulePlan>> {
@@ -770,6 +778,10 @@ async fn install_index_schedule(
     }
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(clippy::unused_async, clippy::unnecessary_wraps)
+)]
 async fn uninstall_index_schedule() -> stow_types::error::Result<Option<String>> {
     #[cfg(target_os = "macos")]
     {
@@ -821,6 +833,10 @@ async fn uninstall_index_schedule() -> stow_types::error::Result<Option<String>>
     }
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", windows)),
+    allow(clippy::unused_async, clippy::unnecessary_wraps)
+)]
 async fn uninstall_daemon_service() -> stow_types::error::Result<Option<String>> {
     #[cfg(target_os = "macos")]
     {
@@ -844,10 +860,11 @@ async fn uninstall_daemon_service() -> stow_types::error::Result<Option<String>>
         let removed = tokio::task::spawn_blocking(move || {
             let run_dir = crate::daemon::RunDir::locate()?;
             let name = crate::daemon::scheduled_task::task_name(&run_dir);
-            match crate::daemon::scheduled_task::unregister(&run_dir) {
-                Ok(()) => Ok::<_, stow_types::error::Error>(Some(name)),
-                Err(_) => Ok(None),
-            }
+            Ok::<_, stow_types::error::Error>(
+                crate::daemon::scheduled_task::unregister(&run_dir)
+                    .ok()
+                    .map(|()| name),
+            )
         })
         .await
         .wrap_err("unregister the daemon scheduled task")??;
