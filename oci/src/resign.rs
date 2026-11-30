@@ -692,6 +692,8 @@ where
             &BuildRecords {
                 artifacts: rows,
                 local_programs,
+                rustc_full_version: first.records.rustc_full_version.clone(),
+                provisional: first.records.provisional,
             },
             sign,
         )

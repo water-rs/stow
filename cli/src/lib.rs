@@ -6780,6 +6780,8 @@ mod tests {
                 target: stow_types::identity::TargetTriple::parse(target).expect("target"),
                 rustc_version: stow_types::identity::WireRustcVersion::parse(rustc)
                     .expect("rustc version"),
+                rustc_full_version: None,
+                provisional: false,
                 generated_at: "2026-10-14T00:00:00Z".to_owned(),
                 generation: 1,
                 row_count: 0,

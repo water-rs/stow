@@ -5,7 +5,10 @@
 //! (`"1.98.1 (hash date)"` → `1.98.1`). The release history the launch
 //! model's stable-release cadence counts is read from here too.
 
-use stow_types::identity::{WireRustcVersion, parse_channel_rustc_version};
+use stow_types::identity::{
+    ChannelRustcRelease, STABLE_DIST_SERVER, WireRustcVersion, parse_channel_rustc_release,
+    parse_channel_rustc_version,
+};
 use stow_types::stow_error;
 use zenwave::{Client as _, ResponseExt as _};
 
@@ -45,6 +48,30 @@ async fn get_text(url: &str) -> stow_types::error::Result<String> {
 /// Transport, status, or manifest-shape failures.
 pub async fn stable_rustc_version() -> stow_types::error::Result<WireRustcVersion> {
     parse_channel_rustc_version(&get_text(CHANNEL_MANIFEST_URL).await?)
+}
+
+/// `GET https://static.rust-lang.org/dist/channel-rust-<version>.toml` → the
+/// shipped stable release's full `rustc --version` string and commit hash.
+///
+/// Fails with an HTTP error when `<version>` has not yet shipped on
+/// `static.rust-lang.org`, so release-day promotion can never read a
+/// pre-release manifest by mistake.
+///
+/// # Errors
+/// Transport, status (including `404` for an unshipped release), or
+/// manifest-shape failures.
+pub async fn shipped_rustc_release(
+    version: &WireRustcVersion,
+) -> stow_types::error::Result<ChannelRustcRelease> {
+    let url = format!("{STABLE_DIST_SERVER}/dist/channel-rust-{version}.toml");
+    let release = parse_channel_rustc_release(&get_text(&url).await?)?;
+    if release.version != *version {
+        return Err(stow_error!(
+            "{url} advertised rustc {}, expected {version}",
+            release.version
+        ));
+    }
+    Ok(release)
 }
 
 /// `GET RELEASES.md` → Rust's release history, newest first.

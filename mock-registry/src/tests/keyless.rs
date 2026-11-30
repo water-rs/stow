@@ -699,6 +699,8 @@ async fn publication_write_cost(session_put: bool, artifact_count: usize) {
         let records = stow_types::records::BuildRecords {
             artifacts,
             local_programs: Vec::new(),
+            rustc_full_version: None,
+            provisional: false,
         };
         stow_oci::push_records_with(
             &session,
@@ -961,6 +963,8 @@ async fn independent_publishers_recover_without_re_signing() {
             let records = stow_types::records::BuildRecords {
                 artifacts: artifacts.clone(),
                 local_programs: Vec::new(),
+                rustc_full_version: None,
+                provisional: false,
             };
             let published_records = stow_oci::push_records_with(
                 &session,
@@ -1132,6 +1136,8 @@ impl Stack {
             &BuildRecords {
                 artifacts: rows.clone(),
                 local_programs: Vec::new(),
+                rustc_full_version: None,
+                provisional: false,
             },
             &sign_detached,
         )
@@ -1758,6 +1764,8 @@ async fn legacy_standalone_sig_records_and_markers_under_old_identity_resign_in_
         BuildRecords {
             artifacts: rows.clone(),
             local_programs: Vec::new(),
+            rustc_full_version: None,
+            provisional: false,
         },
     )
     .await;
@@ -2007,6 +2015,8 @@ async fn resign_strips_legacy_noncanonical_outputs_and_updates_records() {
         &BuildRecords {
             artifacts: old_rows.clone(),
             local_programs: Vec::new(),
+            rustc_full_version: None,
+            provisional: false,
         },
         |reference, digest| {
             let signer = &old_signer;

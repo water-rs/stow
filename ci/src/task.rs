@@ -27,6 +27,14 @@ use stow_shim as wrapper_shim;
 
 const STOW_BUILD_WORKSPACE_ROOT_ENV: &str = "STOW_BUILD_WORKSPACE_ROOT";
 const STOW_BUILD_CARGO_SUBCOMMAND_ENV: &str = "STOW_BUILD_CARGO_SUBCOMMAND";
+/// Whether this build runs against an unshipped pre-release toolchain from
+/// `dev-static.rust-lang.org` (`"1"`/`"true"`, else `"0"`/`"false"`/unset,
+/// stow#282). Provisional builds consume `provisional-index.*` and stamp
+/// `BuildRecords::provisional = true`.
+pub const STOW_PROVISIONAL_BUILD_ENV: &str = "STOW_PROVISIONAL_BUILD";
+/// Optional pinned full `rustc --version` string (including commit hash) that
+/// `probe_run_toolchain` enforces before any build or publish runs (stow#282).
+pub const STOW_EXPECTED_RUSTC_FULL_VERSION_ENV: &str = "STOW_EXPECTED_RUSTC_FULL_VERSION";
 /// Test hook forwarded verbatim into the sandbox: a probe build script reads
 /// the path it names to prove the sandbox denies it. Never set in production.
 const STOW_PROBE_FORBIDDEN_PATH_ENV: &str = "STOW_PROBE_FORBIDDEN_PATH";
@@ -769,9 +777,17 @@ async fn stage_consumption_store(
         return Ok((None, None, Vec::new()));
     }
     let store_dir = TempDir::new()?;
-    let consumption = consume::prefetch(task, scripts, store_dir.path())
-        .await
-        .map_err(|error| error.wrap_err("stage cache consumption"))?;
+    let provisional = provisional_build_from_env()?;
+    let verified = probe_run_toolchain(task).await?;
+    let consumption = consume::prefetch(
+        task,
+        scripts,
+        store_dir.path(),
+        provisional,
+        &verified.full_version,
+    )
+    .await
+    .map_err(|error| error.wrap_err("stage cache consumption"))?;
     Ok(if consumption.artifacts > 0 {
         (
             Some(store_dir),
@@ -1544,6 +1560,60 @@ pub fn run_toolchain(task: &BuildTaskPayload) -> String {
     std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_else(|_| task.rustc_version.as_str().to_owned())
 }
 
+/// Whether [`STOW_PROVISIONAL_BUILD_ENV`] marks this run as a pre-release
+/// provisional build (stow#282). Unset, empty, `"0"`, or `"false"` is live;
+/// `"1"` or `"true"` is provisional; any other value fails fast.
+pub fn provisional_build_from_env() -> stow_types::error::Result<bool> {
+    match std::env::var(STOW_PROVISIONAL_BUILD_ENV) {
+        Ok(raw) => parse_provisional_flag(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err(stow_types::stow_error!(
+            "{STOW_PROVISIONAL_BUILD_ENV} is not valid UTF-8"
+        )),
+    }
+}
+
+fn parse_provisional_flag(raw: &str) -> stow_types::error::Result<bool> {
+    match raw.trim() {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        other => Err(stow_types::stow_error!(
+            "{STOW_PROVISIONAL_BUILD_ENV} must be 0, 1, false, or true, got `{other}`"
+        )),
+    }
+}
+
+/// Optional pinned full `rustc --version` string from
+/// [`STOW_EXPECTED_RUSTC_FULL_VERSION_ENV`] (stow#282).
+pub fn expected_rustc_full_version_from_env() -> stow_types::error::Result<Option<String>> {
+    match std::env::var(STOW_EXPECTED_RUSTC_FULL_VERSION_ENV) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            stow_types::identity::parse_rustc_full_version(trimmed).map_err(|error| {
+                stow_types::stow_error!("{STOW_EXPECTED_RUSTC_FULL_VERSION_ENV}: {error}")
+            })?;
+            Ok(Some(trimmed.to_owned()))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(stow_types::stow_error!(
+            "{STOW_EXPECTED_RUSTC_FULL_VERSION_ENV} is not valid UTF-8"
+        )),
+    }
+}
+
+/// Result of probing the task's rustc toolchain via `rustc -vV`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedToolchain {
+    /// The `RUSTUP_TOOLCHAIN` name verified.
+    pub toolchain: String,
+    /// Exact first line of `rustc -vV` / `rustc --version` (e.g.
+    /// `"rustc 1.99.0 (a1b2c3d4e 2026-08-17)"`).
+    pub full_version: String,
+}
+
 /// `run_toolchain`'s name, verified once per task against the release
 /// its `rustc` actually reports — the same check `Resolver::setup`
 /// makes. The ambient name is still just a name: a misconfigured
@@ -1555,6 +1625,17 @@ pub fn run_toolchain(task: &BuildTaskPayload) -> String {
 /// task's `rustc_version`. `RUSTUP_AUTO_INSTALL=0` keeps a missing name
 /// a refusal instead of a network install.
 pub async fn verified_run_toolchain(task: &BuildTaskPayload) -> stow_types::error::Result<String> {
+    probe_run_toolchain(task)
+        .await
+        .map(|verified| verified.toolchain)
+}
+
+/// Probe `rustc -vV` for `task`, verifying both the numeric `release:` line
+/// against `task.rustc_version` and (when set) the full `rustc --version`
+/// header against [`STOW_EXPECTED_RUSTC_FULL_VERSION_ENV`] (stow#282).
+pub async fn probe_run_toolchain(
+    task: &BuildTaskPayload,
+) -> stow_types::error::Result<VerifiedToolchain> {
     let toolchain = run_toolchain(task);
     let output = Command::new("rustc")
         .arg("-vV")
@@ -1570,18 +1651,51 @@ pub async fn verified_run_toolchain(task: &BuildTaskPayload) -> stow_types::erro
         ));
     }
     let verbose = String::from_utf8_lossy(&output.stdout);
+    let expected_full = expected_rustc_full_version_from_env()?;
+    verify_rustc_vv(
+        &toolchain,
+        &verbose,
+        task.rustc_version.as_str(),
+        expected_full.as_deref(),
+    )
+}
+
+fn verify_rustc_vv(
+    toolchain: &str,
+    verbose: &str,
+    expected_release: &str,
+    expected_full_version: Option<&str>,
+) -> stow_types::error::Result<VerifiedToolchain> {
+    let full_version = verbose
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .ok_or_else(|| {
+            stow_types::stow_error!("run toolchain {toolchain}: empty rustc -vV output")
+        })?;
     let release = verbose
         .lines()
         .find_map(|line| line.strip_prefix("release: "))
         .unwrap_or("<unparsable rustc -vV output>");
-    if release != task.rustc_version.as_str() {
+    if release != expected_release {
         return Err(stow_types::stow_error!(
             "run toolchain {toolchain} reports rustc {release}, \
-             not the task's pinned {}",
-            task.rustc_version.as_str()
+             not the task's pinned {expected_release}"
         ));
     }
-    Ok(toolchain)
+    if let Some(expected_full) = expected_full_version
+        && full_version != expected_full
+    {
+        return Err(stow_types::stow_error!(
+            "run toolchain {toolchain} reports `{full_version}`, \
+             not the pinned `{expected_full}`"
+        ));
+    }
+    Ok(VerifiedToolchain {
+        toolchain: toolchain.to_owned(),
+        full_version: full_version.to_owned(),
+    })
 }
 
 /// Phase 0 runs on the host: `cargo fetch` resolves the dependency graph
@@ -3532,6 +3646,38 @@ mod tests {
         let toolchain = smol::block_on(super::verified_run_toolchain(&task))
             .expect("a toolchain reporting the pinned release verifies");
         assert_eq!(toolchain, super::run_toolchain(&task));
+    }
+
+    #[test]
+    fn verify_rustc_vv_enforces_pinned_full_version_commit_hash() {
+        let vv = "rustc 1.99.0 (a1b2c3d4e 2026-08-17)\nbinary: rustc\ncommit-hash: a1b2c3d4e0123456789abcdef0123456789abcde\nrelease: 1.99.0\n";
+        let verified = super::verify_rustc_vv(
+            "1.99.0",
+            vv,
+            "1.99.0",
+            Some("rustc 1.99.0 (a1b2c3d4e 2026-08-17)"),
+        )
+        .expect("matching full version passes");
+        assert_eq!(verified.full_version, "rustc 1.99.0 (a1b2c3d4e 2026-08-17)");
+
+        let err = super::verify_rustc_vv(
+            "1.99.0",
+            vv,
+            "1.99.0",
+            Some("rustc 1.99.0 (bbbbbbbbb 2026-08-19)"),
+        )
+        .expect_err("mismatched commit hash must be refused");
+        assert!(err.to_string().contains("bbbbbbbbb"), "{err}");
+    }
+
+    #[test]
+    fn provisional_flag_parses_strictly() {
+        assert!(!super::parse_provisional_flag("").expect("empty"));
+        assert!(!super::parse_provisional_flag("0").expect("0"));
+        assert!(!super::parse_provisional_flag("false").expect("false"));
+        assert!(super::parse_provisional_flag("1").expect("1"));
+        assert!(super::parse_provisional_flag("true").expect("true"));
+        assert!(super::parse_provisional_flag("yes").is_err());
     }
 
     /// A subgraph carrying only the task's direct deps as leaves —

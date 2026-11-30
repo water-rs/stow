@@ -41,6 +41,27 @@ on:
         type: boolean
         required: false
         default: true
+      prerelease:
+        description: >-
+          Preheat an upcoming stable toolchain staged on
+          dev-static.rust-lang.org before release day (stow#282).
+        type: boolean
+        required: false
+        default: false
+      dist_server:
+        description: >-
+          Pre-release rustup dist server; when `prerelease` is true, defaults
+          to and must be `https://dev-static.rust-lang.org`.
+        type: string
+        required: false
+        default: ""
+      expected_rustc_full_version:
+        description: >-
+          Optional pinned full `rustc --version` string (including commit hash)
+          for a pre-release wave.
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -65,16 +86,83 @@ jobs:
       # channel manifest is the authority, so the input is confirmed
       # before a toolchain installs or a resolve spends anything. A
       # forged or stale delivery costs exactly this check.
+      # When `prerelease` is true (stow#282), confirm `dev-static.rust-lang.org`
+      # serves `inputs.rustc_version`, that it is strictly newer than
+      # `static.rust-lang.org`'s live stable release, and export
+      # `RUSTUP_DIST_SERVER=https://dev-static.rust-lang.org` plus
+      # `STOW_EXPECTED_RUSTC_FULL_VERSION` so the wave pins one commit hash.
       - name: Confirm the input is the live stable rustc
         env:
           RUSTC_VERSION: ${{ inputs.rustc_version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          DIST_SERVER: ${{ inputs.dist_server }}
+          EXPECTED_RUSTC_FULL_VERSION: ${{ inputs.expected_rustc_full_version }}
         run: |
           set -euo pipefail
-          version="$(curl -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml \
-            | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
-          if [ "$version" != "$RUSTC_VERSION" ]; then
-            echo "::error::dispatched for rustc $RUSTC_VERSION, but the stable channel serves $version"
-            exit 1
+          parse_channel() {
+            python3 -c '
+          import sys, tomllib
+          doc = tomllib.load(sys.stdin.buffer)
+          pkg = doc["pkg"].get("rustc") or doc["pkg"]["rust"]
+          raw = pkg["version"].strip()
+          print(raw.split()[0])
+          print("rustc " + raw)
+          '
+          }
+          mapfile -t stable_info < <(curl -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml | parse_channel)
+          stable_version="${stable_info[0]}"
+          stable_full="${stable_info[1]}"
+          if [ "$PRERELEASE" = "true" ]; then
+            dist="${DIST_SERVER%/}"
+            if [ -z "$dist" ]; then
+              dist="https://dev-static.rust-lang.org"
+            fi
+            if [ "$dist" != "https://dev-static.rust-lang.org" ]; then
+              echo "::error::unsupported pre-release dist_server '$DIST_SERVER' (must be https://dev-static.rust-lang.org)"
+              exit 1
+            fi
+            mapfile -t dev_info < <(curl -fsS https://dev-static.rust-lang.org/dist/channel-rust-stable.toml | parse_channel)
+            dev_version="${dev_info[0]}"
+            dev_full="${dev_info[1]}"
+            if [ "$dev_version" != "$RUSTC_VERSION" ]; then
+              echo "::error::dispatched for pre-release rustc $RUSTC_VERSION, but dev-static serves $dev_version"
+              exit 1
+            fi
+            python3 - "$stable_version" "$dev_version" <<'PY'
+          import re, sys
+          def parse(v):
+              m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", v)
+              if not m:
+                  raise SystemExit(f"::error::non-stable version {v}")
+              return tuple(int(g) for g in m.groups())
+          if parse(sys.argv[2]) <= parse(sys.argv[1]):
+              raise SystemExit(
+                  f"::error::pre-release rustc {sys.argv[2]} is not newer than live stable {sys.argv[1]}"
+              )
+          PY
+            if [ -n "$EXPECTED_RUSTC_FULL_VERSION" ] && [ "$EXPECTED_RUSTC_FULL_VERSION" != "$dev_full" ]; then
+              echo "::error::expected '$EXPECTED_RUSTC_FULL_VERSION', but dev-static serves '$dev_full'"
+              exit 1
+            fi
+            if [ -n "${GITHUB_ENV:-}" ]; then
+              {
+                echo "RUSTUP_DIST_SERVER=https://dev-static.rust-lang.org"
+                echo "STOW_EXPECTED_RUSTC_FULL_VERSION=$dev_full"
+              } >> "$GITHUB_ENV"
+            fi
+          else
+            if [ -n "$DIST_SERVER" ]; then
+              echo "::error::dist_server requires prerelease=true"
+              exit 1
+            fi
+            if [ "$stable_version" != "$RUSTC_VERSION" ]; then
+              echo "::error::dispatched for rustc $RUSTC_VERSION, but the stable channel serves $stable_version"
+              exit 1
+            fi
+            if [ -n "$EXPECTED_RUSTC_FULL_VERSION" ] && [ "$EXPECTED_RUSTC_FULL_VERSION" != "$stable_full" ]; then
+              echo "::error::expected '$EXPECTED_RUSTC_FULL_VERSION', but the stable channel serves '$stable_full'"
+              exit 1
+            fi
           fi
       # Resolution runs in-process now: stow-resolver probes `rustc -vV`
       # and `--print cfg`, so the toolchain must be the same version the
@@ -82,6 +170,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ inputs.rustc_version }}
+      - name: Verify installed pre-release toolchain commit
+        if: inputs.prerelease
+        run: |
+          set -euo pipefail
+          actual="$(rustc --version)"
+          if [ "$actual" != "$STOW_EXPECTED_RUSTC_FULL_VERSION" ]; then
+            echo "::error::installed '$actual', expected '$STOW_EXPECTED_RUSTC_FULL_VERSION'"
+            exit 1
+          fi
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: . -> target
