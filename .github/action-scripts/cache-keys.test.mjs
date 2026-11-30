@@ -269,7 +269,7 @@ opt-level = 3
       assert.ok(after["local-key"].startsWith(scopedPrefix));
       assert.match(
         after["local-key"],
-        /^stow-v1-local-Linux-X64-(?:[0-9a-f]{16}|no-rustc)-ci-check-[0-9a-f]{16}$/,
+        /^stow-v1-local-Linux-X64-(?:[0-9a-f]{16}|no-rustc)-ci-check-[0-9a-f]{8}-[0-9a-f]{16}$/,
       );
     });
   });
@@ -516,6 +516,69 @@ opt-level = 1
         });
         assert.equal(computeLockHash(".", dirLf), computeLockHash(".", dirCrlf));
       });
+    });
+  });
+
+  it("keeps restore-keys strictly within the job/shared-key/extra-key scope", () => {
+    withTempDir((dir) => {
+      writeFiles(dir, { "Cargo.lock": SAMPLE_LOCK });
+      const nixScope = runScript(dir, {
+        GITHUB_JOB: "reachability-linux",
+        STOW_SHARED_KEY: "",
+        STOW_EXTRA_KEY: "",
+      });
+      const bareUbuntuScope = runScript(dir, {
+        GITHUB_JOB: "cli",
+        STOW_SHARED_KEY: "cli",
+        STOW_EXTRA_KEY: "",
+      });
+      const saltedScope = runScript(dir, {
+        GITHUB_JOB: "cli",
+        STOW_SHARED_KEY: "cli",
+        STOW_EXTRA_KEY: "musl",
+      });
+
+      assert.equal(nixScope["local-restore-keys"].split("\n").length, 1);
+      assert.equal(
+        nixScope["local-crates-io-restore-keys"].split("\n").length,
+        1,
+      );
+      assert.match(
+        bareUbuntuScope["local-restore-keys"],
+        /^stow-v1-local-Linux-X64-(?:[0-9a-f]{16}|no-rustc)-cli-[0-9a-f]{8}-$/,
+      );
+      assert.match(
+        bareUbuntuScope["local-crates-io-restore-keys"],
+        /^stow-v1-local-crates-io-Linux-X64-(?:[0-9a-f]{16}|no-rustc)-cli-[0-9a-f]{8}-$/,
+      );
+      const prefixSharedKey = runScript(dir, {
+        GITHUB_JOB: "lint",
+        STOW_SHARED_KEY: "linux",
+        STOW_EXTRA_KEY: "",
+      });
+      const extendedSharedKey = runScript(dir, {
+        GITHUB_JOB: "lint",
+        STOW_SHARED_KEY: "linux-lint",
+        STOW_EXTRA_KEY: "",
+      });
+      assert.ok(
+        !extendedSharedKey["local-key"].startsWith(
+          prefixSharedKey["local-restore-keys"],
+        ),
+      );
+      assert.ok(
+        !nixScope["local-key"].startsWith(bareUbuntuScope["local-restore-keys"]),
+      );
+      assert.ok(
+        !nixScope["local-crates-io-key"].startsWith(
+          bareUbuntuScope["local-crates-io-restore-keys"],
+        ),
+      );
+      assert.ok(
+        !saltedScope["local-key"].startsWith(
+          bareUbuntuScope["local-restore-keys"],
+        ),
+      );
     });
   });
 });

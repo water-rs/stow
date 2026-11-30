@@ -553,11 +553,18 @@ function main() {
   const rustcHash = computeRustcHash();
   const sharedKey = (process.env.STOW_SHARED_KEY ?? "").trim();
   const extraKey = (process.env.STOW_EXTRA_KEY ?? "").trim();
-  const jobScope = sanitizeSegment(
-    sharedKey !== "" ? sharedKey : (process.env.GITHUB_JOB ?? "job"),
-  );
-  const scopeSlug =
+  const rawJobScope =
+    sharedKey !== "" ? sharedKey : (process.env.GITHUB_JOB ?? "job").trim();
+  const jobScope = sanitizeSegment(rawJobScope);
+  const readableScope =
     extraKey !== "" ? `${jobScope}-${sanitizeSegment(extraKey)}` : jobScope;
+  const scopeHash = createHash("sha256")
+    .update(rawJobScope)
+    .update("\0")
+    .update(extraKey)
+    .digest("hex")
+    .slice(0, 8);
+  const scopeSlug = `${readableScope}-${scopeHash}`;
   const lockHash = computeLockHash(process.env.STOW_WORKSPACES ?? ".");
 
   const localPaths = [
@@ -575,12 +582,9 @@ function main() {
   writeOutput("local-paths", localPaths);
   writeOutput("local-crates-io-path", localCratesIoPath);
   writeOutput("local-key", `${localScopedPrefix}${lockHash}`);
-  writeOutput("local-restore-keys", `${localScopedPrefix}\n${localPrefix}-`);
+  writeOutput("local-restore-keys", localScopedPrefix);
   writeOutput("local-crates-io-key", `${localCratesIoScopedPrefix}${lockHash}`);
-  writeOutput(
-    "local-crates-io-restore-keys",
-    `${localCratesIoScopedPrefix}\n${localCratesIoPrefix}-`,
-  );
+  writeOutput("local-crates-io-restore-keys", localCratesIoScopedPrefix);
 }
 
 function isEntrypoint() {
