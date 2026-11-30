@@ -119,13 +119,13 @@ impl BuildScriptDaemonCache {
             ));
         }
         let key = StatKey::of_metadata(path.to_path_buf(), &meta);
-        if let Some(cached) = self
+        let cached = self
             .binary_hashes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
-            .cloned()
-        {
+            .cloned();
+        if let Some(cached) = cached {
             return Ok(cached);
         }
         let digest = blake3_file_uncached(path)?;
@@ -693,8 +693,7 @@ fn materialize_regular_files(
         return Ok(());
     }
     let workers = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
+        .map_or(1, std::num::NonZeroUsize::get)
         .min(files.len());
     if workers <= 1 {
         for &(rel, executable) in files {
@@ -728,11 +727,13 @@ fn materialize_regular_files(
                         &current_out_dir.join(rel),
                         executable,
                     ) {
-                        let mut guard = first_err
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if guard.is_none() {
-                            *guard = Some(err);
+                        {
+                            let mut guard = first_err
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
                         }
                         break;
                     }
