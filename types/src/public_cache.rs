@@ -33,6 +33,14 @@ pub enum UnitSource {
         /// the repository root).
         manifest_path_in_repo: String,
     },
+    /// A local path dependency or workspace member, keyed by the BLAKE3
+    /// content digest of its source tree (and any build-script outputs) so
+    /// identical sources hit the local cache across checkouts and worktrees
+    /// (stow#978).
+    Path {
+        /// Hex BLAKE3 digest of the package's source contents.
+        source_digest: String,
+    },
 }
 
 /// How far a unit's identity may travel.
@@ -309,8 +317,8 @@ fn stable_unit_identity_for_source(
     features_json: &str,
     dependency_c_metadata_json: &str,
 ) -> crate::error::Result<StableUnitIdentity> {
-    let (crate_name, version, git_source) = match source {
-        UnitSource::CratesIo { package, version } => (package.clone(), version.clone(), None),
+    let (crate_name, version, git_source, path_source) = match source {
+        UnitSource::CratesIo { package, version } => (package.clone(), version.clone(), None, None),
         UnitSource::Git {
             commit,
             manifest_path_in_repo,
@@ -321,6 +329,13 @@ fn stable_unit_identity_for_source(
                 commit: commit.as_str(),
                 manifest_path_in_repo: manifest_path_in_repo.as_str(),
             }),
+            None,
+        ),
+        UnitSource::Path { source_digest } => (
+            parsed.crate_name.clone(),
+            String::new(),
+            None,
+            Some(source_digest.as_str()),
         ),
     };
     let extra_codegen = parsed.extra_codegen_for(target);
@@ -348,6 +363,7 @@ fn stable_unit_identity_for_source(
         embed_bitcode: parsed.embed_bitcode,
         link_options: &link_options,
         git_source,
+        path_source,
         extra_codegen: &extra_codegen,
     })?;
     let c_metadata = stable_c_metadata_for_compile_key(&compile_key)?;
@@ -787,6 +803,12 @@ fn parsed_artifact_kind(parsed: &ParsedRustcArgs) -> crate::error::Result<Artifa
     {
         return Ok(ArtifactKind::Rlib);
     }
+    if crate_types
+        .iter()
+        .any(|crate_type| matches!(crate_type, RustCrateType::Staticlib))
+    {
+        return Ok(ArtifactKind::Staticlib);
+    }
     Err(crate::stow_error!(
         "unsupported artifact kind for crate types {:?}",
         parsed.crate_types
@@ -844,6 +866,7 @@ mod tests {
             embed_bitcode: true,
             link_options: &[],
             git_source: None,
+            path_source: None,
             extra_codegen: &[],
         })
         .expect("compile key");
@@ -887,6 +910,7 @@ mod tests {
                 embed_bitcode: true,
                 link_options,
                 git_source: None,
+                path_source: None,
                 extra_codegen: &[],
             })
             .expect("compile key")
@@ -936,6 +960,7 @@ mod tests {
                         manifest_path_in_repo,
                     }
                 }),
+                path_source: None,
                 extra_codegen: codegen,
             })
             .expect("compile key")
@@ -1589,6 +1614,7 @@ mod tests {
                     "linker=aarch64-linux-gnu-gcc".to_owned(),
                 ],
                 git_source: None,
+                path_source: None,
                 extra_codegen: &[],
             })
             .expect("compile key");

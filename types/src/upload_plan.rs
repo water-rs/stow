@@ -227,6 +227,10 @@ pub struct CompileKeyInputs<'a> {
     /// unit — hashed only when present, so every published crates.io key
     /// is byte-identical to what it was before git sources were modeled.
     pub git_source: Option<GitSourceInputs<'a>>,
+    /// The content-hashed source digest of a local path dependency or
+    /// workspace member. `None` for crates.io and git units — hashed only
+    /// when present, so every published crates.io and git key is unchanged.
+    pub path_source: Option<&'a str>,
     /// The sorted, normalized `-C`/`-Z` options the registry identity does
     /// not model. Empty for a stock invocation — hashed only when
     /// non-empty, so every published crates.io key is byte-identical.
@@ -332,6 +336,10 @@ pub fn compute_compile_key(inputs: &CompileKeyInputs<'_>) -> crate::error::Resul
         update_str(&mut hasher, "git-source");
         update_str(&mut hasher, git_source.commit);
         update_str(&mut hasher, git_source.manifest_path_in_repo);
+    }
+    if let Some(path_source) = inputs.path_source {
+        update_str(&mut hasher, "path-source");
+        update_str(&mut hasher, path_source);
     }
     if !inputs.extra_codegen.is_empty() {
         update_str(&mut hasher, "extra-codegen");
@@ -582,6 +590,7 @@ pub fn candidate_compile_key(
         embed_bitcode: consumer.embed_bitcode,
         link_options: &link_options,
         git_source: None,
+        path_source: None,
         extra_codegen: &consumer.extra_codegen,
     })
 }

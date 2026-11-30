@@ -41,6 +41,7 @@ mod fetch;
 mod file_lock;
 mod fuse_cow;
 mod index;
+pub mod index_schedule;
 mod inject;
 mod isolation;
 mod local_socket;
@@ -488,6 +489,7 @@ async fn run_cli(
         CliCommand::BuildScript(command) => return run_build_script_wrapper(&command),
         CliCommand::Predict(command) => Box::pin(cargo_cmd::predict(command, state_db)).await,
         CliCommand::Setup(args) => commands::setup_project(args, state_db).await,
+        CliCommand::Uninstall => commands::uninstall_project(state_db).await,
         CliCommand::Update => commands::update_self().await,
         CliCommand::Status => commands::status_project(state_db).await,
         CliCommand::Stats(args) => commands::stats_command(args, state_db).await,
@@ -517,6 +519,7 @@ const fn subcommand_name(command: &CliCommand) -> &'static str {
         CliCommand::Nextest(_) => "nextest",
         CliCommand::Predict(_) => "predict",
         CliCommand::Setup(_) => "setup",
+        CliCommand::Uninstall => "uninstall",
         CliCommand::Update => "update",
         CliCommand::Status => "status",
         CliCommand::Stats(_) => "stats",
@@ -797,7 +800,7 @@ async fn store_local_build(
     host: &str,
 ) -> stow_types::error::Result<()> {
     let c_metadata = build.identity.c_metadata.as_str();
-    let entry_key = if reads_manifest_dir(parsed).await? {
+    let entry_key = if reads_manifest_dir(parsed, &build.identity.source).await? {
         artifact_cache::LocalEntryKey::manifest_scoped(c_metadata, manifest_dir_bytes(env)?)
     } else {
         artifact_cache::LocalEntryKey::plain(c_metadata)
@@ -825,14 +828,21 @@ fn manifest_dir_bytes(env: &daemon::wrapper::InvocationEnv) -> stow_types::error
         .ok_or_else(|| stow_types::stow_error!("the invocation carries no CARGO_MANIFEST_DIR"))
 }
 
-/// Whether the compile that just ran read `CARGO_MANIFEST_DIR` — only a
-/// build script or proc macro can embed it in an image that is not a
-/// library's relocatable metadata; rustc records every environment read
-/// as an `env-dep` line of the dep-info beside the output.
+/// Whether the compile that just ran read `CARGO_MANIFEST_DIR` — a build
+/// script, proc macro, or path/workspace crate can embed it in its compiled
+/// output; rustc records every environment read as an `env-dep` line of the
+/// dep-info beside the output.
 async fn reads_manifest_dir(
     parsed: &rustc_args::ParsedRustcArgs,
+    source: &UnitSource,
 ) -> stow_types::error::Result<bool> {
-    if !(parsed.is_build_script() || parsed.is_proc_macro()) {
+    if !(parsed.is_build_script()
+        || parsed.is_proc_macro()
+        || matches!(source, UnitSource::Path { .. }))
+    {
+        return Ok(false);
+    }
+    if !parsed.emit.contains("dep-info") {
         return Ok(false);
     }
     let path = parsed.output_dep_info_path().ok_or_else(|| {
@@ -1623,13 +1633,23 @@ async fn classify_unit_invocation(
     let manifest_dir = invocation_env
         .manifest_dir()
         .map_err(stow_types::error::Error::msg)?;
+    let cwd = invocation_env
+        .cwd()
+        .map_err(stow_types::error::Error::msg)?;
     parsed.build_script_out_dir = invocation_env
         .out_dir()
         .map_err(stow_types::error::Error::msg)?;
     // `target-cpu=native` resolves to the host's concrete CPU before
     // classification; a `native` that survives is unfoldable.
     resolve_native_target_cpu(parsed, env_cache).await;
-    let source = detect_unit_source(parsed, manifest_dir.as_deref(), env_cache, ctx).await?;
+    let source = detect_unit_source(
+        parsed,
+        manifest_dir.as_deref(),
+        cwd.as_deref(),
+        env_cache,
+        ctx,
+    )
+    .await?;
     // The triple the unit is keyed under: its own `--target`, else the
     // build's rustc host.
     let target = parsed
@@ -3614,6 +3634,20 @@ async fn decide_local_only(
             .await;
         }
         if let Some(notifications) = served {
+            if matches!(source, UnitSource::Path { .. })
+                && let Err(error) = write_path_source_dep_info(
+                    parsed,
+                    invocation_env,
+                    Some(prep.env_base.config.cache_dir.as_path()),
+                )
+                .await
+            {
+                tracing::warn!(
+                    error = %error,
+                    crate_name = %parsed.crate_name,
+                    "failed to record path source dep-info for served local unit"
+                );
+            }
             return Outcome::Served(notifications);
         }
     }
@@ -3970,7 +4004,10 @@ async fn try_serve_local_invocation_in_tiers(
     {
         return Some(notifications);
     }
-    if !(parsed.is_build_script() || parsed.is_proc_macro()) {
+    if !(parsed.is_build_script()
+        || parsed.is_proc_macro()
+        || matches!(source, UnitSource::Path { .. }))
+    {
         return None;
     }
     let manifest_dir = invocation_env.manifest_dir.as_deref()?;
@@ -6058,7 +6095,19 @@ async fn resolve_local_build_artifact(
     let manifest_dir = invocation_env
         .manifest_dir()
         .map_err(stow_types::error::Error::msg)?;
-    let source = detect_unit_source(parsed, manifest_dir.as_deref(), env_cache, ctx).await?;
+    let cwd = invocation_env
+        .cwd()
+        .map_err(stow_types::error::Error::msg)?;
+    let parsed_with_out_dir = parsed_with_invocation_out_dir(parsed, invocation_env)?;
+    let parsed_for_source = parsed_with_out_dir.as_ref().unwrap_or(parsed);
+    let source = detect_unit_source(
+        parsed_for_source,
+        manifest_dir.as_deref(),
+        cwd.as_deref(),
+        env_cache,
+        ctx,
+    )
+    .await?;
     let class = parsed.unit_class(source, invocation_env.primary_package, &target);
     let local_only = class.source_local_only();
     let UnitClass::Keyed { ref source, .. } = class else {
@@ -6137,6 +6186,23 @@ async fn resolve_local_build_artifact(
             outputs,
         },
     )))
+}
+
+fn parsed_with_invocation_out_dir(
+    parsed: &rustc_args::ParsedRustcArgs,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+) -> stow_types::error::Result<Option<rustc_args::ParsedRustcArgs>> {
+    if parsed.build_script_out_dir.is_some() {
+        return Ok(None);
+    }
+    Ok(invocation_env
+        .out_dir()
+        .map_err(stow_types::error::Error::msg)?
+        .map(|out_dir| {
+            let mut cloned = parsed.clone();
+            cloned.build_script_out_dir = Some(out_dir);
+            cloned
+        }))
 }
 
 fn semantic_request_profile(
@@ -6264,13 +6330,13 @@ fn resolved_local_unit_features_json(
     }
 }
 
-/// The unit's immutable source identity, or the reason its source is
-/// uncached (stow#1006): a registry slot that is not crates.io, a git
-/// checkout whose commit could not be verified, or a path under neither
-/// slot.
+/// The unit's source identity, or the reason its source is uncached
+/// (stow#1006, stow#978): a crates.io registry slot, a verified git checkout,
+/// or a content-hashed local path/workspace package.
 async fn detect_unit_source(
     parsed: &rustc_args::ParsedRustcArgs,
     manifest_dir: Option<&Path>,
+    cwd: Option<&Path>,
     env_cache: &WrapperEnvCache,
     ctx: &BuildContext,
 ) -> stow_types::error::Result<Result<UnitSource, UncachedReason>> {
@@ -6337,7 +6403,356 @@ async fn detect_unit_source(
             }
         });
     }
-    Ok(Err(UncachedReason::PathSource))
+    let cache_dir = env_cache.config().map(|config| config.cache_dir.clone());
+    Ok(
+        compute_path_source_digest(parsed, manifest_dir, cwd, cache_dir.as_deref())
+            .await?
+            .map_or(Err(UncachedReason::PathSource), |source_digest| {
+                Ok(UnitSource::Path { source_digest })
+            }),
+    )
+}
+
+struct PathSourceInputs {
+    manifest_dir: PathBuf,
+    input_path: PathBuf,
+    build_script_out_dir: Option<PathBuf>,
+    skip_dirs: Vec<PathBuf>,
+}
+
+fn prepare_path_source_inputs(
+    parsed: &rustc_args::ParsedRustcArgs,
+    manifest_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Option<PathSourceInputs> {
+    let manifest_dir = manifest_dir?;
+    let manifest_dir = if manifest_dir.is_relative() {
+        cwd.map_or_else(
+            || manifest_dir.to_path_buf(),
+            |base| base.join(manifest_dir),
+        )
+    } else {
+        manifest_dir.to_path_buf()
+    };
+    let manifest_dir = std::fs::canonicalize(&manifest_dir).unwrap_or(manifest_dir);
+    if !manifest_dir.is_dir() {
+        return None;
+    }
+
+    let raw_input = parsed.input_path.as_deref()?;
+    let input_path = if raw_input.is_relative() {
+        cwd.map_or_else(|| manifest_dir.join(raw_input), |base| base.join(raw_input))
+    } else {
+        raw_input.to_path_buf()
+    };
+    let input_path = std::fs::canonicalize(&input_path).unwrap_or(input_path);
+    if !input_path.is_file() {
+        return None;
+    }
+
+    let mut skip_dirs = Vec::new();
+    for candidate in [cache_dir, parsed.out_dir.as_deref()].into_iter().flatten() {
+        let resolved = if candidate.is_relative() {
+            cwd.map_or_else(|| candidate.to_path_buf(), |base| base.join(candidate))
+        } else {
+            candidate.to_path_buf()
+        };
+        skip_dirs.push(std::fs::canonicalize(&resolved).unwrap_or(resolved));
+    }
+
+    let build_script_out_dir = parsed.build_script_out_dir.as_ref().map(|dir| {
+        let resolved = if dir.is_relative() {
+            cwd.map_or_else(|| dir.clone(), |base| base.join(dir))
+        } else {
+            dir.clone()
+        };
+        std::fs::canonicalize(&resolved).unwrap_or(resolved)
+    });
+
+    Some(PathSourceInputs {
+        manifest_dir,
+        input_path,
+        build_script_out_dir,
+        skip_dirs,
+    })
+}
+
+fn should_skip_path_subdir(path: &Path, skip_dirs: &[PathBuf]) -> bool {
+    if let Some(name) = path.file_name().and_then(|name| name.to_str())
+        && matches!(name, ".git" | "target" | ".cargo" | ".stow")
+    {
+        return true;
+    }
+    if skip_dirs.iter().any(|skip| path.starts_with(skip)) {
+        return true;
+    }
+    // Exclude nested workspace members, custom Cargo target directories, and
+    // test/runtime home directories placed inside a package tree.
+    path.join("Cargo.toml").exists()
+        || path.join("CACHEDIR.TAG").exists()
+        || path.join("daemon.lock").exists()
+        || path.join("run").join("daemon.lock").exists()
+        || path.join(".stow").exists()
+}
+
+fn relative_unix_path(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        parts.push(component.as_os_str().to_str()?);
+    }
+    Some(parts.join("/"))
+}
+
+fn collect_sorted_tree_files(
+    root: &Path,
+    skip_dirs: &[PathBuf],
+    skip_root_lockfile: bool,
+) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let is_root = dir == root;
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let sym_meta = std::fs::symlink_metadata(&path)?;
+            let file_type = sym_meta.file_type();
+            if file_type.is_dir() {
+                if !should_skip_path_subdir(&path, skip_dirs) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if is_root
+                && skip_root_lockfile
+                && path.file_name().is_some_and(|name| name == "Cargo.lock")
+            {
+                continue;
+            }
+            // Skip directory symlinks to prevent cycles; follow file symlinks
+            // so a symlinked source file hashes its target contents.
+            let target_meta = if file_type.is_symlink() {
+                match std::fs::metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                }
+            } else {
+                sym_meta
+            };
+            if !target_meta.is_file() {
+                continue;
+            }
+            if let Some(rel) = relative_unix_path(root, &path) {
+                files.push((rel, path));
+            }
+        }
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(files)
+}
+
+fn hash_file_into(hasher: &mut blake3::Hasher, path: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    hasher.update(&len.to_le_bytes());
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(())
+}
+
+fn parse_rerun_if_changed_paths(output: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in output.lines() {
+        if let Some(rest) = line
+            .strip_prefix("cargo::rerun-if-changed=")
+            .or_else(|| line.strip_prefix("cargo:rerun-if-changed="))
+        {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                paths.push(trimmed.to_owned());
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn hash_path_source_blocking(inputs: &PathSourceInputs) -> std::io::Result<(String, Vec<PathBuf>)> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stow-path-source-v1\0");
+
+    let tree_files = collect_sorted_tree_files(&inputs.manifest_dir, &inputs.skip_dirs, true)?;
+    let mut tracked_files = Vec::with_capacity(tree_files.len() + 1);
+    for (rel, path) in tree_files {
+        hasher.update(b"file\0");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hash_file_into(&mut hasher, &path)?;
+        tracked_files.push(path);
+    }
+
+    if !inputs.input_path.starts_with(&inputs.manifest_dir) {
+        hasher.update(b"input\0");
+        hash_file_into(&mut hasher, &inputs.input_path)?;
+        tracked_files.push(inputs.input_path.clone());
+    }
+
+    if let Some(out_dir) = &inputs.build_script_out_dir {
+        if out_dir.is_dir() {
+            let out_files = collect_sorted_tree_files(out_dir, &[], false)?;
+            for (rel, path) in out_files {
+                hasher.update(b"out-dir\0");
+                hasher.update(rel.as_bytes());
+                hasher.update(b"\0");
+                hash_file_into(&mut hasher, &path)?;
+            }
+        }
+        if let Some(output_file) = out_dir.parent().map(|parent| parent.join("output"))
+            && output_file.is_file()
+        {
+            hasher.update(b"build-script-output\0");
+            hash_file_into(&mut hasher, &output_file)?;
+            if let Ok(output_text) = std::fs::read_to_string(&output_file) {
+                for raw in parse_rerun_if_changed_paths(&output_text) {
+                    let candidate = Path::new(&raw);
+                    let resolved = if candidate.is_relative() {
+                        inputs.manifest_dir.join(candidate)
+                    } else {
+                        candidate.to_path_buf()
+                    };
+                    let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                    if resolved.starts_with(&inputs.manifest_dir) || resolved.starts_with(out_dir) {
+                        continue;
+                    }
+                    hasher.update(b"rerun-if-changed\0");
+                    hasher.update(raw.as_bytes());
+                    hasher.update(b"\0");
+                    if resolved.is_file() {
+                        hasher.update(b"file\0");
+                        hash_file_into(&mut hasher, &resolved)?;
+                        tracked_files.push(resolved);
+                    } else if resolved.is_dir() {
+                        hasher.update(b"dir\0");
+                        for (rel, path) in collect_sorted_tree_files(&resolved, &[], false)? {
+                            hasher.update(rel.as_bytes());
+                            hasher.update(b"\0");
+                            hash_file_into(&mut hasher, &path)?;
+                            tracked_files.push(path);
+                        }
+                    } else {
+                        hasher.update(b"missing\0");
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((hasher.finalize().to_hex().to_string(), tracked_files))
+}
+
+async fn compute_path_source_digest(
+    parsed: &rustc_args::ParsedRustcArgs,
+    manifest_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> stow_types::error::Result<Option<String>> {
+    let manifest_dir = manifest_dir.map(Path::to_path_buf);
+    let cwd = cwd.map(Path::to_path_buf);
+    let cache_dir = cache_dir.map(Path::to_path_buf);
+    let parsed_clone = parsed.clone();
+    smol::unblock(move || {
+        let Some(inputs) = prepare_path_source_inputs(
+            &parsed_clone,
+            manifest_dir.as_deref(),
+            cwd.as_deref(),
+            cache_dir.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        let (digest, _) = hash_path_source_blocking(&inputs)
+            .wrap_err_with(|| format!("hash path source {}", inputs.manifest_dir.display()))?;
+        Ok(Some(digest))
+    })
+    .await
+}
+
+fn escape_dep_info_path(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, ' ' | '#') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    Some(escaped)
+}
+
+/// Populate the `.d` file of a served local path/workspace unit with the
+/// source files hashed into its identity so Cargo's own fingerprint
+/// invalidates the target directory whenever any of them changes (stow#978).
+async fn write_path_source_dep_info(
+    parsed: &rustc_args::ParsedRustcArgs,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+    cache_dir: Option<&Path>,
+) -> stow_types::error::Result<()> {
+    if !parsed.emit.contains("dep-info") {
+        return Ok(());
+    }
+    let Some(dep_info_path) = parsed.output_dep_info_path() else {
+        return Ok(());
+    };
+    let manifest_dir = invocation_env
+        .manifest_dir()
+        .map_err(stow_types::error::Error::msg)?;
+    let cwd = invocation_env
+        .cwd()
+        .map_err(stow_types::error::Error::msg)?;
+    let cache_dir = cache_dir.map(Path::to_path_buf);
+    let parsed_clone = parsed.clone();
+    smol::unblock(move || {
+        let Some(inputs) = prepare_path_source_inputs(
+            &parsed_clone,
+            manifest_dir.as_deref(),
+            cwd.as_deref(),
+            cache_dir.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let (_, tracked_files) = hash_path_source_blocking(&inputs).wrap_err_with(|| {
+            format!(
+                "collect path source files {}",
+                inputs.manifest_dir.display()
+            )
+        })?;
+        let stem = dep_info_path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| {
+                stow_types::stow_error!("dep-info path {} is not UTF-8", dep_info_path.display())
+            })?;
+        let mut contents = format!("{stem}:");
+        for path in &tracked_files {
+            if let Some(escaped) = escape_dep_info_path(path) {
+                contents.push(' ');
+                contents.push_str(&escaped);
+            }
+        }
+        contents.push('\n');
+        std::fs::write(&dep_info_path, contents.as_bytes())
+            .wrap_err_with(|| format!("write path dep-info {}", dep_info_path.display()))?;
+        Ok(())
+    })
+    .await
 }
 
 /// Resolve `-C target-cpu=native` to the concrete CPU the host rustc
@@ -6509,6 +6924,12 @@ pub(crate) fn parsed_artifact_kind(
     }) {
         return Ok(stow_types::artifact::ArtifactKind::Rlib);
     }
+    if crate_types
+        .iter()
+        .any(|crate_type| matches!(crate_type, stow_types::artifact::RustCrateType::Staticlib))
+    {
+        return Ok(stow_types::artifact::ArtifactKind::Staticlib);
+    }
     Err(stow_types::stow_error!(
         "unsupported semantic artifact kind for crate types {:?}",
         parsed.crate_types
@@ -6611,20 +7032,52 @@ fn cached_rustc_artifact_notifications(
         });
     }
     if parsed.emit.contains("link") {
-        let artifact = parsed
-            .output_link_path(host)
-            .map_err(stow_types::error::Error::msg)?
-            .ok_or_else(|| {
+        let before_link = notifications.len();
+        if parsed.produces_rlib() {
+            let artifact = parsed.output_rlib_path().ok_or_else(|| {
                 stow_types::stow_error!(
-                    "cached rustc invocation cannot emit link artifact for crate types {:?}",
+                    "cached rustc invocation cannot emit rlib artifact for crate types {:?}",
                     parsed.crate_types
                 )
             })?;
-        notifications.push(RustcArtifactNotification {
-            message_type: "artifact",
-            artifact,
-            emit: "link",
-        });
+            notifications.push(RustcArtifactNotification {
+                message_type: "artifact",
+                artifact,
+                emit: "link",
+            });
+        }
+        if parsed.produces_staticlib() {
+            let artifact = parsed
+                .output_staticlib_path(host)
+                .map_err(stow_types::error::Error::msg)?
+                .ok_or_else(|| {
+                    stow_types::stow_error!(
+                        "cached rustc invocation cannot emit staticlib artifact for crate types {:?}",
+                        parsed.crate_types
+                    )
+                })?;
+            notifications.push(RustcArtifactNotification {
+                message_type: "artifact",
+                artifact,
+                emit: "link",
+            });
+        }
+        if let Some(artifact) = parsed
+            .output_linked_image_path(host)
+            .map_err(stow_types::error::Error::msg)?
+        {
+            notifications.push(RustcArtifactNotification {
+                message_type: "artifact",
+                artifact,
+                emit: "link",
+            });
+        }
+        if notifications.len() == before_link {
+            return Err(stow_types::stow_error!(
+                "cached rustc invocation cannot emit link artifact for crate types {:?}",
+                parsed.crate_types
+            ));
+        }
     }
     notifications
         .iter()
@@ -6901,7 +7354,7 @@ mod tests {
 
         let matching = tempfile::tempdir().expect("tempdir");
         let (slot, commit) = git_checkout_slot(matching.path(), None);
-        let source = super::detect_unit_source(&parse(&slot), Some(&slot), &cache, &ctx)
+        let source = super::detect_unit_source(&parse(&slot), Some(&slot), None, &cache, &ctx)
             .await
             .expect("detection reads the checkout");
         assert_eq!(
@@ -6914,7 +7367,7 @@ mod tests {
 
         // A manifest dir below the root names its path inside the repo.
         let nested = slot.join("tools/demo");
-        let source = super::detect_unit_source(&parse(&slot), Some(&nested), &cache, &ctx)
+        let source = super::detect_unit_source(&parse(&slot), Some(&nested), None, &cache, &ctx)
             .await
             .expect("detection reads the checkout");
         assert!(
@@ -6928,7 +7381,7 @@ mod tests {
 
         let mismatched = tempfile::tempdir().expect("tempdir");
         let (slot, _) = git_checkout_slot(mismatched.path(), Some("0000000"));
-        let source = super::detect_unit_source(&parse(&slot), Some(&slot), &cache, &ctx)
+        let source = super::detect_unit_source(&parse(&slot), Some(&slot), None, &cache, &ctx)
             .await
             .expect("detection reads the checkout");
         assert_eq!(

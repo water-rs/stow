@@ -129,10 +129,17 @@ impl RegistryError {
         matches!(self.kind, RegistryErrorKind::Transport(_))
     }
 
-    pub(crate) fn transport(what: &str, url: &str, error: impl std::fmt::Display) -> Self {
+    pub(crate) fn transport(what: &str, url: &str, error: impl std::error::Error) -> Self {
+        let mut message = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            use std::fmt::Write as _;
+            let _ = write!(message, ": {cause}");
+            source = cause.source();
+        }
         Self {
             what: format!("{what} {url}"),
-            kind: RegistryErrorKind::Transport(error.to_string()),
+            kind: RegistryErrorKind::Transport(message),
         }
     }
 

@@ -676,13 +676,22 @@ impl<O: Origin> Session<O> {
             .clone()
             .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
         resolve_native_target_cpu(&mut parsed, &self.env_cache).await;
-        let source = match post.env.manifest_dir() {
-            Ok(manifest_dir) => {
-                detect_unit_source(&parsed, manifest_dir.as_deref(), &self.env_cache, &self.ctx)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
-            Err(error) => Err(error),
+        if parsed.build_script_out_dir.is_none()
+            && let Ok(Some(out_dir)) = post.env.out_dir()
+        {
+            parsed.build_script_out_dir = Some(out_dir);
+        }
+        let source = match (post.env.manifest_dir(), post.env.cwd()) {
+            (Ok(manifest_dir), Ok(cwd)) => detect_unit_source(
+                &parsed,
+                manifest_dir.as_deref(),
+                cwd.as_deref(),
+                &self.env_cache,
+                &self.ctx,
+            )
+            .await
+            .map_err(|error| error.to_string()),
+            (Err(error), _) | (_, Err(error)) => Err(error),
         };
         match source {
             Ok(source) => {

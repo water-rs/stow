@@ -1,12 +1,13 @@
 //! Units the public cache cannot carry still earn the local cache, and
-//! nothing about them leaves the machine (stow#1006).
+//! nothing about them leaves the machine (stow#1006, stow#978).
 //!
-//! A git dependency is keyed by the commit its checkout resolves to, a
-//! crates.io unit compiled under extra codegen flags by those flags. Both
-//! are served to a second project from the local cache, are never looked
-//! up remotely, and are never journaled as misses, and neither is a
-//! crates.io unit compiled over one of them. A path dependency, a
-//! workspace member and the package named by `-p` are never stored.
+//! A git dependency is keyed by the commit its checkout resolves to, a path
+//! dependency or workspace member by its source tree digest, a primary
+//! package's library/staticlib/proc-macro when incremental compilation is off,
+//! a staticlib unit, and a crates.io unit compiled under extra codegen flags
+//! by those flags. All of them are served from the local cache across clean
+//! target directories and checkouts, invalidate when their source or flags
+//! change, are never looked up remotely, and are never journaled as misses.
 
 mod support;
 
@@ -469,73 +470,411 @@ fn a_crates_io_unit_under_extra_codegen_is_local_only() {
         "the served build stored entries of its own"
     );
 
-    scenario.assert_nothing_reported(&stored, &[first_target.as_path(), second_target.as_path()]);
-
-    // The stock build keys apart: a second, public entry per crate.
-    scenario.build(&first, &["build", "--offline"], &[]);
-    let both = scenario.entries();
-    for package in ["cfg-if", "memchr"] {
-        let rows = entries_for(&both, package);
-        assert_eq!(rows.len(), 2, "{package} did not key apart: {both:#?}");
-        assert_ne!(rows[0].compile_key, rows[1].compile_key);
+    // Different extra codegen flags miss cleanly and key apart from the first
+    // custom-flag build.
+    let other_flags = [("RUSTFLAGS", "-C target-cpu=generic -C overflow-checks=off")];
+    let (other_build, other_target) = scenario.build(&first, &["build", "--offline"], &other_flags);
+    let other_stderr = stderr_of(&other_build);
+    for package in ["cfg_if", "memchr"] {
         assert!(
-            rows.iter().any(|row| row.reach == PUBLIC)
-                && rows.iter().any(|row| row.reach == LOCAL_ONLY),
-            "{package} lost a reach: {both:#?}"
+            !logged(&other_stderr, SERVED_LOCALLY, package),
+            "{package} served across different custom codegen flags:\n{other_stderr}"
+        );
+    }
+    let after_other = scenario.entries();
+    for package in ["cfg-if", "memchr"] {
+        let rows = entries_for(&after_other, package);
+        assert_eq!(
+            rows.len(),
+            2,
+            "{package} under second flag set did not store a distinct entry: {after_other:#?}"
+        );
+        assert_ne!(rows[0].compile_key, rows[1].compile_key);
+        assert!(rows.iter().all(|row| row.reach == LOCAL_ONLY));
+    }
+
+    scenario.assert_nothing_reported(
+        &after_other,
+        &[
+            first_target.as_path(),
+            second_target.as_path(),
+            other_target.as_path(),
+        ],
+    );
+
+    // The stock build keys apart: a third, public entry per crate.
+    scenario.build(&first, &["build", "--offline"], &[]);
+    let all = scenario.entries();
+    for package in ["cfg-if", "memchr"] {
+        let rows = entries_for(&all, package);
+        assert_eq!(rows.len(), 3, "{package} did not key apart: {all:#?}");
+        let keys = rows
+            .iter()
+            .map(|row| row.compile_key.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(keys.len(), 3, "{package} keys collided: {all:#?}");
+        assert_eq!(
+            rows.iter().filter(|row| row.reach == PUBLIC).count(),
+            1,
+            "{package} stock entry must be public: {all:#?}"
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row.reach == LOCAL_ONLY).count(),
+            2,
+            "{package} custom-flag entries must be local-only: {all:#?}"
         );
     }
 }
 
-/// A path dependency, a workspace member and the package `-p` names (the
-/// primary package of its build) are never stored.
-#[test]
-fn path_members_and_primary_packages_are_never_stored() {
-    let mut scenario = Scenario::new();
-    let project = scenario.project_dir("probe");
-    let outside = scenario.project_dir("pathdep");
-    std::fs::create_dir_all(outside.join("src")).expect("create src");
+/// Write a path dependency and a two-member workspace (`member` depending on
+/// `pathdep`, and root `probe` depending on both) inside `checkout_root`.
+fn write_path_and_workspace_checkout(
+    checkout_root: &Path,
+    cargo_home: &Path,
+    leaf_body: &str,
+) -> PathBuf {
+    let outside = checkout_root.join("pathdep");
+    std::fs::create_dir_all(outside.join("src")).expect("create pathdep src");
     std::fs::write(
         outside.join("Cargo.toml"),
         "[package]\nname = \"pathdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
-    .expect("write manifest");
-    std::fs::write(outside.join("src").join("lib.rs"), "pub fn leaf() {}\n").expect("write lib");
+    .expect("write pathdep manifest");
+    std::fs::write(outside.join("src").join("lib.rs"), leaf_body).expect("write pathdep lib");
+
+    let project = checkout_root.join("probe");
     let member = project.join("member");
-    std::fs::create_dir_all(member.join("src")).expect("create src");
+    std::fs::create_dir_all(member.join("src")).expect("create member src");
     std::fs::write(
         member.join("Cargo.toml"),
-        "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\npathdep = { path = \"../../pathdep\" }\n",
     )
-    .expect("write manifest");
-    std::fs::write(member.join("src").join("lib.rs"), "pub fn leaf() {}\n").expect("write lib");
+    .expect("write member manifest");
+    std::fs::write(
+        member.join("src").join("lib.rs"),
+        "pub fn wrapped() -> u32 { pathdep::leaf() + 1 }\n",
+    )
+    .expect("write member lib");
+
     write_project(
         &project,
-        scenario.cargo_home.path(),
+        cargo_home,
         "probe",
-        "cfg-if = \"1\"\nmember = { path = \"member\" }\npathdep = { path = \"../pathdep\" }",
+        "member = { path = \"member\" }\npathdep = { path = \"../pathdep\" }",
         "[workspace]\nmembers = [\"member\"]\n",
     );
+    std::fs::write(
+        project.join("src").join("main.rs"),
+        "fn main() { let _ = member::wrapped(); }\n",
+    )
+    .expect("write probe main");
+    project
+}
 
-    scenario.build(&project, &["build", "--offline", "--workspace"], &[]);
-    let stored = scenario.entries();
-    let names = stored
-        .iter()
-        .map(|entry| rustc_name(&entry.crate_name))
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        names,
-        std::collections::BTreeSet::from(["cfg_if".to_owned()]),
-        "only the registry dependency may be stored: {stored:#?}"
+/// Path dependencies and non-primary workspace members are stored in `local/`,
+/// hit across clean target directories AND across separate checkouts (binding
+/// dependents via materialized outputs), invalidate when source content
+/// changes, and never leak to the remote cache (stow#978).
+#[test]
+fn path_dependencies_and_workspace_members_hit_local_cache_across_checkouts() {
+    let scenario = Scenario::new();
+    let checkout_a = scenario.project_dir("checkout-a");
+    let project_a = write_path_and_workspace_checkout(
+        &checkout_a,
+        scenario.cargo_home.path(),
+        "pub fn leaf() -> u32 { 41 }\n",
     );
 
-    // `-p cfg-if` makes the registry package the build's primary
-    // package: a fresh cache holds nothing afterwards.
-    scenario.cache = support::tempdir().expect("fresh cache dir");
-    scenario.build(&project, &["build", "--offline", "-p", "cfg-if"], &[]);
+    // Build root package `probe` (non-primary `pathdep` and `member` are
+    // compiled as dependencies without incremental compilation).
+    let (first_build, first_target) = scenario.build(&project_a, &["build", "--offline"], &[]);
+    let first_stderr = stderr_of(&first_build);
+    let stored = scenario.entries();
+    for package in ["pathdep", "member"] {
+        let rows = entries_for(&stored, package);
+        assert_eq!(
+            rows.len(),
+            1,
+            "{package} was not stored in local/: {stored:#?}"
+        );
+        assert_eq!(rows[0].reach, LOCAL_ONLY, "{package} must be local-only");
+        assert!(
+            logged(&first_stderr, NOT_JOURNALED, package),
+            "{package} was journaled:\n{first_stderr}"
+        );
+    }
+    // The binary target `probe` is never stored.
+    assert!(
+        entries_for(&stored, "probe").is_empty(),
+        "binary target must not be stored: {stored:#?}"
+    );
+
+    // A second checkout in a completely different directory with identical
+    // source hits `local/` for both `pathdep` and its dependent `member`.
+    let checkout_b = scenario.project_dir("checkout-b");
+    let project_b = write_path_and_workspace_checkout(
+        &checkout_b,
+        scenario.cargo_home.path(),
+        "pub fn leaf() -> u32 { 41 }\n",
+    );
+    let (second_build, second_target) = scenario.build(&project_b, &["build", "--offline"], &[]);
+    let second_stderr = stderr_of(&second_build);
+    for package in ["pathdep", "member"] {
+        assert!(
+            logged(&second_stderr, SERVED_LOCALLY, package),
+            "{package} did not hit local/ across checkouts:\n{second_stderr}"
+        );
+    }
     assert_eq!(
-        scenario.entries(),
-        Vec::<StoredEntry>::new(),
-        "the primary package was stored"
+        scenario.entries().len(),
+        stored.len(),
+        "served build across checkouts stored duplicate entries"
+    );
+
+    // Editing `pathdep` invalidates BOTH `pathdep` and its dependent `member`.
+    std::fs::write(
+        checkout_b.join("pathdep").join("src").join("lib.rs"),
+        "pub fn leaf() -> u32 { 99 }\n",
+    )
+    .expect("edit pathdep lib.rs");
+    let (edited_build, edited_target) = scenario.build(&project_b, &["build", "--offline"], &[]);
+    let edited_stderr = stderr_of(&edited_build);
+    for package in ["pathdep", "member"] {
+        assert!(
+            !logged(&edited_stderr, SERVED_LOCALLY, package),
+            "{package} served stale artifact after pathdep source edit:\n{edited_stderr}"
+        );
+    }
+    let after_edit = scenario.entries();
+    for package in ["pathdep", "member"] {
+        let keys = entries_for(&after_edit, package)
+            .into_iter()
+            .map(|entry| entry.compile_key.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            keys.len(),
+            2,
+            "{package} did not key apart after source edit: {after_edit:#?}"
+        );
+    }
+
+    // Rebuilding with the edited source in a fresh target dir hits the new entries.
+    let (repeat_build, repeat_target) = scenario.build(&project_b, &["build", "--offline"], &[]);
+    let repeat_stderr = stderr_of(&repeat_build);
+    for package in ["pathdep", "member"] {
+        assert!(
+            logged(&repeat_stderr, SERVED_LOCALLY, package),
+            "{package} did not hit local/ on repeat after edit:\n{repeat_stderr}"
+        );
+    }
+
+    let (_remote, remote_target) = scenario.remote_index_build(&project_b, &after_edit, &[]);
+    scenario.assert_nothing_reported(
+        &after_edit,
+        &[
+            first_target.as_path(),
+            second_target.as_path(),
+            edited_target.as_path(),
+            repeat_target.as_path(),
+            remote_target.as_path(),
+        ],
+    );
+}
+
+/// Primary packages (`CARGO_PRIMARY_PACKAGE=1`) are stored in `local/` when
+/// incremental compilation is off (`CARGO_INCREMENTAL=0` or `--release`) for
+/// library units, stay uncached when incremental compilation is enabled, and
+/// never touch the remote cache (stow#978).
+#[test]
+fn primary_library_packages_hit_local_cache_when_incremental_is_off() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("primary-lib");
+    std::fs::create_dir_all(project.join("src")).expect("create src");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"primary-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        project.join("src").join("lib.rs"),
+        "pub fn answer() -> u32 { 42 }\n",
+    )
+    .expect("write lib.rs");
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    // With incremental compilation enabled, the primary package is NOT stored.
+    let (_, inc_target) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "1")],
+    );
+    assert!(
+        entries_for(&scenario.entries(), "primary-lib").is_empty(),
+        "incremental primary package must not be stored: {:#?}",
+        scenario.entries()
+    );
+
+    // With `CARGO_INCREMENTAL=0`, the primary library stores in `local/` and
+    // hits on a clean target dir.
+    let (no_inc_first, no_inc_first_target) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    let no_inc_entries = scenario.entries();
+    let rows = entries_for(&no_inc_entries, "primary-lib");
+    assert_eq!(
+        rows.len(),
+        1,
+        "CARGO_INCREMENTAL=0 primary library was not stored: {no_inc_entries:#?}"
+    );
+    assert_eq!(rows[0].reach, LOCAL_ONLY);
+    assert!(
+        logged(&stderr_of(&no_inc_first), NOT_JOURNALED, "primary_lib"),
+        "primary library was journaled:\n{}",
+        stderr_of(&no_inc_first)
+    );
+
+    let (no_inc_second, no_inc_second_target) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        logged(&stderr_of(&no_inc_second), SERVED_LOCALLY, "primary_lib"),
+        "CARGO_INCREMENTAL=0 primary library did not hit local/:\n{}",
+        stderr_of(&no_inc_second)
+    );
+
+    // Release builds turn incremental off by default: stores a second
+    // release-profile entry in `local/` and hits on repeat.
+    let (_, rel_first_target) = scenario.build(&project, &["build", "--offline", "--release"], &[]);
+    let (rel_second, rel_second_target) =
+        scenario.build(&project, &["build", "--offline", "--release"], &[]);
+    assert!(
+        logged(&stderr_of(&rel_second), SERVED_LOCALLY, "primary_lib"),
+        "release primary library did not hit local/:\n{}",
+        stderr_of(&rel_second)
+    );
+    let after_release = scenario.entries();
+    assert_eq!(
+        entries_for(&after_release, "primary-lib").len(),
+        2,
+        "dev and release primary library entries must both exist: {after_release:#?}"
+    );
+
+    // Editing the primary library source invalidates the cached release entry.
+    std::fs::write(
+        project.join("src").join("lib.rs"),
+        "pub fn answer() -> u32 { 7 }\n",
+    )
+    .expect("edit lib.rs");
+    let (rel_edited, rel_edited_target) =
+        scenario.build(&project, &["build", "--offline", "--release"], &[]);
+    assert!(
+        !logged(&stderr_of(&rel_edited), SERVED_LOCALLY, "primary_lib"),
+        "edited primary library served stale entry:\n{}",
+        stderr_of(&rel_edited)
+    );
+
+    let final_entries = scenario.entries();
+    scenario.assert_nothing_reported(
+        &final_entries,
+        &[
+            inc_target.as_path(),
+            no_inc_first_target.as_path(),
+            no_inc_second_target.as_path(),
+            rel_first_target.as_path(),
+            rel_second_target.as_path(),
+            rel_edited_target.as_path(),
+        ],
+    );
+}
+
+/// Staticlib units (`crate-type = ["staticlib"]`) are stored in `local/`,
+/// materialize the platform archive across clean target dirs, invalidate when
+/// source changes, and never touch the remote cache (stow#978).
+#[test]
+fn staticlib_units_hit_local_cache_and_invalidate_on_source_change() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("c-archive");
+    std::fs::create_dir_all(project.join("src")).expect("create src");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"c-archive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\ncrate-type = [\"staticlib\"]\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        project.join("src").join("lib.rs"),
+        "#[no_mangle]\npub extern \"C\" fn stow_staticlib_val() -> u32 { 1 }\n",
+    )
+    .expect("write lib.rs");
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    let (first_build, first_target) =
+        scenario.build(&project, &["build", "--offline", "--release"], &[]);
+    let stored = scenario.entries();
+    let rows = entries_for(&stored, "c-archive");
+    assert_eq!(
+        rows.len(),
+        1,
+        "staticlib was not stored in local/: {stored:#?}"
+    );
+    assert_eq!(rows[0].reach, LOCAL_ONLY, "staticlib must be local-only");
+    assert!(
+        logged(&stderr_of(&first_build), NOT_JOURNALED, "c_archive"),
+        "staticlib was journaled:\n{}",
+        stderr_of(&first_build)
+    );
+
+    let (second_build, second_target) =
+        scenario.build(&project, &["build", "--offline", "--release"], &[]);
+    assert!(
+        logged(&stderr_of(&second_build), SERVED_LOCALLY, "c_archive"),
+        "staticlib did not hit local/ on clean target dir:\n{}",
+        stderr_of(&second_build)
+    );
+    let archive_name = if cfg!(all(windows, target_env = "msvc")) {
+        "c_archive.lib"
+    } else {
+        "libc_archive.a"
+    };
+    let archive_path = second_target.join("release").join(archive_name);
+    assert!(
+        archive_path.is_file(),
+        "served staticlib archive missing at {}",
+        archive_path.display()
+    );
+
+    // Editing source invalidates the staticlib entry.
+    std::fs::write(
+        project.join("src").join("lib.rs"),
+        "#[no_mangle]\npub extern \"C\" fn stow_staticlib_val() -> u32 { 2 }\n",
+    )
+    .expect("edit lib.rs");
+    let (edited_build, edited_target) =
+        scenario.build(&project, &["build", "--offline", "--release"], &[]);
+    assert!(
+        !logged(&stderr_of(&edited_build), SERVED_LOCALLY, "c_archive"),
+        "edited staticlib served stale archive:\n{}",
+        stderr_of(&edited_build)
+    );
+    let after_edit = scenario.entries();
+    assert_eq!(
+        entries_for(&after_edit, "c-archive").len(),
+        2,
+        "edited staticlib did not store a distinct entry: {after_edit:#?}"
+    );
+
+    scenario.assert_nothing_reported(
+        &after_edit,
+        &[
+            first_target.as_path(),
+            second_target.as_path(),
+            edited_target.as_path(),
+        ],
     );
 }
 

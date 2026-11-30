@@ -21,6 +21,7 @@ use crate::daemon::DaemonProbe;
 use crate::daemon::client::Restarted;
 use crate::fetch;
 use crate::index;
+use crate::index_schedule::{self, SchedulePlan};
 use crate::mold;
 use crate::resolve;
 use crate::rustc_args::{detect_rustc_host_target, detect_rustc_version};
@@ -82,6 +83,7 @@ struct SetupPlan {
     mold: mold::GlobalMoldPlan,
     stale_project_configs: Vec<PathBuf>,
     daemon_service: Option<DaemonServicePlan>,
+    index_refresh_schedule: Option<SchedulePlan>,
     skill_targets: Vec<SkillTargetPlan>,
     fetch_index_slice: bool,
 }
@@ -95,6 +97,7 @@ struct SetupOutcome {
     selects_mold: bool,
     cleaned_stale_configs: Vec<PathBuf>,
     daemon_service: Option<DaemonServicePlan>,
+    index_refresh_schedule: Option<SchedulePlan>,
     installed_skills: Vec<PathBuf>,
 }
 
@@ -267,6 +270,9 @@ fn render_setup_plan_extras(out: &mut String, plan: &SetupPlan, palette: Palette
             }
         }
     }
+    if let Some(schedule) = &plan.index_refresh_schedule {
+        render_setup_plan_schedule(out, schedule, palette);
+    }
     for skill in &plan.skill_targets {
         let note = match skill.mode {
             SkillPlanMode::Install => palette.ok("(install)"),
@@ -294,6 +300,35 @@ fn render_setup_plan_extras(out: &mut String, plan: &SetupPlan, palette: Palette
             "index slice",
             format!("{} / rustc {}", plan.host_target, plan.rustc_version),
         );
+    }
+}
+
+fn render_setup_plan_schedule(out: &mut String, schedule: &SchedulePlan, palette: Palette) {
+    match schedule {
+        SchedulePlan::LaunchAgent { plist, label } => {
+            push_kv(
+                out,
+                palette,
+                "index refresh",
+                format!("{} {}", plist.display(), palette.dim(format!("({label})"))),
+            );
+        }
+        SchedulePlan::SystemdTimer { timer, .. } => {
+            push_kv(
+                out,
+                palette,
+                "index refresh",
+                format!("{} {}", timer.display(), palette.dim("(systemd timer)")),
+            );
+        }
+        SchedulePlan::WindowsTask { name } => {
+            push_kv(
+                out,
+                palette,
+                "index refresh",
+                format!("{name} {}", palette.dim("(Windows Task Scheduler)")),
+            );
+        }
     }
 }
 
@@ -347,6 +382,31 @@ fn render_setup_complete(outcome: &SetupOutcome, palette: Palette) -> String {
             }
             DaemonServicePlan::ScheduledTask { name } => {
                 push_kv(&mut out, palette, "scheduled task", name);
+            }
+        }
+    }
+    if let Some(schedule) = &outcome.index_refresh_schedule {
+        match schedule {
+            SchedulePlan::LaunchAgent { plist, .. } => {
+                push_kv(&mut out, palette, "index refresh", plist.display());
+            }
+            SchedulePlan::SystemdTimer {
+                timer, activated, ..
+            } => {
+                let note = if *activated {
+                    String::new()
+                } else {
+                    format!(" {}", palette.dim("(unit written; no systemd user bus)"))
+                };
+                push_kv(
+                    &mut out,
+                    palette,
+                    "index refresh",
+                    format!("{}{note}", timer.display()),
+                );
+            }
+            SchedulePlan::WindowsTask { name } => {
+                push_kv(&mut out, palette, "index refresh", name);
             }
         }
     }
@@ -425,6 +485,7 @@ async fn prepare_setup(
         mold: mold_plan,
         stale_project_configs: stale_configs,
         daemon_service: planned_daemon_service()?,
+        index_refresh_schedule: planned_index_schedule(args)?,
         skill_targets: planned_skill_targets(args, interactive)?,
         fetch_index_slice: stow_config.cache.reaches_network(),
     };
@@ -505,7 +566,7 @@ async fn apply_setup(
     if prepared.stow_config.cache.reaches_network()
         && stow_types::identity::is_stable_rustc_version(&prepared.plan.rustc_version)
     {
-        index::ensure_slice(
+        index::ensure_slice_patient(
             &prepared.stow_config,
             &prepared.plan.host_target,
             &prepared.plan.rustc_version,
@@ -546,6 +607,12 @@ async fn apply_setup(
     #[cfg(not(any(target_os = "macos", windows)))]
     let installed_service = None;
 
+    let installed_schedule = if args.no_schedule {
+        None
+    } else {
+        install_index_schedule(&wrappers.runtime_executable).await?
+    };
+
     let installed_skills = maybe_setup_stow_skill(args, prepared.interactive).await?;
     Ok(SetupOutcome {
         config_path,
@@ -554,8 +621,259 @@ async fn apply_setup(
         selects_mold,
         cleaned_stale_configs: cleaned,
         daemon_service: installed_service,
+        index_refresh_schedule: installed_schedule,
         installed_skills,
     })
+}
+
+/// `stow uninstall`: remove stow's global cargo config wiring, daemon login
+/// service, and periodic index-refresh scheduled task. Idempotent.
+pub async fn uninstall_project(state_db: &StateDb) -> stow_types::error::Result<()> {
+    let _ = state_db;
+    let palette = Palette::for_stdout();
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", palette.ok_bold("stow uninstall complete"));
+
+    if let Some(removed_schedule) = uninstall_index_schedule().await? {
+        push_kv(&mut out, palette, "removed schedule", removed_schedule);
+    }
+    if let Some(removed_service) = uninstall_daemon_service().await? {
+        push_kv(&mut out, palette, "removed service", removed_service);
+    }
+    if let Ok(cargo_home) = config::require_cargo_home() {
+        let config_path = cargo_home.join("config.toml");
+        if async_fs::metadata(&config_path).await.is_ok() {
+            let contents = async_fs::read_to_string(&config_path)
+                .await
+                .wrap_err_with(|| format!("read {}", config_path.display()))?;
+            let mut document = contents
+                .parse::<DocumentMut>()
+                .wrap_err_with(|| format!("parse {}", config_path.display()))?;
+            clean_stow_owned_entries(&mut document, LinkerSelection::Strip);
+            async_fs::write(&config_path, document.to_string())
+                .await
+                .wrap_err_with(|| format!("write {}", config_path.display()))?;
+            push_kv(&mut out, palette, "cleaned config", config_path.display());
+        }
+    }
+    write_stdout(&out)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_user_units_dir() -> stow_types::error::Result<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return Ok(path.join("systemd").join("user"));
+        }
+    }
+    let home = user_home_dir().ok_or_else(|| stow_types::stow_error!("resolve home directory"))?;
+    Ok(home.join(".config").join("systemd").join("user"))
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(clippy::unnecessary_wraps)
+)]
+fn planned_index_schedule(args: &SetupArgs) -> stow_types::error::Result<Option<SchedulePlan>> {
+    if args.no_schedule {
+        return Ok(None);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let plist = user_home_dir()
+            .ok_or_else(|| stow_types::stow_error!("resolve home directory"))?
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{}.plist", index_schedule::MACOS_LABEL));
+        Ok(Some(SchedulePlan::LaunchAgent {
+            plist,
+            label: index_schedule::MACOS_LABEL.to_owned(),
+        }))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let units = systemd_user_units_dir()?;
+        Ok(Some(SchedulePlan::SystemdTimer {
+            service: units.join(index_schedule::SYSTEMD_SERVICE),
+            timer: units.join(index_schedule::SYSTEMD_TIMER),
+            activated: true,
+        }))
+    }
+    #[cfg(windows)]
+    {
+        let run_dir = crate::daemon::RunDir::locate()?;
+        Ok(Some(SchedulePlan::WindowsTask {
+            name: index_schedule::windows_task_name(&run_dir),
+        }))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Ok(None)
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(clippy::unused_async, clippy::unnecessary_wraps)
+)]
+async fn install_index_schedule(
+    runtime_executable: &Path,
+) -> stow_types::error::Result<Option<SchedulePlan>> {
+    let runtime_executable = runtime_executable.to_owned();
+    #[cfg(target_os = "macos")]
+    {
+        let agents_dir = user_home_dir()
+            .ok_or_else(|| stow_types::stow_error!("resolve home directory"))?
+            .join("Library")
+            .join("LaunchAgents");
+        let installed = tokio::task::spawn_blocking(move || {
+            // SAFETY: `getuid` has no preconditions and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            let ctl = crate::daemon::launch_agent::SystemLaunchctl::for_label(
+                index_schedule::MACOS_LABEL,
+            );
+            index_schedule::install_macos(&agents_dir, &runtime_executable, uid, &ctl)
+        })
+        .await
+        .wrap_err("install the index-refresh launch agent")??;
+        Ok(Some(SchedulePlan::LaunchAgent {
+            plist: installed.plist,
+            label: index_schedule::MACOS_LABEL.to_owned(),
+        }))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let units_dir = systemd_user_units_dir()?;
+        let installed = tokio::task::spawn_blocking(move || {
+            let ctl = index_schedule::SystemSystemctl::from_env();
+            index_schedule::install_systemd(&units_dir, &runtime_executable, &ctl)
+        })
+        .await
+        .wrap_err("install the systemd index-refresh timer")??;
+        Ok(Some(SchedulePlan::SystemdTimer {
+            service: installed.service,
+            timer: installed.timer,
+            activated: installed.activated,
+        }))
+    }
+    #[cfg(windows)]
+    {
+        let name = tokio::task::spawn_blocking(move || {
+            let run_dir = crate::daemon::RunDir::locate()?;
+            let sid = crate::daemon::windows::current_user_sid()
+                .wrap_err("read the current user's SID")?;
+            let schtasks = index_schedule::SystemSchtasks::from_env();
+            index_schedule::install_windows_with(&run_dir, &runtime_executable, &sid, &schtasks)
+        })
+        .await
+        .wrap_err("register the index-refresh scheduled task")??;
+        Ok(Some(SchedulePlan::WindowsTask { name }))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = runtime_executable;
+        Ok(None)
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(clippy::unused_async, clippy::unnecessary_wraps)
+)]
+async fn uninstall_index_schedule() -> stow_types::error::Result<Option<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        let agents_dir = user_home_dir()
+            .ok_or_else(|| stow_types::stow_error!("resolve home directory"))?
+            .join("Library")
+            .join("LaunchAgents");
+        let label = index_schedule::MACOS_LABEL.to_owned();
+        let removed = tokio::task::spawn_blocking(move || {
+            // SAFETY: `getuid` has no preconditions and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            let ctl = crate::daemon::launch_agent::SystemLaunchctl::for_label(
+                index_schedule::MACOS_LABEL,
+            );
+            index_schedule::uninstall_macos(&agents_dir, uid, &ctl)
+        })
+        .await
+        .wrap_err("uninstall the index-refresh launch agent")??;
+        Ok(removed.then_some(label))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let units_dir = systemd_user_units_dir()?;
+        let removed = tokio::task::spawn_blocking(move || {
+            let ctl = index_schedule::SystemSystemctl::from_env();
+            index_schedule::uninstall_systemd(&units_dir, &ctl)
+        })
+        .await
+        .wrap_err("uninstall the systemd index-refresh timer")??;
+        Ok(removed.then(|| index_schedule::SYSTEMD_TIMER.to_owned()))
+    }
+    #[cfg(windows)]
+    {
+        let removed = tokio::task::spawn_blocking(move || {
+            let run_dir = crate::daemon::RunDir::locate()?;
+            let name = index_schedule::windows_task_name(&run_dir);
+            let schtasks = index_schedule::SystemSchtasks::from_env();
+            Ok::<_, stow_types::error::Error>(
+                index_schedule::uninstall_windows_with(&run_dir, &schtasks)?.then_some(name),
+            )
+        })
+        .await
+        .wrap_err("unregister the index-refresh scheduled task")??;
+        Ok(removed)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Ok(None)
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", windows)),
+    allow(clippy::unused_async, clippy::unnecessary_wraps)
+)]
+async fn uninstall_daemon_service() -> stow_types::error::Result<Option<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        let agents_dir = user_home_dir()
+            .ok_or_else(|| stow_types::stow_error!("resolve home directory"))?
+            .join("Library")
+            .join("LaunchAgents");
+        let label = crate::daemon::launch_agent::LABEL.to_owned();
+        let removed = tokio::task::spawn_blocking(move || {
+            // SAFETY: `getuid` has no preconditions and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            let ctl = crate::daemon::launch_agent::SystemLaunchctl::from_env();
+            crate::daemon::launch_agent::uninstall(&agents_dir, uid, &ctl)
+        })
+        .await
+        .wrap_err("uninstall the daemon launch agent")??;
+        Ok(removed.then_some(label))
+    }
+    #[cfg(windows)]
+    {
+        let removed = tokio::task::spawn_blocking(move || {
+            let run_dir = crate::daemon::RunDir::locate()?;
+            let name = crate::daemon::scheduled_task::task_name(&run_dir);
+            Ok::<_, stow_types::error::Error>(
+                crate::daemon::scheduled_task::unregister(&run_dir)
+                    .ok()
+                    .map(|()| name),
+            )
+        })
+        .await
+        .wrap_err("unregister the daemon scheduled task")??;
+        Ok(removed)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Ok(None)
+    }
 }
 
 /// Compute the daemon login service target for this platform without writing.
@@ -1741,29 +2059,57 @@ pub async fn index_status(state_db: &StateDb) -> stow_types::error::Result<()> {
     Ok(())
 }
 
+/// Resolve the `rustc` executable active at run time: `PATH` / `RUSTC` first,
+/// falling back to `$CARGO_HOME/bin/rustc` so scheduled tasks running under a
+/// minimal service `PATH` (launchd / systemd) still find rustup's `rustc`
+/// (stow#1035).
+fn resolve_runtime_rustc(env: &SessionEnv) -> std::ffi::OsString {
+    if let Some(explicit) = env.var_os("RUSTC")
+        && !explicit.is_empty()
+    {
+        return explicit.to_os_string();
+    }
+    let exe_name = format!("rustc{}", std::env::consts::EXE_SUFFIX);
+    if let Some(path) = env.var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(&exe_name);
+            if candidate.is_file() {
+                return candidate.into_os_string();
+            }
+        }
+    }
+    if let Some(cargo_home) = env.cargo_home() {
+        let candidate = cargo_home.join("bin").join(&exe_name);
+        if candidate.is_file() {
+            return candidate.into_os_string();
+        }
+    }
+    std::ffi::OsString::from("rustc")
+}
+
 async fn resolve_index_target(overridden: Option<String>) -> stow_types::error::Result<String> {
-    match overridden {
-        Some(target) => Ok(target),
-        None => detect_rustc_host_target(
-            std::ffi::OsStr::new("rustc"),
-            &SessionEnv::of_this_process()?,
-        )
-        .await
-        .map_err(|error| stow_types::stow_error!("detect rustc host target: {error}")),
+    if let Some(target) = overridden {
+        Ok(target)
+    } else {
+        let env = SessionEnv::of_this_process()?;
+        let rustc = resolve_runtime_rustc(&env);
+        detect_rustc_host_target(&rustc, &env)
+            .await
+            .map_err(|error| stow_types::stow_error!("detect rustc host target: {error}"))
     }
 }
 
 async fn resolve_index_rustc_version(
     overridden: Option<String>,
 ) -> stow_types::error::Result<String> {
-    match overridden {
-        Some(rustc_version) => Ok(rustc_version),
-        None => detect_rustc_version(
-            std::ffi::OsStr::new("rustc"),
-            &SessionEnv::of_this_process()?,
-        )
-        .await
-        .map_err(|error| stow_types::stow_error!("detect rustc version: {error}")),
+    if let Some(rustc_version) = overridden {
+        Ok(rustc_version)
+    } else {
+        let env = SessionEnv::of_this_process()?;
+        let rustc = resolve_runtime_rustc(&env);
+        detect_rustc_version(&rustc, &env)
+            .await
+            .map_err(|error| stow_types::stow_error!("detect rustc version: {error}"))
     }
 }
 
@@ -3511,6 +3857,12 @@ mod tests {
             daemon_service: Some(super::DaemonServicePlan::LaunchAgent {
                 plist: PathBuf::from("/Users/u/Library/LaunchAgents/dev.waterui.stow.plist"),
                 label: "dev.waterui.stow".to_owned(),
+            }),
+            index_refresh_schedule: Some(super::SchedulePlan::LaunchAgent {
+                plist: PathBuf::from(
+                    "/Users/u/Library/LaunchAgents/dev.waterui.stow.index-refresh.plist",
+                ),
+                label: "dev.waterui.stow.index-refresh".to_owned(),
             }),
             skill_targets: vec![super::SkillTargetPlan {
                 path: PathBuf::from("/Users/u/.agents/skills/stow/SKILL.md"),

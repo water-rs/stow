@@ -9,7 +9,7 @@ use stow_types::artifact::{ArtifactKind, RustCrateType};
 use stow_types::bundle::{
     ArtifactBundleFile, STOW_BUILD_SCRIPT_MEDIA_TYPE, STOW_BUNDLE_MANIFEST_PATH,
     STOW_DYLIB_MEDIA_TYPE, STOW_PROC_MACRO_MEDIA_TYPE, STOW_RLIB_MEDIA_TYPE, STOW_RMETA_MEDIA_TYPE,
-    SigstoreSignature,
+    STOW_STATICLIB_MEDIA_TYPE, SigstoreSignature,
 };
 use stow_types::error::Context;
 use stow_types::identity::{CrateName, DependencyCompileKeyIdentity};
@@ -2319,6 +2319,12 @@ pub fn materialized_output_paths(
     {
         paths.push(path);
     }
+    if let Some(path) = parsed
+        .output_staticlib_path(host)
+        .map_err(stow_types::error::Error::msg)?
+    {
+        paths.push(path);
+    }
     Ok(paths)
 }
 
@@ -3017,12 +3023,50 @@ pub fn local_build_output_specs(
             media_type: match crate::parsed_artifact_kind(parsed)? {
                 ArtifactKind::ProcMacro => STOW_PROC_MACRO_MEDIA_TYPE,
                 ArtifactKind::BuildScript => STOW_BUILD_SCRIPT_MEDIA_TYPE,
-                ArtifactKind::Rlib | ArtifactKind::Dylib => STOW_DYLIB_MEDIA_TYPE,
+                ArtifactKind::Rlib | ArtifactKind::Dylib | ArtifactKind::Staticlib => {
+                    STOW_DYLIB_MEDIA_TYPE
+                }
             },
             sha256: String::new(),
         });
     }
+    if parsed.emit.contains("link") && parsed.produces_staticlib() {
+        outputs.push(staticlib_output_spec(parsed, stable_parsed, host)?);
+    }
     Ok(outputs)
+}
+
+fn staticlib_output_spec(
+    parsed: &ParsedRustcArgs,
+    stable_parsed: &ParsedRustcArgs,
+    host: &str,
+) -> stow_types::error::Result<LocalBuildOutput> {
+    let source = parsed
+        .output_staticlib_path(host)
+        .map_err(stow_types::error::Error::msg)?
+        .ok_or_else(|| {
+            stow_types::stow_error!(
+                "staticlib output path unavailable for crate {}",
+                parsed.crate_name
+            )
+        })?;
+    let file_name = output_file_name(
+        &stable_parsed
+            .output_staticlib_path(host)
+            .map_err(stow_types::error::Error::msg)?
+            .ok_or_else(|| {
+                stow_types::stow_error!(
+                    "stable staticlib output path unavailable for crate {}",
+                    stable_parsed.crate_name
+                )
+            })?,
+    )?;
+    Ok(LocalBuildOutput {
+        source,
+        file_name,
+        media_type: STOW_STATICLIB_MEDIA_TYPE,
+        sha256: String::new(),
+    })
 }
 
 /// Hash each output's source bytes — once per compile, so the local store

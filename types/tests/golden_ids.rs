@@ -111,6 +111,7 @@ fn dev_compile_keys_keep_their_published_values() {
         embed_bitcode: false,
         link_options: &[],
         git_source: None,
+        path_source: None,
         extra_codegen: &[],
     })
     .unwrap();

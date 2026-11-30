@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-16"?>
+{#- Every element below is from the Task Scheduler 1.2 schema, https://learn.microsoft.com/windows/win32/taskschd/task-scheduler-schema, and runs unelevated under the current user's own SID. #}
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+	<RegistrationInfo>
+		<Description>Periodically refreshes the stow verified artifact index slice for the active rustc toolchain.</Description>
+	</RegistrationInfo>
+	<Triggers>
+		<LogonTrigger>
+			<Repetition>
+				<Interval>{{ interval }}</Interval>
+				<StopAtDurationEnd>false</StopAtDurationEnd>
+			</Repetition>
+			<Enabled>true</Enabled>
+			<UserId>{{ user_sid }}</UserId>
+		</LogonTrigger>
+	</Triggers>
+	<Principals>
+		<Principal id="Author">
+			<UserId>{{ user_sid }}</UserId>
+			<LogonType>InteractiveToken</LogonType>
+			<RunLevel>LeastPrivilege</RunLevel>
+		</Principal>
+	</Principals>
+	<Settings>
+		<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+		<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+		<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+		<AllowHardTerminate>true</AllowHardTerminate>
+		<StartWhenAvailable>true</StartWhenAvailable>
+		<AllowStartOnDemand>true</AllowStartOnDemand>
+		<Enabled>true</Enabled>
+		<Hidden>true</Hidden>
+		<ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+		<Priority>7</Priority>
+	</Settings>
+	<Actions Context="Author">
+		<Exec>
+			<Command>{{ program }}</Command>
+			<Arguments>index refresh</Arguments>
+		</Exec>
+	</Actions>
+</Task>

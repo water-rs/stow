@@ -83,6 +83,10 @@ const fn default_build_dir_min_free_bytes() -> u64 {
 /// eight stalled attempts (stow#977). Publishing keeps
 /// [`stow_oci::TransportPolicy::PATIENT`].
 const REGISTRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Connect bound for explicit one-shot setup and `stow index refresh`
+/// commands, which retry transient connect/timeout stalls instead of failing
+/// on a single 2 s scheduling pause (stow#1478).
+const SETUP_REGISTRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Which cache layers a stow process may use (stow#1007): the `[cache]` table
 /// of the global config, read by every stow process, with a flag on each
 /// cargo-running command overriding it for one run. The layers are
@@ -124,6 +128,7 @@ impl CacheLayers {
         match source {
             UnitSource::CratesIo { .. } => self.local_crates_io,
             UnitSource::Git { .. } => self.local_git,
+            UnitSource::Path { .. } => self.local_crates_io || self.local_git,
         }
     }
 
@@ -499,6 +504,23 @@ impl StowConfig {
             })
             .await?;
         Ok(http.clone())
+    }
+
+    /// Build a patient registry HTTP client for explicit one-shot commands
+    /// (`stow setup`, `stow index refresh`) that should ride out transient
+    /// loopback/connect scheduling stalls rather than fail on a single 2 s
+    /// connect timeout (stow#1478).
+    ///
+    /// # Errors
+    ///
+    /// The cache mode does not reach the network, or building the client fails.
+    pub async fn patient_registry_http(&self) -> stow_types::error::Result<stow_oci::RegistryHttp> {
+        self.require_network("a registry request")?;
+        stow_oci::RegistryHttp::new(stow_oci::TransportPolicy {
+            connect_timeout: Some(SETUP_REGISTRY_CONNECT_TIMEOUT),
+            retry_connect_failures: true,
+        })
+        .await
     }
 
     /// Get (lazily creating) this process's staging directory inside

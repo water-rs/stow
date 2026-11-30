@@ -259,6 +259,8 @@ impl MockStack {
                 .as_bytes(),
             );
             let _ = stream.write_all(body);
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         };
 
         if path.starts_with("/token") {
