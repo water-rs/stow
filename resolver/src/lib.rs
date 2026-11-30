@@ -13,6 +13,10 @@
 
 #![forbid(unsafe_code)]
 
+// Force bundled static zlib for cargo's C dependencies on musl targets.
+#[cfg(target_env = "musl")]
+use libz_sys as _;
+
 mod edges;
 mod emit;
 pub mod enqueue;
