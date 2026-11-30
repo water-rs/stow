@@ -45,19 +45,19 @@
           <h2 id="numbers-title" class="label">Measured</h2>
           <div class="figures">
             <div class="figure">
-              <p class="figure-value">2.88×</p>
-              <p class="figure-caption">median faster cold build across 13 popular Rust projects</p>
+              <p class="figure-value">4.90×</p>
+              <p class="figure-caption">median faster warm build across 13 popular Rust projects</p>
             </div>
             <div class="figure">
-              <p class="figure-value">4.76×</p>
-              <p class="figure-caption">best case (<code>sd</code>): 10.7 s of cargo becomes 2.2 s</p>
+              <p class="figure-value">15.89×</p>
+              <p class="figure-caption">best case (<code>fd</code>): 54.6 s of cargo becomes 3.4 s</p>
             </div>
             <div class="figure">
-              <p class="figure-value">234 s</p>
-              <p class="figure-caption">the whole suite with stow — 433 s with plain cargo, 61 s floor</p>
+              <p class="figure-value">75.5 s</p>
+              <p class="figure-caption">the whole suite with stow — 420.6 s with plain cargo, 44.1 s floor</p>
             </div>
           </div>
-          <p class="footnote">Cold <code>cargo build</code> against <code>stow build</code> with a preheated cache, 13 popular Rust projects, one machine, <code>dev</code> profile. Method and every row: <a href="{{ audit_url }}">the acceleration audit</a>.</p>
+          <p class="footnote">Cold <code>cargo build</code> against <code>stow build</code> with a warm local CoW cache (clean <code>target/</code>, workspace sources touched so first-party code recompiles apples-to-apples with floor; 65.2 s / 5.57× median on untouched checkouts), 13 popular Rust projects, one 4-core Linux machine with default <code>heel</code> <code>protect</code> isolation, <code>dev</code> profile. Method and every row: <a href="{{ audit_url }}">the acceleration audit</a>.</p>
         </div>
       </section>
 
@@ -84,7 +84,33 @@
               </div>
             </article>
           </div>
-          <p class="footnote">Each hit lands in your target directory as a copy-on-write clone of stow's local cache — on clone-capable filesystems (APFS, Btrfs, XFS with reflink, ReFS Dev Drive) ten projects that share a crate store its bytes once; elsewhere it is a plain copy. sccache keeps compressed entries and writes a full new copy into each target dir on every hit.</p>
+          <p class="footnote">Each hit lands in your target directory as a copy-on-write clone of stow's local cache — natively on APFS, Btrfs, XFS with reflink, and ReFS Dev Drive, and through stow's Linux FUSE virtual CoW layer on ext4, so ten projects that share a crate store its bytes once (falling back to a plain copy when FUSE is unavailable or on NTFS). The local cache covers crates.io, git, and workspace crates as well as build-script outputs and C/C++ objects. sccache keeps compressed entries and writes a full new copy into each target dir on every hit.</p>
+        </div>
+      </section>
+
+      <section class="how" id="security" aria-labelledby="security-title">
+        <div class="frame">
+          <h2 id="security-title" class="label">Sandboxed by default</h2>
+          <div class="cards">
+            <article class="window card">
+              <div class="window-title"><span>1/3</span><span>credentials &amp; persistence</span></div>
+              <div class="window-body">
+                <p>Under default configuration (<code>heel</code> <code>protect</code> on macOS and Linux, <code>strict</code> on Windows), <code>cargo</code>, <code>rustc</code>, every <code>build.rs</code>, proc-macro, and linker run inside an OS-level sandbox. Credential stores (SSH/GPG keys, cloud and registry tokens, browser profiles, macOS keychains) cannot be read, credential environment variables are stripped, and persistence paths (shell profiles, <code>.git/hooks</code>, launchd/systemd units) cannot be written.</p>
+              </div>
+            </article>
+            <article class="window card">
+              <div class="window-title"><span>2/3</span><span>network &amp; daemon boundary</span></div>
+              <div class="window-body">
+                <p>Outbound network traffic goes through an audited proxy (or is blocked completely in the kernel with <code>--isolation offline</code>), the sandbox cannot read or connect to stow's daemon directory or socket directly, and confinement fails closed with no weaker fallback — active for every build through stow unless you explicitly turn it off.</p>
+              </div>
+            </article>
+            <article class="window card">
+              <div class="window-title"><span>3/3</span><span>local target/ boundary</span></div>
+              <div class="window-body">
+                <p>Because one cargo build shares a single <code>target/</code> directory, a malicious build script can still tamper with another crate's outputs produced during that same build, and those outputs can enter your machine's local cache. That is inherent to Cargo's shared <code>target/</code> — it happens even without stow — while stow keeps <code>heel</code>'s OS-level credential, persistence, and network hardening active throughout the build.</p>
+              </div>
+            </article>
+          </div>
         </div>
       </section>
 
