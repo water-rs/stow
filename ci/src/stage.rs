@@ -483,9 +483,15 @@ mod tests {
             let mut target_task = task();
             target_task.target = TargetTriple::parse(target).unwrap();
 
-            write_build_output(output_dir.path(), &target_task, &EMPTY_SCAN, &[artifact])
-                .await
-                .unwrap();
+            write_build_output(
+                output_dir.path(),
+                &target_task,
+                &EMPTY_SCAN,
+                &[artifact],
+                TEST_RUSTC_FULL,
+            )
+            .await
+            .unwrap();
 
             let error = read_build_output(output_dir.path())
                 .await
@@ -554,9 +560,15 @@ mod tests {
             let mut target_task = task();
             target_task.target = TargetTriple::parse(target).unwrap();
 
-            write_build_output(output_dir.path(), &target_task, &EMPTY_SCAN, &[artifact])
-                .await
-                .unwrap();
+            write_build_output(
+                output_dir.path(),
+                &target_task,
+                &EMPTY_SCAN,
+                &[artifact],
+                TEST_RUSTC_FULL,
+            )
+            .await
+            .unwrap();
 
             let output = read_build_output(output_dir.path())
                 .await
