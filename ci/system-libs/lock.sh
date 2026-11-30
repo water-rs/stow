@@ -100,22 +100,22 @@ apt_get() {
 apt_get update
 
 # --- 2/3. Resolve each set from the empty status --------------------
-# resolve <dir> <spec…>: --print-uris first records the pool URL and
-# index sha256 of every deb the closure needs (it resolves identically
-# and fetches nothing), then the download-only install fetches them
-# into <dir>, apt checking the bytes against the index on the way.
+# resolve <dir> <spec…>: --print-uris records the pool URL and index
+# sha256 of every deb the closure needs without downloading yet. The
+# four sets share dozens of base packages (libc6, libstdc++6, zlib1g,
+# …), and apt fetches one deb per connection, so deduplicating and
+# fetching the unique pool URLs concurrently under a fixed bound avoids
+# re-downloading shared debs while still verifying every fetched deb
+# against apt's keyring-verified index SHA256.
 resolve() {
     local dest="$1"; shift
-    mkdir -p "$dest/partial"
+    mkdir -p "$dest"
     apt_get -o "Dir::Cache::archives=$dest" install \
         -y --download-only --no-install-recommends --print-uris "$@" \
         | sed -n "s/^'\([^']*\)' /\1 /p" \
         | awk '{url=$1; file=$2; sha="";
                 for (i=3; i<=NF; i++) if ($i ~ /^SHA256:/) sha=substr($i, 8);
                 print file "\t" url "\t" sha}' > "$dest.uris"
-    apt_get -o "Dir::Cache::archives=$dest" install \
-        -y --download-only --no-install-recommends "$@"
-    rm -rf "$dest/partial" "$dest/lock"
     # A resolve must not accumulate state: keep the status empty for
     # the next one.
     : > "$apt_dir/state/status"
@@ -125,6 +125,53 @@ resolve "$work/res-libs-amd64" "${libs[@]/%/:amd64}"
 resolve "$work/res-libs-arm64" "${libs[@]/%/:arm64}"
 resolve "$work/res-tc-x86_64" "${tc_x64[@]}"
 resolve "$work/res-tc-aarch64" "${tc_a64[@]}"
+
+debs_dir="$work/debs"
+mkdir -p "$debs_dir"
+awk -F'\t' '
+    {
+        f = $1; u = $2; s = $3;
+        if (f == "" || u == "") { print "lock.sh: malformed --print-uris line: " $0 > "/dev/stderr"; exit 1; }
+        if (f in seen_u) {
+            if (seen_u[f] != u || seen_s[f] != s) {
+                print "lock.sh: inconsistent URI or SHA256 for " f > "/dev/stderr"; exit 1;
+            }
+            next;
+        }
+        seen_u[f] = u; seen_s[f] = s;
+        print f "\t" u "\t" s;
+    }
+' "$work"/res-*.uris > "$work/unique.uris"
+
+fetch_deb() {
+    local file="$1" url="$2" expected_sha="$3"
+    local out="$debs_dir/$file"
+    case "$url" in
+        "$mirror"/pool/*) ;;
+        *) fail "$file resolves to $url — outside $mirror/pool" ;;
+    esac
+    [ -n "$expected_sha" ] || fail "$file: apt --print-uris reported no SHA256"
+    curl --fail --silent --show-error --location \
+        --retry 8 --retry-all-errors --retry-delay 2 \
+        --connect-timeout 20 --max-time 180 \
+        -o "$out.tmp" "$url" \
+        || fail "download $url failed"
+    local actual_sha
+    actual_sha="$(sha256sum "$out.tmp" | awk '{print $1}')"
+    [ "$actual_sha" = "$expected_sha" ] \
+        || fail "$file: index SHA256 $expected_sha != fetched bytes' sha256 $actual_sha"
+    mv "$out.tmp" "$out"
+}
+export -f fetch_deb fail
+export debs_dir mirror
+
+xargs -r -P 12 -d '\n' -I {} bash -c 'IFS=$'\''\t'\'' read -r f u s <<< "$1"; fetch_deb "$f" "$u" "$s"' _ {} < "$work/unique.uris"
+
+for d in res-libs-amd64 res-libs-arm64 res-tc-x86_64 res-tc-aarch64; do
+    while IFS=$'\t' read -r f _u _s; do
+        ln "$debs_dir/$f" "$work/$d/$f"
+    done < "$work/$d.uris"
+done
 
 # Per-deb facts, keyed by basename — the name the lock records.
 declare -A sha_of url_of pkg_of arch_of list_of
