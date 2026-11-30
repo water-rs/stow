@@ -31,10 +31,12 @@ use keyring_core::api::CredentialStoreApi;
 #[cfg(test)]
 use stow_types::api::ArtifactRecord;
 use stow_types::api::{CI_TARGET_TRIPLES, PublishedSliceRow, runner_family};
-use stow_types::identity::{DependencyIdentity, TargetTriple, WireRustcVersion};
+use stow_types::identity::{
+    DependencyIdentity, TargetTriple, WireRustcVersion, parse_rustc_full_version,
+};
 use stow_types::index::{
     ARTIFACT_INDEX_FORMAT_VERSION, ArtifactIndex, ArtifactIndexHeader, ArtifactIndexRow,
-    IndexDecodeError, LookupIndex, content_sha256, folded_tag, folded_tag_parts, index_tag,
+    IndexChannel, IndexDecodeError, LookupIndex, content_sha256,
 };
 use stow_types::public_cache::UnitShape;
 use stow_types::records::{parse_records_tag, record_to_index_row};
@@ -87,7 +89,16 @@ pub enum IndexCommand {
     /// `CI_TARGET_TRIPLES` member with no new rows and no published
     /// pair is still written — an empty first-publish slice, so
     /// `--target` consumers of a deps-less lane always find the tag.
+    /// Export every slice for one rustc.
     Export(IndexExportArgs),
+    /// Release-day guard: compare any published `provisional-index.*` slices
+    /// for a shipped stable rustc against `static.rust-lang.org`'s full
+    /// `rustc --version` string (commit hash). When every provisional slice
+    /// matches, emits live slices under `--out-dir` ready for `index publish`;
+    /// when any slice disagrees (a release respin), discards every provisional
+    /// row and emits empty live slices with the discarded tags marked folded so
+    /// the normal post-release preheat wave starts clean (stow#282).
+    Promote(IndexPromoteArgs),
     /// Publish an exported pass directory to the registry in two phases:
     /// every slice's `index.<target>.<rustc>` first (host slices before
     /// cross slices, skipping cross slices whose runner host failed),
@@ -158,6 +169,71 @@ pub struct IndexExportArgs {
     /// longer reads.
     #[arg(long)]
     full: bool,
+    /// Export into the provisional pre-release namespace
+    /// (`provisional-index.<target>.<rustc>` /
+    /// `provisional-folded.<target>.<rustc>`) instead of live slices.
+    /// Requires `--rustc-full-version` and only folds provisional records
+    /// whose recorded `rustc_full_version` matches it (stow#282).
+    #[arg(long)]
+    provisional: bool,
+    /// Expected full `rustc --version` string (including commit hash) for
+    /// this export. Required with `--provisional` or `--promote-provisional`;
+    /// records carrying a different compiler commit hash are discarded cleanly.
+    #[arg(long)]
+    rustc_full_version: Option<String>,
+    /// Allow provisional records matching `--rustc-full-version` to fold into
+    /// live slices (used on release day and after promotion to pick up any
+    /// straggler pre-release builds whose commit hash matches the shipped
+    /// compiler, while discarding mismatched respin stragglers) (stow#282).
+    #[arg(long)]
+    promote_provisional: bool,
+}
+
+#[derive(Args)]
+pub struct IndexPromoteArgs {
+    /// Directory the promoted or discarded live slices, `slices.json`,
+    /// `shared-tags.json` and `promotion.json` are written to.
+    #[arg(long)]
+    out_dir: std::path::PathBuf,
+    /// Shipped stable rustc version (`X.Y.Z`) to evaluate provisional slices
+    /// for.
+    #[arg(long)]
+    rustc_version: String,
+    /// Expected shipped full `rustc --version` string (including commit hash).
+    /// When omitted, fetched from
+    /// `https://static.rust-lang.org/dist/channel-rust-<rustc_version>.toml`.
+    #[arg(long)]
+    rustc_full_version: Option<String>,
+}
+
+/// Outcome of the release-day provisional promotion / discard guard (stow#282).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PromotionOutcome {
+    /// Live slices already exist for this rustc; nothing to promote.
+    AlreadyLive,
+    /// No provisional slices exist for this rustc; run normal preheat.
+    None,
+    /// Every provisional slice matched the shipped compiler commit hash and
+    /// was promoted into live slices under `--out-dir`.
+    Promoted,
+    /// At least one provisional slice disagreed with the shipped compiler
+    /// commit hash (a release respin); all provisional rows were discarded
+    /// and empty live slices were emitted with discarded tags marked folded.
+    Discarded,
+}
+
+/// The JSON summary `stow-admin index promote` prints on stdout and writes to
+/// `<out-dir>/promotion.json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct IndexPromoteSummary {
+    rustc_version: String,
+    shipped_rustc_full_version: String,
+    outcome: PromotionOutcome,
+    slices: usize,
+    promoted_rows: u64,
+    discarded_rows: u64,
+    needs_preheat: bool,
 }
 
 #[derive(Args)]
@@ -187,6 +263,8 @@ struct IndexExportSummary {
     bytes: usize,
     sha256: String,
     content_sha256: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    provisional: bool,
 }
 
 /// Publish every changed slice `index export --out-dir` wrote in two phases:
@@ -231,6 +309,8 @@ struct IndexPublishSummary {
     outcome: String,
     index_published: bool,
     folded_published: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    provisional: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -267,10 +347,13 @@ pub struct IndexReportArgs {
 
 #[derive(Args)]
 pub struct IndexReconcileArgs {
-    /// The rustc whose published `index.<target>.<rustc>` slices are
-    /// compared against the scheduler's.
+    /// The rustc whose published slices are compared against the scheduler's.
     #[arg(long)]
     rustc_version: String,
+    /// Reconcile against `provisional-index.<target>.<rustc>` slices instead of
+    /// live `index.<target>.<rustc>` slices (stow#282).
+    #[arg(long)]
+    provisional: bool,
 }
 
 /// The JSON line `index report` prints on stdout — one line for the
@@ -296,10 +379,11 @@ pub async fn run(
 ) -> stow_types::error::Result<()> {
     match args.command {
         IndexCommand::Export(args) => index_export(args).await,
+        IndexCommand::Promote(args) => index_promote(args).await,
         IndexCommand::Publish(args) => index_publish(args).await,
         IndexCommand::Report(args) => {
-            let connect = |rustc_version: WireRustcVersion| {
-                Box::pin(async move { PullContext::connect(&rustc_version).await })
+            let connect = |rustc_version: WireRustcVersion, channel: IndexChannel| {
+                Box::pin(async move { PullContext::connect_in(&rustc_version, channel).await })
                     as PullFut<'static, PullContext>
             };
             index_report(&Edge::connect(store)?, args, &connect).await
@@ -386,21 +470,22 @@ struct PullContext {
     session: stow_oci::RegistrySession,
     repository: CacheRepository,
     trust: stow_oci::verify::Trust,
+    channel: IndexChannel,
 }
 
 impl PullContext {
     /// Pull and verify the published `index`/`folded` pair `folded`
-    /// names. An index with no folded set is a publish that died between
-    /// its two tags: the slice extends with an empty folded set, so the
-    /// pass refolds every record onto the published rows and the next
-    /// publish writes the pair. A folded tag without its index sibling
-    /// is state an incremental export cannot extend; `--full` rebuilds
-    /// it.
+    /// names in `self.channel`. An index with no folded set is a publish
+    /// that died between its two tags: the slice extends with an empty
+    /// folded set, so the pass refolds every record onto the published
+    /// rows and the next publish writes the pair. A folded tag without its
+    /// index sibling is state an incremental export cannot extend;
+    /// `--full` rebuilds it.
     async fn prev_slice(
         &self,
         folded: &str,
     ) -> stow_types::error::Result<Option<((TargetTriple, WireRustcVersion), PrevSlice)>> {
-        let Some((target, rustc_version)) = folded_tag_parts(folded) else {
+        let Some((target, rustc_version)) = self.channel.folded_tag_parts(folded) else {
             return Ok(None);
         };
         let target =
@@ -408,9 +493,13 @@ impl PullContext {
         let rustc_version = WireRustcVersion::parse(rustc_version)
             .map_err(|error| stow_error!("folded rustc_version: {error}"))?;
 
-        let pulled_folded =
-            stow_oci::pull_listed_folded(&self.session, target.as_str(), rustc_version.as_str())
-                .await?;
+        let pulled_folded = stow_oci::pull_listed_folded_in(
+            &self.session,
+            target.as_str(),
+            rustc_version.as_str(),
+            self.channel,
+        )
+        .await?;
         if let Some(pulled_folded) = &pulled_folded {
             verify_listed_artifact(
                 &self.session,
@@ -425,16 +514,21 @@ impl PullContext {
 
         // The folded tag was listed, so its sibling slice is published: its
         // absence is a stale read to retry, not an answer.
-        let Some(pulled_index) =
-            stow_oci::pull_listed_index(&self.session, target.as_str(), rustc_version.as_str())
-                .await?
+        let itag = self
+            .channel
+            .index_tag(target.as_str(), rustc_version.as_str());
+        let Some(pulled_index) = stow_oci::pull_listed_index_in(
+            &self.session,
+            target.as_str(),
+            rustc_version.as_str(),
+            self.channel,
+        )
+        .await?
         else {
             return Err(stow_error!(
-                "folded {folded} exists but index.{target}.{rustc_version} is missing — \
-                 re-export with --full"
+                "folded {folded} exists but {itag} is missing — re-export with --full"
             ));
         };
-        let itag = index_tag(target.as_str(), rustc_version.as_str());
         let index_reference = self.session.reference(&itag)?;
         verify_listed_artifact(
             &self.session,
@@ -449,6 +543,7 @@ impl PullContext {
             &index_reference,
             &target,
             &rustc_version,
+            self.channel,
             &pulled_index.bytes,
         )?;
         Ok(Some((
@@ -461,8 +556,17 @@ impl PullContext {
     }
 
     /// The anonymous registry session, repository and trust the reads
-    /// of `rustc_version`'s cache package share.
+    /// of `rustc_version`'s cache package share in `IndexChannel::Live`.
     async fn connect(rustc_version: &WireRustcVersion) -> stow_types::error::Result<Self> {
+        Self::connect_in(rustc_version, IndexChannel::Live).await
+    }
+
+    /// The anonymous registry session, repository and trust the reads
+    /// of `rustc_version`'s cache package share in `channel`.
+    async fn connect_in(
+        rustc_version: &WireRustcVersion,
+        channel: IndexChannel,
+    ) -> stow_types::error::Result<Self> {
         let base = registry_base()?;
         let http = stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT).await?;
         let repository = cache_repository(rustc_version);
@@ -472,11 +576,12 @@ impl PullContext {
             session,
             repository,
             trust,
+            channel,
         })
     }
 
     /// Verify a pulled index manifest under the index workflow and decode
-    /// it as `index.<target>.<rustc>`.
+    /// it in `self.channel`.
     async fn verified_manifest(
         &self,
         target: &TargetTriple,
@@ -484,7 +589,9 @@ impl PullContext {
         pulled: stow_oci::PulledIndex,
         presence: Presence,
     ) -> stow_types::error::Result<SliceManifest> {
-        let itag = index_tag(target.as_str(), rustc_version.as_str());
+        let itag = self
+            .channel
+            .index_tag(target.as_str(), rustc_version.as_str());
         let index_reference = self.session.reference(&itag)?;
         let identity_reference = self.repository.reference(&itag);
         match presence {
@@ -512,7 +619,13 @@ impl PullContext {
             }
         }
         Ok(SliceManifest {
-            index: decode_slice_of(&index_reference, target, rustc_version, &pulled.bytes)?,
+            index: decode_slice_of(
+                &index_reference,
+                target,
+                rustc_version,
+                self.channel,
+                &pulled.bytes,
+            )?,
             previous: pulled.previous,
         })
     }
@@ -558,7 +671,8 @@ trait SliceHistory: Send + Sync {
 
 /// Opens the [`SliceHistory`] of one rustc's cache package — a refused
 /// delta's replay connects to the registry only when it runs.
-type ConnectHistory<'a, H> = &'a (dyn Fn(WireRustcVersion) -> PullFut<'static, H> + Sync);
+type ConnectHistory<'a, H> =
+    &'a (dyn Fn(WireRustcVersion, IndexChannel) -> PullFut<'static, H> + Sync);
 
 impl SliceHistory for PullContext {
     async fn live(
@@ -566,8 +680,13 @@ impl SliceHistory for PullContext {
         target: &TargetTriple,
         rustc_version: &WireRustcVersion,
     ) -> stow_types::error::Result<Option<SliceManifest>> {
-        let Some(pulled) =
-            stow_oci::pull_index(&self.session, target.as_str(), rustc_version.as_str()).await?
+        let Some(pulled) = stow_oci::pull_index_in(
+            &self.session,
+            target.as_str(),
+            rustc_version.as_str(),
+            self.channel,
+        )
+        .await?
         else {
             return Ok(None);
         };
@@ -603,20 +722,26 @@ impl PullContext {
     }
 }
 
-/// Decode the verified bytes of `index.<target>.<rustc>` and require its
-/// header to name that same target and rustc.
+/// Decode the verified bytes of a slice and require its header to name that
+/// same target, rustc, and channel.
 fn decode_slice_of(
     reference: &oci_client::Reference,
     target: &TargetTriple,
     rustc_version: &WireRustcVersion,
+    channel: IndexChannel,
     bytes: &[u8],
 ) -> stow_types::error::Result<ArtifactIndex> {
     let index = decode_published_slice(reference, rustc_version, bytes)?;
-    if index.header.target != *target || index.header.rustc_version != *rustc_version {
+    if index.header.target != *target
+        || index.header.rustc_version != *rustc_version
+        || index.header.channel() != channel
+    {
+        let expected_tag = channel.index_tag(target.as_str(), rustc_version.as_str());
         return Err(stow_error!(
-            "index.{target}.{rustc_version} carries header {}/{} — re-export with --full",
+            "{expected_tag} carries header {}/{} (provisional={}) — re-export with --full",
             index.header.target,
             index.header.rustc_version,
+            index.header.provisional,
         ));
     }
     Ok(index)
@@ -789,22 +914,301 @@ fn fold_row(rows: &mut RowsByIdentity, row: ArtifactIndexRow) -> stow_types::err
     Ok(())
 }
 
-/// The `(target, rustc)` an `index.*` tag names — the same suffix shape
-/// [`folded_tag_parts`] splits, under the other half of the tag pair.
-pub fn index_tag_parts(tag: &str) -> Option<(&str, &str)> {
-    tag.strip_prefix("index.")?.split_once('.')
+/// Options controlling [`export_pass_with`].
+#[derive(Debug, Clone, Copy, Default)]
+struct ExportOptions<'a> {
+    /// Ignore published folded sets and re-pull every records tag for `rustc`.
+    full: bool,
+    /// Target namespace: live `index.*`/`folded.*` or provisional
+    /// `provisional-index.*`/`provisional-folded.*`.
+    channel: IndexChannel,
+    /// Expected full `rustc --version` string (including commit hash).
+    /// Required for `IndexChannel::Provisional` and for `promote_provisional`.
+    rustc_full_version: Option<&'a str>,
+    /// Allow provisional records matching `rustc_full_version` to fold into
+    /// live slices (used on/after release day).
+    promote_provisional: bool,
+}
+
+/// How one pulled `BuildRecords` artifact is treated by [`export_pass_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordDisposition {
+    /// Fold rows and local programs into the slice and mark the tag folded.
+    Fold,
+    /// Discard rows and local programs (compiler commit mismatch / respin)
+    /// while still marking the tag folded so incremental passes do not
+    /// re-pull it.
+    DiscardAndMarkFolded,
+    /// Ignore the artifact completely (provisional record seen during an
+    /// unpromoted live export).
+    Ignore,
+}
+
+fn classify_records(records: &BuildRecords, options: ExportOptions<'_>) -> RecordDisposition {
+    match options.channel {
+        IndexChannel::Provisional => {
+            let expected = options.rustc_full_version;
+            if records.provisional
+                && expected.is_some()
+                && records.rustc_full_version.as_deref() == expected
+            {
+                RecordDisposition::Fold
+            } else {
+                RecordDisposition::DiscardAndMarkFolded
+            }
+        }
+        IndexChannel::Live => {
+            if records.provisional {
+                if !options.promote_provisional {
+                    return RecordDisposition::Ignore;
+                }
+                if options.rustc_full_version.is_some()
+                    && records.rustc_full_version.as_deref() == options.rustc_full_version
+                {
+                    RecordDisposition::Fold
+                } else {
+                    RecordDisposition::DiscardAndMarkFolded
+                }
+            } else if let (Some(expected), Some(recorded)) = (
+                options.rustc_full_version,
+                records.rustc_full_version.as_deref(),
+            ) && recorded != expected
+            {
+                RecordDisposition::DiscardAndMarkFolded
+            } else {
+                RecordDisposition::Fold
+            }
+        }
+    }
 }
 
 /// The export's registry reads as injectable halves, so the fold logic —
 /// the part the O(change) gate measures — is a unit test, not an HTTP
-/// dance. `pull_prev` resolves a `folded.*` tag to its published pair;
-/// `pull_records` resolves a `records-*` tag to its rows.
+/// dance. `pull_prev` resolves a `folded.*` (or `provisional-folded.*`) tag
+/// to its published pair; `pull_records` resolves a `records-*` tag to its
+/// rows.
 ///
 /// `rustc` scopes the whole pass: a records tag names its rustc
 /// (`records-<rustc>-<task_id hash>-<run_id>-<run_attempt>`) and a
 /// folded/index pair names it in its suffix, so tag selection alone
 /// decides what this rustc's publish touches — another rustc's tags are
 /// never pulled, and `--full` stays inside the same scope.
+fn validate_export_options(
+    options: ExportOptions<'_>,
+    rustc: &WireRustcVersion,
+) -> stow_types::error::Result<()> {
+    if let Some(expected_full) = options.rustc_full_version {
+        let (parsed_version, _) = parse_rustc_full_version(expected_full)
+            .map_err(|error| stow_error!("--rustc-full-version: {error}"))?;
+        if parsed_version != *rustc {
+            return Err(stow_error!(
+                "--rustc-full-version `{expected_full}` names rustc {parsed_version}, expected {rustc}"
+            ));
+        }
+    }
+    if options.channel.is_provisional() {
+        if options.rustc_full_version.is_none() {
+            return Err(stow_error!(
+                "--provisional export requires --rustc-full-version"
+            ));
+        }
+        if options.promote_provisional {
+            return Err(stow_error!(
+                "--promote-provisional cannot be combined with --provisional"
+            ));
+        }
+    }
+    if options.promote_provisional && options.rustc_full_version.is_none() {
+        return Err(stow_error!(
+            "--promote-provisional requires --rustc-full-version"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct FoldedDelta {
+    new_rows: BTreeMap<(TargetTriple, WireRustcVersion), RowsByIdentity>,
+    new_folded: BTreeMap<(TargetTriple, WireRustcVersion), BTreeSet<String>>,
+    shared_tags: BTreeMap<String, Vec<String>>,
+    new_records: BuildRecords,
+    new_programs: BTreeMap<(TargetTriple, WireRustcVersion), Vec<LocalProcMacro>>,
+}
+
+fn fold_pulled_records(
+    pulled: Vec<(&str, BuildRecords)>,
+    options: ExportOptions<'_>,
+) -> stow_types::error::Result<FoldedDelta> {
+    let mut delta = FoldedDelta::default();
+    for (tag, records) in pulled {
+        let disposition = classify_records(&records, options);
+        if disposition == RecordDisposition::Ignore {
+            continue;
+        }
+        // The tag joins the folded set of every slice its records name;
+        // a records artifact is immutable per build, so the tag is never
+        // pulled again once marked. Multi-slice tags are recorded in
+        // `shared_tags` so phase 2 of `index publish` only marks them once
+        // every named slice's index went live in phase 1.
+        let mut named = BTreeSet::new();
+        for record in &records.artifacts {
+            let key = (record.target.clone(), record.rustc_version.clone());
+            named.insert(key.clone());
+            if disposition == RecordDisposition::Fold {
+                let row = record_to_index_row(record);
+                fold_row(delta.new_rows.entry(key).or_default(), row)?;
+            }
+        }
+        for program in &records.local_programs {
+            let key = (
+                program.node.target.clone(),
+                program.node.rustc_version.clone(),
+            );
+            named.insert(key.clone());
+            if disposition == RecordDisposition::Fold {
+                delta
+                    .new_programs
+                    .entry(key)
+                    .or_default()
+                    .push(program.clone());
+            }
+        }
+        if named.len() > 1 {
+            delta.shared_tags.insert(
+                tag.to_owned(),
+                named
+                    .iter()
+                    .map(|(target, rustc)| {
+                        options.channel.index_tag(target.as_str(), rustc.as_str())
+                    })
+                    .collect(),
+            );
+        }
+        for key in named {
+            delta
+                .new_folded
+                .entry(key)
+                .or_default()
+                .insert(tag.to_owned());
+        }
+        if disposition == RecordDisposition::Fold {
+            delta.new_records.artifacts.extend(records.artifacts);
+            delta
+                .new_records
+                .local_programs
+                .extend(records.local_programs);
+        }
+    }
+    Ok(delta)
+}
+
+async fn export_pass_with<P, R>(
+    tags: &[String],
+    pull_prev: P,
+    pull_records: R,
+    options: ExportOptions<'_>,
+    rustc: &WireRustcVersion,
+) -> stow_types::error::Result<ExportPass>
+where
+    P: Fn(&str) -> PullFut<'static, Option<((TargetTriple, WireRustcVersion), PrevSlice)>>
+        + Send
+        + Sync,
+    R: Fn(&str) -> PullFut<'static, BuildRecords> + Send + Sync,
+{
+    validate_export_options(options, rustc)?;
+
+    let is_own_rustc =
+        |tag_rustc: &str| WireRustcVersion::parse(tag_rustc).is_ok_and(|v| v == *rustc);
+    let folded_prefix = options.channel.folded_prefix();
+    let index_prefix = options.channel.index_prefix();
+    let own_suffixes: BTreeSet<&str> = tags
+        .iter()
+        .filter_map(|tag| {
+            options
+                .channel
+                .folded_tag_parts(tag)
+                .filter(|(_, tag_rustc)| is_own_rustc(tag_rustc))
+                .map(|_| &tag[folded_prefix.len()..])
+                .or_else(|| {
+                    options
+                        .channel
+                        .index_tag_parts(tag)
+                        .filter(|(_, tag_rustc)| is_own_rustc(tag_rustc))
+                        .map(|_| &tag[index_prefix.len()..])
+                })
+        })
+        .collect();
+    let mut prev: BTreeMap<(TargetTriple, WireRustcVersion), PrevSlice> = BTreeMap::new();
+    let mut reset_slices: BTreeSet<(TargetTriple, WireRustcVersion)> = BTreeSet::new();
+    if !options.full {
+        let folded_tags: Vec<String> = own_suffixes
+            .iter()
+            .map(|suffix| format!("{folded_prefix}{suffix}"))
+            .collect();
+        let pairs = futures_util::stream::iter(folded_tags.iter().map(|tag| pull_prev(tag)))
+            .buffered(PREV_PULL_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
+        for (key, slice) in pairs.into_iter().flatten() {
+            if slice.index.header.channel() != options.channel {
+                return Err(stow_error!(
+                    "previous slice {}/{} has provisional={}, expected {}",
+                    key.0,
+                    key.1,
+                    slice.index.header.provisional,
+                    options.channel.is_provisional(),
+                ));
+            }
+            if options.channel.is_provisional()
+                && slice.index.header.rustc_full_version.as_deref() != options.rustc_full_version
+            {
+                reset_slices.insert(key.clone());
+            }
+            prev.insert(key, slice);
+        }
+    }
+
+    let folded_union: BTreeSet<&str> = prev
+        .values()
+        .flat_map(|slice| slice.folded.iter().map(String::as_str))
+        .collect();
+    let mut missing: Vec<(&str, Option<stow_types::records::BuildRun>, &str)> = tags
+        .iter()
+        .filter_map(|tag| {
+            let parsed = parse_records_tag(tag)?;
+            (parsed.rustc_version == rustc.as_str()
+                && (options.full || !folded_union.contains(tag.as_str())))
+            .then_some((parsed.task_hash, parsed.build, tag.as_str()))
+        })
+        .collect();
+    missing.sort_unstable();
+    let pulled_count = missing.len();
+    let per_tag = futures_util::stream::iter(missing.iter().map(|entry| pull_records(entry.2)))
+        .buffered(RECORDS_PULL_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+    let delta = fold_pulled_records(
+        missing.iter().map(|entry| entry.2).zip(per_tag).collect(),
+        options,
+    )?;
+
+    Ok(ExportPass {
+        slices: merge_exports(
+            prev,
+            &reset_slices,
+            &delta.new_rows,
+            &delta.new_programs,
+            &delta.new_folded,
+            rustc,
+            options,
+        )?,
+        shared_tags: delta.shared_tags,
+        new_records: delta.new_records,
+        pulled: pulled_count,
+    })
+}
+
+#[cfg(test)]
 async fn export_pass<P, R>(
     tags: &[String],
     pull_prev: P,
@@ -818,118 +1222,81 @@ where
         + Sync,
     R: Fn(&str) -> PullFut<'static, BuildRecords> + Send + Sync,
 {
-    let is_own_rustc =
-        |tag_rustc: &str| WireRustcVersion::parse(tag_rustc).is_ok_and(|v| v == *rustc);
-    // A slice is published by its index tag, then its folded tag: a
-    // publish that died between them leaves an index alone, which the
-    // pass extends. Every own-rustc suffix either tag names is pulled.
-    let own_suffixes: BTreeSet<&str> = tags
-        .iter()
-        .filter_map(|tag| {
-            folded_tag_parts(tag)
-                .filter(|(_, tag_rustc)| is_own_rustc(tag_rustc))
-                .map(|_| &tag["folded.".len()..])
-                .or_else(|| {
-                    index_tag_parts(tag)
-                        .filter(|(_, tag_rustc)| is_own_rustc(tag_rustc))
-                        .map(|_| &tag["index.".len()..])
-                })
-        })
-        .collect();
-    let mut prev: BTreeMap<(TargetTriple, WireRustcVersion), PrevSlice> = BTreeMap::new();
-    if !full {
-        let folded_tags: Vec<String> = own_suffixes
-            .iter()
-            .map(|suffix| format!("folded.{suffix}"))
-            .collect();
-        let pairs = futures_util::stream::iter(folded_tags.iter().map(|tag| pull_prev(tag)))
-            .buffered(PREV_PULL_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
-        for pair in pairs.into_iter().flatten() {
-            prev.insert(pair.0, pair.1);
-        }
-    }
+    export_pass_with(
+        tags,
+        pull_prev,
+        pull_records,
+        ExportOptions {
+            full,
+            ..ExportOptions::default()
+        },
+        rustc,
+    )
+    .await
+}
 
-    let folded_union: BTreeSet<&str> = prev
-        .values()
-        .flat_map(|slice| slice.folded.iter().map(String::as_str))
-        .collect();
-    // Per-build tags make a rebuilt task's artifact a tag no folded set
-    // names. The pull order feeds the row-key dedup —
-    // later rows win — so for one task hash the greater build folds
-    // last and the newest build's row survives; a tag with no build
-    // suffix, the shape every build of a task shared before stow#655,
-    // folds before all of them. Across hashes the order is
-    // deterministic by hash. Sorting by the tag string would misorder
-    // run ids: `…-9-1` precedes `…-10-1` numerically, not lexically.
-    let mut missing: Vec<(&str, Option<stow_types::records::BuildRun>, &str)> = tags
-        .iter()
-        .filter_map(|tag| {
-            let parsed = parse_records_tag(tag)?;
-            (parsed.rustc_version == rustc.as_str()
-                && (full || !folded_union.contains(tag.as_str())))
-            .then_some((parsed.task_hash, parsed.build, tag.as_str()))
-        })
-        .collect();
-    missing.sort_unstable();
-    let pulled_count = missing.len();
-    let mut new_rows: BTreeMap<(TargetTriple, WireRustcVersion), RowsByIdentity> = BTreeMap::new();
-    let mut new_folded: BTreeMap<(TargetTriple, WireRustcVersion), BTreeSet<String>> =
-        BTreeMap::new();
-    let mut shared_tags: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut new_records = BuildRecords::default();
-    let mut new_programs: BTreeMap<(TargetTriple, WireRustcVersion), Vec<LocalProcMacro>> =
-        BTreeMap::new();
-    let per_tag = futures_util::stream::iter(missing.iter().map(|entry| pull_records(entry.2)))
-        .buffered(RECORDS_PULL_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    for ((_, _, tag), records) in missing.iter().zip(per_tag) {
-        // The tag joins the folded set of every slice its records name;
-        // a records artifact is immutable per build, so the tag is never
-        // pulled again once marked. Multi-slice tags are recorded in
-        // `shared_tags` so phase 2 of `index publish` only marks them once
-        // every named slice's index went live in phase 1.
-        let mut named = BTreeSet::new();
-        for record in &records.artifacts {
-            let key = (record.target.clone(), record.rustc_version.clone());
-            named.insert(key.clone());
-            let row = record_to_index_row(record);
-            fold_row(new_rows.entry(key).or_default(), row)?;
-        }
-        for program in &records.local_programs {
-            let key = (
-                program.node.target.clone(),
-                program.node.rustc_version.clone(),
-            );
-            named.insert(key.clone());
-            new_programs.entry(key).or_default().push(program.clone());
-        }
-        if named.len() > 1 {
-            shared_tags.insert(
-                (*tag).to_owned(),
-                named
-                    .iter()
-                    .map(|(target, rustc)| index_tag(target.as_str(), rustc.as_str()))
-                    .collect(),
-            );
-        }
-        for key in named {
-            new_folded.entry(key).or_default().insert((*tag).to_owned());
-        }
-        new_records.artifacts.extend(records.artifacts);
-        new_records.local_programs.extend(records.local_programs);
-    }
+struct MergedSliceInput {
+    target: TargetTriple,
+    rustc_version: WireRustcVersion,
+    rows: Vec<ArtifactIndexRow>,
+    folded: Vec<String>,
+    prev_slice: Option<PrevSlice>,
+    reset: bool,
+}
 
-    // A slice is rewritten when new records routed to it — by index row
-    // or by folded mark alone (all-unbundled artifacts produce no rows
-    // but must still be marked so they are never re-pulled).
-    Ok(ExportPass {
-        slices: merge_exports(prev, &new_rows, &new_programs, &new_folded, rustc)?,
-        shared_tags,
-        new_records,
-        pulled: pulled_count,
+fn finalize_merged_slice(
+    input: MergedSliceInput,
+    incoming_programs: Option<&Vec<LocalProcMacro>>,
+    now: &str,
+    options: ExportOptions<'_>,
+) -> stow_types::error::Result<SliceExport> {
+    let programs = merge_local_programs(
+        if input.reset {
+            None
+        } else {
+            input.prev_slice.as_ref()
+        },
+        incoming_programs,
+    )?;
+    let (rows, build_scripts) = stow_types::index::partition_build_scripts(input.rows);
+    let generation = input
+        .prev_slice
+        .as_ref()
+        .map_or(1, |slice| slice.index.header.generation + 1);
+    let row_count = u64::try_from(rows.len())
+        .map_err(|_| stow_error!("row count {} exceeds u64", rows.len()))?;
+    let rustc_full_version = options.rustc_full_version.map(str::to_owned).or_else(|| {
+        input
+            .prev_slice
+            .as_ref()
+            .and_then(|slice| slice.index.header.rustc_full_version.clone())
+    });
+    let mut index = ArtifactIndex {
+        header: ArtifactIndexHeader {
+            format_version: ARTIFACT_INDEX_FORMAT_VERSION,
+            target: input.target.clone(),
+            rustc_version: input.rustc_version.clone(),
+            rustc_full_version,
+            provisional: options.channel.is_provisional(),
+            generated_at: now.to_owned(),
+            generation,
+            row_count,
+        },
+        rows,
+        build_scripts,
+        local_programs: programs,
+    };
+    if let Some(slice) = &input.prev_slice
+        && content_sha256(&index)? == content_sha256(&slice.index)?
+    {
+        index.header = slice.index.header.clone();
+    }
+    Ok(SliceExport {
+        index,
+        folded: input.folded,
+        prev: input.prev_slice.map(|slice| slice.index),
+        target: input.target,
+        rustc_version: input.rustc_version,
     })
 }
 
@@ -941,27 +1308,24 @@ where
 /// `generated_at` is stamped once so every slice of the pass matches.
 fn merge_exports(
     mut prev: BTreeMap<(TargetTriple, WireRustcVersion), PrevSlice>,
+    reset_slices: &BTreeSet<(TargetTriple, WireRustcVersion)>,
     new_rows: &BTreeMap<(TargetTriple, WireRustcVersion), RowsByIdentity>,
     new_programs: &BTreeMap<(TargetTriple, WireRustcVersion), Vec<LocalProcMacro>>,
     new_folded: &BTreeMap<(TargetTriple, WireRustcVersion), BTreeSet<String>>,
     rustc: &WireRustcVersion,
+    options: ExportOptions<'_>,
 ) -> stow_types::error::Result<Vec<SliceExport>> {
     let mut slices = Vec::new();
-    // The set of keys a published slice already covers — snapshot
-    // before the closure starts borrowing `prev`.
     let published: BTreeSet<(TargetTriple, WireRustcVersion)> = prev.keys().cloned().collect();
     let mut push_slice = |key: &(TargetTriple, WireRustcVersion)| {
         let prev_slice = prev.remove(key);
+        let reset = reset_slices.contains(key);
         let mut merged = RowsByIdentity::default();
-        if let Some(slice) = prev_slice.as_ref() {
+        if !reset && let Some(slice) = prev_slice.as_ref() {
             for row in slice.index.rows.iter().chain(&slice.index.build_scripts) {
                 fold_row(&mut merged, row.clone())?;
             }
         }
-        // New rows fold on top of the slice's own: a re-run task
-        // rebuilding the same unit under the same node replaces its
-        // row — at another unit shape too, since the bundle tag moved —
-        // and the sibling rule holds across the pass boundary.
         if let Some(rows) = new_rows.get(key) {
             for row in rows.values() {
                 fold_row(&mut merged, row.clone())?;
@@ -973,29 +1337,23 @@ fn merge_exports(
         if let Some(marks) = new_folded.get(key) {
             folded.extend(marks.iter().cloned());
         }
-        slices.push((
-            key.clone(),
-            merged.into_values().collect::<Vec<_>>(),
-            folded.into_iter().collect(),
+        slices.push(MergedSliceInput {
+            target: key.0.clone(),
+            rustc_version: key.1.clone(),
+            rows: merged.into_values().collect(),
+            folded: folded.into_iter().collect(),
             prev_slice,
-        ));
+            reset,
+        });
         Ok::<(), stow_types::error::Error>(())
     };
-    // A slice appears once whether rows, marks, or both routed to it;
-    // the sort below makes iteration order moot.
-    for key in new_rows.keys() {
+    let mut touched: BTreeSet<&(TargetTriple, WireRustcVersion)> = BTreeSet::new();
+    touched.extend(new_rows.keys());
+    touched.extend(new_folded.keys());
+    touched.extend(reset_slices.iter());
+    for key in touched {
         push_slice(key)?;
     }
-    for key in new_folded.keys().filter(|key| !new_rows.contains_key(*key)) {
-        push_slice(key)?;
-    }
-    // A CI target the pass has no slice for at all — nothing routed to
-    // it and no published pair to extend — still emits: consumers fetch
-    // every supported target's slice, and a target whose deps are all
-    // host-side must pull a tag even when it has zero rows (stow#455 —
-    // the per-target export loop index-publish.yml ran before the
-    // single pass guaranteed this). A target with a published slice and
-    // nothing new stays at its current generation, as before.
     for target in CI_TARGET_TRIPLES {
         let key = (
             TargetTriple::parse(*target)
@@ -1004,62 +1362,26 @@ fn merge_exports(
         );
         if !new_rows.contains_key(&key)
             && !new_folded.contains_key(&key)
+            && !reset_slices.contains(&key)
             && !published.contains(&key)
         {
             push_slice(&key)?;
         }
     }
-    slices.sort_by(|((ta, ra), _, _, _), ((tb, rb), _, _, _)| {
-        slice_order_key(ta.as_str(), ra.as_str()).cmp(&slice_order_key(tb.as_str(), rb.as_str()))
+    slices.sort_by(|a, b| {
+        slice_order_key(a.target.as_str(), a.rustc_version.as_str()).cmp(&slice_order_key(
+            b.target.as_str(),
+            b.rustc_version.as_str(),
+        ))
     });
     let now = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|error| stow_error!("format generated_at: {error}"))?;
     slices
         .into_iter()
-        .map(|((target, rustc_version), rows, folded, prev_slice)| {
-            let programs = merge_local_programs(
-                prev_slice.as_ref(),
-                new_programs.get(&(target.clone(), rustc_version.clone())),
-            )?;
-            let (rows, build_scripts) = stow_types::index::partition_build_scripts(rows);
-            // The generation increments the index the pass extends; a
-            // `--full` pass pulled no prev, and a first publish has
-            // none, so both stamp `1`.
-            let generation = prev_slice
-                .as_ref()
-                .map_or(1, |slice| slice.index.header.generation + 1);
-            let row_count = u64::try_from(rows.len())
-                .map_err(|_| stow_error!("row count {} exceeds u64", rows.len()))?;
-            let mut index = ArtifactIndex {
-                header: ArtifactIndexHeader {
-                    format_version: ARTIFACT_INDEX_FORMAT_VERSION,
-                    target: target.clone(),
-                    rustc_version: rustc_version.clone(),
-                    generated_at: now.clone(),
-                    generation,
-                    row_count,
-                },
-                rows,
-                build_scripts,
-                local_programs: programs,
-            };
-            // A slice whose new records added only folded marks keeps the
-            // published content, which the publish leaves on the tag: it
-            // keeps the published header too, so no generation is reported
-            // that no manifest carries.
-            if let Some(slice) = &prev_slice
-                && content_sha256(&index)? == content_sha256(&slice.index)?
-            {
-                index.header = slice.index.header.clone();
-            }
-            Ok(SliceExport {
-                index,
-                folded,
-                prev: prev_slice.map(|slice| slice.index),
-                target,
-                rustc_version,
-            })
+        .map(|input| {
+            let incoming = new_programs.get(&(input.target.clone(), input.rustc_version.clone()));
+            finalize_merged_slice(input, incoming, &now, options)
         })
         .collect()
 }
@@ -1086,21 +1408,38 @@ fn merge_local_programs(
     Ok(programs.into_values().collect())
 }
 
-/// Whether `tag` is in a namespace an export pass reads: the folded sets,
-/// the index slices and the records.
+/// Whether `tag` is in a namespace an export pass reads: the live and
+/// provisional folded sets, the index slices, and the records.
 fn is_export_tag(tag: &str) -> bool {
-    ["folded.", "index.", "records-"]
-        .iter()
-        .any(|prefix| tag.starts_with(prefix))
+    [
+        "folded.",
+        "index.",
+        "provisional-folded.",
+        "provisional-index.",
+        "records-",
+    ]
+    .iter()
+    .any(|prefix| tag.starts_with(prefix))
 }
 
 /// One export pass over the whole registry: writes each changed slice as
-/// `index.<target>.<rustc>` plus its `folded.<target>.<rustc>` companion
-/// under `--out-dir`, `slices.json` for the publish/report loop, and
-/// `new-records.json` — the records the pass folded.
+/// `index.<target>.<rustc>` (or `provisional-index.<target>.<rustc>`) plus its
+/// folded companion under `--out-dir`, `slices.json` for the publish/report
+/// loop, and `new-records.json` — the records the pass folded.
 async fn index_export(args: IndexExportArgs) -> stow_types::error::Result<()> {
     let rustc_version = WireRustcVersion::parse(args.rustc_version.clone())
         .map_err(|error| stow_error!("--rustc-version: {error}"))?;
+    let channel = if args.provisional {
+        IndexChannel::Provisional
+    } else {
+        IndexChannel::Live
+    };
+    let options = ExportOptions {
+        full: args.full,
+        channel,
+        rustc_full_version: args.rustc_full_version.as_deref(),
+        promote_provisional: args.promote_provisional,
+    };
     let base = registry_base()?;
     let http = stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT).await?;
     let repository = cache_repository(&rustc_version);
@@ -1116,6 +1455,7 @@ async fn index_export(args: IndexExportArgs) -> stow_types::error::Result<()> {
         session,
         repository,
         trust,
+        channel,
     });
     let pull_prev = {
         let ctx = ctx.clone();
@@ -1133,49 +1473,364 @@ async fn index_export(args: IndexExportArgs) -> stow_types::error::Result<()> {
             Box::pin(async move { ctx.records(&tag).await }) as PullFut<'static, _>
         }
     };
-    let pass = export_pass(&tags, pull_prev, pull_records, args.full, &rustc_version).await?;
+    let pass = export_pass_with(&tags, pull_prev, pull_records, options, &rustc_version).await?;
     tracing::info!(
         pulled = pass.pulled,
         slices = pass.slices.len(),
         new_records = pass.new_records.artifacts.len(),
+        provisional = channel.is_provisional(),
         "exported artifact index"
     );
 
-    tokio::fs::create_dir_all(&args.out_dir)
+    write_export_dir(
+        &args.out_dir,
+        &pass.slices,
+        &pass.shared_tags,
+        Some(&pass.new_records),
+    )
+    .await
+}
+
+/// Write an exported (or promoted/discarded) slice set to `out_dir` in the
+/// exact layout `stow-admin index publish --dir` consumes.
+async fn write_export_dir(
+    out_dir: &std::path::Path,
+    slices: &[SliceExport],
+    shared_tags: &BTreeMap<String, Vec<String>>,
+    new_records: Option<&BuildRecords>,
+) -> stow_types::error::Result<()> {
+    tokio::fs::create_dir_all(out_dir)
         .await
-        .map_err(|error| stow_error!("create {}: {error}", args.out_dir.display()))?;
+        .map_err(|error| stow_error!("create {}: {error}", out_dir.display()))?;
     let mut summaries = Vec::new();
-    for slice in &pass.slices {
-        let summary = write_exported_slice(&args.out_dir, slice).await?;
+    for slice in slices {
+        let summary = write_exported_slice(out_dir, slice).await?;
         let line = serde_json::to_string(&summary)
             .map_err(|error| stow_error!("serialize index summary: {error}"))?;
         render::emit_line(&line);
         summaries.push(summary);
     }
+    tokio::fs::write(out_dir.join("slices.json"), serde_json::to_vec(&summaries)?)
+        .await
+        .map_err(|error| stow_error!("write slices.json: {error}"))?;
     tokio::fs::write(
-        args.out_dir.join("slices.json"),
-        serde_json::to_vec(&summaries)?,
-    )
-    .await
-    .map_err(|error| stow_error!("write slices.json: {error}"))?;
-    tokio::fs::write(
-        args.out_dir.join("shared-tags.json"),
-        serde_json::to_vec(&pass.shared_tags)?,
+        out_dir.join("shared-tags.json"),
+        serde_json::to_vec(shared_tags)?,
     )
     .await
     .map_err(|error| stow_error!("write shared-tags.json: {error}"))?;
-    tokio::fs::write(
-        args.out_dir.join("new-records.json"),
-        serde_json::to_vec(&pass.new_records)?,
-    )
-    .await
-    .map_err(|error| stow_error!("write new-records.json: {error}"))?;
+    if let Some(new_records) = new_records {
+        tokio::fs::write(
+            out_dir.join("new-records.json"),
+            serde_json::to_vec(new_records)?,
+        )
+        .await
+        .map_err(|error| stow_error!("write new-records.json: {error}"))?;
+    }
     // Remove any stale `published.json` from an earlier wave sharing `--out-dir`.
-    match tokio::fs::remove_file(args.out_dir.join("published.json")).await {
+    match tokio::fs::remove_file(out_dir.join("published.json")).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(stow_error!("remove stale published.json: {error}")),
     }
+    Ok(())
+}
+
+/// Result of the pure release-day promotion / discard decision.
+struct PromotePass {
+    summary: IndexPromoteSummary,
+    slices: Vec<SliceExport>,
+}
+
+/// Pure release-day guard comparing published provisional slices for `rustc`
+/// against the shipped compiler's `rustc --version` string (commit hash).
+///
+/// - Live slice already exists → [`PromotionOutcome::AlreadyLive`] (idempotent).
+/// - No provisional slices exist → [`PromotionOutcome::None`] (`needs_preheat: true`).
+/// - Every provisional slice carries `provisional == true` and
+///   `rustc_full_version == Some(shipped_rustc_full_version)` →
+///   [`PromotionOutcome::Promoted`] (`needs_preheat: false`), emitting live
+///   slices with `provisional = false`, `generation = 1`, and the provisional
+///   rows/folded tags carried over.
+/// - Any provisional slice disagrees (a release respin) or lacks a recorded
+///   commit hash → [`PromotionOutcome::Discarded`] (`needs_preheat: true`),
+///   dropping every provisional row and emitting empty live slices at
+///   `generation = 1` with the discarded provisional tags marked folded so
+///   incremental exports never re-pull them and a `--full` report clears the
+///   scheduler.
+fn empty_promote_pass(
+    rustc: &WireRustcVersion,
+    shipped_rustc_full_version: &str,
+    outcome: PromotionOutcome,
+    needs_preheat: bool,
+) -> PromotePass {
+    PromotePass {
+        summary: IndexPromoteSummary {
+            rustc_version: rustc.as_str().to_owned(),
+            shipped_rustc_full_version: shipped_rustc_full_version.to_owned(),
+            outcome,
+            slices: 0,
+            promoted_rows: 0,
+            discarded_rows: 0,
+            needs_preheat,
+        },
+        slices: Vec::new(),
+    }
+}
+
+fn build_promoted_slice(
+    target: TargetTriple,
+    rustc: &WireRustcVersion,
+    shipped_rustc_full_version: &str,
+    now: &str,
+    prev: Option<PrevSlice>,
+    all_match: bool,
+) -> stow_types::error::Result<(SliceExport, u64, u64)> {
+    let folded: Vec<String> = prev
+        .as_ref()
+        .map_or_default(|slice| slice.folded.iter().cloned().collect());
+    let mut promoted_rows = 0u64;
+    let mut discarded_rows = 0u64;
+    let (rows, build_scripts, local_programs) = if all_match {
+        if let Some(slice) = prev {
+            promoted_rows = slice.index.header.row_count;
+            (
+                slice.index.rows,
+                slice.index.build_scripts,
+                slice.index.local_programs,
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        }
+    } else {
+        if let Some(slice) = prev {
+            discarded_rows = slice.index.header.row_count;
+        }
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    let row_count = u64::try_from(rows.len())
+        .map_err(|_| stow_error!("row count {} exceeds u64", rows.len()))?;
+    let index = ArtifactIndex {
+        header: ArtifactIndexHeader {
+            format_version: ARTIFACT_INDEX_FORMAT_VERSION,
+            target: target.clone(),
+            rustc_version: rustc.clone(),
+            rustc_full_version: Some(shipped_rustc_full_version.to_owned()),
+            provisional: false,
+            generated_at: now.to_owned(),
+            generation: 1,
+            row_count,
+        },
+        rows,
+        build_scripts,
+        local_programs,
+    };
+    Ok((
+        SliceExport {
+            target,
+            rustc_version: rustc.clone(),
+            index,
+            folded,
+            prev: None,
+        },
+        promoted_rows,
+        discarded_rows,
+    ))
+}
+
+fn promote_pass(
+    rustc: &WireRustcVersion,
+    shipped_rustc_full_version: &str,
+    live_exists: bool,
+    provisional_slices: Vec<(TargetTriple, PrevSlice)>,
+) -> stow_types::error::Result<PromotePass> {
+    let (parsed_version, _) = parse_rustc_full_version(shipped_rustc_full_version)
+        .map_err(|error| stow_error!("shipped rustc_full_version: {error}"))?;
+    if parsed_version != *rustc {
+        return Err(stow_error!(
+            "shipped rustc_full_version `{shipped_rustc_full_version}` names rustc {parsed_version}, expected {rustc}"
+        ));
+    }
+    if live_exists {
+        return Ok(empty_promote_pass(
+            rustc,
+            shipped_rustc_full_version,
+            PromotionOutcome::AlreadyLive,
+            false,
+        ));
+    }
+    if provisional_slices.is_empty() {
+        return Ok(empty_promote_pass(
+            rustc,
+            shipped_rustc_full_version,
+            PromotionOutcome::None,
+            true,
+        ));
+    }
+
+    let all_match = provisional_slices.iter().all(|(_, slice)| {
+        slice.index.header.provisional
+            && slice.index.header.rustc_version == *rustc
+            && slice.index.header.rustc_full_version.as_deref() == Some(shipped_rustc_full_version)
+    });
+    let mut by_target: BTreeMap<TargetTriple, PrevSlice> = provisional_slices.into_iter().collect();
+    let mut targets: BTreeSet<TargetTriple> = by_target.keys().cloned().collect();
+    for target in CI_TARGET_TRIPLES {
+        targets.insert(
+            TargetTriple::parse(*target)
+                .map_err(|error| stow_error!("CI_TARGET_TRIPLES entry {target}: {error}"))?,
+        );
+    }
+    let mut ordered_targets: Vec<TargetTriple> = targets.into_iter().collect();
+    ordered_targets.sort_by(|a, b| {
+        slice_order_key(a.as_str(), rustc.as_str())
+            .cmp(&slice_order_key(b.as_str(), rustc.as_str()))
+    });
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|error| stow_error!("format generated_at: {error}"))?;
+
+    let mut promoted_rows = 0u64;
+    let mut discarded_rows = 0u64;
+    let mut slices = Vec::with_capacity(ordered_targets.len());
+    for target in ordered_targets {
+        let prev = by_target.remove(&target);
+        let (slice, promoted, discarded) = build_promoted_slice(
+            target,
+            rustc,
+            shipped_rustc_full_version,
+            &now,
+            prev,
+            all_match,
+        )?;
+        promoted_rows += promoted;
+        discarded_rows += discarded;
+        slices.push(slice);
+    }
+
+    let (outcome, needs_preheat) = if all_match {
+        (PromotionOutcome::Promoted, false)
+    } else {
+        (PromotionOutcome::Discarded, true)
+    };
+    Ok(PromotePass {
+        summary: IndexPromoteSummary {
+            rustc_version: rustc.as_str().to_owned(),
+            shipped_rustc_full_version: shipped_rustc_full_version.to_owned(),
+            outcome,
+            slices: slices.len(),
+            promoted_rows,
+            discarded_rows,
+            needs_preheat,
+        },
+        slices,
+    })
+}
+
+/// `stow-admin index promote` — evaluate provisional slices for a shipped
+/// stable rustc against `static.rust-lang.org`'s commit hash and emit either
+/// promoted live slices or empty discarded live slices into `--out-dir`.
+async fn index_promote(args: IndexPromoteArgs) -> stow_types::error::Result<()> {
+    let rustc_version = WireRustcVersion::parse(args.rustc_version.clone())
+        .map_err(|error| stow_error!("--rustc-version: {error}"))?;
+    let shipped_full = match args.rustc_full_version {
+        Some(full) => full,
+        None => {
+            crate::rust_channel::shipped_rustc_release(&rustc_version)
+                .await?
+                .full_version
+        }
+    };
+
+    let base = registry_base()?;
+    let http = stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT).await?;
+    let repository = cache_repository(&rustc_version);
+    let session = base.session(&repository, &http);
+    let trust = stow_oci::verify::records_trust().await?;
+    let mut tags = session
+        .list_tags()
+        .await
+        .map_err(|error| stow_error!("list registry tags: {error}"))?;
+    tags.retain(|tag| is_export_tag(tag));
+    tags.sort();
+
+    let is_own_rustc =
+        |tag_rustc: &str| WireRustcVersion::parse(tag_rustc).is_ok_and(|v| v == rustc_version);
+    let live_exists = tags.iter().any(|tag| {
+        IndexChannel::Live
+            .index_tag_parts(tag)
+            .is_some_and(|(_, r)| is_own_rustc(r))
+    });
+
+    let provisional_slices = if live_exists {
+        Vec::new()
+    } else {
+        let folded_prefix = IndexChannel::Provisional.folded_prefix();
+        let index_prefix = IndexChannel::Provisional.index_prefix();
+        let own_suffixes: BTreeSet<&str> = tags
+            .iter()
+            .filter_map(|tag| {
+                IndexChannel::Provisional
+                    .folded_tag_parts(tag)
+                    .filter(|(_, tag_rustc)| is_own_rustc(tag_rustc))
+                    .map(|_| &tag[folded_prefix.len()..])
+                    .or_else(|| {
+                        IndexChannel::Provisional
+                            .index_tag_parts(tag)
+                            .filter(|(_, tag_rustc)| is_own_rustc(tag_rustc))
+                            .map(|_| &tag[index_prefix.len()..])
+                    })
+            })
+            .collect();
+        let ctx = std::sync::Arc::new(PullContext {
+            session,
+            repository,
+            trust,
+            channel: IndexChannel::Provisional,
+        });
+        let folded_tags: Vec<String> = own_suffixes
+            .iter()
+            .map(|suffix| format!("{folded_prefix}{suffix}"))
+            .collect();
+        let pulled = futures_util::stream::iter(folded_tags.iter().map(|tag| {
+            let ctx = ctx.clone();
+            let tag = tag.clone();
+            async move { ctx.prev_slice(&tag).await }
+        }))
+        .buffered(PREV_PULL_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+        pulled
+            .into_iter()
+            .flatten()
+            .map(|((target, _), slice)| (target, slice))
+            .collect()
+    };
+
+    let pass = promote_pass(
+        &rustc_version,
+        &shipped_full,
+        live_exists,
+        provisional_slices,
+    )?;
+    tracing::info!(
+        rustc = %rustc_version,
+        outcome = ?pass.summary.outcome,
+        slices = pass.summary.slices,
+        promoted_rows = pass.summary.promoted_rows,
+        discarded_rows = pass.summary.discarded_rows,
+        needs_preheat = pass.summary.needs_preheat,
+        "evaluated provisional pre-release slices"
+    );
+
+    write_export_dir(&args.out_dir, &pass.slices, &BTreeMap::new(), None).await?;
+    let summary_bytes = serde_json::to_vec(&pass.summary)?;
+    tokio::fs::write(args.out_dir.join("promotion.json"), &summary_bytes)
+        .await
+        .map_err(|error| stow_error!("write promotion.json: {error}"))?;
+    let line = serde_json::to_string(&pass.summary)
+        .map_err(|error| stow_error!("serialize promotion summary: {error}"))?;
+    render::emit_line(&line);
     Ok(())
 }
 
@@ -1185,8 +1840,9 @@ async fn write_exported_slice(
 ) -> stow_types::error::Result<IndexExportSummary> {
     let bytes = stow_shim::encode_index(&slice.index)
         .map_err(|error| stow_error!("encode index: {error}"))?;
-    let index_name = index_tag(slice.target.as_str(), slice.rustc_version.as_str());
-    let folded_name = folded_tag(slice.target.as_str(), slice.rustc_version.as_str());
+    let channel = slice.index.header.channel();
+    let index_name = channel.index_tag(slice.target.as_str(), slice.rustc_version.as_str());
+    let folded_name = channel.folded_tag(slice.target.as_str(), slice.rustc_version.as_str());
     let lookup_name = format!("{index_name}.lookup.json");
     let index_file = out_dir.join(&index_name);
     let folded_file = out_dir.join(&folded_name);
@@ -1223,6 +1879,7 @@ async fn write_exported_slice(
         sha256: sha256_digest(&bytes),
         content_sha256: content_sha256(&slice.index)
             .map_err(|error| stow_error!("digest index content: {error}"))?,
+        provisional: channel.is_provisional(),
     })
 }
 
@@ -1344,6 +2001,7 @@ fn row_key(
 struct PreparedSlice {
     summary: IndexExportSummary,
     rustc_version: WireRustcVersion,
+    channel: IndexChannel,
     index_path: std::path::PathBuf,
     folded_path: std::path::PathBuf,
     index_bytes: Vec<u8>,
@@ -1378,14 +2036,27 @@ async fn load_prepared_slices(
             .map_err(|error| stow_error!("decode index file {}: {error}", index_path.display()))?;
         if index.header.target.as_str() != summary.target
             || index.header.rustc_version.as_str() != summary.rustc_version
+            || index.header.provisional != summary.provisional
         {
             return Err(stow_error!(
-                "index file {} carries header {}/{}, expected {}/{}",
+                "index file {} carries header {}/{} (provisional={}), expected {}/{} (provisional={})",
                 index_path.display(),
                 index.header.target,
                 index.header.rustc_version,
+                index.header.provisional,
                 summary.target,
                 summary.rustc_version,
+                summary.provisional,
+            ));
+        }
+        let channel = index.header.channel();
+        let expected_tag = channel.index_tag(&summary.target, &summary.rustc_version);
+        let expected_folded = channel.folded_tag(&summary.target, &summary.rustc_version);
+        if summary.tag != expected_tag || summary.folded_tag != expected_folded {
+            return Err(stow_error!(
+                "slices.json tags {}/{} disagree with channel tags {expected_tag}/{expected_folded}",
+                summary.tag,
+                summary.folded_tag,
             ));
         }
         let actual_content_sha256 = content_sha256(&index).map_err(|error| {
@@ -1406,6 +2077,7 @@ async fn load_prepared_slices(
         })?;
         prepared.push(PreparedSlice {
             rustc_version: index.header.rustc_version,
+            channel,
             summary,
             index_path,
             folded_path,
@@ -1435,6 +2107,7 @@ fn build_publish_summary(
         outcome: outcome.to_owned(),
         index_published,
         folded_published,
+        provisional: slice.channel.is_provisional(),
         error,
     }
 }
@@ -1688,12 +2361,13 @@ async fn publish_pass_production(
         shared_tags,
         |slice| {
             Box::pin(async move {
-                let outcome = stow_oci::publish_index(
+                let outcome = stow_oci::publish_index_in(
                     pub_ref,
                     &slice.index_bytes,
                     &slice.summary.target,
                     &slice.rustc_version,
                     &slice.summary.content_sha256,
+                    slice.channel,
                 )
                 .await?;
                 Ok(match outcome {
@@ -1712,11 +2386,12 @@ async fn publish_pass_production(
         |slice, filtered| {
             Box::pin(async move {
                 let bytes = serde_json::to_vec(&filtered)?;
-                stow_oci::publish_folded(
+                stow_oci::publish_folded_in(
                     pub_ref,
                     &bytes,
                     &slice.summary.target,
                     &slice.rustc_version,
+                    slice.channel,
                 )
                 .await?;
                 Ok(())
@@ -1840,9 +2515,15 @@ async fn index_report<H: SliceHistory>(
     connect: ConnectHistory<'_, H>,
 ) -> stow_types::error::Result<()> {
     let mut slices = Vec::with_capacity(args.file.len());
+    let mut channels = Vec::with_capacity(args.file.len());
     for file in &args.file {
-        slices.extend(slice_report_for(file, args.full).await?);
+        if let Some((slice, channel)) = slice_report_for(file, args.full).await? {
+            channels.push(((slice.target.clone(), slice.rustc_version.clone()), channel));
+            slices.push(slice);
+        }
     }
+    let channel_by_slice: BTreeMap<(TargetTriple, WireRustcVersion), IndexChannel> =
+        channels.into_iter().collect();
     // Report host slices before cross-target slices so a multi-body report
     // never releases cross-target dependents before their runner host slice.
     slices.sort_by(|a, b| {
@@ -1852,13 +2533,18 @@ async fn index_report<H: SliceHistory>(
         ))
     });
     let has_delta = slices.iter().any(|slice| slice.base_generation.is_some());
-    let reported: Vec<(TargetTriple, WireRustcVersion, i64)> = slices
+    let reported: Vec<(TargetTriple, WireRustcVersion, i64, IndexChannel)> = slices
         .iter()
         .map(|slice| {
+            let channel = channel_by_slice
+                .get(&(slice.target.clone(), slice.rustc_version.clone()))
+                .copied()
+                .unwrap_or(IndexChannel::Live);
             (
                 slice.target.clone(),
                 slice.rustc_version.clone(),
                 slice.generation,
+                channel,
             )
         })
         .collect();
@@ -1918,20 +2604,21 @@ async fn index_report<H: SliceHistory>(
 async fn slice_report_for(
     file: &std::path::Path,
     full: bool,
-) -> stow_types::error::Result<Option<stow_types::api::PublishedSlice>> {
+) -> stow_types::error::Result<Option<(stow_types::api::PublishedSlice, IndexChannel)>> {
     let bytes = tokio::fs::read(file)
         .await
         .map_err(|error| stow_error!("read index file {}: {error}", file.display()))?;
     let index = ArtifactIndex::decode(&bytes)
         .map_err(|error| stow_error!("decode index file {}: {error}", file.display()))?;
+    let channel = index.header.channel();
     if full {
-        return full_slice(&index).map(Some);
+        return full_slice(&index).map(|slice| Some((slice, channel)));
     }
 
     // The delta base is the `.prev` sidecar — resolved exactly, never
     // silently: a first publish takes the explicit full path.
     let Some(prev) = read_prev_sidecar(file, index.header.generation).await? else {
-        return full_slice(&index).map(Some);
+        return full_slice(&index).map(|slice| Some((slice, channel)));
     };
     if prev.header.generation == index.header.generation {
         let (content, base) = (content_sha256(&index)?, content_sha256(&prev)?);
@@ -1945,7 +2632,7 @@ async fn slice_report_for(
         }
         return Ok(None);
     }
-    delta_slice(&prev, &index).map(Some)
+    delta_slice(&prev, &index).map(|slice| Some((slice, channel)))
 }
 
 /// The report that carries a slice from `prev` to `index`, the next
@@ -2115,17 +2802,21 @@ async fn recovery_reports(
 /// the generation the run reported — the run published it.
 async fn recover_reported<H: SliceHistory>(
     edge: &Edge,
-    slices: &[(TargetTriple, WireRustcVersion, i64)],
+    slices: &[(TargetTriple, WireRustcVersion, i64, IndexChannel)],
     connect: ConnectHistory<'_, H>,
 ) -> stow_types::error::Result<Vec<stow_types::api::PublishedSlice>> {
     let held = held_slices(edge).await?;
-    let mut histories: BTreeMap<WireRustcVersion, H> = BTreeMap::new();
+    let mut histories: BTreeMap<(WireRustcVersion, bool), H> = BTreeMap::new();
     let mut reports = Vec::new();
-    for (target, rustc_version, generation) in slices {
-        if !histories.contains_key(rustc_version) {
-            histories.insert(rustc_version.clone(), connect(rustc_version.clone()).await?);
+    for (target, rustc_version, generation, channel) in slices {
+        let history_key = (rustc_version.clone(), channel.is_provisional());
+        if !histories.contains_key(&history_key) {
+            histories.insert(
+                history_key.clone(),
+                connect(rustc_version.clone(), *channel).await?,
+            );
         }
-        let history = &histories[rustc_version];
+        let history = &histories[&history_key];
         let live = history.live(target, rustc_version).await?.ok_or_else(|| {
             stow_error!("{target}/{rustc_version}: the reported slice has no published index")
         })?;
@@ -2195,7 +2886,12 @@ async fn index_sync_lookup(
 async fn index_reconcile(edge: &Edge, args: IndexReconcileArgs) -> stow_types::error::Result<()> {
     let rustc_version = WireRustcVersion::parse(args.rustc_version.clone())
         .map_err(|error| stow_error!("--rustc-version: {error}"))?;
-    let history = PullContext::connect(&rustc_version).await?;
+    let channel = if args.provisional {
+        IndexChannel::Provisional
+    } else {
+        IndexChannel::Live
+    };
+    let history = PullContext::connect_in(&rustc_version, channel).await?;
     let held = held_slices(edge).await?;
     let published = published_slices(&history, &rustc_version).await?;
     let summary = reconcile(edge, &history, published, &held).await?;
@@ -2448,7 +3144,8 @@ async fn run_mock_publish_folded(
     registry_root: &str,
     private_key_path: &str,
 ) -> stow_types::error::Result<()> {
-    let output = tokio::process::Command::new(mock_registry_exe)
+    let mut command = tokio::process::Command::new(mock_registry_exe);
+    command
         .arg("publish-folded")
         .arg("--target")
         .arg(&slice.summary.target)
@@ -2459,9 +3156,11 @@ async fn run_mock_publish_folded(
         .arg("--registry-root")
         .arg(registry_root)
         .arg("--private-key")
-        .arg(private_key_path)
-        .output()
-        .await?;
+        .arg(private_key_path);
+    if slice.channel.is_provisional() {
+        command.arg("--provisional");
+    }
+    let output = command.output().await?;
     if !output.status.success() {
         return Err(stow_error!(
             "mock registry publish-folded failed with status {}: {}",
@@ -2581,6 +3280,7 @@ async fn index_join(args: IndexJoinArgs) -> stow_types::error::Result<()> {
             session,
             repository,
             trust: trust.clone(),
+            channel: IndexChannel::Live,
         };
         slices.extend(
             published_slices(&ctx, &rustc_version)
@@ -2609,6 +3309,9 @@ async fn index_join(args: IndexJoinArgs) -> stow_types::error::Result<()> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use stow_types::index::{
+        folded_tag, folded_tag_parts, index_tag, provisional_folded_tag, provisional_index_tag,
+    };
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -2695,6 +3398,8 @@ mod tests {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse(TARGET).expect("target"),
                 rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+                rustc_full_version: None,
+                provisional: false,
                 generated_at: "2026-01-01T00:00:00Z".to_owned(),
                 generation,
                 row_count: u64::try_from(rows.len()).expect("row count"),
@@ -2737,8 +3442,16 @@ mod tests {
         fold_row(rows, record_to_index_row(&script("dddd4444", "b5c00002"))).expect("fold");
         fold_row(rows, record_to_index_row(&record("eeee5555"))).expect("fold");
 
-        let slices = merge_exports(prev, &new_rows, &BTreeMap::new(), &BTreeMap::new(), &rustc)
-            .expect("merge");
+        let slices = merge_exports(
+            prev,
+            &BTreeSet::new(),
+            &new_rows,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &rustc,
+            ExportOptions::default(),
+        )
+        .expect("merge");
         let slice = slices
             .iter()
             .find(|slice| (slice.target.clone(), slice.rustc_version.clone()) == key)
@@ -2791,10 +3504,12 @@ mod tests {
         let marks = BTreeMap::from([(key.clone(), BTreeSet::from(["records-test".to_owned()]))]);
         let slices = merge_exports(
             BTreeMap::new(),
+            &BTreeSet::new(),
             &BTreeMap::new(),
             &programs,
             &marks,
             &row.rustc_version,
+            ExportOptions::default(),
         )
         .unwrap();
         let slice = slices
@@ -2834,6 +3549,8 @@ mod tests {
                 Ok(BuildRecords {
                     artifacts: vec![record(&task_id)],
                     local_programs: Vec::new(),
+                    rustc_full_version: None,
+                    provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
         };
@@ -2940,6 +3657,8 @@ mod tests {
                     Ok(BuildRecords {
                         artifacts: vec![record(&task_id)],
                         local_programs: Vec::new(),
+                        rustc_full_version: None,
+                        provisional: false,
                     })
                 }) as PullFut<'static, BuildRecords>
             }
@@ -3008,6 +3727,8 @@ mod tests {
                 Ok(BuildRecords {
                     artifacts: vec![record(&task_id)],
                     local_programs: Vec::new(),
+                    rustc_full_version: None,
+                    provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
         };
@@ -3073,6 +3794,8 @@ mod tests {
                 Ok(BuildRecords {
                     artifacts: vec![second],
                     local_programs: Vec::new(),
+                    rustc_full_version: None,
+                    provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
         };
@@ -3117,6 +3840,8 @@ mod tests {
                 Ok(BuildRecords {
                     artifacts: vec![record],
                     local_programs: Vec::new(),
+                    rustc_full_version: None,
+                    provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
         };
@@ -3164,6 +3889,8 @@ mod tests {
                 Ok(BuildRecords {
                     artifacts: vec![record],
                     local_programs: Vec::new(),
+                    rustc_full_version: None,
+                    provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
         };
@@ -3212,6 +3939,8 @@ mod tests {
                 Ok(BuildRecords {
                     artifacts: records,
                     local_programs: Vec::new(),
+                    rustc_full_version: None,
+                    provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
         }
@@ -3604,7 +4333,7 @@ mod tests {
                 stow_shim::encode_index(&prev_index(vec![dev.clone()], 2)).expect("encode prev"),
             )
             .expect("write previous index");
-            let report = slice_report_for(&file, false)
+            let (report, _) = slice_report_for(&file, false)
                 .await
                 .expect("delta report")
                 .expect("the slice moved");
@@ -3802,13 +4531,19 @@ mod tests {
 
     /// The registry connection a report that never needs a replay is
     /// handed: reaching it fails the test.
-    fn no_history(_rustc: WireRustcVersion) -> PullFut<'static, FakeHistory> {
+    fn no_history(
+        _rustc: WireRustcVersion,
+        _channel: IndexChannel,
+    ) -> PullFut<'static, FakeHistory> {
         panic!("the report needed no replay")
     }
 
     /// The registry connection a replaying report is handed: the
     /// fixture slice's history from generation 1 to the file's 3.
-    fn history_to_generation_3(_rustc: WireRustcVersion) -> PullFut<'static, FakeHistory> {
+    fn history_to_generation_3(
+        _rustc: WireRustcVersion,
+        _channel: IndexChannel,
+    ) -> PullFut<'static, FakeHistory> {
         Box::pin(async {
             Ok(FakeHistory::chain(vec![
                 prev_index(Vec::new(), 1),
@@ -4464,6 +5199,7 @@ mod tests {
                 session: base.session(&repository, &http),
                 repository,
                 trust: stow_oci::verify::Trust::MockKey(std::path::PathBuf::new()),
+                channel: IndexChannel::Live,
             };
             let slices = published_slices(&ctx, &rustc).await;
             let paths = server
@@ -4547,6 +5283,8 @@ mod tests {
                     Ok(BuildRecords {
                         artifacts: records,
                         local_programs: Vec::new(),
+                        rustc_full_version: None,
+                        provisional: false,
                     })
                 })
             },
@@ -4559,8 +5297,9 @@ mod tests {
 
     fn prepared_from_slice(slice: &SliceExport) -> PreparedSlice {
         let index_bytes = stow_shim::encode_index(&slice.index).expect("encode index");
-        let index_name = index_tag(slice.target.as_str(), slice.rustc_version.as_str());
-        let folded_name = folded_tag(slice.target.as_str(), slice.rustc_version.as_str());
+        let channel = slice.index.header.channel();
+        let index_name = channel.index_tag(slice.target.as_str(), slice.rustc_version.as_str());
+        let folded_name = channel.folded_tag(slice.target.as_str(), slice.rustc_version.as_str());
         let lookup_name = format!("{index_name}.lookup.json");
         let summary = IndexExportSummary {
             target: slice.target.as_str().to_owned(),
@@ -4574,10 +5313,12 @@ mod tests {
             bytes: index_bytes.len(),
             sha256: sha256_digest(&index_bytes),
             content_sha256: content_sha256(&slice.index).expect("content sha"),
+            provisional: channel.is_provisional(),
         };
         PreparedSlice {
             summary,
             rustc_version: slice.rustc_version.clone(),
+            channel,
             index_path: std::path::PathBuf::from(index_name),
             folded_path: std::path::PathBuf::from(folded_name),
             index_bytes,
@@ -4590,10 +5331,12 @@ mod tests {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
         let slices = merge_exports(
             BTreeMap::new(),
+            &BTreeSet::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &rustc,
+            ExportOptions::default(),
         )
         .expect("merge exports");
         let targets: Vec<&str> = slices.iter().map(|s| s.target.as_str()).collect();
@@ -4892,6 +5635,8 @@ mod tests {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse(target).expect("target"),
                 rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+                rustc_full_version: None,
+                provisional: false,
                 generated_at: "2026-01-01T00:00:00Z".to_owned(),
                 generation: 1,
                 row_count: 1,
@@ -4980,5 +5725,356 @@ mod tests {
             .map(|s| s["target"].as_str().expect("target"))
             .collect();
         assert_eq!(reconciled_targets, vec![linux_host, android, linux_cross]);
+    }
+
+    const PRERELEASE_A: &str = "rustc 1.88.0 (a1b2c3d4e 2026-08-14)";
+    const PRERELEASE_B: &str = "rustc 1.88.0 (f9e8d7c6b 2026-08-17)";
+
+    #[test]
+    fn provisional_records_never_enter_live_slices_before_promotion() {
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let tag = records_tag(RUSTC, "prov-task-1", BUILD);
+        let tags = vec![tag];
+        let no_prev = |_: &str| Box::pin(async { Ok(None) }) as PullFut<'static, _>;
+        let pull_records = |_: &str| {
+            Box::pin(async move {
+                Ok(BuildRecords {
+                    artifacts: vec![record("aaaa1111")],
+                    local_programs: Vec::new(),
+                    rustc_full_version: Some(PRERELEASE_A.to_owned()),
+                    provisional: true,
+                })
+            }) as PullFut<'static, BuildRecords>
+        };
+
+        let pass = block_on(export_pass_with(
+            &tags,
+            no_prev,
+            pull_records,
+            ExportOptions::default(),
+            &rustc,
+        ))
+        .expect("live export");
+        let target_slice = pass
+            .slices
+            .iter()
+            .find(|s| s.target.as_str() == TARGET)
+            .expect("target slice");
+        assert!(
+            target_slice.index.rows.is_empty(),
+            "provisional records must never enter live slices before promotion"
+        );
+        assert!(
+            !target_slice.index.header.provisional,
+            "live slice must not be marked provisional"
+        );
+        assert!(
+            target_slice.folded.is_empty(),
+            "unpromoted provisional tags must not be marked folded in live slices"
+        );
+        assert_eq!(pass.new_records.artifacts, []);
+    }
+
+    #[test]
+    fn provisional_export_isolates_slices_and_filters_by_commit() {
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let tag_a = records_tag(RUSTC, "prov-a", BUILD);
+        let tag_mismatch = records_tag(RUSTC, "prov-other", BUILD);
+        let tags = vec![tag_a.clone(), tag_mismatch.clone()];
+        let no_prev = |_: &str| Box::pin(async { Ok(None) }) as PullFut<'static, _>;
+        let tag_a_id = tag_a.clone();
+        let pull_records = move |tag: &str| {
+            let is_a = tag == tag_a_id;
+            Box::pin(async move {
+                Ok(BuildRecords {
+                    artifacts: vec![record(if is_a { "aaaa1111" } else { "bbbb2222" })],
+                    local_programs: Vec::new(),
+                    rustc_full_version: Some(if is_a {
+                        PRERELEASE_A.to_owned()
+                    } else {
+                        PRERELEASE_B.to_owned()
+                    }),
+                    provisional: true,
+                })
+            }) as PullFut<'static, BuildRecords>
+        };
+
+        let pass1 = block_on(export_pass_with(
+            &tags,
+            no_prev,
+            pull_records,
+            ExportOptions {
+                full: false,
+                channel: IndexChannel::Provisional,
+                rustc_full_version: Some(PRERELEASE_A),
+                promote_provisional: false,
+            },
+            &rustc,
+        ))
+        .expect("provisional export 1");
+        let slice1 = pass1
+            .slices
+            .iter()
+            .find(|s| s.target.as_str() == TARGET)
+            .expect("target slice");
+        assert!(slice1.index.header.provisional);
+        assert_eq!(
+            slice1.index.header.rustc_full_version.as_deref(),
+            Some(PRERELEASE_A)
+        );
+        assert_eq!(slice1.index.rows.len(), 1);
+        assert_eq!(slice1.index.rows[0].c_metadata.as_str(), "aaaa1111");
+        assert!(slice1.folded.contains(&tag_a));
+        assert!(
+            slice1.folded.contains(&tag_mismatch),
+            "mismatched record is marked folded so it is not re-pulled"
+        );
+    }
+
+    #[test]
+    fn provisional_export_resets_slices_on_dev_static_respin() {
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let tag_a = records_tag(RUSTC, "prov-a", BUILD);
+        let tag_b = records_tag(RUSTC, "prov-b", BUILD);
+        let mut prev_index_1 = prev_index(vec![record_to_index_row(&record("aaaa1111"))], 1);
+        prev_index_1.header.provisional = true;
+        prev_index_1.header.rustc_full_version = Some(PRERELEASE_A.to_owned());
+        let prev_folded_1 = BTreeSet::from([tag_a.clone()]);
+        let tags2 = vec![
+            provisional_index_tag(TARGET, RUSTC),
+            provisional_folded_tag(TARGET, RUSTC),
+            tag_a,
+            tag_b.clone(),
+        ];
+        let pull_prev = move |tag: &str| {
+            let expected = provisional_folded_tag(TARGET, RUSTC);
+            let idx = prev_index_1.clone();
+            let folded = prev_folded_1.clone();
+            let matched = tag == expected;
+            Box::pin(async move {
+                Ok(matched.then(|| {
+                    (
+                        (
+                            TargetTriple::parse(TARGET).expect("target"),
+                            WireRustcVersion::parse(RUSTC).expect("rustc"),
+                        ),
+                        PrevSlice { index: idx, folded },
+                    )
+                }))
+            }) as PullFut<'static, _>
+        };
+        let pull_records_2 = move |_: &str| {
+            Box::pin(async move {
+                Ok(BuildRecords {
+                    artifacts: vec![record("cccc3333")],
+                    local_programs: Vec::new(),
+                    rustc_full_version: Some(PRERELEASE_B.to_owned()),
+                    provisional: true,
+                })
+            }) as PullFut<'static, BuildRecords>
+        };
+
+        let pass2 = block_on(export_pass_with(
+            &tags2,
+            pull_prev,
+            pull_records_2,
+            ExportOptions {
+                full: false,
+                channel: IndexChannel::Provisional,
+                rustc_full_version: Some(PRERELEASE_B),
+                promote_provisional: false,
+            },
+            &rustc,
+        ))
+        .expect("provisional export 2 after dev-static respin");
+        let slice2 = pass2
+            .slices
+            .iter()
+            .find(|s| s.target.as_str() == TARGET)
+            .expect("target slice");
+        assert!(slice2.index.header.provisional);
+        assert_eq!(
+            slice2.index.header.rustc_full_version.as_deref(),
+            Some(PRERELEASE_B)
+        );
+        assert_eq!(slice2.index.header.generation, 2);
+        assert_eq!(slice2.index.rows.len(), 1);
+        assert_eq!(
+            slice2.index.rows[0].c_metadata.as_str(),
+            "cccc3333",
+            "old PRERELEASE_A rows must be evicted on respin"
+        );
+        assert_eq!(
+            slice2.prev.as_ref().expect("prev sidecar").rows[0]
+                .c_metadata
+                .as_str(),
+            "aaaa1111",
+            "prev sidecar keeps pre-respin rows so delta report retires them"
+        );
+        assert!(slice2.folded.contains(&tag_b));
+    }
+
+    #[test]
+    fn promote_pass_matching_commit_hash_promotes_provisional_slices_to_live() {
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let target = TargetTriple::parse(TARGET).expect("target");
+        let mut prov_index = prev_index(vec![record_to_index_row(&record("aaaa1111"))], 4);
+        prov_index.header.provisional = true;
+        prov_index.header.rustc_full_version = Some(PRERELEASE_A.to_owned());
+        let tag = records_tag(RUSTC, "prov-task-1", BUILD);
+
+        let pass = promote_pass(
+            &rustc,
+            PRERELEASE_A,
+            false,
+            vec![(
+                target,
+                PrevSlice {
+                    index: prov_index,
+                    folded: BTreeSet::from([tag.clone()]),
+                },
+            )],
+        )
+        .expect("promote matching");
+
+        assert_eq!(pass.summary.outcome, PromotionOutcome::Promoted);
+        assert!(!pass.summary.needs_preheat);
+        assert_eq!(pass.summary.promoted_rows, 1);
+        assert_eq!(pass.summary.discarded_rows, 0);
+        let live = pass
+            .slices
+            .iter()
+            .find(|s| s.target.as_str() == TARGET)
+            .expect("promoted target slice");
+        assert!(!live.index.header.provisional);
+        assert_eq!(live.index.header.generation, 1);
+        assert_eq!(
+            live.index.header.rustc_full_version.as_deref(),
+            Some(PRERELEASE_A)
+        );
+        assert_eq!(live.index.rows.len(), 1);
+        assert_eq!(live.index.rows[0].c_metadata.as_str(), "aaaa1111");
+        assert_eq!(live.folded, vec![tag]);
+        assert!(live.prev.is_none());
+    }
+
+    #[test]
+    fn promote_pass_mismatched_commit_hash_discards_provisional_rows_cleanly() {
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let target = TargetTriple::parse(TARGET).expect("target");
+        let mut prov_index = prev_index(vec![record_to_index_row(&record("aaaa1111"))], 4);
+        prov_index.header.provisional = true;
+        prov_index.header.rustc_full_version = Some(PRERELEASE_A.to_owned());
+        let tag = records_tag(RUSTC, "prov-task-1", BUILD);
+
+        // Shipped release respun to PRERELEASE_B!
+        let pass = promote_pass(
+            &rustc,
+            PRERELEASE_B,
+            false,
+            vec![(
+                target,
+                PrevSlice {
+                    index: prov_index,
+                    folded: BTreeSet::from([tag.clone()]),
+                },
+            )],
+        )
+        .expect("discard respin");
+
+        assert_eq!(pass.summary.outcome, PromotionOutcome::Discarded);
+        assert!(pass.summary.needs_preheat);
+        assert_eq!(pass.summary.promoted_rows, 0);
+        assert_eq!(pass.summary.discarded_rows, 1);
+        for slice in &pass.slices {
+            assert!(!slice.index.header.provisional);
+            assert_eq!(slice.index.header.generation, 1);
+            assert_eq!(
+                slice.index.header.rustc_full_version.as_deref(),
+                Some(PRERELEASE_B)
+            );
+            assert!(
+                slice.index.rows.is_empty(),
+                "discarded respin must never serve provisional rows"
+            );
+            assert_eq!(slice.index.build_scripts, []);
+            assert_eq!(slice.index.local_programs, []);
+        }
+        let target_slice = pass
+            .slices
+            .iter()
+            .find(|s| s.target.as_str() == TARGET)
+            .expect("target slice");
+        assert_eq!(
+            target_slice.folded,
+            vec![tag],
+            "discarded provisional tag stays marked folded so incremental exports skip it"
+        );
+    }
+
+    #[test]
+    fn live_export_with_promote_provisional_handles_matching_and_respin_stragglers() {
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let tag_match = records_tag(RUSTC, "straggler-match", BUILD);
+        let tag_respin = records_tag(RUSTC, "straggler-respin", BUILD);
+        let tags = vec![tag_match.clone(), tag_respin.clone()];
+        let no_prev = |_: &str| Box::pin(async { Ok(None) }) as PullFut<'static, _>;
+        let match_id = tag_match.clone();
+        let pull_records = move |tag: &str| {
+            let is_match = tag == match_id;
+            Box::pin(async move {
+                Ok(BuildRecords {
+                    artifacts: vec![record(if is_match { "aaaa1111" } else { "bbbb2222" })],
+                    local_programs: Vec::new(),
+                    rustc_full_version: Some(if is_match {
+                        PRERELEASE_B.to_owned()
+                    } else {
+                        PRERELEASE_A.to_owned()
+                    }),
+                    provisional: true,
+                })
+            }) as PullFut<'static, BuildRecords>
+        };
+
+        let pass = block_on(export_pass_with(
+            &tags,
+            no_prev,
+            pull_records,
+            ExportOptions {
+                full: false,
+                channel: IndexChannel::Live,
+                rustc_full_version: Some(PRERELEASE_B),
+                promote_provisional: true,
+            },
+            &rustc,
+        ))
+        .expect("live export with promote_provisional");
+        let slice = pass
+            .slices
+            .iter()
+            .find(|s| s.target.as_str() == TARGET)
+            .expect("target slice");
+        assert!(!slice.index.header.provisional);
+        assert_eq!(slice.index.rows.len(), 1);
+        assert_eq!(slice.index.rows[0].c_metadata.as_str(), "aaaa1111");
+        assert!(slice.folded.contains(&tag_match));
+        assert!(
+            slice.folded.contains(&tag_respin),
+            "respin straggler is marked folded without contributing rows"
+        );
+    }
+
+    #[test]
+    fn promote_pass_handles_already_live_and_empty_provisional_sets() {
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let already = promote_pass(&rustc, PRERELEASE_A, true, Vec::new()).expect("already live");
+        assert_eq!(already.summary.outcome, PromotionOutcome::AlreadyLive);
+        assert!(!already.summary.needs_preheat);
+        assert!(already.slices.is_empty());
+
+        let none = promote_pass(&rustc, PRERELEASE_A, false, Vec::new()).expect("none");
+        assert_eq!(none.summary.outcome, PromotionOutcome::None);
+        assert!(none.summary.needs_preheat);
+        assert!(none.slices.is_empty());
     }
 }

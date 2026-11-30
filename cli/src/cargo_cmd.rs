@@ -6708,6 +6708,8 @@ mod tests {
                         .expect("target"),
                     rustc_version: stow_types::identity::WireRustcVersion::parse("1.91.1")
                         .expect("rustc"),
+                    rustc_full_version: None,
+                    provisional: false,
                     generated_at: "2026-10-19T00:00:00Z".to_owned(),
                     generation: 1,
                     row_count: rows.len() as u64,

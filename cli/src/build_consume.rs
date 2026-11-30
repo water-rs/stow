@@ -116,6 +116,32 @@ pub async fn ensure_slice(
     Ok(crate::index::confirmed_slice(&config.0, target, rustc_version).await?)
 }
 
+/// Pull and signature-verify one provisional pre-release index slice (stow#282).
+///
+/// Used only by `stow-build` during a pre-release preheat wave; verifies that
+/// the slice's recorded `rustc_full_version` matches
+/// `expected_rustc_full_version`. Consumer CLIs never pull provisional slices.
+///
+/// # Errors
+///
+/// Returns an error when the registry cannot confirm the provisional slice,
+/// signature verification fails, or its recorded `rustc_full_version` does
+/// not match `expected_rustc_full_version`.
+pub async fn ensure_provisional_slice(
+    config: &ConsumeConfig,
+    target: &str,
+    rustc_version: &str,
+    expected_rustc_full_version: &str,
+) -> stow_types::error::Result<IndexSlice> {
+    Ok(crate::index::confirmed_provisional_slice(
+        &config.0,
+        target,
+        rustc_version,
+        expected_rustc_full_version,
+    )
+    .await?)
+}
+
 /// A verified published bundle staged for a build task's sandbox, with the
 /// two identity fields the capture wrapper cross-checks before injecting.
 #[derive(Debug)]

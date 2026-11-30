@@ -539,6 +539,8 @@ pub fn seed_index_slice(
             target: TargetTriple::parse(target.to_owned()).expect("target"),
             rustc_version: WireRustcVersion::parse(rustc_version.to_owned())
                 .expect("rustc version"),
+            rustc_full_version: None,
+            provisional: false,
             generated_at: "2026-01-01T00:00:00Z".to_owned(),
             generation: 1,
             row_count: rows.len() as u64,

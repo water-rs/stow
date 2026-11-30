@@ -685,6 +685,8 @@ async fn publication_write_cost(session_put: bool, artifact_count: usize) {
         let records = stow_types::records::BuildRecords {
             artifacts,
             local_programs: Vec::new(),
+            rustc_full_version: None,
+            provisional: false,
         };
         stow_oci::push_records_with(
             &session,
@@ -947,6 +949,8 @@ async fn independent_publishers_recover_without_re_signing() {
             let records = stow_types::records::BuildRecords {
                 artifacts: artifacts.clone(),
                 local_programs: Vec::new(),
+                rustc_full_version: None,
+                provisional: false,
             };
             let published_records = stow_oci::push_records_with(
                 &session,

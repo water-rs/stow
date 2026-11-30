@@ -28,8 +28,10 @@ pub use client::{
     OPERATOR_LOG_FILTER, RegistryError, RegistryHttp, RegistrySession, TransportPolicy,
 };
 pub use index::{
-    IndexPublishOutcome, PulledFolded, PulledIndex, publish_folded, publish_index, pull_folded,
-    pull_index, pull_index_by_digest, pull_listed_folded, pull_listed_index, pull_published_index,
+    IndexPublishOutcome, PulledFolded, PulledIndex, publish_folded, publish_folded_in,
+    publish_index, publish_index_in, pull_folded, pull_folded_in, pull_index, pull_index_by_digest,
+    pull_index_in, pull_listed_folded, pull_listed_folded_in, pull_listed_index,
+    pull_listed_index_in, pull_published_index,
 };
 pub use oci_client::Reference;
 pub use publisher::Publisher;
