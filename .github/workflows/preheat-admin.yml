@@ -70,7 +70,7 @@ jobs:
           RUSTC_VERSION: ${{ inputs.rustc_version }}
         run: |
           set -euo pipefail
-          version="$(curl -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml \
+          version="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 https://static.rust-lang.org/dist/channel-rust-stable.toml \
             | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
           if [ "$version" != "$RUSTC_VERSION" ]; then
             echo "::error::dispatched for rustc $RUSTC_VERSION, but the stable channel serves $version"

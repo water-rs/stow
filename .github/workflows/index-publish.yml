@@ -75,7 +75,7 @@ jobs:
   resolve-rustc:
     if: inputs.rustc_version == ''
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       rustc_version: ${{ steps.resolve.outputs.rustc_version }}
     steps:
@@ -83,7 +83,7 @@ jobs:
         id: resolve
         run: |
           set -euo pipefail
-          stable_rustc="$(curl -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml \
+          stable_rustc="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 https://static.rust-lang.org/dist/channel-rust-stable.toml \
             | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
           echo "rustc_version=$stable_rustc" >> "$GITHUB_OUTPUT"
 
@@ -137,7 +137,7 @@ jobs:
           INPUT_RUSTC: ${{ inputs.rustc_version }}
         run: |
           set -euo pipefail
-          stable_rustc="$(curl -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml \
+          stable_rustc="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 https://static.rust-lang.org/dist/channel-rust-stable.toml \
             | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
           if [ -n "$INPUT_RUSTC" ]; then
             rustc_version="$INPUT_RUSTC"

@@ -1381,15 +1381,13 @@ impl CompilationMode for CleanCompilation<'_> {
 
 pub async fn build(
     task: &BuildTaskPayload,
-    output_dir: &Path,
 ) -> stow_types::error::Result<Result<BuiltWorkspace, crate::failure::FailureCandidate>> {
-    compile_task(task, output_dir, &CachedCompilation).await
+    compile_task(task, &CachedCompilation).await
 }
 
 pub async fn verify_source_failure(
     task: &BuildTaskPayload,
     candidate: crate::failure::FailureCandidate,
-    output_dir: &Path,
 ) -> stow_types::error::Result<stow_types::build_failure::VerifiedSourceFailure> {
     if candidate.observation.inputs.task != *task
         || candidate.observation.inputs.lock_sha256
@@ -1401,7 +1399,6 @@ pub async fn verify_source_failure(
     }
     let replay = compile_task(
         task,
-        output_dir,
         &CleanCompilation {
             lockfile: &candidate.lockfile,
         },
@@ -1417,7 +1414,6 @@ pub async fn verify_source_failure(
 
 async fn compile_task(
     task: &BuildTaskPayload,
-    output_dir: &Path,
     mode: &impl CompilationMode,
 ) -> stow_types::error::Result<Result<BuiltWorkspace, crate::failure::FailureCandidate>> {
     // Resolve and verify the run toolchain once per task — a name whose
@@ -1438,8 +1434,6 @@ async fn compile_task(
     let (_consume_store_dir, consume_store, local_programs) =
         mode.consumption(task, &unit_graphs).await?;
 
-    let audit_log = heel::NetworkAuditLog::file(output_dir.join("network-audit.jsonl"))
-        .map_err(|error| stow_types::stow_error!("open network audit log: {error}"))?;
     let remap_flag = format!(
         "--remap-path-prefix={}={}",
         workspace.workspace_root().display(),
@@ -1472,7 +1466,6 @@ async fn compile_task(
         runtime_wrapper: &runtime_wrapper,
         capture_wrapper: &capture_wrapper,
         capture_command: &capture_command,
-        audit_log: &audit_log,
         rustflags: &rustflags,
         target: task.target.as_str(),
         consume_store: consume_store.as_deref(),
@@ -1586,10 +1579,11 @@ pub async fn verified_run_toolchain(task: &BuildTaskPayload) -> stow_types::erro
 
 /// Phase 0 runs on the host: `cargo fetch` resolves the dependency graph
 /// and populates the registry cache, so the sandboxed phases can run
-/// `--frozen` — no lockfile writes, no index access — with every outbound
-/// connection an untrusted build script still attempts audited. Feature
-/// flags don't exist on `fetch`: it downloads the full dependency closure
-/// for every feature and every target.
+/// `--frozen` — no lockfile writes, no index access — with outbound
+/// network access denied in the kernel so an impure build script fails
+/// instead of publishing (stow#999). Feature flags don't exist on
+/// `fetch`: it downloads the full dependency closure for every feature
+/// and every target.
 pub async fn fetch_workspace_dependencies(
     cargo_home: &Path,
     task: &BuildTaskPayload,
@@ -1646,7 +1640,6 @@ pub struct PhaseSetup<'a> {
     pub runtime_wrapper: &'a Path,
     pub capture_wrapper: &'a Path,
     pub capture_command: &'a StowCaptureCommand,
-    pub audit_log: &'a heel::NetworkAuditLog,
     pub rustflags: &'a str,
     /// The task's target triple: which cross toolchain's variables and
     /// install trees the sandbox is given.
@@ -1661,7 +1654,7 @@ pub struct PhaseSetup<'a> {
 /// one pays the grant-ACL walk over every granted tree, stow#431).
 pub struct PhaseRun<'a> {
     pub setup: &'a PhaseSetup<'a>,
-    pub sandbox: &'a Sandbox<heel::Audited<heel::AllowAll>>,
+    pub sandbox: &'a Sandbox<heel::DenyAll>,
     /// heel's IPC socket, exported to sandboxed processes so shimmed
     /// commands reach the host.
     pub ipc_endpoint: &'a Path,
@@ -1782,6 +1775,7 @@ async fn run_phase(
         )
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("CARGO_TARGET_DIR", path_arg(target_dir)?)
+        .env("CARGO_BUILD_BUILD_DIR", path_arg(target_dir)?)
         .env(
             STOW_BUILD_CAPTURE_DIR_ENV,
             path_arg(setup.workspace.capture_dir())?,
@@ -2003,8 +1997,9 @@ async fn invocation_passes_target(
 /// Build the `heel` sandbox every cargo phase of one build runs in.
 ///
 /// The child starts with no environment and no home directory; every path it
-/// can touch is an explicit grant below, and every network connection it
-/// attempts is proxied and audited into the run's `network-audit.jsonl`. The
+/// can touch is an explicit grant below, and outbound network access is
+/// denied in the kernel (`heel::DenyAll`, stow#999) so a build script that
+/// reaches the network fails rather than publishing an impure artifact. The
 /// grants are what stop a build script from reaching the runner's
 /// credentials, the cargo registry sources, or this process's environment.
 /// `run_dir` is the parent of every phase's `CARGO_TARGET_DIR`: granting it
@@ -2014,14 +2009,13 @@ pub async fn phase_sandbox(
     setup: &PhaseSetup<'_>,
     run_dir: &Path,
     msvc: &MsvcToolchain,
-) -> stow_types::error::Result<Sandbox<heel::Audited<heel::AllowAll>>> {
+) -> stow_types::error::Result<Sandbox<heel::DenyAll>> {
     let PhaseSetup {
         workspace,
         wrappers,
         runtime_wrapper,
         capture_wrapper,
         capture_command,
-        audit_log,
         target,
         consume_store,
         ..
@@ -2029,7 +2023,7 @@ pub async fn phase_sandbox(
     let mut builder = SandboxConfigBuilder::default()
         .process_isolation(heel::ProcessIsolation::Subreaper)
         .broker_sync_wake_up(false)
-        .network(heel::Audited::new(heel::AllowAll, (*audit_log).clone()))
+        .network(heel::DenyAll)
         .filesystem_strict(true)
         // The IPC router is what the sandboxed rustc wrapper streams capture
         // records through. The wrapper links `heel::IpcClient` and connects
@@ -4231,7 +4225,7 @@ checksum = "33"
     /// the same shape `run_sandboxed_phase` drives, minus the capture
     /// drain. `cargo_args` follow `build --offline --quiet`; `extra_env`
     /// lands on the command after `msvc`'s entries.
-    async fn cargo_build_probe(
+    async fn cargo_build_probe_output(
         root: &Path,
         target_dir: &Path,
         msvc: &super::MsvcToolchain,
@@ -4239,7 +4233,7 @@ checksum = "33"
         cargo_args: &[&str],
         extra_env: &[(String, String)],
         cargo_home: &Path,
-    ) {
+    ) -> std::process::Output {
         let capture_dir = root.join(".stow-rustc-capture");
         std::fs::create_dir_all(&capture_dir).expect("capture dir");
         let tools_dir = TempDir::new().expect("tools dir");
@@ -4259,8 +4253,6 @@ checksum = "33"
         };
         let wrapper = std::env::current_exe().expect("current exe");
         let (_collector, capture_command) = crate::capture::CaptureCollector::channel();
-        let audit_log =
-            heel::NetworkAuditLog::file(root.join("network-audit.jsonl")).expect("audit log");
         let setup = super::PhaseSetup {
             workspace: &workspace,
             cargo_home,
@@ -4268,7 +4260,6 @@ checksum = "33"
             runtime_wrapper: &wrapper,
             capture_wrapper: &wrapper,
             capture_command: &capture_command,
-            audit_log: &audit_log,
             rustflags: "",
             target,
             consume_store: None,
@@ -4291,6 +4282,10 @@ checksum = "33"
                 super::path_arg(target_dir).expect("utf8 target dir"),
             )
             .env(
+                "CARGO_BUILD_BUILD_DIR",
+                super::path_arg(target_dir).expect("utf8 target dir"),
+            )
+            .env(
                 "CARGO_HOME",
                 super::path_arg(cargo_home).expect("utf8 cargo home"),
             )
@@ -4309,7 +4304,22 @@ checksum = "33"
         for (key, value) in extra_env {
             command = command.env(key, value);
         }
-        let output = command.output().await.expect("sandboxed cargo build");
+        command.output().await.expect("sandboxed cargo build")
+    }
+
+    async fn cargo_build_probe(
+        root: &Path,
+        target_dir: &Path,
+        msvc: &super::MsvcToolchain,
+        target: &str,
+        cargo_args: &[&str],
+        extra_env: &[(String, String)],
+        cargo_home: &Path,
+    ) {
+        let output = cargo_build_probe_output(
+            root, target_dir, msvc, target, cargo_args, extra_env, cargo_home,
+        )
+        .await;
         assert!(
             output.status.success(),
             "cargo build failed inside the sandbox:\n{}",
@@ -4349,6 +4359,70 @@ checksum = "33"
             let msvc = super::MsvcToolchain::resolve(&host).expect("MSVC toolchain");
             let cargo_home = cargo_home().expect("cargo home");
             cargo_build_probe(root, target_dir.path(), &msvc, &host, &[], &[], &cargo_home).await;
+        });
+    }
+
+    /// stow#999: a build script that tries to reach the network fails inside
+    /// the phase sandbox and never connects, so an impure crate cannot enter
+    /// the public cache.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_build_script_cannot_reach_the_network_inside_the_phase_sandbox() {
+        smol::block_on(async {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking loopback listener");
+            let addr = listener.local_addr().expect("listener addr");
+
+            let workspace_root = TempDir::new().expect("workspace root");
+            let root = workspace_root.path();
+            std::fs::create_dir_all(root.join("src")).expect("src dir");
+            std::fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"stow-net-probe\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+            )
+            .expect("write manifest");
+            std::fs::write(root.join("src/lib.rs"), "pub fn probe() {}\n").expect("write lib");
+            std::fs::write(
+                root.join("build.rs"),
+                format!(
+                    "fn main() {{\n    std::net::TcpStream::connect(\"{addr}\").expect(\"network connect\");\n}}\n"
+                ),
+            )
+            .expect("write build script");
+
+            let target_dir = TempDir::new().expect("target dir");
+            let host = host_triple();
+            let msvc = super::MsvcToolchain::resolve(&host).expect("MSVC toolchain");
+            let cargo_home = cargo_home().expect("cargo home");
+            let output = cargo_build_probe_output(
+                root,
+                target_dir.path(),
+                &msvc,
+                &host,
+                &[],
+                &[],
+                &cargo_home,
+            )
+            .await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "build script unexpectedly reached the network inside the phase sandbox"
+            );
+            assert!(
+                stderr.contains("network connect"),
+                "expected build.rs to compile, run, and fail on TcpStream::connect, got:\n{stderr}"
+            );
+            assert!(
+                matches!(
+                    listener.accept(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                ),
+                "sandboxed build script reached the loopback listener"
+            );
         });
     }
 
@@ -4758,9 +4832,6 @@ checksum = "33"
             }
 
             let (_collector, capture_command) = crate::capture::CaptureCollector::channel();
-            let audit_log =
-                heel::NetworkAuditLog::file(workspace_root.path().join("network-audit.jsonl"))
-                    .expect("audit log");
 
             // The path the probe tries to read is this repository's own
             // manifest — the host checkout a build script must not reach.
@@ -4774,7 +4845,6 @@ checksum = "33"
                 runtime_wrapper: &wrapper,
                 capture_wrapper: &wrapper,
                 capture_command: &capture_command,
-                audit_log: &audit_log,
                 rustflags: "",
                 target: &host,
                 consume_store: None,
@@ -4798,19 +4868,30 @@ checksum = "33"
             let env_output = sandbox.command("env").output().await.expect("env output");
             assert_sandbox_env_is_isolated(&String::from_utf8_lossy(&env_output.stdout), &host);
 
-            // A connection attempt — allowed or not — must land in the audit
-            // log. Port 1 refuses everywhere, so this probe is offline-safe.
-            let _ = sandbox
+            // Outbound network access is denied in the kernel (stow#999): even a
+            // live loopback listener must stay unreachable from the sandbox.
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking loopback listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let net = sandbox
                 .command("curl")
-                .args(["--connect-timeout", "2", "-sS", "http://127.0.0.1:1/"])
+                .args(["--connect-timeout", "2", "-sS", &format!("http://{addr}/")])
                 .output()
-                .await;
-            drop(sandbox);
-            let audit = std::fs::read_to_string(workspace_root.path().join("network-audit.jsonl"))
-                .expect("read audit log");
+                .await
+                .expect("network probe output");
             assert!(
-                audit.contains("127.0.0.1"),
-                "audit log recorded no decision for the probe: {audit}"
+                !net.status.success(),
+                "sandboxed process unexpectedly reached loopback network"
+            );
+            assert!(
+                matches!(
+                    listener.accept(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                ),
+                "sandboxed process connected to the host loopback listener"
             );
         });
     }

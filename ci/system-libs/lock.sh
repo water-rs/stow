@@ -92,7 +92,7 @@ apt_get() {
         -o "APT::Architectures=amd64" \
         -o "APT::Architectures::=arm64" \
         -o "APT::Default-Release=" \
-        -o "Acquire::Retries=3" \
+        -o "Acquire::Retries=10" \
         "$@"
 }
 
