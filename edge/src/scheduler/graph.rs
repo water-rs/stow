@@ -56,6 +56,19 @@ use arena::Arena;
 pub use digests::{Digest, DigestSource, Digests, FreshDigest, Reads, Wanted};
 use edges::Edges;
 use index::{Interner, IxTable, Priorities, hash_of};
+/// One bound in-flight claim absent from the active CI run listing (stow#1071).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingBoundClaim {
+    /// Task id minted from `node_digests`.
+    pub task_id: String,
+    /// Stable rustc version the node builds for.
+    pub rustc_version: String,
+    /// Claimed dispatch generation that owns `run_id`.
+    pub generation: u64,
+    /// Persisted GitHub Actions workflow run id.
+    pub run_id: u64,
+}
+
 pub use node::RunCompletion;
 use node::{Extra, FIRST_ATTEMPT, Flags, Lane, NO_STATE, Node, State, Status};
 pub(super) use occupancy::{ResidentCounts, Room};
@@ -3150,7 +3163,84 @@ impl Graph {
         }
     }
 
-    /// A `workflow_run` `completed` delivery.
+    /// Bound in-flight claims whose persisted workflow run id is absent from
+    /// the CI interface's active (`queued` + `in_progress`) listing (stow#1071).
+    ///
+    /// Returns node indices only — callers mint their `task_id`s from
+    /// `node_digests` only when this set is non-empty, keeping the steady-state
+    /// cost at zero SQLite reads and zero extra GitHub calls.
+    #[must_use]
+    pub fn bound_in_flight_missing_from(&self, runs: &[CiRunListing]) -> Vec<u32> {
+        let active: HashSet<u64> = runs.iter().map(|run| run.workflow_run_id).collect();
+        let mut missing: Vec<u32> = self
+            .inflight
+            .iter()
+            .copied()
+            .filter(|&ix| {
+                let run_id = self.run_id_of(ix);
+                run_id != 0
+                    && !self.settling.contains(&self.generation_of(ix))
+                    && !active.contains(&run_id)
+            })
+            .collect();
+        missing.sort_by_key(|&ix| (self.claimed_at_of(ix), ix));
+        missing
+    }
+
+    /// Mint [`MissingBoundClaim`] records for `indices` using `digests`.
+    ///
+    /// # Errors
+    /// `QueueError::Invariant` if a node's digest or identity cannot be read.
+    pub fn missing_bound_claims_with(
+        &self,
+        indices: &[u32],
+        digests: &mut impl DigestSource,
+    ) -> Result<Vec<MissingBoundClaim>, QueueError> {
+        indices
+            .iter()
+            .copied()
+            .map(|ix| {
+                let node = self.node(ix);
+                let identity = self.identity_of(node)?;
+                Ok(MissingBoundClaim {
+                    task_id: self.mint(ix, digests)?,
+                    rustc_version: identity.rustc_version.as_str().to_owned(),
+                    generation: self.generation_of(ix),
+                    run_id: self.run_id_of(ix),
+                })
+            })
+            .collect()
+    }
+
+    /// Renew a bound claim's in-memory lease when a direct run probe finds the
+    /// run is still `queued` or `in_progress` despite being absent from the
+    /// active listing (GitHub listing eventual consistency, stow#1071).
+    pub fn renew_bound_claim_lease(
+        &mut self,
+        task_id: &str,
+        generation: u64,
+        run_id: u64,
+        status: CiRunStatus,
+        now: i64,
+    ) {
+        let Some(ix) = self.node_ix(task_id) else {
+            return;
+        };
+        if !self.node(ix).status.in_flight()
+            || self.generation_of(ix) != generation
+            || self.run_id_of(ix) != run_id
+        {
+            return;
+        }
+        self.edit_extra(ix, |extra| extra.lease_at = now);
+        if self.node(ix).status != Status::Running && status == CiRunStatus::InProgress {
+            self.set_status(ix, Status::Running);
+            self.state_mut(ix).touch(now);
+            self.last_run_update_ms = Some(now);
+        }
+    }
+
+    /// A `workflow_run` `completed` delivery or reconciled run completion.
     pub fn run_finished(
         &mut self,
         task_id: &str,
@@ -3163,6 +3253,7 @@ impl Graph {
             cancelled,
             source_failure,
             error,
+            generation,
         } = completion;
         let was_external = self.external_runs.remove(&run_id).is_some();
         let stale = if was_external {
@@ -3175,6 +3266,15 @@ impl Graph {
         };
         if !self.node(ix).status.in_flight() {
             return stale;
+        }
+        // Generation fence (stow#526): a reconciled completion is bound to the
+        // exact claimed dispatch generation so a prior completed run never
+        // finishes a later retry of the same task — even if that later retry
+        // has not yet bound its own run id.
+        if let Some(expected_gen) = generation
+            && self.generation_of(ix) != expected_gen
+        {
+            return FinishOutcome::Stale;
         }
         let bound = self.run_id_of(ix);
         if bound == 0 {
@@ -3189,6 +3289,7 @@ impl Graph {
                         cancelled,
                         source_failure,
                         error,
+                        generation,
                     }));
                 });
                 return FinishOutcome::Parked;
@@ -3209,6 +3310,7 @@ impl Graph {
             cancelled,
             source_failure,
             error,
+            generation,
         };
         self.finish_run_inner(ix, task_id, completion, now);
         FinishOutcome::Applied
@@ -3296,6 +3398,7 @@ impl Graph {
             cancelled,
             source_failure,
             error,
+            generation: _,
         } = completion;
         self.state_mut(ix).touch(now);
         let target = self.node(ix).target;
@@ -4489,6 +4592,7 @@ impl Graph {
             source_failure,
             cancelled,
             error,
+            generation,
         } = event
         {
             self.last_run_update_ms = Some(now);
@@ -4501,6 +4605,7 @@ impl Graph {
                         cancelled: *cancelled,
                         source_failure: source_failure.clone(),
                         error: error.clone(),
+                        generation: *generation,
                     },
                     now,
                 );
@@ -5313,6 +5418,7 @@ impl Graph {
                     dispatch_attempts: u32::from(self.dispatch_attempts_of(ix)),
                     claimed_at: format_utc(self.claimed_at_of(ix)),
                     github_run_id: (run_id != 0).then(|| run_id.to_string()),
+                    generation: self.generation_of(ix),
                 })
             })
             .collect::<Result<Vec<_>, QueueError>>()?;
@@ -5480,6 +5586,10 @@ pub struct GraphCell {
     memory_line: std::sync::Arc<std::sync::Mutex<super::memory_line::Cached>>,
     /// The isolate's cached GitHub App installation token.
     tokens: crate::github_app::TokenCache,
+    /// The isolate's cached GHCR bearer tokens for records verification
+    /// during lost-delivery reconciliation (stow#1071).
+    #[cfg(target_arch = "wasm32")]
+    registry_tokens: crate::registry_auth::RegistryTokens,
     /// The isolate's billed-but-unsettled row counts — see [`Unsettled`].
     unsettled: std::sync::Arc<Unsettled>,
     /// The residency hold while the graph has work (stow#1574) —
@@ -5550,6 +5660,11 @@ impl<'a> LoadedGraph<'a> {
     /// The isolate's installation-token cache.
     pub(crate) const fn tokens(self) -> &'a crate::github_app::TokenCache {
         &self.cell.tokens
+    }
+    /// The isolate's GHCR bearer-token cache.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) const fn registry_tokens(self) -> &'a crate::registry_auth::RegistryTokens {
+        &self.cell.registry_tokens
     }
     /// The cell this handle proves loaded.
     pub(crate) const fn cell(self) -> &'a GraphCell {
@@ -6032,6 +6147,7 @@ mod tests {
             cancelled,
             source_failure: None,
             error,
+            generation: None,
         }
     }
 
@@ -6294,6 +6410,7 @@ mod tests {
                 source_failure: Some(proof.clone()),
                 cancelled: false,
                 error: Some("workflow failed".to_owned()),
+                generation: None,
             },
             2000,
         );

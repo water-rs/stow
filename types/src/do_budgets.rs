@@ -7,14 +7,274 @@
 //! renderer, and the traffic-cost projection and CPU pass) reads the
 //! same tables.
 
-/// Durable Objects `rowsRead` included per month on Workers Paid (SQLite
-/// storage billing): 25 billion.
+/// Default Durable Objects `rowsRead` included per month on Workers Paid
+/// (SQLite storage billing): 25 billion.
 /// <https://developers.cloudflare.com/durable-objects/platform/pricing/>
 pub const DO_ROWS_READ_MONTHLY: f64 = 25e9;
-/// Durable Objects `rowsWritten` included per month on Workers Paid:
+/// Default Durable Objects `rowsWritten` included per month on Workers Paid:
 /// 50 million — the scarcer of the two by three orders of magnitude, so
 /// every write budget below is the one that binds first.
 pub const DO_ROWS_WRITTEN_MONTHLY: f64 = 50e6;
+/// Default Durable Objects requests included per month on Workers Paid:
+/// 1 million.
+/// <https://developers.cloudflare.com/durable-objects/platform/pricing/>
+pub const DO_REQUESTS_MONTHLY: f64 = 1e6;
+/// Default Durable Objects duration included per month on Workers Paid:
+/// 400,000 GB-s.
+/// <https://developers.cloudflare.com/durable-objects/platform/pricing/>
+pub const DO_DURATION_GB_S_MONTHLY: f64 = 400e3;
+/// Default Workers requests included per month on Workers Paid:
+/// 10 million.
+/// <https://developers.cloudflare.com/workers/platform/pricing/>
+pub const WORKER_REQUESTS_MONTHLY: f64 = 10e6;
+/// Default Workers CPU time included per month on Workers Paid:
+/// 30 million ms.
+/// <https://developers.cloudflare.com/workers/platform/pricing/>
+pub const WORKER_CPU_MS_MONTHLY: f64 = 30e6;
+
+/// Default UTC day of month (1st) when the Cloudflare billing cycle resets.
+pub const DEFAULT_BILLING_ANCHOR_DAY: u8 = 1;
+
+/// Operator setting overriding [`DO_ROWS_READ_MONTHLY`].
+pub const STOW_CF_DO_ROWS_READ_MONTHLY_ENV: &str = "STOW_CF_DO_ROWS_READ_MONTHLY";
+/// Operator setting overriding [`DO_ROWS_WRITTEN_MONTHLY`].
+pub const STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV: &str = "STOW_CF_DO_ROWS_WRITTEN_MONTHLY";
+/// Operator setting overriding [`DO_REQUESTS_MONTHLY`].
+pub const STOW_CF_DO_REQUESTS_MONTHLY_ENV: &str = "STOW_CF_DO_REQUESTS_MONTHLY";
+/// Operator setting overriding [`DO_DURATION_GB_S_MONTHLY`].
+pub const STOW_CF_DO_DURATION_GB_S_MONTHLY_ENV: &str = "STOW_CF_DO_DURATION_GB_S_MONTHLY";
+/// Operator setting overriding [`WORKER_REQUESTS_MONTHLY`].
+pub const STOW_CF_WORKER_REQUESTS_MONTHLY_ENV: &str = "STOW_CF_WORKER_REQUESTS_MONTHLY";
+/// Operator setting overriding [`WORKER_CPU_MS_MONTHLY`].
+pub const STOW_CF_WORKER_CPU_MS_MONTHLY_ENV: &str = "STOW_CF_WORKER_CPU_MS_MONTHLY";
+/// Operator setting overriding [`DEFAULT_BILLING_ANCHOR_DAY`] (UTC day of month `1..=31`).
+pub const STOW_CF_BILLING_ANCHOR_DAY_ENV: &str = "STOW_CF_BILLING_ANCHOR_DAY";
+
+/// Runtime Cloudflare monthly allowances shared by the watchdog, in-edge
+/// breaker, preheat budget, and release gate (stow#1045).
+///
+/// Each field defaults to the current published Workers Paid allowance and
+/// accepts any positive finite value an operator sets — no ceiling or guard.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CloudflareAllowances {
+    /// Monthly Durable Object SQL `rowsRead` allowance.
+    pub do_rows_read_monthly: f64,
+    /// Monthly Durable Object SQL `rowsWritten` allowance.
+    pub do_rows_written_monthly: f64,
+    /// Monthly Durable Object requests allowance.
+    pub do_requests_monthly: f64,
+    /// Monthly Durable Object duration allowance (GB-s).
+    pub do_duration_gb_s_monthly: f64,
+    /// Monthly Worker requests allowance.
+    pub worker_requests_monthly: f64,
+    /// Monthly Worker CPU time allowance (ms).
+    pub worker_cpu_ms_monthly: f64,
+}
+
+impl Default for CloudflareAllowances {
+    fn default() -> Self {
+        Self {
+            do_rows_read_monthly: DO_ROWS_READ_MONTHLY,
+            do_rows_written_monthly: DO_ROWS_WRITTEN_MONTHLY,
+            do_requests_monthly: DO_REQUESTS_MONTHLY,
+            do_duration_gb_s_monthly: DO_DURATION_GB_S_MONTHLY,
+            worker_requests_monthly: WORKER_REQUESTS_MONTHLY,
+            worker_cpu_ms_monthly: WORKER_CPU_MS_MONTHLY,
+        }
+    }
+}
+
+/// Parse one operator-configured monthly allowance.
+///
+/// Unset or whitespace-only returns `default`. Any positive finite number is
+/// accepted with no ceiling or policy guard; non-numeric, non-finite, zero, or
+/// negative values fail fast.
+///
+/// # Errors
+/// Returns an error when `raw` is set but not a positive finite number.
+pub fn parse_allowance(name: &str, raw: Option<&str>, default: f64) -> crate::error::Result<f64> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(text) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or_else(|| crate::stow_error!("{name}: `{text}` must be a positive finite number")),
+    }
+}
+
+impl CloudflareAllowances {
+    /// Load every monthly allowance through a key lookup closure (usable on
+    /// both host processes and wasm32 Worker bindings).
+    ///
+    /// # Errors
+    /// Fails fast if any configured variable is not a positive finite number.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> crate::error::Result<Self> {
+        let read = |name: &str, default: f64| parse_allowance(name, get(name).as_deref(), default);
+        Ok(Self {
+            do_rows_read_monthly: read(STOW_CF_DO_ROWS_READ_MONTHLY_ENV, DO_ROWS_READ_MONTHLY)?,
+            do_rows_written_monthly: read(
+                STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV,
+                DO_ROWS_WRITTEN_MONTHLY,
+            )?,
+            do_requests_monthly: read(STOW_CF_DO_REQUESTS_MONTHLY_ENV, DO_REQUESTS_MONTHLY)?,
+            do_duration_gb_s_monthly: read(
+                STOW_CF_DO_DURATION_GB_S_MONTHLY_ENV,
+                DO_DURATION_GB_S_MONTHLY,
+            )?,
+            worker_requests_monthly: read(
+                STOW_CF_WORKER_REQUESTS_MONTHLY_ENV,
+                WORKER_REQUESTS_MONTHLY,
+            )?,
+            worker_cpu_ms_monthly: read(STOW_CF_WORKER_CPU_MS_MONTHLY_ENV, WORKER_CPU_MS_MONTHLY)?,
+        })
+    }
+
+    /// Load every monthly allowance from the process environment.
+    ///
+    /// # Errors
+    /// Fails fast if any configured environment variable is malformed.
+    pub fn from_env() -> crate::error::Result<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+}
+
+/// Account billing-cycle anchor — the UTC day of month (`1..=31`) at
+/// `00:00:00Z` when each monthly billing cycle starts (stow#1045).
+///
+/// Months with fewer days than `day` clamp to that month's last day (e.g.
+/// anchor day `31` falls on Feb 28/29 and Apr 30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BillingAnchor {
+    /// Day of month (`1..=31`, UTC midnight).
+    pub day: u8,
+}
+
+impl Default for BillingAnchor {
+    fn default() -> Self {
+        Self {
+            day: DEFAULT_BILLING_ANCHOR_DAY,
+        }
+    }
+}
+
+impl BillingAnchor {
+    /// Parse [`STOW_CF_BILLING_ANCHOR_DAY_ENV`]. Unset or whitespace-only
+    /// defaults to day `1`.
+    ///
+    /// # Errors
+    /// Fails fast when `raw` is set but not an integer in `1..=31`.
+    pub fn parse(raw: Option<&str>) -> crate::error::Result<Self> {
+        match raw.map(str::trim) {
+            None | Some("") => Ok(Self::default()),
+            Some(text) => text
+                .parse::<u8>()
+                .ok()
+                .filter(|&day| (1..=31).contains(&day))
+                .map(|day| Self { day })
+                .ok_or_else(|| {
+                    crate::stow_error!(
+                        "{STOW_CF_BILLING_ANCHOR_DAY_ENV}: `{text}` must be a UTC day of month in 1..=31"
+                    )
+                }),
+        }
+    }
+
+    /// Load the billing anchor through a key lookup closure.
+    ///
+    /// # Errors
+    /// Mirrors [`Self::parse`].
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> crate::error::Result<Self> {
+        Self::parse(get(STOW_CF_BILLING_ANCHOR_DAY_ENV).as_deref())
+    }
+
+    /// Load the billing anchor from the process environment.
+    ///
+    /// # Errors
+    /// Mirrors [`Self::parse`].
+    pub fn from_env() -> crate::error::Result<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Anchor instant (`00:00:00Z`) for `(year, month)`, clamped to the last
+    /// day of that month.
+    fn boundary_in(
+        self,
+        year: i32,
+        month: time::Month,
+    ) -> crate::error::Result<time::OffsetDateTime> {
+        let clamped_day = self.day.min(time::util::days_in_month(month, year));
+        let date = time::Date::from_calendar_date(year, month, clamped_day).map_err(|error| {
+            crate::stow_error!("billing anchor date {year}-{month:?}-{clamped_day}: {error}")
+        })?;
+        Ok(date.midnight().assume_utc())
+    }
+
+    /// The half-open `[cycle_start, cycle_end)` billing cycle containing `now`.
+    ///
+    /// # Errors
+    /// Returns an error only on calendar-date overflow outside `time::Date`.
+    pub fn cycle_bounds(
+        self,
+        now: time::OffsetDateTime,
+    ) -> crate::error::Result<(time::OffsetDateTime, time::OffsetDateTime)> {
+        let now_utc = now.to_offset(time::UtcOffset::UTC);
+        let year = now_utc.year();
+        let month = now_utc.month();
+        let current = self.boundary_in(year, month)?;
+        if now_utc >= current {
+            let (next_year, next_month) = if month == time::Month::December {
+                (year + 1, time::Month::January)
+            } else {
+                (year, month.next())
+            };
+            let end = self.boundary_in(next_year, next_month)?;
+            Ok((current, end))
+        } else {
+            let (prev_year, prev_month) = if month == time::Month::January {
+                (year - 1, time::Month::December)
+            } else {
+                (year, month.previous())
+            };
+            let start = self.boundary_in(prev_year, prev_month)?;
+            Ok((start, current))
+        }
+    }
+
+    /// Day-bounded `[since, until)` windows from the start of the billing
+    /// cycle containing `now` up to `now`. Each window spans at most 24 hours.
+    ///
+    /// # Errors
+    /// Mirrors [`Self::cycle_bounds`].
+    pub fn day_windows(
+        self,
+        now: time::OffsetDateTime,
+    ) -> crate::error::Result<Vec<(time::OffsetDateTime, time::OffsetDateTime)>> {
+        let now_utc = now.to_offset(time::UtcOffset::UTC);
+        let (mut since, _) = self.cycle_bounds(now_utc)?;
+        let mut windows = Vec::new();
+        while since < now_utc {
+            let until = (since + time::Duration::days(1)).min(now_utc);
+            windows.push((since, until));
+            since = until;
+        }
+        Ok(windows)
+    }
+
+    /// Exact number of hours in the billing cycle containing `now` — the
+    /// divisor of the watchdog's hourly pace.
+    ///
+    /// # Errors
+    /// Mirrors [`Self::cycle_bounds`].
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a billing cycle has at most 31 * 24 = 744 hours, exact in f64"
+    )]
+    pub fn hours_in_cycle(self, now: time::OffsetDateTime) -> crate::error::Result<f64> {
+        let (start, end) = self.cycle_bounds(now)?;
+        Ok((end - start).whole_hours() as f64)
+    }
+}
 
 /// Memory Cloudflare bills a Durable Object for while it is active:
 /// 128 MB per object, in GB.
@@ -695,6 +955,23 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 300,
     },
     DriveBudget {
+        // stow#1071: direct-probe recovery of a bound claim whose
+        // `completed` delivery was lost. Steady state (0 missing bound
+        // claims) pays 0 extra statements, 0 rows, and 0 GitHub calls.
+        // For k missing bound claims (m settled): 1 `node_digests` SELECT
+        // (2*k rows read on workerd) + 1 batched `event_log` append
+        // (m rows read + m rows written), plus k direct
+        // `GET /repos/{repo}/actions/runs/{id}` calls (concurrency cap 4)
+        // and 1 GHCR manifest GET per success (or 1 attempt-jobs GET per
+        // non-cancelled failure). For this k=1, m=1 drive: 2 + 2 statements,
+        // 4 + 3 reads, 4 + 1 writes.
+        name: "alarm pass (lost-delivery reconcile)",
+        statements: 4,
+        rows_read: 7,
+        rows_written: 5,
+        wall_ms: 300,
+    },
+    DriveBudget {
         // stow#940 provisional: the completion's `RunFinished` append
         // (durable before the pass), then the inline pass's `Claims`
         // and `Bindings` — the host gate measured 3/3/3; the workerd
@@ -1137,3 +1414,105 @@ pub const WORKER_CPU_BUDGETS: &[WorkerCpuBudget] = &[
         relative_cpu: 0.35,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use time::macros::datetime;
+
+    use super::*;
+
+    #[test]
+    fn allowances_default_to_workers_paid_values() {
+        let allowances = CloudflareAllowances::from_lookup(|_| None).expect("default");
+        assert_eq!(allowances, CloudflareAllowances::default());
+        assert!((allowances.do_rows_read_monthly - DO_ROWS_READ_MONTHLY).abs() < f64::EPSILON);
+        assert!(
+            (allowances.do_rows_written_monthly - DO_ROWS_WRITTEN_MONTHLY).abs() < f64::EPSILON
+        );
+        assert!((allowances.do_requests_monthly - DO_REQUESTS_MONTHLY).abs() < f64::EPSILON);
+        assert!(
+            (allowances.do_duration_gb_s_monthly - DO_DURATION_GB_S_MONTHLY).abs() < f64::EPSILON
+        );
+        assert!(
+            (allowances.worker_requests_monthly - WORKER_REQUESTS_MONTHLY).abs() < f64::EPSILON
+        );
+        assert!((allowances.worker_cpu_ms_monthly - WORKER_CPU_MS_MONTHLY).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn allowances_accept_unbounded_operator_values_and_reject_malformed() {
+        let overrides = BTreeMap::from([
+            (STOW_CF_DO_ROWS_READ_MONTHLY_ENV, "1e18"),
+            (STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV, "1"),
+            (STOW_CF_DO_REQUESTS_MONTHLY_ENV, "2500000"),
+            (STOW_CF_DO_DURATION_GB_S_MONTHLY_ENV, "0.5"),
+            (STOW_CF_WORKER_REQUESTS_MONTHLY_ENV, "50000000"),
+            (STOW_CF_WORKER_CPU_MS_MONTHLY_ENV, "120000000"),
+        ]);
+        let parsed =
+            CloudflareAllowances::from_lookup(|name| overrides.get(name).map(|v| (*v).to_owned()))
+                .expect("custom");
+        assert!((parsed.do_rows_read_monthly - 1e18).abs() < 1.0);
+        assert!((parsed.do_rows_written_monthly - 1.0).abs() < f64::EPSILON);
+        assert!((parsed.do_requests_monthly - 2_500_000.0).abs() < f64::EPSILON);
+        assert!((parsed.do_duration_gb_s_monthly - 0.5).abs() < f64::EPSILON);
+        assert!((parsed.worker_requests_monthly - 50_000_000.0).abs() < f64::EPSILON);
+        assert!((parsed.worker_cpu_ms_monthly - 120_000_000.0).abs() < f64::EPSILON);
+
+        for bad in ["0", "-10", "nan", "inf", "abc"] {
+            assert!(
+                parse_allowance(STOW_CF_DO_REQUESTS_MONTHLY_ENV, Some(bad), 1.0).is_err(),
+                "{bad} must fail"
+            );
+        }
+        assert!(
+            (parse_allowance(STOW_CF_DO_REQUESTS_MONTHLY_ENV, Some("  "), 42.0).expect("blank")
+                - 42.0)
+                .abs()
+                < f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn billing_anchor_computes_cycle_bounds_and_day_windows() {
+        assert_eq!(BillingAnchor::parse(None).expect("default").day, 1);
+        assert_eq!(BillingAnchor::parse(Some("  ")).expect("blank").day, 1);
+        assert_eq!(BillingAnchor::parse(Some("15")).expect("15").day, 15);
+        for bad in ["0", "32", "-1", "15.5", "first"] {
+            assert!(BillingAnchor::parse(Some(bad)).is_err(), "{bad} must fail");
+        }
+
+        // Before anchor day -> cycle starts in the previous month.
+        let anchor = BillingAnchor { day: 15 };
+        let now = datetime!(2026-10-10 06:00:00 UTC);
+        let (start, end) = anchor.cycle_bounds(now).expect("bounds");
+        assert_eq!(start, datetime!(2026-09-15 00:00:00 UTC));
+        assert_eq!(end, datetime!(2026-10-15 00:00:00 UTC));
+        assert!((anchor.hours_in_cycle(now).expect("hours") - 720.0).abs() < f64::EPSILON);
+        let windows = anchor.day_windows(now).expect("windows");
+        assert_eq!(windows.first().expect("first").0, start);
+        assert_eq!(windows.last().expect("last").1, now);
+        assert_eq!(windows.len(), 26); // 16 days in Sep (15..=30) + 9 full days + 6h in Oct
+
+        // On/after anchor day -> cycle starts in current month.
+        let on_anchor = datetime!(2026-10-15 00:00:00 UTC);
+        let (start, end) = anchor.cycle_bounds(on_anchor).expect("bounds");
+        assert_eq!(start, datetime!(2026-10-15 00:00:00 UTC));
+        assert_eq!(end, datetime!(2026-11-15 00:00:00 UTC));
+        assert_eq!(anchor.day_windows(on_anchor).expect("empty").len(), 0);
+
+        // Year rollover: Jan 5 with anchor day 20 -> Dec 20 of previous year.
+        let jan = datetime!(2026-01-05 12:00:00 UTC);
+        let (start, end) = (BillingAnchor { day: 20 }).cycle_bounds(jan).expect("jan");
+        assert_eq!(start, datetime!(2025-12-20 00:00:00 UTC));
+        assert_eq!(end, datetime!(2026-01-20 00:00:00 UTC));
+
+        // Short-month clamping: anchor day 31 on Mar 10 -> Feb 28 to Mar 31.
+        let mar = datetime!(2026-03-10 00:00:00 UTC);
+        let (start, end) = (BillingAnchor { day: 31 }).cycle_bounds(mar).expect("mar");
+        assert_eq!(start, datetime!(2026-02-28 00:00:00 UTC));
+        assert_eq!(end, datetime!(2026-03-31 00:00:00 UTC));
+    }
+}

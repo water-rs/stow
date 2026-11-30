@@ -200,6 +200,16 @@ jobs:
           # watchdog run started (default 0.75); unset or empty is the default.
           STOW_WATCHDOG_OPERATIONS_WINDOW_HOURS: ${{ vars.STOW_WATCHDOG_OPERATIONS_WINDOW_HOURS }}
           STOW_WATCHDOG_RUN_GAP_HOURS: ${{ vars.STOW_WATCHDOG_RUN_GAP_HOURS }}
+          # Cloudflare monthly allowances and billing-cycle anchor (stow#1045);
+          # unset or empty defaults to the published Workers Paid values and
+          # UTC day 1.
+          STOW_CF_DO_ROWS_READ_MONTHLY: ${{ vars.STOW_CF_DO_ROWS_READ_MONTHLY }}
+          STOW_CF_DO_ROWS_WRITTEN_MONTHLY: ${{ vars.STOW_CF_DO_ROWS_WRITTEN_MONTHLY }}
+          STOW_CF_DO_REQUESTS_MONTHLY: ${{ vars.STOW_CF_DO_REQUESTS_MONTHLY }}
+          STOW_CF_DO_DURATION_GB_S_MONTHLY: ${{ vars.STOW_CF_DO_DURATION_GB_S_MONTHLY }}
+          STOW_CF_WORKER_REQUESTS_MONTHLY: ${{ vars.STOW_CF_WORKER_REQUESTS_MONTHLY }}
+          STOW_CF_WORKER_CPU_MS_MONTHLY: ${{ vars.STOW_CF_WORKER_CPU_MS_MONTHLY }}
+          STOW_CF_BILLING_ANCHOR_DAY: ${{ vars.STOW_CF_BILLING_ANCHOR_DAY }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # The watchdog's GitHub REST calls (workflow re-enable, the
           # incident issue) use the run's own token.

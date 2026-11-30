@@ -31,6 +31,7 @@ mod preheat;
 mod preheat_cost;
 mod projects;
 mod queue;
+mod reconcile;
 mod render;
 mod request;
 mod resolve;

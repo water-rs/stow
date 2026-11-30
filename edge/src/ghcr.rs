@@ -296,20 +296,26 @@ pub enum FetchError {
     UnexpectedStatus(u16),
 }
 
-/// Whether GHCR holds the records artifact this `build` of the task
-/// published — the tag names the run, so the check matches the artifact
-/// this run pushed and no other build's. The manifest's artifact type
-/// and task-id annotation must both match, so a tag pointing at anything
-/// else does not satisfy the check. Shared by the webhook's per-task
-/// path and the scheduler's per-task records resolution.
+/// Verify the signed records artifact this `build` of `task_id` published
+/// in GHCR — shared by the `workflow_run` webhook (`webhook.rs`) and the
+/// scheduler's lost-delivery reconcile (`scheduler/object.rs`, stow#526,
+/// stow#1071).
+///
+/// Distinguishes:
+/// - `Ok(RecordsVerdict::Verified)` — manifest exists, is coherent, and its
+///   embedded signature verifies under `config.trust_mode`;
+/// - `Ok(RecordsVerdict::Missing)` — tag (or package) is absent (`404`);
+/// - `Ok(RecordsVerdict::Invalid(reason))` — manifest exists but is unsigned
+///   or failed digest, task-id, builder-identity, or signature verification;
+/// - `Err(FetchError)` — transient transport/auth/5xx registry failure.
 #[cfg(target_arch = "wasm32")]
-pub async fn records_artifact_exists(
+pub async fn verify_records_artifact(
     config: &crate::api::GhcrConfig,
     rustc_version: &str,
     task_id: &str,
     build: stow_types::records::BuildRun,
     pool: &OutboundPool,
-) -> Result<bool, FetchError> {
+) -> Result<crate::records_verify::RecordsVerdict, FetchError> {
     use skyzen_cloudflare::worker::send::IntoSendFuture as _;
     let rustc = stow_types::identity::WireRustcVersion::parse(rustc_version).map_err(|error| {
         FetchError::InvalidRequest(format!("malformed records rustc {rustc_version}: {error}"))
@@ -326,7 +332,7 @@ pub async fn records_artifact_exists(
     .await;
     let manifest = match response {
         Ok(response) => response,
-        Err(FetchError::NotFound) => return Ok(false),
+        Err(FetchError::NotFound) => return Ok(crate::records_verify::RecordsVerdict::Missing),
         Err(error) => return Err(error),
     };
     let body = manifest
@@ -334,25 +340,11 @@ pub async fn records_artifact_exists(
         .into_send()
         .await
         .map_err(|error| FetchError::Network(format!("read records manifest: {error}")))?;
-    let manifest: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|error| FetchError::Network(format!("parse records manifest: {error}")))?;
-    let artifact_type_matches = manifest
-        .get("artifactType")
-        .and_then(|value| value.as_str())
-        == Some(stow_types::records::RECORDS_ARTIFACT_TYPE);
-    let task_id_matches = manifest
-        .get("annotations")
-        .and_then(|annotations| annotations.get(stow_types::records::RECORDS_TASK_ID_ANNOTATION))
-        .and_then(|value| value.as_str())
-        == Some(task_id);
-    if !(artifact_type_matches && task_id_matches) {
-        tracing::warn!(
-            task_id = %task_id,
-            artifact_type_matches,
-            task_id_matches,
-            "records tag exists but manifest shape does not match"
-        );
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(crate::records_verify::verify_records_manifest(
+        &body,
+        rustc_version,
+        task_id,
+        build,
+        config.trust_mode,
+    ))
 }

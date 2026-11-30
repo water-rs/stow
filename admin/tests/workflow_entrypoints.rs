@@ -1839,6 +1839,13 @@ fn watchdog_entry_points_pass_the_history_levels() {
         for name in [
             "STOW_WATCHDOG_OPERATIONS_WINDOW_HOURS",
             "STOW_WATCHDOG_RUN_GAP_HOURS",
+            "STOW_CF_DO_ROWS_READ_MONTHLY",
+            "STOW_CF_DO_ROWS_WRITTEN_MONTHLY",
+            "STOW_CF_DO_REQUESTS_MONTHLY",
+            "STOW_CF_DO_DURATION_GB_S_MONTHLY",
+            "STOW_CF_WORKER_REQUESTS_MONTHLY",
+            "STOW_CF_WORKER_CPU_MS_MONTHLY",
+            "STOW_CF_BILLING_ANCHOR_DAY",
         ] {
             assert!(
                 text.contains(&format!("{name}: ${{{{ vars.{name} }}}}")),

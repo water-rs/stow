@@ -161,7 +161,14 @@ export default {
 				/^\/repos\/[^/]+\/[^/]+\/actions\/runs\/([0-9]+)$/,
 			);
 			if (match && runs.has(Number(match[1]))) {
+				const runId = Number(match[1]);
+				const task = runs.get(runId);
 				return Response.json({
+					id: runId,
+					display_title: task.rustc_version + "-" + task.task_id,
+					path: ".github/workflows/build-crate.yml",
+					event: "workflow_dispatch",
+					head_branch: "v0.21.17",
 					status: "completed",
 					conclusion: "success",
 					run_attempt: 1,
@@ -202,20 +209,59 @@ export default {
 				return Response.json(jwks);
 			}
 			const match = url.pathname.match(
-				/^\/v2\/[^/]+\/[^/]+\/manifests\/(records-.+)$/,
+				/^\/v2\/([^/]+\/[^/]+)\/manifests\/(records-.+)$/,
 			);
 			if (match) {
-				const runId = match[1].split("-").slice(-2)[0];
+				const repo = match[1];
+				const tag = match[2];
+				const runId = tag.split("-").slice(-2)[0];
 				const task = runs.get(Number(runId));
 				if (task) {
-					// ghcr::records_artifact_exists reads only
-					// artifactType and the task-id annotation.
-					return Response.json({
+					const innerManifest = JSON.stringify({
 						schemaVersion: 2,
 						mediaType: "application/vnd.oci.image.manifest.v1+json",
-						artifactType: "application/vnd.stow.records.v1+json",
+						artifactType: "application/vnd.stow.records.v2+json",
+						layers: [
+							{
+								mediaType: "application/vnd.stow.records.v2+json",
+								digest: "sha256:" + "0".repeat(64),
+								size: 2,
+							},
+						],
 						annotations: { "dev.stow.records.task-id": task.task_id },
 					});
+					const digestBuf = await crypto.subtle.digest(
+						"SHA-256",
+						new TextEncoder().encode(innerManifest),
+					);
+					const signedDigest =
+						"sha256:" +
+						Array.from(new Uint8Array(digestBuf))
+							.map((b) => b.toString(16).padStart(2, "0"))
+							.join("");
+					const envelope = {
+						signed_manifest: innerManifest,
+						signatures: [
+							{
+								payload: JSON.stringify({
+									critical: {
+										identity: {
+											"docker-reference": `ghcr.io/${repo}:${tag}`,
+										},
+										image: { "docker-manifest-digest": signedDigest },
+										type: "cosign container image signature",
+									},
+									optional: null,
+								}),
+								signature: "AAAA",
+								certificate_pem: "mock-local",
+							},
+						],
+					};
+					const outer = JSON.parse(innerManifest);
+					outer.annotations["dev.stow.records.signatures"] =
+						JSON.stringify(envelope);
+					return Response.json(outer);
 				}
 			}
 		}

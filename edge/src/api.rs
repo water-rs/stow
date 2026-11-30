@@ -1608,12 +1608,47 @@ fn passthrough_upstream(upstream: worker::Response) -> Result<Response, ghcr::Fe
     Ok(response)
 }
 
+/// `POST /api/v1/admin/queue/complete-run` — apply a reconciliation
+/// completion verified by `watchdog.yml` or `operations.yml` (stow#526).
+///
+/// Requires `generation` to be set so a prior completed run can never finish
+/// a later retry of the same task.
+pub async fn admin_queue_complete_run(
+    SchedulerCaller(caller): SchedulerCaller,
+    State(config): State<github_auth::GitHubTrustConfig>,
+    Json(report): Json<stow_types::api::WorkflowRunComplete>,
+    State(scheduler): State<CfDurableNamespace>,
+) -> Result<Json<OkResponse>, GetArtifactError> {
+    let _actor =
+        github_auth::authorize_reconcile_mutation(&caller, &config.repo).map_err(|_| {
+            tracing::warn!(%caller, "mutation refused: caller outside reconcile policy");
+            GetArtifactError::Unauthorized
+        })?;
+    if report.generation.is_none() {
+        return Err(GetArtifactError::BadRequestWithMessage(
+            "reconciled completion requires a claimed dispatch generation".to_owned(),
+        ));
+    }
+    scheduler_client::send_run_complete(&scheduler, &report).await?;
+    tracing::info!(
+        task_id = %report.task_id,
+        run_id = %report.github_run_id,
+        generation = ?report.generation,
+        success = report.success,
+        %caller,
+        "reconciled workflow run completion applied"
+    );
+    Ok(Json(OkResponse { ok: true }))
+}
+
 /// OCI registry configuration for artifact fetching, stored via `State<GhcrConfig>`.
 #[derive(Debug, Clone)]
 pub struct GhcrConfig {
     pub base_url: String,
     /// Per-isolate bearer cache for the anonymous registry token exchange.
     pub tokens: RegistryTokens,
+    /// Records-signature verification mode (production Fulcio vs mock-stack).
+    pub trust_mode: crate::records_verify::TrustMode,
 }
 
 /// `Cache-Control` on the public stats answer — the SQL API is billed
