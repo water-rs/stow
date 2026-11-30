@@ -1,0 +1,14 @@
+<!doctype html>
+<html>
+<body style="font-family: system-ui, sans-serif; color: #1a1a1a; line-height: 1.5">
+<p><strong>stow periodic dispatch recovered</strong> on cron
+<code>{{ cron }}</code>.</p>
+<ul>
+{% for workflow in workflows -%}
+  <li><code>{{ workflow }}</code></li>
+{% endfor %}
+</ul>
+<p>Dispatches are succeeding again; future failures of these workflows will
+open a new alert.</p>
+</body>
+</html>

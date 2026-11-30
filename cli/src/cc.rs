@@ -1,13 +1,21 @@
 use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_process::Command;
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stow_types::error::Context;
 
 use crate::artifact_cache::{LRU_STAMP_INTERVAL_MS, recorded_millis};
 use crate::config::StowConfig;
+use crate::daemon::session::os_bytes;
+use crate::daemon::wrapper::CcDirectPreprocessData;
 use crate::state_db::{CacheTier, db_int, now_millis};
 
 /// Which language the compiler shim was invoked for — the two roles resolve
@@ -122,7 +130,8 @@ const PROBE_FLAGS: &[&str] = &[
 /// (`cc -E`) and therefore reflected in the preprocessed output. Keeping them
 /// out of `compile_hash_args` prevents ephemeral `-I <OUT_DIR>/...` search
 /// paths from busting the object cache across target directories and worktrees
-/// (stow#1739).
+/// (stow#1739). `-iwithprefixbefore` precedes `-iwithprefix` so attached-flag
+/// prefix matching selects the longer flag first.
 const PREPROCESS_ONLY_FLAGS_WITH_VALUE: &[&str] = &[
     "-I",
     "-isystem",
@@ -131,8 +140,8 @@ const PREPROCESS_ONLY_FLAGS_WITH_VALUE: &[&str] = &[
     "-iquote",
     "-idirafter",
     "-iprefix",
-    "-iwithprefix",
     "-iwithprefixbefore",
+    "-iwithprefix",
     "-D",
     "-U",
     "-F",
@@ -286,18 +295,1139 @@ impl DepfileOptions {
     }
 }
 
+/// A preprocessor-only option (`-I`, `-D`, `-U`, `-isystem`, `-include`, ...)
+/// preserved in order for direct-mode key hashing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectPreprocessArg {
+    pub flag: String,
+    pub value: OsString,
+    /// Whether `value` is a path whose leading `OUT_DIR` prefix may normalize
+    /// to [`STOW_OUT_DIR_PLACEHOLDER`]. False for `-D`, `-U`, `-iwithprefix`,
+    /// and `-iwithprefixbefore`, which must hash verbatim.
+    pub normalize_out_dir: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedCcInvocation {
+    pub source_path: PathBuf,
     pub output_path: PathBuf,
     pub depfile: Option<DepfileRequest>,
     pub preprocess_args: Vec<OsString>,
     pub compile_hash_args: Vec<OsString>,
+    pub direct_preprocess_args: Vec<DirectPreprocessArg>,
+    /// Whether direct-mode manifest caching is sound for this invocation
+    /// (false for `-imacros`, stdin `-`, or `-Wp,-M...` / `-Xpreprocessor -M...`).
+    pub direct_eligible: bool,
     /// Whether the object records the compile-time working directory
     /// (`DW_AT_comp_dir`), so the directory is part of its identity.
     pub records_working_dir: bool,
 }
 
+/// Ambient environment variables that can affect `compiler --version` output
+/// or compiler driver selection (e.g. macOS `xcrun` shims, GCC driver prefix).
+const FINGERPRINT_ENV_VARS: &[&str] = &[
+    "APPLE_SDK_PLATFORM",
+    "APPLE_SDK_VERSION_OVERRIDE",
+    "COMPILER_PATH",
+    "DEVELOPER_DIR",
+    "GCC_EXEC_PREFIX",
+    "SDKROOT",
+    "TOOLCHAINS",
+];
+
+/// Additional ambient environment variables that affect C/C++ preprocessing
+/// (include search paths, deployment targets, source date epoch).
+const DIRECT_ENV_VARS: &[&str] = &[
+    "CPATH",
+    "CPLUS_INCLUDE_PATH",
+    "C_INCLUDE_PATH",
+    "INCLUDE",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "OBJCPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "SOURCE_DATE_EPOCH",
+    "TVOS_DEPLOYMENT_TARGET",
+    "WATCHOS_DEPLOYMENT_TARGET",
+    "XROS_DEPLOYMENT_TARGET",
+];
+
+/// Collect all currently-set compiler-affecting ambient environment variables
+/// in sorted order, for forwarding from the thin wrapper to the daemon.
+#[must_use]
+pub fn collect_compiler_ambient_env() -> Vec<(OsString, OsString)> {
+    let mut pairs = Vec::new();
+    for &name in FINGERPRINT_ENV_VARS.iter().chain(DIRECT_ENV_VARS.iter()) {
+        if let Some(value) = std::env::var_os(name) {
+            pairs.push((OsString::from(name), value));
+        }
+    }
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    pairs
+}
+
+/// Minimum file age before the daemon trusts its in-memory `(stat) -> (sha256,
+/// has_time_macro)` memo instead of re-reading and hashing the file bytes.
+/// Freshly written files (e.g. build-script generated headers or rapid test
+/// edits) are always hashed directly so coarse filesystem mtime ticks can
+/// never produce a stale hit.
+const FILE_MEMO_MIN_AGE: Duration = Duration::from_secs(2);
+const MAX_CACHED_FINGERPRINTS: usize = 256;
+const MAX_CACHED_FILE_HASHES: usize = 16_384;
+const DIRECT_MANIFEST_SCHEMA_VERSION: u32 = 1;
+const MAX_DIRECT_MANIFEST_ENTRIES: usize = 16;
+const MAX_DIRECT_DEPFILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DIRECT_MANIFEST_FILES: usize = 8_192;
+const DIRECT_MANIFEST_PRUNE_INTERVAL: u64 = 256;
+
+/// Identity of a resolved compiler binary + its fingerprint-affecting
+/// environment, used as the key into [`CcDaemonCache`]'s fingerprint table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompilerFingerprintKey {
+    /// Resolved executable path before canonicalization, preserving multi-call
+    /// symlink names such as `clang` vs `clang++`.
+    invoked_path: PathBuf,
+    /// Canonicalized real path of the compiler binary on disk.
+    real_path: PathBuf,
+    /// Modification time of `real_path` in nanoseconds since UNIX epoch.
+    mtime_ns: i128,
+    /// Byte length of `real_path`.
+    file_len: u64,
+    /// SHA-256 of sorted `compiler_env` and sorted fingerprint-affecting
+    /// ambient environment variables.
+    sorted_env_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStatStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_ns: i128,
+    mtime_ns: i128,
+    size: u64,
+}
+
+impl FileStatStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let mtime_ns = system_time_nanos(meta.modified().ok()?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+            Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_ns,
+                mtime_ns,
+                size: meta.len(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                mtime_ns,
+                size: meta.len(),
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FileHashMemo {
+    stamp: FileStatStamp,
+    sha256: [u8; 32],
+    has_time_macro: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HashedFile {
+    size: u64,
+    sha256: [u8; 32],
+    has_time_macro: bool,
+}
+
+/// Daemon-resident in-memory caches for C/C++ direct mode:
+/// - `cc --version` fingerprints keyed by `(invoked, real_path, mtime_ns, len, env_hash)`
+/// - settled-file `(size, sha256, has_time_macro)` memos for headers and sources
+///
+/// Shared across every session on one cache directory through `CacheDirHandles`.
+#[derive(Debug, Clone, Default)]
+pub struct CcDaemonCache {
+    inner: Arc<CcDaemonCacheInner>,
+}
+
+#[derive(Debug, Default)]
+struct CcDaemonCacheInner {
+    fingerprints: RwLock<HashMap<CompilerFingerprintKey, Vec<u8>>>,
+    file_hashes: RwLock<HashMap<PathBuf, FileHashMemo>>,
+    manifest_writes: AtomicU64,
+}
+
+impl CcDaemonCache {
+    /// Look up a previously cached `cc --version` fingerprint.
+    #[must_use]
+    pub fn get_fingerprint(&self, key: &CompilerFingerprintKey) -> Option<Vec<u8>> {
+        self.inner
+            .fingerprints
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned()
+    }
+
+    /// Record a `cc --version` fingerprint in the daemon cache.
+    pub fn insert_fingerprint(&self, key: CompilerFingerprintKey, fingerprint: Vec<u8>) {
+        let mut map = self
+            .inner
+            .fingerprints
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_CACHED_FINGERPRINTS && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, fingerprint);
+    }
+
+    fn get_file_hash(&self, path: &Path) -> Option<FileHashMemo> {
+        self.inner
+            .file_hashes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .copied()
+    }
+
+    fn insert_file_hash(&self, path: PathBuf, memo: FileHashMemo) {
+        let mut map = self
+            .inner
+            .file_hashes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_CACHED_FILE_HASHES && !map.contains_key(&path) {
+            map.clear();
+        }
+        map.insert(path, memo);
+    }
+
+    fn bump_manifest_writes(&self) -> u64 {
+        self.inner.manifest_writes.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+fn system_time_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX),
+        Err(error) => -i128::try_from(error.duration().as_nanos()).unwrap_or(i128::MAX),
+    }
+}
+
+fn is_settled_mtime(meta: &std::fs::Metadata) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+        .is_some_and(|age| age >= FILE_MEMO_MIN_AGE)
+}
+
+/// Resolve `compiler` against `compiler_env`'s `PATH` (if overridden) or
+/// `path_env` in `cwd`, stat its canonical binary, and build its
+/// [`CompilerFingerprintKey`]. Returns `None` if the binary cannot be found or
+/// is not a regular file.
+#[must_use]
+pub fn resolve_compiler_fingerprint_key(
+    compiler: &OsStr,
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+    path_env: Option<&OsStr>,
+    cwd: &Path,
+) -> Option<CompilerFingerprintKey> {
+    let effective_path = compiler_env
+        .iter()
+        .rev()
+        .find(|(name, _)| {
+            #[cfg(windows)]
+            {
+                name.to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("PATH"))
+            }
+            #[cfg(not(windows))]
+            {
+                name == "PATH"
+            }
+        })
+        .map(|(_, value)| value.as_os_str())
+        .or(path_env);
+
+    let invoked_path = which::which_in(compiler, effective_path, cwd).ok()?;
+    let real_path = std::fs::canonicalize(&invoked_path).ok()?;
+    let meta = std::fs::metadata(&real_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_ns = system_time_nanos(meta.modified().ok()?);
+    let file_len = meta.len();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"stow-cc-fp-env-v1");
+    let mut explicit: Vec<(&OsStr, &OsStr)> = compiler_env
+        .iter()
+        .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+        .collect();
+    explicit.sort();
+    hasher.update(b"explicit");
+    for (k, v) in explicit {
+        hash_os(&mut hasher, k);
+        hash_os(&mut hasher, v);
+    }
+    let mut ambient: Vec<(&OsStr, &OsStr)> = ambient_env
+        .iter()
+        .filter(|(k, _)| {
+            k.to_str()
+                .is_some_and(|name| FINGERPRINT_ENV_VARS.contains(&name))
+        })
+        .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+        .collect();
+    ambient.sort();
+    hasher.update(b"ambient");
+    for (k, v) in ambient {
+        hash_os(&mut hasher, k);
+        hash_os(&mut hasher, v);
+    }
+    let sorted_env_hash: [u8; 32] = hasher.finalize().into();
+
+    Some(CompilerFingerprintKey {
+        invoked_path,
+        real_path,
+        mtime_ns,
+        file_len,
+        sorted_env_hash,
+    })
+}
+
+/// Whether raw C/C++ source or header bytes reference `__DATE__`, `__TIME__`,
+/// or `__TIMESTAMP__`.
+fn contains_time_macro(bytes: &[u8]) -> bool {
+    const TOKENS: &[&[u8]] = &[b"__DATE__", b"__TIME__", b"__TIMESTAMP__"];
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&byte| byte == b'_') else {
+            return false;
+        };
+        i += rel;
+        if bytes.get(i + 1) == Some(&b'_') {
+            let tail = &bytes[i..];
+            if TOKENS.iter().any(|token| tail.starts_with(token)) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(unix)]
+fn open_regular_for_hash(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_regular_for_hash(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+/// Stat and hash a source or header file, consulting `cache`'s settled-file
+/// memo when the file is at least [`FILE_MEMO_MIN_AGE`] old and reading/hashing
+/// directly otherwise. Returns `None` if the file is missing, unreadable, or
+/// not a regular file.
+fn hash_file_checked(path: &Path, cache: &CcDaemonCache) -> Option<HashedFile> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = FileStatStamp::from_metadata(&meta)?;
+    if is_settled_mtime(&meta)
+        && let Some(memo) = cache.get_file_hash(path)
+        && memo.stamp == stamp
+    {
+        return Some(HashedFile {
+            size: memo.stamp.size,
+            sha256: memo.sha256,
+            has_time_macro: memo.has_time_macro,
+        });
+    }
+
+    let mut file = open_regular_for_hash(path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(fd_meta.len()).unwrap_or(0));
+    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+    let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+    let has_time_macro = contains_time_macro(&bytes);
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+
+    if is_settled_mtime(&fd_meta)
+        && let Some(fd_stamp) = FileStatStamp::from_metadata(&fd_meta)
+        && fd_stamp.size == size
+    {
+        cache.insert_file_hash(
+            path.to_path_buf(),
+            FileHashMemo {
+                stamp: fd_stamp,
+                sha256,
+                has_time_macro,
+            },
+        );
+    }
+
+    Some(HashedFile {
+        size,
+        sha256,
+        has_time_macro,
+    })
+}
+
+/// Resolve `path` against `cwd` and strip `.` components without collapsing
+/// `..` (so symlink resolution semantics are preserved).
+fn clean_join(cwd: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let mut cleaned = PathBuf::new();
+    for component in joined.components() {
+        if component != Component::CurDir {
+            cleaned.push(component.as_os_str());
+        }
+    }
+    cleaned
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum StoredDepfileMode {
+    UserHeadersOnly,
+    AllHeaders,
+}
+
+impl From<DepfileMode> for StoredDepfileMode {
+    fn from(mode: DepfileMode) -> Self {
+        match mode {
+            DepfileMode::UserHeadersOnly => Self::UserHeadersOnly,
+            DepfileMode::AllHeaders => Self::AllHeaders,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum StoredDepfileTarget {
+    Plain(String),
+    Quoted(String),
+}
+
+impl StoredDepfileTarget {
+    fn from_target(target: &DepfileTarget) -> Option<Self> {
+        match target {
+            DepfileTarget::Plain(value) => value.to_str().map(|s| Self::Plain(s.to_owned())),
+            DepfileTarget::Quoted(value) => value.to_str().map(|s| Self::Quoted(s.to_owned())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredDepfile {
+    mode: StoredDepfileMode,
+    targets: Vec<StoredDepfileTarget>,
+    phony_headers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    out_dir: Option<String>,
+    contents_b64: String,
+}
+
+impl StoredDepfile {
+    fn matches(&self, request: &DepfileRequest, out_dir: Option<&str>) -> bool {
+        if self.mode != StoredDepfileMode::from(request.mode)
+            || self.phony_headers != request.phony_headers
+            || self.out_dir.as_deref() != out_dir
+        {
+            return false;
+        }
+        let Some(targets) = request
+            .targets
+            .iter()
+            .map(StoredDepfileTarget::from_target)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        self.targets == targets
+    }
+
+    fn same_spec(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && self.targets == other.targets
+            && self.phony_headers == other.phony_headers
+            && self.out_dir == other.out_dir
+    }
+
+    fn decode_contents(&self) -> Option<Vec<u8>> {
+        base64::engine::general_purpose::STANDARD
+            .decode(&self.contents_b64)
+            .ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ManifestInclude {
+    /// Absolute path, or `<STOW_OUT_DIR>/...` when the header lives under
+    /// `OUT_DIR`.
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DirectManifestEntry {
+    cache_key: String,
+    includes: Vec<ManifestInclude>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requires_exact_out_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    depfile: Option<StoredDepfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DirectManifest {
+    version: u32,
+    entries: Vec<DirectManifestEntry>,
+}
+
+/// Directory storing direct-mode header manifests under `local/cc/manifests/`.
+#[must_use]
+pub fn cc_manifests_dir(config: &StowConfig) -> PathBuf {
+    config.cc_cache_dir().join("manifests")
+}
+
+fn direct_manifest_path(config: &StowConfig, direct_key: &str) -> PathBuf {
+    cc_manifests_dir(config).join(format!("{direct_key}.json"))
+}
+
+fn expand_manifest_include_path(stored: &str, out_dir: Option<&str>) -> Option<PathBuf> {
+    if stored == STOW_OUT_DIR_PLACEHOLDER {
+        return out_dir.map(PathBuf::from);
+    }
+    if let Some(rest) = stored.strip_prefix(STOW_OUT_DIR_PLACEHOLDER)
+        && (rest.starts_with('/') || rest.starts_with('\\'))
+    {
+        let out_dir = out_dir?.trim_end_matches(['/', '\\']);
+        let mut expanded = String::with_capacity(out_dir.len() + rest.len());
+        expanded.push_str(out_dir);
+        expanded.push_str(rest);
+        return Some(PathBuf::from(expanded));
+    }
+    Some(PathBuf::from(stored))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_direct_key(
+    compiler_fingerprint: &[u8],
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+    parsed: &ParsedCcInvocation,
+    cwd: &Path,
+    out_dir_prefixes: &[String],
+    source_sha256: &[u8; 32],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"stow-cc-direct-v1");
+    hash_bytes(&mut hasher, compiler_fingerprint);
+
+    hasher.update(b"compiler-env");
+    let mut explicit: Vec<(&OsStr, &OsStr)> = compiler_env
+        .iter()
+        .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+        .collect();
+    explicit.sort();
+    for (k, v) in explicit {
+        hash_os(&mut hasher, k);
+        hash_os(&mut hasher, v);
+    }
+
+    hasher.update(b"ambient-env");
+    let mut ambient: Vec<(&OsStr, &OsStr)> = ambient_env
+        .iter()
+        .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+        .collect();
+    ambient.sort();
+    for (k, v) in ambient {
+        hash_os(&mut hasher, k);
+        hash_os(&mut hasher, v);
+    }
+
+    hasher.update(b"compile-args");
+    for arg in &parsed.compile_hash_args {
+        let encoded = arg.to_string_lossy();
+        let normalized = normalize_out_dir_arg(&encoded, out_dir_prefixes);
+        hash_str(&mut hasher, &normalized);
+    }
+
+    hasher.update(b"preprocess-args");
+    for arg in &parsed.direct_preprocess_args {
+        hash_str(&mut hasher, &arg.flag);
+        if arg.normalize_out_dir {
+            let encoded = arg.value.to_string_lossy();
+            let normalized = normalize_out_dir_path(&encoded, out_dir_prefixes);
+            hash_str(&mut hasher, &normalized);
+        } else {
+            hash_os(&mut hasher, &arg.value);
+        }
+    }
+
+    hasher.update(b"cwd");
+    let cwd_encoded = cwd.to_string_lossy();
+    let cwd_normalized = normalize_out_dir_path(&cwd_encoded, out_dir_prefixes);
+    hash_str(&mut hasher, &cwd_normalized);
+
+    hasher.update(b"source-path");
+    let src_encoded = parsed.source_path.to_string_lossy();
+    let src_normalized = normalize_out_dir_path(&src_encoded, out_dir_prefixes);
+    hash_str(&mut hasher, &src_normalized);
+
+    hasher.update(b"source-sha256");
+    hasher.update(source_sha256);
+
+    hex::encode(hasher.finalize())
+}
+
+/// A matched direct-mode manifest entry whose headers all verified on disk.
+#[derive(Debug, Clone)]
+pub struct DirectMatch {
+    pub cache_key: String,
+    pub depfile: Option<(PathBuf, Vec<u8>)>,
+}
+
+/// Inputs needed to persist a direct-mode manifest once the compiled object is
+/// cached in `local/cc/<cache_key>.o`.
+#[derive(Debug, Clone)]
+pub struct PendingDirectManifest {
+    pub cache_key: String,
+    pub compiler_fingerprint: Vec<u8>,
+    pub compiler_env: Vec<(OsString, OsString)>,
+    pub ambient_env: Vec<(OsString, OsString)>,
+    pub parsed: ParsedCcInvocation,
+    pub cwd: PathBuf,
+    pub out_dir: Option<OsString>,
+    pub out_dir_prefixes: Vec<String>,
+    pub included_paths: Vec<PathBuf>,
+    pub embeds_out_dir: bool,
+    pub depfile_bytes: Option<Vec<u8>>,
+}
+
+/// Per-connection C/C++ state held by the daemon between `CcPlan`,
+/// `CcPreprocessed`, and `CcCompiled`.
+#[derive(Debug)]
+pub struct CcFlight {
+    pub fingerprint_key: Option<CompilerFingerprintKey>,
+    pub compiler_fingerprint: Option<Vec<u8>>,
+    pub parsed: ParsedCcInvocation,
+    pub compiler_env: Vec<(OsString, OsString)>,
+    pub ambient_env: Vec<(OsString, OsString)>,
+    pub cwd: PathBuf,
+    pub out_dir: Option<OsString>,
+    pub out_dir_prefixes: Vec<String>,
+    pub pending_manifest: Option<PendingDirectManifest>,
+}
+
+/// Daemon-side outcome of planning a `CcPlanRequest` in a blocking worker.
+#[derive(Debug)]
+pub enum DaemonCcPlan {
+    /// Invocation is not cacheable; run the real compiler directly.
+    Passthrough,
+    /// Direct-mode manifest matched every header; caller must still verify the
+    /// `.o` exists (locally or via bucket pull) before serving.
+    DirectCandidate {
+        matched: DirectMatch,
+        flight: Box<CcFlight>,
+    },
+    /// Direct mode missed or was ineligible; wrapper must run `cc -E` (and
+    /// `cc --version` only if `flight.compiler_fingerprint` is `None`).
+    NeedPreprocess { flight: Box<CcFlight> },
+}
+
+/// Run the synchronous filesystem portion of `CcPlan` inside a blocking task:
+/// expand response files, parse compiler args, resolve the compiler binary's
+/// fingerprint key, and attempt a direct-mode manifest lookup when the
+/// compiler fingerprint is already cached.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn plan_cc_in_daemon_blocking(
+    config: &StowConfig,
+    cc_cache: &CcDaemonCache,
+    compiler: &OsStr,
+    compiler_env: Vec<(OsString, OsString)>,
+    ambient_env: Vec<(OsString, OsString)>,
+    path_env: Option<&OsStr>,
+    args: &[OsString],
+    cwd: PathBuf,
+    out_dir: Option<OsString>,
+) -> DaemonCcPlan {
+    let Ok(expanded) = expand_response_args_in(args, &cwd) else {
+        return DaemonCcPlan::Passthrough;
+    };
+    let Ok(Some(parsed)) = ParsedCcInvocation::parse(&expanded) else {
+        return DaemonCcPlan::Passthrough;
+    };
+    let Some(fingerprint_key) =
+        resolve_compiler_fingerprint_key(compiler, &compiler_env, &ambient_env, path_env, &cwd)
+    else {
+        return DaemonCcPlan::Passthrough;
+    };
+    let cached_fp = cc_cache.get_fingerprint(&fingerprint_key);
+    let out_dir_prefixes = out_dir_prefixes_from(out_dir.as_deref());
+
+    let direct_match = if let Some(ref fp) = cached_fp
+        && parsed.direct_eligible
+    {
+        try_direct_lookup_blocking(
+            config,
+            cc_cache,
+            fp,
+            &compiler_env,
+            &ambient_env,
+            &parsed,
+            &cwd,
+            out_dir.as_deref(),
+            &out_dir_prefixes,
+        )
+    } else {
+        None
+    };
+
+    let flight = Box::new(CcFlight {
+        fingerprint_key: Some(fingerprint_key),
+        compiler_fingerprint: cached_fp,
+        parsed,
+        compiler_env,
+        ambient_env,
+        cwd,
+        out_dir,
+        out_dir_prefixes,
+        pending_manifest: None,
+    });
+
+    if let Some(matched) = direct_match {
+        DaemonCcPlan::DirectCandidate { matched, flight }
+    } else {
+        DaemonCcPlan::NeedPreprocess { flight }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_direct_lookup_blocking(
+    config: &StowConfig,
+    cc_cache: &CcDaemonCache,
+    compiler_fingerprint: &[u8],
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+    parsed: &ParsedCcInvocation,
+    cwd: &Path,
+    out_dir: Option<&OsStr>,
+    out_dir_prefixes: &[String],
+) -> Option<DirectMatch> {
+    let source_abs = clean_join(cwd, &parsed.source_path);
+    let source_hashed = hash_file_checked(&source_abs, cc_cache)?;
+    if source_hashed.has_time_macro {
+        return None;
+    }
+
+    let direct_key = compute_direct_key(
+        compiler_fingerprint,
+        compiler_env,
+        ambient_env,
+        parsed,
+        cwd,
+        out_dir_prefixes,
+        &source_hashed.sha256,
+    );
+    let manifest_path = direct_manifest_path(config, &direct_key);
+    let manifest_bytes = std::fs::read(&manifest_path).ok()?;
+    let manifest: DirectManifest = serde_json::from_slice(&manifest_bytes).ok()?;
+    if manifest.version != DIRECT_MANIFEST_SCHEMA_VERSION {
+        return None;
+    }
+
+    let out_dir_str = match out_dir {
+        Some(value) => Some(value.to_str()?),
+        None => None,
+    };
+
+    for entry in manifest.entries {
+        if !is_cache_key(&entry.cache_key) {
+            continue;
+        }
+        if let Some(ref required_out_dir) = entry.requires_exact_out_dir
+            && out_dir_str != Some(required_out_dir.as_str())
+        {
+            continue;
+        }
+        let depfile_payload = match (&parsed.depfile, &entry.depfile) {
+            (None, _) => None,
+            (Some(req), Some(stored)) if stored.matches(req, out_dir_str) => {
+                let Some(contents) = stored.decode_contents() else {
+                    continue;
+                };
+                Some((req.path.clone(), contents))
+            }
+            (Some(_), _) => continue,
+        };
+
+        let mut all_headers_match = true;
+        for include in &entry.includes {
+            let Some(resolved) = expand_manifest_include_path(&include.path, out_dir_str) else {
+                all_headers_match = false;
+                break;
+            };
+            let Some(hashed) = hash_file_checked(&resolved, cc_cache) else {
+                all_headers_match = false;
+                break;
+            };
+            if hashed.has_time_macro
+                || hashed.size != include.size
+                || hex::encode(hashed.sha256) != include.sha256
+            {
+                all_headers_match = false;
+                break;
+            }
+        }
+        if all_headers_match {
+            return Some(DirectMatch {
+                cache_key: entry.cache_key,
+                depfile: depfile_payload,
+            });
+        }
+    }
+    None
+}
+
+/// Record a direct-mode manifest entry under `local/cc/manifests/<direct_key>.json`
+/// via atomic temp-file + rename. Skips recording cleanly if any source/header
+/// uses `__DATE__`/`__TIME__`/`__TIMESTAMP__`, cannot be hashed, or is non-UTF-8.
+pub async fn record_direct_manifest(
+    config: &StowConfig,
+    cc_cache: &CcDaemonCache,
+    pending: PendingDirectManifest,
+) -> stow_types::error::Result<()> {
+    let manifests_dir = cc_manifests_dir(config);
+    let cc_cache = cc_cache.clone();
+    smol::unblock(move || record_direct_manifest_blocking(&manifests_dir, &cc_cache, &pending))
+        .await
+}
+
+fn build_direct_manifest_entry(
+    cc_cache: &CcDaemonCache,
+    pending: &PendingDirectManifest,
+    source_abs: &Path,
+) -> Option<DirectManifestEntry> {
+    let out_dir_str = match pending.out_dir.as_deref() {
+        Some(value) => Some(value.to_str()?.to_owned()),
+        None => None,
+    };
+    let stored_depfile = match (&pending.parsed.depfile, &pending.depfile_bytes) {
+        (None, _) => None,
+        (Some(req), Some(bytes)) if bytes.len() <= MAX_DIRECT_DEPFILE_BYTES => {
+            let targets = req
+                .targets
+                .iter()
+                .map(StoredDepfileTarget::from_target)
+                .collect::<Option<Vec<_>>>()?;
+            Some(StoredDepfile {
+                mode: StoredDepfileMode::from(req.mode),
+                targets,
+                phony_headers: req.phony_headers,
+                out_dir: out_dir_str.clone(),
+                contents_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            })
+        }
+        (Some(_), _) => return None,
+    };
+
+    let mut seen_paths = BTreeSet::new();
+    let mut includes = Vec::new();
+    for raw_path in &pending.included_paths {
+        let abs = clean_join(&pending.cwd, raw_path);
+        if abs == source_abs || !seen_paths.insert(abs.clone()) {
+            continue;
+        }
+        let hashed = hash_file_checked(&abs, cc_cache)?;
+        if hashed.has_time_macro {
+            return None;
+        }
+        let abs_str = abs.to_str()?;
+        let normalized = normalize_out_dir_path(abs_str, &pending.out_dir_prefixes);
+        includes.push(ManifestInclude {
+            path: normalized.into_owned(),
+            size: hashed.size,
+            sha256: hex::encode(hashed.sha256),
+        });
+    }
+
+    Some(DirectManifestEntry {
+        cache_key: pending.cache_key.clone(),
+        includes,
+        requires_exact_out_dir: if pending.embeds_out_dir {
+            out_dir_str
+        } else {
+            None
+        },
+        depfile: stored_depfile,
+    })
+}
+
+fn record_direct_manifest_blocking(
+    manifests_dir: &Path,
+    cc_cache: &CcDaemonCache,
+    pending: &PendingDirectManifest,
+) -> stow_types::error::Result<()> {
+    if !pending.parsed.direct_eligible || !is_cache_key(&pending.cache_key) {
+        return Ok(());
+    }
+    let source_abs = clean_join(&pending.cwd, &pending.parsed.source_path);
+    let Some(source_hashed) = hash_file_checked(&source_abs, cc_cache) else {
+        return Ok(());
+    };
+    if source_hashed.has_time_macro {
+        return Ok(());
+    }
+    let Some(new_entry) = build_direct_manifest_entry(cc_cache, pending, &source_abs) else {
+        return Ok(());
+    };
+
+    let direct_key = compute_direct_key(
+        &pending.compiler_fingerprint,
+        &pending.compiler_env,
+        &pending.ambient_env,
+        &pending.parsed,
+        &pending.cwd,
+        &pending.out_dir_prefixes,
+        &source_hashed.sha256,
+    );
+
+    std::fs::create_dir_all(manifests_dir).wrap_err_with(|| {
+        format!(
+            "create C direct manifest directory {}",
+            manifests_dir.display()
+        )
+    })?;
+    let manifest_path = manifests_dir.join(format!("{direct_key}.json"));
+    let mut entries = std::fs::read(&manifest_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<DirectManifest>(&bytes).ok())
+        .filter(|manifest| manifest.version == DIRECT_MANIFEST_SCHEMA_VERSION)
+        .map_or_default(|manifest| manifest.entries);
+
+    entries.retain(|existing| {
+        !(existing.includes == new_entry.includes
+            && existing.requires_exact_out_dir == new_entry.requires_exact_out_dir
+            && match (&existing.depfile, &new_entry.depfile) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_spec(b),
+                _ => false,
+            })
+    });
+    entries.insert(0, new_entry);
+    entries.truncate(MAX_DIRECT_MANIFEST_ENTRIES);
+
+    let manifest = DirectManifest {
+        version: DIRECT_MANIFEST_SCHEMA_VERSION,
+        entries,
+    };
+    let payload = serde_json::to_vec(&manifest).wrap_err("encode C direct manifest")?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".manifest-")
+        .suffix(".json")
+        .tempfile_in(manifests_dir)
+        .wrap_err_with(|| {
+            format!(
+                "create temporary C direct manifest in {}",
+                manifests_dir.display()
+            )
+        })?;
+    std::io::Write::write_all(&mut temp, &payload).wrap_err("write temporary C direct manifest")?;
+    temp.persist(&manifest_path).map_err(|error| {
+        stow_types::error::Error::from(error.error).wrap_err(format!(
+            "persist C direct manifest {}",
+            manifest_path.display()
+        ))
+    })?;
+
+    if cc_cache
+        .bump_manifest_writes()
+        .is_multiple_of(DIRECT_MANIFEST_PRUNE_INTERVAL)
+    {
+        prune_direct_manifests_blocking(manifests_dir);
+    }
+    Ok(())
+}
+
+/// Keep `local/cc/manifests/` bounded by evicting oldest-mtime manifests once
+/// the directory exceeds [`MAX_DIRECT_MANIFEST_FILES`].
+fn prune_direct_manifests_blocking(manifests_dir: &Path) {
+    let Ok(read_dir) = std::fs::read_dir(manifests_dir) else {
+        return;
+    };
+    let mut files: Vec<(i128, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension() != Some(OsStr::new("json")) {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .map_or(0, system_time_nanos);
+        files.push((mtime, path));
+    }
+    if files.len() <= MAX_DIRECT_MANIFEST_FILES {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    let target = (MAX_DIRECT_MANIFEST_FILES * 3) / 4;
+    let remove_count = files.len().saturating_sub(target);
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Materialize a requested depfile on a direct-mode hit via atomic write.
+pub async fn write_depfile(path: &Path, contents: &[u8]) -> stow_types::error::Result<()> {
+    let path = path.to_path_buf();
+    let contents = contents.to_vec();
+    smol::unblock(move || write_depfile_blocking(&path, &contents)).await
+}
+
+fn write_depfile_blocking(path: &Path, contents: &[u8]) -> stow_types::error::Result<()> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent)
+                .wrap_err_with(|| format!("create C depfile directory {}", parent.display()))?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+    let mut temp = tempfile::Builder::new()
+        .prefix(".dep-")
+        .suffix(".d")
+        .tempfile_in(parent)
+        .wrap_err_with(|| format!("create temporary C depfile in {}", parent.display()))?;
+    std::io::Write::write_all(&mut temp, contents).wrap_err("write temporary C depfile")?;
+    temp.persist(path).map_err(|error| {
+        stow_types::error::Error::from(error.error)
+            .wrap_err(format!("persist C depfile {}", path.display()))
+    })?;
+    Ok(())
+}
+
+/// Output of the wrapper's slow-path preprocessing (`cc -E`, plus `cc --version`
+/// only when the daemon did not already hold a cached compiler fingerprint).
+#[derive(Debug)]
+pub struct PreprocessedForDaemon {
+    pub cache_key: String,
+    pub output_path: PathBuf,
+    pub learned_fingerprint: Option<Vec<u8>>,
+    pub direct: Option<CcDirectPreprocessData>,
+}
+
+/// Run preprocessing in the wrapper after [`Answer::CcPreprocess`].
+///
+/// When `cached_fingerprint` is `Some`, `cc --version` is skipped completely.
+/// When `None`, `cc --version` and `cc -E` run concurrently so the first
+/// compile on a fresh daemon pays only the slower of the two.
+pub async fn preprocess_for_daemon(
+    compiler: &ResolvedCompiler,
+    compiler_args: &[OsString],
+    working_dir: &Path,
+    out_dir: Option<&OsStr>,
+    cached_fingerprint: Option<Vec<u8>>,
+) -> stow_types::error::Result<Option<PreprocessedForDaemon>> {
+    let expanded_args = expand_response_args_in(compiler_args, working_dir)?;
+    let Some(parsed) = ParsedCcInvocation::parse(&expanded_args)? else {
+        return Ok(None);
+    };
+    if let Some(depfile) = parsed.depfile.as_ref()
+        && let Some(parent) = depfile.path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        // clang creates the depfile's parent directory while gcc errors on a
+        // missing one; stow follows clang.
+        async_fs::create_dir_all(parent)
+            .await
+            .wrap_err_with(|| format!("create C depfile directory {}", parent.display()))?;
+    }
+    let (fingerprint, learned_fingerprint, preprocessed) = if let Some(fp) = cached_fingerprint {
+        let preprocessed = preprocess_source(compiler, &parsed).await?;
+        (fp, None, preprocessed)
+    } else {
+        let (fp, preprocessed) = futures_util::future::try_join(
+            compiler_fingerprint(compiler),
+            preprocess_source(compiler, &parsed),
+        )
+        .await?;
+        (fp.clone(), Some(fp), preprocessed)
+    };
+
+    let out_dir_prefixes = out_dir_prefixes_from(out_dir);
+    let cache_key = cache_key(
+        &fingerprint,
+        &parsed,
+        working_dir,
+        &preprocessed,
+        &out_dir_prefixes,
+    );
+
+    let direct = if parsed.direct_eligible {
+        let (included_paths, embeds_out_dir) =
+            extract_direct_preprocess_info(&preprocessed, &out_dir_prefixes);
+        let depfile_bytes = match parsed.depfile.as_ref() {
+            Some(depfile) => match async_fs::read(&depfile.path).await {
+                Ok(bytes) if bytes.len() <= MAX_DIRECT_DEPFILE_BYTES => Some(bytes),
+                _ => None,
+            },
+            None => None,
+        };
+        Some(CcDirectPreprocessData::new(
+            &included_paths,
+            embeds_out_dir,
+            depfile_bytes,
+        ))
+    } else {
+        None
+    };
+
+    Ok(Some(PreprocessedForDaemon {
+        cache_key,
+        output_path: parsed.output_path,
+        learned_fingerprint,
+        direct,
+    }))
+}
+
 /// What a compiler invocation asks of the object cache.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub enum CcPlan {
     /// Nothing cacheable: a probe, or a mode that yields no object.
@@ -313,6 +1443,7 @@ pub enum CcPlan {
 /// twice (`--version`, the preprocessor) and nothing touches the state
 /// database or the cache directory — this is the part of a C compile the
 /// wrapper process owns in every configuration.
+#[cfg(test)]
 pub async fn plan_compile(
     compiler: &ResolvedCompiler,
     compiler_args: &[OsString],
@@ -382,16 +1513,25 @@ pub async fn serve_cached_object(
         .map(|_| ())
 }
 
+#[cfg(test)]
 fn expand_response_args(args: &[OsString]) -> stow_types::error::Result<Vec<OsString>> {
+    expand_response_args_in(args, Path::new(""))
+}
+
+fn expand_response_args_in(
+    args: &[OsString],
+    cwd: &Path,
+) -> stow_types::error::Result<Vec<OsString>> {
     let mut expanded = Vec::with_capacity(args.len());
     for arg in args {
-        expand_response_arg(arg, 0, &mut expanded)?;
+        expand_response_arg(arg, cwd, 0, &mut expanded)?;
     }
     Ok(expanded)
 }
 
 fn expand_response_arg(
     arg: &OsString,
+    cwd: &Path,
     depth: usize,
     output: &mut Vec<OsString>,
 ) -> stow_types::error::Result<()> {
@@ -413,14 +1553,22 @@ fn expand_response_arg(
             "invalid empty C compiler response file argument"
         ));
     }
-    let contents = std::fs::read_to_string(path)
-        .wrap_err_with(|| format!("read C compiler response file {path}"))?;
+    let resolved = if Path::new(path).is_absolute() || cwd.as_os_str().is_empty() {
+        PathBuf::from(path)
+    } else {
+        cwd.join(path)
+    };
+    let contents = std::fs::read_to_string(&resolved)
+        .wrap_err_with(|| format!("read C compiler response file {}", resolved.display()))?;
     let tokens = shell_words::split(&contents).map_err(|error| {
-        stow_types::stow_error!("parse C compiler response file {path}: {error}")
+        stow_types::stow_error!(
+            "parse C compiler response file {}: {error}",
+            resolved.display()
+        )
     })?;
     for token in tokens {
         let nested = OsString::from(token);
-        expand_response_arg(&nested, depth + 1, output)?;
+        expand_response_arg(&nested, cwd, depth + 1, output)?;
     }
     Ok(())
 }
@@ -498,31 +1646,50 @@ pub fn cached_object_path(config: &StowConfig, cache_key: &str) -> PathBuf {
 /// cargo holds for it — nothing.
 pub enum CcRecord {
     /// A cache hit the wrapper is serving.
-    Hit { cache_key: String },
+    Hit {
+        cache_key: String,
+        direct: bool,
+        direct_manifest: Option<Box<PendingDirectManifest>>,
+    },
     /// A compile that failed.
     Failed { cache_key: String },
     /// A compile that succeeded and was staged, or whose staging failed.
     Compiled {
         cache_key: String,
         staged: Option<StagedCcObject>,
+        direct_manifest: Option<Box<PendingDirectManifest>>,
     },
 }
 
 /// Write a [`CcRecord`] against the daemon's own state database: the LRU
-/// row and the hit, miss or error statistic.
-pub async fn write_record(config: &StowConfig, record: CcRecord) {
+/// row, any direct-mode header manifest, and the hit, miss or error statistic.
+pub async fn write_record(config: &StowConfig, cc_cache: &CcDaemonCache, record: CcRecord) {
     match record {
-        CcRecord::Hit { cache_key } => {
+        CcRecord::Hit {
+            cache_key,
+            direct,
+            direct_manifest,
+        } => {
             let cache_path = cc_cache_path(config, &cache_key);
             crate::log_nonfatal_result(
                 "failed to record C/C++ cache hit",
                 record_cc_hit(config, &cache_key, &cache_path).await,
             );
+            if let Some(pending) = direct_manifest {
+                crate::log_nonfatal_result(
+                    "failed to record C/C++ direct manifest",
+                    record_direct_manifest(config, cc_cache, *pending).await,
+                );
+            }
             crate::log_nonfatal_result(
                 "failed to record C/C++ cache hit stats",
                 crate::stats::record_hit(config, &format!("cc:{cache_key}")).await,
             );
-            tracing::info!(cache_key = %cache_key, "served C/C++ compilation from local stow cache");
+            tracing::info!(
+                cache_key = %cache_key,
+                direct,
+                "served C/C++ compilation from local stow cache"
+            );
         }
         CcRecord::Failed { cache_key } => {
             crate::log_nonfatal_result(
@@ -530,7 +1697,11 @@ pub async fn write_record(config: &StowConfig, record: CcRecord) {
                 crate::stats::record_error(config, &format!("cc:{cache_key}")).await,
             );
         }
-        CcRecord::Compiled { cache_key, staged } => {
+        CcRecord::Compiled {
+            cache_key,
+            staged,
+            direct_manifest,
+        } => {
             let stored = match staged {
                 Some(staged) => publish_staged_object(config, staged).await,
                 None => Err(stow_types::stow_error!(
@@ -548,6 +1719,12 @@ pub async fn write_record(config: &StowConfig, record: CcRecord) {
                     crate::stats::record_error(config, &format!("cc:{cache_key}")).await,
                 );
                 return;
+            }
+            if let Some(pending) = direct_manifest {
+                crate::log_nonfatal_result(
+                    "failed to record C/C++ direct manifest",
+                    record_direct_manifest(config, cc_cache, *pending).await,
+                );
             }
             crate::bucket_cache::enqueue_cc_upload(config, &cache_key);
             crate::log_nonfatal_result(
@@ -756,6 +1933,8 @@ fn stage_open_object_blocking(
     let cache_dir = cache_path.parent().ok_or_else(|| {
         stow_types::stow_error!("C object cache path {} has no parent", cache_path.display())
     })?;
+    std::fs::create_dir_all(cache_dir)
+        .wrap_err_with(|| format!("create C object cache directory {}", cache_dir.display()))?;
     let staged = tempfile::Builder::new()
         .prefix(".stage-")
         .suffix(".o")
@@ -1085,10 +2264,18 @@ fn normalize_out_dir_arg<'a>(value: &'a str, prefixes: &[String]) -> Cow<'a, str
     Cow::Borrowed(value)
 }
 
-/// Return the byte range `(start, end)` of the quoted path inside a C/C++
-/// preprocessor line marker (`# <digits> "<path>"...` or
-/// `#line <digits> "<path>"...`), or `None` for any non-marker line.
-fn line_marker_path_span(line: &[u8]) -> Option<(usize, usize)> {
+#[derive(Debug, Clone, Copy)]
+struct LineMarker {
+    path_start: usize,
+    path_end: usize,
+    entered: bool,
+    has_any_gnu_flag: bool,
+}
+
+/// Parse a C/C++ preprocessor line marker (`# <digits> "<path>" [flags...]` or
+/// `#line <digits> "<path>" [flags...]`), returning the quoted path byte range
+/// and GNU enter/system flags.
+fn parse_line_marker(line: &[u8]) -> Option<LineMarker> {
     let mut i = 0;
     while i < line.len() && matches!(line[i], b' ' | b'\t') {
         i += 1;
@@ -1123,15 +2310,195 @@ fn line_marker_path_span(line: &[u8]) -> Option<(usize, usize)> {
     }
     let path_start = i + 1;
     let mut j = path_start;
+    let mut path_end = None;
     while j < line.len() {
         match line[j] {
             b'\\' if j + 1 < line.len() => j += 2,
-            b'"' => return Some((path_start, j)),
+            b'"' => {
+                path_end = Some(j);
+                j += 1;
+                break;
+            }
             b'\r' | b'\n' => return None,
             _ => j += 1,
         }
     }
-    None
+    let path_end = path_end?;
+    let mut entered = false;
+    let mut has_any_gnu_flag = false;
+    while j < line.len() {
+        while j < line.len() && matches!(line[j], b' ' | b'\t' | b'\r' | b'\n') {
+            j += 1;
+        }
+        if j >= line.len() {
+            break;
+        }
+        let flag_start = j;
+        while j < line.len() && line[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == flag_start {
+            break;
+        }
+        match &line[flag_start..j] {
+            b"1" => {
+                entered = true;
+                has_any_gnu_flag = true;
+            }
+            b"2" | b"3" | b"4" => {
+                has_any_gnu_flag = true;
+            }
+            _ => {}
+        }
+    }
+    Some(LineMarker {
+        path_start,
+        path_end,
+        entered,
+        has_any_gnu_flag,
+    })
+}
+
+/// Return the byte range `(start, end)` of the quoted path inside a C/C++
+/// preprocessor line marker (`# <digits> "<path>"...` or
+/// `#line <digits> "<path>"...`), or `None` for any non-marker line.
+fn line_marker_path_span(line: &[u8]) -> Option<(usize, usize)> {
+    parse_line_marker(line).map(|marker| (marker.path_start, marker.path_end))
+}
+
+/// Decode C string escapes (`\\`, `\"`, octal `\NNN`) inside a preprocessor
+/// line marker path.
+fn unescape_line_marker_path(raw: &[u8]) -> Option<PathBuf> {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            i += 1;
+            match raw[i] {
+                b'\\' => {
+                    bytes.push(b'\\');
+                    i += 1;
+                }
+                b'"' => {
+                    bytes.push(b'"');
+                    i += 1;
+                }
+                b'n' => {
+                    bytes.push(b'\n');
+                    i += 1;
+                }
+                b'r' => {
+                    bytes.push(b'\r');
+                    i += 1;
+                }
+                b't' => {
+                    bytes.push(b'\t');
+                    i += 1;
+                }
+                b'0'..=b'7' => {
+                    let mut val = u16::from(raw[i] - b'0');
+                    i += 1;
+                    for _ in 0..2 {
+                        if let Some(&digit) = raw.get(i)
+                            && (b'0'..=b'7').contains(&digit)
+                        {
+                            val = val * 8 + u16::from(digit - b'0');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    bytes.push(u8::try_from(val).ok()?);
+                }
+                other => {
+                    bytes.push(other);
+                    i += 1;
+                }
+            }
+        } else {
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        Some(PathBuf::from(OsStr::from_bytes(&bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes).ok().map(PathBuf::from)
+    }
+}
+
+fn is_synthetic_marker_path(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    text.is_empty()
+        || (text.starts_with('<') && text.ends_with('>'))
+        || text.ends_with("//")
+        || text.ends_with(r"\\")
+}
+
+fn bytes_contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Extract included file paths from `# <line> "<path>"` markers in `cc -E`
+/// output (preferring GNU flag-`1` enter-file markers so synthetic user
+/// `#line "foo.y"` directives are ignored) and detect whether any non-marker
+/// line embeds an `OUT_DIR` prefix (e.g. via `__FILE__` inside `OUT_DIR`).
+fn extract_direct_preprocess_info(
+    preprocessed: &[u8],
+    out_dir_prefixes: &[String],
+) -> (Vec<PathBuf>, bool) {
+    let mut entered_paths = Vec::new();
+    let mut all_paths = Vec::new();
+    let mut saw_any_gnu_flag = false;
+    let mut embeds_out_dir = false;
+
+    for line in preprocessed.split_inclusive(|&byte| byte == b'\n') {
+        if let Some(marker) = parse_line_marker(line) {
+            if marker.has_any_gnu_flag {
+                saw_any_gnu_flag = true;
+            }
+            if let Some(path) = unescape_line_marker_path(&line[marker.path_start..marker.path_end])
+                && !is_synthetic_marker_path(&path)
+            {
+                if marker.entered {
+                    entered_paths.push(path);
+                } else if !saw_any_gnu_flag {
+                    all_paths.push(path);
+                }
+            }
+        } else if !embeds_out_dir && !out_dir_prefixes.is_empty() {
+            embeds_out_dir = out_dir_prefixes
+                .iter()
+                .any(|prefix| bytes_contains_subslice(line, prefix.as_bytes()));
+        }
+    }
+
+    let raw_paths = if saw_any_gnu_flag {
+        entered_paths
+    } else {
+        all_paths
+    };
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::with_capacity(raw_paths.len());
+    for path in raw_paths {
+        if seen.insert(path.clone()) {
+            unique.push(path);
+        }
+    }
+    (unique, embeds_out_dir)
 }
 
 /// Hash preprocessed source while normalizing `OUT_DIR` prefixes inside
@@ -1200,120 +2567,192 @@ fn debug_info_enabled(args: &[OsString]) -> bool {
         .is_some_and(|arg| arg != "-g0")
 }
 
-fn hash_str(hasher: &mut Sha256, value: &str) {
+fn hash_bytes(hasher: &mut Sha256, value: &[u8]) {
     hasher.update((value.len() as u64).to_le_bytes());
-    hasher.update(value.as_bytes());
+    hasher.update(value);
 }
 
-fn is_preprocess_only_attached_flag(arg: &str) -> bool {
-    PREPROCESS_ONLY_FLAGS_WITH_VALUE
-        .iter()
-        .any(|prefix| arg.len() > prefix.len() && arg.starts_with(prefix))
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    hash_bytes(hasher, value.as_bytes());
+}
+
+fn hash_os(hasher: &mut Sha256, value: &OsStr) {
+    let encoded = os_bytes::encode(value);
+    hash_bytes(hasher, &encoded);
+}
+
+fn preprocess_flag_normalizes_out_dir(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-I" | "-isystem"
+            | "-include"
+            | "-iquote"
+            | "-idirafter"
+            | "-iprefix"
+            | "-F"
+            | "-iframework"
+    )
+}
+
+fn split_preprocess_only_attached_flag(arg: &str) -> Option<(&'static str, &str)> {
+    PREPROCESS_ONLY_FLAGS_WITH_VALUE.iter().find_map(|&prefix| {
+        (arg.len() > prefix.len() && arg.starts_with(prefix))
+            .then(|| (prefix, &arg[prefix.len()..]))
+    })
+}
+
+struct CcArgParser {
+    source_path: Option<PathBuf>,
+    output_path: Option<PathBuf>,
+    depfile_options: DepfileOptions,
+    preprocess_args: Vec<OsString>,
+    compile_hash_args: Vec<OsString>,
+    direct_preprocess_args: Vec<DirectPreprocessArg>,
+    direct_eligible: bool,
+    seen_compile_flag: bool,
+}
+
+impl CcArgParser {
+    fn new() -> Self {
+        Self {
+            source_path: None,
+            output_path: None,
+            depfile_options: DepfileOptions::default(),
+            preprocess_args: Vec::new(),
+            compile_hash_args: Vec::new(),
+            direct_preprocess_args: Vec::new(),
+            direct_eligible: true,
+            seen_compile_flag: false,
+        }
+    }
+
+    fn record_preprocess_flag(&mut self, flag: &str, value: OsString) {
+        if flag == "-imacros" {
+            self.direct_eligible = false;
+        }
+        self.direct_preprocess_args.push(DirectPreprocessArg {
+            flag: flag.to_owned(),
+            value,
+            normalize_out_dir: preprocess_flag_normalizes_out_dir(flag),
+        });
+    }
+
+    fn consume_arg(
+        &mut self,
+        arg: &OsString,
+        iter: &mut std::slice::Iter<'_, OsString>,
+    ) -> stow_types::error::Result<bool> {
+        let Some(arg_str) = arg.to_str() else {
+            return Ok(false);
+        };
+        match self.depfile_options.consume(arg_str, iter)? {
+            DepfileArg::Consumed => return Ok(true),
+            DepfileArg::Passthrough => return Ok(false),
+            DepfileArg::Unrelated => {}
+        }
+        match arg_str {
+            "-c" => self.seen_compile_flag = true,
+            "-o" => {
+                let Some(path) = iter.next() else {
+                    return Err(stow_types::stow_error!("missing value after -o"));
+                };
+                self.output_path = Some(PathBuf::from(path));
+            }
+            flag if PREPROCESS_ONLY_FLAGS_WITH_VALUE.contains(&flag) => {
+                let Some(value) = iter.next() else {
+                    return Err(stow_types::stow_error!("missing value after {arg_str}"));
+                };
+                self.preprocess_args.push(arg.clone());
+                self.preprocess_args.push(value.clone());
+                self.record_preprocess_flag(flag, value.clone());
+            }
+            flag if COMPILE_FLAGS_WITH_VALUE.contains(&flag) => {
+                let Some(value) = iter.next() else {
+                    return Err(stow_types::stow_error!("missing value after {arg_str}"));
+                };
+                if flag == "-Xpreprocessor" && value.to_str().is_some_and(|v| v.starts_with("-M")) {
+                    self.direct_eligible = false;
+                }
+                self.preprocess_args.push(arg.clone());
+                self.preprocess_args.push(value.clone());
+                self.compile_hash_args.push(arg.clone());
+                self.compile_hash_args.push(value.clone());
+            }
+            value if value.starts_with("-o") && value.len() > 2 => {
+                self.output_path = Some(PathBuf::from(&value[2..]));
+            }
+            value if split_preprocess_only_attached_flag(value).is_some() => {
+                let (flag, attached) =
+                    split_preprocess_only_attached_flag(value).expect("matched prefix");
+                self.preprocess_args.push(arg.clone());
+                self.record_preprocess_flag(flag, OsString::from(attached));
+            }
+            value if value.starts_with('-') => {
+                if value.starts_with("-Wp,")
+                    && (value.starts_with("-Wp,-M") || value.contains(",-M"))
+                {
+                    self.direct_eligible = false;
+                }
+                self.preprocess_args.push(arg.clone());
+                self.compile_hash_args.push(arg.clone());
+            }
+            _ => {
+                if self.source_path.is_some() {
+                    return Ok(false);
+                }
+                self.source_path = Some(PathBuf::from(arg));
+                self.preprocess_args.push(arg.clone());
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl ParsedCcInvocation {
     pub fn parse(args: &[OsString]) -> stow_types::error::Result<Option<Self>> {
-        if args.is_empty() {
-            return Ok(None);
-        }
-        if args
-            .iter()
-            .filter_map(|arg| arg.to_str())
-            .any(|arg| PROBE_FLAGS.contains(&arg))
+        if args.is_empty()
+            || args
+                .iter()
+                .filter_map(|arg| arg.to_str())
+                .any(|arg| PROBE_FLAGS.contains(&arg))
         {
             return Ok(None);
         }
 
-        let mut source_path = None;
-        let mut output_path = None;
-        let mut depfile_options = DepfileOptions::default();
-        let mut preprocess_args = Vec::new();
-        let mut compile_hash_args = Vec::new();
+        let mut parser = CcArgParser::new();
         let mut iter = args.iter();
-        let mut seen_compile_flag = false;
-
         while let Some(arg) = iter.next() {
-            let Some(arg_str) = arg.to_str() else {
+            if !parser.consume_arg(arg, &mut iter)? {
                 return Ok(None);
-            };
-
-            match depfile_options.consume(arg_str, &mut iter)? {
-                DepfileArg::Consumed => continue,
-                DepfileArg::Passthrough => return Ok(None),
-                DepfileArg::Unrelated => {}
-            }
-
-            match arg_str {
-                "-c" => {
-                    seen_compile_flag = true;
-                }
-                "-o" => {
-                    let Some(path) = iter.next() else {
-                        return Err(stow_types::stow_error!("missing value after -o"));
-                    };
-                    output_path = Some(PathBuf::from(path));
-                }
-                flag if PREPROCESS_ONLY_FLAGS_WITH_VALUE.contains(&flag) => {
-                    let Some(value) = iter.next() else {
-                        return Err(stow_types::stow_error!("missing value after {arg_str}"));
-                    };
-                    preprocess_args.push(arg.clone());
-                    preprocess_args.push(value.clone());
-                }
-                flag if COMPILE_FLAGS_WITH_VALUE.contains(&flag) => {
-                    let Some(value) = iter.next() else {
-                        return Err(stow_types::stow_error!("missing value after {arg_str}"));
-                    };
-                    preprocess_args.push(arg.clone());
-                    preprocess_args.push(value.clone());
-                    compile_hash_args.push(arg.clone());
-                    compile_hash_args.push(value.clone());
-                }
-                value if value.starts_with("-o") && value.len() > 2 => {
-                    output_path = Some(PathBuf::from(&value[2..]));
-                }
-                value if is_preprocess_only_attached_flag(value) => {
-                    preprocess_args.push(arg.clone());
-                }
-                value if value.starts_with('-') => {
-                    preprocess_args.push(arg.clone());
-                    compile_hash_args.push(arg.clone());
-                }
-                _ => {
-                    if source_path.is_some() {
-                        return Ok(None);
-                    }
-                    source_path = Some(PathBuf::from(arg));
-                    preprocess_args.push(arg.clone());
-                }
             }
         }
 
-        if !seen_compile_flag {
-            return Ok(None);
-        }
-
-        let Some(_source_path) = source_path else {
-            return Ok(None);
-        };
-        let Some(output_path) = output_path else {
+        let (true, Some(source_path), Some(output_path)) = (
+            parser.seen_compile_flag,
+            parser.source_path,
+            parser.output_path,
+        ) else {
             return Ok(None);
         };
-
-        if depfile_options.side_options_without_mode() {
+        if parser.depfile_options.side_options_without_mode() {
             return Ok(None);
         }
-        let depfile = depfile_options.build(&output_path);
-
+        if source_path.as_os_str() == "-" {
+            parser.direct_eligible = false;
+        }
+        let depfile = parser.depfile_options.build(&output_path);
         // No `-P`: the line markers stay in the preprocessed text the key hashes.
-        preprocess_args.push(OsString::from("-E"));
-        let records_working_dir = debug_info_enabled(&compile_hash_args);
+        parser.preprocess_args.push(OsString::from("-E"));
+        let records_working_dir = debug_info_enabled(&parser.compile_hash_args);
 
         Ok(Some(Self {
+            source_path,
             output_path,
             depfile,
-            preprocess_args,
-            compile_hash_args,
+            preprocess_args: parser.preprocess_args,
+            compile_hash_args: parser.compile_hash_args,
+            direct_preprocess_args: parser.direct_preprocess_args,
+            direct_eligible: parser.direct_eligible,
             records_working_dir,
         }))
     }
@@ -1425,6 +2864,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: std::sync::Arc::default(),
+            stats_buffer: None,
         }
     }
 
@@ -2132,8 +3573,11 @@ mod tests {
             .expect("serve the cached object");
         super::write_record(
             &config,
+            &super::CcDaemonCache::default(),
             super::CcRecord::Hit {
                 cache_key: cache_key.clone(),
+                direct: false,
+                direct_manifest: None,
             },
         )
         .await;
@@ -2247,5 +3691,411 @@ mod tests {
         assert!(first.exists());
         assert!(!second.exists());
         assert!(cc_dir.join("third.o").exists());
+    }
+
+    #[test]
+    fn extract_direct_preprocess_info_filters_synthetic_and_user_line_directives() {
+        let preprocessed = concat!(
+            "# 1 \"src/demo.c\"\n",
+            "# 1 \"<built-in>\" 1\n",
+            "# 1 \"<command line>\" 1\n",
+            "# 1 \"<command-line>\" 1\n",
+            "# 1 \"/tmp/build//\"\n",
+            "# 1 \"./defs.h\" 1\n",
+            "# 1 \"/usr/include/stdint.h\" 1 3 4\n",
+            "# 2 \"src/demo.c\" 2\n",
+            "# 99 \"nonexistent.y\"\n",
+            "int x = 1;\n",
+        );
+        let (paths, embeds) = super::extract_direct_preprocess_info(
+            preprocessed.as_bytes(),
+            &["/tmp/out-a".to_owned()],
+        );
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("./defs.h"),
+                PathBuf::from("/usr/include/stdint.h"),
+            ]
+        );
+        assert!(!embeds);
+
+        // Non-marker line embedding OUT_DIR sets `embeds_out_dir = true`, while
+        // OUT_DIR inside line markers alone does not.
+        let marker_only = "# 1 \"/tmp/out-a/defs.h\" 1\nint y = 2;\n";
+        let (_, embeds_marker_only) = super::extract_direct_preprocess_info(
+            marker_only.as_bytes(),
+            &["/tmp/out-a".to_owned()],
+        );
+        assert!(!embeds_marker_only);
+
+        let embedded_literal =
+            "# 1 \"/tmp/out-a/foo.c\" 1\nconst char *p = \"/tmp/out-a/foo.c\";\n";
+        let (_, embeds_literal) = super::extract_direct_preprocess_info(
+            embedded_literal.as_bytes(),
+            &["/tmp/out-a".to_owned()],
+        );
+        assert!(embeds_literal);
+    }
+
+    #[test]
+    fn direct_key_distinguishes_defines_and_normalizes_out_dir_includes() {
+        let out_a = "/tmp/target-a/debug/build/demo-1111/out";
+        let out_b = "/tmp/target-b/debug/build/demo-2222/out";
+        let src_hash = [0xab_u8; 32];
+
+        let key = |out_dir: &str, extra: &[&str]| {
+            let mut argv = vec!["-O2", "-I", out_dir];
+            argv.extend_from_slice(extra);
+            argv.extend(["-c", "src/demo.c", "-o", "demo.o"]);
+            let parsed = ParsedCcInvocation::parse(&args(&argv))
+                .expect("parse")
+                .expect("cacheable");
+            let prefixes = super::out_dir_prefixes_from(Some(std::ffi::OsStr::new(out_dir)));
+            super::compute_direct_key(
+                b"cc 1.0",
+                &[],
+                &[],
+                &parsed,
+                std::path::Path::new(out_dir),
+                &prefixes,
+                &src_hash,
+            )
+        };
+
+        assert_eq!(
+            key(out_a, &["-DFOO=1"]),
+            key(out_b, &["-DFOO=1"]),
+            "-I <OUT_DIR> and cwd=<OUT_DIR> must normalize to the same direct key"
+        );
+        assert_ne!(
+            key(out_a, &["-DFOO=1"]),
+            key(out_a, &["-DFOO=2"]),
+            "different -D defines must never share a direct key"
+        );
+        assert_ne!(
+            key(out_a, &[&format!("-DPATH=\"{out_a}\"")]),
+            key(out_b, &[&format!("-DPATH=\"{out_b}\"")]),
+            "-D values containing OUT_DIR must hash verbatim"
+        );
+    }
+
+    #[test]
+    fn contains_time_macro_detects_date_time_and_timestamp() {
+        assert!(super::contains_time_macro(b"const char *d = __DATE__;"));
+        assert!(super::contains_time_macro(b"const char *t = __TIME__;"));
+        assert!(super::contains_time_macro(
+            b"const char *ts = __TIMESTAMP__;"
+        ));
+        assert!(super::contains_time_macro(b"___TIME__"));
+        assert!(!super::contains_time_macro(
+            b"int answer(void) { return __LINE__; }"
+        ));
+        assert!(!super::contains_time_macro(b"__DATETIME__"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compiler_fingerprint_key_invalidates_on_binary_or_env_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cc = dir.path().join("fake-cc");
+        std::fs::write(&cc, "#!/bin/sh\necho v1\n").expect("write fake-cc");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake-cc");
+        }
+
+        let key1 =
+            super::resolve_compiler_fingerprint_key(cc.as_os_str(), &[], &[], None, dir.path())
+                .expect("resolve key1");
+        let key1_repeat =
+            super::resolve_compiler_fingerprint_key(cc.as_os_str(), &[], &[], None, dir.path())
+                .expect("resolve key1_repeat");
+        assert_eq!(key1, key1_repeat);
+
+        // Changing a fingerprint-affecting env var (SDKROOT) invalidates the key.
+        let key_sdk = super::resolve_compiler_fingerprint_key(
+            cc.as_os_str(),
+            &[],
+            &[(OsString::from("SDKROOT"), OsString::from("/sdk/v2"))],
+            None,
+            dir.path(),
+        )
+        .expect("resolve key_sdk");
+        assert_ne!(key1, key_sdk);
+
+        // Changing the compiler binary contents invalidates the key.
+        std::fs::write(&cc, "#!/bin/sh\necho version-2-longer\n").expect("rewrite fake-cc");
+        let key2 =
+            super::resolve_compiler_fingerprint_key(cc.as_os_str(), &[], &[], None, dir.path())
+                .expect("resolve key2");
+        assert_ne!(key1, key2);
+    }
+
+    #[cfg(unix)]
+    struct CountingCcFixture {
+        _tempdir: tempfile::TempDir,
+        dir: PathBuf,
+        log_file: PathBuf,
+        fake_cc: PathBuf,
+        config: StowConfig,
+        cc_cache: super::CcDaemonCache,
+    }
+
+    #[cfg(unix)]
+    impl CountingCcFixture {
+        async fn new() -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            if let Err(error) = async_process::Command::new("cc")
+                .arg("--version")
+                .output()
+                .await
+            {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return None;
+                }
+                panic!("spawn cc --version: {error}");
+            }
+            let tempdir = tempfile::tempdir().expect("tempdir");
+            let dir = tempdir.path().to_path_buf();
+            let log_file = dir.join("cc-invocations.log");
+            let fake_cc = dir.join("counting-cc.sh");
+            std::fs::write(
+                &fake_cc,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec cc \"$@\"\n",
+                    log_file.display()
+                ),
+            )
+            .expect("write counting-cc.sh");
+            std::fs::set_permissions(&fake_cc, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod counting-cc.sh");
+            let config = test_config(dir.join("stow-cache"));
+            Some(Self {
+                _tempdir: tempdir,
+                dir,
+                log_file,
+                fake_cc,
+                config,
+                cc_cache: super::CcDaemonCache::default(),
+            })
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log_file)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn plan(&self, compile_args: &[OsString]) -> super::DaemonCcPlan {
+            super::plan_cc_in_daemon_blocking(
+                &self.config,
+                &self.cc_cache,
+                self.fake_cc.as_os_str(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                compile_args,
+                self.dir.clone(),
+                None,
+            )
+        }
+
+        async fn compile_and_store_miss(
+            &self,
+            compile_args: &[OsString],
+            object: &std::path::Path,
+        ) -> String {
+            let super::DaemonCcPlan::NeedPreprocess { flight } = self.plan(compile_args) else {
+                panic!("expected NeedPreprocess on miss");
+            };
+            let resolved_cc =
+                super::ResolvedCompiler::explicit(self.fake_cc.clone().into_os_string());
+            let prep = super::preprocess_for_daemon(
+                &resolved_cc,
+                compile_args,
+                &self.dir,
+                None,
+                flight.compiler_fingerprint.clone(),
+            )
+            .await
+            .expect("preprocess")
+            .expect("cacheable");
+            let fp = if let Some(learned) = prep.learned_fingerprint {
+                self.cc_cache.insert_fingerprint(
+                    flight.fingerprint_key.clone().expect("fp key"),
+                    learned.clone(),
+                );
+                learned
+            } else {
+                flight.compiler_fingerprint.expect("cached fp")
+            };
+            let status = async_process::Command::new(&self.fake_cc)
+                .args(compile_args)
+                .current_dir(&self.dir)
+                .status()
+                .await
+                .expect("compile");
+            assert!(status.success());
+            let cache_path = super::cached_object_path(&self.config, &prep.cache_key);
+            store(&self.config, &cache_path, object).await;
+            let direct = prep.direct.expect("direct preprocess data");
+            super::record_direct_manifest(
+                &self.config,
+                &self.cc_cache,
+                super::PendingDirectManifest {
+                    cache_key: prep.cache_key.clone(),
+                    compiler_fingerprint: fp,
+                    compiler_env: Vec::new(),
+                    ambient_env: Vec::new(),
+                    parsed: flight.parsed,
+                    cwd: self.dir.clone(),
+                    out_dir: None,
+                    out_dir_prefixes: Vec::new(),
+                    included_paths: direct.included_paths().expect("decode paths"),
+                    embeds_out_dir: direct.embeds_out_dir,
+                    depfile_bytes: direct.depfile_bytes,
+                },
+            )
+            .await
+            .expect("record direct manifest");
+            prep.cache_key
+        }
+    }
+
+    /// Direct-mode warm hit serves `.o` and writes `-MMD -MF` depfile with ZERO
+    /// compiler spawns, and editing an included header invalidates direct mode
+    /// while still reusing the daemon-cached compiler fingerprint.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_mode_hits_without_spawning_cc_and_invalidates_on_header_edit() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let header = fx.dir.join("value.h");
+        let source = fx.dir.join("demo.c");
+        std::fs::write(&header, "#define VALUE 7\n").expect("write value.h");
+        std::fs::write(
+            &source,
+            "#include \"value.h\"\nint demo(void) { return VALUE; }\n",
+        )
+        .expect("write demo.c");
+
+        let build = fx.dir.join("build");
+        std::fs::create_dir_all(&build).expect("create build");
+        let object = build.join("demo.o");
+        let depfile = build.join("deps").join("demo.d");
+        let compile_args = vec![
+            OsString::from("-O2"),
+            OsString::from("-MMD"),
+            OsString::from("-MF"),
+            depfile.clone().into_os_string(),
+            OsString::from("-c"),
+            source.clone().into_os_string(),
+            OsString::from("-o"),
+            object.clone().into_os_string(),
+        ];
+
+        let first_key = fx.compile_and_store_miss(&compile_args, &object).await;
+        let cold_count = fx.calls().len();
+        assert_eq!(cold_count, 3, "cold compile runs --version, -E, and -c");
+
+        // Warm rebuild after deleting `build/`: direct hit with ZERO cc spawns.
+        std::fs::remove_dir_all(&build).expect("clean build dir");
+        let super::DaemonCcPlan::DirectCandidate { matched, .. } = fx.plan(&compile_args) else {
+            panic!("warm rebuild must be a direct hit");
+        };
+        assert_eq!(matched.cache_key, first_key);
+        let (dep_path, dep_bytes) = matched.depfile.expect("direct hit carries depfile");
+        assert_eq!(dep_path, depfile);
+        super::write_depfile(&dep_path, &dep_bytes)
+            .await
+            .expect("write depfile on direct hit");
+        let cached = super::locate_cached_object(&fx.config, &matched.cache_key)
+            .await
+            .expect("locate")
+            .expect("cached object");
+        super::serve_cached_object(&cached, &object)
+            .await
+            .expect("serve object");
+
+        assert_eq!(
+            fx.calls().len(),
+            cold_count,
+            "direct hit must spawn ZERO compiler processes"
+        );
+        assert!(object.exists());
+        let written_dep = std::fs::read_to_string(&depfile).expect("read written depfile");
+        assert!(written_dep.contains("value.h"), "depfile: {written_dep}");
+        assert!(
+            written_dep.contains(&format!("{}:", object.display())),
+            "depfile: {written_dep}"
+        );
+
+        // Modify included header: direct mode misses, falls back to `-E`, and
+        // still skips `--version` via the daemon-cached fingerprint.
+        std::fs::write(&header, "#define VALUE 99\n").expect("modify value.h");
+        let super::DaemonCcPlan::NeedPreprocess { flight } = fx.plan(&compile_args) else {
+            panic!("modified header must invalidate direct hit");
+        };
+        assert!(flight.compiler_fingerprint.is_some());
+        let resolved_cc = super::ResolvedCompiler::explicit(fx.fake_cc.clone().into_os_string());
+        let prep = super::preprocess_for_daemon(
+            &resolved_cc,
+            &compile_args,
+            &fx.dir,
+            None,
+            flight.compiler_fingerprint,
+        )
+        .await
+        .expect("preprocess after header edit")
+        .expect("cacheable");
+        assert_ne!(prep.cache_key, first_key);
+        let new_calls = &fx.calls()[cold_count..];
+        assert_eq!(new_calls.len(), 1, "expected only -E: {new_calls:?}");
+        assert!(new_calls[0].contains("-E") && !new_calls[0].contains("--version"));
+    }
+
+    /// `__DATE__`/`__TIME__` in either source or an included header skips
+    /// direct-mode caching safely while still reusing the cached fingerprint.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn time_macros_in_source_or_header_skip_direct_mode() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let build = fx.dir.join("build");
+        std::fs::create_dir_all(&build).expect("create build");
+
+        let time_hdr = fx.dir.join("stamp.h");
+        let time_src = fx.dir.join("stamped.c");
+        std::fs::write(&time_hdr, "#define BUILT_AT __TIME__\n").expect("write stamp.h");
+        std::fs::write(
+            &time_src,
+            "#include \"stamp.h\"\nconst char *when(void) { return BUILT_AT; }\n",
+        )
+        .expect("write stamped.c");
+        let time_obj = build.join("stamped.o");
+        let time_args = vec![
+            OsString::from("-c"),
+            time_src.into_os_string(),
+            OsString::from("-o"),
+            time_obj.clone().into_os_string(),
+        ];
+
+        fx.compile_and_store_miss(&time_args, &time_obj).await;
+        let plan_again = fx.plan(&time_args);
+        assert!(
+            matches!(
+                plan_again,
+                super::DaemonCcPlan::NeedPreprocess { ref flight }
+                    if flight.compiler_fingerprint.is_some()
+            ),
+            "__TIME__ in included header must skip direct-mode caching while keeping cached fingerprint"
+        );
     }
 }

@@ -371,11 +371,113 @@ fn release_gate_requires_full_nightly_certification() {
 }
 
 #[test]
+fn release_gate_parallelizes_cost_legs_without_dropping_coverage() {
+    let wf = load_yaml(".github/workflows/release-gate.yml");
+
+    // `traffic-cost` runs its four independent phases in parallel without
+    // fail-fast, and `traffic-cost-verdict` joins the cross-phase verdict.
+    assert_eq!(
+        at(&wf, "jobs.traffic-cost.strategy.fail-fast")
+            .map(scalar)
+            .as_deref(),
+        Some("false")
+    );
+    let traffic_phases: BTreeSet<String> =
+        string_list(at(&wf, "jobs.traffic-cost.strategy.matrix.phase"))
+            .into_iter()
+            .collect();
+    assert_eq!(
+        traffic_phases,
+        BTreeSet::from([
+            "population".to_owned(),
+            "large".to_owned(),
+            "cpu".to_owned(),
+            "peak".to_owned(),
+        ])
+    );
+    assert_eq!(
+        at(&wf, "jobs.traffic-cost-verdict.if")
+            .map(scalar)
+            .as_deref(),
+        Some("github.ref_type != 'tag'")
+    );
+    let verdict_needs: BTreeSet<String> = string_list(at(&wf, "jobs.traffic-cost-verdict.needs"))
+        .into_iter()
+        .collect();
+    assert_eq!(
+        verdict_needs,
+        BTreeSet::from([
+            "resolve".to_owned(),
+            "tools".to_owned(),
+            "traffic-cost".to_owned(),
+        ])
+    );
+    let verdict_run = steps_of(&wf, "jobs.traffic-cost-verdict.steps")
+        .iter()
+        .filter_map(|step| field(step, "run").map(scalar))
+        .find(|run| run.contains("traffic-cost verdict"))
+        .expect("traffic-cost-verdict must run `traffic-cost verdict`");
+    for needle in [
+        "budget-small.json",
+        "budget-large.json",
+        "budget-after.json",
+        "launch-model.toml",
+    ] {
+        assert!(
+            verdict_run.contains(needle),
+            "traffic-cost-verdict missing {needle}: {verdict_run}"
+        );
+    }
+
+    // `preheat-cost` shards across all three disjoint runner families without
+    // fail-fast, and `scripts/preheat-cost.sh` maps those families to the
+    // exact `CI_TARGET_TRIPLES` partition.
+    assert_eq!(
+        at(&wf, "jobs.preheat-cost.strategy.fail-fast")
+            .map(scalar)
+            .as_deref(),
+        Some("false")
+    );
+    let preheat_families: BTreeSet<String> =
+        string_list(at(&wf, "jobs.preheat-cost.strategy.matrix.family"))
+            .into_iter()
+            .collect();
+    assert_eq!(
+        preheat_families,
+        BTreeSet::from(["linux".to_owned(), "macos".to_owned(), "windows".to_owned(),])
+    );
+    let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/preheat-cost.sh");
+    let script = std::fs::read_to_string(&script_path).expect("read scripts/preheat-cost.sh");
+    let mut covered_targets = BTreeSet::new();
+    for (family_name, family) in [
+        ("linux", stow_types::api::RunnerFamily::Linux),
+        ("macos", stow_types::api::RunnerFamily::MacOs),
+        ("windows", stow_types::api::RunnerFamily::Windows),
+    ] {
+        let expected = format!("TARGETS=\"{}\"", family.targets().join(","));
+        assert!(
+            script.contains(&expected),
+            "scripts/preheat-cost.sh {family_name} family targets drifted from RunnerFamily::{family:?}: expected `{expected}`"
+        );
+        for target in family.targets() {
+            assert!(
+                covered_targets.insert(*target),
+                "duplicate target {target} across runner families"
+            );
+        }
+    }
+    let canonical_targets: BTreeSet<&str> =
+        stow_types::api::CI_TARGET_TRIPLES.iter().copied().collect();
+    assert_eq!(covered_targets, canonical_targets);
+}
+
+#[test]
 fn release_gate_verdict_and_release_pr() {
     let wf = load_yaml(".github/workflows/release-gate.yml");
 
-    // `gate` covers every certification job — including `test` — and requires
-    // every single leg to succeed (no skipped leg may certify a commit).
+    // `gate` covers every certification job — including `test` and
+    // `traffic-cost-verdict` — and requires every single leg to succeed (no
+    // skipped leg may certify a commit).
     let expected_gate_needs = BTreeSet::from([
         "resolve".to_owned(),
         "test".to_owned(),
@@ -383,6 +485,7 @@ fn release_gate_verdict_and_release_pr() {
         "mock-e2e".to_owned(),
         "release-flow".to_owned(),
         "traffic-cost".to_owned(),
+        "traffic-cost-verdict".to_owned(),
         "preheat-cost".to_owned(),
     ]);
     let gate_needs: BTreeSet<String> = string_list(at(&wf, "jobs.gate.needs"))
@@ -446,4 +549,227 @@ fn release_gate_verdict_and_release_pr() {
     let mut expected_report_needs = expected_gate_needs;
     expected_report_needs.insert("gate".to_owned());
     assert_eq!(report_needs, expected_report_needs);
+}
+
+#[test]
+fn rollback_workflow_declarations_and_deploy_edge_tag_message() {
+    let wf = load_yaml(".github/workflows/rollback.yml");
+
+    // `workflow_dispatch`-only — never fires on push/schedule/PR.
+    let triggers: BTreeSet<String> = field(&wf, "on")
+        .and_then(Value::as_mapping)
+        .expect("on mapping")
+        .keys()
+        .map(scalar)
+        .collect();
+    assert_eq!(triggers, BTreeSet::from(["workflow_dispatch".to_owned()]));
+
+    let inputs: BTreeSet<String> = at(&wf, "on.workflow_dispatch.inputs")
+        .and_then(Value::as_mapping)
+        .expect("inputs mapping")
+        .keys()
+        .map(scalar)
+        .collect();
+    assert_eq!(
+        inputs,
+        BTreeSet::from([
+            "target_tag".to_owned(),
+            "bad_tag".to_owned(),
+            "rollback_edge".to_owned(),
+            "rollback_cli".to_owned(),
+            "edge_version_id".to_owned(),
+            "reason".to_owned(),
+            "dry_run".to_owned(),
+        ])
+    );
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.target_tag.required")
+            .map(scalar)
+            .as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.rollback_edge.default")
+            .map(scalar)
+            .as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.rollback_cli.default")
+            .map(scalar)
+            .as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.dry_run.default")
+            .map(scalar)
+            .as_deref(),
+        Some("false")
+    );
+
+    assert_eq!(
+        at(&wf, "permissions.contents").map(scalar).as_deref(),
+        Some("write")
+    );
+    assert_eq!(
+        at(&wf, "permissions.packages").map(scalar).as_deref(),
+        Some("read")
+    );
+    assert_eq!(
+        at(&wf, "concurrency.group").map(scalar).as_deref(),
+        Some("rollback")
+    );
+    assert_eq!(
+        at(&wf, "concurrency.cancel-in-progress")
+            .map(scalar)
+            .as_deref(),
+        Some("false")
+    );
+
+    // Single job in `operations` (release-tag policy, no wait timer, no canary).
+    let jobs: BTreeSet<String> = field(&wf, "jobs")
+        .and_then(Value::as_mapping)
+        .expect("jobs mapping")
+        .keys()
+        .map(scalar)
+        .collect();
+    assert_eq!(jobs, BTreeSet::from(["rollback".to_owned()]));
+    assert_eq!(
+        at(&wf, "jobs.rollback.environment").map(scalar).as_deref(),
+        Some("operations")
+    );
+    let timeout = at(&wf, "jobs.rollback.timeout-minutes")
+        .and_then(Value::as_i64)
+        .expect("rollback timeout-minutes");
+    assert!((1..=15).contains(&timeout), "unexpected timeout: {timeout}");
+}
+
+#[test]
+fn rollback_workflow_secret_scoping_and_deploy_edge_tag_message() {
+    let wf = load_yaml(".github/workflows/rollback.yml");
+    let steps = steps_of(&wf, "jobs.rollback.steps");
+    let check = steps
+        .iter()
+        .find(|s| field(s, "id").map(scalar).as_deref() == Some("check"))
+        .expect("check step");
+    let check_env = field(check, "env")
+        .and_then(Value::as_mapping)
+        .expect("check env");
+    for secret_key in ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "GH_TOKEN"] {
+        assert!(
+            !check_env.contains_key(secret_key),
+            "check step must not receive {secret_key}"
+        );
+    }
+
+    let edge_step = steps
+        .iter()
+        .find(|s| field(s, "name").map(scalar).as_deref() == Some("Roll back edge Worker"))
+        .expect("edge rollback step");
+    assert_eq!(
+        field(edge_step, "if").map(scalar).as_deref(),
+        Some("success() && inputs.rollback_edge")
+    );
+    let edge_env = field(edge_step, "env")
+        .and_then(Value::as_mapping)
+        .expect("edge env");
+    assert!(edge_env.contains_key("CLOUDFLARE_API_TOKEN"));
+    assert!(edge_env.contains_key("CLOUDFLARE_ACCOUNT_ID"));
+    assert!(!edge_env.contains_key("GH_TOKEN"));
+
+    let cli_step = steps
+        .iter()
+        .find(|s| field(s, "name").map(scalar).as_deref() == Some("Roll back CLI GitHub Release"))
+        .expect("cli rollback step");
+    assert_eq!(
+        field(cli_step, "if").map(scalar).as_deref(),
+        Some("success() && inputs.rollback_cli")
+    );
+    let cli_env = field(cli_step, "env")
+        .and_then(Value::as_mapping)
+        .expect("cli env");
+    assert!(cli_env.contains_key("GH_TOKEN"));
+    assert!(!cli_env.contains_key("CLOUDFLARE_API_TOKEN"));
+    assert!(!cli_env.contains_key("CLOUDFLARE_ACCOUNT_ID"));
+
+    // `deploy-edge.yml` stamps the release tag in its promoted deployment
+    // message so `rollback.yml` can resolve the version without an override.
+    let deploy_wf = load_yaml(".github/workflows/deploy-edge.yml");
+    let promote_run = steps_of(&deploy_wf, "jobs.promote.steps")
+        .iter()
+        .filter_map(|s| field(s, "run").map(scalar))
+        .find(|r| r.contains("wrangler versions deploy"))
+        .expect("promote deploy step");
+    assert!(
+        promote_run.contains(r#"--message "deploy-edge: ${{ github.ref_name }}""#),
+        "promote must stamp release tag in deployment message: {promote_run}"
+    );
+}
+
+#[test]
+fn measure_acceleration_workflow_is_manual_only_and_bounded() {
+    let wf = load_yaml(".github/workflows/measure-acceleration.yml");
+
+    // `workflow_dispatch`-only — never fires on push/pull_request/schedule.
+    let triggers: BTreeSet<String> = field(&wf, "on")
+        .and_then(Value::as_mapping)
+        .expect("on mapping")
+        .keys()
+        .map(scalar)
+        .collect();
+    assert_eq!(triggers, BTreeSet::from(["workflow_dispatch".to_owned()]));
+
+    // Top-level permissions stay empty; the job grants only contents:read.
+    let top_permissions = field(&wf, "permissions")
+        .and_then(Value::as_mapping)
+        .expect("top-level permissions mapping");
+    assert!(
+        top_permissions.is_empty(),
+        "top-level permissions must be empty: {top_permissions:?}"
+    );
+    assert_eq!(
+        at(&wf, "jobs.measure.permissions.contents")
+            .map(scalar)
+            .as_deref(),
+        Some("read")
+    );
+
+    let timeout = at(&wf, "jobs.measure.timeout-minutes")
+        .and_then(Value::as_i64)
+        .expect("measure timeout-minutes");
+    assert!(
+        (1..=360).contains(&timeout),
+        "unexpected timeout: {timeout}"
+    );
+
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.preset.default")
+            .map(scalar)
+            .as_deref(),
+        Some("ripgrep")
+    );
+    let presets: BTreeSet<String> =
+        string_list(at(&wf, "on.workflow_dispatch.inputs.preset.options"))
+            .into_iter()
+            .collect();
+    assert_eq!(
+        presets,
+        BTreeSet::from([
+            "ripgrep".to_owned(),
+            "cargo-nextest".to_owned(),
+            "custom".to_owned(),
+        ])
+    );
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.runner.default")
+            .map(scalar)
+            .as_deref(),
+        Some("ubuntu-latest")
+    );
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.rounds.default")
+            .map(scalar)
+            .as_deref(),
+        Some("3")
+    );
 }

@@ -45,12 +45,16 @@ pub struct LaunchWindow {
 ///
 /// The count is read from Rust's published release history over the
 /// `period_days` before the window's end, never chosen by hand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LaunchCadence {
     /// Stable rustc releases (minor and point) published in the period.
     pub stable_releases: u32,
     /// Length of the period the releases were counted over, in days.
     pub period_days: u32,
+    /// Fraction of a preheat wave's nodes that are newly inserted on an
+    /// average daily resubmit between stable rustc releases (stow#1401),
+    /// derived from production's daily preheat `inserted` counts.
+    pub daily_preheat_churn_rate: f64,
 }
 
 /// The per-install traffic kinds, each in events per install-day, plus
@@ -105,6 +109,11 @@ pub struct LaunchRates {
     /// and forwards each to `POST /enterprise/job-update` (stow#1697,
     /// stow#1750).
     pub enterprise_jobs_per_day: f64,
+    /// Expected scheduler Durable Object wakes per day from isolate
+    /// evictions and deploys (stow#936): flat cadence, not install-scaled.
+    /// Each wake replays the snapshot and log tail inside the incoming
+    /// request or alarm that woke the isolate (0 extra DO requests).
+    pub scheduler_wakes_per_day: f64,
 }
 
 /// Ratios the event chain needs rather than per-install rates.
@@ -186,6 +195,10 @@ pub enum EventKind {
     /// to the alarm, at most one per
     /// [`crate::api::STATUS_RECONCILE_MS`] while builds are live.
     AlarmPass,
+    /// [`LaunchRates::scheduler_wakes_per_day`] — scheduler Durable Object
+    /// cold wakes (snapshot + log replay) after isolate eviction or deploy
+    /// (stow#936).
+    SchedulerWake,
 }
 
 impl EventKind {
@@ -206,6 +219,7 @@ impl EventKind {
         Self::HealthProbe,
         Self::EnterpriseJob,
         Self::AlarmPass,
+        Self::SchedulerWake,
     ];
 }
 
@@ -280,6 +294,7 @@ impl LaunchModel {
                 // completion's bounded pass leaves to the alarm.
                 self.daily_events(EventKind::EnqueueRedemption) + RECONCILE_WAKES_PER_DAY
             }
+            EventKind::SchedulerWake => self.rates.scheduler_wakes_per_day,
         }
     }
 
@@ -341,6 +356,7 @@ mod tests {
             cadence: LaunchCadence {
                 stable_releases,
                 period_days,
+                daily_preheat_churn_rate: 0.004,
             },
             rates: LaunchRates {
                 cli_byte_path_fetch: 0.0,
@@ -354,6 +370,7 @@ mod tests {
                 index_publishes_per_day: 0.0,
                 health_probes_per_day: 0.0,
                 enterprise_jobs_per_day: 0.0,
+                scheduler_wakes_per_day: 0.0,
             },
             ratios: LaunchRatios {
                 builds_per_miss: 0.0,

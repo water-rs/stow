@@ -3,8 +3,8 @@
 
 Builds the project several times under plain cargo and under stow, each
 arm in a fresh target directory, and records every sample: wall clock,
-CPU time of everything the command started, and how many dependencies
-stow served.
+CPU time of everything the command started, compiled units, and how many
+dependencies stow served.
 
 The arms, run in this order in every round:
 
@@ -15,21 +15,26 @@ The arms, run in this order in every round:
                the edge refused: every unit compiles under stow's wrapper
   stow-cold    `stow build` with a fresh local cache against the public cache
   stow-warm    `stow build` again with stow-cold's local cache and a fresh
-               target directory
+               target/build directory (keeping the daemon and FUSE CoW mount
+               warm)
 
 After the full build of cargo, cargo-mold and stow-warm, the incremental
 round touches one workspace source file and rebuilds in the same target
 directory, `--increments` times.
 
 Linux only. CPU time is read from a cgroup the script moves itself into,
-so a process a command leaves behind is counted too: a sample's `cpu_ms`
-is what ran until the command returned, `settle_cpu_ms` what ran after
-that until its last process exited.
+so a process a command leaves behind (including `stow daemon`) is counted
+too: a sample's `cpu_ms` is what ran until the command returned,
+`settle_cpu_ms` what ran after that while settling or stopping the daemon.
 
 The plain-cargo arms and the stow arms use separate `CARGO_HOME`s:
-`stow setup` writes its `rustc-wrapper` and linker selection into the
-global cargo config, and a cargo arm sharing that file would not be
-plain cargo.
+`stow setup --no-install-skill --yes` writes its `rustc-wrapper`, linker
+selection, and default `build.build-dir` into the global cargo config,
+and a cargo arm sharing that file would not be plain cargo. Each stow
+arm isolates `STOW_CACHE_DIR`, `STOW_DAEMON_DIR`, and
+`CARGO_BUILD_BUILD_DIR` (under `<cache>/build-dir/{workspace-path-hash}`
+so Linux FUSE virtual copy-on-write activates as it does by default) and
+sets `STOW_NO_ANALYTICS=1`.
 """
 
 import argparse
@@ -55,16 +60,19 @@ BUILD_DEADLINE_S = 4 * 3600
 SERVED = re.compile(r"stow: served (\d+) of (\d+) cacheable dependencies")
 COMPILING = re.compile(r"^\s+Compiling ", re.MULTILINE)
 LINUX_TABLE = 'cfg(target_os = "linux")'
+DAEMON_BINS = frozenset({"stow", "stow-cli", "cargo-stow"})
 # What a developer's shell does not carry but a CI job's environment does:
 # each of these changes what the build compiles or how, so none may leak
 # from the runner into an arm.
 SCRUBBED = (
     "RUSTC",
     "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_BUILD_RUSTC_WRAPPER",
     "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_BUILD_BUILD_DIR",
     "CARGO_INCREMENTAL",
     "CARGO_PROFILE_DEV_DEBUG",
     "CARGO_TARGET_DIR",
@@ -97,40 +105,92 @@ def cpu_usec():
     return int(fields["user_usec"]), int(fields["system_usec"])
 
 
-def other_pids():
-    own = os.getpid()
-    return [int(pid) for pid in (CGROUP / "cgroup.procs").read_text().split() if int(pid) != own]
+def cmdline_argv(pid):
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return []
+    return [part.decode(errors="replace") for part in raw.split(b"\0") if part]
 
 
 def command_line(pid):
-    try:
-        raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
-    except FileNotFoundError:
-        return ""
-    return raw.replace(b"\0", b" ").decode(errors="replace").strip()
+    return " ".join(cmdline_argv(pid))
 
 
-def settle():
+def is_daemon_pid(pid):
+    argv = cmdline_argv(pid)
+    return len(argv) >= 2 and os.path.basename(argv[0]) in DAEMON_BINS and argv[1] == "daemon"
+
+
+def other_pids(ignore_daemon=False):
+    own = os.getpid()
+    pids = []
+    for token in (CGROUP / "cgroup.procs").read_text().split():
+        pid = int(token)
+        if pid == own:
+            continue
+        if ignore_daemon and is_daemon_pid(pid):
+            continue
+        pids.append(pid)
+    return pids
+
+
+def settle(ignore_daemon=False):
     """Wait for everything the last command started to exit.
 
+    When `ignore_daemon` is True, the persistent `stow daemon` process is
+    allowed to stay running (for warm follow-up builds and increments).
     Returns the seconds waited and the command lines of what was still
     running at the deadline; those processes are killed so they cannot
     run into the next sample.
     """
     started = time.monotonic()
-    while other_pids():
+    while other_pids(ignore_daemon=ignore_daemon):
         if time.monotonic() - started > SETTLE_DEADLINE_S:
-            leftovers = {pid: command_line(pid) for pid in other_pids()}
+            leftovers = {pid: command_line(pid) for pid in other_pids(ignore_daemon=ignore_daemon)}
             for pid in leftovers:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            while other_pids():
+            while other_pids(ignore_daemon=ignore_daemon):
                 time.sleep(SETTLE_POLL_S)
             return time.monotonic() - started, sorted(leftovers.values())
         time.sleep(SETTLE_POLL_S)
     return time.monotonic() - started, []
+
+
+def is_fuse_mounted(mountpoint):
+    """Whether `mountpoint` is currently mounted with a FUSE filesystem."""
+    target = str(mountpoint.resolve())
+    try:
+        mounts = pathlib.Path("/proc/mounts").read_text(errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in mounts:
+        parts = line.split()
+        if len(parts) >= 3 and parts[1].replace("\\040", " ") == target and parts[2].startswith("fuse"):
+            return True
+    return False
+
+
+def clean_build_dir_contents(cache):
+    """Clear build artifacts under `<cache>/build-dir/` without unmounting FUSE."""
+    build_dir = cache / "build-dir"
+    if not build_dir.is_dir():
+        return
+    for entry in build_dir.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
+def touch_source(path):
+    """Advance `path`'s mtime strictly forward so Cargo recompiles its crate."""
+    st = path.stat()
+    new_ns = max(time.time_ns(), st.st_mtime_ns + 1_000_000)
+    os.utime(path, ns=(new_ns, new_ns))
 
 
 class Lab:
@@ -170,6 +230,36 @@ class Lab:
     def env(self, cargo_home, target, **extra):
         return dict(self.base, CARGO_HOME=str(cargo_home), CARGO_TARGET_DIR=str(target), **extra)
 
+    def stow_env(self, target, cache, daemon_dir, **extra):
+        return self.env(
+            self.stow_home,
+            target,
+            CARGO_BUILD_BUILD_DIR=str(cache / "build-dir" / "{workspace-path-hash}"),
+            STOW_CACHE_DIR=str(cache),
+            STOW_DAEMON_DIR=str(daemon_dir),
+            STOW_NO_ANALYTICS="1",
+            **extra,
+        )
+
+    def stop_daemon(self, daemon_dir, cache, check=True):
+        """Drain and stop the isolated stow daemon, unmounting its FUSE layer."""
+        env = dict(
+            self.base,
+            CARGO_HOME=str(self.stow_home),
+            STOW_CACHE_DIR=str(cache),
+            STOW_DAEMON_DIR=str(daemon_dir),
+            STOW_NO_ANALYTICS="1",
+        )
+        subprocess.run(
+            [self.stow, "daemon", "stop"],
+            cwd=self.project,
+            env=env,
+            check=check,
+            timeout=120,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
     def prepare(self):
         """Everything a sample must not pay for: sources and stow's setup."""
         for home in (self.cargo_home, self.stow_home):
@@ -181,14 +271,28 @@ class Lab:
                 check=True,
                 timeout=1800,
             )
-        subprocess.run(
-            [self.stow, "setup"],
-            cwd=self.project,
-            env=dict(self.base, CARGO_HOME=str(self.stow_home)),
-            check=True,
-            timeout=900,
-        )
-        settle()
+        setup_cache = self.fresh("setup-cache")
+        setup_daemon = self.fresh("setup-daemon")
+        try:
+            subprocess.run(
+                [self.stow, "setup", "--no-install-skill", "--yes"],
+                cwd=self.project,
+                env=dict(
+                    self.base,
+                    CARGO_HOME=str(self.stow_home),
+                    STOW_CACHE_DIR=str(setup_cache),
+                    STOW_DAEMON_DIR=str(setup_daemon),
+                    STOW_NO_ANALYTICS="1",
+                ),
+                check=True,
+                timeout=900,
+            )
+        finally:
+            self.stop_daemon(setup_daemon, setup_cache, check=False)
+            settle()
+            shutil.rmtree(setup_cache, ignore_errors=True)
+            shutil.rmtree(setup_daemon, ignore_errors=True)
+
         config = tomllib.loads((self.stow_home / "config.toml").read_text())
         rustflags = config["target"][LINUX_TABLE]["rustflags"]
         compiler_path = config["env"]["COMPILER_PATH"]
@@ -227,7 +331,18 @@ class Lab:
             "runner": output(["uname", "-srm"]),
         }
 
-    def sample(self, arm, kind, round_number, index, argv, env):
+    def sample(
+        self,
+        arm,
+        kind,
+        round_number,
+        index,
+        argv,
+        env,
+        keep_daemon=False,
+        stop_daemon_fn=None,
+        fuse_check_dir=None,
+    ):
         name = f"{arm}-{kind}-r{round_number}-{index}"
         stdout_path = self.logs / f"{name}.stdout"
         stderr_path = self.logs / f"{name}.stderr"
@@ -255,11 +370,16 @@ class Lab:
         if overdue.is_set():
             die(f"{name} was killed at its {BUILD_DEADLINE_S} s deadline")
         user_after, system_after = cpu_usec()
-        settle_seconds, leftovers = settle()
+        fuse_mounted = is_fuse_mounted(fuse_check_dir) if fuse_check_dir is not None else None
+        if stop_daemon_fn is not None:
+            stop_daemon_fn()
+        settle_seconds, leftovers = settle(ignore_daemon=keep_daemon)
         user_settled, system_settled = cpu_usec()
         stdout_text = stdout_path.read_text(errors="replace")
         stderr_text = stderr_path.read_text(errors="replace")
         served = SERVED.search(stdout_text)
+        cpu_user_ms = (user_after - user_before) / 1e3
+        cpu_system_ms = (system_after - system_before) / 1e3
         row = {
             "arm": arm,
             "kind": kind,
@@ -267,14 +387,16 @@ class Lab:
             "index": index,
             "exit_code": exit_code,
             "wall_ms": (ended - started) / 1e6,
-            "cpu_user_ms": (user_after - user_before) / 1e3,
-            "cpu_system_ms": (system_after - system_before) / 1e3,
+            "cpu_user_ms": cpu_user_ms,
+            "cpu_system_ms": cpu_system_ms,
+            "cpu_ms": cpu_user_ms + cpu_system_ms,
             "settle_ms": settle_seconds * 1e3,
             "settle_cpu_ms": (user_settled + system_settled - user_after - system_after) / 1e3,
             "left_running": leftovers,
             "compiling_lines": len(COMPILING.findall(stderr_text)),
             "served": int(served[1]) if served else None,
             "cacheable": int(served[2]) if served else None,
+            "fuse_mounted": fuse_mounted,
         }
         self.samples.write(json.dumps(row) + "\n")
         self.samples.flush()
@@ -285,11 +407,43 @@ class Lab:
             die(f"{name} failed with exit code {exit_code}")
         return row
 
-    def full_then_incremental(self, arm, round_number, argv, env, increments):
-        self.sample(arm, "full", round_number, 0, argv, env)
+    def full_then_incremental(
+        self,
+        arm,
+        round_number,
+        argv,
+        env,
+        increments,
+        keep_daemon_between=False,
+        stop_daemon_at_end=None,
+        fuse_check_dir=None,
+    ):
+        final_is_full = increments == 0
+        self.sample(
+            arm,
+            "full",
+            round_number,
+            0,
+            argv,
+            env,
+            keep_daemon=keep_daemon_between and not (final_is_full and stop_daemon_at_end is not None),
+            stop_daemon_fn=stop_daemon_at_end if final_is_full else None,
+            fuse_check_dir=fuse_check_dir,
+        )
         for index in range(1, increments + 1):
-            os.utime(self.touch)
-            self.sample(arm, "incremental", round_number, index, argv, env)
+            touch_source(self.touch)
+            is_last = index == increments
+            self.sample(
+                arm,
+                "incremental",
+                round_number,
+                index,
+                argv,
+                env,
+                keep_daemon=keep_daemon_between and not (is_last and stop_daemon_at_end is not None),
+                stop_daemon_fn=stop_daemon_at_end if is_last else None,
+                fuse_check_dir=fuse_check_dir,
+            )
 
     def round(self, number):
         cargo = ["cargo", "build", *self.cargo_args]
@@ -311,44 +465,68 @@ class Lab:
         )
         shutil.rmtree(target)
 
-        target, cache = self.fresh("target"), self.fresh("cache")
-        refused = refused_origin()
-        self.full_then_incremental(
-            "stow-miss",
-            number,
-            stow,
-            self.env(
-                self.stow_home,
-                target,
-                STOW_CACHE_DIR=str(cache),
-                STOW_EDGE_URL=refused,
-                STOW_REGISTRY_BASE_URL=f"{refused}/water-rs/stow",
-            ),
-            0,
-        )
-        shutil.rmtree(target)
-        shutil.rmtree(cache)
-
-        target, cache = self.fresh("target"), self.fresh("cache")
-        self.full_then_incremental(
-            "stow-cold",
-            number,
-            stow,
-            self.env(self.stow_home, target, STOW_CACHE_DIR=str(cache)),
-            0,
-        )
-        shutil.rmtree(target)
-
         target = self.fresh("target")
-        self.full_then_incremental(
-            "stow-warm",
-            number,
-            stow,
-            self.env(self.stow_home, target, STOW_CACHE_DIR=str(cache)),
-            self.increments,
-        )
-        shutil.rmtree(target)
-        shutil.rmtree(cache)
+        cache = self.fresh("cache")
+        daemon_dir = self.fresh("daemon")
+        refused = refused_origin()
+        try:
+            self.full_then_incremental(
+                "stow-miss",
+                number,
+                stow,
+                self.stow_env(
+                    target,
+                    cache,
+                    daemon_dir,
+                    STOW_EDGE_URL=refused,
+                    STOW_REGISTRY_BASE_URL=f"{refused}/water-rs/stow",
+                ),
+                0,
+                keep_daemon_between=False,
+                stop_daemon_at_end=lambda: self.stop_daemon(daemon_dir, cache),
+                fuse_check_dir=cache / "build-dir",
+            )
+        finally:
+            self.stop_daemon(daemon_dir, cache, check=False)
+            settle()
+            shutil.rmtree(target, ignore_errors=True)
+            shutil.rmtree(cache, ignore_errors=True)
+            shutil.rmtree(daemon_dir, ignore_errors=True)
+
+        cache = self.fresh("cache")
+        daemon_dir = self.fresh("daemon")
+        target = self.fresh("target")
+        try:
+            self.full_then_incremental(
+                "stow-cold",
+                number,
+                stow,
+                self.stow_env(target, cache, daemon_dir),
+                0,
+                keep_daemon_between=True,
+                stop_daemon_at_end=None,
+                fuse_check_dir=cache / "build-dir",
+            )
+            shutil.rmtree(target)
+            clean_build_dir_contents(cache)
+
+            target = self.fresh("target")
+            self.full_then_incremental(
+                "stow-warm",
+                number,
+                stow,
+                self.stow_env(target, cache, daemon_dir),
+                self.increments,
+                keep_daemon_between=True,
+                stop_daemon_at_end=lambda: self.stop_daemon(daemon_dir, cache),
+                fuse_check_dir=cache / "build-dir",
+            )
+        finally:
+            self.stop_daemon(daemon_dir, cache, check=False)
+            settle()
+            shutil.rmtree(target, ignore_errors=True)
+            shutil.rmtree(cache, ignore_errors=True)
+            shutil.rmtree(daemon_dir, ignore_errors=True)
 
 
 def refused_origin():
@@ -358,16 +536,33 @@ def refused_origin():
         return f"http://127.0.0.1:{sock.getsockname()[1]}"
 
 
+def format_served(served, cacheable):
+    if served is None:
+        return "—"
+    return f"{served} / {cacheable}"
+
+
+def format_fuse(fuse_mounted):
+    if fuse_mounted is None:
+        return "—"
+    return "yes" if fuse_mounted else "no"
+
+
 def summary(rows, facts):
-    """The medians as a Markdown table; `samples.jsonl` holds every sample."""
+    """Summary medians plus every individual sample as Markdown tables."""
+    cargo_cmd = "cargo build"
+    if facts["cargo_args"]:
+        cargo_cmd = f"cargo build {shlex.join(facts['cargo_args'])}"
     lines = [
         f"## {facts['project']} at `{facts['project_commit'][:12]}`",
         "",
-        f"`cargo build {shlex.join(facts['cargo_args'])}` on {facts['cpus']} CPUs, "
+        f"`{cargo_cmd}` on {facts['cpus']} CPUs, "
         f"{facts['rustc'].splitlines()[0]}, {facts['stow']}.",
         "",
-        "| arm | build | samples | wall s (median) | wall s (min–max) | CPU s (median) | CPU s after return | served / cacheable |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "### Summary (medians)",
+        "",
+        "| arm | build | samples | wall s (median) | wall s (min–max) | CPU s (median) | CPU s after return | compiled | served / cacheable |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     groups = {}
     for row in rows:
@@ -376,25 +571,65 @@ def summary(rows, facts):
         walls = [row["wall_ms"] / 1e3 for row in group]
         cpus = [(row["cpu_user_ms"] + row["cpu_system_ms"]) / 1e3 for row in group]
         settles = [row["settle_cpu_ms"] / 1e3 for row in group]
+        compiled = sorted({row["compiling_lines"] for row in group})
         served = sorted({(row["served"], row["cacheable"]) for row in group if row["served"] is not None})
         lines.append(
             f"| {arm} | {kind} | {len(group)} | {statistics.median(walls):.2f} | "
             f"{min(walls):.2f}–{max(walls):.2f} | {statistics.median(cpus):.2f} | "
             f"{statistics.median(settles):.2f} | "
+            f"{', '.join(str(count) for count in compiled)} | "
             f"{', '.join(f'{have} / {total}' for have, total in served) or '—'} |"
         )
 
-    def median_cpu(arm):
+    def median_cpu_ms(arm):
         group = groups.get((arm, "full"), [])
+        if not group:
+            return None
         return statistics.median(row["cpu_user_ms"] + row["cpu_system_ms"] for row in group)
 
-    units = statistics.median(row["compiling_lines"] for row in groups[("stow-miss", "full")])
-    overhead = (median_cpu("stow-miss") - median_cpu("cargo-mold")) / units
+    def median_units(arm):
+        group = groups.get((arm, "full"), [])
+        if not group:
+            return None
+        return statistics.median(row["compiling_lines"] for row in group)
+
+    miss_cpu = median_cpu_ms("stow-miss")
+    mold_cpu = median_cpu_ms("cargo-mold")
+    cargo_cpu = median_cpu_ms("cargo")
+    miss_units = median_units("stow-miss")
+    if miss_cpu is not None and mold_cpu is not None and miss_units:
+        overhead = (miss_cpu - mold_cpu) / miss_units
+        miss_per_unit = miss_cpu / miss_units
+        mold_units = median_units("cargo-mold") or miss_units
+        mold_per_unit = mold_cpu / mold_units
+        cargo_note = ""
+        if cargo_cpu is not None:
+            cargo_units = median_units("cargo") or miss_units
+            cargo_note = f", plain `cargo` {cargo_cpu / cargo_units:.1f} ms/unit"
+        lines += [
+            "",
+            f"CPU per compiled unit (#610): `stow-miss` {miss_per_unit:.1f} ms/unit vs "
+            f"`cargo-mold` {mold_per_unit:.1f} ms/unit{cargo_note} "
+            f"(overhead {overhead:+.1f} ms CPU/unit over `cargo-mold`, {miss_units:.0f} units).",
+        ]
+
     lines += [
         "",
-        f"An all-miss stow build spends {overhead:.1f} ms of CPU per compiled unit over "
-        f"cargo with the same linker ({units:.0f} units).",
+        "### All samples",
+        "",
+        "| round | arm | build | idx | wall s | CPU s | user s | sys s | settle CPU s | compiled | served / cacheable | FUSE |",
+        "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
+    for row in rows:
+        cpu_s = (row["cpu_user_ms"] + row["cpu_system_ms"]) / 1e3
+        lines.append(
+            f"| {row['round']} | {row['arm']} | {row['kind']} | {row['index']} | "
+            f"{row['wall_ms'] / 1e3:.3f} | {cpu_s:.3f} | "
+            f"{row['cpu_user_ms'] / 1e3:.3f} | {row['cpu_system_ms'] / 1e3:.3f} | "
+            f"{row['settle_cpu_ms'] / 1e3:.3f} | {row['compiling_lines']} | "
+            f"{format_served(row['served'], row['cacheable'])} | "
+            f"{format_fuse(row.get('fuse_mounted'))} |"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -402,7 +637,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--stow", required=True, help="path of the stow-cli binary")
     parser.add_argument("--project", required=True, help="checkout of the project to build")
-    parser.add_argument("--project-name", required=True, help="owner/name, for the report")
+    parser.add_argument("--project-name", required=True, help="owner/name or URL, for the report")
     parser.add_argument("--rustc", required=True, help="toolchain every arm builds with")
     parser.add_argument("--touch", required=True, help="source file touched per incremental build")
     parser.add_argument("--rounds", type=int, required=True)

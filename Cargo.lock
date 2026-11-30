@@ -9894,6 +9894,7 @@ name = "stow-resolver"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "cargo",
  "cargo-platform",
  "cargo-util",
@@ -9901,6 +9902,7 @@ dependencies = [
  "cargo-util-terminal",
  "flate2",
  "gix-hash",
+ "glob",
  "http",
  "semver",
  "serde",

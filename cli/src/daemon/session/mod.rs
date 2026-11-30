@@ -340,11 +340,11 @@ impl<O: Origin> Session<O> {
         let in_flight = InFlightUnits::default();
         let resolution_done = ResolutionDone::pending();
         let ctx = BuildContext {
-            // Every session records its locally built crates: a session
-            // with no cache policy still serves remote artifacts, so a
-            // dependent of a locally built crate must be found and kept
-            // off the cache.
-            marks_dir: Some(dir.path().to_owned()),
+            // Every session records its locally built crates in daemon
+            // memory (stow#651): a session with no cache policy still serves
+            // remote artifacts, so a dependent of a locally built crate must
+            // be found and kept off the cache.
+            local_marks: Some(Arc::new(crate::provenance::LocalBuildMarks::default())),
             allowed,
             public_cache_target: build.public_cache_target.clone(),
             public_cache_disabled: build.public_cache_disabled,
@@ -449,6 +449,7 @@ impl<O: Origin> Session<O> {
     pub(crate) async fn end(&self) -> Result<SessionEnd> {
         self.stop_enrichment().await;
         self.reports.drain(CONNECTION_DRAIN_BUDGET).await;
+        self.flush_stats().await;
         let journal_written = self.write_journal();
         self.record_manifests().await;
         self.spawn_post_session_gc();
@@ -465,6 +466,15 @@ impl<O: Origin> Session<O> {
             refusals,
             journal_written,
         })
+    }
+
+    async fn flush_stats(&self) {
+        let Some(config) = self.env_cache.config() else {
+            return;
+        };
+        if let Err(error) = self.handles.flush_stats(&config.cache_dir).await {
+            tracing::warn!(error = %error, "failed to flush buffered local usage statistics");
+        }
     }
 
     async fn ensure_fuse_mounted(&self) {
@@ -520,6 +530,7 @@ impl<O: Origin> Session<O> {
     pub(crate) async fn abort(&self) -> Result<()> {
         self.stop_enrichment().await;
         self.reports.drain(CONNECTION_DRAIN_BUDGET).await;
+        self.flush_stats().await;
         self.record_manifests().await;
         self.spawn_post_session_gc();
         let removed = self.remove_dir().await;
@@ -733,6 +744,10 @@ impl<O: Origin> Handler for Session<O> {
         self.env_cache.config()
     }
 
+    fn cc_cache(self: &Arc<Self>) -> Option<&crate::cc::CcDaemonCache> {
+        Some(self.handles.cc_cache())
+    }
+
     fn output_roots(self: &Arc<Self>) -> Option<&crate::daemon::session::invocation::OutputRoots> {
         Some(&self.build.roots)
     }
@@ -779,7 +794,7 @@ impl<O: Origin> Handler for Session<O> {
                 .target
                 .clone()
                 .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
-            record_local_build_mark(&parsed, &target, self.ctx.marks_dir.as_deref()).await;
+            record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
             return Decision::Compile(Box::new(PostCompile {
                 parsed: Some(parsed),
                 env: invocation_env,
@@ -1113,6 +1128,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: Arc::default(),
+            stats_buffer: None,
         }
     }
 
@@ -1225,7 +1242,7 @@ mod tests {
         );
         let dependent = rustc_args::ParsedRustcArgs::parse(&dependent).expect("parse dependent");
         assert!(
-            crate::must_build_locally(&dependent, HOST_TARGET, Some(session.dir.path())),
+            crate::must_build_locally(&dependent, HOST_TARGET, session.ctx.local_marks.as_deref()),
             "a dependent of a locally built crate must build locally"
         );
         session.end().await.expect("end the session");

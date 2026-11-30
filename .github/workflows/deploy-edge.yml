@@ -493,7 +493,7 @@ jobs:
         run: |
           set -euo pipefail
           npm install -g wrangler@4
-          wrangler versions deploy --name stow-edge --yes "$CANDIDATE_VERSION@100%"
+          wrangler versions deploy --name stow-edge --message "deploy-edge: ${{ github.ref_name }}" --yes "$CANDIDATE_VERSION@100%"
 
       # Cron Triggers and routes belong to the whole Worker, not to a
       # version, and `wrangler versions upload` never applies them. They are

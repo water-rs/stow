@@ -1,0 +1,167 @@
+name: Rollback
+
+# On-demand production rollback (stow#1532): returns the edge Worker and/or
+# the CLI's GitHub Release `latest` to a previous release tag in one dispatch,
+# with no certification, no canary split, and no wait timer.
+#
+# Runs in the `operations` environment, whose deployment policy admits only
+# release tags (`v*`) — the run's commit carries the signed `stow-admin`
+# toolchain artifact, so nothing compiles at rollback time. Inputs are
+# validated before any secret enters scope, and each rollback half sees only
+# the credential it needs (`CLOUDFLARE_API_TOKEN` for the edge Worker,
+# `GITHUB_TOKEN` for GitHub Releases).
+run-name: "Rollback to ${{ inputs.target_tag }} (edge=${{ inputs.rollback_edge }}, cli=${{ inputs.rollback_cli }}, dry_run=${{ inputs.dry_run }}) (by ${{ github.actor }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "Previous release tag to roll back to (vMAJOR.MINOR.PATCH)"
+        required: true
+        type: string
+      bad_tag:
+        description: "Bad release tag to mark as prerelease; empty uses the current GitHub Release latest"
+        required: false
+        default: ""
+        type: string
+      rollback_edge:
+        description: "Roll back the edge Worker to target_tag's Cloudflare version (no canary, no wait timer)"
+        required: false
+        default: true
+        type: boolean
+      rollback_cli:
+        description: "Point GitHub Release latest back to target_tag and mark the bad release as prerelease"
+        required: false
+        default: true
+        type: boolean
+      edge_version_id:
+        description: "Optional Cloudflare Worker version ID override if Cloudflare deployment metadata does not carry target_tag"
+        required: false
+        default: ""
+        type: string
+      reason:
+        description: "Optional incident reason recorded on the Cloudflare rollback deployment"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Resolve targets and print the rollback plan without mutating Cloudflare or GitHub Releases"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  # Update GitHub Releases (`prerelease` / `make_latest`) when `rollback_cli` is enabled.
+  contents: write
+  # Pull the signed `stow-admin` toolchain artifact from ghcr.io/water-rs/stow-toolchain.
+  packages: read
+
+# Rollbacks serialize against one another without waiting behind a paused
+# `deploy-edge` canary run.
+concurrency:
+  group: rollback
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: operations
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: stow-admin from the signed toolchain
+        uses: ./.github/actions/stow-toolchain
+        with:
+          sha: ${{ github.sha }}
+          binaries: stow-admin
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      # No secret is in scope here: validate every input before either
+      # credentialed step runs.
+      - name: Check inputs
+        id: check
+        env:
+          TARGET_TAG: ${{ inputs.target_tag }}
+          BAD_TAG: ${{ inputs.bad_tag }}
+          ROLLBACK_EDGE: ${{ inputs.rollback_edge }}
+          ROLLBACK_CLI: ${{ inputs.rollback_cli }}
+          EDGE_VERSION_ID: ${{ inputs.edge_version_id }}
+        run: |
+          set -euo pipefail
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$TARGET_TAG" =~ $tag_re ]]; then
+            echo "::error::target_tag must be vMAJOR.MINOR.PATCH, got '$TARGET_TAG'" >&2
+            exit 1
+          fi
+          if [ "$ROLLBACK_EDGE" != "true" ] && [ "$ROLLBACK_CLI" != "true" ]; then
+            echo "::error::at least one of rollback_edge or rollback_cli must be true" >&2
+            exit 1
+          fi
+          if [ -n "$BAD_TAG" ]; then
+            if [ "$ROLLBACK_CLI" != "true" ]; then
+              echo "::error::bad_tag requires rollback_cli=true" >&2
+              exit 1
+            fi
+            if [[ ! "$BAD_TAG" =~ $tag_re ]]; then
+              echo "::error::bad_tag must be vMAJOR.MINOR.PATCH, got '$BAD_TAG'" >&2
+              exit 1
+            fi
+            if [ "$BAD_TAG" = "$TARGET_TAG" ]; then
+              echo "::error::bad_tag and target_tag must differ (both are $TARGET_TAG)" >&2
+              exit 1
+            fi
+          fi
+          if [ -n "$EDGE_VERSION_ID" ]; then
+            if [ "$ROLLBACK_EDGE" != "true" ]; then
+              echo "::error::edge_version_id requires rollback_edge=true" >&2
+              exit 1
+            fi
+            if [[ "$EDGE_VERSION_ID" =~ [[:space:]] ]]; then
+              echo "::error::edge_version_id must not contain whitespace" >&2
+              exit 1
+            fi
+          fi
+      - name: Roll back edge Worker
+        if: success() && inputs.rollback_edge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+          EDGE_VERSION_ID: ${{ inputs.edge_version_id }}
+          REASON: ${{ inputs.reason }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          args=(deploy rollback --edge --target-tag "$TARGET_TAG" --script stow-edge)
+          if [ -n "$EDGE_VERSION_ID" ]; then
+            args+=(--edge-version-id "$EDGE_VERSION_ID")
+          fi
+          if [ -n "$REASON" ]; then
+            args+=(--reason "$REASON (by $ACTOR)")
+          else
+            args+=(--reason "by $ACTOR")
+          fi
+          if [ "$DRY_RUN" != "true" ]; then
+            args+=(--yes)
+          fi
+          stow-admin "${args[@]}"
+      - name: Roll back CLI GitHub Release
+        if: success() && inputs.rollback_cli
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+          BAD_TAG: ${{ inputs.bad_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(deploy rollback --cli --target-tag "$TARGET_TAG" --repo "$GITHUB_REPOSITORY")
+          if [ -n "$BAD_TAG" ]; then
+            args+=(--bad-tag "$BAD_TAG")
+          fi
+          if [ "$DRY_RUN" != "true" ]; then
+            args+=(--yes)
+          fi
+          stow-admin "${args[@]}"

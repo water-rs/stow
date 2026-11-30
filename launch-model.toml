@@ -21,6 +21,7 @@ install_days = 289
 [cadence]
 stable_releases = 14
 period_days = 365
+daily_preheat_churn_rate = 0.004
 
 [rates]
 cli_byte_path_fetch = 3.0
@@ -34,6 +35,7 @@ admin_operations_per_day = 28.5714
 index_publishes_per_day = 4.0
 health_probes_per_day = 1440.0
 enterprise_jobs_per_day = 500.0
+scheduler_wakes_per_day = 24.0
 
 [ratios]
 builds_per_miss = 0.5987

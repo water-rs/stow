@@ -1350,6 +1350,8 @@ mod tests {
                 trip_threshold,
                 reset_after,
             ),
+            non_additive_cache: Arc::default(),
+            stats_buffer: None,
         }
     }
 
@@ -1732,9 +1734,11 @@ mod tests {
             .expect("stage cc object");
         crate::cc::write_record(
             &cfg_a,
+            &crate::cc::CcDaemonCache::default(),
             crate::cc::CcRecord::Compiled {
                 cache_key: cache_key.clone(),
                 staged: Some(staged),
+                direct_manifest: None,
             },
         )
         .await;
@@ -1786,9 +1790,11 @@ mod tests {
         .expect("stage");
         crate::cc::write_record(
             cfg,
+            &crate::cc::CcDaemonCache::default(),
             crate::cc::CcRecord::Compiled {
                 cache_key: cache_key.to_owned(),
                 staged: Some(staged),
+                direct_manifest: None,
             },
         )
         .await;

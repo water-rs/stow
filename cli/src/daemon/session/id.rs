@@ -69,10 +69,11 @@ impl<'de> serde::Deserialize<'de> for SessionId {
     }
 }
 
-/// The directory a session keeps its on-disk state in: the provenance
-/// marks of the units it compiled locally. It lives under the run
-/// directory's `sessions` and is removed when the session ends; a start
-/// of the daemon removes the ones a dead process left.
+/// The directory a session keeps its on-disk state in: the owner record
+/// of a plain-cargo session. Provenance marks live in daemon memory
+/// (stow#651). It lives under the run directory's `sessions` and is
+/// removed when the session ends; a start of the daemon removes the ones
+/// a dead process left.
 #[derive(Debug)]
 pub struct SessionDir(PathBuf);
 

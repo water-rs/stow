@@ -110,6 +110,57 @@ impl crate::dependency_resolver::CratesIoCache for CfCache {
     }
 }
 
+/// How long an open periodic-dispatch fault marker stays cached in the
+/// Workers Cache API (24 hours). Cleared immediately on the next successful
+/// dispatch of the same workflow (stow#1500).
+const PERIODIC_ALERT_TTL_SECONDS: u32 = 24 * 60 * 60;
+
+fn periodic_alert_url(kind: &str) -> String {
+    format!("{CACHE_DOMAIN}/periodic-alert/{}", hex::encode(kind))
+}
+
+/// Deduplicates periodic-dispatch alert mails in the Workers Cache API so
+/// a sustained outage mails once per open fault kind even when the
+/// scheduler Durable Object itself is failing (stow#1500). Cache errors
+/// fail open (logged, treated as not open) so alerting is never suppressed.
+impl crate::periodic::FaultTracker for CfCache {
+    async fn is_open(&self, kind: &str) -> bool {
+        match self.get_url_bytes(periodic_alert_url(kind), false).await {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(kind, %error, "read periodic alert state failed");
+                false
+            }
+        }
+    }
+
+    async fn mark_open(&self, kind: &str) {
+        if let Err(error) = put_response(
+            self,
+            periodic_alert_url(kind),
+            b"open",
+            "text/plain",
+            &format!("public, s-maxage={PERIODIC_ALERT_TTL_SECONDS}"),
+        )
+        .await
+        {
+            tracing::warn!(kind, %error, "write periodic alert state failed");
+        }
+    }
+
+    async fn clear(&self, kind: &str) -> bool {
+        match self.delete_url(periodic_alert_url(kind), false).await {
+            Ok(skyzen_cloudflare::CfCacheDeletionOutcome::Success) => true,
+            Ok(skyzen_cloudflare::CfCacheDeletionOutcome::ResponseNotFound) => false,
+            Err(error) => {
+                tracing::warn!(kind, %error, "clear periodic alert state failed");
+                false
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum CacheError {
     Cloudflare(String),

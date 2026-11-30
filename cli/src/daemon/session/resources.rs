@@ -16,10 +16,11 @@ use tokio::sync::OnceCell;
 
 use crate::artifact_cache::SharedVersionLeases;
 use crate::bucket_cache::BucketCacheHandles;
-use crate::config::{StowConfig, TierStaging, default_tier_staging};
+use crate::config::{NonAdditiveCache, StowConfig, TierStaging, default_tier_staging};
 use crate::fuse_cow::FuseMount;
 use crate::index::{HeldSlices, SliceFetches};
 use crate::state_db::StateDb;
+use crate::stats::StatsDelta;
 
 /// The handles of one cache directory.
 #[derive(Debug, Clone)]
@@ -32,6 +33,9 @@ pub struct CacheDirHandles {
     slices: HeldSlices,
     bucket_handles: BucketCacheHandles,
     fuse_mount: Arc<std::sync::Mutex<Option<Arc<FuseMount>>>>,
+    cc_cache: crate::cc::CcDaemonCache,
+    non_additive_cache: NonAdditiveCache,
+    stats_buffer: Arc<std::sync::Mutex<StatsDelta>>,
 }
 
 impl Default for CacheDirHandles {
@@ -45,6 +49,9 @@ impl Default for CacheDirHandles {
             slices: HeldSlices::default(),
             bucket_handles: BucketCacheHandles::default(),
             fuse_mount: Arc::default(),
+            cc_cache: crate::cc::CcDaemonCache::default(),
+            non_additive_cache: Arc::default(),
+            stats_buffer: Arc::default(),
         }
     }
 }
@@ -58,6 +65,18 @@ impl CacheDirHandles {
         config.artifact_cache_staging = Arc::clone(&self.artifact_cache_staging);
         config.version_leases = self.version_leases.clone();
         config.bucket_handles = self.bucket_handles.clone();
+        config.non_additive_cache = Arc::clone(&self.non_additive_cache);
+        config.stats_buffer = Some(Arc::clone(&self.stats_buffer));
+    }
+
+    /// Flush buffered local usage statistics for this cache directory to
+    /// `<cache_dir>/stats.json`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever flushing `stats.json` fails with.
+    pub async fn flush_stats(&self, cache_dir: &Path) -> stow_types::error::Result<()> {
+        crate::stats::flush_stats_buffer(cache_dir, &self.stats_buffer).await
     }
 
     /// Mount the Linux FUSE virtual copy-on-write layer over
@@ -111,6 +130,13 @@ impl CacheDirHandles {
     pub fn slice_fetches(&self) -> SliceFetches {
         SliceFetches::backed_by(self.slices.clone())
     }
+
+    /// Daemon-shared C/C++ compiler fingerprint cache and header-hash memo for
+    /// this cache directory.
+    #[must_use]
+    pub const fn cc_cache(&self) -> &crate::cc::CcDaemonCache {
+        &self.cc_cache
+    }
 }
 
 /// Every cache directory's handles, created on first use. Owned by one
@@ -130,14 +156,25 @@ impl Resources {
             .clone()
     }
 
-    /// Drain pending remote bucket uploads, unmount any active FUSE
-    /// copy-on-write layers, then checkpoint, truncate WALs, and close every
-    /// opened state/tier database.
+    /// Drain pending remote bucket uploads, flush buffered local usage
+    /// statistics, unmount any active FUSE copy-on-write layers, then
+    /// checkpoint, truncate WALs, and close every opened state/tier database.
     pub async fn checkpoint_and_close_all(&mut self) {
-        let handles: Vec<CacheDirHandles> = self.by_cache_dir.drain().map(|(_, h)| h).collect();
-        futures_util::future::join_all(handles.iter().map(|handle| handle.bucket_handles.drain()))
-            .await;
-        futures_util::future::join_all(handles.iter().map(|handle| async {
+        let handles: Vec<(PathBuf, CacheDirHandles)> = self.by_cache_dir.drain().collect();
+        futures_util::future::join_all(
+            handles
+                .iter()
+                .map(|(_, handle)| handle.bucket_handles.drain()),
+        )
+        .await;
+        futures_util::future::join_all(handles.iter().map(|(cache_dir, handle)| async move {
+            if let Err(error) = handle.flush_stats(cache_dir).await {
+                tracing::warn!(
+                    cache_dir = %cache_dir.display(),
+                    error = %error,
+                    "failed to flush buffered local usage statistics on shutdown"
+                );
+            }
             handle.unmount_fuse().await;
             handle.state_db.checkpoint_and_close().await;
         }))

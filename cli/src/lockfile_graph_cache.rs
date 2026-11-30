@@ -149,7 +149,7 @@ pub struct KeyInputs<'a> {
 /// the build and the drain's memo check call.
 pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     let mut hasher = Hasher::new();
-    hasher.update(b"stow-lockfile-graph-cache-v8");
+    hasher.update(b"stow-lockfile-graph-cache-v9");
     hasher.update(project.action.as_bytes());
     hasher.update(&[0]);
     for arg in normalized_args(project.action, project.cargo_args) {
@@ -243,6 +243,28 @@ fn hash_file_if_present(hasher: &mut Hasher, path: &Path) -> stow_types::error::
         Err(error) => Err(error)
             .wrap_err_with(|| format!("read {} for lockfile graph cache key", path.display())),
     }
+}
+
+/// Timestamp (`inserted_at_ms`) of a non-expired cached expanded graph entry
+/// without reading or deserializing its JSON payload (stow#705).
+///
+/// # Errors
+///
+/// Returns an error if the state database cannot be queried.
+pub async fn inserted_at(config: &StowConfig, key: &str) -> stow_types::error::Result<Option<i64>> {
+    let pool = config.state_db_pool().await?;
+    let now_ms: i64 = db_int(now_millis(), "lockfile graph cache current time")?;
+    let ttl_ms: i64 = db_int(duration_millis(CACHE_TTL), "lockfile graph cache TTL")?;
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT inserted_at_ms FROM lockfile_graph_cache \
+         WHERE cache_key = ? AND ? - inserted_at_ms < ?",
+    )
+    .bind(key)
+    .bind(now_ms)
+    .bind(ttl_ms)
+    .fetch_optional(&pool)
+    .await?;
+    Ok(row.map(|(inserted_at_ms,)| inserted_at_ms))
 }
 
 /// Look up a cached expanded graph by fingerprint key. Returns `None` on

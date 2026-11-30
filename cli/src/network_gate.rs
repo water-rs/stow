@@ -69,6 +69,8 @@ fn config(cache_dir: &Path, cache: CacheLayers, tripwire: &Tripwire) -> StowConf
         version_leases: crate::artifact_cache::SharedVersionLeases::default(),
         bucket: None,
         bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+        non_additive_cache: std::sync::Arc::default(),
+        stats_buffer: None,
     }
 }
 

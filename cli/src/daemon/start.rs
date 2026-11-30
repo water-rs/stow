@@ -34,9 +34,11 @@ use super::{RunDir, Settings};
 use crate::file_lock::FileLock;
 
 #[cfg(unix)]
-type Stream = std::os::unix::net::UnixStream;
+pub type SyncStream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
-type Stream = std::fs::File;
+pub type SyncStream = std::fs::File;
+
+type Stream = SyncStream;
 
 /// The first pause between connection attempts to a daemon that holds the
 /// lock but is not listening yet. A daemon binds within milliseconds of
@@ -522,7 +524,7 @@ fn exchange<S: Read + Write>(mut stream: S, exe: &Path) -> Result<Reply> {
 /// A named pipe has no read timeout, so the exchange runs on a thread the
 /// caller stops waiting for.
 #[cfg(windows)]
-fn with_deadline<T: Send + 'static>(
+pub fn with_deadline<T: Send + 'static>(
     bound: Duration,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -591,6 +593,29 @@ fn try_connect(endpoint: &Path, answer: Duration) -> Result<Attempt> {
                 });
             }
         }
+    }
+}
+
+/// Reach the daemon and connect synchronously, starting it when it is down:
+/// a live daemon is one blocking connect, and only a down one pays the start
+/// path. Used by the thin-client wrapper fast path (stow#610).
+///
+/// # Errors
+///
+/// The daemon cannot be started, does not answer, or refuses this stow.
+pub fn connect_sync(exe: &Path, settings: Settings) -> Result<SyncStream> {
+    let run_dir = RunDir::prepare(RunDir::locate()?)?;
+    let endpoint = run_dir.endpoint();
+    if let Attempt::Connected(stream) = try_connect(&endpoint, settings.answer)? {
+        return Ok(stream);
+    }
+    status_of(exe, settings)?;
+    match try_connect(&endpoint, settings.answer)? {
+        Attempt::Connected(stream) => Ok(stream),
+        Attempt::Down => Err(stow_types::stow_error!(
+            "the stow daemon answered a status request but nothing listens at {}",
+            endpoint.display()
+        )),
     }
 }
 

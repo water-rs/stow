@@ -1346,6 +1346,8 @@ mod tests {
             version_leases: crate::artifact_cache::SharedVersionLeases::default(),
             bucket: None,
             bucket_handles: crate::bucket_cache::BucketCacheHandles::default(),
+            non_additive_cache: std::sync::Arc::default(),
+            stats_buffer: None,
         }
     }
 
@@ -1787,6 +1789,7 @@ mod tests {
                 direct_dependencies: Vec::new(),
                 local_manifests: Vec::new(),
                 raw_unit_graph: br#"{"version":1,"units":[],"roots":[]}"#.to_vec(),
+                non_additive_features: Vec::new(),
             },
         )
         .await
@@ -1835,6 +1838,7 @@ mod tests {
                 direct_dependencies: Vec::new(),
                 local_manifests: Vec::new(),
                 raw_unit_graph: br#"{"version":1,"units":[],"roots":[]}"#.to_vec(),
+                non_additive_features: Vec::new(),
             },
         )
         .await
@@ -1952,6 +1956,7 @@ mod tests {
                 direct_dependencies: Vec::new(),
                 local_manifests: Vec::new(),
                 raw_unit_graph: br#"{"version":1,"units":[],"roots":[]}"#.to_vec(),
+                non_additive_features: Vec::new(),
             },
         )
         .await
