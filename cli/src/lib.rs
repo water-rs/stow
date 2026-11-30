@@ -2859,6 +2859,16 @@ enum InflightWaitOutcome {
     Failed,
 }
 
+async fn sleep_optional_deadline(deadline: Option<std::time::Duration>) -> std::time::Duration {
+    match deadline {
+        Some(duration) => {
+            tokio::time::sleep(duration).await;
+            duration
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// Await an in-flight prefetch or concurrent wrapper download, bounded by the
 /// unit's compile-cost deadline (stow#676) and the build's circuit breaker.
 async fn await_inflight_prefetch_bounded(
@@ -2877,7 +2887,7 @@ async fn await_inflight_prefetch_bounded(
                 _ => InflightWaitOutcome::Failed,
             }
         }
-        () = tokio::time::sleep(deadline) => InflightWaitOutcome::Deadline(deadline),
+        fired = sleep_optional_deadline(deadline) => InflightWaitOutcome::Deadline(fired),
         () = env.env_cache.circuit.opened(&env.env_base.config) => InflightWaitOutcome::CircuitOpen,
     }
 }
@@ -2933,7 +2943,7 @@ async fn download_with_compile_cost_deadline(
                 "bundle download task terminated unexpectedly".to_owned(),
             )),
         },
-        () = tokio::time::sleep(deadline) => Err(fetch::FetchError::CompileCostDeadline(deadline)),
+        fired = sleep_optional_deadline(deadline) => Err(fetch::FetchError::CompileCostDeadline(fired)),
         () = env.env_cache.circuit.opened(&env.env_base.config) => {
             Err(fetch::FetchError::CircuitOpen)
         }

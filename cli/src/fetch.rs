@@ -15,22 +15,24 @@ pub const MIN_COMPILE_COST_DOWNLOAD_DEADLINE: Duration = Duration::from_millis(5
 const COMPILE_COST_DEADLINE_NUMERATOR: u64 = 3;
 const COMPILE_COST_DEADLINE_DENOMINATOR: u64 = 2;
 
-/// Compute the per-unit wrapper download wait deadline from an index row's
+/// Compute the soft per-unit wrapper download wait deadline from an index row's
 /// recorded `compile_millis` (stow#676).
 ///
-/// When `compile_millis == 0`, returns `request_timeout` unchanged. Otherwise
-/// scales `compile_millis` by `1.5x`, floored at
-/// `min(MIN_COMPILE_COST_DOWNLOAD_DEADLINE, request_timeout)` and capped at
-/// `request_timeout`.
+/// Returns `None` when `compile_millis == 0` or when the scaled/floored
+/// deadline is at least `request_timeout`, letting the HTTP client's own
+/// `request_timeout` govern so genuine network timeouts still record failures
+/// and feed the circuit breaker instead of being misclassified as a soft
+/// compile-cost yield. Otherwise scales `compile_millis` by `1.5x`, floored at
+/// `MIN_COMPILE_COST_DOWNLOAD_DEADLINE`.
 #[must_use]
-pub fn download_wait_deadline(compile_millis: u64, request_timeout: Duration) -> Duration {
+pub fn download_wait_deadline(compile_millis: u64, request_timeout: Duration) -> Option<Duration> {
     if compile_millis == 0 {
-        return request_timeout;
+        return None;
     }
     let scaled_ms = compile_millis.saturating_mul(COMPILE_COST_DEADLINE_NUMERATOR)
         / COMPILE_COST_DEADLINE_DENOMINATOR;
-    let floor = MIN_COMPILE_COST_DOWNLOAD_DEADLINE.min(request_timeout);
-    Duration::from_millis(scaled_ms).clamp(floor, request_timeout)
+    let deadline = Duration::from_millis(scaled_ms).max(MIN_COMPILE_COST_DOWNLOAD_DEADLINE);
+    (deadline < request_timeout).then_some(deadline)
 }
 
 use oci_spec::image::ImageManifest;
@@ -1556,26 +1558,25 @@ pub mod tests {
     #[test]
     fn download_wait_deadline_scales_with_compile_cost_and_clamps() {
         let timeout = std::time::Duration::from_secs(15);
-        // Unmeasured row (0ms) falls back to request_timeout.
-        assert_eq!(super::download_wait_deadline(0, timeout), timeout);
+        // Unmeasured row (0ms) defers to the HTTP client's request_timeout.
+        assert_eq!(super::download_wait_deadline(0, timeout), None);
         // Tiny leaf crate (50ms) gets floored at MIN_COMPILE_COST_DOWNLOAD_DEADLINE (500ms).
         assert_eq!(
             super::download_wait_deadline(50, timeout),
-            super::MIN_COMPILE_COST_DOWNLOAD_DEADLINE
+            Some(super::MIN_COMPILE_COST_DOWNLOAD_DEADLINE)
         );
         // Medium crate (2000ms) waits 1.5x = 3000ms.
         assert_eq!(
             super::download_wait_deadline(2_000, timeout),
-            std::time::Duration::from_millis(3_000)
+            Some(std::time::Duration::from_millis(3_000))
         );
-        // Heavy crate (20_000ms) is capped by request_timeout (15_000ms).
-        assert_eq!(super::download_wait_deadline(20_000, timeout), timeout);
-        // Very tight request_timeout caps even the floor.
+        // Heavy crate (20_000ms) exceeds request_timeout (15_000ms), so no soft
+        // compile-cost timer races the hard HTTP request_timeout.
+        assert_eq!(super::download_wait_deadline(20_000, timeout), None);
+        // Very tight request_timeout shorter than the floor also defers to
+        // request_timeout so real network timeouts still feed the circuit breaker.
         let tiny_timeout = std::time::Duration::from_millis(120);
-        assert_eq!(
-            super::download_wait_deadline(50, tiny_timeout),
-            tiny_timeout
-        );
+        assert_eq!(super::download_wait_deadline(50, tiny_timeout), None);
     }
 
     /// stow#678 (direction 1): a new bundle omits `native_archive` on the wire
