@@ -175,15 +175,6 @@ jobs:
           path: ${{ runner.temp }}/stow-build-output/failure-candidate.json
           if-no-files-found: warn
           retention-days: 1
-      # The sandboxed phases' network audit log — uploaded even when the build
-      # fails, since the attempts themselves are the evidence.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
-        with:
-          name: build-network-audit
-          path: ${{ runner.temp }}/stow-build-output/network-audit.jsonl
-          if-no-files-found: warn
-          retention-days: 1
       # The host-loaded ELFs this leg produced are what stow#336 gates —
       # print the highest GLIBC_x.y any of them needs so a real run shows
       # the 2.28 baseline held. The publish stage hard-fails on anything

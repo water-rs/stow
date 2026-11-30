@@ -570,17 +570,14 @@ fn artifact_config(plan: &PlannedArtifact) -> ArtifactBlobConfig {
             .map(|output| output.bundle_file.clone())
             .collect(),
         native: plan.native.clone(),
-        native_archive: plan
-            .native_archive
-            .as_ref()
-            .map(|archive| archive.bundle_file.clone()),
+        native_archive: None,
     }
 }
 
-/// The plan's files — outputs, then the native archive — as the pack.
+/// The plan's outputs as the pack.
 async fn build_pack(plan: &PlannedArtifact) -> stow_types::error::Result<Vec<u8>> {
-    let mut named = Vec::new();
-    for output in plan.outputs.iter().chain(plan.native_archive.as_ref()) {
+    let mut named = Vec::with_capacity(plan.outputs.len());
+    for output in &plan.outputs {
         named.push((
             output.bundle_file.file_name.clone(),
             read(&output.path).await?,

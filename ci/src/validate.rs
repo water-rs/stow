@@ -1302,7 +1302,6 @@ pub mod tests {
                 },
             }],
             native: None,
-            native_archive: None,
             node_profile: stow_types::node_profile::NodeProfile::Dev,
         };
         artifact.oci_reference = oci_reference(
