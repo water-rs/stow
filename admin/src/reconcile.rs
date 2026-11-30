@@ -1708,6 +1708,7 @@ mod tests {
                     kind: UnitKind::Linked,
                 },
                 min_glibc: None,
+                compile_millis: 0,
             });
         }
         ArtifactIndex {
