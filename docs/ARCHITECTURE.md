@@ -438,7 +438,7 @@ config is the shared empty `{}` blob (`STOW_BUNDLE_CONFIG_MEDIA_TYPE`) and whose
 layer is the bundle tar a CLI consumes (`stow_types::bundle::assemble_bundle`).
 The bundle needs no signature of its own: it embeds the signed manifest and
 config, the signature materials, and the pack byte-for-byte; the CLI and
-the repack and re-sign tools verify that material from the bundle, and
+the repack tool verify that material from the bundle, and
 nothing else holds a node's signature. Likewise, a build's `records-*` (and
 `built-*`) manifest embeds its Sigstore signature envelope on the
 `dev.stow.records.signatures` annotation over the canonical unsigned records
@@ -802,7 +802,7 @@ certificate therefore cannot sign anything after that certificate expires.
 >
 > **Release-tag identity.** The signing identity is a workflow file at a
 > release tag, never a branch: every reader (the CLI, `stow-admin`, the
-> repack and re-sign sweeps) accepts a certificate whose subject is the
+> repack sweep) accepts a certificate whose subject is the
 > pinned workflow's URL followed by `@refs/tags/v` and a strict
 > `MAJOR.MINOR.PATCH` (`stow_types::trusted_builder::TrustedWorkflow`), and
 > the edge admits an operator mutation only from a run at its own tag. A

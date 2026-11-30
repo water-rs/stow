@@ -223,7 +223,7 @@ where
 /// the pack; the manifest itself, its blobs and its signature are never
 /// pushed on their own, since every reader reads the bundle.
 ///
-/// The artifact build and the repack or re-sign of an already-published
+/// The artifact build and the repack of an already-published
 /// node all end here: the same manifest, signature and bundle, whichever
 /// bytes the files came from. `config_bytes` are the config blob exactly
 /// as signed — a repack passes the published bytes so the config digest,
