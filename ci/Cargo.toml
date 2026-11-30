@@ -28,7 +28,7 @@ stow-shim = { workspace = true, features = ["zstd"] }
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-toml = "1"
+toml.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 async-fs = "2"
 async-process = "2"
@@ -64,7 +64,7 @@ base64 = "0.23"
 # archive members only, never image parsing (`read` covers COFF, ELF,
 # Mach-O, PE, XCOFF and Unix archives; `wasm` would pull wasmparser for a
 # format the check passes through unchecked anyway).
-object = { version = "0.39", default-features = false, features = ["read", "std"] }
+object = { version = "0.41.0", default-features = false, features = ["read", "std"] }
 
 # `fclonefileat`, so a handle-based output copy clones on APFS.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -82,7 +82,7 @@ stow-resolver.workspace = true
 http = "1"
 # Test fixtures write minimal objects through `object::write`; cargo
 # unifies this with the dependency's `read`/`std` for test builds.
-object = { version = "0.39", default-features = false, features = ["write"] }
+object = { version = "0.41.0", default-features = false, features = ["write"] }
 
 [lints]
 workspace = true

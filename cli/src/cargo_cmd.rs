@@ -7230,17 +7230,22 @@ mod tests {
             .expect("first sync");
         assert_eq!(m1.root(), mirror_dir.as_path());
         assert!(mirror_dir.join("extra.txt").exists());
-        let backdate = filetime::FileTime::from_unix_time(1_700_000_000, 0);
-        filetime::set_file_mtime(mirror_dir.join("Cargo.lock"), backdate).expect("backdate lock");
+        let backdate = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::set_times(
+            mirror_dir.join("Cargo.lock"),
+            std::fs::FileTimes::new().set_modified(backdate),
+        )
+        .expect("backdate lock");
 
         std::fs::remove_file(ws.path().join("extra.txt")).expect("remove extra");
         super::sync_persistent_workspace_mirror(&facts, ws.path(), &mirror_dir, lock_v1)
             .await
             .expect("second sync with unchanged lock");
         assert!(!mirror_dir.join("extra.txt").exists());
-        let kept = filetime::FileTime::from_last_modification_time(
-            &std::fs::metadata(mirror_dir.join("Cargo.lock")).expect("lock metadata"),
-        );
+        let kept = std::fs::metadata(mirror_dir.join("Cargo.lock"))
+            .expect("lock metadata")
+            .modified()
+            .expect("lock mtime");
         assert_eq!(kept, backdate, "unchanged Cargo.lock must not bump mtime");
 
         super::sync_persistent_workspace_mirror(&facts, ws.path(), &mirror_dir, "version = 3\n")
