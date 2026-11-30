@@ -6153,8 +6153,11 @@ async fn resolve_local_build_artifact(
     // A build script is compiled from the same source whatever features
     // its crate is built with, so it carries no feature set of its own:
     // the crate's unit in the table is the library's, not the script's.
+    // Local path/workspace units carry an empty registry version and live
+    // outside the registry unit node table, so skip the table lookup rather
+    // than logging a spurious semver parse warning for every workspace crate.
     let features_json = unit_nodes
-        .filter(|_| !parsed.is_build_script())
+        .filter(|_| !parsed.is_build_script() && !version.is_empty())
         .and_then(|table| {
             resolved_local_unit_features_json(
                 table,
