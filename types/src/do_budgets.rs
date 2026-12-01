@@ -435,7 +435,7 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
     },
     DriveBudget {
         // In-flight rows' task ids are minted from `digest_overlay` plus
-        // `node_digest_blocks` (256 fixed modulo buckets, 16 per direct
+        // `node_digest_blocks` (1,024 fixed modulo buckets, 16 per direct
         // bound `IN` statement, no `json_each` 2× penalty). Bounded by
         // the dispatch cap (45 at the gate's settings): at most 45
         // distinct buckets -> ceil(45 / 16) = 3 statements, 45 reads:
@@ -449,68 +449,70 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
     DriveBudget {
         // A listing mints up to `ADMIN_LIST_LIMIT` (500) rows plus at
         // most as many blocked-by ids from `digest_overlay` plus
-        // `node_digest_blocks` (256 fixed modulo buckets, 16 per direct
-        // bound `IN` statement, no `json_each`). At any population a
-        // listing reads at most all 256 buckets in 16 statements:
-        // 2 + 16 statements, 4 + 256 reads.
+        // `node_digest_blocks` (1,024 fixed modulo buckets so each
+        // bucket's `hex(entries)` stays <= ~70 KiB < 128 KiB V8
+        // `NEW_SPACE`, read 16 per direct bound `IN` statement, no
+        // `json_each`). At most 1,000 distinct buckets in ceil(1000 / 16)
+        // = 63 statements: 2 + 63 statements, 4 + 1,000 reads.
         name: "GET /tasks",
-        statements: 18,
-        rows_read: 260,
+        statements: 65,
+        rows_read: 1004,
         rows_written: 4,
         wall_ms: 150,
     },
     DriveBudget {
-        // Failed rows mint at most `ADMIN_LIST_LIMIT` (500) ids across
-        // at most 256 `node_digest_blocks` buckets (16 per statement):
-        // 2 + 16 statements, 4 + 256 reads.
+        // Failed rows name no blocked-by id, minting at most
+        // `ADMIN_LIST_LIMIT` (500) ids across at most 500
+        // `node_digest_blocks` buckets (ceil(500 / 16) = 32 statements):
+        // 2 + 32 statements, 4 + 500 reads.
         name: "GET /tasks?status=failed",
-        statements: 18,
-        rows_read: 260,
+        statements: 34,
+        rows_read: 504,
         rows_written: 4,
         wall_ms: 150,
     },
     DriveBudget {
-        // As the unfiltered listing — capped at 256 `node_digest_blocks`
-        // buckets in 16 statements: 2 + 16 statements, 4 + 256 reads.
+        // As the unfiltered listing — at most 1,000 `node_digest_blocks`
+        // buckets in 63 statements: 2 + 63 statements, 4 + 1,000 reads.
         name: "GET /tasks?status=pending",
-        statements: 18,
-        rows_read: 260,
+        statements: 65,
+        rows_read: 1004,
         rows_written: 4,
         wall_ms: 150,
     },
     DriveBudget {
-        // As the unfiltered listing — capped at 256 `node_digest_blocks`
-        // buckets in 16 statements: 2 + 16 statements, 4 + 256 reads.
+        // As the unfiltered listing — at most 1,000 `node_digest_blocks`
+        // buckets in 63 statements: 2 + 63 statements, 4 + 1,000 reads.
         name: "GET /tasks?status=blocked",
-        statements: 18,
-        rows_read: 260,
+        statements: 65,
+        rows_read: 1004,
         rows_written: 4,
         wall_ms: 200,
     },
     DriveBudget {
-        // As the unfiltered listing — capped at 256 `node_digest_blocks`
-        // buckets in 16 statements: 2 + 16 statements, 4 + 256 reads.
+        // As the unfiltered listing — at most 1,000 `node_digest_blocks`
+        // buckets in 63 statements: 2 + 63 statements, 4 + 1,000 reads.
         name: "GET /tasks?target=…",
-        statements: 18,
-        rows_read: 260,
+        statements: 65,
+        rows_read: 1004,
         rows_written: 4,
         wall_ms: 150,
     },
     DriveBudget {
-        // As the unfiltered listing — capped at 256 `node_digest_blocks`
-        // buckets in 16 statements: 2 + 16 statements, 4 + 256 reads.
+        // As the unfiltered listing — at most 1,000 `node_digest_blocks`
+        // buckets in 63 statements: 2 + 63 statements, 4 + 1,000 reads.
         name: "GET /tasks?crate=…",
-        statements: 18,
-        rows_read: 260,
+        statements: 65,
+        rows_read: 1004,
         rows_written: 4,
         wall_ms: 150,
     },
     DriveBudget {
-        // As the unfiltered listing — capped at 256 `node_digest_blocks`
-        // buckets in 16 statements: 2 + 16 statements, 4 + 256 reads.
+        // As the unfiltered listing — at most 1,000 `node_digest_blocks`
+        // buckets in 63 statements: 2 + 63 statements, 4 + 1,000 reads.
         name: "GET /tasks?older_than=86400",
-        statements: 18,
-        rows_read: 260,
+        statements: 65,
+        rows_read: 1004,
         rows_written: 4,
         wall_ms: 150,
     },
@@ -1025,11 +1027,12 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
     },
     DriveBudget {
         // The 256-entry page walks a 384-slot closure, hitting at most
-        // 256 `node_digest_blocks` buckets in 16 direct bound
-        // statements (no `json_each`): 4 + 16 statements, 6 + 256 reads.
+        // 384 `node_digest_blocks` buckets in ceil(384 / 16) = 24 direct
+        // bound statements (no `json_each`): 4 + 24 statements,
+        // 6 + 384 reads.
         name: "POST /scheduler/demand-feed/deliver (page apply)",
-        statements: 20,
-        rows_read: 262,
+        statements: 28,
+        rows_read: 390,
         rows_written: 6,
         wall_ms: 600,
     },
@@ -1063,7 +1066,7 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
     },
     DriveBudget {
         // Fresh digests of the 1,000 new nodes stay in `digest_overlay`
-        // (0 SQL writes on submit; flushed into <= 256
+        // (0 SQL writes on submit; flushed into <= 1,024
         // `node_digest_blocks` rows at the next snapshot). The merge's
         // 1,064 published-key lookups hit at most 64 `published_buckets`
         // rows in 2 direct bound statements (no `json_each`): 4 + 2

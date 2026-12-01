@@ -580,7 +580,7 @@ impl Generations {
 /// merge flushes once at least this many are held, so the digest
 /// overlay never exceeds this plus one tree's [`TREE_NODES`] — the
 /// whole population's entries (36 bytes each) are never in memory at
-/// once, while batching enough entries per flush to amortize the 256
+/// once, while batching enough entries per flush to amortize the 1,024
 /// packed digest buckets.
 const LEDGER_FLUSH_ENTRIES: usize = 16_384;
 

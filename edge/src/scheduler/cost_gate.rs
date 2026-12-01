@@ -629,9 +629,10 @@ async fn capacity_fixture_fills_enterprise_dispatch_slots() {
     );
 }
 
-/// Modulo-256 `node_digest_blocks` keeps `GET /tasks` flat across
+/// Modulo-1024 `node_digest_blocks` keeps `GET /tasks` flat across
 /// fixture sizes (`grew()` is false from 1k to 8k+ rows, capped at
-/// `<= 256` rows read at every scale).
+/// `<= 1,024` rows read at every scale, and `<= 500` for an unblocked
+/// 500-row listing).
 #[tokio::test]
 async fn get_tasks_is_flat_across_1k_and_8k_fixtures() {
     let settings = SchedulerSettings::default();
@@ -652,8 +653,8 @@ async fn get_tasks_is_flat_across_1k_and_8k_fixtures() {
             .await
             .unwrap_or_else(|error| panic!("{error}"));
         assert!(
-            row.rows_read <= 256,
-            "GET /tasks at {queue_rows} read {} rows (> 256)",
+            row.rows_read <= 1_024,
+            "GET /tasks at {queue_rows} read {} rows (> 1024)",
             row.rows_read
         );
         measured.push(row);

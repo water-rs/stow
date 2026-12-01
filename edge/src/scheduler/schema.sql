@@ -8,9 +8,11 @@
 -- published masks as of that watermark, packed into 64 hash buckets
 -- per slice. `node_digest_blocks` holds the dependency digest of every
 -- node that has queue state as of the snapshot watermark, packed into
--- 256 fixed modulo buckets (`slot & 255`) of sorted 36-byte
--- `(slot: u32 LE, digest: [u8; 32])` records. Fresh merges stay in the
--- graph's in-memory `digest_overlay` (durably backed by `event_log`
+-- 1,024 fixed modulo buckets (`slot & 1023`) of sorted 36-byte
+-- `(slot: u32 LE, digest: [u8; 32])` records (keeping each bucket's
+-- `hex(entries)` string under V8's 128 KiB `kMaxRegularHeapObjectSize`
+-- even at 1M slots so reads stay in `NEW_SPACE`). Fresh merges stay in
+-- the graph's in-memory `digest_overlay` (durably backed by `event_log`
 -- `Submit` rows until the next snapshot flushes them into
 -- `node_digest_blocks`), a reused slot overwrites its entry, a vacant
 -- slot's stale entry is harmless until its reuse, and a replay writes

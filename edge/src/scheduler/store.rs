@@ -2,7 +2,7 @@
 //! append-only `event_log`, chunked `snapshot_chunks`, and one
 //! `store_meta` row carrying the snapshot watermark, plus
 //! `node_digest_blocks` holding the dependency digest of every node that
-//! has queue state as of the snapshot watermark (packed into 256 fixed
+//! has queue state as of the snapshot watermark (packed into 1,024 fixed
 //! modulo buckets) — the tables the in-memory [`super::graph::Graph`]
 //! survives a forced eviction by. Fresh merges keep their digests in
 //! the graph's in-memory `digest_overlay` (backed durably by `event_log`
@@ -564,8 +564,8 @@ pub async fn write_snapshot_parts(
     db: &DurableDb,
     plan: &SnapshotPlan,
     mut row: impl FnMut(ChunkSpan, &mut Option<SpanEncoder>) -> Result<Option<String>, QueueError>,
-    digest_buckets: &[u8],
-    digests: impl FnMut(u8) -> Vec<FreshDigest>,
+    digest_buckets: &[u16],
+    digests: impl FnMut(u16) -> Vec<FreshDigest>,
     published_slices: &[(SliceId, Vec<u8>)],
     published: impl FnMut(SliceId, u8) -> Vec<(IdKey, u8)>,
     meter: &Meter,
@@ -697,11 +697,13 @@ const DIGEST_RECORD_BYTES: usize = 36;
 
 /// `node_digest_blocks` buckets per batched SELECT/UPSERT statement.
 ///
-/// At 1,000,000 state slots across 256 buckets, one bucket holds
-/// `~3,906 × 36 B ≈ 140 KiB` binary (`280 KiB` hex on read), so 16
-/// buckets cap per-statement payload at `~4.5 MiB` hex read / `~2.2 MiB`
-/// binary write, bind at most `32 <= 100` SQLite parameters, and cover
-/// all 256 buckets in at most 16 statements.
+/// At 1,000,000 state slots across 1,024 buckets, one bucket holds
+/// `~977 × 36 B ≈ 35 KiB` binary (`~70 KiB` hex on read — strictly under
+/// V8's 128 KiB `kMaxRegularHeapObjectSize`, so strings stay in
+/// `NEW_SPACE` instead of promoting to `LO_SPACE`). Sixteen buckets cap
+/// per-statement payload at `~1.1 MiB` hex read / `~560 KiB` binary
+/// write, bind at most `32 <= 100` SQLite parameters, and cover all
+/// 1,024 buckets in at most 64 statements.
 const DIGEST_BATCH: usize = 16;
 
 /// Fixed binary record width inside `published_buckets.entries`:
@@ -753,12 +755,26 @@ struct BucketRow {
     entries: String,
 }
 
-fn decode_bucket_id(raw: i64, limit: u32, what: &str) -> Result<u8, QueueError> {
-    let bucket = u8::try_from(raw)
-        .map_err(|_| QueueError::Invariant(format!("{what} bucket {raw} is out of range")))?;
-    if u32::from(bucket) >= limit {
+fn decode_digest_bucket_id(raw: i64) -> Result<u16, QueueError> {
+    let bucket = u16::try_from(raw).map_err(|_| {
+        QueueError::Invariant(format!("node_digest_blocks bucket {raw} is out of range"))
+    })?;
+    if u32::from(bucket) >= super::graph::DIGEST_BUCKETS {
         return Err(QueueError::Invariant(format!(
-            "{what} bucket {bucket} exceeds limit {limit}"
+            "node_digest_blocks bucket {bucket} exceeds limit {}",
+            super::graph::DIGEST_BUCKETS
+        )));
+    }
+    Ok(bucket)
+}
+
+fn decode_published_bucket_id(raw: i64) -> Result<u8, QueueError> {
+    let bucket = u8::try_from(raw).map_err(|_| {
+        QueueError::Invariant(format!("published_buckets bucket {raw} is out of range"))
+    })?;
+    if bucket >= PUBLISHED_BUCKETS {
+        return Err(QueueError::Invariant(format!(
+            "published_buckets bucket {bucket} exceeds limit {PUBLISHED_BUCKETS}"
         )));
     }
     Ok(bucket)
@@ -911,8 +927,8 @@ fn merge_published_block(existing: &[u8], updates: &[(IdKey, u8)]) -> Vec<u8> {
 
 async fn fetch_digest_blocks(
     db: &DurableDb,
-    buckets: &[u8],
-) -> Result<std::collections::HashMap<u8, Vec<u8>>, QueueError> {
+    buckets: &[u16],
+) -> Result<std::collections::HashMap<u16, Vec<u8>>, QueueError> {
     let sql = format!(
         "SELECT bucket, hex(entries) AS entries FROM node_digest_blocks \
          WHERE bucket IN ({})",
@@ -928,11 +944,7 @@ async fn fetch_digest_blocks(
         .map_err(|error| QueueError::Sql(format!("digest block read: {error}")))?;
     let mut blocks = std::collections::HashMap::with_capacity(rows.len());
     for row in rows {
-        let bucket = decode_bucket_id(
-            row.bucket,
-            super::graph::DIGEST_BUCKETS,
-            "node_digest_blocks",
-        )?;
+        let bucket = decode_digest_bucket_id(row.bucket)?;
         let bytes = decode_block_hex(&row.entries, DIGEST_RECORD_BYTES, "node_digest_blocks")?;
         blocks.insert(bucket, bytes);
     }
@@ -941,7 +953,7 @@ async fn fetch_digest_blocks(
 
 /// Read the dependency digest of every state slot in `slots` from
 /// `node_digest_blocks` into `digests`, querying each distinct bucket
-/// (`slot & 255`) at most once in batches of [`DIGEST_BATCH`] buckets.
+/// (`slot & 1023`) at most once in batches of [`DIGEST_BATCH`] buckets.
 ///
 /// # Errors
 /// `QueueError::Invariant` when any slot is absent or a bucket blob is
@@ -951,7 +963,8 @@ pub async fn read_digests_into(
     slots: &[u32],
     digests: &mut Digests,
 ) -> Result<(), QueueError> {
-    let mut by_bucket: std::collections::BTreeMap<u8, Vec<u32>> = std::collections::BTreeMap::new();
+    let mut by_bucket: std::collections::BTreeMap<u16, Vec<u32>> =
+        std::collections::BTreeMap::new();
     for &slot in slots {
         if !digests.holds(slot) {
             by_bucket.entry(digest_bucket(slot)).or_default().push(slot);
@@ -964,7 +977,7 @@ pub async fn read_digests_into(
         bucket_slots.sort_unstable();
         bucket_slots.dedup();
     }
-    let buckets: Vec<u8> = by_bucket.keys().copied().collect();
+    let buckets: Vec<u16> = by_bucket.keys().copied().collect();
     for chunk in buckets.chunks(DIGEST_BATCH) {
         let blocks = fetch_digest_blocks(db, chunk).await?;
         for &bucket in chunk {
@@ -989,22 +1002,22 @@ pub async fn read_digests_into(
 }
 
 /// Merge unflushed digests for `dirty_buckets` into `node_digest_blocks`
-/// in chunks of [`DIGEST_BATCH`] touched buckets (at most 256 rows read
-/// and 256 rows written regardless of how many fresh slots accumulated).
+/// in chunks of [`DIGEST_BATCH`] touched buckets (at most 1,024 rows read
+/// and 1,024 rows written regardless of how many fresh slots accumulated).
 ///
 /// # Errors
 /// `QueueError::Sql`/`QueueError::Invariant` on a failed read or write.
 pub async fn write_digest_changes(
     db: &DurableDb,
-    dirty_buckets: &[u8],
-    mut entries: impl FnMut(u8) -> Vec<FreshDigest>,
+    dirty_buckets: &[u16],
+    mut entries: impl FnMut(u16) -> Vec<FreshDigest>,
 ) -> Result<(), QueueError> {
     if dirty_buckets.is_empty() {
         return Ok(());
     }
     for chunk in dirty_buckets.chunks(DIGEST_BATCH) {
         let existing = fetch_digest_blocks(db, chunk).await?;
-        let mut upserts: Vec<(u8, Vec<u8>)> = Vec::with_capacity(chunk.len());
+        let mut upserts: Vec<(u16, Vec<u8>)> = Vec::with_capacity(chunk.len());
         for &bucket in chunk {
             let updates = entries(bucket);
             if updates.is_empty() {
@@ -1043,7 +1056,7 @@ pub async fn write_digests(db: &DurableDb, fresh: &[FreshDigest]) -> Result<(), 
     if fresh.is_empty() {
         return Ok(());
     }
-    let mut grouped: std::collections::BTreeMap<u8, std::collections::BTreeMap<u32, Digest>> =
+    let mut grouped: std::collections::BTreeMap<u16, std::collections::BTreeMap<u32, Digest>> =
         std::collections::BTreeMap::new();
     for &(slot, digest) in fresh {
         grouped
@@ -1051,7 +1064,7 @@ pub async fn write_digests(db: &DurableDb, fresh: &[FreshDigest]) -> Result<(), 
             .or_default()
             .insert(slot, digest);
     }
-    let dirty_buckets: Vec<u8> = grouped.keys().copied().collect();
+    let dirty_buckets: Vec<u16> = grouped.keys().copied().collect();
     write_digest_changes(db, &dirty_buckets, |bucket| {
         grouped
             .remove(&bucket)
@@ -1080,11 +1093,7 @@ async fn fetch_published_blocks(
         .map_err(|error| QueueError::Sql(format!("published bucket read: {error}")))?;
     let mut blocks = std::collections::HashMap::with_capacity(rows.len());
     for row in rows {
-        let bucket = decode_bucket_id(
-            row.bucket,
-            u32::from(PUBLISHED_BUCKETS),
-            "published_buckets",
-        )?;
+        let bucket = decode_published_bucket_id(row.bucket)?;
         let bytes = decode_block_hex(&row.entries, PUBLISHED_RECORD_BYTES, "published_buckets")?;
         blocks.insert(bucket, bytes);
     }
@@ -1150,11 +1159,7 @@ pub async fn read_published(db: &DurableDb, needs: &PublishedNeeds) -> Result<Fe
                 .map_err(|error| QueueError::Sql(format!("published members: {error}")))?;
             let done = rows.len() < PUBLISHED_BATCH;
             for row in rows {
-                let bucket = decode_bucket_id(
-                    row.bucket,
-                    u32::from(PUBLISHED_BUCKETS),
-                    "published_buckets",
-                )?;
+                let bucket = decode_published_bucket_id(row.bucket)?;
                 after = i64::from(bucket);
                 let bytes =
                     decode_block_hex(&row.entries, PUBLISHED_RECORD_BYTES, "published_buckets")?;
@@ -1913,7 +1918,7 @@ mod tests {
             .expect("rewrite");
         let read = read_digests(&db, &[7]).await.expect("reread");
         assert_eq!(read.digest_for_test(7), Some(digest(9)));
-        // A batch spanning all 256 buckets with many slots per bucket still lands every slot.
+        // A batch spanning all 1,024 buckets with many slots per bucket still lands every slot.
         let many: Vec<FreshDigest> = (0..8_197u32).map(|slot| (100 + slot, digest(4))).collect();
         write_digests(&db, &many).await.expect("many");
         let slots: Vec<u32> = many.iter().map(|&(slot, _)| slot).collect();
@@ -3327,7 +3332,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_flushes_thousands_of_fresh_digests_into_at_most_256_blocks() {
+    async fn snapshot_flushes_thousands_of_fresh_digests_into_at_most_1024_blocks() {
         let (db, log) = test_db::counting_memory_db().await.expect("db");
         let cell = GraphCell::default();
         let mut graph = Graph::default();
@@ -3358,7 +3363,7 @@ mod tests {
         assert!(
             digest_written > 0
                 && digest_written <= u64::from(crate::scheduler::graph::DIGEST_BUCKETS),
-            "3,000 fresh slots must flush into <= 256 digest blocks, got {digest_written}"
+            "3,000 fresh slots must flush into <= 1,024 digest blocks, got {digest_written}"
         );
         let stored_rows: i64 = db
             .query("SELECT COUNT(*) FROM node_digest_blocks")

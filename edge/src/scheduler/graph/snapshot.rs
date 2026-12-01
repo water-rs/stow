@@ -973,16 +973,16 @@ impl Graph {
     }
 
     /// Distinct `node_digest_blocks` buckets carrying unflushed entries
-    /// since the last snapshot, ascending (`0..=255`).
+    /// since the last snapshot, ascending (`0..1024`).
     #[must_use]
-    pub fn digest_dirty_buckets(&self) -> Vec<u8> {
+    pub fn digest_dirty_buckets(&self) -> Vec<u16> {
         self.digest_overlay.dirty_buckets()
     }
 
     /// Unflushed `(slot, digest)` entries in `bucket`, sorted ascending
     /// by `slot`.
     #[must_use]
-    pub fn digest_bucket_entries(&self, bucket: u8) -> Vec<super::FreshDigest> {
+    pub fn digest_bucket_entries(&self, bucket: u16) -> Vec<super::FreshDigest> {
         self.digest_overlay.bucket_entries(bucket)
     }
 
