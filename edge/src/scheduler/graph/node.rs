@@ -3,8 +3,8 @@
 //! the fields only an unpublished node needs ride a 24-byte [`State`]
 //! slab entry that is freed when the node publishes, and the rare ones
 //! (a bound run, a backoff, an error, a retry count) ride [`Extra`]
-//! side-table entries. The dependency digest a task id spells is not in
-//! memory at all: it lives in the `node_digests` rows, by state slot.
+//! side-table entries. The dependency digest a task id spells lives in
+//! `node_digest_blocks` (plus the unflushed `digest_overlay`), by state slot.
 
 use serde::{Deserialize, Serialize};
 use stow_types::api::SubmissionSource;

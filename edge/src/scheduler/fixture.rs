@@ -577,10 +577,12 @@ impl Generations {
 }
 
 /// Digest rows the build holds before it flushes them to the store: a
-/// merge flushes once at least this many are held, so the ledger never
-/// exceeds this plus one tree's [`TREE_NODES`] — the whole population's
-/// rows (36 bytes each) are never in memory at once.
-const LEDGER_FLUSH_ENTRIES: usize = 4_096;
+/// merge flushes once at least this many are held, so the digest
+/// overlay never exceeds this plus one tree's [`TREE_NODES`] — the
+/// whole population's entries (36 bytes each) are never in memory at
+/// once, while batching enough entries per flush to amortize the 256
+/// packed digest buckets.
+const LEDGER_FLUSH_ENTRIES: usize = 16_384;
 
 /// Where the build's rows go and where its published reads come from:
 /// the store tables a live scheduler keeps, the seed never holding
@@ -593,13 +595,13 @@ pub trait SeedStore {
     /// `QueueError::Sql` when the write fails.
     async fn write_digests(&mut self, fresh: &[FreshDigest]) -> Result<(), QueueError>;
 
-    /// Read the `published` rows `needs` names.
+    /// Read the `published_buckets` entries `needs` names.
     ///
     /// # Errors
     /// `QueueError::Sql` when the read fails.
     async fn read_published(&mut self, needs: &PublishedNeeds) -> Result<Fetched, QueueError>;
 
-    /// Write published `rows` to the `published` table, in the shape a
+    /// Write published `rows` to `published_buckets`, in the shape a
     /// snapshot's storage turn writes them.
     ///
     /// # Errors
@@ -607,7 +609,8 @@ pub trait SeedStore {
     async fn write_published(&mut self, rows: &[PublishedRow]) -> Result<(), QueueError>;
 }
 
-/// The store the seed writes the `node_digests` and `published` rows to.
+/// The store the seed writes the `node_digest_blocks` and
+/// `published_buckets` rows to.
 pub struct Stored<'a>(pub &'a DurableDb);
 
 impl SeedStore for Stored<'_> {
@@ -678,23 +681,27 @@ impl SeedStore for InMemory {
     }
 }
 
-/// The digests of the merges since the last flush, in merge order.
+/// The store sink used during fixture seeding to flush overlays without
+/// retaining the full population's digests or published masks in memory.
 struct Ledger<S> {
     sink: S,
-    held: Vec<FreshDigest>,
 }
 
 impl<S: SeedStore> Ledger<S> {
-    /// Write what is held and empty the ledger.
-    async fn flush(&mut self) -> Result<(), QueueError> {
-        self.sink.write_digests(&self.held).await?;
-        self.held.clear();
+    /// Write the graph's unflushed digest overlay to `node_digest_blocks`
+    /// and clear it.
+    async fn flush_digests(&mut self, graph: &mut Graph) -> Result<(), QueueError> {
+        let rows = graph.digest_overlay_entries();
+        if !rows.is_empty() {
+            self.sink.write_digests(&rows).await?;
+            graph.digests_flushed();
+        }
         Ok(())
     }
 
-    /// Write the graph's published changes to the table and forget
-    /// them — the seed's stand-in for a snapshot's storage turn, run
-    /// after each batch of reports so the graph never holds the
+    /// Write the graph's published changes to `published_buckets` and
+    /// forget them — the seed's stand-in for a snapshot's storage turn,
+    /// run after each batch of reports so the graph never holds the
     /// population's masks.
     async fn flush_published(&mut self, graph: &mut Graph) -> Result<(), QueueError> {
         self.sink
@@ -717,11 +724,9 @@ async fn merge<S: SeedStore>(
     let mut needs = PublishedNeeds::default();
     graph.merge_needs(&validated, &mut needs);
     let mut base = ledger.sink.read_published(&needs).await?;
-    ledger
-        .held
-        .extend(graph.merge_validated(&validated, at, &mut base)?.digests);
-    if ledger.held.len() >= LEDGER_FLUSH_ENTRIES {
-        ledger.flush().await?;
+    graph.merge_validated(&validated, at, &mut base)?;
+    if graph.digest_overlay_len() >= LEDGER_FLUSH_ENTRIES {
+        ledger.flush_digests(graph).await?;
     }
     Ok(())
 }
@@ -917,10 +922,10 @@ async fn build_pending<S: SeedStore>(
 /// tail, which [`tail`] appends after the snapshot is written.
 ///
 /// Every `(state slot, digest)` the merges allocate goes to `sink` in
-/// merge order as the build proceeds — the `node_digests` rows the store
-/// holds for this graph, a reused slot's later entry overwriting its
-/// earlier — never more than [`LEDGER_FLUSH_ENTRIES`] plus one tree at
-/// a time.
+/// packed batches as the build proceeds — the `node_digest_blocks`
+/// entries the store holds for this graph, a reused slot's later entry
+/// overwriting its earlier — never more than [`LEDGER_FLUSH_ENTRIES`]
+/// plus one tree at a time.
 ///
 /// # Errors
 /// `QueueError::Invariant` when a fixture tree fails to merge,
@@ -932,10 +937,7 @@ pub async fn build<S: SeedStore>(
     sink: S,
 ) -> Result<Graph, QueueError> {
     let mut graph = Graph::default();
-    let mut ledger = Ledger {
-        sink,
-        held: Vec::new(),
-    };
+    let mut ledger = Ledger { sink };
     let mut generations = Generations(0);
     build_completed(&mut graph, shape, now, &mut generations, &mut ledger).await?;
     #[cfg(target_arch = "wasm32")]
@@ -961,7 +963,7 @@ pub async fn build<S: SeedStore>(
         &mut ledger,
     )
     .await?;
-    ledger.flush().await?;
+    ledger.flush_digests(&mut graph).await?;
     #[cfg(target_arch = "wasm32")]
     trace_population(&graph, "pending population built");
     seed_requests(&mut graph, shape);
@@ -1198,8 +1200,8 @@ pub async fn wipe(db: &DurableDb) -> Result<(), QueueError> {
         "event_log",
         "snapshot_chunks",
         "store_meta",
-        "node_digests",
-        "published",
+        "node_digest_blocks",
+        "published_buckets",
         "backlog",
         "memory_line",
     ] {

@@ -1,12 +1,13 @@
 //! The published unit-shape masks, which live in storage and never in
 //! the graph's memory beyond the changes since the last snapshot.
 //!
-//! The `published` table (`store.rs`) maps `(slice, key)` to the mask of
-//! unit shapes the index serves for that task id, ordered by slice then
-//! key. It advances only inside a snapshot's storage turn, so it always
-//! equals the state at the snapshot watermark. The graph keeps the
-//! changes since then in an [`Overlay`] and rebuilds them by replaying
-//! the log tail; a read consults the overlay before the table.
+//! The `published_buckets` table (`store.rs`) maps `(slice, bucket)`
+//! (64 hash buckets per slice, `bucket = key[0] & 63`) to a sorted BLOB
+//! of 17-byte `(key: [u8; 16], mask: u8)` records. It advances only
+//! inside a snapshot's storage turn, so it always equals the state at
+//! the snapshot watermark. The graph keeps the changes since then in an
+//! [`Overlay`] and rebuilds them by replaying the log tail; a read
+//! consults the overlay before the table.
 //!
 //! The graph never awaits. A caller asks it what a coming operation will
 //! read ([`PublishedNeeds`]), reads exactly that from the table, and
@@ -21,9 +22,20 @@ use super::digests::DigestSource;
 use super::{IdKey, SliceId};
 use crate::errors::QueueError;
 
-/// One row of the `published` table: the slice, the task id's key and
-/// the mask of unit shapes it serves.
+/// One logical entry of `published_buckets`: the slice, the task id's
+/// key and the mask of unit shapes it serves.
 pub type PublishedRow = (SliceId, IdKey, u8);
+
+/// Fixed number of `published_buckets` rows per slice (`key[0] & 63`):
+/// caps every point-lookup batch and every full-slice listing at 64
+/// rows per slice regardless of slice size.
+pub const PUBLISHED_BUCKETS: u8 = 64;
+
+/// The `published_buckets` bucket holding `key` (`0..64`).
+#[must_use]
+pub const fn published_bucket(key: &IdKey) -> u8 {
+    key[0] & (PUBLISHED_BUCKETS - 1)
+}
 
 /// The `slice` column of a slice: its persisted target and rustc ids,
 /// target first.
@@ -39,6 +51,8 @@ pub fn slice_column(slice: SliceId) -> i64 {
 #[derive(Debug, Default)]
 pub(super) struct Overlay {
     changes: BTreeMap<IdKey, (SliceId, u8)>,
+    /// Per-slice 64-bit bitmask of buckets touched since the last snapshot.
+    slice_buckets: BTreeMap<SliceId, u64>,
 }
 
 impl Overlay {
@@ -49,6 +63,43 @@ impl Overlay {
 
     pub(super) fn set(&mut self, slice: SliceId, key: IdKey, mask: u8) {
         self.changes.insert(key, (slice, mask));
+        *self.slice_buckets.entry(slice).or_default() |= 1u64 << published_bucket(&key);
+    }
+
+    /// Every slice with unflushed changes and its ascending list of
+    /// touched buckets (`0..64`).
+    pub(super) fn dirty_slices(&self) -> Vec<(SliceId, Vec<u8>)> {
+        self.slice_buckets
+            .iter()
+            .map(|(&slice, &bits)| {
+                let buckets = (0..PUBLISHED_BUCKETS)
+                    .filter(|&bucket| (bits >> bucket) & 1 != 0)
+                    .collect();
+                (slice, buckets)
+            })
+            .collect()
+    }
+
+    /// Unflushed `(key, mask)` entries of `slice` in `bucket`, sorted
+    /// strictly ascending by `key`.
+    ///
+    /// Because `bucket = key[0] & 63`, all keys in `bucket` live in the
+    /// four ascending `key[0]` prefix ranges `bucket`, `bucket | 64`,
+    /// `bucket | 128`, `bucket | 192`.
+    pub(super) fn bucket_entries(&self, slice: SliceId, bucket: u8) -> Vec<(IdKey, u8)> {
+        let mut out = Vec::new();
+        for prefix in [bucket, bucket | 0x40, bucket | 0x80, bucket | 0xc0] {
+            let mut lo = [0u8; 16];
+            lo[0] = prefix;
+            let mut hi = [0xffu8; 16];
+            hi[0] = prefix;
+            for (&key, &(held, mask)) in self.changes.range(lo..=hi) {
+                if held == slice {
+                    out.push((key, mask));
+                }
+            }
+        }
+        out
     }
 
     /// The changed keys of `slice` and their masks.
@@ -59,8 +110,8 @@ impl Overlay {
             .map(|(key, &(_, mask))| (key, mask))
     }
 
-    /// Up to `limit` changed rows after `after`, in key order — the
-    /// snapshot writes them page by page without copying the overlay.
+    /// Up to `limit` changed rows after `after`, in key order — used by
+    /// fixture seeding flushes and tests.
     pub(super) fn page(&self, after: Option<&IdKey>, limit: usize) -> Vec<PublishedRow> {
         let start = after.map_or(Bound::Unbounded, Bound::Excluded);
         self.changes
@@ -72,6 +123,7 @@ impl Overlay {
 
     pub(super) fn clear(&mut self) {
         self.changes = BTreeMap::new();
+        self.slice_buckets = BTreeMap::new();
     }
 
     pub(super) fn len(&self) -> usize {
@@ -89,6 +141,7 @@ impl Overlay {
     /// The entries' own size, excluding the tree's node overhead.
     pub(super) fn heap_bytes(&self) -> usize {
         self.changes.len() * size_of::<(IdKey, (SliceId, u8))>()
+            + self.slice_buckets.len() * size_of::<(SliceId, u64)>()
     }
 }
 

@@ -53,13 +53,15 @@ mod sparse;
 mod vacant;
 
 use arena::Arena;
-pub use digests::{Digest, DigestSource, Digests, FreshDigest, Reads, Wanted};
+pub use digests::{
+    DIGEST_BUCKETS, Digest, DigestSource, Digests, FreshDigest, Reads, Wanted, digest_bucket,
+};
 use edges::Edges;
 use index::{Interner, IxTable, Priorities, hash_of};
 /// One bound in-flight claim absent from the active CI run listing (stow#1071).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingBoundClaim {
-    /// Task id minted from `node_digests`.
+    /// Task id minted from `digest_overlay` / `node_digest_blocks`.
     pub task_id: String,
     /// Stable rustc version the node builds for.
     pub rustc_version: String,
@@ -73,7 +75,8 @@ pub use node::RunCompletion;
 use node::{Extra, FIRST_ATTEMPT, Flags, Lane, NO_STATE, Node, State, Status};
 pub(super) use occupancy::{ResidentCounts, Room};
 pub use published::{
-    Fetched, PublishedNeeds, PublishedRow, PublishedSource, ReadSource, slice_column,
+    Fetched, PUBLISHED_BUCKETS, PublishedNeeds, PublishedRow, PublishedSource, ReadSource,
+    published_bucket, slice_column,
 };
 use sparse::SparseDemand;
 use vacant::VacantSlots;
@@ -538,9 +541,14 @@ pub struct Graph {
     /// Forward edges and the reverse index.
     edges: Edges,
     /// The published unit-shape masks changed since the last snapshot;
-    /// the `published` table holds the rest as of the snapshot's
+    /// `published_buckets` holds the rest as of the snapshot's
     /// watermark. A read consults this before the table.
     published: published::Overlay,
+    /// Fresh state-slot dependency digests created since the last
+    /// snapshot; `node_digest_blocks` holds the rest as of the
+    /// snapshot's watermark. Durably backed by `event_log` `Submit`
+    /// rows until the next snapshot flushes them.
+    digest_overlay: digests::DigestOverlay,
     /// How many task ids hold a non-zero published mask. Carried in the
     /// snapshot's head and adjusted at each transition to or from zero,
     /// so the occupancy reports never read the table.
@@ -735,7 +743,7 @@ pub struct Graph {
     /// here, filled by every merge; production reads the rows.
     #[cfg(test)]
     test_digests: HashMap<u32, Digest>,
-    /// The `published` table of a unit test that drives a graph without
+    /// The `published_buckets` shadow of a unit test that drives a graph without
     /// a store: the rows a snapshot would have written.
     #[cfg(test)]
     test_published: HashMap<IdKey, (SliceId, u8)>,
@@ -839,11 +847,6 @@ pub struct MergeReport {
     /// Task ids of the nodes the published mask does not cover — the
     /// miss set the submit's caller logs (stow#886).
     pub unpublished: Vec<String>,
-    /// The dependency digests of the fresh nodes that took a state
-    /// slot, by slot, in insertion order: the rows the submit's caller
-    /// writes in the turn that appended the submission. A node born
-    /// published takes no slot and has none.
-    pub digests: Vec<FreshDigest>,
 }
 
 /// What one run-finished event resolved to.
@@ -965,7 +968,7 @@ impl Graph {
     /// Place a state in the lowest vacant slot, or past the slab's end
     /// when none is. The choice depends on the set of vacant slots
     /// alone, so a graph rebuilt from a snapshot and the log tail
-    /// allocates the slots the live one did — the `node_digests` rows
+    /// allocates the slots the live one did — `node_digest_blocks` entries
     /// are keyed by them.
     fn alloc_state(&mut self, state: State) -> u32 {
         if let Some(slot) = self.free_states.take_lowest() {
@@ -1557,6 +1560,7 @@ impl Graph {
         self.free_states.release(slot);
         self.demand.set(slot, 0);
         self.extras.remove(&slot);
+        self.digest_overlay.remove(slot);
         if self.node(ix).refs == 0 {
             self.release(ix);
         }
@@ -1885,9 +1889,10 @@ impl Graph {
             let ix = self.insert_new(sub, *keys, lane, priority, now, base)?;
             let slot = self.node(ix).state;
             if slot != NO_STATE {
-                report
-                    .digests
-                    .push((slot, digest_bytes(&sub.dependency_identity)));
+                let digest = digest_bytes(&sub.dependency_identity);
+                self.digest_overlay.insert(slot, digest);
+                #[cfg(test)]
+                self.test_digests.insert(slot, digest);
             }
             node_ixs.push(ix);
             is_fresh.push(true);
@@ -1926,8 +1931,6 @@ impl Graph {
             }
         }
         self.maybe_compact();
-        #[cfg(test)]
-        self.test_digests.extend(report.digests.iter().copied());
         Ok(report)
     }
 
@@ -3201,7 +3204,7 @@ impl Graph {
     /// the CI interface's active (`queued` + `in_progress`) listing (stow#1071).
     ///
     /// Returns node indices only — callers mint their `task_id`s from
-    /// `node_digests` only when this set is non-empty, keeping the steady-state
+    /// `node_digest_blocks` only when this set is non-empty, keeping the steady-state
     /// cost at zero SQLite reads and zero extra GitHub calls.
     #[must_use]
     pub fn bound_in_flight_missing_from(&self, runs: &[CiRunListing]) -> Vec<u32> {
@@ -4660,6 +4663,7 @@ impl Graph {
             + self.demand.heap_bytes()
             + self.edges.heap_bytes()
             + self.published.heap_bytes()
+            + self.digest_overlay.heap_bytes()
             + (self.ready.len() + self.ready_macos.len())
                 * (size_of::<i64>() + size_of::<BTreeSet<(i64, u32)>>())
             + (self.ready_sets().map(BTreeSet::len).sum::<usize>()
@@ -6077,7 +6081,7 @@ impl PublishedSource for Shadow<'_> {
     }
 }
 
-/// The `published` table of a unit test that drives a graph with no
+/// The `published_buckets` shadow of a unit test that drives a graph with no
 /// store.
 #[cfg(test)]
 struct TestTable<'a>(&'a HashMap<IdKey, (SliceId, u8)>);
@@ -6118,7 +6122,7 @@ impl Graph {
         self.test_published = other.test_table_after_snapshot();
     }
 
-    /// The `published` table as a snapshot of this graph would leave it.
+    /// The `published_buckets` contents as a snapshot of this graph would leave it.
     pub(crate) fn test_table_after_snapshot(&self) -> HashMap<IdKey, (SliceId, u8)> {
         let mut table = self.test_published.clone();
         for (slice, key, mask) in self.published.rows() {

@@ -7,7 +7,7 @@
 //! (append-only, only the tail range changes), the unbounded side
 //! tables by key-hash bucket, and the small global state in one
 //! unconditional `meta` row. The published masks are not chunks: the
-//! `published` table holds them and the snapshot's storage turn
+//! `published_buckets` holds them and the snapshot's storage turn
 //! upserts the changes since the last one (`store.rs`); only their count
 //! rides the head. A row closes at
 //! `CHUNK_TEXT_BYTES` (512 KiB) of text, so a range whose items spill
@@ -31,7 +31,7 @@
 //! the meta row, interned strings, requests, feed pages and batches
 //! are JSON. What the loader can recompute is not written: edge spans,
 //! retention counts, unmet counts and every lookup table. A state's
-//! slab slot is written, though: the `node_digests` rows are keyed by
+//! slab slot is written, though: `node_digest_blocks` entries are keyed by
 //! it, and the lowest-vacant-slot allocation replays only from the slab
 //! the live graph had.
 
@@ -363,7 +363,7 @@ struct SnapshotHead {
     /// (stow#860) — the health check's last-delivery age reads it.
     last_run_update_ms: Option<i64>,
     /// How many task ids hold a non-zero published mask, in the
-    /// `published` table the snapshot's storage turn leaves.
+    /// `published_buckets` table the snapshot's storage turn leaves.
     published_ids: u64,
     lens: SectionLens,
 }
@@ -503,7 +503,7 @@ fn write_node(
     buf.push(node.status as u8);
     buf.push(node.flags.0);
     if let Some((state, priority)) = state {
-        // The slot is part of the record: the `node_digests` rows are
+        // The slot is part of the record: `node_digest_blocks` entries are
         // keyed by it, so a wake must give every state the slot it
         // held.
         buf.extend_from_slice(&node.state.to_le_bytes());
@@ -925,8 +925,9 @@ impl Graph {
         }
     }
 
-    /// The store holds every dirty range and, in its `published` table,
-    /// every published change: clear the marks, lift the intern
+    /// The store holds every dirty range, `node_digest_blocks` holds
+    /// every fresh digest, and `published_buckets` holds every
+    /// published change: clear the marks, lift the intern
     /// watermark to the interner's end, update the persisted sub-row
     /// counts, and drop the changes.
     pub(crate) fn snapshot_written(&mut self, written: &[(ChunkSpan, i64)], all: bool) {
@@ -949,16 +950,82 @@ impl Graph {
         self.dirty = Dirty::default();
         self.intern_committed = self.intern.len();
         self.published_flushed();
+        self.digests_flushed();
+    }
+
+    /// Resolve every slot present in the unflushed `digest_overlay`,
+    /// returning those digests plus the remaining slots that must be
+    /// read from `node_digest_blocks`.
+    #[must_use]
+    pub fn split_digests(&self, slots: &[u32]) -> (super::Digests, Vec<u32>) {
+        let mut digests = super::Digests::default();
+        let mut missing = Vec::new();
+        for &slot in slots {
+            if let Some(digest) = self.digest_overlay.get(slot) {
+                digests.insert(slot, digest);
+            } else {
+                missing.push(slot);
+            }
+        }
+        (digests, missing)
+    }
+
+    /// Distinct `node_digest_blocks` buckets carrying unflushed entries
+    /// since the last snapshot, ascending (`0..=255`).
+    #[must_use]
+    pub fn digest_dirty_buckets(&self) -> Vec<u8> {
+        self.digest_overlay.dirty_buckets()
+    }
+
+    /// Unflushed `(slot, digest)` entries in `bucket`, sorted ascending
+    /// by `slot`.
+    #[must_use]
+    pub fn digest_bucket_entries(&self, bucket: u8) -> Vec<super::FreshDigest> {
+        self.digest_overlay.bucket_entries(bucket)
+    }
+
+    /// Number of unflushed entries held in `digest_overlay`.
+    #[must_use]
+    pub fn digest_overlay_len(&self) -> usize {
+        self.digest_overlay.len()
+    }
+
+    /// Every unflushed `(slot, digest)` entry, for fixture seeding.
+    #[must_use]
+    pub fn digest_overlay_entries(&self) -> Vec<super::FreshDigest> {
+        self.digest_overlay.all_entries()
+    }
+
+    /// `node_digest_blocks` holds every fresh digest: clear the overlay.
+    pub fn digests_flushed(&mut self) {
+        self.digest_overlay.clear();
+    }
+
+    /// Every slice carrying unflushed published changes and its
+    /// ascending list of touched `published_buckets` (`0..64`).
+    #[must_use]
+    pub fn published_dirty_slices(&self) -> Vec<(super::SliceId, Vec<u8>)> {
+        self.published.dirty_slices()
+    }
+
+    /// Unflushed `(key, mask)` entries of `slice` in `bucket`, sorted
+    /// strictly ascending by `key`.
+    #[must_use]
+    pub fn published_bucket_entries(
+        &self,
+        slice: super::SliceId,
+        bucket: u8,
+    ) -> Vec<(super::IdKey, u8)> {
+        self.published.bucket_entries(slice, bucket)
     }
 
     /// Up to `limit` of the published changes since the last snapshot
-    /// after `after`, in key order, for the storage turn that upserts
-    /// them into the `published` table.
+    /// after `after`, in key order, for fixture seeding flushes.
     pub fn published_page(&self, after: Option<&super::IdKey>, limit: usize) -> Vec<PublishedRow> {
         self.published.page(after, limit)
     }
 
-    /// The `published` table holds every change: forget them.
+    /// `published_buckets` holds every change: forget them.
     pub fn published_flushed(&mut self) {
         #[cfg(test)]
         {
@@ -1424,6 +1491,9 @@ mod store_tests {
                 emitted += 1;
                 Ok(Some("new".to_owned()))
             },
+            &[],
+            |_| Vec::new(),
+            &[],
             |_, _| Vec::new(),
             &Graph::default().meter,
             &GraphCell::default(),

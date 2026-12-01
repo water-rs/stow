@@ -180,23 +180,17 @@ async fn merge_trees(
         }
     }
     append(graph, db, actor, parts.into_iter().flatten(), now).await?;
-    let (inserted, unpublished, fresh) = graph.with(|graph| {
-        fit.iter().try_fold(
-            (0u32, Vec::new(), Vec::new()),
-            |(inserted, mut unpublished, mut fresh), &at| {
+    let (inserted, unpublished) = graph.with(|graph| {
+        fit.iter()
+            .try_fold((0u32, Vec::new()), |(inserted, mut unpublished), &at| {
                 graph
                     .merge_validated(&validated[at], now, base)
                     .map(|report| {
                         unpublished.extend(report.unpublished);
-                        fresh.extend(report.digests);
-                        (inserted.saturating_add(report.inserted), unpublished, fresh)
+                        (inserted.saturating_add(report.inserted), unpublished)
                     })
-            },
-        )
+            })
     })?;
-    // The digest rows of the fresh slots land in the turn that appended
-    // the log rows, so they always describe the slab the log ends at.
-    store::write_digests(db, &fresh).await?;
     Ok((inserted, unpublished))
 }
 
@@ -443,11 +437,26 @@ pub(super) trait DigestRead: Sync {
     ) -> Result<Self::Output, QueueError>;
 }
 
+/// Resolve state-slot digests from the graph's unflushed
+/// `digest_overlay` first, reading `node_digest_blocks` only for slots
+/// already committed to a prior snapshot.
+async fn read_digests_for(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    slots: &[u32],
+) -> Result<super::graph::Digests, QueueError> {
+    let (mut digests, missing) = graph.with(|graph| graph.split_digests(slots));
+    if !missing.is_empty() {
+        store::read_digests_into(db, &missing, &mut digests).await?;
+    }
+    Ok(digests)
+}
+
 /// Run `read` over the graph twice: once to learn which state slots it
 /// mints task ids from and which published rows it looks up, then —
-/// after one batched read of exactly those rows — against the rows
-/// themselves. `read` must be a pure read of the graph: it runs twice
-/// and nothing may change between.
+/// after reading any uncached digest blocks and published buckets —
+/// against the rows themselves. `read` must be a pure read of the
+/// graph: it runs twice and nothing may change between.
 ///
 /// # Errors
 /// `QueueError::Sql`/`Invariant` from the row reads, otherwise `read`'s.
@@ -459,7 +468,7 @@ pub(super) async fn with_digests<R: DigestRead>(
     let mut wanted = Wanted::default();
     graph.with(|graph| read.read(graph, &mut wanted))?;
     let mut rows = Reads {
-        digests: store::read_digests(db, &wanted.slots()).await?,
+        digests: read_digests_for(graph, db, &wanted.slots()).await?,
         published: store::read_published(db, wanted.published()).await?,
     };
     graph.with(|graph| read.read(graph, &mut rows))
@@ -1161,7 +1170,8 @@ async fn record_missing_probe_result(
 /// - Steady state (0 missing bound claims): 0 SQLite statements, 0
 ///   rows read/written, 0 GitHub/GHCR calls.
 /// - `k` missing bound claims (`1 <= k <= dispatch_cap`, `m <= k`
-///   settled): 1 `node_digests` SELECT (`2*k` `rowsRead` on workerd)
+///   settled): `ceil(k / 16)` `node_digest_blocks` SELECTs (at most `k`
+///   `rowsRead` on workerd, 0 for slots still in `digest_overlay`)
 ///   plus 1 batched `event_log` append (`m` `rowsRead` + `m`
 ///   `rowsWritten`), `k` direct `GET /repos/{repo}/actions/runs/{id}`
 ///   calls bounded to [`crate::fetch_guard::MAX_OUTBOUND_INFLIGHT`],
@@ -1338,6 +1348,8 @@ pub(super) async fn snapshot(
     // below it, incremental snapshots persist `Status::Free` slots in place.
     graph.with(Graph::maybe_compact);
     let plan = graph.with(|graph| graph.snapshot_plan());
+    let digest_buckets = graph.with(|graph| graph.digest_dirty_buckets());
+    let published_slices = graph.with(|graph| graph.published_dirty_slices());
     let meter = graph.with(|graph| graph.meter.clone());
     let written = store::write_snapshot_parts(
         db,
@@ -1350,7 +1362,10 @@ pub(super) async fn snapshot(
                 encoder.as_mut().expect("encoder").next_row(graph)
             })
         },
-        |after, limit| graph.with(|graph| graph.published_page(after, limit)),
+        &digest_buckets,
+        |bucket| graph.with(|graph| graph.digest_bucket_entries(bucket)),
+        &published_slices,
+        |slice, bucket| graph.with(|graph| graph.published_bucket_entries(slice, bucket)),
         &meter,
         graph.cell(),
         now_ms,
@@ -1446,10 +1461,10 @@ pub(super) async fn claim_pass(
     if pass.is_empty() {
         return Ok(Vec::new());
     }
-    // The pass's task ids are minted from their digest rows, read in
-    // batched statements right after the claim.
+    // The pass's task ids are minted from `digest_overlay` plus any
+    // snapshot-committed `node_digest_blocks` rows.
     let slots = graph.with(|graph| graph.claim_slots(&pass));
-    let mut digests = store::read_digests(db, &slots).await?;
+    let mut digests = read_digests_for(graph, db, &slots).await?;
     let minted = graph.with(|graph| graph.claimed(&pass, &mut digests))?;
     let mut events = Vec::with_capacity(2);
     if !minted.refusals.is_empty() {
@@ -1845,7 +1860,7 @@ mod eviction_tests {
     /// slots it checked.
     async fn verify_rows(db: &DurableDb, cell: LoadedGraph<'_>) -> usize {
         let slots: Vec<u32> = cell.with(|graph| graph.slots_by_key().into_values().collect());
-        let mut digests = store::read_digests(db, &slots).await.expect("rows");
+        let mut digests = read_digests_for(cell, db, &slots).await.expect("rows");
         let checked = cell
             .with(|graph| graph.verify_digest_rows(&mut digests))
             .expect("every live slot's row mints its node's id");
@@ -1917,6 +1932,106 @@ mod eviction_tests {
         verify_rows(&db, second.loaded().expect("woken")).await;
     }
 
+    #[tokio::test]
+    async fn submit_writes_zero_digest_blocks_replays_overlay_and_merges_reads_with_committed_blocks()
+     {
+        let (db, log) = test_db::counting_memory_db().await.expect("counting db");
+        let owner = GraphCell::default();
+        fixture::seed(
+            &db,
+            &owner,
+            SHAPE,
+            &crate::scheduler::queue::SchedulerSettings::default(),
+            HOST_NOW_MS,
+        )
+        .await
+        .expect("seed");
+        let live = owner.loaded().expect("seeded");
+        let committed_slot = live
+            .with(|graph| graph.slots_by_key().values().next().copied())
+            .expect("seeded graph holds committed slots");
+        assert_eq!(live.with(|graph| graph.digest_overlay_len()), 0);
+
+        // Submitting fresh nodes must write ZERO `node_digest_blocks` rows.
+        let base = SHAPE.queue_rows + 5_000;
+        let fresh_tree = fixture::fresh_tree(base, base + 49);
+        log.lock().expect("log").clear();
+        commit_trees(live, &db, &[fresh_tree], None, HOST_NOW_MS)
+            .await
+            .expect("submit fresh");
+        let digest_writes: u64 = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|s| s.sql.contains("node_digest_blocks"))
+            .map(|s| s.rows_written)
+            .sum();
+        assert_eq!(
+            digest_writes, 0,
+            "Submit must not write node_digest_blocks rows"
+        );
+        assert_eq!(live.with(|graph| graph.digest_overlay_len()), 50);
+
+        // Reading only fresh overlay slots issues ZERO SQL queries.
+        let fresh_slots: Vec<u32> = live.with(|graph| {
+            graph
+                .digest_overlay_entries()
+                .into_iter()
+                .map(|(slot, _)| slot)
+                .collect()
+        });
+        log.lock().expect("log").clear();
+        let overlay_digests = read_digests_for(live, &db, &fresh_slots)
+            .await
+            .expect("overlay read");
+        assert!(
+            log.lock().expect("log").is_empty(),
+            "overlay-only digest reads must issue zero SQL statements"
+        );
+        assert!(fresh_slots.iter().all(|&s| overlay_digests.holds(s)));
+
+        // Eviction replays `Submit` from `event_log` and deterministically restores `digest_overlay`.
+        let woken_owner = wake(&db).await;
+        let woken = woken_owner.loaded().expect("woken");
+        assert_eq!(woken.with(|graph| graph.digest_overlay_len()), 50);
+
+        // Mixed read merges `digest_overlay` + `node_digest_blocks`, querying only the committed slot's bucket.
+        let mut mixed_slots = vec![committed_slot];
+        mixed_slots.extend_from_slice(&fresh_slots);
+        log.lock().expect("log").clear();
+        let mut mixed = read_digests_for(woken, &db, &mixed_slots)
+            .await
+            .expect("mixed read");
+        let sql_reads: u64 = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|s| s.sql.contains("FROM node_digest_blocks"))
+            .map(|s| s.rows_read)
+            .sum();
+        assert_eq!(
+            sql_reads, 1,
+            "mixed read must query only the committed slot's bucket"
+        );
+        assert!(mixed_slots.iter().all(|&s| mixed.holds(s)));
+        for &slot in &mixed_slots {
+            assert!(
+                crate::scheduler::graph::DigestSource::digest(&mut mixed, slot).is_ok(),
+                "slot {slot} must resolve"
+            );
+        }
+
+        // Requesting an unpopulated live slot fails fast with `QueueError::Invariant`.
+        let missing = u32::MAX - 3;
+        let err = read_digests_for(woken, &db, &[fresh_slots[0], missing])
+            .await
+            .expect_err("missing slot must refuse");
+        assert!(
+            matches!(&err, QueueError::Invariant(msg) if msg.contains(&missing.to_string())),
+            "unexpected error: {err:?}"
+        );
+    }
+
     /// The ids among `ids` the index reports published, answered the way
     /// a route does: the graph names its needs, the table is read, the
     /// graph answers from the overlay and the rows read.
@@ -1933,9 +2048,10 @@ mod eviction_tests {
             .expect("answers")
     }
 
-    /// Rows of the `published` table holding a live mask.
+    /// Entries stored across `published_buckets` (each live mask is a
+    /// 17-byte `(key, mask)` record).
     async fn table_rows(db: &DurableDb) -> i64 {
-        db.query("SELECT count(*) FROM published WHERE mask <> 0")
+        db.query("SELECT COALESCE(SUM(length(entries)), 0) / 17 FROM published_buckets")
             .fetch_scalar()
             .await
             .expect("count")
@@ -2716,7 +2832,7 @@ mod inline_dispatch_tests {
 
     /// stow#1614: a delta over `SLICE_REPORT_PART_BYTES` supersedes an
     /// incomplete staged full report (persisted across a snapshot),
-    /// reads its retired rows from the `published` table on each part,
+    /// reads its retired rows from `published_buckets` on each part,
     /// survives a mid-delta snapshot without retaining row vectors in
     /// `staged_slices`, and advances the generation with its last part.
     #[tokio::test]

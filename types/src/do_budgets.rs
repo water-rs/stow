@@ -434,87 +434,83 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 100,
     },
     DriveBudget {
-        // stow#1378: the in-flight rows' task ids are minted from their
-        // digest rows in one statement. A digest read bills two rows
-        // read (the `json_each` list row and the `node_digests` row;
-        // the sqlite test backend's meter counts only the table row).
-        // The bound is the in-flight section, at most the dispatch cap
-        // (45 at the gate's settings): 4 + 2×45 reads, 2 + 1 statements.
+        // In-flight rows' task ids are minted from `digest_overlay` plus
+        // `node_digest_blocks` (256 fixed modulo buckets, 16 per direct
+        // bound `IN` statement, no `json_each` 2× penalty). Bounded by
+        // the dispatch cap (45 at the gate's settings): at most 45
+        // distinct buckets -> ceil(45 / 16) = 3 statements, 45 reads:
+        // 2 + 3 statements, 4 + 45 reads.
         name: "GET /admin/status",
-        statements: 3,
-        rows_read: 94,
+        statements: 5,
+        rows_read: 49,
         rows_written: 4,
         wall_ms: 200,
     },
     DriveBudget {
-        // stow#1378: a listing mints the task id of each unnamed row it
-        // returns and, for a blocked row, its failed dependency's, from
-        // digest rows in one statement; each digest read bills two rows
-        // read (the list row and the table row; the sqlite test
-        // backend's meter counts only the table row). The bound is
-        // `ADMIN_LIST_LIMIT` (500) rows plus at most as many blocked-by
-        // ids: 4 + 2×1,000 reads, 2 + 1 statements, at any population.
+        // A listing mints up to `ADMIN_LIST_LIMIT` (500) rows plus at
+        // most as many blocked-by ids from `digest_overlay` plus
+        // `node_digest_blocks` (256 fixed modulo buckets, 16 per direct
+        // bound `IN` statement, no `json_each`). At any population a
+        // listing reads at most all 256 buckets in 16 statements:
+        // 2 + 16 statements, 4 + 256 reads.
         name: "GET /tasks",
-        statements: 3,
-        rows_read: 2004,
+        statements: 18,
+        rows_read: 260,
         rows_written: 4,
         wall_ms: 150,
     },
     DriveBudget {
-        // stow#1378: failed rows name no blocked-by id, so the bound is
-        // `ADMIN_LIST_LIMIT` (500) digest reads of two rows each:
-        // 4 + 2×500, 2 + 1.
+        // Failed rows mint at most `ADMIN_LIST_LIMIT` (500) ids across
+        // at most 256 `node_digest_blocks` buckets (16 per statement):
+        // 2 + 16 statements, 4 + 256 reads.
         name: "GET /tasks?status=failed",
-        statements: 3,
-        rows_read: 1004,
+        statements: 18,
+        rows_read: 260,
         rows_written: 4,
         wall_ms: 150,
     },
     DriveBudget {
-        // stow#1378: as the unfiltered listing — a pending row may be
-        // blocked: 4 + 2×(500 rows + 500 blocked-by ids) reads,
-        // 2 + 1 statements.
+        // As the unfiltered listing — capped at 256 `node_digest_blocks`
+        // buckets in 16 statements: 2 + 16 statements, 4 + 256 reads.
         name: "GET /tasks?status=pending",
-        statements: 3,
-        rows_read: 2004,
+        statements: 18,
+        rows_read: 260,
         rows_written: 4,
         wall_ms: 150,
     },
     DriveBudget {
-        // stow#1378: as the unfiltered listing — every row is blocked
-        // and names its failed dependency: 4 + 2×(500 + 500) reads,
-        // 2 + 1 statements.
+        // As the unfiltered listing — capped at 256 `node_digest_blocks`
+        // buckets in 16 statements: 2 + 16 statements, 4 + 256 reads.
         name: "GET /tasks?status=blocked",
-        statements: 3,
-        rows_read: 2004,
+        statements: 18,
+        rows_read: 260,
         rows_written: 4,
         wall_ms: 200,
     },
     DriveBudget {
-        // stow#1378: as the unfiltered listing: 4 + 2×(500 + 500)
-        // reads, 2 + 1 statements.
+        // As the unfiltered listing — capped at 256 `node_digest_blocks`
+        // buckets in 16 statements: 2 + 16 statements, 4 + 256 reads.
         name: "GET /tasks?target=…",
-        statements: 3,
-        rows_read: 2004,
+        statements: 18,
+        rows_read: 260,
         rows_written: 4,
         wall_ms: 150,
     },
     DriveBudget {
-        // stow#1378: a listing like the others, bounded by
-        // `ADMIN_LIST_LIMIT` rather than by the name's version set:
-        // 4 + 2×(500 + 500) reads, 2 + 1 statements.
+        // As the unfiltered listing — capped at 256 `node_digest_blocks`
+        // buckets in 16 statements: 2 + 16 statements, 4 + 256 reads.
         name: "GET /tasks?crate=…",
-        statements: 3,
-        rows_read: 2004,
+        statements: 18,
+        rows_read: 260,
         rows_written: 4,
         wall_ms: 150,
     },
     DriveBudget {
-        // stow#1378: as the unfiltered listing: 4 + 2×(500 + 500)
-        // reads, 2 + 1 statements.
+        // As the unfiltered listing — capped at 256 `node_digest_blocks`
+        // buckets in 16 statements: 2 + 16 statements, 4 + 256 reads.
         name: "GET /tasks?older_than=86400",
-        statements: 3,
-        rows_read: 2004,
+        statements: 18,
+        rows_read: 260,
         rows_written: 4,
         wall_ms: 150,
     },
@@ -575,23 +571,16 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 150,
     },
     DriveBudget {
-        // stow#1378: the tree's fresh nodes upsert their digest rows (at
-        // most the tree's 2 nodes: 2 written, 1 statement) and the
-        // post-merge probe mints at most one blocked-by id per root
-        // (2 roots: 2 read, 1 statement). A digest write bills two rows
-        // read and one written, a digest read two rows read: 4 + 2
-        // statements, 6 + 2×2 + 2×2 reads, 6 + 2 writes.
-        //
-        // stow#1379: the merge reads the published mask of the nodes it
-        // touches from the `published` table in one keyed statement. A
-        // keyed read through `JOIN json_each` bills one row read per
-        // key named and one per key found (workerd, 1M queue rows). The
-        // tree names 2 keys and its one node with a row is the most it
-        // can find: 6 + 1 statements, 14 + 2 + 1 reads.
+        // Fresh digests stay in `digest_overlay` (0 SQL writes on
+        // merge); the post-merge probe reads at most 2 digest buckets
+        // (0 for fresh overlay slots, <= 1 statement / 2 reads for
+        // prior-snapshot slots) and the merge reads at most 2
+        // `published_buckets` rows in 1 direct bound statement (no
+        // `json_each`): 4 + 2 statements, 6 + 2 + 2 reads, 6 writes.
         name: "POST /requests/{id}/outcome",
-        statements: 7,
-        rows_read: 17,
-        rows_written: 8,
+        statements: 6,
+        rows_read: 10,
+        rows_written: 6,
         wall_ms: 600,
     },
     DriveBudget {
@@ -609,35 +598,25 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 300,
     },
     DriveBudget {
-        // stow#1378: the batch's fresh nodes (3 named nodes over its two
-        // trees) upsert their digest rows in one statement; a digest
-        // write bills two rows read and one written: 4 + 1 statements,
-        // 6 + 2×3 reads, 6 + 3 writes.
-        //
-        // stow#1379: the batch reads the published masks of the nodes
-        // its trees touch in one keyed statement, one row read per key
-        // named and one per key found. The trees name 34 keys and gate
-        // on 31 published nodes, the most the read can find: 4 + 1 + 1
-        // statements, 12 + 34 + 31 reads.
+        // Fresh digests stay in `digest_overlay` (0 SQL writes). The
+        // batch's 34 published-key lookups hit at most 34 buckets of
+        // `published_buckets` in ceil(34 / 32) = 2 direct bound
+        // statements (no `json_each`): 4 + 2 statements, 6 + 34 reads,
+        // 6 writes.
         name: "POST /enqueue (untrusted accept)",
         statements: 6,
-        rows_read: 77,
-        rows_written: 9,
+        rows_read: 40,
+        rows_written: 6,
         wall_ms: 600,
     },
     DriveBudget {
-        // stow#1378: as the untrusted accept — 3 fresh nodes, one digest
-        // upsert statement: 3 + 1 statements, 5 + 2×3 reads, 5 + 3
-        // writes.
-        //
-        // stow#1379: one keyed statement reads the published masks the
-        // batch touches; it names one key and finds none (one row read
-        // per key named, one per key found): 3 + 1 + 1 statements, 11 +
-        // 1 reads.
+        // Fresh digests stay in `digest_overlay` (0 SQL writes). One
+        // direct bound `published_buckets` lookup reads at most 1
+        // bucket: 3 + 1 statements, 5 + 1 reads, 5 writes.
         name: "POST /admin/enqueue (trusted)",
-        statements: 5,
-        rows_read: 12,
-        rows_written: 8,
+        statements: 4,
+        rows_read: 6,
+        rows_written: 5,
         wall_ms: 400,
     },
     DriveBudget {
@@ -655,17 +634,13 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 400,
     },
     DriveBudget {
-        // stow#1378: one fresh node, one digest upsert statement:
-        // 3 + 1 statements, 5 + 2×1 reads (a digest write bills two
-        // rows read), 5 + 1 writes.
-        //
-        // stow#1379: plus one keyed published read, which names the one
-        // fresh node and finds no key (one row read per key named, one
-        // per key found): 3 + 1 + 1 statements, 7 + 1 reads.
+        // Fresh digests stay in `digest_overlay` (0 SQL writes). One
+        // direct bound `published_buckets` lookup reads at most 1
+        // bucket: 3 + 1 statements, 5 + 1 reads, 5 writes.
         name: "POST /tasks/submit (operations)",
-        statements: 5,
-        rows_read: 8,
-        rows_written: 6,
+        statements: 4,
+        rows_read: 6,
+        rows_written: 5,
         wall_ms: 400,
     },
     DriveBudget {
@@ -680,24 +655,23 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 400,
     },
     DriveBudget {
-        // stow#1501: one one-part entry — head read, keyed published
-        // read, the merge's append and digest upsert, the delete and the
-        // tally upserts, each write billing the row it reads: measured
-        // on workerd 7 statements, 8 rows read, 5 written. Bounded per
-        // pass by one request body of stored text.
+        // stow#1501: one one-part entry — head read, direct bound
+        // `published_buckets` lookup, the merge's log append (0 digest
+        // SQL writes: fresh digests stay in `digest_overlay`), the
+        // delete and the tally upserts.
         name: "backlog admission",
-        statements: 14,
-        rows_read: 16,
-        rows_written: 10,
+        statements: 12,
+        rows_read: 12,
+        rows_written: 8,
         wall_ms: 400,
     },
     DriveBudget {
-        // stow#1378: as the operations lane — one fresh node; stow#1379:
-        // and its one keyed published read, one key named and none found.
+        // As the operations lane — 0 digest SQL writes, 1 direct bound
+        // `published_buckets` lookup.
         name: "POST /tasks/submit (preheat)",
-        statements: 5,
-        rows_read: 8,
-        rows_written: 6,
+        statements: 4,
+        rows_read: 6,
+        rows_written: 5,
         wall_ms: 400,
     },
     DriveBudget {
@@ -722,83 +696,72 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 500,
     },
     DriveBudget {
-        // stow#1378: as the operations lane — one fresh node; stow#1379:
-        // and its one keyed published read, one key named and none found.
+        // As the operations lane — 0 digest SQL writes, 1 direct bound
+        // `published_buckets` lookup.
         name: "POST /tasks/submit (inexact-hit)",
-        statements: 5,
-        rows_read: 8,
-        rows_written: 6,
+        statements: 4,
+        rows_read: 6,
+        rows_written: 5,
         wall_ms: 400,
     },
     DriveBudget {
-        // stow#1378: each task the batch touches mints its id from its
-        // digest row in one statement; a digest read bills two rows
-        // read. The drive's closure is its keyed root plus the root's
-        // 11 unmet dependencies, a fixture constant: 5 + 2×12 reads,
-        // 3 + 1 statements.
+        // The drive's closure is 12 slots -> at most 12
+        // `node_digest_blocks` buckets in 1 direct bound statement (no
+        // `json_each`): 3 + 1 statements, 5 + 12 reads, 5 writes.
         name: "POST /demand",
         statements: 4,
-        rows_read: 29,
+        rows_read: 17,
         rows_written: 5,
         wall_ms: 500,
     },
     DriveBudget {
-        // stow#1378: the inline claim pass mints the ids it claims from
-        // their digest rows in one statement, two rows read per digest
-        // read; claims are bounded by the dispatch cap (45 at the
-        // gate's settings): 4 + 1 statements, 6 + 2×45 reads.
-        //
-        // stow#1379: a full report reads the slice's members from the
-        // `published` table, paged 4,096 to a statement. The drive's
-        // slice holds 50 members, which workerd bills as 101 rows read
-        // (two a member and the row that ends the range; 1M queue
-        // rows): +1 statement, +101 reads.
+        // Inline claim pass mints at most 45 ids from
+        // `node_digest_blocks` (<= 3 statements, <= 45 reads). The full
+        // slice listing scans `published_buckets` in pages of 32
+        // (<= 2 statements, <= 64 buckets — <= 130 workerd rows read
+        // even for a 200k-crate slice): 4 + 3 + 2 statements,
+        // 6 + 45 + 130 reads.
         name: "POST /index/published (full)",
-        statements: 6,
-        rows_read: 197,
+        statements: 9,
+        rows_read: 181,
         rows_written: 6,
         wall_ms: 500,
     },
     DriveBudget {
-        // stow#1378: as the full report — claims bounded by the dispatch
-        // cap: 4 + 1 statements, 6 + 2×45 reads.
+        // Inline claim pass bounded by the dispatch cap (45) against
+        // `node_digest_blocks`: 4 + 3 statements, 6 + 45 reads.
         name: "POST /index/published (part)",
-        statements: 5,
+        statements: 7,
+        rows_read: 51,
+        rows_written: 6,
+        wall_ms: 500,
+    },
+    DriveBudget {
+        // Inline claim pass (<= 3 statements, <= 45 reads) plus delta
+        // lookup of 45 keys in `published_buckets` (<= 45 buckets in
+        // <= 2 direct bound statements, no `json_each`): 4 + 3 + 2
+        // statements, 6 + 45 + 45 reads.
+        name: "POST /index/published (delta)",
+        statements: 9,
         rows_read: 96,
         rows_written: 6,
         wall_ms: 500,
     },
     DriveBudget {
-        // stow#1378: as the full report — claims bounded by the dispatch
-        // cap: 4 + 1 statements, 6 + 2×45 reads.
-        //
-        // stow#1379: the delta reads the published masks of the nodes
-        // it changes in one keyed statement, one row read per key named
-        // and one per key found. It names 45 nodes of which 30 hold a
-        // row, and 45 is the most a report of this size can find: +1
-        // statement, +45 + 45 reads.
-        name: "POST /index/published (delta)",
-        statements: 6,
-        rows_read: 186,
-        rows_written: 6,
-        wall_ms: 500,
-    },
-    DriveBudget {
-        // stow#1378: the claim mints its ids from their digest rows in
-        // one statement, two rows read per digest read, at most the
-        // dispatch cap (45): 3 + 1 statements, 5 + 2×45 reads.
+        // Claim pass bounded by the dispatch cap (45) against
+        // `node_digest_blocks`: 3 + 3 statements, 5 + 45 reads.
         name: "alarm pass (floor claim)",
-        statements: 4,
-        rows_read: 95,
+        statements: 6,
+        rows_read: 50,
         rows_written: 5,
         wall_ms: 3,
     },
     DriveBudget {
-        // stow#1378: as the floor claim — claims bounded by the dispatch
-        // cap (45): 4 + 1 statements, 6 + 2×45 reads.
+        // Claim pass bounded by the dispatch cap (45) against
+        // `node_digest_blocks`: 4 + 3 statements, 6 + 45 reads.
         name: "alarm pass",
-        statements: 5,
-        rows_read: 96,
+        statements: 7,
+        rows_read: 51,
         rows_written: 6,
         wall_ms: 3,
     },
@@ -810,16 +773,12 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 300,
     },
     DriveBudget {
-        // stow#1481 provisional: the floor claim plus the refusal. A
-        // refused task takes a slot of the pass, so the digest reads
-        // stay at most the dispatch cap (45) in one statement, two rows
-        // read each, and the refusals add ONE `ClosuresRefused` row to
-        // the `Claims` append: 4 + 1 statements, 6 + 2×45 reads. The
-        // host gate measured 3/17/2 against the floor claim's 2/7/1;
-        // the workerd absolute awaits a probe run.
+        // stow#1481: floor claim + refusal bounded by the dispatch cap
+        // (45) against `node_digest_blocks`: 4 + 3 statements, 6 + 45
+        // reads.
         name: "alarm pass (closure refusal)",
-        statements: 5,
-        rows_read: 96,
+        statements: 7,
+        rows_read: 51,
         rows_written: 6,
         wall_ms: 3,
     },
@@ -960,13 +919,11 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 50,
     },
     DriveBudget {
-        // stow#1378: the re-claim mints its ids from digest rows, one
-        // read each in one statement; the stale claims are in flight,
-        // so at most the dispatch cap (45); two rows read per digest
-        // read: 2 + 1 statements, 4 + 2×45 reads.
+        // Re-claim mints at most the dispatch cap (45) ids from
+        // `node_digest_blocks`: 2 + 3 statements, 4 + 45 reads.
         name: "alarm pass (stale recovery)",
-        statements: 3,
-        rows_read: 94,
+        statements: 5,
+        rows_read: 49,
         rows_written: 4,
         wall_ms: 300,
     },
@@ -974,66 +931,47 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         // stow#1071: direct-probe recovery of a bound claim whose
         // `completed` delivery was lost. Steady state (0 missing bound
         // claims) pays 0 extra statements, 0 rows, and 0 GitHub calls.
-        // For k missing bound claims (m settled): 1 `node_digests` SELECT
-        // (2*k rows read on workerd) + 1 batched `event_log` append
-        // (m rows read + m rows written), plus k direct
-        // `GET /repos/{repo}/actions/runs/{id}` calls (concurrency cap 4)
-        // and 1 GHCR manifest GET per success (or 1 attempt-jobs GET per
-        // non-cancelled failure). For this k=1, m=1 drive: 2 + 2 statements,
-        // 4 + 3 reads, 4 + 1 writes.
+        // For k missing bound claims (m settled): ceil(k / 16)
+        // `node_digest_blocks` SELECTs (<= k rows read, no `json_each`)
+        // + 1 batched `event_log` append (m rows read + m rows written).
+        // For this k=1, m=1 drive: 2 + 2 statements, 4 + 2 reads,
+        // 4 + 1 writes.
         name: "alarm pass (lost-delivery reconcile)",
         statements: 4,
-        rows_read: 7,
+        rows_read: 6,
         rows_written: 5,
         wall_ms: 300,
     },
     DriveBudget {
-        // stow#940 provisional: the completion's `RunFinished` append
-        // (durable before the pass), then the inline pass's `Claims`
-        // and `Bindings` — the host gate measured 3/3/3; the workerd
-        // absolute awaits a mock-stack `stow-admin scheduler budget`
-        // run.
-        // stow#1378: the pass's claims mint their ids from digest rows,
-        // at most the dispatch cap (45) in one statement, two rows
-        // read per digest read: 5 + 1 statements, 7 + 2×45 reads.
+        // Completion's `RunFinished` append + inline pass's `Claims`
+        // and `Bindings`, minting at most 45 claims from
+        // `node_digest_blocks`: 5 + 3 statements, 7 + 45 reads.
         name: "POST /tasks/complete-run (dispatching)",
-        statements: 6,
-        rows_read: 97,
+        statements: 8,
+        rows_read: 52,
         rows_written: 7,
         wall_ms: 500,
     },
     DriveBudget {
-        // stow#940 provisional: the slice append plus the inline
-        // pass's `Claims` and `Bindings` — host-measured 3/3/3; the
-        // workerd absolute awaits the same probe run.
-        // stow#1378: claims bounded by the dispatch cap (45), one
-        // statement, two rows read per digest read: 5 + 1 statements,
-        // 7 + 2×45 reads.
-        // stow#1379: the report is the full drive's, so it reads its
-        // slice's members from the `published` table: +1 statement,
-        // +101 reads (the full drive's 50 members).
+        // Slice append + inline pass's claims (<= 3 statements, <= 45
+        // reads) + full slice scan over `published_buckets` (<= 2
+        // statements, <= 130 workerd reads): 5 + 3 + 2 statements,
+        // 7 + 45 + 130 reads.
         name: "POST /index/published (dispatching)",
-        statements: 7,
-        rows_read: 198,
+        statements: 10,
+        rows_read: 182,
         rows_written: 7,
         wall_ms: 500,
     },
     DriveBudget {
-        // stow#940 provisional: the outcome's merge rows plus the
-        // inline pass's `Claims` and `Bindings` — host-measured 3/3/3;
-        // the workerd absolute awaits the same probe run.
-        // stow#1378: the outcome's costs (2 fresh digest writes, 2
-        // probe reads) plus claims bounded by the dispatch cap (45); a
-        // digest write bills two rows read and one written, a digest
-        // read two rows read: 5 + 3 statements, 7 + 2×2 + 2×2 + 2×45
-        // reads, 7 + 2 writes.
-        // stow#1379: plus the outcome's keyed published read, naming 2
-        // keys and finding at most its one gated node: +1 statement,
-        // +2 + 1 reads.
+        // Outcome merge (0 digest SQL writes; <= 1 probe digest
+        // statement, <= 2 reads; <= 1 published lookup, <= 2 reads) +
+        // inline claim pass (<= 3 digest statements, <= 45 reads):
+        // 5 + 5 statements, 7 + 2 + 2 + 45 reads, 7 writes.
         name: "POST /requests/{id}/outcome (dispatching)",
-        statements: 9,
-        rows_read: 108,
-        rows_written: 9,
+        statements: 10,
+        rows_read: 56,
+        rows_written: 7,
         wall_ms: 500,
     },
     DriveBudget {
@@ -1086,15 +1024,12 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 50,
     },
     DriveBudget {
-        // stow#1378: the page's demand pass mints the id of each task
-        // it touches from its digest row, one read each in one
-        // statement. The drive's 256-entry page walks a closure of
-        // exactly 256 roots + 128 dependencies (the event graph's
-        // construction); two rows read per digest read: 6 + 2×384
-        // reads, 4 + 1 statements.
+        // The 256-entry page walks a 384-slot closure, hitting at most
+        // 256 `node_digest_blocks` buckets in 16 direct bound
+        // statements (no `json_each`): 4 + 16 statements, 6 + 256 reads.
         name: "POST /scheduler/demand-feed/deliver (page apply)",
-        statements: 5,
-        rows_read: 774,
+        statements: 20,
+        rows_read: 262,
         rows_written: 6,
         wall_ms: 600,
     },
@@ -1127,104 +1062,49 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 60,
     },
     DriveBudget {
-        // stow#1378: the merge upserts its fresh slots' digest rows in
-        // the same turn; a digest write bills two rows read and one
-        // written per fresh node. The tree has 1,000 fresh nodes
-        // (`MERGE_NODES`), under the 4,096 a statement carries: 4 + 1
-        // statements, 6 + 2×1,000 reads, 6 + 1,000 writes.
-        //
-        // stow#1379: one keyed statement reads the published masks of
-        // the 1,064 nodes the merge touches (under the 4,096 a statement
-        // carries), one row read per key named and one per key found.
-        // Only the tree's 64 pool leaves it gates on can hold a row: +1
-        // statement, +1,064 + 64 reads. Measured on workerd: 4
-        // statements, 3,130 rows read.
+        // Fresh digests of the 1,000 new nodes stay in `digest_overlay`
+        // (0 SQL writes on submit; flushed into <= 256
+        // `node_digest_blocks` rows at the next snapshot). The merge's
+        // 1,064 published-key lookups hit at most 64 `published_buckets`
+        // rows in 2 direct bound statements (no `json_each`): 4 + 2
+        // statements, 6 + 64 reads, 6 writes.
         name: "POST /tasks/submit (1k-node merge)",
         statements: 6,
-        rows_read: 3134,
-        rows_written: 1006,
+        rows_read: 70,
+        rows_written: 6,
         wall_ms: 5000,
     },
     DriveBudget {
-        // stow#931 added the meter row's read and the wake
-        // checkpoint's `UPDATE .. RETURNING` — +2 statements, +3
-        // billed reads (the UPDATE reads the row it changes plus the
-        // RETURNING row on workerd, release gate run 40186665163; the
-        // host backend bills it identically), +1 billed write over
-        // the pre-#931 row by construction.
-        //
-        // stow#1380: rows are billed, statements are not, and a
-        // snapshot row is 64 KiB (`CHUNK_TEXT_BYTES`) read 16 to a
-        // statement (`STATEMENT_ROWS`). The largest fixture the gate
-        // seeds (1M queue rows, 721,412 nodes, ~87 MB of snapshot
-        // text) is 1,415 rows on workerd (1,404 on the host): 1,325
-        // full rows plus the closing row of each range. The bound is
-        // 96 statements x 16 = 1,536 snapshot rows, 8.5% over that. The
-        // log tail reads in pages of 16 rows (`LOG_PAGE_ROWS`); the
-        // fixture's tail is bounded at 128 rows, eight full pages and
-        // the short one that ends the read. Statements: 96 snapshot +
-        // 1 watermark + 1 meter row + 9 tail pages + 1 checkpoint =
-        // 108. Rows read: 1,536 snapshot + 128 tail + 1 watermark + 1
-        // meter + 2 checkpoint (UPDATE .. RETURNING) = 1,668. Measured
-        // on workerd: 98 statements, 1,517 rows read.
-        //
-        // stow#1379: the published masks are no longer snapshot rows:
-        // the same fixture is 1,260 rows on workerd, and the snapshot
-        // bound drops to 85 statements x 16 = 1,360 rows, 7.9% over
-        // that. The replay adds the published reads of the tail's
-        // events: at most one statement per tail row (128), a keyed
-        // read billing one row per key named and one per key found.
-        // The fixture's tail merges name 1,452 keys (the 1,000-node
-        // merge 1,064, the feed's event graph 384, four single-node
-        // submits) and find the merge's 64 pool leaves, and one members
-        // page reads 2 rows: 1,518. Statements: 85 snapshot + 1
-        // watermark + 1 meter row + 9 tail pages + 1 checkpoint + 128
-        // published = 225. Rows read: 1,360 snapshot + 128 tail + 4 +
-        // 1,518 published = 3,010. Measured on workerd: 96 statements,
-        // 2,893 rows read.
-        // Snapshot rows raised from 64 KiB (`STATEMENT_ROWS = 16`) to
-        // 512 KiB (`STATEMENT_ROWS = 2`): 2 × 512 KiB keeps the same
-        // 1 MiB per-statement payload bound while cutting
-        // `snapshot_chunks` row counts ~5-8× (105 rows on a seeded 480k
-        // fixture, ~160 after the prior drives' buckets; bound 320
-        // snapshot rows, <= 160 SELECT statements). Rows read: 320
-        // snapshot + 128 tail + 4 (watermark, meter, checkpoint) +
-        // 1,518 published = 1,970.
+        // 512 KiB snapshot rows (`STATEMENT_ROWS = 2`, <= 320 rows in
+        // <= 160 SELECT statements) + 128 tail rows (<= 9 pages) + 4
+        // (watermark, meter, checkpoint) + tail `published_buckets`
+        // reads (1k-node merge <= 64, feed event graph <= 64, 4 single
+        // submits <= 4, 1 members scan <= 130 = <= 262): 714 reads, 5
+        // writes.
         name: "wake (snapshot + log replay)",
         statements: 225,
-        rows_read: 1970,
+        rows_read: 714,
         rows_written: 5,
         wall_ms: 5000,
     },
     DriveBudget {
-        // stow#931 added the snapshot checkpoint's `UPDATE ..
-        // RETURNING` after the covered-log drop — +1 statement, +2
-        // billed reads (the changed row plus the RETURNING row,
-        // release gate run 40186665163), +1 billed write by
-        // construction; the host delta matches.
-        //
-        // stow#1379: the published masks are no longer snapshot rows, so
-        // the batch's slice report dirties no published bucket. The turn
-        // writes the overlay's changes to the `published` table instead,
-        // through `json_each` at 4,096 to a statement (one upsert, one
-        // delete for retired keys); the report's 45 changed masks bill
-        // 45 rows read and 45 written. workerd bills an upserted
-        // snapshot row as a row read as well.
-        //
-        // With 512 KiB snapshot rows (`CHUNK_TEXT_BYTES = 1 << 19`,
-        // `STATEMENT_ROWS = 2`), the widest ranges (`nodes`, `edges`,
-        // `intern`) fit in at most 2 rows instead of 13, and persisted
-        // per-span row tracking skips no-op stale-tail `DELETE`s when a
-        // span does not shrink. The batch dirties 18 spans (6 fixed +
-        // 2 × `fixture::DELTA_DEPENDENTS` = 18): at most 36 upserted
-        // rows (<= 18 upsert statements).
-        // Rows written: 36 upserts + 16 covered-log rows + 2 meta +
-        // 1 checkpoint + 45 published = 100.
-        // Rows read: 36 upserts + 16 covered-log rows + 1 covered-seq +
-        // 2 checkpoint + 2 meta + 45 published + 13 headroom = 115.
+        // Incremental snapshot: 512 KiB `snapshot_chunks` upserts
+        // (<= 36 rows on 18 dirty spans, skipping no-op stale-tail
+        // DELETEs when spans do not shrink) + `digest_overlay` flush
+        // into `node_digest_blocks` (24 fresh slots moved off `Submit`
+        // -> <= 24 touched buckets in <= 2 SELECT + <= 2 UPSERT, billing
+        // <= 48 reads and <= 24 writes on workerd; capped at <= 256
+        // buckets at any batch size) + `published` overlay flush into
+        // `published_buckets` (45 delta masks in 1 slice -> <= 45
+        // touched buckets in <= 2 SELECT + <= 2 UPSERT, billing <= 90
+        // reads and <= 45 writes on workerd; capped at <= 64 buckets
+        // per slice) + covered-log drop (<= 16) + meta (4 R / 2 W) +
+        // max_seq (1 R) + checkpoint (2 R / 1 W).
+        // Total worst-case on workerd: <= 45 statements, <= 197 reads
+        // (200 bound), <= 100 writes (in practice ~84 on 1M fixture).
         name: "snapshot write",
-        statements: 39,
-        rows_read: 115,
+        statements: 45,
+        rows_read: 200,
         rows_written: 100,
         wall_ms: 5000,
     },

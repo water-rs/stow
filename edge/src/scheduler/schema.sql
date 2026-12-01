@@ -4,13 +4,17 @@
 -- accepted event, stamped with the instant it was accepted at and
 -- dropped to the watermark after each snapshot; `snapshot_chunks`
 -- carries the chunked serialized graph; `store_meta` holds the
--- snapshot watermark. `published` (below) holds the index's published
--- masks as of that watermark. `node_digests` holds the dependency digest of
--- every node that has queue state, one row per state slot: `digest` is
--- the 64 hex digits the node's task id spells. A merge upserts the rows
--- of its fresh slots in the turn that appends its log rows, a reused
--- slot is overwritten, a vacant slot's stale row is harmless until its
--- reuse, and a replay writes nothing. `meter` (stow#931) is the one-row checkpoint of
+-- snapshot watermark. `published_buckets` (below) holds the index's
+-- published masks as of that watermark, packed into 64 hash buckets
+-- per slice. `node_digest_blocks` holds the dependency digest of every
+-- node that has queue state as of the snapshot watermark, packed into
+-- 256 fixed modulo buckets (`slot & 255`) of sorted 36-byte
+-- `(slot: u32 LE, digest: [u8; 32])` records. Fresh merges stay in the
+-- graph's in-memory `digest_overlay` (durably backed by `event_log`
+-- `Submit` rows until the next snapshot flushes them into
+-- `node_digest_blocks`), a reused slot overwrites its entry, a vacant
+-- slot's stale entry is harmless until its reuse, and a replay writes
+-- nothing. `meter` (stow#931) is the one-row checkpoint of
 -- the day's billed totals — `seq` is the last `event_log` seq whose
 -- append they already cover; request code and the alarm only UPDATE
 -- the row, never create it.
@@ -27,25 +31,27 @@ CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS node_digests (
-    slot INTEGER PRIMARY KEY,
-    digest TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS node_digest_blocks (
+    bucket INTEGER PRIMARY KEY,
+    entries BLOB NOT NULL
 );
--- `published` holds the unit-shape mask of every task id the index
--- serves, as of the snapshot watermark: `slice` is the slice's persisted
--- target and rustc ids (target << 8 | rustc), `key` the 16-byte hash of
--- the task id, `mask` the shapes served. A key lives in one slice, since
--- its task id embeds the target and rustc. Ordered by slice then key, so
--- a point lookup and a slice listing each read only the rows they
--- return. Only a snapshot's storage turn writes it (an upsert for a
--- non-zero mask, a delete for zero); the graph holds the changes since
--- and a replay rebuilds them from the log tail. The table refills from
--- the slice reports after a reset.
-CREATE TABLE IF NOT EXISTS published (
+-- `published_buckets` holds the unit-shape mask of every task id the
+-- index serves, as of the snapshot watermark, packed into 64 fixed
+-- buckets (`key[0] & 63`) per slice: `slice` is the slice's persisted
+-- target and rustc ids (target << 8 | rustc), `bucket` is `0..64`, and
+-- `entries` is a sorted BLOB of 17-byte `(key: [u8; 16], mask: u8)`
+-- records with non-zero masks. A key lives in one slice, since its task
+-- id embeds the target and rustc. Point lookups and full-slice listings
+-- each read at most 64 rows per slice. Only a snapshot's storage turn
+-- writes it (merging upserts and deletes per bucket, deleting buckets
+-- that become empty); the graph holds the changes since and a replay
+-- rebuilds them from the log tail. The table refills from the slice
+-- reports after a reset.
+CREATE TABLE IF NOT EXISTS published_buckets (
     slice INTEGER NOT NULL,
-    key BLOB NOT NULL,
-    mask INTEGER NOT NULL,
-    PRIMARY KEY (slice, key)
+    bucket INTEGER NOT NULL,
+    entries BLOB NOT NULL,
+    PRIMARY KEY (slice, bucket)
 ) WITHOUT ROWID;
 -- `backlog` (stow#1501) holds the submissions the graph's memory lines
 -- had no room for, verbatim: one row per `Submit` part of a tree, in
