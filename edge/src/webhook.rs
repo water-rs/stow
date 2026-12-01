@@ -26,7 +26,9 @@ use crate::api::OkResponse;
 use crate::errors::{GetArtifactError, SchedulerClientError};
 #[cfg(target_arch = "wasm32")]
 use crate::scheduler_client;
+#[cfg(not(target_arch = "wasm32"))]
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(not(target_arch = "wasm32"))]
 use sha2::Sha256;
 use skyzen::Request;
 use skyzen::extract::Extractor;
@@ -40,6 +42,7 @@ use skyzen_cloudflare::worker::send::IntoSendFuture as _;
 use stow_types::api::{TaskRunUpdate, WorkflowRunComplete};
 use stow_types::records::parse_run_title;
 
+#[cfg(not(target_arch = "wasm32"))]
 type HmacSha256 = Hmac<Sha256>;
 
 /// The `STOW_GITHUB_WEBHOOK_SECRET` binding, stored via `State`.
@@ -144,13 +147,18 @@ impl Extractor for VerifiedDelivery {
                 ))
             })?;
         match delivery.event.as_str() {
-            "workflow_job" => verify_signature(&job_secret.0, &delivery.signature, &delivery.body)?,
+            "workflow_job" => {
+                verify_signature(&job_secret.0, &delivery.signature, &delivery.body).await?;
+            }
             "ping" => {
-                if verify_signature(&run_secret.0, &delivery.signature, &delivery.body).is_err() {
-                    verify_signature(&job_secret.0, &delivery.signature, &delivery.body)?;
+                if verify_signature(&run_secret.0, &delivery.signature, &delivery.body)
+                    .await
+                    .is_err()
+                {
+                    verify_signature(&job_secret.0, &delivery.signature, &delivery.body).await?;
                 }
             }
-            _ => verify_signature(&run_secret.0, &delivery.signature, &delivery.body)?,
+            _ => verify_signature(&run_secret.0, &delivery.signature, &delivery.body).await?,
         }
         Ok(Self {
             event: delivery.event,
@@ -206,11 +214,121 @@ struct WorkflowRunEvent {
     workflow_run: WorkflowRunFields,
 }
 
-/// The delivery's `action` alone — non-`completed` deliveries are
-/// ignored without requiring the completed event's shape.
-#[derive(serde::Deserialize)]
-struct ActionOnly {
-    action: String,
+/// Single-pass decode of a `workflow_run` webhook JSON object.
+///
+/// GitHub emits `"action"` first in the object, so non-lifecycle deliveries
+/// (`requested`/`queued`/`waiting`) skip `repository`, `workflow_run`, and
+/// every other field via `IgnoredAny` without allocating or parsing them;
+/// `in_progress` and `completed` deserialize `repository` and `workflow_run`
+/// directly in the same pass. Out-of-order JSON where `repository` or
+/// `workflow_run` precedes `action` is buffered as a `serde_json::Value` and
+/// decoded only if `action` turns out to be a lifecycle action.
+enum DecodedWorkflowRunDelivery {
+    Lifecycle(String, Box<WorkflowRunEvent>),
+    Ignored,
+}
+
+impl<'de> serde::Deserialize<'de> for DecodedWorkflowRunDelivery {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = DecodedWorkflowRunDelivery;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a GitHub workflow_run webhook object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                use serde::de::{Error as _, IgnoredAny};
+
+                let mut action: Option<String> = None;
+                let mut repository: Option<RepoRef> = None;
+                let mut workflow_run: Option<WorkflowRunFields> = None;
+                let mut pending_repository: Option<serde_json::Value> = None;
+                let mut pending_workflow_run: Option<serde_json::Value> = None;
+
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "action" => {
+                            if action.is_some() {
+                                return Err(A::Error::duplicate_field("action"));
+                            }
+                            action = Some(map.next_value::<String>()?);
+                        }
+                        "repository" => match action.as_deref() {
+                            Some("in_progress" | "completed") => {
+                                if repository.is_some() || pending_repository.is_some() {
+                                    return Err(A::Error::duplicate_field("repository"));
+                                }
+                                repository = Some(map.next_value::<RepoRef>()?);
+                            }
+                            Some(_) => {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            }
+                            None => {
+                                if pending_repository.is_some() {
+                                    return Err(A::Error::duplicate_field("repository"));
+                                }
+                                pending_repository = Some(map.next_value::<serde_json::Value>()?);
+                            }
+                        },
+                        "workflow_run" => match action.as_deref() {
+                            Some("in_progress" | "completed") => {
+                                if workflow_run.is_some() || pending_workflow_run.is_some() {
+                                    return Err(A::Error::duplicate_field("workflow_run"));
+                                }
+                                workflow_run = Some(map.next_value::<WorkflowRunFields>()?);
+                            }
+                            Some(_) => {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            }
+                            None => {
+                                if pending_workflow_run.is_some() {
+                                    return Err(A::Error::duplicate_field("workflow_run"));
+                                }
+                                pending_workflow_run = Some(map.next_value::<serde_json::Value>()?);
+                            }
+                        },
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let action = action.ok_or_else(|| A::Error::missing_field("action"))?;
+                if action != "in_progress" && action != "completed" {
+                    return Ok(DecodedWorkflowRunDelivery::Ignored);
+                }
+
+                let repository = match (repository, pending_repository) {
+                    (Some(repo), _) => repo,
+                    (None, Some(raw)) => serde_json::from_value(raw).map_err(A::Error::custom)?,
+                    (None, None) => return Err(A::Error::missing_field("repository")),
+                };
+                let workflow_run = match (workflow_run, pending_workflow_run) {
+                    (Some(run), _) => run,
+                    (None, Some(raw)) => serde_json::from_value(raw).map_err(A::Error::custom)?,
+                    (None, None) => return Err(A::Error::missing_field("workflow_run")),
+                };
+                Ok(DecodedWorkflowRunDelivery::Lifecycle(
+                    action,
+                    Box::new(WorkflowRunEvent {
+                        repository,
+                        workflow_run,
+                    }),
+                ))
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 /// The `workflow_job` payload fields read for enterprise dynamic yielding
@@ -306,20 +424,12 @@ fn decode_delivery(
     if delivery.event != "workflow_run" {
         return Ok(None);
     }
-    let ActionOnly { action } = serde_json::from_slice(&delivery.body).map_err(|error| {
+    match serde_json::from_slice::<DecodedWorkflowRunDelivery>(&delivery.body).map_err(|error| {
         GetArtifactError::BadRequestWithMessage(format!("malformed workflow_run payload: {error}"))
-    })?;
-    // The two lifecycle actions any trusted workflow consumes: a build
-    // run reports on `completed`, a resolve run on `in_progress` and
-    // `completed`. `requested`/`queued`/`waiting` deliveries carry the
-    // run but nothing to apply — answer 200 without parsing further.
-    if action != "in_progress" && action != "completed" {
-        return Ok(None);
+    })? {
+        DecodedWorkflowRunDelivery::Lifecycle(action, event) => Ok(Some((action, *event))),
+        DecodedWorkflowRunDelivery::Ignored => Ok(None),
     }
-    let event: WorkflowRunEvent = serde_json::from_slice(&delivery.body).map_err(|error| {
-        GetArtifactError::BadRequestWithMessage(format!("malformed workflow_run payload: {error}"))
-    })?;
-    Ok(Some((action, event)))
 }
 
 /// The subject a pinned run's `run-name` decodes to — each trusted
@@ -409,7 +519,16 @@ fn authorized_run(
 /// `secret`. `Mac::verify_slice` is the constant-time compare; a
 /// malformed or wrong-length signature fails the same way rather than
 /// short-circuiting on shape.
-fn verify_signature(secret: &str, signature: &str, body: &[u8]) -> Result<(), GetArtifactError> {
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::unused_async,
+    reason = "matches the wasm32 WebCrypto async signature so callers share one signature"
+)]
+async fn verify_signature(
+    secret: &str,
+    signature: &str,
+    body: &[u8],
+) -> Result<(), GetArtifactError> {
     let Some(hex_signature) = signature.strip_prefix("sha256=") else {
         return Err(GetArtifactError::Unauthorized);
     };
@@ -420,6 +539,145 @@ fn verify_signature(secret: &str, signature: &str, body: &[u8]) -> Result<(), Ge
     mac.verify_slice(&expected)
         .map_err(|_| GetArtifactError::Unauthorized)
 }
+
+#[cfg(target_arch = "wasm32")]
+mod webcrypto_hmac {
+    use std::cell::RefCell;
+
+    use sha2::{Digest as _, Sha256};
+    use skyzen_cloudflare::worker::send::{IntoSendFuture as _, SendWrapper};
+    use wasm_bindgen::{JsCast as _, JsValue};
+
+    use crate::errors::GetArtifactError;
+
+    /// Bounded per-isolate cache of imported HMAC-SHA256 `CryptoKey`s keyed by
+    /// `SHA-256(secret)` so both `STOW_GITHUB_WEBHOOK_SECRET` and
+    /// `WORKFLOW_WEBHOOK_SECRET` stay warm simultaneously without storing raw
+    /// secret bytes in the cache.
+    const MAX_CACHED_KEYS: usize = 8;
+
+    thread_local! {
+        static HMAC_KEYS: RefCell<Vec<([u8; 32], SendWrapper<web_sys::CryptoKey>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    fn hmac_sha256_algorithm() -> Result<js_sys::Object, JsValue> {
+        let alg = js_sys::Object::new();
+        js_sys::Reflect::set(&alg, &JsValue::from_str("name"), &JsValue::from_str("HMAC"))?;
+        js_sys::Reflect::set(
+            &alg,
+            &JsValue::from_str("hash"),
+            &JsValue::from_str("SHA-256"),
+        )?;
+        Ok(alg)
+    }
+
+    fn subtle() -> Result<web_sys::SubtleCrypto, JsValue> {
+        let crypto: web_sys::Crypto =
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("crypto"))?.unchecked_into();
+        Ok(crypto.subtle())
+    }
+
+    async fn import_hmac_key(
+        secret: &[u8],
+    ) -> Result<SendWrapper<web_sys::CryptoKey>, GetArtifactError> {
+        let import_promise = {
+            let subtle = subtle().map_err(|error| {
+                GetArtifactError::InternalWithMessage(format!("webcrypto global: {error:?}"))
+            })?;
+            let alg = hmac_sha256_algorithm().map_err(|error| {
+                GetArtifactError::InternalWithMessage(format!("hmac algorithm: {error:?}"))
+            })?;
+            let key_data: js_sys::Object = js_sys::Uint8Array::from(secret).unchecked_into();
+            let usages: JsValue = js_sys::Array::of1(&JsValue::from_str("verify")).into();
+            subtle
+                .import_key_with_object("raw", &key_data, &alg, false, &usages)
+                .map_err(|error| {
+                    GetArtifactError::InternalWithMessage(format!(
+                        "import webhook HMAC key: {error:?}"
+                    ))
+                })?
+        };
+        let key = wasm_bindgen_futures::JsFuture::from(import_promise)
+            .into_send()
+            .await
+            .map_err(|error| {
+                GetArtifactError::InternalWithMessage(format!("import webhook HMAC key: {error:?}"))
+            })?
+            .unchecked_into::<web_sys::CryptoKey>();
+        Ok(SendWrapper::new(key))
+    }
+
+    async fn cached_hmac_key(
+        secret: &[u8],
+    ) -> Result<SendWrapper<web_sys::CryptoKey>, GetArtifactError> {
+        let key_digest: [u8; 32] = Sha256::digest(secret).into();
+        if let Some(key) = HMAC_KEYS.with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .find(|(digest, _)| *digest == key_digest)
+                .map(|(_, key)| key.clone())
+        }) {
+            return Ok(key);
+        }
+        let imported = import_hmac_key(secret).await?;
+        HMAC_KEYS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if !cache.iter().any(|(digest, _)| *digest == key_digest) {
+                if cache.len() >= MAX_CACHED_KEYS {
+                    cache.remove(0);
+                }
+                cache.push((key_digest, imported.clone()));
+            }
+        });
+        Ok(imported)
+    }
+
+    /// Constant-time check of `sha256=<hex>` against the HMAC-SHA256 of `body`
+    /// under `secret` using native `WebCrypto` (`SubtleCrypto`) with an
+    /// isolate-cached `CryptoKey`.
+    pub async fn verify_signature(
+        secret: &str,
+        signature: &str,
+        body: &[u8],
+    ) -> Result<(), GetArtifactError> {
+        let Some(hex_signature) = signature.strip_prefix("sha256=") else {
+            return Err(GetArtifactError::Unauthorized);
+        };
+        let expected = hex::decode(hex_signature).map_err(|_| GetArtifactError::Unauthorized)?;
+        let key = cached_hmac_key(secret.as_bytes()).await?;
+        let verify_promise = {
+            let subtle = subtle().map_err(|error| {
+                GetArtifactError::InternalWithMessage(format!("webcrypto global: {error:?}"))
+            })?;
+            let alg = hmac_sha256_algorithm().map_err(|error| {
+                GetArtifactError::InternalWithMessage(format!("hmac algorithm: {error:?}"))
+            })?;
+            subtle
+                .verify_with_object_and_u8_array_and_u8_array(&alg, &key, &expected, body)
+                .map_err(|error| {
+                    tracing::warn!(?error, "webhook HMAC verify refused by webcrypto");
+                    GetArtifactError::Unauthorized
+                })?
+        };
+        let valid = wasm_bindgen_futures::JsFuture::from(verify_promise)
+            .into_send()
+            .await
+            .map_err(|error| {
+                tracing::warn!(?error, "webhook HMAC verify rejected by webcrypto");
+                GetArtifactError::Unauthorized
+            })?;
+        if valid.is_truthy() {
+            Ok(())
+        } else {
+            Err(GetArtifactError::Unauthorized)
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+use webcrypto_hmac::verify_signature;
 
 /// `POST /api/v1/github/workflow-run`.
 ///
@@ -902,30 +1160,75 @@ mod tests {
         serde_json::to_vec(&event).expect("event json")
     }
 
-    #[test]
-    fn a_correct_signature_verifies() {
+    #[tokio::test]
+    async fn a_correct_signature_verifies() {
         let body = b"{}";
         let signature = signed_body("secret", body);
-        assert!(verify_signature("secret", &signature, body).is_ok());
+        assert!(verify_signature("secret", &signature, body).await.is_ok());
     }
 
-    #[test]
-    fn wrong_secret_or_tampered_body_rejects() {
+    #[tokio::test]
+    async fn wrong_secret_or_tampered_body_rejects() {
         let body = b"{}";
         let signature = signed_body("secret", body);
-        assert!(verify_signature("other", &signature, body).is_err());
-        assert!(verify_signature("secret", &signature, b"{\"x\":1}").is_err());
+        assert!(verify_signature("other", &signature, body).await.is_err());
+        assert!(
+            verify_signature("secret", &signature, b"{\"x\":1}")
+                .await
+                .is_err()
+        );
     }
 
-    #[test]
-    fn malformed_signatures_reject() {
+    #[tokio::test]
+    async fn malformed_signatures_reject() {
         let body = b"{}";
         for signature in ["", "sha256=", "sha1=abc", "sha256=zz", "abc"] {
             assert!(
-                verify_signature("secret", signature, body).is_err(),
+                verify_signature("secret", signature, body).await.is_err(),
                 "{signature:?}"
             );
         }
+    }
+
+    /// Out-of-order JSON where `workflow_run`/`repository` precede `action`
+    /// still decodes identically in a single pass, and missing `action` is 400.
+    #[tokio::test]
+    async fn single_pass_decode_handles_reordered_keys_and_missing_action() {
+        // Non-lifecycle action arriving after empty `repository`/`workflow_run` objects.
+        let ignored_body = br#"{"repository":{},"workflow_run":{},"action":"requested"}"#;
+        let delivery = verified("workflow_run", ignored_body)
+            .await
+            .expect("signed delivery verifies");
+        assert!(
+            decode_delivery(&delivery)
+                .expect("reordered ignored decodes")
+                .is_none()
+        );
+
+        // Lifecycle action arriving after valid `repository` and `workflow_run`.
+        let completed_body = format!(
+            r#"{{"workflow_run":{{"display_title":"1.99.0-abcdef","event":"workflow_dispatch","head_branch":"{}","path":".github/workflows/build-crate.yml","conclusion":"success","id":42,"run_attempt":1,"html_url":null,"head_repository":{{"full_name":"{}"}},"triggering_actor":{{"login":"{}"}}}},"repository":{{"full_name":"{}"}},"action":"completed"}}"#,
+            stow_types::trusted_builder::RELEASE_TAG,
+            stow_types::trusted_builder::REPOSITORY,
+            OPERATOR_LOGIN,
+            stow_types::trusted_builder::REPOSITORY,
+        );
+        let delivery = verified("workflow_run", completed_body.as_bytes())
+            .await
+            .expect("signed delivery verifies");
+        let (action, event) = decode_delivery(&delivery)
+            .expect("reordered completed decodes")
+            .expect("completed action");
+        assert_eq!(action, "completed");
+        assert_eq!(event.workflow_run.id, 42);
+
+        // Missing `action` is 400.
+        let missing_action = br#"{"repository":{"full_name":"water-rs/stow"}}"#;
+        let delivery = verified("workflow_run", missing_action)
+            .await
+            .expect("signed delivery verifies");
+        let error = decode_delivery(&delivery).expect_err("missing action rejects");
+        assert!(matches!(error, GetArtifactError::BadRequestWithMessage(_)));
     }
 
     /// A bad signature fails before the payload is ever looked at —

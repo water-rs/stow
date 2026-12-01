@@ -1045,25 +1045,14 @@ fn index_publish_cron() -> serde_yml::Value {
 #[test]
 fn index_publish_declarations() {
     let wf = index_publish_cron();
-    // Fires on a completed build-crate run, on the edge's backstop dispatch,
-    // and manually.
-    assert_eq!(
-        at(&wf, "on.workflow_run.workflows")
-            .and_then(|s| s.as_sequence())
-            .map(|s| s.iter().map(scalar).collect::<Vec<_>>()),
-        Some(vec!["build-crate".to_owned()])
-    );
-    assert_eq!(
-        at(&wf, "on.workflow_run.types")
-            .and_then(|s| s.as_sequence())
-            .map(|s| s.iter().map(scalar).collect::<Vec<_>>()),
-        Some(vec!["completed".to_owned()])
-    );
-    // The cadence is the edge Cron Trigger's (stow#1121), pinned by
-    // `periodic_schedule.rs`; the workflow carries no `schedule`.
+    // Driven exclusively by the edge Cron Trigger (`*/10 * * * *`) and manual
+    // dispatch — no `workflow_run` trigger on `build-crate` (which would fire
+    // thousands of superseded runs and ignored webhooks per hour during preheat)
+    // and no GitHub `schedule` (stow#1121, pinned by `periodic_schedule.rs`).
+    assert!(at(&wf, "on.workflow_run").is_none());
     assert!(at(&wf, "on.schedule").is_none());
     assert!(at(&wf, "on.workflow_dispatch").is_some());
-    // Tick/publisher concurrency: one pending tick, superseded freely.
+    // Tick/publisher concurrency: one active tick at a time.
     assert_eq!(
         at(&wf, "concurrency.group").map(scalar).as_deref(),
         Some("index-publish-cron")
@@ -1090,101 +1079,125 @@ fn index_publish_declarations() {
     );
 }
 
-fn index_runner<'a>(
-    scn: &'a Scenario,
-    event: &str,
-    run_title: Option<&str>,
-) -> support::Runner<'a> {
+fn index_runner<'a>(scn: &'a Scenario, stub_runs: &str) -> support::Runner<'a> {
     let wf = index_publish_cron();
-    let mut ctx = actions_ctx();
-    set_path(&mut ctx, "github.event_name", Val::Str(event.to_owned()));
-    set_path(
-        &mut ctx,
-        "github.event.workflow_run.display_title",
-        run_title.map_or(Val::Null, |t| Val::Str(t.to_owned())),
-    );
-    set_path(
-        &mut ctx,
-        "github.event.workflow_run.head_branch",
-        if event == "workflow_run" {
-            Val::Str(TRIGGER_TAG.to_owned())
-        } else {
-            Val::Null
-        },
-    );
-    run_job(scn, &wf, "dispatch", ctx, base_env(&[]))
+    run_job(
+        scn,
+        &wf,
+        "dispatch",
+        actions_ctx(),
+        base_env(&[("STUB_GH_RUNS", stub_runs)]),
+    )
+}
+
+fn utc_rfc3339(offset: time::Duration) -> String {
+    (time::OffsetDateTime::now_utc() + offset)
+        .replace_nanosecond(0)
+        .expect("zero nanos")
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("rfc3339")
 }
 
 #[test]
-fn index_publish_completion_forwards_title_rustc() {
+fn index_publish_cron_dispatches_stable_when_no_recent_builds() {
     let scn = Scenario::new();
-    let runner = index_runner(&scn, "workflow_run", Some("1.98.1-a1b2c3d4e5f6"));
+    let runner = index_runner(&scn, r#"{"workflow_runs":[]}"#);
     assert_eq!(
         runner.outcome_of("Dispatch index-publish on the release tag"),
         &Outcome::Ran(0)
     );
-    let gh = scn.calls_of("gh");
-    assert_eq!(gh.len(), 1, "{gh:?}");
-    let dispatch = gh_dispatch(&gh[0]);
-    assert_eq!(dispatch.workflow, "index-publish.yml");
-    // The signing identity is the release tag of the completed build run.
-    assert_eq!(dispatch.reference, TRIGGER_TAG);
-    let fields = dispatch.inputs;
+    let dispatches: Vec<_> = scn
+        .calls_of("gh")
+        .into_iter()
+        .filter(is_dispatch)
+        .map(|call| {
+            assert_eq!(call.env.get("GH_TOKEN").map(String::as_str), Some("<set>"));
+            gh_dispatch(&call)
+        })
+        .collect();
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].workflow, "index-publish.yml");
+    assert_eq!(dispatches[0].reference, RUN_TAG);
     assert_eq!(
-        fields.get("report").map(String::as_str),
-        Some("true"),
-        "a configured edge turns reporting on — never probed, never forwarded"
+        dispatches[0].inputs,
+        BTreeMap::from([
+            ("report".to_owned(), "true".to_owned()),
+            (
+                "rustc_version".to_owned(),
+                CHANNEL_FIXTURE_VERSION.to_owned()
+            ),
+        ])
     );
-    assert_eq!(
-        fields.get("rustc_version").map(String::as_str),
-        Some("1.98.1"),
-        "the `<rustc>-<task_id>` run title's rustc prefix"
-    );
-    assert_eq!(fields.len(), 2, "{fields:?}");
-    // Nothing probed the URL — `gh` was the only outbound tool.
-    assert!(scn.calls_of("curl").is_empty(), "{:?}", scn.calls());
-    assert_eq!(gh[0].env.get("GH_TOKEN").map(String::as_str), Some("<set>"));
-}
-
-#[test]
-fn index_publish_cron_trigger_and_manual_carry_no_rustc() {
-    let event = "workflow_dispatch";
-    let scn = Scenario::new();
-    let runner = index_runner(&scn, event, None);
-    assert_eq!(
-        runner.outcome_of("Dispatch index-publish on the release tag"),
-        &Outcome::Ran(0)
-    );
-    let gh = scn.calls_of("gh");
-    assert_eq!(gh.len(), 1);
-    let dispatch = gh_dispatch(&gh[0]);
-    let fields = dispatch.inputs;
+    // Only the stable channel manifest is fetched — the edge URL is never probed.
+    let curl = scn.calls_of("curl");
+    assert_eq!(curl.len(), 1, "{curl:?}");
     assert!(
-        !fields.contains_key("rustc_version"),
-        "{event} forwarded a rustc: {fields:?}"
+        curl[0]
+            .argv
+            .iter()
+            .any(|a| a.contains("static.rust-lang.org/dist/channel-rust-stable.toml")),
+        "{:?}",
+        curl[0]
     );
-    assert_eq!(fields.get("report").map(String::as_str), Some("true"));
-    // A dispatched tick publishes on its own release tag.
-    assert_eq!(dispatch.reference, RUN_TAG);
 }
 
 #[test]
-fn index_publish_title_with_extra_dashes_keeps_rustc_prefix() {
-    // `${RUN_TITLE%%-*}` trims at the FIRST dash — the `<rustc>-<task_id>`
-    // title's hex suffix never dashes, but any suffix at all must not
-    // bleed into the forwarded rustc.
+fn index_publish_cron_forwards_recent_successful_rustcs_and_deduplicates() {
+    let recent = utc_rfc3339(-time::Duration::minutes(5));
+    let stale = utc_rfc3339(-time::Duration::hours(2));
+    let runs = serde_json::json!({
+        "workflow_runs": [
+            {
+                "display_title": format!("{CHANNEL_FIXTURE_VERSION}-a1b2c3d4e5f6"),
+                "conclusion": "success",
+                "updated_at": recent,
+            },
+            {
+                "display_title": "1.99.0-task-9f8e7d-extra",
+                "conclusion": "success",
+                "updated_at": recent,
+            },
+            {
+                "display_title": "1.97.0-stale-run",
+                "conclusion": "success",
+                "updated_at": stale,
+            },
+            {
+                "display_title": "1.96.0-failed-run",
+                "conclusion": "failure",
+                "updated_at": recent,
+            },
+            {
+                "display_title": "not-a-semver-title",
+                "conclusion": "success",
+                "updated_at": recent,
+            },
+        ]
+    })
+    .to_string();
+
     let scn = Scenario::new();
-    let runner = index_runner(&scn, "workflow_run", Some("1.99.0-task-9f8e7d-extra"));
+    let runner = index_runner(&scn, &runs);
     assert_eq!(
         runner.outcome_of("Dispatch index-publish on the release tag"),
         &Outcome::Ran(0)
     );
-    let gh = scn.calls_of("gh");
-    let fields = gh_dispatch(&gh[0]).inputs;
-    assert_eq!(
-        fields.get("rustc_version").map(String::as_str),
-        Some("1.99.0")
-    );
+    let dispatches: Vec<_> = scn
+        .calls_of("gh")
+        .into_iter()
+        .filter(is_dispatch)
+        .map(|call| gh_dispatch(&call))
+        .collect();
+    let rustcs: Vec<_> = dispatches
+        .iter()
+        .map(|d| {
+            assert_eq!(d.workflow, "index-publish.yml");
+            assert_eq!(d.reference, RUN_TAG);
+            assert_eq!(d.inputs.get("report").map(String::as_str), Some("true"));
+            d.inputs["rustc_version"].as_str()
+        })
+        .collect();
+    assert_eq!(rustcs, vec![CHANNEL_FIXTURE_VERSION, "1.99.0"]);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,24 +1,21 @@
 name: Index publish cron
 
-# `workflow_run` workflows run on the default branch, but the artifact
-# index must be signed under `index-publish.yml@refs/tags/v<semver>`
-# (`stow_types::trusted_builder`), so this lane only ticks: it
-# dispatches `index-publish.yml` on the release tag of the build run
-# that completed (a `workflow_run` tick) or on its own tag (a dispatched
-# tick), the same way `preheat-cron.yml` dispatches the admin lane.
+# `index-publish.yml` must sign under `index-publish.yml@refs/tags/v<semver>`
+# (`stow_types::trusted_builder`), so this lane dispatches it on its own
+# release tag (`$GITHUB_REF_NAME`), driven by the edge Cron Trigger
+# (`*/10 * * * *`, `STOW_PERIODIC_WORKFLOWS`, stow#1121) or manual dispatch,
+# the same way `preheat-cron.yml` dispatches the admin lane.
 #
-# The tick is event-driven: every completed `build-crate` run — the only
-# thing that lands records in GHCR — dispatches a publish, so a newly
-# pushed records artifact reaches the index within one publish run. The
-# edge Cron Trigger is the backstop for a `workflow_run` event GitHub
-# failed to deliver (`*/10 * * * *`, dispatched on the edge's release tag through
-# `STOW_PERIODIC_WORKFLOWS`, stow#1121): GitHub's own `schedule`
-# delivered those ticks hours apart, so it cannot be the primary trigger.
+# It deliberately carries no `workflow_run` trigger on `build-crate`: during
+# preheat waves `build-crate` completes thousands of times per hour, and a
+# per-completion trigger would fire thousands of superseded
+# `index-publish-cron` runs and 3-6 ignored Worker webhook deliveries per
+# build completion. Instead, each periodic tick dispatches `index-publish.yml`
+# for the current stable rustc plus every distinct rustc whose
+# `build-crate.yml` run succeeded in the trailing 30 minutes (covering
+# pre-release provisional waves and on-demand older-rustc builds).
 
 on:
-  workflow_run:
-    workflows: [build-crate]
-    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -26,9 +23,7 @@ permissions:
   # Dispatch with the run's own GITHUB_TOKEN.
   actions: write
 
-# Keep the active dispatch alive during a wave of build completions.
-# GitHub supersedes only the pending tick; `index-publish.yml`'s own
-# concurrency group likewise retains one running and one pending publish.
+# Keep one active tick at a time.
 concurrency:
   group: index-publish-cron
   cancel-in-progress: false
@@ -41,29 +36,35 @@ jobs:
       # A configured edge URL turns the publish run's `report` on: it
       # reports each slice to the scheduler; unset, it publishes the
       # index and skips reporting — the workflow never probes.
-      # A `workflow_run` tick also forwards the rustc the completed run's
-      # `<rustc>-<task_id>` title names; a Cron Trigger or manual tick leaves
-      # the input empty and index-publish takes the stable channel.
+      # Resolving the current stable channel here lets every tick pass an
+      # explicit `inputs[rustc_version]`, so `index-publish.yml` skips its
+      # `resolve-rustc` job on every cron dispatch.
       - name: Dispatch index-publish on the release tag
         env:
           GH_TOKEN: ${{ github.token }}
           STOW_EDGE_URL: ${{ vars.STOW_EDGE_URL }}
-          EVENT_NAME: ${{ github.event_name }}
-          RUN_TITLE: ${{ github.event.workflow_run.display_title }}
-          # A tag-triggered run's `head_branch` is the tag name.
-          RUN_REF: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
-            ref="$RUN_REF"
-          else
-            ref="$GITHUB_REF_NAME"
-          fi
-          args=(--method POST -f "ref=$ref")
-          if [ -n "$STOW_EDGE_URL" ]; then
-            args+=(-f 'inputs[report]=true')
-          fi
-          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
-            args+=(-f "inputs[rustc_version]=${RUN_TITLE%%-*}")
-          fi
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/index-publish.yml/dispatches" "${args[@]}"
+          stable_rustc="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 \
+            https://static.rust-lang.org/dist/channel-rust-stable.toml \
+            | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
+          completed_since="$(date -u -d '30 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"
+          rustcs="$(gh api -X GET \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/build-crate.yml/runs?status=completed&per_page=100" \
+            | jq -s -r --arg stable "$stable_rustc" --arg since "$completed_since" '
+                ([$stable] + [
+                  (.[0].workflow_runs // [])[]
+                  | select(.conclusion == "success" and (.updated_at // "") >= $since)
+                  | .display_title
+                  | select(type == "string")
+                  | split("-")[0]
+                  | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                ]) | unique[]')"
+          while IFS= read -r rustc; do
+            [ -n "$rustc" ] || continue
+            args=(--method POST -f "ref=$GITHUB_REF_NAME" -f "inputs[rustc_version]=$rustc")
+            if [ -n "$STOW_EDGE_URL" ]; then
+              args+=(-f 'inputs[report]=true')
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/index-publish.yml/dispatches" "${args[@]}"
+          done <<< "$rustcs"

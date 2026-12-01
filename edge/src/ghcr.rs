@@ -346,5 +346,6 @@ pub async fn verify_records_artifact(
         task_id,
         build,
         config.trust_mode,
-    ))
+    )
+    .await)
 }
