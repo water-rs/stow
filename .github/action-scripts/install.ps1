@@ -1,17 +1,28 @@
 $ErrorActionPreference = 'Stop'
 
+$configDir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'stow'
+$configFile = Join-Path $configDir 'config.toml'
+$wanted = "# managed by water-rs/stow/local`n[cache]`nremote = false`n"
+
 if ($env:STOW_LOCAL_ONLY -eq '1') {
-  $configDir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'stow'
-  $configFile = Join-Path $configDir 'config.toml'
-  $wanted = "[cache]`nremote = false`n"
   if (Test-Path -LiteralPath $configFile) {
     $existing = [System.IO.File]::ReadAllText($configFile)
-    if ($existing -ne $wanted) {
+    if ($existing -cne $wanted) {
       throw "$configFile already exists with custom contents; refusing to overwrite it"
     }
   }
   New-Item -ItemType Directory -Force -Path $configDir | Out-Null
   [System.IO.File]::WriteAllText($configFile, $wanted, [System.Text.UTF8Encoding]::new($false))
+} elseif (Test-Path -LiteralPath $configFile -PathType Leaf) {
+  $item = Get-Item -LiteralPath $configFile
+  if (-not $item.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
+    $existing = [System.IO.File]::ReadAllText($configFile)
+    if ($existing -ceq $wanted) {
+      # Clear the local-only file left by an earlier `water-rs/stow/local` job
+      # on a reused self-hosted runner without touching any operator-authored config.
+      Remove-Item -LiteralPath $configFile
+    }
+  }
 }
 
 $version = $env:STOW_VERSION

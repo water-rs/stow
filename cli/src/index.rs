@@ -22,7 +22,7 @@ use std::io::Write as _;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_lite::StreamExt as _;
 use serde::{Deserialize, Serialize};
@@ -208,30 +208,30 @@ type SliceCell = Arc<tokio::sync::OnceCell<IndexSlice>>;
 /// The verified slices a long-lived process holds across builds of one
 /// cache directory, by `(target, rustc_version)`.
 ///
-/// A held slice serves a later build inside `index_refresh_interval` as long
-/// as the on-disk slice pointer's `manifest_digest` still matches what this
-/// process holds — avoiding re-reading and decoding the slice blob when
-/// nothing changed, while picking up an out-of-process `stow index refresh`,
-/// `stow setup`, or `stow clean` on the very next build. Past the interval
-/// the next build asks the registry as it always did, and holds the answer.
+/// A held slice serves a later build as long as the on-disk slice pointer's
+/// `manifest_digest` still matches what this process holds AND that pointer's
+/// `fetched_at` is still inside `index_refresh_interval` — the same freshness
+/// rule [`fetch_slice`] uses — avoiding re-reading and decoding the slice blob
+/// when nothing changed, picking up an out-of-process `stow index refresh`,
+/// `stow setup`, or `stow clean` on the very next build, and never extending a
+/// disk-loaded slice's freshness past its pointer's validation time. An empty
+/// slice with no on-disk pointer is bounded by when this process observed it.
 #[derive(Debug, Clone, Default)]
 pub struct HeldSlices {
     slices: Arc<std::sync::Mutex<BTreeMap<(String, String), HeldSlice>>>,
 }
 
-/// A slice and when this process obtained it.
+/// A slice and when this process observed it (used only when no on-disk
+/// pointer exists, i.e. an empty slice for an unindexed target).
 type HeldSlice = (std::time::Instant, IndexSlice);
 
 impl HeldSlices {
-    fn fresh(&self, key: &(String, String), within: Duration) -> Option<IndexSlice> {
+    fn get(&self, key: &(String, String)) -> Option<HeldSlice> {
         let slices = self
             .slices
             .lock()
             .expect("the held slices' lock is never held across a panic");
-        slices
-            .get(key)
-            .filter(|(obtained, _)| obtained.elapsed() < within)
-            .map(|(_, slice)| slice.clone())
+        slices.get(key).cloned()
     }
 
     fn hold(&self, key: (String, String), slice: IndexSlice) {
@@ -274,11 +274,20 @@ impl SliceFetches {
         };
         cell.get_or_try_init(|| async {
             if let Some(held) = &self.held
-                && let Some(slice) = held.fresh(&key, config.index_refresh_interval)
-                && cached_slice_pointer_digest(config, target, rustc_version).await?
-                    == slice.manifest_digest
+                && let Some((obtained, slice)) = held.get(&key)
             {
-                return Ok(slice);
+                let pointer = read_pointer(&slice_dir(config, target, rustc_version)).await?;
+                let reusable = match (&slice.manifest_digest, pointer.as_ref()) {
+                    (Some(held_digest), Some(pointer)) => {
+                        pointer.manifest_digest == *held_digest
+                            && pointer_is_fresh(pointer, config.index_refresh_interval)
+                    }
+                    (None, None) => obtained.elapsed() < config.index_refresh_interval,
+                    _ => false,
+                };
+                if reusable {
+                    return Ok(slice);
+                }
             }
             let slice = ensure_slice(config, target, rustc_version).await?;
             if let Some(held) = &self.held {
@@ -1197,6 +1206,7 @@ pub fn index_test_row(c_metadata: &str) -> stow_types::index::ArtifactIndexRow {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use stow_types::identity::{TargetTriple, WireRustcVersion};
     use stow_types::index::{ARTIFACT_INDEX_FORMAT_VERSION, ArtifactIndexHeader, ArtifactIndexRow};
@@ -1678,6 +1688,104 @@ mod tests {
             "a zero interval holds nothing past the build that fetched it"
         );
         assert!(!Arc::ptr_eq(&after_refresh.index, &refetched.index));
+    }
+
+    /// Loading an existing slice from disk into `HeldSlices` must not restart
+    /// its freshness interval from the load time: expiry tracks the on-disk
+    /// pointer's `fetched_at`, and a stale fallback after a registry error is
+    /// not held as fresh either.
+    #[tokio::test]
+    async fn a_held_slice_expires_at_the_pointers_fetched_at_not_the_load_time() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let registry_hits = Arc::new(AtomicUsize::new(0));
+        let registry = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = registry.local_addr().expect("local addr");
+        let hits_clone = Arc::clone(&registry_hits);
+        std::thread::spawn(move || {
+            for stream in registry.incoming() {
+                let mut stream = stream.expect("accept");
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let read = std::io::Read::read(&mut stream, &mut buffer).expect("read");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .expect("respond");
+            }
+        });
+
+        let mut config = StowConfig {
+            cache: crate::config::CacheLayers::default(),
+            registry_base_url: format!("http://{address}"),
+            index_refresh_interval: Duration::from_secs(600),
+            ..test_config(tempdir.path())
+        };
+        let dir = slice_dir(&config, TARGET, RUSTC);
+        let blob = stow_shim::encode_index(&test_index(vec![test_row("aaaa")])).expect("encode");
+        commit_slice(&dir, "sha256:aaaa", blob, 1)
+            .await
+            .expect("commit");
+        write_test_pointer(
+            &dir,
+            SlicePointer {
+                manifest_digest: "sha256:aaaa".to_owned(),
+                fetched_at: now_secs().saturating_sub(540),
+                row_count: 1,
+            },
+        )
+        .await;
+
+        // First build loads the 9-minute-old slice from disk without hitting
+        // the registry; a second build inside the remaining 1-minute window
+        // reuses the held Arc.
+        let held = HeldSlices::default();
+        let first = SliceFetches::backed_by(held.clone())
+            .ensure(&config, TARGET, RUSTC)
+            .await
+            .expect("load fresh disk slice");
+        let second = SliceFetches::backed_by(held.clone())
+            .ensure(&config, TARGET, RUSTC)
+            .await
+            .expect("reuse held slice inside remaining window");
+        assert!(Arc::ptr_eq(&first.index, &second.index));
+        assert_eq!(registry_hits.load(Ordering::SeqCst), 0);
+
+        // Once the pointer's `fetched_at` is past `index_refresh_interval`,
+        // the daemon must revalidate even though `HeldSlices::hold` ran just
+        // moments ago.
+        config.index_refresh_interval = Duration::from_secs(500);
+        let after_expiry = SliceFetches::backed_by(held.clone())
+            .ensure(&config, TARGET, RUSTC)
+            .await
+            .expect("revalidate and fall back to cached slice on 404");
+        assert_eq!(after_expiry.manifest_digest.as_deref(), Some("sha256:aaaa"));
+        assert!(!Arc::ptr_eq(&first.index, &after_expiry.index));
+        let hits_after_first_expiry = registry_hits.load(Ordering::SeqCst);
+        assert!(
+            hits_after_first_expiry > 0,
+            "expired on-disk pointer must trigger registry revalidation"
+        );
+
+        // Because revalidation failed and left `fetched_at` stale on disk, a
+        // subsequent build must not treat the fallback slice as freshly held.
+        let after_fallback = SliceFetches::backed_by(held)
+            .ensure(&config, TARGET, RUSTC)
+            .await
+            .expect("retry revalidation after stale fallback");
+        assert!(
+            registry_hits.load(Ordering::SeqCst) > hits_after_first_expiry,
+            "stale fallback must not suppress the next build's revalidation"
+        );
+        assert!(!Arc::ptr_eq(&after_expiry.index, &after_fallback.index));
     }
 
     /// stow#817: with a cached slice and a registry that cannot confirm
