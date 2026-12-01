@@ -102,6 +102,16 @@ pub struct SandboxRequest<'a> {
     /// The driver's relay to the daemon when the build has a session; a
     /// passthrough cargo registers none and gets no IPC socket.
     pub ipc: Option<IpcRouter>,
+    /// Allow direct loopback outbound connections (`127.0.0.1` / `::1`) inside
+    /// the sandbox. Enabled only for test runs (`stow test` / `stow nextest`),
+    /// never for ordinary builds (`build.rs` / proc-macros stay strictly
+    /// restricted to the proxy).
+    pub allow_loopback_outbound: bool,
+    /// When `Some`, tighten `protect` mode to read-only host + allowlisted
+    /// writes (build outputs, `CARGO_TARGET_TMPDIR`, sandbox `TMPDIR`, and
+    /// these extra writable paths) so `stow test` / `stow nextest` enforces
+    /// `[test_sandbox] mode = "pure"` without double-nesting sandboxes.
+    pub test_pure_writes: Option<&'a [PathBuf]>,
 }
 
 /// The network policy the sandbox holds, spelled in the variant so
@@ -315,6 +325,21 @@ async fn create_sandbox<N: NetworkPolicy>(
     })
 }
 
+/// Record denied accesses from a test sandbox into the shared daily audit log.
+pub fn record_denied_accesses(
+    dir: &Path,
+    files: usize,
+    level: &'static str,
+    denials: &[heel::Denial],
+) -> stow_types::error::Result<()> {
+    DeniedAccessLog {
+        dir: dir.to_path_buf(),
+        files,
+        level,
+    }
+    .record(denials)
+}
+
 /// Where a build's denied accesses are written: one line of JSON per denial in
 /// a daily file beside heel's network audit files, the oldest removed past
 /// `files`.
@@ -417,34 +442,33 @@ async fn confined_builder<N: NetworkPolicy>(
     builder = builder
         .process_isolation(heel::ProcessIsolation::Subreaper)
         .broker_sync_wake_up(false)
-        .audit_file_read_denials(request.isolation.config.audit_file_read_denials);
+        .audit_file_read_denials(request.isolation.config.audit_file_read_denials)
+        .allow_loopback_outbound(
+            request.allow_loopback_outbound
+                && (!cfg!(windows) || request.confinement.network_allowed()),
+        );
     let (env_names, grants): (Vec<String>, Vec<(PathBuf, Access, &'static str)>) = match request
         .confinement
     {
         Confinement::Protect => {
+            let cargo_home = crate::config::require_cargo_home()?;
+            // The denylists are the whole read and write policy; the
+            // home-directory data protections of the strict preset
+            // would deny toolchain state a build reads, so they are
+            // off, and the hardware toggles stay closed. Under Linux
+            // pure test isolation, `protect_user_home(true)` stops
+            // heel's Landlock ruleset from granting `$HOME`/`/home`
+            // writable while `/` is granted read-only below.
+            let mut security = SecurityConfigBuilder::from_permissive()
+                .allow_tcc_prompts(false)
+                .allow_hardware(false);
+            if cfg!(target_os = "linux") && request.test_pure_writes.is_some() {
+                security = security.protect_user_home(true);
+            }
             builder = builder
                 .filesystem_strict(false)
-                .security(
-                    // The denylists are the whole read and write policy; the
-                    // home-directory data protections of the strict preset
-                    // would deny toolchain state a build reads, so they are
-                    // off, and the hardware toggles stay closed.
-                    SecurityConfigBuilder::from_permissive()
-                        .allow_tcc_prompts(false)
-                        .allow_hardware(false)
-                        .build(),
-                )
-                .writable_file_system(true)
-                .read_denylist(read_denylist(request))
-                .write_denylist(
-                    WriteDenylist::persistence()
-                        .deny(request.run_dir.path())
-                        .except(
-                            // Cargo's private git clones: their hooks are never run
-                            // by a user, and cargo creates and removes them itself.
-                            crate::config::require_cargo_home()?.join("git"),
-                        ),
-                );
+                .security(security.build())
+                .read_denylist(read_denylist(request));
             let env_names = protect_env_names(
                 std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()),
             );
@@ -453,14 +477,21 @@ async fn confined_builder<N: NetworkPolicy>(
             // `cargo clean` (stow#823).
             create_output_dirs(request)?;
             let mut grants = protect_grants(request);
-            grants.extend(
-                toolchain_grants(
-                    request,
-                    &crate::config::require_cargo_home()?,
-                    rustup_home().as_deref(),
-                )
-                .await?,
-            );
+            grants.extend(toolchain_grants(request, &cargo_home, rustup_home().as_deref()).await?);
+            if let Some(extra_writes) = request.test_pure_writes {
+                builder = builder.writable_file_system(false);
+                pure_test_grants(&cargo_home, extra_writes, &mut grants)?;
+            } else {
+                builder = builder.writable_file_system(true).write_denylist(
+                    WriteDenylist::persistence()
+                        .deny(request.run_dir.path())
+                        .except(
+                            // Cargo's private git clones: their hooks are never run
+                            // by a user, and cargo creates and removes them itself.
+                            cargo_home.join("git"),
+                        ),
+                );
+            }
             (env_names, grants)
         }
         Confinement::Strict | Confinement::Offline => {
@@ -520,6 +551,55 @@ async fn confined_builder<N: NetworkPolicy>(
         builder = builder.grant(path, access);
     }
     Ok(builder)
+}
+
+/// Grants applied when `stow test` / `stow nextest` runs under
+/// `[test_sandbox] mode = "pure"` on macOS or Linux.
+fn pure_test_grants(
+    cargo_home: &Path,
+    extra_writes: &[PathBuf],
+    grants: &mut Vec<(PathBuf, Access, &'static str)>,
+) -> stow_types::error::Result<()> {
+    if cfg!(target_os = "linux") {
+        grants.push((
+            PathBuf::from("/"),
+            Access::READ,
+            "read-only host filesystem under Linux pure test isolation (with credentials carved out)",
+        ));
+    }
+    ensure_package_cache_lock(cargo_home)?;
+    grants.push((
+        cargo_home.join(".package-cache"),
+        Access::READ | Access::WRITE,
+        "cargo's package-cache lock under pure test isolation",
+    ));
+    if let Some(target_tmpdir) = std::env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from) {
+        std::fs::create_dir_all(&target_tmpdir).map_err(|error| {
+            stow_types::stow_error!(
+                "create CARGO_TARGET_TMPDIR {}: {error}",
+                target_tmpdir.display()
+            )
+        })?;
+        grants.push((
+            target_tmpdir,
+            Access::WRITE | Access::EXEC,
+            "CARGO_TARGET_TMPDIR for integration tests",
+        ));
+    }
+    for path in extra_writes {
+        if !path.exists() {
+            return Err(stow_types::stow_error!(
+                "[test_sandbox] write grant {} does not exist",
+                path.display()
+            ));
+        }
+        grants.push((
+            path.clone(),
+            Access::WRITE | Access::EXEC,
+            "an explicit [test_sandbox] write grant",
+        ));
+    }
+    Ok(())
 }
 
 /// The credential table plus the daemon: its socket cannot be connected to
@@ -593,6 +673,7 @@ async fn run<N: heel::NetworkPolicy>(
         .command(command.program.clone())
         .args(command.args.iter().cloned())
         .envs(command.envs.iter().cloned())
+        .env(crate::test_sandbox::STOW_IN_SANDBOX_ENV, "1")
         .current_dir(&command.current_dir)
         .status()
         .await
@@ -1741,6 +1822,8 @@ mod tests {
             cargo_dir: Path::new("/tmp"),
             cargo_args: &args,
             ipc: None,
+            allow_loopback_outbound: false,
+            test_pure_writes: None,
         };
         let targets = build_targets(&request);
         assert_eq!(
@@ -1786,6 +1869,8 @@ mod tests {
             cargo_dir: Path::new("/tmp/host-project"),
             cargo_args: &host_args,
             ipc: None,
+            allow_loopback_outbound: false,
+            test_pure_writes: None,
         };
         let cross_build = SandboxRequest {
             confinement: Confinement::Offline,
@@ -1802,6 +1887,8 @@ mod tests {
             cargo_dir: Path::new("/tmp/cross-project"),
             cargo_args: &cross_args,
             ipc: None,
+            allow_loopback_outbound: false,
+            test_pure_writes: None,
         };
         assert_eq!(
             stow_identity().expect("the identity builds"),
@@ -1875,6 +1962,8 @@ mod tests {
                 cargo_dir: workspace.path(),
                 cargo_args: &args,
                 ipc: None,
+                allow_loopback_outbound: false,
+                test_pure_writes: None,
             };
             let config =
                 smol::block_on(confined_builder(SandboxConfigBuilder::default(), &request))

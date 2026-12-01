@@ -4700,6 +4700,16 @@ async fn run_cargo_passthrough_sandboxed(
     if !source_roots.contains(&manifest_root) {
         source_roots.push(manifest_root);
     }
+    let is_test_action = matches!(action, "test" | "nextest");
+    let test_sandbox_config = if is_test_action {
+        Some(crate::config::load_test_sandbox_config(&project.env)?)
+    } else {
+        None
+    };
+    let test_pure_writes = test_sandbox_config
+        .as_ref()
+        .filter(|cfg| cfg.mode == crate::test_sandbox::TestSandboxMode::Pure)
+        .map(|cfg| cfg.write.as_slice());
     let run_dir = crate::daemon::RunDir::locate_resolved()?;
     let request = crate::sandbox::SandboxRequest {
         confinement,
@@ -4716,6 +4726,8 @@ async fn run_cargo_passthrough_sandboxed(
         cargo_dir: current_dir,
         cargo_args,
         ipc: None,
+        allow_loopback_outbound: is_test_action,
+        test_pure_writes,
     };
     let sandbox = crate::sandbox::BuildSandbox::create(request).await?;
     envs.extend(crate::sandbox::toolchain_envs()?);
@@ -5204,6 +5216,16 @@ async fn sandboxed_cargo_run(
             plan.project.facts.workspace_root.clone(),
         ]
     };
+    let is_test_action = matches!(plan.action, "test" | "nextest");
+    let test_sandbox_config = if is_test_action {
+        Some(crate::config::load_test_sandbox_config(&plan.project.env)?)
+    } else {
+        None
+    };
+    let test_pure_writes = test_sandbox_config
+        .as_ref()
+        .filter(|cfg| cfg.mode == crate::test_sandbox::TestSandboxMode::Pure)
+        .map(|cfg| cfg.write.as_slice());
     let run_dir = crate::daemon::RunDir::locate_resolved()?;
     let request = crate::sandbox::SandboxRequest {
         confinement,
@@ -5220,6 +5242,8 @@ async fn sandboxed_cargo_run(
         cargo_dir: plan.current_dir,
         cargo_args: plan.cargo_args,
         ipc: Some(router),
+        allow_loopback_outbound: is_test_action,
+        test_pure_writes,
     };
     let sandbox = crate::sandbox::BuildSandbox::create(request).await?;
     let endpoint = sandbox.ipc_endpoint().ok_or_else(|| {
@@ -6949,6 +6973,7 @@ mod tests {
             cc_launcher: "/tools/stow-cc-launcher".to_owned(),
             cc_compiler: "/tools/stow-cc".to_owned(),
             cxx_compiler: "/tools/stow-cxx".to_owned(),
+            test_runner: "/tools/stow-test-runner".to_owned(),
             runtime_executable: PathBuf::from("/usr/local/bin/stow-cli"),
         };
         let plan = CargoRunPlan {

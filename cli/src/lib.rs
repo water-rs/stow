@@ -68,6 +68,7 @@ mod stats;
 mod term_style;
 #[cfg(test)]
 mod test_edge;
+mod test_sandbox;
 mod toolchain;
 mod unit_node;
 mod verify;
@@ -204,11 +205,12 @@ enum FastWrapper {
     Rustc(WrapperCommandArgs),
     Cc(WrapperCommandArgs),
     BuildScript(WrapperCommandArgs),
+    TestRunner(WrapperCommandArgs),
 }
 
 fn parse_wrapper_fast_path(args: &[OsString]) -> Option<FastWrapper> {
     let role = args.get(1).and_then(|arg| arg.to_str())?;
-    if role != "rustc" && role != "cc" && role != "build-script" {
+    if role != "rustc" && role != "cc" && role != "build-script" && role != "test-runner" {
         return None;
     }
     let rest = args.get(2..)?;
@@ -229,7 +231,8 @@ fn parse_wrapper_fast_path(args: &[OsString]) -> Option<FastWrapper> {
     Some(match role {
         "rustc" => FastWrapper::Rustc(command),
         "cc" => FastWrapper::Cc(command),
-        _ => FastWrapper::BuildScript(command),
+        "build-script" => FastWrapper::BuildScript(command),
+        _ => FastWrapper::TestRunner(command),
     })
 }
 
@@ -243,6 +246,7 @@ fn run_wrapper_fast_path(
         FastWrapper::Rustc(command) => run_rustc_wrapper(&command),
         FastWrapper::Cc(command) => run_cc_wrapper(&command),
         FastWrapper::BuildScript(command) => run_build_script_wrapper(&command),
+        FastWrapper::TestRunner(command) => test_sandbox::run_test_runner(&command),
     }
 }
 
@@ -380,7 +384,7 @@ fn strip_cargo_subcommand_word(mut args: Vec<OsString>) -> Vec<OsString> {
 fn is_wrapper_args(args: &[OsString]) -> bool {
     matches!(
         args.get(1).map(OsString::as_os_str),
-        Some(arg) if arg == "rustc" || arg == "cc" || arg == "build-script"
+        Some(arg) if arg == "rustc" || arg == "cc" || arg == "build-script" || arg == "test-runner"
     )
 }
 
@@ -487,6 +491,7 @@ async fn run_cli(
         CliCommand::Rustc(command) => return run_rustc_wrapper(&command),
         CliCommand::Cc(command) => return run_cc_wrapper(&command),
         CliCommand::BuildScript(command) => return run_build_script_wrapper(&command),
+        CliCommand::TestRunner(command) => return test_sandbox::run_test_runner(&command),
         CliCommand::Predict(command) => Box::pin(cargo_cmd::predict(command, state_db)).await,
         CliCommand::Setup(args) => commands::setup_project(args, state_db).await,
         CliCommand::Uninstall => commands::uninstall_project(state_db).await,
@@ -531,6 +536,7 @@ const fn subcommand_name(command: &CliCommand) -> &'static str {
         CliCommand::Rustc(_) => "rustc",
         CliCommand::Cc(_) => "cc",
         CliCommand::BuildScript(_) => "build-script",
+        CliCommand::TestRunner(_) => "test-runner",
         CliCommand::Daemon(_) => "daemon",
         CliCommand::PurgeCacheDir(_) => "purge-cache-dir",
         CliCommand::DrainMisses(_) => "drain-misses",

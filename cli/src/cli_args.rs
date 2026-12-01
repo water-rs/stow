@@ -156,6 +156,8 @@ pub enum Command {
     Cc(WrapperCommandArgs),
     #[command(name = "build-script", hide = true)]
     BuildScript(WrapperCommandArgs),
+    #[command(name = "test-runner", hide = true)]
+    TestRunner(WrapperCommandArgs),
     #[command(name = "__purge-cache-dir", hide = true)]
     PurgeCacheDir(PurgeCacheDirArgs),
     /// `stow __drain-misses <target_dir>`: post the miss admissions a
@@ -359,6 +361,10 @@ pub struct SetupArgs {
     /// Skip installing the periodic `stow index refresh` scheduled task.
     #[arg(long)]
     pub no_schedule: bool,
+    /// Skip wiring `target.<host_triple>.runner` for sandboxed `cargo test`
+    /// and `cargo nextest` runs (removing any previously stow-placed runner).
+    #[arg(long)]
+    pub no_test_runner: bool,
     /// Apply the setup plan without prompting for confirmation on an
     /// interactive terminal.
     #[arg(short = 'y', long)]
