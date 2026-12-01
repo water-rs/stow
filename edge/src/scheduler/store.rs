@@ -676,7 +676,7 @@ pub async fn write_published_changes(
 }
 
 /// Write the buffered `(key, payload)` rows as one UPSERT: at most
-/// [`STATEMENT_ROWS`] rows, about 512 KiB of payload, so the JavaScript
+/// [`STATEMENT_ROWS`] rows, about 1 MiB of payload, so the JavaScript
 /// heap holds one statement's strings, never a second copy of the graph.
 async fn flush_upserts(db: &DurableDb, pending: &mut Vec<(i64, String)>) -> Result<(), QueueError> {
     if pending.is_empty() {
@@ -979,7 +979,7 @@ struct SnapshotRow {
 }
 
 /// Read the snapshot: the watermark, then the chunks in batches of
-/// [`STATEMENT_ROWS`] rows per statement — about 512 KiB of payload, the
+/// [`STATEMENT_ROWS`] rows per statement — about 1 MiB of payload, the
 /// most the JavaScript heap holds live for the read — each row
 /// decoding into the graph as it is read, so the serialized image is
 /// never held whole. Then the meter checkpoint's row. Returns the
@@ -2898,10 +2898,10 @@ mod tests {
         let cell = GraphCell::default();
         let mut graph = Graph::default();
 
-        // Stage a multi-row `Staged` bucket (>512 KiB -> 2 sub-rows) so we can
+        // Stage a multi-row `Staged` bucket (>112 KiB -> multiple sub-rows) so we can
         // verify both: (1) non-shrinking incremental snapshots emit ZERO
         // `DELETE FROM snapshot_chunks`, and (2) completing the staged report
-        // shrinks that bucket from 2 rows to 0 and deletes its stale sub-rows.
+        // shrinks that bucket to 0 and deletes its stale sub-rows.
         let names: Vec<String> = (0..22_000u32).map(|i| format!("shrink-{i:05}")).collect();
         let part0_rows: Vec<_> = names
             .iter()

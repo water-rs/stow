@@ -1183,16 +1183,16 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         // 1,518 published = 3,010. Measured on workerd: 96 statements,
         // 2,893 rows read.
         // Snapshot rows raised from 64 KiB (`STATEMENT_ROWS = 16`) to
-        // 512 KiB (`STATEMENT_ROWS = 2`): 2 × 512 KiB keeps the same
-        // 1 MiB per-statement payload bound while cutting
-        // `snapshot_chunks` row counts ~5-8× (105 rows on a seeded 480k
-        // fixture, ~160 after the prior drives' buckets; bound 320
-        // snapshot rows, <= 160 SELECT statements). Rows read: 320
-        // snapshot + 128 tail + 4 (watermark, meter, checkpoint) +
-        // 1,518 published = 1,970.
+        // 112 KiB (`STATEMENT_ROWS = 9`, staying under V8's 128 KiB
+        // `kMaxRegularHeapObjectSize` so chunk strings stay in
+        // `NEW_SPACE` instead of promoting to `LO_SPACE`): 9 × 112 KiB
+        // keeps the ~1 MiB per-statement payload bound while cutting
+        // `snapshot_chunks` row counts ~1.75× (bound 850 snapshot rows,
+        // <= 95 SELECT statements). Rows read: 850 snapshot + 128 tail
+        // + 4 (watermark, meter, checkpoint) + 1,518 published = 2,500.
         name: "wake (snapshot + log replay)",
         statements: 225,
-        rows_read: 1970,
+        rows_read: 2500,
         rows_written: 5,
         wall_ms: 5000,
     },
@@ -1211,21 +1211,21 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         // 45 rows read and 45 written. workerd bills an upserted
         // snapshot row as a row read as well.
         //
-        // With 512 KiB snapshot rows (`CHUNK_TEXT_BYTES = 1 << 19`,
-        // `STATEMENT_ROWS = 2`), the widest ranges (`nodes`, `edges`,
-        // `intern`) fit in at most 2 rows instead of 13, and persisted
+        // With 112 KiB snapshot rows (`CHUNK_TEXT_BYTES = 112 * 1024`,
+        // `STATEMENT_ROWS = 9`), the widest ranges (`nodes`, `edges`,
+        // `intern`) fit in at most 8 rows instead of 13, and persisted
         // per-span row tracking skips no-op stale-tail `DELETE`s when a
         // span does not shrink. The batch dirties 18 spans (6 fixed +
-        // 2 × `fixture::DELTA_DEPENDENTS` = 18): at most 36 upserted
-        // rows (<= 18 upsert statements).
-        // Rows written: 36 upserts + 16 covered-log rows + 2 meta +
-        // 1 checkpoint + 45 published = 100.
-        // Rows read: 36 upserts + 16 covered-log rows + 1 covered-seq +
-        // 2 checkpoint + 2 meta + 45 published + 13 headroom = 115.
+        // 2 × `fixture::DELTA_DEPENDENTS` = 18): at most 144 upserted
+        // rows (<= 16 upsert statements).
+        // Rows written: 144 upserts + 16 covered-log rows + 2 meta +
+        // 1 checkpoint + 45 published = 208.
+        // Rows read: 144 upserts + 16 covered-log rows + 1 covered-seq +
+        // 2 checkpoint + 2 meta + 45 published + 15 headroom = 225.
         name: "snapshot write",
         statements: 39,
-        rows_read: 115,
-        rows_written: 100,
+        rows_read: 225,
+        rows_written: 208,
         wall_ms: 5000,
     },
 ];
