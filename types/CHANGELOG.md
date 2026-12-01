@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/water-rs/stow/compare/types/v0.21.17...types/v0.22.0) - 2026-11-30
+
+### Added
+
+- [**breaking**] build aarch64-unknown-linux-gnu natively on Linux ARM64 runners
+- *(scheduler,admin)* reconcile in-flight/published drift, probe lost deliveries, and make Cloudflare allowances runtime settings
+
+### Fixed
+
+- *(edge,admin)* defer backoff nodes, price snapshots/wakes/churn, deduplicate alerts, and fix idle startup timeout
+- *(scheduler,admin)* gate wake_plan during enterprise yield and price workflow_job traffic ([#1750](https://github.com/water-rs/stow/pull/1750))
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into fix/cli-remaining-issues
+- Merge remote-tracking branch 'origin/main' into perf/cli-cold-prefetch-and-buildscript
+- Merge pull request #1779 from water-rs/feat/prerelease-toolchain-preheat
+- Merge remote-tracking branch 'origin/main' into feat/prerelease-toolchain-preheat
+- Merge pull request #1776 from water-rs/chore/remove-resign-tool
+- *(ci,admin,oci)* remove one-time re-sign tool and refs/heads/main signing identity
+
 ## [0.21.17](https://github.com/water-rs/stow/compare/types/v0.21.16...types/v0.21.17) - 2026-11-28
 
 ### Fixed
