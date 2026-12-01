@@ -643,6 +643,9 @@ pub struct Graph {
     /// `None` until the first `set`, when
     /// [`queue::DEFAULT_MIN_CLI_VERSION`] applies.
     min_cli_version: Option<stow_types::api::MinCliVersionSetting>,
+    /// The operator's DO SQL cost-budget override: `None` until the
+    /// first `set`, when deploy bindings apply.
+    cost_budget: Option<stow_types::api::CostBudgetSetting>,
 
     /// Completions and failures per UTC hour and target byte — the
     /// admin status's trailing-day tally, since a published node keeps
@@ -3938,6 +3941,84 @@ impl Graph {
         self.min_cli_version = None;
     }
 
+    /// Effective DO SQL cost-budget config: the operator's runtime
+    /// `cost-budget set` overlaid onto the deploy bindings.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "monthly row allowances fit f64 exactly to 2^53"
+    )]
+    pub fn effective_cost_budget(
+        &self,
+        defaults: super::meter::CostBudgetConfig,
+    ) -> super::meter::CostBudgetConfig {
+        let Some(setting) = &self.cost_budget else {
+            return defaults;
+        };
+        super::meter::CostBudgetConfig {
+            multiplier: setting.multiplier,
+            do_rows_read_monthly: setting
+                .do_rows_read_monthly
+                .map_or(defaults.do_rows_read_monthly, |v| v as f64),
+            do_rows_written_monthly: setting
+                .do_rows_written_monthly
+                .map_or(defaults.do_rows_written_monthly, |v| v as f64),
+        }
+    }
+
+    /// The operator's stored `cost-budget set`, `None` until the first one.
+    pub const fn cost_budget_setting(&self) -> Option<&stow_types::api::CostBudgetSetting> {
+        self.cost_budget.as_ref()
+    }
+
+    /// `GET /cost-budget`'s body.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "positive monthly allowances are whole-row counts well inside u64"
+    )]
+    pub fn cost_budget_view(
+        &self,
+        defaults: super::meter::CostBudgetConfig,
+        now_ms: i64,
+    ) -> stow_types::api::CostBudget {
+        let effective = self.effective_cost_budget(defaults);
+        let today = utc_day(now_ms);
+        let (meter_day, today_rows_read, today_rows_written) = if self.meter.day == today {
+            (
+                self.meter.day.clone(),
+                self.meter.rows_read,
+                self.meter.rows_written,
+            )
+        } else {
+            (today, 0, 0)
+        };
+        stow_types::api::CostBudget {
+            setting: self.cost_budget.clone(),
+            multiplier: effective.multiplier,
+            do_rows_read_monthly: effective.do_rows_read_monthly.round() as u64,
+            do_rows_written_monthly: effective.do_rows_written_monthly.round() as u64,
+            daily_rows_read_budget: super::meter::daily_budget(
+                effective.do_rows_read_monthly,
+                effective.multiplier,
+            ),
+            daily_rows_written_budget: super::meter::daily_budget(
+                effective.do_rows_written_monthly,
+                effective.multiplier,
+            ),
+            meter_day,
+            today_rows_read,
+            today_rows_written,
+        }
+    }
+
+    /// Drop the stored cost-budget setting — the budget drives' restore
+    /// of the unset state the fixture seed wrote. No route reaches it:
+    /// an operator `set` has no clear.
+    pub fn restore_unset_cost_budget(&mut self) {
+        self.cost_budget = None;
+    }
+
     /// Drop the stored release-priority setting — the budget drives'
     /// restore of the unset state the fixture seed wrote. No route
     /// reaches it: an operator `set` has no clear.
@@ -4775,6 +4856,9 @@ impl Graph {
             }
             SchedulerEvent::MinCliVersion { setting } => {
                 self.min_cli_version = Some((**setting).clone());
+            }
+            SchedulerEvent::CostBudget { setting } => {
+                self.cost_budget = Some((**setting).clone());
             }
             SchedulerEvent::ReleasePriority { setting } => {
                 self.release_priority = Some((**setting).clone());

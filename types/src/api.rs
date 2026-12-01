@@ -1658,6 +1658,70 @@ pub struct MinCliVersionSetting {
     pub actor: String,
 }
 
+/// The scheduler Durable Object's self-metered SQL cost budget — wire
+/// shape of `GET`/`POST /api/v1/admin/cost-budget` and of the scheduler
+/// object's `/cost-budget` routes.
+///
+/// Until the first `set` the deploy bindings apply; an operator `set`
+/// overrides the daily budget multiplier (and optionally the monthly DO
+/// `rowsRead`/`rowsWritten` allowances) in force without a deploy, with
+/// no ceiling, expiry or reset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CostBudget {
+    /// The operator setting in force — absent until the first `set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setting: Option<CostBudgetSetting>,
+    /// Multiplier over the daily budget share in force.
+    pub multiplier: f64,
+    /// Monthly DO `rowsRead` allowance in force.
+    pub do_rows_read_monthly: u64,
+    /// Monthly DO `rowsWritten` allowance in force.
+    pub do_rows_written_monthly: u64,
+    /// Effective daily `rowsRead` budget in force.
+    pub daily_rows_read_budget: f64,
+    /// Effective daily `rowsWritten` budget in force.
+    pub daily_rows_written_budget: f64,
+    /// UTC day the live meter currently tracks (`YYYY-MM-DD`, empty before first statement).
+    pub meter_day: String,
+    /// Metered DO `rowsRead` on `meter_day`.
+    pub today_rows_read: u64,
+    /// Metered DO `rowsWritten` on `meter_day`.
+    pub today_rows_written: u64,
+}
+
+/// What an operator's `cost-budget set` wrote — `POST`'s request body.
+/// Only positivity/finiteness is checked: the operator is trusted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CostBudgetSet {
+    /// Multiplier over the daily budget share (finite and `> 0.0`).
+    pub multiplier: f64,
+    /// Optional override for monthly DO `rowsRead` allowance (`> 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub do_rows_read_monthly: Option<u64>,
+    /// Optional override for monthly DO `rowsWritten` allowance (`> 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub do_rows_written_monthly: Option<u64>,
+}
+
+/// The operator setting a `set` appended to the scheduler's log — the
+/// `SchedulerEvent::CostBudget` payload, the graph's in-memory copy and
+/// the snapshot's field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CostBudgetSetting {
+    /// Multiplier over the daily budget share.
+    pub multiplier: f64,
+    /// Optional override for monthly DO `rowsRead` allowance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub do_rows_read_monthly: Option<u64>,
+    /// Optional override for monthly DO `rowsWritten` allowance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub do_rows_written_monthly: Option<u64>,
+    /// ISO 8601 timestamp of the set.
+    pub set_at: String,
+    /// The verified `actor` claim of the operations run that set it.
+    pub actor: String,
+}
+
 /// The scheduler graph's memory lines (stow#1501) — wire shape of
 /// `GET`/`POST /api/v1/admin/memory-line` and of the scheduler object's
 /// `/memory-line` routes.
@@ -7770,6 +7834,13 @@ pub enum SchedulerEvent {
     MinCliVersion {
         /// The setting the log row recorded.
         setting: Box<MinCliVersionSetting>,
+    },
+    /// An operator's DO SQL cost-budget setting: overrides the daily
+    /// multiplier (and optionally monthly DO row allowances) in force
+    /// until the next `set`. There is no clear.
+    CostBudget {
+        /// The setting the log row recorded.
+        setting: Box<CostBudgetSetting>,
     },
     /// The dispatch freeze's transition record (`None` = cleared).
     Freeze {

@@ -78,7 +78,7 @@ non-secret `vars`, and the path-scoped `stow.waterui.dev/api/*` Worker route via
    `edge/src/scheduler/schema.sql`; the queue and recorded slices are
    destroyed. Before dropping the store, `stow-admin scheduler reset --yes`
    reads any operator settings already in force (`memory-line` even when
-   the graph cannot wake, plus `dispatch-rate`, `dispatch-cap`,
+   the graph cannot wake, plus `cost-budget`, `dispatch-rate`, `dispatch-cap`,
    `release-priority` and `min-cli-version` when the graph wakes) and
    re-applies them immediately after the reset (with `dispatch-rate`
    ahead of `dispatch-cap`) before `operations.yml` refills the store;
@@ -779,7 +779,7 @@ lists live in `edge/src/api.rs` (the
 | Routes | Workflows |
 |---|---|
 | `POST /api/v1/admin/dispatch-freeze` | `operations.yml` (`watchdog.yml` may also set `enabled = true`) |
-| `POST /api/v1/admin/dispatch-cap`, `POST /api/v1/admin/dispatch-rate`, `POST /api/v1/admin/release-priority`, `POST /api/v1/admin/min-cli-version`, `POST /api/v1/admin/memory-line`, `POST /api/v1/admin/queue/{retry,cancel,promote,purge}`, `POST /api/v1/admin/scheduler/reset`, the mock-only `POST /api/v1/admin/scheduler/budget[/seed,/rearm]` | `operations.yml` |
+| `POST /api/v1/admin/dispatch-cap`, `POST /api/v1/admin/dispatch-rate`, `POST /api/v1/admin/release-priority`, `POST /api/v1/admin/min-cli-version`, `POST /api/v1/admin/cost-budget`, `POST /api/v1/admin/memory-line`, `POST /api/v1/admin/queue/{retry,cancel,promote,purge}`, `POST /api/v1/admin/scheduler/reset`, the mock-only `POST /api/v1/admin/scheduler/budget[/seed,/rearm]` | `operations.yml` |
 | `POST /api/v1/scheduler/tasks/submit` | `operations.yml`, `preheat-admin.yml`, `preheat-missed.yml` |
 | `POST /api/v1/scheduler/tasks/submit-ids` | `operations.yml`, `preheat-admin.yml` |
 | `POST /api/v1/admin/scheduler/demand`, `POST /api/v1/admin/scheduler/demand-feed/{query,begin,page,complete,cleanup,deliver}` | `operations.yml`, `demand-feed.yml` |
@@ -824,7 +824,7 @@ rest get the edge URL and audience alone.
 under `--yes` where the command takes it: `scheduler reset`,
 `scheduler demand-feed`, `queue retry|cancel|promote|purge`,
 `dispatch-freeze engage|clear`, `dispatch-cap set`, `dispatch-rate set`,
-`release-priority set`, `min-cli-version set`, `memory-line set`, `submit`,
+`release-priority set`, `min-cli-version set`, `cost-budget set`, `memory-line set`, `submit`,
 `maintenance ensure|on|off|status`,
 `watchdog` (not `--dry-run`), `preheat binary|top-binaries|missed|manual`
 and `preheat projects submit`. It sends the argument list as a JSON array
@@ -873,7 +873,7 @@ vendor quotas and runtime settings:
 
 `stow-admin scheduler reset --yes` automatically snapshots and restores
 `memory-line` (stored outside the graph) and, whenever the graph can
-still wake before the reset, `dispatch-rate`, `dispatch-cap`,
+still wake before the reset, `cost-budget`, `dispatch-rate`, `dispatch-cap`,
 `release-priority` and `min-cli-version`. After resetting a store whose
 graph could **not** wake beforehand, re-apply `dispatch-rate` first and
 `dispatch-cap` second using the commands above.

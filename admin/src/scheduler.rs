@@ -7,9 +7,10 @@
 
 use clap::{Args, Subcommand};
 use stow_types::api::{
-    DispatchCapSet, DispatchCaps, DispatchRate, DispatchRateSet, MemoryLineSet, MemoryLines,
-    MinCliVersion, MinCliVersionSet, ReleasePriority, ReleasePrioritySet, SchedulerBudgetReport,
-    SchedulerBudgetRequest, SchedulerResetReport, SchedulerSeedReport,
+    CostBudget, CostBudgetSet, DispatchCapSet, DispatchCaps, DispatchRate, DispatchRateSet,
+    MemoryLineSet, MemoryLines, MinCliVersion, MinCliVersionSet, ReleasePriority,
+    ReleasePrioritySet, SchedulerBudgetReport, SchedulerBudgetRequest, SchedulerResetReport,
+    SchedulerSeedReport,
 };
 
 use crate::Edge;
@@ -100,19 +101,20 @@ pub async fn run(
 /// Runtime operator settings captured before a `scheduler reset` and
 /// re-applied immediately after `schema.sql` recreates the store,
 /// before `operations.yml` dispatches refill workflows.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 struct PreservedSettings {
     memory_line: Option<MemoryLineSet>,
     dispatch_rate: Option<DispatchRateSet>,
     dispatch_cap: Option<DispatchCapSet>,
     release_priority: Option<ReleasePrioritySet>,
     min_cli_version: Option<MinCliVersionSet>,
+    cost_budget: Option<CostBudgetSet>,
 }
 
 impl PreservedSettings {
     async fn capture(edge: &Edge) -> Self {
         // `memory-line` lives outside the graph: if this read fails the
-        // store is uninitialized (first deploy), so skip the four
+        // store is uninitialized (first deploy), so skip the
         // graph-backed probes; if it succeeds, preserve `memory_line`
         // even when the graph itself cannot wake.
         let Ok(memory) = edge
@@ -121,11 +123,12 @@ impl PreservedSettings {
         else {
             return Self::default();
         };
-        let (rate, cap, release, min_cli) = futures_util::join!(
+        let (rate, cap, release, min_cli, cost_budget) = futures_util::join!(
             edge.get_json::<DispatchRate>("/api/v1/admin/dispatch-rate"),
             edge.get_json::<DispatchCaps>("/api/v1/admin/dispatch-cap"),
             edge.get_json::<ReleasePriority>("/api/v1/admin/release-priority"),
             edge.get_json::<MinCliVersion>("/api/v1/admin/min-cli-version"),
+            edge.get_json::<CostBudget>("/api/v1/admin/cost-budget"),
         );
         Self {
             memory_line: memory.setting.map(|s| s.lines),
@@ -144,12 +147,23 @@ impl PreservedSettings {
                 .ok()
                 .and_then(|v| v.setting)
                 .map(|s| MinCliVersionSet { version: s.version }),
+            cost_budget: cost_budget
+                .ok()
+                .and_then(|v| v.setting)
+                .map(|s| CostBudgetSet {
+                    multiplier: s.multiplier,
+                    do_rows_read_monthly: s.do_rows_read_monthly,
+                    do_rows_written_monthly: s.do_rows_written_monthly,
+                }),
         }
     }
 
     async fn restore(self, edge: &Edge) -> stow_types::error::Result<()> {
         if let Some(plan) = &self.memory_line {
             let _: MemoryLines = edge.post_json("/api/v1/admin/memory-line", plan).await?;
+        }
+        if let Some(plan) = &self.cost_budget {
+            let _: CostBudget = edge.post_json("/api/v1/admin/cost-budget", plan).await?;
         }
         // Restore `dispatch-rate` strictly ahead of `dispatch-cap` so a
         // subsequent refill never sees a raised concurrency ceiling
@@ -430,6 +444,27 @@ mod tests {
                     }),
                 ),
             ),
+            (
+                "GET /api/v1/admin/cost-budget",
+                (
+                    StatusCode::OK,
+                    json!({
+                        "setting": {
+                            "multiplier": 4.0,
+                            "set_at": "2026-11-21T00:00:00Z",
+                            "actor": "lexoliu"
+                        },
+                        "multiplier": 4.0,
+                        "do_rows_read_monthly": 25_000_000_000_u64,
+                        "do_rows_written_monthly": 50_000_000_u64,
+                        "daily_rows_read_budget": 2_666_666_666.0,
+                        "daily_rows_written_budget": 5_333_333.0,
+                        "meter_day": "2026-12-01",
+                        "today_rows_read": 0,
+                        "today_rows_written": 0
+                    }),
+                ),
+            ),
         ])
     }
 
@@ -448,6 +483,22 @@ mod tests {
                         "normal_line_bytes": 75_000_000,
                         "small_line_bytes": 85_000_000,
                         "small_increment_bytes": 65_536
+                    }),
+                ),
+            ),
+            (
+                "POST /api/v1/admin/cost-budget",
+                (
+                    StatusCode::OK,
+                    json!({
+                        "multiplier": 4.0,
+                        "do_rows_read_monthly": 25_000_000_000_u64,
+                        "do_rows_written_monthly": 50_000_000_u64,
+                        "daily_rows_read_budget": 2_666_666_666.0,
+                        "daily_rows_written_budget": 5_333_333.0,
+                        "meter_day": "2026-12-01",
+                        "today_rows_read": 0,
+                        "today_rows_written": 0
                     }),
                 ),
             ),
@@ -484,6 +535,7 @@ mod tests {
             vec![
                 "POST /api/v1/admin/scheduler/reset",
                 "POST /api/v1/admin/memory-line",
+                "POST /api/v1/admin/cost-budget",
                 "POST /api/v1/admin/dispatch-rate",
                 "POST /api/v1/admin/dispatch-cap",
                 "POST /api/v1/admin/min-cli-version",
@@ -491,11 +543,16 @@ mod tests {
         );
         assert_eq!(
             posts[2].1,
+            json!({ "multiplier": 4.0 }),
+            "cost-budget restores ahead of refill"
+        );
+        assert_eq!(
+            posts[3].1,
             json!({ "max_runs_per_minute": 150 }),
             "dispatch-rate restores ahead of dispatch-cap"
         );
         assert_eq!(
-            posts[3].1,
+            posts[4].1,
             json!({ "max_concurrent_jobs": 500, "max_concurrent_macos_jobs": 60 })
         );
     }

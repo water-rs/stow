@@ -2094,6 +2094,8 @@ mod tests {
         "POST /release-priority",
         "GET /min-cli-version",
         "POST /min-cli-version",
+        "GET /cost-budget",
+        "POST /cost-budget",
         "GET /memory-line",
         "POST /memory-line",
         "GET /scheduler/demand-feed/status",

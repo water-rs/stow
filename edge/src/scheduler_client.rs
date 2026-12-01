@@ -21,6 +21,7 @@ const SCHEDULER_DISPATCH_CAP_URL: &str = "https://scheduler.internal/dispatch-ca
 const SCHEDULER_DISPATCH_RATE_URL: &str = "https://scheduler.internal/dispatch-rate";
 const SCHEDULER_RELEASE_PRIORITY_URL: &str = "https://scheduler.internal/release-priority";
 const SCHEDULER_MIN_CLI_VERSION_URL: &str = "https://scheduler.internal/min-cli-version";
+const SCHEDULER_COST_BUDGET_URL: &str = "https://scheduler.internal/cost-budget";
 const SCHEDULER_MEMORY_LINE_URL: &str = "https://scheduler.internal/memory-line";
 const SCHEDULER_ADMIN_STATUS_URL: &str = "https://scheduler.internal/admin/status";
 const SCHEDULER_TASKS_URL: &str = "https://scheduler.internal/tasks";
@@ -361,6 +362,24 @@ pub async fn set_min_cli_version(
     actor: &str,
 ) -> Result<stow_types::api::MinCliVersion, SchedulerClientError> {
     post_json_as(namespace, SCHEDULER_MIN_CLI_VERSION_URL, set, actor).await
+}
+
+/// The DO SQL cost budget in force, the operator setting behind it when
+/// one was set, and today's metered row totals.
+pub async fn get_cost_budget(
+    namespace: &CfDurableNamespace,
+) -> Result<stow_types::api::CostBudget, SchedulerClientError> {
+    get_json(namespace, SCHEDULER_COST_BUDGET_URL).await
+}
+
+/// The operator's `cost-budget set` — in force until the next `set`;
+/// the object answers the effective budget it now enforces.
+pub async fn set_cost_budget(
+    namespace: &CfDurableNamespace,
+    set: &stow_types::api::CostBudgetSet,
+    actor: &str,
+) -> Result<stow_types::api::CostBudget, SchedulerClientError> {
+    post_json_as(namespace, SCHEDULER_COST_BUDGET_URL, set, actor).await
 }
 
 /// The scheduler graph's memory lines in force and the operator setting
