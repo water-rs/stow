@@ -62,8 +62,8 @@ struct SkillTargetPlan {
     mode: SkillPlanMode,
 }
 
-/// Read-only plan of every path and setting `stow setup` will create, update,
-/// or clean before anything touches disk.
+/// Read-only plan of every path and setting `stow setup` will create or update
+/// before anything touches disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SetupPlan {
     cargo_config_path: PathBuf,
@@ -81,7 +81,6 @@ struct SetupPlan {
     real_cxx: Option<String>,
     build_dir: BuildDirPlacement,
     mold: mold::GlobalMoldPlan,
-    stale_project_configs: Vec<PathBuf>,
     daemon_service: Option<DaemonServicePlan>,
     index_refresh_schedule: Option<SchedulePlan>,
     skill_targets: Vec<SkillTargetPlan>,
@@ -95,7 +94,6 @@ struct SetupOutcome {
     build_dir: BuildDirPlacement,
     mold_bin_dir: Option<PathBuf>,
     selects_mold: bool,
-    cleaned_stale_configs: Vec<PathBuf>,
     daemon_service: Option<DaemonServicePlan>,
     index_refresh_schedule: Option<SchedulePlan>,
     installed_skills: Vec<PathBuf>,
@@ -285,14 +283,6 @@ fn render_setup_plan_extras(out: &mut String, plan: &SetupPlan, palette: Palette
             format!("{} {note}", skill.path.display()),
         );
     }
-    for stale in &plan.stale_project_configs {
-        push_kv(
-            out,
-            palette,
-            "stale cleanup",
-            format!("{} {}", stale.display(), palette.warn("(strip stow keys)")),
-        );
-    }
     if plan.fetch_index_slice {
         push_kv(
             out,
@@ -367,14 +357,6 @@ fn render_setup_complete(outcome: &SetupOutcome, palette: Palette) -> String {
         "build-dir",
         outcome.build_dir.value_text(),
     );
-    for path in &outcome.cleaned_stale_configs {
-        push_kv(
-            &mut out,
-            palette,
-            "cleaned",
-            format!("stale stow wiring from {}", path.display()),
-        );
-    }
     if let Some(service) = &outcome.daemon_service {
         match service {
             DaemonServicePlan::LaunchAgent { plist, .. } => {
@@ -420,7 +402,6 @@ fn render_setup_complete(outcome: &SetupOutcome, palette: Palette) -> String {
 }
 
 struct PreparedSetup {
-    current_dir: PathBuf,
     cargo_home: PathBuf,
     resolved_wrappers: ResolvedWrapperPlan,
     stow_config: StowConfig,
@@ -432,7 +413,6 @@ async fn prepare_setup(
     args: &SetupArgs,
     state_db: &StateDb,
 ) -> stow_types::error::Result<PreparedSetup> {
-    let current_dir = std::env::current_dir().wrap_err("resolve current directory")?;
     let cargo_home = config::require_cargo_home()?;
     let config_path = cargo_home.join("config.toml");
     let env = SessionEnv::of_this_process()?;
@@ -449,7 +429,6 @@ async fn prepare_setup(
     let resolved_wrappers = resolve_wrapper_executables(&cargo_home)?;
     let planned_shims = wrapper_shim::planned_wrapper_shims(&resolved_wrappers.shims_dir);
     let cargo_config_exists = async_fs::metadata(&config_path).await.is_ok();
-    let stale_configs = stale_project_configs(&current_dir, &cargo_home);
     let build_dir = match user_build_dir(&cargo_home, &env)? {
         Some(user) => BuildDirPlacement::User(user),
         None if args.no_build_dir => BuildDirPlacement::Disabled,
@@ -486,14 +465,12 @@ async fn prepare_setup(
         real_cxx,
         build_dir,
         mold: mold_plan,
-        stale_project_configs: stale_configs,
         daemon_service: planned_daemon_service()?,
         index_refresh_schedule: planned_index_schedule(args)?,
         skill_targets: planned_skill_targets(args, interactive)?,
         fetch_index_slice: stow_config.cache.reaches_network(),
     };
     Ok(PreparedSetup {
-        current_dir,
         cargo_home,
         resolved_wrappers,
         stow_config,
@@ -543,7 +520,6 @@ async fn apply_setup(
 ) -> stow_types::error::Result<SetupOutcome> {
     let mold_bin_dir = mold::apply_global_plan(&prepared.plan.mold).await?;
     let wrappers = materialize_wrappers(&prepared.resolved_wrappers)?;
-    let cleaned = clean_stale_project_configs(&prepared.current_dir, &prepared.cargo_home)?;
     let (config_path, selects_mold) = write_cargo_config(
         &prepared.cargo_home,
         &wrappers,
@@ -622,7 +598,6 @@ async fn apply_setup(
         build_dir: prepared.plan.build_dir.clone(),
         mold_bin_dir,
         selects_mold,
-        cleaned_stale_configs: cleaned,
         daemon_service: installed_service,
         index_refresh_schedule: installed_schedule,
         installed_skills,
@@ -1203,7 +1178,6 @@ struct StatusReport {
     remote: RemoteDaemonStatus,
     summary: stats::StatsSummary,
     local: stats::LocalStats,
-    stale_project_configs: Vec<PathBuf>,
 }
 
 /// Format a `hits / (hits + misses)` percentage, or `None` with zero lookups.
@@ -1254,18 +1228,6 @@ fn render_status_report(report: &StatusReport, palette: Palette) -> String {
     render_remote_daemon_section(&mut out, &report.remote, palette);
     let _ = writeln!(out);
     render_cache_perf_section(&mut out, report.summary, report.local, palette);
-    if !report.stale_project_configs.is_empty() {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "{}", palette.warn("Warnings"));
-        for path in &report.stale_project_configs {
-            let _ = writeln!(
-                out,
-                "  {} {} — left by an older stow; `stow setup` removes it",
-                palette.warn("stale stow wiring:"),
-                path.display()
-            );
-        }
-    }
     out
 }
 
@@ -1404,7 +1366,7 @@ fn render_cache_perf_section(
 }
 
 /// `stow status`: print Cargo wrapper wiring, remote and daemon state,
-/// cache performance counters, and any stale per-project wiring.
+/// and cache performance counters.
 pub async fn status_project(state_db: &StateDb) -> stow_types::error::Result<()> {
     let cargo_home = config::require_cargo_home()?;
     let config_path = cargo_home.join("config.toml");
@@ -1500,15 +1462,11 @@ pub async fn status_project(state_db: &StateDb) -> stow_types::error::Result<()>
         daemon,
     };
 
-    let stale_project_configs = std::env::current_dir()
-        .map_or_default(|current_dir| stale_project_configs(&current_dir, &cargo_home));
-
     let report = StatusReport {
         cargo,
         remote,
         summary,
         local,
-        stale_project_configs,
     };
     write_stdout(&render_status_report(&report, Palette::for_stdout()))?;
 
@@ -2319,115 +2277,6 @@ pub fn configured_cxx_compiler(target: &str) -> Option<String> {
 /// falling back to the OS account directory (consistent with [`config::cargo_home`]).
 fn user_home_dir() -> Option<PathBuf> {
     config::home_dir_with(|key| std::env::var_os(key))
-}
-
-/// Whether `path` sits directly inside `cargo_home` (covering both
-/// `config.toml` and legacy `config`, and comparing canonical paths when
-/// available so symlinked paths like `/var` vs `/private/var` still match).
-fn is_config_under_cargo_home(path: &Path, cargo_home: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    if parent == cargo_home {
-        return true;
-    }
-    match (
-        std::fs::canonicalize(parent),
-        std::fs::canonicalize(cargo_home),
-    ) {
-        (Ok(parent), Ok(cargo_home)) => parent == cargo_home,
-        _ => false,
-    }
-}
-
-/// Every global Cargo home whose `config.toml` / `config` must never be
-/// mistaken for a per-project config: the active `cargo_home` plus the
-/// default `~/.cargo` of both the process environment and the OS account.
-fn excluded_cargo_homes(cargo_home: &Path) -> Vec<PathBuf> {
-    let mut homes = vec![cargo_home.to_path_buf()];
-    if let Some(home) = user_home_dir() {
-        let default_cargo = home.join(".cargo");
-        if !homes.contains(&default_cargo) {
-            homes.push(default_cargo);
-        }
-    }
-    if let Some(home) = dirs::home_dir() {
-        let default_cargo = home.join(".cargo");
-        if !homes.contains(&default_cargo) {
-            homes.push(default_cargo);
-        }
-    }
-    homes
-}
-
-/// `.cargo/config.toml` files in `dir`'s ancestors that still carry stow's
-/// old per-project wiring — they shadow the global config. `cargo_home` is
-/// passed explicitly so `cargo-config2` never falls back to the process
-/// `CARGO_HOME` during tests, and every global Cargo home (`cargo_home`
-/// itself as well as `~/.cargo`) is excluded so overriding `CARGO_HOME` under
-/// `~` never strips the user's global `~/.cargo/config.toml`. Returns every
-/// file holding a stow-owned value.
-fn stale_project_configs(dir: &Path, cargo_home: &Path) -> Vec<PathBuf> {
-    let excluded = excluded_cargo_homes(cargo_home);
-    stale_project_configs_excluding(dir, cargo_home, &excluded)
-}
-
-fn stale_project_configs_excluding(
-    dir: &Path,
-    cargo_home: &Path,
-    excluded_homes: &[PathBuf],
-) -> Vec<PathBuf> {
-    let mut stale = Vec::new();
-    for path in cargo_config2::Walk::with_cargo_home(dir, Some(cargo_home.to_path_buf())) {
-        if excluded_homes
-            .iter()
-            .any(|home| is_config_under_cargo_home(&path, home))
-        {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(document) = contents.parse::<DocumentMut>() else {
-            continue;
-        };
-        if document_is_stow_wired(&document) || document_build_dir_is_stow(&document) {
-            stale.push(path);
-        }
-    }
-    stale
-}
-
-/// Remove stow's old per-project wiring from every ancestor
-/// `.cargo/config.toml` of `dir`, returning the cleaned paths. Keys are
-/// removed by value — only entries pointing at stow's shims or tools dir —
-/// so a user's own `CC`, `COMPILER_PATH` or `rustc-wrapper` survives.
-fn clean_stale_project_configs(
-    dir: &Path,
-    cargo_home: &Path,
-) -> stow_types::error::Result<Vec<PathBuf>> {
-    let excluded = excluded_cargo_homes(cargo_home);
-    clean_stale_project_configs_excluding(dir, cargo_home, &excluded)
-}
-
-fn clean_stale_project_configs_excluding(
-    dir: &Path,
-    cargo_home: &Path,
-    excluded_homes: &[PathBuf],
-) -> stow_types::error::Result<Vec<PathBuf>> {
-    let mut cleaned = Vec::new();
-    for path in stale_project_configs_excluding(dir, cargo_home, excluded_homes) {
-        let contents =
-            std::fs::read_to_string(&path).wrap_err_with(|| format!("read {}", path.display()))?;
-        let mut document = contents
-            .parse::<DocumentMut>()
-            .wrap_err_with(|| format!("parse {}", path.display()))?;
-        clean_stow_owned_entries(&mut document, LinkerSelection::Strip);
-        std::fs::write(&path, document.to_string())
-            .wrap_err_with(|| format!("write {}", path.display()))?;
-        cleaned.push(path);
-    }
-    Ok(cleaned)
 }
 
 /// Whether `document`'s own entries select mold — a `linker` naming it
@@ -3276,110 +3125,6 @@ mod tests {
         ));
     }
 
-    /// Setup walking ancestors removes the stale project file and reports
-    /// it; a config that is stow-wired by value in `cwd` is rewritten even
-    /// though the global config is elsewhere.
-    #[tokio::test]
-    async fn clean_stale_project_configs_removes_only_stow_wiring() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let project = tempdir.path().join("proj");
-        let cargo_dir = project.join(".cargo");
-        std::fs::create_dir_all(&cargo_dir).expect("create .cargo");
-        let stale = cargo_dir.join("config.toml");
-        std::fs::write(
-            &stale,
-            "[env]\nCC = \"/tmp/stow-tools/stow-cc\"\nOBJC = \"/usr/bin/clang\"\n",
-        )
-        .expect("seed stale config");
-        let untouched_dir = project.join("nested/.cargo");
-        std::fs::create_dir_all(&untouched_dir).expect("create nested .cargo");
-        let untouched = untouched_dir.join("config.toml");
-        std::fs::write(&untouched, "[env]\nCC = \"/usr/bin/clang\"\n").expect("seed user config");
-
-        let global_home = tempdir.path().join("elsewhere");
-        std::fs::create_dir_all(&global_home).expect("create elsewhere cargo home");
-        let global_config = global_home.join("config.toml");
-        let global_contents = "[build]\nrustc-wrapper = \"/tmp/stow-tools/stow-rustc-wrapper\"\n";
-        std::fs::write(&global_config, global_contents).expect("seed global config");
-
-        let cleaned = super::clean_stale_project_configs(&project, &global_home).expect("clean");
-        assert_eq!(cleaned, vec![stale.clone()]);
-        assert_eq!(
-            std::fs::read_to_string(&global_config).expect("read global config"),
-            global_contents
-        );
-        let text = std::fs::read_to_string(&stale).expect("read cleaned");
-        assert!(!text.contains("stow-cc"), "stow entry survived:\n{text}");
-        assert!(text.contains("OBJC"), "user entry dropped:\n{text}");
-        assert_eq!(
-            std::fs::read_to_string(&untouched).expect("read user config"),
-            "[env]\nCC = \"/usr/bin/clang\"\n"
-        );
-    }
-
-    /// stow#1749 — overriding `CARGO_HOME` while running inside a directory
-    /// under `$HOME` must never strip `$HOME/.cargo/config.toml` or legacy
-    /// `config` files under either Cargo home, while still cleaning real
-    /// per-project `.cargo/config.toml` files below `$HOME`.
-    #[test]
-    fn clean_stale_project_configs_preserves_home_cargo_config_when_cargo_home_overridden() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let fake_home = tempdir.path().join("home-user");
-        let home_cargo = fake_home.join(".cargo");
-        std::fs::create_dir_all(&home_cargo).expect("create fake ~/.cargo");
-        let home_config_toml = home_cargo.join("config.toml");
-        let home_config_legacy = home_cargo.join("config");
-        let home_contents = "[build]\nrustc-wrapper = \"/Users/u/.cargo/stow/shims/abc/stow-rustc-wrapper\"\n\n[env]\nCC = \"/Users/u/.cargo/stow/shims/abc/stow-cc\"\n";
-        std::fs::write(&home_config_toml, home_contents).expect("seed ~/.cargo/config.toml");
-        std::fs::write(&home_config_legacy, home_contents).expect("seed ~/.cargo/config");
-
-        let project = fake_home.join("coding/app");
-        let project_cargo = project.join(".cargo");
-        std::fs::create_dir_all(&project_cargo).expect("create project .cargo");
-        let project_stale = project_cargo.join("config.toml");
-        std::fs::write(
-            &project_stale,
-            "[env]\nCC = \"/tmp/stow-tools/stow-cc\"\nOBJC = \"/usr/bin/clang\"\n",
-        )
-        .expect("seed project stale config");
-
-        let isolated_cargo_home = tempdir.path().join("isolated-cargo-home");
-        std::fs::create_dir_all(&isolated_cargo_home).expect("create isolated CARGO_HOME");
-        let isolated_legacy = isolated_cargo_home.join("config");
-        std::fs::write(&isolated_legacy, home_contents).expect("seed isolated CARGO_HOME/config");
-
-        let excluded = vec![isolated_cargo_home.clone(), home_cargo];
-        let cleaned =
-            super::clean_stale_project_configs_excluding(&project, &isolated_cargo_home, &excluded)
-                .expect("clean");
-
-        assert_eq!(cleaned, vec![project_stale.clone()]);
-        assert_eq!(
-            std::fs::read_to_string(&home_config_toml).expect("read ~/.cargo/config.toml"),
-            home_contents,
-            "~/.cargo/config.toml must remain untouched"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&home_config_legacy).expect("read ~/.cargo/config"),
-            home_contents,
-            "~/.cargo/config must remain untouched"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&isolated_legacy).expect("read isolated CARGO_HOME/config"),
-            home_contents,
-            "$CARGO_HOME/config must remain untouched"
-        );
-        let project_after = std::fs::read_to_string(&project_stale).expect("read project config");
-        assert!(
-            !project_after.contains("stow-cc"),
-            "project stale entry survived:\n{project_after}"
-        );
-        assert!(
-            project_after.contains("OBJC"),
-            "user project entry dropped:\n{project_after}"
-        );
-    }
-
     /// stow#623 — an "already configured" run (`prepare_global` answered
     /// `None`) must leave the document it wrote byte-identical, and a
     /// later provisioned run identical again: the selection is only ever
@@ -3448,42 +3193,6 @@ mod tests {
             text.contains("COMPILER_PATH"),
             "compiler path dropped:\n{text}"
         );
-    }
-
-    /// The stale-config walk still strips stow's linker selection from a
-    /// project config — the global file owns that wiring.
-    #[test]
-    fn clean_stale_project_configs_strips_the_linker_selection() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let cargo_dir = tempdir.path().join("proj/.cargo");
-        std::fs::create_dir_all(&cargo_dir).expect("create .cargo");
-        let stale = cargo_dir.join("config.toml");
-        std::fs::write(
-            &stale,
-            "[env]\n\
-             CC = \"/tmp/stow-tools/stow-cc\"\n\
-             COMPILER_PATH = { value = \"/tmp/stow-tools/mold/bin\", force = true }\n\
-             \n[target.'cfg(target_os = \"linux\")']\n\
-             rustflags = [\"-C\", \"link-arg=-fuse-ld=mold\", \"-C\", \"debuginfo=2\"]\n",
-        )
-        .expect("seed stale config");
-
-        let cleaned = super::clean_stale_project_configs(
-            &tempdir.path().join("proj"),
-            &tempdir.path().join("elsewhere"),
-        )
-        .expect("clean");
-        assert_eq!(cleaned, vec![stale.clone()]);
-        let text = std::fs::read_to_string(&stale).expect("read cleaned");
-        assert!(
-            !text.contains("fuse-ld=mold"),
-            "linker selection survived:\n{text}"
-        );
-        assert!(
-            !text.contains("COMPILER_PATH"),
-            "compiler path survived:\n{text}"
-        );
-        assert!(text.contains("debuginfo=2"), "user flag dropped:\n{text}");
     }
 
     /// `stow update` refuses a receipt recorded for a different install
@@ -3856,7 +3565,6 @@ mod tests {
                 bin_dir: PathBuf::from("/Users/u/.local/share/stow/tools/mold/bin"),
                 needs_download: true,
             },
-            stale_project_configs: vec![PathBuf::from("/work/proj/.cargo/config.toml")],
             daemon_service: Some(super::DaemonServicePlan::LaunchAgent {
                 plist: PathBuf::from("/Users/u/Library/LaunchAgents/dev.waterui.stow.plist"),
                 label: "dev.waterui.stow".to_owned(),
@@ -3902,7 +3610,6 @@ mod tests {
             "shims: /Users/u/.cargo/stow/shims/0123456789abcdef",
             "launch agent: /Users/u/Library/LaunchAgents/dev.waterui.stow.plist (dev.waterui.stow)",
             "agent skill: /Users/u/.agents/skills/stow/SKILL.md (install)",
-            "stale cleanup: /work/proj/.cargo/config.toml (strip stow keys)",
             "index slice: x86_64-unknown-linux-gnu / rustc 1.91.1",
         ] {
             assert!(
@@ -4028,7 +3735,6 @@ mod tests {
                 bytes_served: 134_637_158,
                 bytes_downloaded: 44_145_049,
             },
-            stale_project_configs: vec![PathBuf::from("/work/old/.cargo/config.toml")],
         };
 
         let plain = super::render_status_report(&report, crate::term_style::Palette::plain());
@@ -4055,8 +3761,6 @@ mod tests {
             "cpu-saved: 14.2 min",
             "bytes-served: 128.4 MiB",
             "bytes-downloaded: 42.1 MiB",
-            "Warnings",
-            "stale stow wiring: /work/old/.cargo/config.toml",
         ] {
             assert!(
                 plain.contains(expected),
@@ -4092,7 +3796,6 @@ mod tests {
             },
             summary: crate::stats::StatsSummary::default(),
             local: crate::stats::LocalStats::default(),
-            stale_project_configs: Vec::new(),
         };
         let unconf_plain =
             super::render_status_report(&unconfigured, crate::term_style::Palette::plain());
@@ -4100,7 +3803,6 @@ mod tests {
         assert!(unconf_plain.contains("remote-cache: off (local-only)"));
         assert!(unconf_plain.contains("daemon: not running"));
         assert!(unconf_plain.contains("rust-cache: 0 hits, 0 misses (—), 0 errors"));
-        assert!(!unconf_plain.contains("Warnings"));
     }
 
     #[test]

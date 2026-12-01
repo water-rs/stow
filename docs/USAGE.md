@@ -291,10 +291,9 @@ and `cc` wrappers. Run it once per machine; it's idempotent and
 preserves unrelated keys.
 
 Before writing any files in normal mode, `stow setup` computes and prints a
-plan listing every exact path and setting it will create, update, or clean
+plan listing every exact path and setting it will create or update
 (`$CARGO_HOME/config.toml` keys, shim directory, Linux `mold` linker if
-needed, daemon login service, stale per-project configs, and detected agent
-skill targets). On an interactive terminal (TTY stdin and stdout, without
+needed, daemon login service, and detected agent skill targets). On an interactive terminal (TTY stdin and stdout, without
 `CI` set), it asks for confirmation before modifying anything and aborts
 cleanly with zero writes if declined. Pass `-y` / `--yes` to apply without
 prompting; non-TTY invocations, `CI`, and `--github-env` always skip
@@ -549,10 +548,8 @@ from the shared cache rather than the per-repo Actions cache,
 
 Prints a grouped summary of the wrapper configuration `stow setup` wrote
 into the global cargo config (including `build-dir`), remote cache and
-non-spawning daemon state, rolling cache performance counters (hits,
-misses, hit rate, errors, CPU time saved, bytes served and downloaded), and
-any stale per-project wiring an older stow left in an ancestor
-`.cargo/config.toml` (`stow setup` removes it). Color is enabled on TTY
+non-spawning daemon state, and rolling cache performance counters (hits,
+misses, hit rate, errors, CPU time saved, bytes served and downloaded). Color is enabled on TTY
 stdout unless `NO_COLOR` is set (or forced with `CLICOLOR_FORCE`).
 
 ```
