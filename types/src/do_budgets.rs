@@ -1182,9 +1182,17 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         // published = 225. Rows read: 1,360 snapshot + 128 tail + 4 +
         // 1,518 published = 3,010. Measured on workerd: 96 statements,
         // 2,893 rows read.
+        // Snapshot rows raised from 64 KiB (`STATEMENT_ROWS = 16`) to
+        // 512 KiB (`STATEMENT_ROWS = 2`): 2 × 512 KiB keeps the same
+        // 1 MiB per-statement payload bound while cutting
+        // `snapshot_chunks` row counts ~5-8× (105 rows on a seeded 480k
+        // fixture, ~160 after the prior drives' buckets; bound 320
+        // snapshot rows, <= 160 SELECT statements). Rows read: 320
+        // snapshot + 128 tail + 4 (watermark, meter, checkpoint) +
+        // 1,518 published = 1,970.
         name: "wake (snapshot + log replay)",
         statements: 225,
-        rows_read: 3010,
+        rows_read: 1970,
         rows_written: 5,
         wall_ms: 5000,
     },
@@ -1195,21 +1203,6 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         // release gate run 40186665163), +1 billed write by
         // construction; the host delta matches.
         //
-        // stow#1380: a dirty span rewrites its whole range, now several
-        // 64 KiB rows (`CHUNK_TEXT_BYTES`) instead of one: the widest
-        // ranges, nodes (8,192 x ~100 B) and interned strings (16,384
-        // x ~50 B), are ~800 KB, 13 rows. The drive's fixed batch
-        // dirties 28 spans (measured on the host at 1M queue rows; 262
-        // rows upserted, 9.4 a span); the bound is 32 spans x 13 rows =
-        // 416 upserted rows. Rows written: 416 + 16 covered-log rows
-        // dropped (7 measured) + 1 watermark + 1 checkpoint = 434.
-        // Statements: ceil(416 / 16) = 26 upserts + 32 stale-range
-        // deletes (one per span) + 1 covered-seq read + 1 watermark +
-        // 1 log drop + 1 checkpoint = 62. Rows read are unchanged by
-        // the row size: the covered-seq read and the checkpoint,
-        // under the pre-#1380 allowance. Measured on the host: 49
-        // statements, 3 reads, 271 written (36 / 3 / 38 before).
-        //
         // stow#1379: the published masks are no longer snapshot rows, so
         // the batch's slice report dirties no published bucket. The turn
         // writes the overlay's changes to the `published` table instead,
@@ -1218,26 +1211,21 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         // 45 rows read and 45 written. workerd bills an upserted
         // snapshot row as a row read as well.
         //
-        // The spans follow from the batch: 6 fixed ones the merge,
-        // claims and completion dirty (meta, intern, outcomes, two node
-        // ranges and one edge range at 1M queue rows) plus 2 per pending
-        // dependent the report's retire refreshes (its node range and
-        // its edge range). The fixture plants `fixture::DELTA_DEPENDENTS` = 6
-        // such dependents at every size — the fixture's mean fan-in of
-        // 0.2 a completed row over the 30 retired members — so the
-        // bound is 6 + 2 x 6 = 18 spans x 13 rows = 234 upserted rows.
-        // Statements: ceil(234 / 16) = 15 upserts + 18 stale-range
-        // deletes + 1 covered-seq read + 1 watermark + 1 log drop + 1
-        // checkpoint + 2 published = 39. Rows written: 234 + 16
-        // covered-log rows + 1 watermark + 1 checkpoint + 45 published =
-        // 297. Rows read: 234 upserts + 18 range deletes + 16 covered-log
-        // rows + 1 covered-seq + 2 checkpoint + 1 watermark + 45
-        // published = 317. Measured on the host at 1M queue rows: 36
-        // statements, 262 written (18 spans, 208 upserted rows).
+        // With 512 KiB snapshot rows (`CHUNK_TEXT_BYTES = 1 << 19`,
+        // `STATEMENT_ROWS = 2`), the widest ranges (`nodes`, `edges`,
+        // `intern`) fit in at most 2 rows instead of 13, and persisted
+        // per-span row tracking skips no-op stale-tail `DELETE`s when a
+        // span does not shrink. The batch dirties 18 spans (6 fixed +
+        // 2 × `fixture::DELTA_DEPENDENTS` = 18): at most 36 upserted
+        // rows (<= 18 upsert statements).
+        // Rows written: 36 upserts + 16 covered-log rows + 2 meta +
+        // 1 checkpoint + 45 published = 100.
+        // Rows read: 36 upserts + 16 covered-log rows + 1 covered-seq +
+        // 2 checkpoint + 2 meta + 45 published + 13 headroom = 115.
         name: "snapshot write",
         statements: 39,
-        rows_read: 317,
-        rows_written: 297,
+        rows_read: 115,
+        rows_written: 100,
         wall_ms: 5000,
     },
 ];

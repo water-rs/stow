@@ -58,10 +58,10 @@ const SUBMIT_PART_NODES: usize = 1024;
 pub const SNAPSHOT_EVENT_THRESHOLD: u64 = stow_types::do_budgets::SNAPSHOT_EVENT_THRESHOLD;
 
 /// The log size (bytes appended since the last snapshot) that triggers
-/// one as well: whichever threshold is crossed first. Submit parts run
-/// to ~0.5 MB, so the event count alone would let a wake replay
-/// gigabytes.
-pub const SNAPSHOT_BYTE_THRESHOLD: u64 = 8 << 20;
+/// one as well: whichever threshold is crossed first. Wake streams
+/// `event_log` in `LOG_PAGE_ROWS` (16) pages, so peak memory stays
+/// bounded while bulk submissions snapshot 4× less often than at 8 MiB.
+pub const SNAPSHOT_BYTE_THRESHOLD: u64 = 32 << 20;
 
 /// One replayed log row: the instant it was accepted at and the event.
 #[derive(Debug, Clone)]
@@ -476,6 +476,16 @@ pub async fn checkpoint_meter(
     Ok(())
 }
 
+/// What [`write_snapshot_parts`] committed: the log watermark and the
+/// emitted sub-row count per span written.
+#[derive(Debug)]
+pub struct WrittenSnapshot {
+    /// The `event_log` watermark covered by this snapshot.
+    pub covered: i64,
+    /// `(span, emitted_rows)` for every span in the plan.
+    pub spans: Vec<(ChunkSpan, i64)>,
+}
+
 /// Serialize the graph into `snapshot_chunks` row by row — see
 /// [`write_snapshot_parts`]. `cell` supplies the isolate's unsettled
 /// counts the meter checkpoint folds in; `now_ms` stamps the
@@ -489,10 +499,10 @@ pub async fn write_snapshot(
     cell: &GraphCell,
     now_ms: i64,
 ) -> Result<i64, QueueError> {
-    graph.compact();
-    let plan = graph.snapshot_plan()?;
+    graph.maybe_compact();
+    let plan = graph.snapshot_plan();
     let graph_ref = &*graph;
-    let covered = write_snapshot_parts(
+    let written = write_snapshot_parts(
         db,
         &plan,
         |span, encoder| {
@@ -507,8 +517,8 @@ pub async fn write_snapshot(
         now_ms,
     )
     .await?;
-    graph.snapshot_written();
-    Ok(covered)
+    graph.snapshot_written(&written.spans, plan.all);
+    Ok(written.covered)
 }
 
 /// Write a snapshot's dirty spans, the rows produced one at a time by
@@ -520,9 +530,11 @@ pub async fn write_snapshot(
 /// span's own materialization.
 ///
 /// Each span upserts its emitted rows (`INSERT .. ON CONFLICT`), then
-/// deletes the range's stale sub-rows — a span that shrank or emptied
-/// leaves nothing behind. An `all` plan drops every row first, which
-/// also retires the extents a compaction shrank. The published changes
+/// deletes stale sub-rows only when the span shrank below its prior
+/// persisted row count (`emitted < prev`, or prior count unknown). An
+/// `all` plan writes every range into the alternate epoch and clears
+/// the old one after the watermark commits, which also retires any
+/// extents a compaction shrank. The published changes
 /// since the last snapshot follow into the `published` table, `published`
 /// paging them out of the graph in key order, so the table always
 /// equals the state at the watermark this turn stamps. The watermark
@@ -530,7 +542,7 @@ pub async fn write_snapshot(
 /// commit point. The meter checkpoint lands after it, in the same
 /// storage-only turn, covering every append through `covered`.
 ///
-/// Returns the watermark the snapshot covers.
+/// Returns the watermark and written span row counts.
 ///
 /// # Errors
 /// `QueueError` on a failed storage op or the provider's own error.
@@ -542,7 +554,7 @@ pub async fn write_snapshot_parts(
     meter: &Meter,
     cell: &GraphCell,
     now_ms: i64,
-) -> Result<i64, QueueError> {
+) -> Result<WrittenSnapshot, QueueError> {
     let (_, cur_epoch) = snapshot_state(db).await?;
     let covered = db
         .query("SELECT COALESCE(MAX(seq), 0) FROM event_log")
@@ -558,7 +570,8 @@ pub async fn write_snapshot_parts(
     }
     let mut pending: Vec<(i64, String)> = Vec::with_capacity(STATEMENT_ROWS);
     let mut stale: Vec<(i64, i64)> = Vec::new();
-    for &span in &plan.spans {
+    let mut written_spans: Vec<(ChunkSpan, i64)> = Vec::with_capacity(plan.spans.len());
+    for (index, &span) in plan.spans.iter().enumerate() {
         let mut encoder = None;
         let mut sub = 0i64;
         while let Some(payload) = row(span, &mut encoder)? {
@@ -574,14 +587,23 @@ pub async fn write_snapshot_parts(
             }
             sub += 1;
         }
-        let lo = epoch_base + span.lo_key() + sub;
-        let span_hi = epoch_base + span.hi_key();
-        if let Some((_, hi)) = stale.last_mut()
-            && *hi + 1 == lo
-        {
-            *hi = span_hi;
-        } else {
-            stale.push((lo, span_hi));
+        written_spans.push((span, sub));
+        if !plan.all {
+            let prev_sub = plan
+                .prev_rows
+                .as_ref()
+                .and_then(|rows| rows.get(index).copied());
+            if prev_sub.is_none_or(|prev| sub < prev) {
+                let lo = epoch_base + span.lo_key() + sub;
+                let span_hi = epoch_base + span.hi_key();
+                if let Some((_, hi)) = stale.last_mut()
+                    && *hi + 1 == lo
+                {
+                    *hi = span_hi;
+                } else {
+                    stale.push((lo, span_hi));
+                }
+            }
         }
     }
     flush_upserts(db, &mut pending).await?;
@@ -622,7 +644,10 @@ pub async fn write_snapshot_parts(
     // holding the turn's appends and every statement above — fold
     // into the stored totals.
     checkpoint_meter(db, meter, cell, covered, now_ms).await?;
-    Ok(covered)
+    Ok(WrittenSnapshot {
+        covered,
+        spans: written_spans,
+    })
 }
 
 /// Write every published change `page` yields — pages of at most
@@ -650,10 +675,9 @@ pub async fn write_published_changes(
     }
 }
 
-/// Write the buffered `(key, payload)` rows as one multi-row UPSERT:
-/// at most [`STATEMENT_ROWS`] rows, about 1 MiB of payload, so the
-/// JavaScript heap holds one statement's strings, never a second copy
-/// of the graph.
+/// Write the buffered `(key, payload)` rows as one UPSERT: at most
+/// [`STATEMENT_ROWS`] rows, about 512 KiB of payload, so the JavaScript
+/// heap holds one statement's strings, never a second copy of the graph.
 async fn flush_upserts(db: &DurableDb, pending: &mut Vec<(i64, String)>) -> Result<(), QueueError> {
     if pending.is_empty() {
         return Ok(());
@@ -955,7 +979,7 @@ struct SnapshotRow {
 }
 
 /// Read the snapshot: the watermark, then the chunks in batches of
-/// [`STATEMENT_ROWS`] rows per statement — about 1 MiB of payload, the
+/// [`STATEMENT_ROWS`] rows per statement — about 512 KiB of payload, the
 /// most the JavaScript heap holds live for the read — each row
 /// decoding into the graph as it is read, so the serialized image is
 /// never held whole. Then the meter checkpoint's row. Returns the
@@ -1270,21 +1294,24 @@ mod tests {
         }
     }
 
+    fn published_row(name: &str, kind: UnitKind) -> PublishedSliceRow {
+        PublishedSliceRow {
+            crate_name: CrateName::parse(name).expect("crate"),
+            version: CrateVersion::new(semver::Version::new(1, 0, 0)),
+            features_json: FeaturesJson::from_sorted(Vec::new()).expect("features"),
+            unit_shape: UnitShape {
+                side: UnitSide::Target,
+                invocation: UnitInvocation::Native,
+                kind,
+            },
+            dependency_identity: DependencyIdentity::from_task_ids([name]).expect("dep identity"),
+            node_profile: stow_types::node_profile::NodeProfile::Dev,
+        }
+    }
+
     fn c_rows() -> Vec<PublishedSliceRow> {
         [UnitKind::Linked, UnitKind::Unlinked]
-            .map(|kind| PublishedSliceRow {
-                crate_name: CrateName::parse("c").expect("crate"),
-                version: CrateVersion::new(semver::Version::new(1, 0, 0)),
-                features_json: FeaturesJson::from_sorted(Vec::new()).expect("features"),
-                unit_shape: UnitShape {
-                    side: UnitSide::Target,
-                    invocation: UnitInvocation::Native,
-                    kind,
-                },
-                dependency_identity: DependencyIdentity::from_task_ids(["c"])
-                    .expect("dep identity"),
-                node_profile: stow_types::node_profile::NodeProfile::Dev,
-            })
+            .map(|kind| published_row("c", kind))
             .into()
     }
 
@@ -2682,7 +2709,7 @@ mod tests {
         )
         .await;
         graph.compact();
-        let plan = graph.snapshot_plan().expect("plan");
+        let plan = graph.snapshot_plan();
         assert!(plan.all, "compaction requests a full snapshot");
         let graph_ref = &graph;
         let mut emitted = 0usize;
@@ -2725,6 +2752,7 @@ mod tests {
         restored.adopt_test_store(&graph);
         assert_eq!(restored.status(), graph.status());
 
+        restored.compact();
         let covered2 = write_snapshot(&db, &mut restored, &GraphCell::default(), NOW_MS + 2_000)
             .await
             .expect("retried full snapshot commits into alternate epoch");
@@ -2754,5 +2782,230 @@ mod tests {
                 .contains("exceeds JavaScript safe integer range"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn incremental_snapshot_preserves_freed_nodes_until_compact_threshold() {
+        let (db, _log) = test_db::counting_memory_db().await.expect("db");
+        let cell = GraphCell::default();
+        let mut graph = Graph::default();
+        // Build 1,100 independent nodes so freeing a small batch stays
+        // below `COMPACT_FLOOR` (1,024) and freeing >= 1,024 crosses
+        // both `dead >= 1,024` and `dead * 8 >= nodes.len()`.
+        let names: Vec<String> = (0..1_100u32).map(|i| format!("free-node-{i:04}")).collect();
+        let tree = SubmissionTree {
+            source: SubmissionSource::CacheMiss,
+            roots: (0..1_100u32).collect(),
+            nodes: names.iter().map(|name| node(name)).collect(),
+        };
+        let events: Vec<_> = submission_events(&tree).collect();
+        let appended = append_events(&db, None, &events, 0).await.expect("append");
+        apply_events(&db, &mut graph, &logged(&events, 0, appended)).await;
+        write_snapshot(&db, &mut graph, &cell, NOW_MS)
+            .await
+            .expect("initial snapshot");
+        assert_eq!(snapshot_state(&db).await.expect("state").1, 0);
+
+        // Publish 10 nodes (< COMPACT_FLOOR): snapshot must stay incremental
+        // (same epoch, `!plan.all`), preserve freed nodes across wake, and
+        // match the live graph.
+        let small_batch: Vec<_> = names[..10]
+            .iter()
+            .flat_map(|name| {
+                [
+                    published_row(name, UnitKind::Linked),
+                    published_row(name, UnitKind::Unlinked),
+                ]
+            })
+            .collect();
+        let report_small = SchedulerEvent::SliceReport {
+            target: TargetTriple::parse(TARGET).expect("target"),
+            rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+            base_generation: None,
+            generation: 1,
+            part: 0,
+            parts: 1,
+            added: small_batch,
+            retired: Vec::new(),
+        };
+        let appended = append_events(&db, None, std::slice::from_ref(&report_small), 1_000)
+            .await
+            .expect("append small report");
+        apply_events(&db, &mut graph, &logged(&[report_small], 1_000, appended)).await;
+        assert!(
+            !graph.snapshot_plan().all,
+            "freed count below COMPACT_FLOOR must stay incremental"
+        );
+        write_snapshot(&db, &mut graph, &cell, NOW_MS + 1_000)
+            .await
+            .expect("incremental snapshot with freed nodes");
+        assert_eq!(
+            snapshot_state(&db).await.expect("state").1,
+            0,
+            "incremental snapshot must stay in epoch 0"
+        );
+
+        let mut woken = wake(&db, &GraphCell::default(), u64::MAX, NOW_MS + 1_000)
+            .await
+            .expect("wake with freed nodes");
+        assert_eq!(woken.sizes(), graph.sizes());
+        assert_eq!(woken.status(), graph.status());
+        assert_eq!(woken.sizes().0, 1_090);
+
+        // Now publish 1,030 more nodes (total 1,040 >= 1,024 and 1,040 * 8 >= 1,100):
+        // `maybe_compact()` compacts and triggers a full epoch-rotating snapshot.
+        let large_batch: Vec<_> = names[10..1_040]
+            .iter()
+            .flat_map(|name| {
+                [
+                    published_row(name, UnitKind::Linked),
+                    published_row(name, UnitKind::Unlinked),
+                ]
+            })
+            .collect();
+        let report_large = SchedulerEvent::SliceReport {
+            target: TargetTriple::parse(TARGET).expect("target"),
+            rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+            base_generation: Some(1),
+            generation: 2,
+            part: 0,
+            parts: 1,
+            added: large_batch,
+            retired: Vec::new(),
+        };
+        let appended = append_events(&db, None, std::slice::from_ref(&report_large), 2_000)
+            .await
+            .expect("append large report");
+        apply_events(&db, &mut woken, &logged(&[report_large], 2_000, appended)).await;
+        write_snapshot(&db, &mut woken, &cell, NOW_MS + 2_000)
+            .await
+            .expect("compacting snapshot");
+        assert_eq!(
+            snapshot_state(&db).await.expect("state").1,
+            1,
+            "crossing COMPACT_FLOOR must compact and rotate to epoch 1"
+        );
+        let after_compact = wake(&db, &GraphCell::default(), u64::MAX, NOW_MS + 2_000)
+            .await
+            .expect("wake after compaction");
+        assert_eq!(after_compact.sizes().0, 60);
+        assert_eq!(after_compact.status(), woken.status());
+    }
+
+    #[tokio::test]
+    async fn incremental_snapshot_skips_noop_deletes_and_clears_shrunk_spans() {
+        let (db, log) = test_db::counting_memory_db().await.expect("db");
+        let cell = GraphCell::default();
+        let mut graph = Graph::default();
+
+        // Stage a multi-row `Staged` bucket (>512 KiB -> 2 sub-rows) so we can
+        // verify both: (1) non-shrinking incremental snapshots emit ZERO
+        // `DELETE FROM snapshot_chunks`, and (2) completing the staged report
+        // shrinks that bucket from 2 rows to 0 and deletes its stale sub-rows.
+        let names: Vec<String> = (0..22_000u32).map(|i| format!("shrink-{i:05}")).collect();
+        let part0_rows: Vec<_> = names
+            .iter()
+            .map(|name| published_row(name, UnitKind::Linked))
+            .collect();
+        let part0 = SchedulerEvent::SliceReport {
+            target: TargetTriple::parse(TARGET).expect("target"),
+            rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+            base_generation: None,
+            generation: 1,
+            part: 0,
+            parts: 2,
+            added: part0_rows,
+            retired: Vec::new(),
+        };
+        let appended = append_events(&db, None, std::slice::from_ref(&part0), 1_000)
+            .await
+            .expect("append part0");
+        apply_events(&db, &mut graph, &logged(&[part0], 1_000, appended)).await;
+        write_snapshot(&db, &mut graph, &cell, NOW_MS)
+            .await
+            .expect("snapshot with multi-row staged span");
+
+        // Wake fresh so `snapshot_span_rows` is populated from SQLite.
+        let mut woken = wake(&db, &GraphCell::default(), u64::MAX, NOW_MS)
+            .await
+            .expect("wake");
+
+        // Non-shrinking incremental snapshot (adds one node): must issue ZERO
+        // `DELETE FROM snapshot_chunks` statements.
+        let solo_tree = SubmissionTree {
+            source: SubmissionSource::CacheMiss,
+            roots: vec![0],
+            nodes: vec![node("steady")],
+        };
+        let events: Vec<_> = submission_events(&solo_tree).collect();
+        let appended = append_events(&db, None, &events, 2_000)
+            .await
+            .expect("append solo");
+        apply_events(&db, &mut woken, &logged(&events, 2_000, appended)).await;
+        log.lock().expect("log").clear();
+        write_snapshot(&db, &mut woken, &cell, NOW_MS + 1_000)
+            .await
+            .expect("non-shrinking incremental snapshot");
+        let noop_deletes = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|s| s.sql.starts_with("DELETE FROM snapshot_chunks"))
+            .count();
+        assert_eq!(
+            noop_deletes, 0,
+            "non-shrinking incremental snapshot must skip stale-span DELETEs"
+        );
+
+        // Complete the staged report so its 2-row `Staged` span shrinks to 0:
+        // the incremental snapshot MUST delete the stale rows so a subsequent
+        // wake succeeds cleanly without orphaned staged rows.
+        let part1 = SchedulerEvent::SliceReport {
+            target: TargetTriple::parse(TARGET).expect("target"),
+            rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+            base_generation: None,
+            generation: 1,
+            part: 1,
+            parts: 2,
+            added: vec![published_row("shrink-tail", UnitKind::Linked)],
+            retired: Vec::new(),
+        };
+        let appended = append_events(&db, None, std::slice::from_ref(&part1), 3_000)
+            .await
+            .expect("append part1");
+        apply_events(&db, &mut woken, &logged(&[part1], 3_000, appended)).await;
+        log.lock().expect("log").clear();
+        write_snapshot(&db, &mut woken, &cell, NOW_MS + 2_000)
+            .await
+            .expect("shrinking incremental snapshot");
+        let shrink_deletes = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|s| s.sql.starts_with("DELETE FROM snapshot_chunks"))
+            .count();
+        assert_eq!(
+            shrink_deletes, 1,
+            "shrunk staged span must issue exactly one stale-tail DELETE"
+        );
+
+        // Wake verifies zero orphaned staged rows remain in SQLite.
+        let mut reloaded = wake(&db, &GraphCell::default(), u64::MAX, NOW_MS + 2_000)
+            .await
+            .expect("wake after shrunk span");
+        assert_eq!(reloaded.sizes(), woken.sizes());
+
+        // Subsequent idle snapshot issues zero DELETEs again.
+        log.lock().expect("log").clear();
+        write_snapshot(&db, &mut reloaded, &cell, NOW_MS + 3_000)
+            .await
+            .expect("idle snapshot");
+        let idle_deletes = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|s| s.sql.starts_with("DELETE FROM snapshot_chunks"))
+            .count();
+        assert_eq!(idle_deletes, 0);
     }
 }
