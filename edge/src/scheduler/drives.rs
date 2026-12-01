@@ -4343,8 +4343,8 @@ pub const DRIVES: &[Drive] = &[
         // into a fresh graph — the only operation that reads the
         // graph's bulk. Bounded by the snapshot chunks plus the
         // `SNAPSHOT_EVENT_THRESHOLD`-bounded tail. Rows are billed,
-        // statements are not: the chunks are 512 KiB rows read one per
-        // statement, the tail pages 16 rows to a statement — the
+        // statements are not: the chunks are 112 KiB rows read in batches
+        // of `STATEMENT_ROWS`, the tail pages 16 rows to a statement — the
         // derivation is the drive's budget row in `DO_BUDGETS`. The
         // published masks are table rows, not chunks (stow#1379): the
         // replay reads the rows its tail events name, one keyed
@@ -4379,8 +4379,8 @@ pub const DRIVES: &[Drive] = &[
         // `fixture::DELTA_DEPENDENTS` dependents the fixture plants on
         // its members at every size — so the snapshot's rows scale with
         // the events since the last one, never with the stored graph. A
-        // dirty span rewrites its whole range as 512 KiB rows (at most 2
-        // for the widest), upserted one per statement, and skips stale-tail
+        // dirty span rewrites its whole range as 112 KiB rows (at most 8
+        // for the widest), upserted in batches of `STATEMENT_ROWS`, and skips stale-tail
         // deletes whenever the span did not shrink; the derivation
         // is the drive's budget row in `DO_BUDGETS`. The turn also
         // writes the published overlay (the batch's slice report) to the

@@ -10,7 +10,7 @@
 //! `published` table holds them and the snapshot's storage turn
 //! upserts the changes since the last one (`store.rs`); only their count
 //! rides the head. A row closes at
-//! `CHUNK_TEXT_BYTES` (512 KiB) of text, so a range whose items spill
+//! `CHUNK_TEXT_BYTES` (112 KiB) of text, so a range whose items spill
 //! past one row — a skewed bucket, a long run of nodes — splits into
 //! sub-rows; `sub` bounds a range to `SNAPSHOT_SPAN_ROWS` of them.
 //!
@@ -52,24 +52,26 @@ use crate::errors::QueueError;
 
 /// The payload text one row carries, about: a range's row closes once
 /// its encoded items reach this size, so a row is this plus at most
-/// one item. 512 KiB keeps each row — and the JavaScript string it
-/// crosses the heap as — well under SQLite's row bound while cutting
-/// `snapshot_chunks` row counts by 8× relative to 64 KiB rows.
-const CHUNK_TEXT_BYTES: usize = 1 << 19;
+/// one item. 112 KiB stays strictly under V8's 128 KiB
+/// `kMaxRegularHeapObjectSize` (even plus one trailing item and string
+/// header) so chunk strings stay in regular `NEW_SPACE` instead of
+/// promoting to old `LO_SPACE` on first scavenge, while nearly halving
+/// `snapshot_chunks` row counts relative to 64 KiB rows.
+const CHUNK_TEXT_BYTES: usize = 112 * 1024;
 
 /// The binary bytes that encode to [`CHUNK_TEXT_BYTES`] of base64.
 const CHUNK_BINARY_BYTES: usize = CHUNK_TEXT_BYTES / 4 * 3;
 
-/// Rows per 1 MiB statement: how many [`CHUNK_TEXT_BYTES`] rows a wake
+/// Rows per ~1 MiB statement: how many [`CHUNK_TEXT_BYTES`] rows a wake
 /// read or a snapshot upsert carries so that one statement holds about
-/// 1 MiB of payload (2 rows of 512 KiB).
+/// 1 MiB of payload (9 rows of 112 KiB = 1,008 KiB).
 pub const STATEMENT_ROWS: usize = (1 << 20) / CHUNK_TEXT_BYTES;
 
 /// Rows one range may emit — the sub-key bound of a chunk key. A range
 /// needing more fails the snapshot as an invariant rather than
 /// silently colliding with the next range's keys.
 ///
-/// 1024 rows of [`CHUNK_TEXT_BYTES`] is 512 MiB per span. A
+/// 1024 rows of [`CHUNK_TEXT_BYTES`] is 112 MiB per span. A
 /// key is `kind << 48 | range * SNAPSHOT_SPAN_ROWS + sub`; the widest
 /// range ordinal is `u32::MAX`, so the product stays under
 /// `2^32 * 2^10 = 2^42`, below the kind bits at 2^48 and inside `i64`,
@@ -127,7 +129,7 @@ const BATCHES_BUCKETS: u32 = 64;
 /// lives only until its last part arrives or a newer one supersedes it.
 /// Its metadata rides `SnapshotHead`, and its folded `(slice, key, mask)`
 /// entries stream as 19-byte raw records (`Encoding::Raw`) without cloning
-/// the map — ~20,695 entries per 512 KiB row, up to ~21M entries per bucket.
+/// the map — ~4,527 entries per 112 KiB row, up to ~4.6M entries per bucket.
 const STAGED_BUCKETS: u32 = 16;
 
 /// How a row's payload is encoded.
