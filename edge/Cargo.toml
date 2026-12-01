@@ -69,6 +69,10 @@ hex.workspace = true
 # Shared signed records manifest verification on host and wasm32 (stow#526,
 # stow#1071) — reuses the exact pure-Rust crates already in Cargo.lock.
 x509-cert = { version = "0.2.5", default-features = false, features = ["pem"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Host-side ECDSA verification for signed records manifests (`records_verify.rs`);
+# wasm32 offloads P-256 and P-384 verification to native WebCrypto (`SubtleCrypto`).
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8"] }
 

@@ -15,9 +15,9 @@ name: Index publish
 # (`stow_types::trusted_builder`).
 # A `schedule` or `workflow_run` trigger would run on the default branch
 # and sign under an identity the CLI rejects, so this workflow is
-# dispatch-only: `index-publish-cron.yml` dispatches it on a release tag after
-# every completed `build-crate` run (and on a schedule as backstop), and
-# the first step refuses any other ref.
+# dispatch-only: `index-publish-cron.yml` dispatches it on the edge's
+# release tag on every periodic Cron Trigger tick, and the first step
+# refuses any other ref.
 #
 # The index header stamps `generated_at`, so every export's blob bytes —
 # and therefore its layer digest — differ even when the slice did not
@@ -67,9 +67,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Cron and manual dispatches leave `inputs.rustc_version` empty (`workflow_run`
-  # ticks always populate it), so resolve the live stable channel only when
-  # needed without spending a runner on every build completion.
+  # Manual dispatches may leave `inputs.rustc_version` empty (`index-publish-cron.yml`
+  # always populates it), so resolve the live stable channel only when needed.
   resolve-rustc:
     if: inputs.rustc_version == ''
     runs-on: ubuntu-latest
@@ -127,9 +126,9 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
       # The export pass is scoped to one rustc: only `records-<rustc>-*`
       # artifacts and `index.<t>.<rustc>`/`folded.<t>.<rustc>` pairs are
-      # touched. `index-publish-cron` forwards the rustc the completed
-      # run's title names; an unset input takes the stable channel, the
-      # same resolution preheat-cron.yml does.
+      # touched. `index-publish-cron` passes an explicit rustc; an unset
+      # manual input takes the stable channel, the same resolution
+      # preheat-cron.yml does.
       - name: Resolve the rustc the export scopes to
         env:
           INPUT_RUSTC: ${{ inputs.rustc_version }}
