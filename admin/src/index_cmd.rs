@@ -1727,6 +1727,69 @@ fn promote_pass(
     })
 }
 
+async fn manifest_tag_exists(
+    session: &stow_oci::RegistrySession,
+    tag: &str,
+) -> stow_types::error::Result<bool> {
+    let reference = session
+        .reference(tag)
+        .map_err(|error| stow_error!("tag reference {tag}: {error}"))?;
+    match session.fetch_manifest_digest(&reference).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.is_not_found() => Ok(false),
+        Err(error) => Err(stow_error!("probe manifest {tag}: {error}")),
+    }
+}
+
+/// Probe whether any live slice already exists for `rustc_version` across
+/// `CI_TARGET_TRIPLES`, and if not, return the provisional folded tags whose
+/// provisional index or folded tag is published. Uses bounded concurrent
+/// manifest `HEAD` probes rather than paginating the repository's full
+/// `tags/list` (which carries every `records-*` tag and takes minutes on a
+/// populated toolchain).
+async fn discover_promote_slices<F, Fut>(
+    rustc_version: &WireRustcVersion,
+    probe: F,
+) -> stow_types::error::Result<(bool, Vec<String>)>
+where
+    F: Fn(String) -> Fut + Copy + Send + Sync,
+    Fut: std::future::Future<Output = stow_types::error::Result<bool>> + Send,
+{
+    let live_exists = futures_util::stream::iter(CI_TARGET_TRIPLES.iter().map(|target| {
+        let tag = IndexChannel::Live.index_tag(target, rustc_version.as_str());
+        async move { probe(tag).await }
+    }))
+    .buffered(PREV_PULL_CONCURRENCY)
+    .try_collect::<Vec<bool>>()
+    .await?
+    .into_iter()
+    .any(|exists| exists);
+
+    if live_exists {
+        return Ok((true, Vec::new()));
+    }
+
+    let provisional_folded_tags =
+        futures_util::stream::iter(CI_TARGET_TRIPLES.iter().map(|target| {
+            let index_tag = IndexChannel::Provisional.index_tag(target, rustc_version.as_str());
+            let folded_tag = IndexChannel::Provisional.folded_tag(target, rustc_version.as_str());
+            async move {
+                let (has_index, has_folded) =
+                    futures_util::future::try_join(probe(index_tag), probe(folded_tag.clone()))
+                        .await?;
+                Ok::<_, stow_types::error::Error>((has_index || has_folded).then_some(folded_tag))
+            }
+        }))
+        .buffered(PREV_PULL_CONCURRENCY)
+        .try_collect::<Vec<Option<String>>>()
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+
+    Ok((false, provisional_folded_tags))
+}
+
 /// `stow-admin index promote` — evaluate provisional slices for a shipped
 /// stable rustc against `static.rust-lang.org`'s commit hash and emit either
 /// promoted live slices or empty discarded live slices into `--out-dir`.
@@ -1746,52 +1809,22 @@ async fn index_promote(args: IndexPromoteArgs) -> stow_types::error::Result<()> 
     let http = stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT).await?;
     let repository = cache_repository(&rustc_version);
     let session = base.session(&repository, &http);
-    let trust = stow_oci::verify::records_trust().await?;
-    let mut tags = session
-        .list_tags()
-        .await
-        .map_err(|error| stow_error!("list registry tags: {error}"))?;
-    tags.retain(|tag| is_export_tag(tag));
-    tags.sort();
+    let (live_exists, folded_tags) = discover_promote_slices(&rustc_version, |tag| {
+        let session = &session;
+        async move { manifest_tag_exists(session, &tag).await }
+    })
+    .await?;
 
-    let is_own_rustc =
-        |tag_rustc: &str| WireRustcVersion::parse(tag_rustc).is_ok_and(|v| v == rustc_version);
-    let live_exists = tags.iter().any(|tag| {
-        IndexChannel::Live
-            .index_tag_parts(tag)
-            .is_some_and(|(_, r)| is_own_rustc(r))
-    });
-
-    let provisional_slices = if live_exists {
+    let provisional_slices = if live_exists || folded_tags.is_empty() {
         Vec::new()
     } else {
-        let folded_prefix = IndexChannel::Provisional.folded_prefix();
-        let index_prefix = IndexChannel::Provisional.index_prefix();
-        let own_suffixes: BTreeSet<&str> = tags
-            .iter()
-            .filter_map(|tag| {
-                IndexChannel::Provisional
-                    .folded_tag_parts(tag)
-                    .filter(|(_, tag_rustc)| is_own_rustc(tag_rustc))
-                    .map(|_| &tag[folded_prefix.len()..])
-                    .or_else(|| {
-                        IndexChannel::Provisional
-                            .index_tag_parts(tag)
-                            .filter(|(_, tag_rustc)| is_own_rustc(tag_rustc))
-                            .map(|_| &tag[index_prefix.len()..])
-                    })
-            })
-            .collect();
+        let trust = stow_oci::verify::records_trust().await?;
         let ctx = std::sync::Arc::new(PullContext {
             session,
             repository,
             trust,
             channel: IndexChannel::Provisional,
         });
-        let folded_tags: Vec<String> = own_suffixes
-            .iter()
-            .map(|suffix| format!("{folded_prefix}{suffix}"))
-            .collect();
         let pulled = futures_util::stream::iter(folded_tags.iter().map(|tag| {
             let ctx = ctx.clone();
             let tag = tag.clone();
@@ -6076,5 +6109,167 @@ mod tests {
         assert_eq!(none.summary.outcome, PromotionOutcome::None);
         assert!(none.summary.needs_preheat);
         assert!(none.slices.is_empty());
+    }
+
+    #[test]
+    fn discover_promote_slices_stops_at_live_slices_without_probing_provisional() {
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let live_tag = IndexChannel::Live.index_tag(TARGET, RUSTC);
+        let probed = std::sync::Mutex::new(Vec::<String>::new());
+
+        let (live_exists, provisional_tags) = block_on(discover_promote_slices(&rustc, |tag| {
+            probed.lock().expect("probed lock").push(tag.clone());
+            let found = tag == live_tag;
+            async move { Ok(found) }
+        }))
+        .expect("discover live");
+
+        assert!(live_exists);
+        assert_eq!(provisional_tags, [] as [std::string::String; 0]);
+        let probed = probed.into_inner().expect("probed lock");
+        assert_eq!(probed.len(), CI_TARGET_TRIPLES.len());
+        assert!(
+            probed
+                .iter()
+                .all(|tag| IndexChannel::Live.index_tag_parts(tag).is_some()),
+            "only live index tags should be probed when a live slice exists: {probed:?}"
+        );
+    }
+
+    #[test]
+    fn discover_promote_slices_probes_provisional_index_and_folded_when_no_live_slice_exists() {
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let idx_only_target = CI_TARGET_TRIPLES[0];
+        let folded_only_target = CI_TARGET_TRIPLES[1];
+        let existing = BTreeSet::from([
+            IndexChannel::Provisional.index_tag(idx_only_target, RUSTC),
+            IndexChannel::Provisional.folded_tag(folded_only_target, RUSTC),
+        ]);
+
+        let (live_exists, provisional_tags) = block_on(discover_promote_slices(&rustc, |tag| {
+            let found = existing.contains(&tag);
+            async move { Ok(found) }
+        }))
+        .expect("discover provisional");
+
+        assert!(!live_exists);
+        assert_eq!(
+            provisional_tags,
+            vec![
+                IndexChannel::Provisional.folded_tag(idx_only_target, RUSTC),
+                IndexChannel::Provisional.folded_tag(folded_only_target, RUSTC),
+            ]
+        );
+    }
+
+    #[test]
+    fn discover_promote_slices_fails_fast_on_probe_error() {
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let failing_tag = IndexChannel::Live.index_tag(CI_TARGET_TRIPLES[0], RUSTC);
+
+        let err = block_on(discover_promote_slices(&rustc, |tag| {
+            let fail = tag == failing_tag;
+            async move {
+                if fail {
+                    Err(stow_error!("simulated registry 503"))
+                } else {
+                    Ok(false)
+                }
+            }
+        }))
+        .expect_err("transport error must not be treated as absent");
+
+        assert!(err.to_string().contains("simulated registry 503"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn manifest_tag_exists_probes_head_manifest_without_listing_tags() {
+        use axum::Router;
+        use axum::extract::Path;
+        use axum::http::{HeaderValue, StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, head};
+
+        let present_tag = IndexChannel::Live.index_tag(TARGET, RUSTC);
+        let present_for_route = present_tag.clone();
+
+        let app = Router::new()
+            .route(
+                "/v2/{owner}/{repo}/tags/list",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "tags/list must not be called by index_promote",
+                    )
+                }),
+            )
+            .route(
+                "/v2/{owner}/{repo}/manifests/{reference}",
+                head(move |Path((_, _, reference)): Path<(String, String, String)>| {
+                    let present_tag = present_for_route.clone();
+                    async move {
+                        if reference == present_tag {
+                            (
+                                StatusCode::OK,
+                                [(
+                                    header::HeaderName::from_static("docker-content-digest"),
+                                    HeaderValue::from_static(
+                                        "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                                    ),
+                                )],
+                            )
+                                .into_response()
+                        } else if reference == "boom" {
+                            (StatusCode::FORBIDDEN, "registry access denied").into_response()
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}"#,
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
+        let repository = cache_repository(&rustc);
+        let base = stow_oci::RegistryBase::parse(&format!("http://{addr}")).expect("base");
+        let http = stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT)
+            .await
+            .expect("http");
+        let session = base.session(&repository, &http);
+
+        let (live_exists, provisional_tags) = discover_promote_slices(&rustc, |tag| {
+            let session = &session;
+            async move { manifest_tag_exists(session, &tag).await }
+        })
+        .await
+        .expect("discover live over loopback");
+        assert!(live_exists);
+        assert_eq!(provisional_tags, [] as [std::string::String; 0]);
+
+        assert!(
+            !manifest_tag_exists(
+                &session,
+                &IndexChannel::Provisional.index_tag(TARGET, RUSTC)
+            )
+            .await
+            .expect("absent tag returns false")
+        );
+        assert!(
+            manifest_tag_exists(&session, "boom").await.is_err(),
+            "non-404 status must fail fast"
+        );
+
+        server.abort();
     }
 }
