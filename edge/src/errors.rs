@@ -556,4 +556,24 @@ mod tests {
             "slice report base generation 3 conflicts with the live generation 1"
         );
     }
+
+    /// Raw-body passthrough leaves full schema/identity validation
+    /// (`FeaturesJson`, `CrateVersion`, missing fields) to the Durable
+    /// Object; a 400 or 422 from the DO must propagate as a client 400
+    /// rather than a 500/502.
+    #[test]
+    fn scheduler_client_rejection_maps_to_400() {
+        for status in [400, 422] {
+            let error = GetArtifactError::from(SchedulerClientError::Http {
+                url: "https://scheduler.internal/tasks/submit/trusted".to_owned(),
+                status,
+                body: r#"{"error":"Failed to parse JSON payload: features must be strictly sorted and deduplicated"}"#.to_owned(),
+            });
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                matches!(error, GetArtifactError::BadRequestWithMessage(ref msg) if msg.contains("features must be strictly sorted")),
+                "expected BadRequestWithMessage carrying DO error for status {status}, got {error:?}"
+            );
+        }
+    }
 }
