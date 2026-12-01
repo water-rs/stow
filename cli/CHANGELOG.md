@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/water-rs/stow/compare/v0.22.0...v0.22.1) - 2026-12-01
+
+### Fixed
+
+- *(release)* bump heel to 0.10.7 for aarch64-musl and fix bash 3.2 array expansion
+
 ## [0.22.0](https://github.com/water-rs/stow/compare/v0.21.17...v0.22.0) - 2026-11-30
 
 ### Added
