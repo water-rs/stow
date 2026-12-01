@@ -94,22 +94,21 @@ impl github_auth::MutationPolicy for OperatorRoute {
     const WORKFLOWS: &'static [&'static str] = &[OPERATIONS_WORKFLOW];
 }
 
-/// `tasks/submit`: operator submits plus the scheduled and dispatched
-/// preheat lanes.
+/// `tasks/submit`: operator submits plus the preheat-admin lane.
 pub struct SubmitRoute;
 impl github_auth::MutationPolicy for SubmitRoute {
+    const WORKFLOWS: &'static [&'static str] = &[OPERATIONS_WORKFLOW, "preheat-admin.yml"];
+}
+
+/// `tasks/submit-ids`: operator submits plus the preheat-admin and
+/// preheat-missed lanes.
+pub struct SubmitIdsRoute;
+impl github_auth::MutationPolicy for SubmitIdsRoute {
     const WORKFLOWS: &'static [&'static str] = &[
         OPERATIONS_WORKFLOW,
         "preheat-admin.yml",
         "preheat-missed.yml",
     ];
-}
-
-/// `tasks/submit-ids`: `preheat projects submit`, by an operator or the
-/// preheat-admin lane.
-pub struct SubmitIdsRoute;
-impl github_auth::MutationPolicy for SubmitIdsRoute {
-    const WORKFLOWS: &'static [&'static str] = &[OPERATIONS_WORKFLOW, "preheat-admin.yml"];
 }
 
 /// `scheduler/demand` and the demand feed: the hourly feed plus an
@@ -1692,6 +1691,40 @@ impl GetArtifactError {
                 Ok(crate::turnstile::rejected_response(&error_codes))
             }
             other => Err(other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SubmitIdsRoute, SubmitRoute};
+    use crate::github_auth::{MutationPolicy, TrustedCaller, authorize_mutation, release_ref};
+
+    const REPO: &str = "water-rs/stow";
+
+    fn actions_caller(workflow: &str) -> TrustedCaller {
+        let git_ref = release_ref();
+        let workflow_ref = format!("{REPO}/.github/workflows/{workflow}@{git_ref}");
+        TrustedCaller::Actions {
+            job_workflow_ref: workflow_ref.clone(),
+            workflow_ref,
+            run_id: "1".to_owned(),
+            run_attempt: "1".to_owned(),
+            git_ref,
+            actor: "github-actions[bot]".to_owned(),
+        }
+    }
+
+    #[test]
+    fn preheat_missed_is_admitted_on_submit_ids_only() {
+        let missed = actions_caller("preheat-missed.yml");
+        assert!(authorize_mutation(&missed, SubmitIdsRoute::WORKFLOWS, REPO).is_ok());
+        assert!(authorize_mutation(&missed, SubmitRoute::WORKFLOWS, REPO).is_err());
+
+        for workflow in ["operations.yml", "preheat-admin.yml"] {
+            let caller = actions_caller(workflow);
+            assert!(authorize_mutation(&caller, SubmitRoute::WORKFLOWS, REPO).is_ok());
+            assert!(authorize_mutation(&caller, SubmitIdsRoute::WORKFLOWS, REPO).is_ok());
         }
     }
 }
