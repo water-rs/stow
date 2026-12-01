@@ -106,9 +106,12 @@ jobs:
           STABLE_VERSION: ${{ steps.channel.outputs.version }}
         run: |
           set -euo pipefail
-          dev_toml="$(curl -fsS https://dev-static.rust-lang.org/dist/channel-rust-stable.toml)"
-          DEV_TOML="$dev_toml" python3 - "$STABLE_VERSION" "$GITHUB_OUTPUT" <<'PY'
-          import os, re, sys, tomllib
+          dev_manifest="$(mktemp)"
+          trap 'rm -f "$dev_manifest"' EXIT
+          curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 \
+            https://dev-static.rust-lang.org/dist/channel-rust-stable.toml > "$dev_manifest"
+          python3 - "$STABLE_VERSION" "$GITHUB_OUTPUT" "$dev_manifest" <<'PY'
+          import re, sys, tomllib
 
           def parse_semver(v: str) -> tuple[int, int, int]:
               m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", v)
@@ -118,7 +121,8 @@ jobs:
 
           stable_semver = parse_semver(sys.argv[1])
           output_path = sys.argv[2]
-          doc = tomllib.loads(os.environ["DEV_TOML"])
+          with open(sys.argv[3], "rb") as manifest:
+              doc = tomllib.load(manifest)
           pkg = doc["pkg"].get("rustc") or doc["pkg"]["rust"]
           raw = pkg["version"].strip()
           dev_version = raw.split()[0]
