@@ -216,15 +216,16 @@ another. A sandbox that cannot be set up fails the command.
 
 `stow setup` wires `[target.<host_triple>] runner = "<shims_dir>/stow-test-runner"`
 into `$CARGO_HOME/config.toml` (unless `--no-test-runner` is passed or a
-user-configured runner already exists). When Cargo or `cargo-nextest` executes
-a compiled test binary, `stow-test-runner` confines it inside `heel` while
-passing `cargo run` and `cargo bench` through directly:
+user-configured runner already exists). Test sandboxing is **off by default**;
+when opted in via `[test_sandbox] mode` or `STOW_TEST_SANDBOX`, `stow-test-runner`
+confines compiled test binaries inside `heel` while passing `cargo run` and
+`cargo bench` through directly:
 
 | Mode | Default | Files | Network | Environment |
 | --- | --- | --- | --- | --- |
-| `protect` | macOS / Linux | Credential stores unreadable; persistence locations unwritable; ordinary writes open (~0 false positives) | Audited proxy + direct loopback (`127.0.0.1` / `::1`) | Host variables minus credential variables |
-| `pure` | Windows (opt-in on macOS / Linux) | Host filesystem read-only (with credentials denied on Unix; allowlist on Windows); writable **only** inside sandbox `TMPDIR`, `CARGO_TARGET_TMPDIR`, and explicit `[test_sandbox] write` grants | Audited proxy + direct loopback (or loopback-only on macOS/Linux when `offline = true`) | Host variables minus credential variables |
-| `off` | When `[test_sandbox]` is omitted and `[isolation] level = "off"` | Unconfined | Unrestricted | Unrestricted |
+| `off` | All platforms | Unconfined | Unrestricted | Unrestricted |
+| `protect` | Opt-in (macOS / Linux) | Credential stores unreadable; persistence locations unwritable; ordinary writes open (~0 false positives) | Audited proxy + direct loopback (`127.0.0.1` / `::1`) | Host variables minus credential variables |
+| `pure` | Opt-in (all platforms) | Host filesystem read-only (with credentials denied on Unix; allowlist on Windows); writable **only** inside sandbox `TMPDIR`, `CARGO_TARGET_TMPDIR`, and explicit `[test_sandbox] write` grants | Audited proxy + direct loopback (or loopback-only on macOS/Linux when `offline = true`) | Host variables minus credential variables |
 
 Unlike build scripts and proc macros — which remain strictly confined without
 direct loopback outbound — sandboxed tests may connect directly to local mock
