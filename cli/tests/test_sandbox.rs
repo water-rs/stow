@@ -49,6 +49,25 @@ fn loopback_and_temp_work() {
     assert_eq!(&reply, b"ping");
     server.join().expect("server thread");
 
+    if std::env::var_os("PROBE_EXPECT_HTTP_PROXY").is_some() {
+        assert!(
+            std::env::var_os("HTTP_PROXY").is_some(),
+            "HTTP_PROXY must be set when test sandbox runs with audited network"
+        );
+    }
+    if std::env::var_os("HTTP_PROXY").is_some() {
+        assert_eq!(
+            std::env::var("NO_PROXY").as_deref(),
+            Ok("localhost,127.0.0.1,::1"),
+            "NO_PROXY must bypass loopback when HTTP_PROXY is active"
+        );
+        assert_eq!(
+            std::env::var("no_proxy").as_deref(),
+            Ok("localhost,127.0.0.1,::1"),
+            "no_proxy must bypass loopback when HTTP_PROXY is active"
+        );
+    }
+
     let tmp_file = std::env::temp_dir().join("stow-test-sandbox-tmp-probe");
     std::fs::write(&tmp_file, "ok").expect("write temp_dir");
     assert_eq!(std::fs::read_to_string(&tmp_file).expect("read temp_dir"), "ok");
@@ -310,18 +329,17 @@ fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_t
     let fx = ProbeFixture::new();
 
     // 1. Default mode (`protect` on macOS/Linux, `pure` on Windows): loopback,
-    // temp dir, and credential/persistence protections hold.
-    let protect_out = fx.run_cargo(
-        None,
-        &[
-            "test",
-            "--test",
-            "probes",
-            "loopback_and_temp_work",
-            "--",
-            "--exact",
-        ],
-    );
+    // temp dir, proxy loopback bypass, and credential/persistence protections hold.
+    let mut protect_cmd = fx.cargo(None);
+    protect_cmd.env("PROBE_EXPECT_HTTP_PROXY", "1").args([
+        "test",
+        "--test",
+        "probes",
+        "loopback_and_temp_work",
+        "--",
+        "--exact",
+    ]);
+    let protect_out = protect_cmd.output().expect("run cargo");
     assert_ok("default test sandbox loopback_and_temp_work", &protect_out);
 
     let cred_out = fx.run_cargo(
@@ -353,9 +371,13 @@ fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_t
         "pure test sandbox (--lib unit test)",
         &fx.run_cargo(Some("pure"), &["test", "--lib"]),
     );
+    let mut pure_probes = fx.cargo(Some("pure"));
+    pure_probes
+        .env("PROBE_EXPECT_HTTP_PROXY", "1")
+        .args(["test", "--test", "probes"]);
     assert_ok(
         "pure test sandbox",
-        &fx.run_cargo(Some("pure"), &["test", "--test", "probes"]),
+        &pure_probes.output().expect("run cargo"),
     );
     assert_eq!(
         std::fs::read_to_string(&fx.home_cargo_cfg).expect("read home cargo config"),
