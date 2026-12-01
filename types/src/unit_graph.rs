@@ -1062,4 +1062,205 @@ mod tests {
             "different features are not a twin pair"
         );
     }
+
+    fn check_coherence(graph: &ResolvedTaskGraph) -> Option<crate::task_graph::ContextIncoherence> {
+        let nodes = graph.nodes();
+        (0..nodes.len()).find_map(|start| {
+            crate::task_graph::context_incoherence_below(
+                start,
+                |index| crate::task_graph::TaskNodeIdentity {
+                    host_side: false,
+                    ..nodes[index].identity.clone()
+                },
+                |index| nodes[index].identity.host_side,
+                |index| {
+                    let profile = nodes[index].identity.profile;
+                    profile.host_can_share_target(profile)
+                },
+                |index, stack| stack.extend(nodes[index].dependencies.iter().copied()),
+            )
+        })
+    }
+
+    /// A crate declaring the same dependency in both `[build-dependencies]`
+    /// and `[dependencies]` (such as `swift-rs` with `serde`) can carry a
+    /// host-side build-dep at one feature set and a target-side normal dep
+    /// at another. `unit_graph` splits the twin pair with a self-twin edge
+    /// because the target-side dep pairs with nothing on the host side, and
+    /// `context_incoherence_below` must agree — accepting the self-twin edge
+    /// and rejecting a graph that drops it.
+    #[test]
+    fn dual_build_and_normal_dep_with_different_target_features_is_coherent() {
+        let rustc = WireRustcVersion::parse("1.85.0").expect("rustc");
+        let serde_h = crates_io_lib("serde", "1.0.0", TaskUnitSide::Host, &["derive"]);
+        let serde_t = crates_io_lib("serde", "1.0.0", TaskUnitSide::Target, &["std"]);
+        let script = TaskUnit {
+            key: TaskUnitKey {
+                pkg: "registry+https://github.com/rust-lang/crates.io-index#swift-rs@1.0.9"
+                    .to_owned(),
+                platform: PLATFORM.to_owned(),
+                side: TaskUnitSide::Host,
+                kind: TaskUnitKind::BuildScript,
+            },
+            name: "swift-rs".to_owned(),
+            version: "1.0.9".to_owned(),
+            features: Vec::new(),
+            is_crates_io: true,
+            deps: vec![dep_on(&serde_h)],
+            profile: crate::node_profile::NodeProfile::Dev,
+        };
+        let x_h = with_lib_deps(
+            crates_io_lib("swift-rs", "1.0.9", TaskUnitSide::Host, &[]),
+            &[&serde_h],
+        );
+        let x_t = with_lib_deps(
+            crates_io_lib("swift-rs", "1.0.9", TaskUnitSide::Target, &[]),
+            &[&serde_t],
+        );
+        let root = with_lib_deps(
+            crates_io_lib("app-dep", "1.0.0", TaskUnitSide::Target, &[]),
+            &[&x_h, &x_t],
+        );
+        let units = vec![root, x_h, x_t, serde_h, serde_t, script];
+
+        let graph = resolved_task_graph(&units, &rustc).expect("resolve");
+        let host_idx = graph
+            .nodes()
+            .iter()
+            .position(|node| {
+                node.identity.crate_name.as_str() == "swift-rs" && node.identity.host_side
+            })
+            .expect("host swift-rs");
+        let target_idx = graph
+            .nodes()
+            .iter()
+            .position(|node| {
+                node.identity.crate_name.as_str() == "swift-rs" && !node.identity.host_side
+            })
+            .expect("target swift-rs");
+        assert!(
+            graph.nodes()[host_idx].dependencies.contains(&target_idx),
+            "different-feature target normal dep splits the twin pair"
+        );
+        assert_eq!(check_coherence(&graph), None);
+
+        // Dropping the self-twin edge must still be caught as incoherent.
+        let mut broken_nodes = graph.nodes().to_vec();
+        broken_nodes[host_idx]
+            .dependencies
+            .retain(|&dep| dep != target_idx);
+        let broken = ResolvedTaskGraph::resolve(broken_nodes).expect("broken resolve");
+        assert_eq!(
+            check_coherence(&broken),
+            Some(crate::task_graph::ContextIncoherence::SelfTwin {
+                owner: host_idx,
+                twin: target_idx,
+            })
+        );
+    }
+
+    /// When a crate's build-dep reaches a host/target twin pair that does
+    /// not share, its target-side node carries the dep's target twin as a
+    /// shadow edge regardless of whether the crate also lists that dep in
+    /// `[dependencies]`. Both shapes emitted by `unit_graph` (with a
+    /// self-twin edge when also a normal dep, without one when build-only)
+    /// must pass `context_incoherence_below`, while a spurious self-twin
+    /// edge on a definitely shareable pair is still rejected.
+    #[test]
+    fn shadow_overlap_on_unshared_dep_is_coherent_both_ways() {
+        let rustc = WireRustcVersion::parse("1.85.0").expect("rustc");
+        let leaf_h = crates_io_lib("leaf", "1.0.0", TaskUnitSide::Host, &[]);
+        let leaf_t = crates_io_lib("leaf", "1.0.0", TaskUnitSide::Target, &["std"]);
+        let serde_h = with_lib_deps(
+            crates_io_lib("serde", "1.0.0", TaskUnitSide::Host, &[]),
+            &[&leaf_h],
+        );
+        let serde_t = with_lib_deps(
+            crates_io_lib("serde", "1.0.0", TaskUnitSide::Target, &[]),
+            &[&leaf_t],
+        );
+        let make_script = |name: &str| TaskUnit {
+            key: TaskUnitKey {
+                pkg: format!("registry+https://github.com/rust-lang/crates.io-index#{name}@1.0.0"),
+                platform: PLATFORM.to_owned(),
+                side: TaskUnitSide::Host,
+                kind: TaskUnitKind::BuildScript,
+            },
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+            features: Vec::new(),
+            is_crates_io: true,
+            deps: vec![dep_on(&serde_h)],
+            profile: crate::node_profile::NodeProfile::Dev,
+        };
+
+        // Case B: `dual` depends on `serde` in both `[build-dependencies]` and `[dependencies]`.
+        let dual_h = with_lib_deps(
+            crates_io_lib("dual", "1.0.0", TaskUnitSide::Host, &[]),
+            &[&serde_h],
+        );
+        let dual_t = with_lib_deps(
+            crates_io_lib("dual", "1.0.0", TaskUnitSide::Target, &[]),
+            &[&serde_t],
+        );
+        let dual_graph = resolved_task_graph(
+            &[
+                dual_h,
+                dual_t,
+                serde_h.clone(),
+                serde_t.clone(),
+                leaf_h.clone(),
+                leaf_t.clone(),
+                make_script("dual"),
+            ],
+            &rustc,
+        )
+        .expect("dual resolve");
+        assert_eq!(check_coherence(&dual_graph), None);
+
+        // Case B': `build-only` depends on `serde` only in `[build-dependencies]`.
+        let build_only_h = crates_io_lib("build-only", "1.0.0", TaskUnitSide::Host, &[]);
+        let build_only_t = crates_io_lib("build-only", "1.0.0", TaskUnitSide::Target, &[]);
+        let build_only_script = make_script("build-only");
+        let build_only_graph = resolved_task_graph(
+            &[
+                build_only_h,
+                build_only_t,
+                serde_h,
+                serde_t,
+                leaf_h,
+                leaf_t,
+                build_only_script,
+            ],
+            &rustc,
+        )
+        .expect("build-only resolve");
+        assert_eq!(check_coherence(&build_only_graph), None);
+
+        // Spurious self-twin edge on a definitely shareable pair is still caught.
+        let plain_h = crates_io_lib("plain", "1.0.0", TaskUnitSide::Host, &[]);
+        let plain_t = crates_io_lib("plain", "1.0.0", TaskUnitSide::Target, &[]);
+        let plain_graph = resolved_task_graph(&[plain_h, plain_t], &rustc).expect("plain resolve");
+        assert_eq!(check_coherence(&plain_graph), None);
+        let host_idx = plain_graph
+            .nodes()
+            .iter()
+            .position(|node| node.identity.host_side)
+            .expect("host plain");
+        let target_idx = plain_graph
+            .nodes()
+            .iter()
+            .position(|node| !node.identity.host_side)
+            .expect("target plain");
+        let mut spurious_nodes = plain_graph.nodes().to_vec();
+        spurious_nodes[host_idx].dependencies.push(target_idx);
+        let spurious = ResolvedTaskGraph::resolve(spurious_nodes).expect("spurious resolve");
+        assert_eq!(
+            check_coherence(&spurious),
+            Some(crate::task_graph::ContextIncoherence::SelfTwin {
+                owner: host_idx,
+                twin: target_idx,
+            })
+        );
+    }
 }
