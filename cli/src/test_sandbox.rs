@@ -402,15 +402,25 @@ fn configure_builder<N: NetworkPolicy>(
         TestSandboxMode::Pure => {
             #[cfg(not(windows))]
             {
+                let mut security = SecurityConfigBuilder::from_permissive()
+                    .allow_tcc_prompts(false)
+                    .allow_hardware(false);
+                if cfg!(target_os = "linux") {
+                    // On Linux, `protect_user_home(false)` causes heel's
+                    // Landlock ruleset to grant `$HOME` and `/home` full
+                    // read+write+exec access even when
+                    // `writable_file_system(false)` is set. Keep
+                    // `protect_user_home(true)` and grant `/` read-only so
+                    // heel carves `ReadDenylist::credentials()` out of `/`
+                    // while leaving the entire host filesystem non-writable
+                    // outside explicit grants and `TMPDIR`.
+                    security = security.protect_user_home(true);
+                    grants.push((PathBuf::from("/"), Access::READ));
+                }
                 builder = builder
                     .filesystem_strict(false)
                     .writable_file_system(false)
-                    .security(
-                        SecurityConfigBuilder::from_permissive()
-                            .allow_tcc_prompts(false)
-                            .allow_hardware(false)
-                            .build(),
-                    )
+                    .security(security.build())
                     .read_denylist(ReadDenylist::credentials());
             }
             #[cfg(windows)]

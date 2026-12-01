@@ -98,6 +98,7 @@ pub fn hermetic_stow_env(command: &mut Command, edge_url: &str, cache_dir: &Path
         .env_remove("STOW_NO_ANALYTICS")
         .env_remove("STOW_REAL_CC")
         .env_remove("STOW_REAL_CXX")
+        .env_remove("STOW_TEST_SANDBOX")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost");
 }

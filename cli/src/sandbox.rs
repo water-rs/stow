@@ -452,18 +452,22 @@ async fn confined_builder<N: NetworkPolicy>(
     {
         Confinement::Protect => {
             let cargo_home = crate::config::require_cargo_home()?;
+            // The denylists are the whole read and write policy; the
+            // home-directory data protections of the strict preset
+            // would deny toolchain state a build reads, so they are
+            // off, and the hardware toggles stay closed. Under Linux
+            // pure test isolation, `protect_user_home(true)` stops
+            // heel's Landlock ruleset from granting `$HOME`/`/home`
+            // writable while `/` is granted read-only below.
+            let mut security = SecurityConfigBuilder::from_permissive()
+                .allow_tcc_prompts(false)
+                .allow_hardware(false);
+            if cfg!(target_os = "linux") && request.test_pure_writes.is_some() {
+                security = security.protect_user_home(true);
+            }
             builder = builder
                 .filesystem_strict(false)
-                .security(
-                    // The denylists are the whole read and write policy; the
-                    // home-directory data protections of the strict preset
-                    // would deny toolchain state a build reads, so they are
-                    // off, and the hardware toggles stay closed.
-                    SecurityConfigBuilder::from_permissive()
-                        .allow_tcc_prompts(false)
-                        .allow_hardware(false)
-                        .build(),
-                )
+                .security(security.build())
                 .read_denylist(read_denylist(request));
             let env_names = protect_env_names(
                 std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()),
@@ -476,7 +480,7 @@ async fn confined_builder<N: NetworkPolicy>(
             grants.extend(toolchain_grants(request, &cargo_home, rustup_home().as_deref()).await?);
             if let Some(extra_writes) = request.test_pure_writes {
                 builder = builder.writable_file_system(false);
-                pure_test_write_grants(&cargo_home, extra_writes, &mut grants)?;
+                pure_test_grants(&cargo_home, extra_writes, &mut grants)?;
             } else {
                 builder = builder.writable_file_system(true).write_denylist(
                     WriteDenylist::persistence()
@@ -549,13 +553,20 @@ async fn confined_builder<N: NetworkPolicy>(
     Ok(builder)
 }
 
-/// Extra writable grants applied when `stow test` / `stow nextest` runs under
+/// Grants applied when `stow test` / `stow nextest` runs under
 /// `[test_sandbox] mode = "pure"` on macOS or Linux.
-fn pure_test_write_grants(
+fn pure_test_grants(
     cargo_home: &Path,
     extra_writes: &[PathBuf],
     grants: &mut Vec<(PathBuf, Access, &'static str)>,
 ) -> stow_types::error::Result<()> {
+    if cfg!(target_os = "linux") {
+        grants.push((
+            PathBuf::from("/"),
+            Access::READ,
+            "read-only host filesystem under Linux pure test isolation (with credentials carved out)",
+        ));
+    }
     ensure_package_cache_lock(cargo_home)?;
     grants.push((
         cargo_home.join(".package-cache"),

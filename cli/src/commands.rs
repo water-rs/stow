@@ -1064,15 +1064,15 @@ fn configure_document(
     if let Some(build_dir) = build_dir {
         ensure_table(document, "build")["build-dir"] = Item::Value(Value::from(build_dir));
     }
-    if let Some((host_target, runner)) = test_runner {
-        set_target_runner(document, host_target, runner);
-    }
-    // The selection writes `env.COMPILER_PATH`, so it goes ahead of the
-    // rewritten env keys: remove-then-write appends after the entries a
-    // pass keeps, and keeping the selection identical across a run that
-    // writes nothing needs it first in the table.
+    // The selection writes `env.COMPILER_PATH` and `[target.'cfg(target_os = "linux")']`,
+    // so it goes ahead of the rewritten target/env keys: remove-then-write appends
+    // after the entries a pass keeps, and keeping the output byte-identical across
+    // repeated `stow setup` runs needs the preserved tables first.
     if let Some(bin_dir) = mold_bin_dir {
         mold::write_linker_selection(document, bin_dir)?;
+    }
+    if let Some((host_target, runner)) = test_runner {
+        set_target_runner(document, host_target, runner);
     }
     for (key, value) in env_entries {
         set_env_wrapper(document, &key, &value);
@@ -4143,6 +4143,35 @@ mod tests {
                 .to_string()
                 .contains("runner = \"/usr/local/bin/my-runner\""),
             "user runner was dropped:\n{user_doc}"
+        );
+
+        // Re-running `configure_document` after mold linker selection was
+        // written must keep the `[target]` table order byte-identical.
+        let mut linux_doc = toml_edit::DocumentMut::new();
+        let mold_dir = std::path::Path::new("/opt/stow/mold/bin");
+        super::configure_document(
+            &mut linux_doc,
+            &wrappers,
+            super::compiler_env_entries(&wrappers, "x86_64-unknown-linux-gnu", None, None),
+            Some(mold_dir),
+            Some("/cache/build-dir/{workspace-path-hash}"),
+            Some(("x86_64-unknown-linux-gnu", &wrappers.test_runner)),
+        )
+        .expect("first configure with mold and test runner");
+        let first = linux_doc.to_string();
+        super::configure_document(
+            &mut linux_doc,
+            &wrappers,
+            super::compiler_env_entries(&wrappers, "x86_64-unknown-linux-gnu", None, None),
+            None,
+            Some("/cache/build-dir/{workspace-path-hash}"),
+            Some(("x86_64-unknown-linux-gnu", &wrappers.test_runner)),
+        )
+        .expect("second configure preserving mold");
+        assert_eq!(
+            first,
+            linux_doc.to_string(),
+            "repeated setup must preserve [target] table order byte-for-byte"
         );
     }
 }

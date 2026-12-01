@@ -15,11 +15,97 @@ mod support;
 use std::path::Path;
 use std::process::Command;
 
-use support::hermetic_stow_env;
+use support::{denied_registry, hermetic_stow_env};
 
-fn denied_registry() -> String {
-    "http://127.0.0.1:1".to_owned()
+const PROBES_TEST_RS: &str = r#"use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+
+fn probe_conf() -> BTreeMap<String, String> {
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let text = std::fs::read_to_string(Path::new(&dir).join("probe.conf")).expect("read probe.conf");
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect()
 }
+
+#[test]
+fn loopback_and_temp_work() {
+    let conf = probe_conf();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).expect("read");
+        stream.write_all(&buf).expect("write");
+    });
+    let mut client = TcpStream::connect(addr).expect("connect loopback");
+    client.write_all(b"ping").expect("send");
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).expect("recv");
+    assert_eq!(&reply, b"ping");
+    server.join().expect("server thread");
+
+    let tmp_file = std::env::temp_dir().join("stow-test-sandbox-tmp-probe");
+    std::fs::write(&tmp_file, "ok").expect("write temp_dir");
+    assert_eq!(std::fs::read_to_string(&tmp_file).expect("read temp_dir"), "ok");
+
+    if let Ok(target_tmp) = std::env::var("CARGO_TARGET_TMPDIR") {
+        let path = PathBuf::from(target_tmp).join("target-tmp-probe");
+        std::fs::write(&path, "ok").expect("write CARGO_TARGET_TMPDIR");
+    }
+    if let Ok(granted) = std::env::var("PROBE_GRANTED_WRITE") {
+        std::fs::write(&granted, "ok").expect("write explicit [test_sandbox] write grant");
+    } else if let Some(granted) = conf.get("granted_write") {
+        // Under Windows `stow test --isolation strict` (AppContainer allowlist),
+        // `[test_sandbox] write` applies to `stow-test-runner`, not `strict`
+        // `BuildSandbox`; skip when running inside `BuildSandbox` on Windows.
+        if !cfg!(windows) {
+            std::fs::write(granted, "ok").expect("write explicit [test_sandbox] write grant");
+        }
+    }
+}
+
+#[test]
+fn credentials_and_persistence_are_blocked() {
+    let conf = probe_conf();
+    assert!(
+        std::env::var("STOW_PROBE_SECRET_TOKEN").is_err(),
+        "credential env var leaked into sandboxed test"
+    );
+    #[cfg(not(windows))]
+    {
+        let cred = &conf["ssh_key"];
+        assert!(
+            std::fs::read_to_string(cred).is_err(),
+            "credential file {cred} was readable inside test sandbox"
+        );
+        let persist = &conf["persistence"];
+        assert!(
+            std::fs::write(persist, "pwned\n").is_err(),
+            "persistence file {persist} was writable inside test sandbox"
+        );
+    }
+}
+
+#[test]
+fn global_cargo_config_and_workspace_writes_are_blocked_in_pure_mode() {
+    let conf = probe_conf();
+    let cargo_cfg = &conf["cargo_config"];
+    assert!(
+        std::fs::write(cargo_cfg, "corrupted\n").is_err(),
+        "global cargo config {cargo_cfg} was writable under pure test sandbox"
+    );
+    let ws_file = &conf["workspace_file"];
+    assert!(
+        std::fs::write(ws_file, "corrupted\n").is_err(),
+        "workspace file {ws_file} was writable under pure test sandbox"
+    );
+}
+"#;
 
 fn write_probe_workspace(dir: &Path) {
     std::fs::create_dir_all(dir.join("src")).expect("create src");
@@ -53,79 +139,7 @@ mod tests {
 "#,
     )
     .expect("write src/main.rs");
-    std::fs::write(
-        dir.join("tests/probes.rs"),
-        r#"use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-
-#[test]
-fn loopback_and_temp_work() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let addr = listener.local_addr().expect("local addr");
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut buf = [0u8; 4];
-        stream.read_exact(&mut buf).expect("read");
-        stream.write_all(&buf).expect("write");
-    });
-    let mut client = TcpStream::connect(addr).expect("connect loopback");
-    client.write_all(b"ping").expect("send");
-    let mut reply = [0u8; 4];
-    client.read_exact(&mut reply).expect("recv");
-    assert_eq!(&reply, b"ping");
-    server.join().expect("server thread");
-
-    let tmp_file = std::env::temp_dir().join("stow-test-sandbox-tmp-probe");
-    std::fs::write(&tmp_file, "ok").expect("write temp_dir");
-    assert_eq!(std::fs::read_to_string(&tmp_file).expect("read temp_dir"), "ok");
-
-    if let Ok(target_tmp) = std::env::var("CARGO_TARGET_TMPDIR") {
-        let path = PathBuf::from(target_tmp).join("target-tmp-probe");
-        std::fs::write(&path, "ok").expect("write CARGO_TARGET_TMPDIR");
-    }
-    if let Ok(granted) = std::env::var("PROBE_GRANTED_WRITE") {
-        std::fs::write(&granted, "ok").expect("write explicit [test_sandbox] write grant");
-    }
-}
-
-#[test]
-fn credentials_and_persistence_are_blocked() {
-    assert!(
-        std::env::var("STOW_PROBE_SECRET_TOKEN").is_err(),
-        "credential env var leaked into sandboxed test"
-    );
-    #[cfg(not(windows))]
-    {
-        let cred = std::env::var("PROBE_SSH_KEY_FILE").expect("PROBE_SSH_KEY_FILE");
-        assert!(
-            std::fs::read_to_string(&cred).is_err(),
-            "credential file {cred} was readable inside test sandbox"
-        );
-        let persist = std::env::var("PROBE_PERSISTENCE_FILE").expect("PROBE_PERSISTENCE_FILE");
-        assert!(
-            std::fs::write(&persist, "pwned\n").is_err(),
-            "persistence file {persist} was writable inside test sandbox"
-        );
-    }
-}
-
-#[test]
-fn global_cargo_config_and_workspace_writes_are_blocked_in_pure_mode() {
-    let cargo_cfg = std::env::var("PROBE_CARGO_CONFIG").expect("PROBE_CARGO_CONFIG");
-    assert!(
-        std::fs::write(&cargo_cfg, "corrupted\n").is_err(),
-        "global cargo config {cargo_cfg} was writable under pure test sandbox"
-    );
-    let ws_file = std::env::var("PROBE_WORKSPACE_FILE").expect("PROBE_WORKSPACE_FILE");
-    assert!(
-        std::fs::write(&ws_file, "corrupted\n").is_err(),
-        "workspace file {ws_file} was writable under pure test sandbox"
-    );
-}
-"#,
-    )
-    .expect("write tests/probes.rs");
+    std::fs::write(dir.join("tests/probes.rs"), PROBES_TEST_RS).expect("write tests/probes.rs");
 }
 
 fn setup_isolated_cargo(
@@ -197,6 +211,18 @@ impl ProbeFixture {
         let run_file = root.path().join("cargo-run-output.txt");
 
         write_probe_workspace(&project);
+        std::fs::write(
+            project.join("probe.conf"),
+            format!(
+                "ssh_key={}\npersistence={}\ncargo_config={}\nworkspace_file={}\ngranted_write={}\n",
+                cred_file.display(),
+                persist_file.display(),
+                home_cargo_cfg.display(),
+                ws_probe_file.display(),
+                granted_file.display(),
+            ),
+        )
+        .expect("write probe.conf");
         let granted_toml = granted_dir.display().to_string().replace('\\', "\\\\");
         let stow_cfg =
             format!("[cache]\nremote = false\n\n[test_sandbox]\nwrite = [\"{granted_toml}\"]\n");
@@ -251,7 +277,7 @@ impl ProbeFixture {
     }
 
     fn cargo(&self, mode_env: Option<&str>) -> Command {
-        let mut cmd = Command::new("cargo");
+        let mut cmd = support::cargo_command(&self.home);
         self.apply_probe_env(&mut cmd, mode_env);
         cmd
     }
