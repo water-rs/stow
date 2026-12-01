@@ -333,8 +333,8 @@ pub async fn authenticate<A: GitHubTrustApi>(
     bearer: &str,
     now_unix: i64,
 ) -> Result<TrustedCaller, AuthError> {
-    if looks_like_jwt(bearer) {
-        return authenticate_oidc(config, api, jwks, bearer, now_unix).await;
+    if let Some(jwt) = parse_rs256_jwt_header(bearer) {
+        return authenticate_oidc(config, api, jwks, jwt, now_unix).await;
     }
     if !looks_like_user_token(bearer) {
         return Err(AuthError::Unauthorized);
@@ -362,15 +362,17 @@ async fn authenticate_oidc<A: GitHubTrustApi>(
     config: &GitHubTrustConfig,
     api: &A,
     jwks: &Jwks<A::Key>,
-    token: &str,
+    jwt: ParsedJwtHeader<'_>,
     now_unix: i64,
 ) -> Result<TrustedCaller, AuthError> {
-    let (header, signing_input, signature, claims) = decode_jwt(token)?;
+    let claims: OidcClaims = serde_json::from_slice(&b64url_decode(jwt.payload_b64)?)
+        .map_err(|_| AuthError::Unauthorized)?;
     // The claims are checked before the signature: a token that does not
     // name this deployment is refused without a key lookup or any crypto.
     let caller = validate_claims(config, claims, now_unix)?;
-    let key = resolve_key(api, jwks, &header.kid, now_unix).await?;
-    api.verify_rs256(&key, signing_input.as_bytes(), &signature)
+    let signature = b64url_decode(jwt.signature_b64)?;
+    let key = resolve_key(api, jwks, &jwt.header.kid, now_unix).await?;
+    api.verify_rs256(&key, jwt.signing_input.as_bytes(), &signature)
         .await?;
     Ok(caller)
 }
@@ -442,22 +444,36 @@ fn looks_like_user_token(token: &str) -> bool {
     PREFIXES.iter().any(|prefix| token.starts_with(prefix))
 }
 
-/// Three base64url segments with a decodable JSON header carrying `kid` —
+/// A compact 3-segment JWT whose header has already been decoded and matched
+/// `alg == "RS256"`. Borrows `signing_input`, `payload_b64`, and `signature_b64`
+/// directly from the bearer string so routing and verification decode the
+/// header once and never reallocate `header.payload`.
+struct ParsedJwtHeader<'a> {
+    header: JwtHeader,
+    signing_input: &'a str,
+    payload_b64: &'a str,
+    signature_b64: &'a str,
+}
+
+/// Three base64url segments with a decodable RS256 JSON header carrying `kid` —
 /// GitHub's OIDC tokens always set one; user tokens never parse as JWTs at
 /// all, so a failed header decode routes to the token path rather than a
 /// hard rejection.
-fn looks_like_jwt(token: &str) -> bool {
-    let mut parts = token.split('.');
-    let (Some(header), Some(_), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
+fn parse_rs256_jwt_header(token: &str) -> Option<ParsedJwtHeader<'_>> {
+    let (signing_input, signature_b64) = token.rsplit_once('.')?;
+    let (header_b64, payload_b64) = signing_input.split_once('.')?;
+    if payload_b64.contains('.') {
+        return None;
     }
-    b64url_decode(header)
+    let header: JwtHeader = b64url_decode(header_b64)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<JwtHeader>(&bytes).ok())
-        .is_some_and(|header| header.alg == "RS256")
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+    (header.alg == "RS256").then_some(ParsedJwtHeader {
+        header,
+        signing_input,
+        payload_b64,
+        signature_b64,
+    })
 }
 
 /// The JWT header fields the verifier uses.
@@ -772,31 +788,6 @@ impl skyzen::middleware::Middleware for TrustRateLimitGate {
         }
         result
     }
-}
-
-/// Split a compact JWT into its signing input, signature, and typed
-/// claims — no trust yet, just shape.
-fn decode_jwt(token: &str) -> Result<(JwtHeader, String, Vec<u8>, OidcClaims), AuthError> {
-    let mut parts = token.splitn(3, '.');
-    let (Some(header_b64), Some(payload_b64), Some(signature_b64)) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        return Err(AuthError::Unauthorized);
-    };
-    let header: JwtHeader =
-        serde_json::from_slice(&b64url_decode(header_b64)?).map_err(|_| AuthError::Unauthorized)?;
-    if header.alg != "RS256" {
-        return Err(AuthError::Unauthorized);
-    }
-    let claims: OidcClaims = serde_json::from_slice(&b64url_decode(payload_b64)?)
-        .map_err(|_| AuthError::Unauthorized)?;
-    let signature = b64url_decode(signature_b64)?;
-    Ok((
-        header,
-        format!("{header_b64}.{payload_b64}"),
-        signature,
-        claims,
-    ))
 }
 
 /// Base64url-decode, tolerating the absent padding JWKS/JWT fields omit.

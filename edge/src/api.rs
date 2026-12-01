@@ -16,6 +16,7 @@ use stow_types::identity::{CrateName, CrateVersion, WireRustcVersion};
 use crate::errors::GetArtifactError;
 use crate::fetch_guard::OutboundPool;
 use crate::github_auth::{self, OPERATIONS_WORKFLOW};
+use crate::payload_scan::{self, RawJsonBody};
 use crate::registry_auth::RegistryTokens;
 use crate::turnstile::{CfTurnstileVerifier, TurnstileVerifier};
 use crate::{
@@ -584,21 +585,13 @@ fn ensure_trees_stable_rustc(
 pub async fn record_published_index(
     Mutator { caller, actor, .. }: Mutator<IndexPublishRoute>,
     State(scheduler): State<CfDurableNamespace>,
-    Json(report): Json<stow_types::api::PublishedRunReport>,
+    RawJsonBody(body): RawJsonBody,
 ) -> Result<Json<OkResponse>, GetArtifactError> {
-    for slice in &report.slices {
-        ensure_stable_rustc(&slice.rustc_version)?;
-    }
-    let slices = report.slices.len();
-    let rows: usize = report
-        .slices
-        .iter()
-        .map(|slice| slice.added.len() + slice.retired.len())
-        .sum();
-    scheduler_client::record_published_index(&scheduler, &report, &actor).await?;
+    let scan = payload_scan::scan_published_run_report(&body)?;
+    scheduler_client::record_published_index(&scheduler, body, &actor).await?;
     tracing::info!(
-        slices,
-        rows,
+        slices = scan.slices,
+        rows = scan.rows,
         %caller,
         "recorded a publish run's slices"
     );
@@ -906,27 +899,30 @@ pub async fn admin_queue_purge(
 /// Control endpoint that submits arbitrary tasks into the scheduler.
 ///
 /// `Mutator` extracts first and rejects unauthorized requests before
-/// `Json` runs, so an attacker cannot make us deserialize an arbitrary
-/// body without an admitted workflow's OIDC token.
+/// `RawJsonBody` reads the body, so an attacker cannot make us buffer or
+/// scan an arbitrary payload without an admitted workflow's OIDC token.
 pub async fn submit_scheduler_tasks(
     Mutator { caller, actor, .. }: Mutator<SubmitRoute>,
-    Json(trees): Json<Vec<stow_types::api::SubmissionTree>>,
+    RawJsonBody(body): RawJsonBody,
     State(scheduler): State<CfDurableNamespace>,
 ) -> Result<Json<stow_types::api::SchedulerSubmitResponse>, GetArtifactError> {
-    ensure_trees_stable_rustc(&trees)?;
+    let scan = payload_scan::scan_submission_trees(&body)?;
+    let submitted = u32::try_from(scan.nodes)
+        .map_err(|_| GetArtifactError::TooLarge("submitted task count exceeds u32".to_owned()))?;
     // The edge resolves nothing (stow#429): every lane that posts here
-    // already submits resolver-canonical trees, so they land verbatim —
-    // `Json` deserialization itself is the only check (`FeaturesJson`
-    // rejects a non-canonical feature list there).
+    // already submits resolver-canonical trees, so the validated raw JSON
+    // forwards verbatim and the Durable Object's `Json` deserialization
+    // enforces full schema/identity invariants (`FeaturesJson`, etc.).
     // Admitted workflows' submissions are exempt from the pending-depth
     // cap — the workflow pin is the bound on this path.
-    let nodes: usize = trees.iter().map(|tree| tree.nodes.len()).sum();
-    let inserted = scheduler_client::send_enqueue_trusted(&scheduler, &trees, &actor).await?;
-    tracing::info!(tasks = nodes, %caller, "submitted scheduler tasks");
+    let inserted = if scan.trees == 0 {
+        0
+    } else {
+        scheduler_client::send_enqueue_trusted(&scheduler, body, &actor).await?
+    };
+    tracing::info!(tasks = scan.nodes, %caller, "submitted scheduler tasks");
     Ok(Json(stow_types::api::SchedulerSubmitResponse {
-        submitted: u32::try_from(nodes).map_err(|_| {
-            GetArtifactError::TooLarge("submitted task count exceeds u32".to_owned())
-        })?,
+        submitted,
         inserted,
         // Verbatim submission drops nothing; the field stays on the wire
         // shape the submitters already parse.
@@ -1101,21 +1097,19 @@ pub async fn submit_crate_request(
 /// each identity, so no canonicalization runs here.
 ///
 /// `Mutator` extracts first and rejects unauthorized requests before
-/// `Json` runs.
+/// `RawJsonBody` reads the body.
 pub async fn scheduler_request_outcome(
     Mutator { actor, .. }: Mutator<RequestOutcomeRoute>,
     params: Params,
-    Json(report): Json<stow_types::api::RequestOutcomeReport>,
+    RawJsonBody(body): RawJsonBody,
     State(scheduler): State<CfDurableNamespace>,
 ) -> Result<Json<stow_types::api::CrateRequestStatus>, GetArtifactError> {
-    if let stow_types::api::RequestOutcome::Resolved { trees, .. } = &report.outcome {
-        ensure_trees_stable_rustc(trees)?;
-    }
+    payload_scan::scan_request_outcome_report(&body)?;
     let request_id = params
         .get("request_id")
         .map_err(|_| GetArtifactError::BadRequest)?;
     let status =
-        scheduler_client::send_request_outcome(&scheduler, request_id, &report, &actor).await?;
+        scheduler_client::send_request_outcome(&scheduler, request_id, body, &actor).await?;
     Ok(Json(status))
 }
 

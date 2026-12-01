@@ -503,19 +503,19 @@ foreign version — and a `row_count` checked against the decoded body.
 
 `.github/workflows/index-publish.yml` is dispatch-only: scheduled and
 `workflow_run` workflows run on the default branch, whose identity the
-CLI rejects, so `index-publish-cron.yml` dispatches it on the release tag
-of the completed `build-crate` run after every such run (the edge Cron
-Trigger's ten-minute dispatch, on the edge's own release tag, is the
-backstop), and its first step refuses any ref that is not a release tag
-(`refs/tags/v<MAJOR.MINOR.PATCH>`). A run does one `stow-admin index export
---out-dir --rustc-version` pass scoped to one rustc — the completed
-run's `<rustc>-<task_id>` title names it, and the pass pulls and
-verifies the published `index`/`folded` pair per `(target, rustc)`
-slice of that rustc and then only the `records-<rustc>-*` artifacts no
-folded set covers, all from GHCR with no edge round-trip — and emits an
-empty generation-1 slice for every `CI_TARGET_TRIPLES` member that got
-no rows and has no published pair, so a `--target` consumer always
-finds the tag —
+CLI rejects, so `index-publish-cron.yml` dispatches it on the edge's own
+release tag every ten minutes (driven by the edge Cron Trigger, covering
+the current stable rustc plus any distinct rustc whose `build-crate.yml`
+run succeeded in the trailing 30 minutes), and its first step refuses
+any ref that is not a release tag (`refs/tags/v<MAJOR.MINOR.PATCH>`).
+A run does one `stow-admin index export --out-dir --rustc-version` pass
+scoped to one rustc — `index-publish-cron.yml` supplies `rustc_version`
+explicitly, and the pass pulls and verifies the published `index`/`folded`
+pair per `(target, rustc)` slice of that rustc and then only the
+`records-<rustc>-*` artifacts no folded set covers, all from GHCR with no
+edge round-trip — and emits an empty generation-1 slice for every
+`CI_TARGET_TRIPLES` member that got no rows and has no published pair, so
+a `--target` consumer always finds the tag —
 a slice whose publish died between its `index` and `folded` tags is
 extended with an empty folded set, so the pass refolds every record onto
 its rows;

@@ -7495,7 +7495,7 @@ mod tests {
     }
 
     /// A large multi-part full report folds shapes into `(IdKey -> mask)` on
-    /// arrival, streams across multiple 512 KiB raw `ChunkKind::Staged` rows
+    /// arrival, streams across multiple 112 KiB raw `ChunkKind::Staged` rows
     /// without losing or repeating keys, and counts toward `resident_bytes`.
     #[test]
     fn staged_full_report_folds_masks_streams_multi_row_snapshot_and_counts_in_budget() {
@@ -7562,7 +7562,7 @@ mod tests {
             "22,000 staged keys should stay compact, got {staged_mem} B"
         );
 
-        // Verify the raw staged chunk spans >1 512 KiB row and round-trips cleanly.
+        // Verify the raw staged chunk spans >1 112 KiB row and round-trips cleanly.
         let plan = graph.snapshot_plan();
         let staged_rows: usize = plan
             .spans

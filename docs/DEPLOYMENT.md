@@ -636,7 +636,7 @@ cron expression to the workflow entries due when it fires. All UTC:
 | --- | --- |
 | `*/15 * * * *` | `watchdog.yml` |
 | `17 0 * * *` | `preheat-cron.yml` |
-| `*/10 * * * *` | `index-publish-cron.yml` (also runs on `workflow_run`) |
+| `*/10 * * * *` | `index-publish-cron.yml` |
 | `5 * * * *` | `demand-feed.yml` |
 | `0 13 * * *` | `build-failure-digest.yml` |
 | `0 7 * * *` | `release-gate.yml` (the nightly certification: on the release tag it only runs the trampoline job, which dispatches the certification on `main` with `nightly=true`; see [Releases](#releases)) |

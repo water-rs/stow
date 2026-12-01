@@ -104,21 +104,47 @@ pub fn user_agent_dimensions(user_agent: Option<&str>) -> (&str, &str) {
     (version, os)
 }
 
+struct CachedDailyMac {
+    salt_secret: String,
+    day: String,
+    mac: InstallMac,
+}
+
+thread_local! {
+    static DAILY_INSTALL_MAC: std::cell::RefCell<Option<CachedDailyMac>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The daily-salted install hash: `hex(HMAC-SHA256(daily, ip))[..16]`
 /// where `daily = HMAC-SHA256(salt_secret, day)` and `day` is the
 /// current UTC date (`YYYY-MM-DD`). The salt secret never leaves the
-/// worker, the derived daily key is never stored, and the IP is hashed
-/// inside the worker and never written — so the index counts distinct
-/// installs per day and cannot be joined across days (#220's
-/// construction, restored verbatim).
+/// worker, the derived daily key is cached only in ephemeral isolate
+/// memory (never persisted), and the IP is hashed inside the worker and
+/// never written — so the index counts distinct installs per day and
+/// cannot be joined across days (#220's construction, restored verbatim).
 #[must_use]
 pub fn install_hash(salt_secret: &str, day: &str, client_ip: &str) -> String {
-    let mut salt_mac = InstallMac::new_from_slice(salt_secret.as_bytes())
-        .expect("HMAC accepts keys of any length");
-    salt_mac.update(day.as_bytes());
-    let daily_secret = salt_mac.finalize().into_bytes();
-    let mut mac =
-        InstallMac::new_from_slice(&daily_secret).expect("HMAC accepts keys of any length");
+    let mut mac = DAILY_INSTALL_MAC.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some(cached) = slot.as_ref()
+            && cached.salt_secret == salt_secret
+            && cached.day == day
+        {
+            return cached.mac.clone();
+        }
+        let mut salt_mac = InstallMac::new_from_slice(salt_secret.as_bytes())
+            .expect("HMAC accepts keys of any length");
+        salt_mac.update(day.as_bytes());
+        let daily_secret = salt_mac.finalize().into_bytes();
+        let daily_mac =
+            InstallMac::new_from_slice(&daily_secret).expect("HMAC accepts keys of any length");
+        *slot = Some(CachedDailyMac {
+            salt_secret: salt_secret.to_owned(),
+            day: day.to_owned(),
+            mac: daily_mac.clone(),
+        });
+        daily_mac
+    });
     mac.update(client_ip.as_bytes());
     let hash = mac.finalize().into_bytes();
     hex::encode(&hash[..INSTALL_HASH_HEX_CHARS / 2])
@@ -1109,13 +1135,39 @@ mod tests {
     }
 
     /// The install hash is the #220 construction: daily-salted, 16 hex
-    /// chars, different every day, never the IP itself.
+    /// chars, different every day, never the IP itself, and the per-day
+    /// isolate cache produces bit-for-bit identical hashes across cache
+    /// hits, day rollovers, and secret changes.
     #[test]
     fn install_hash_is_daily_salted() {
+        use hmac::{KeyInit as _, Mac as _};
+
+        let uncached = |salt: &str, day: &str, ip: &str| {
+            let mut salt_mac = super::InstallMac::new_from_slice(salt.as_bytes()).expect("hmac");
+            salt_mac.update(day.as_bytes());
+            let daily = salt_mac.finalize().into_bytes();
+            let mut mac = super::InstallMac::new_from_slice(&daily).expect("hmac");
+            mac.update(ip.as_bytes());
+            hex::encode(&mac.finalize().into_bytes()[..8])
+        };
+
         let hash = install_hash("salt", "2026-10-23", "10.0.0.1");
         assert_eq!(hash.len(), 16);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(hash, uncached("salt", "2026-10-23", "10.0.0.1"));
         assert_eq!(hash, install_hash("salt", "2026-10-23", "10.0.0.1"));
+        assert_eq!(
+            install_hash("salt", "2026-10-23", "10.0.0.2"),
+            uncached("salt", "2026-10-23", "10.0.0.2")
+        );
+        assert_eq!(
+            install_hash("salt", "2026-10-24", "10.0.0.1"),
+            uncached("salt", "2026-10-24", "10.0.0.1")
+        );
+        assert_eq!(
+            install_hash("other-salt", "2026-10-23", "10.0.0.1"),
+            uncached("other-salt", "2026-10-23", "10.0.0.1")
+        );
         assert_ne!(hash, install_hash("salt", "2026-10-24", "10.0.0.1"));
         assert_ne!(hash, install_hash("salt", "2026-10-23", "10.0.0.2"));
         assert_ne!(hash, install_hash("other-salt", "2026-10-23", "10.0.0.1"));

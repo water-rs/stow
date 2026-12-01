@@ -9,7 +9,9 @@
 //! workflow identity is always rejected.
 
 use base64::Engine as _;
+#[cfg(not(target_arch = "wasm32"))]
 use p256::ecdsa::signature::Verifier as _;
+#[cfg(not(target_arch = "wasm32"))]
 use p256::pkcs8::DecodePublicKey as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -21,7 +23,8 @@ use stow_types::registry::{cache_repository, sha256_digest};
 use stow_types::trusted_builder::{CERTIFICATE_ISSUER, TrustedWorkflow};
 use x509_cert::Certificate;
 use x509_cert::der::asn1::Utf8StringRef;
-use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, oid::ObjectIdentifier};
+use x509_cert::der::pem::PemLabel as _;
+use x509_cert::der::{Decode as _, Encode as _, oid::ObjectIdentifier};
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::ext::pkix::name::GeneralName;
 
@@ -100,6 +103,9 @@ const FULCIO_OIDC_ISSUER_V1: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.4.1.57264.1.1");
 const FULCIO_OIDC_ISSUER_V2: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.4.1.57264.1.8");
+const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const OID_SECP256R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const OID_SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 const MOCK_CERTIFICATE: &str = "mock-local";
 const HASHED_REKORD_KIND: &str = "hashedrekord";
 const HASHED_REKORD_SHA256: &str = "sha256";
@@ -207,7 +213,7 @@ struct HashedRekordHash {
 ///    (`ghcr.io/water-rs/stow-cache-v2-<rustc>:<records_tag>`) and
 ///    `sha256(envelope.signed_manifest)`, and passes `trust_mode`.
 #[must_use]
-pub fn verify_records_manifest(
+pub async fn verify_records_manifest(
     body: &str,
     rustc_version: &str,
     task_id: &str,
@@ -231,7 +237,8 @@ pub fn verify_records_manifest(
     };
     let mut last_error = String::from("no signature entries in envelope");
     for signature in &envelope.signatures {
-        match verify_one_signature(signature, &expected_reference, &signed_digest, trust_mode) {
+        match verify_one_signature(signature, &expected_reference, &signed_digest, trust_mode).await
+        {
             Ok(()) => return RecordsVerdict::Verified,
             Err(reason) => last_error = reason,
         }
@@ -321,7 +328,7 @@ fn parse_coherent_envelope(
     Ok((envelope, signed_digest))
 }
 
-fn verify_one_signature(
+async fn verify_one_signature(
     signature: &RecordsSignature,
     expected_reference: &str,
     signed_digest: &str,
@@ -356,15 +363,32 @@ fn verify_one_signature(
             }
             Ok(())
         }
-        TrustMode::FulcioBuildWorkflow => verify_fulcio_signature(signature, &sig_bytes),
+        TrustMode::FulcioBuildWorkflow => verify_fulcio_signature(signature, &sig_bytes).await,
     }
 }
 
-fn verify_fulcio_signature(signature: &RecordsSignature, sig_bytes: &[u8]) -> Result<(), String> {
+fn decode_certificate_pem(pem_bytes: &[u8], what: &str) -> Result<Vec<u8>, String> {
+    let (label, der) = x509_cert::der::pem::decode_vec(pem_bytes)
+        .map_err(|error| format!("parse {what}: {error}"))?;
+    if label != Certificate::PEM_LABEL {
+        return Err(format!(
+            "parse {what}: unexpected PEM label `{label}`, expected `{}`",
+            Certificate::PEM_LABEL
+        ));
+    }
+    Ok(der)
+}
+
+async fn verify_fulcio_signature(
+    signature: &RecordsSignature,
+    sig_bytes: &[u8],
+) -> Result<(), String> {
     if signature.certificate_pem == MOCK_CERTIFICATE {
         return Err("mock-local certificate rejected in production mode".to_owned());
     }
-    let cert = Certificate::from_pem(signature.certificate_pem.as_bytes())
+    let cert_der =
+        decode_certificate_pem(signature.certificate_pem.as_bytes(), "Fulcio certificate")?;
+    let cert = Certificate::from_der(&cert_der)
         .map_err(|error| format!("parse Fulcio certificate: {error}"))?;
     verify_fulcio_identity(&cert)?;
 
@@ -374,7 +398,7 @@ fn verify_fulcio_signature(signature: &RecordsSignature, sig_bytes: &[u8]) -> Re
         .ok_or_else(|| "signature carries no Rekor bundle".to_owned())?;
     let bundle: RekorBundle =
         serde_json::from_str(rekor_json).map_err(|error| format!("parse Rekor bundle: {error}"))?;
-    verify_rekor_binding(&bundle, &cert, sig_bytes, signature.payload.as_bytes())?;
+    verify_rekor_binding(&bundle, &cert_der, sig_bytes, signature.payload.as_bytes())?;
 
     let integrated_time = u64::try_from(bundle.payload.integrated_time).map_err(|_| {
         format!(
@@ -400,7 +424,7 @@ fn verify_fulcio_signature(signature: &RecordsSignature, sig_bytes: &[u8]) -> Re
         ));
     }
 
-    verify_leaf_crypto_signature(&cert, signature.payload.as_bytes(), sig_bytes)
+    verify_leaf_crypto_signature(&cert, signature.payload.as_bytes(), sig_bytes).await
 }
 
 fn verify_fulcio_identity(cert: &Certificate) -> Result<(), String> {
@@ -456,7 +480,7 @@ fn verify_fulcio_identity(cert: &Certificate) -> Result<(), String> {
 
 fn verify_rekor_binding(
     bundle: &RekorBundle,
-    cert: &Certificate,
+    cert_der: &[u8],
     sig_bytes: &[u8],
     payload_bytes: &[u8],
 ) -> Result<(), String> {
@@ -496,45 +520,230 @@ fn verify_rekor_binding(
         &body.spec.signature.public_key.content,
         "rekor entry certificate",
     )?;
-    let entry_cert = Certificate::from_pem(&entry_cert_pem)
-        .map_err(|error| format!("parse certificate in Rekor entry: {error}"))?;
-    let entry_der = entry_cert
-        .to_der()
-        .map_err(|error| format!("encode Rekor certificate DER: {error}"))?;
-    let cert_der = cert
-        .to_der()
-        .map_err(|error| format!("encode leaf certificate DER: {error}"))?;
+    let entry_der = decode_certificate_pem(&entry_cert_pem, "certificate in Rekor entry")?;
     if entry_der != cert_der {
         return Err("Rekor entry certificate does not match leaf certificate".to_owned());
     }
     Ok(())
 }
 
-fn verify_leaf_crypto_signature(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EcdsaCurve {
+    P256,
+    P384,
+}
+
+impl EcdsaCurve {
+    #[cfg(any(target_arch = "wasm32", test))]
+    const fn coord_len(self) -> usize {
+        match self {
+            Self::P256 => 32,
+            Self::P384 => 48,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    const fn webcrypto_named_curve(self) -> &'static str {
+        match self {
+            Self::P256 => "P-256",
+            Self::P384 => "P-384",
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    const fn webcrypto_hash(self) -> &'static str {
+        match self {
+            Self::P256 => "SHA-256",
+            Self::P384 => "SHA-384",
+        }
+    }
+}
+
+fn ecdsa_curve_from_spki(cert: &Certificate) -> Result<EcdsaCurve, String> {
+    let alg = &cert.tbs_certificate.subject_public_key_info.algorithm;
+    if alg.oid != OID_EC_PUBLIC_KEY {
+        return Err(
+            "unsupported certificate public key algorithm (expected ECDSA P-256 or P-384)"
+                .to_owned(),
+        );
+    }
+    let curve_oid = alg
+        .parameters
+        .as_ref()
+        .and_then(|params| params.decode_as::<ObjectIdentifier>().ok());
+    match curve_oid {
+        Some(OID_SECP256R1) => Ok(EcdsaCurve::P256),
+        Some(OID_SECP384R1) => Ok(EcdsaCurve::P384),
+        _ => Err(
+            "unsupported certificate public key algorithm (expected ECDSA P-256 or P-384)"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Convert an ASN.1 DER `Ecdsa-Sig-Value` (`SEQUENCE { r INTEGER, s INTEGER }`)
+/// into the fixed-width IEEE P1363 `r || s` representation required by
+/// `WebCrypto`'s `SubtleCrypto.verify("ECDSA", ...)`.
+#[cfg(any(target_arch = "wasm32", test))]
+fn der_ecdsa_sig_to_p1363(der: &[u8], coord_len: usize) -> Result<Vec<u8>, String> {
+    use x509_cert::der::{Reader as _, SliceReader, asn1::UintRef};
+
+    let mut reader =
+        SliceReader::new(der).map_err(|error| format!("parse ECDSA ASN.1 signature: {error}"))?;
+    let (r, s) = reader
+        .sequence(|seq| {
+            let r = UintRef::decode(seq)?;
+            let s = UintRef::decode(seq)?;
+            Ok((r, s))
+        })
+        .map_err(|error| format!("parse ECDSA ASN.1 signature: {error}"))?;
+    reader
+        .finish(())
+        .map_err(|error| format!("trailing bytes in ECDSA ASN.1 signature: {error}"))?;
+
+    let mut out = vec![0u8; coord_len * 2];
+    copy_ecdsa_scalar(r.as_bytes(), &mut out[..coord_len], "r")?;
+    copy_ecdsa_scalar(s.as_bytes(), &mut out[coord_len..], "s")?;
+    Ok(out)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn copy_ecdsa_scalar(bytes: &[u8], dst: &mut [u8], name: &str) -> Result<(), String> {
+    if bytes.len() > dst.len() {
+        return Err(format!(
+            "ECDSA signature {name} component is {} bytes, expected at most {}",
+            bytes.len(),
+            dst.len()
+        ));
+    }
+    let offset = dst.len() - bytes.len();
+    dst[offset..].copy_from_slice(bytes);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::unused_async,
+    reason = "matches the wasm32 WebCrypto async signature so callers share one signature"
+)]
+async fn verify_leaf_crypto_signature(
     cert: &Certificate,
     payload_bytes: &[u8],
     sig_bytes: &[u8],
 ) -> Result<(), String> {
+    let curve = ecdsa_curve_from_spki(cert)?;
     let spki_der = cert
         .tbs_certificate
         .subject_public_key_info
         .to_der()
         .map_err(|error| format!("encode SPKI DER: {error}"))?;
-    if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(&spki_der) {
-        let sig = p256::ecdsa::DerSignature::from_bytes(sig_bytes)
-            .map_err(|error| format!("parse P-256 ASN.1 signature: {error}"))?;
-        return key
-            .verify(payload_bytes, &sig)
-            .map_err(|error| format!("verify P-256 signature: {error}"));
+    match curve {
+        EcdsaCurve::P256 => {
+            let key = p256::ecdsa::VerifyingKey::from_public_key_der(&spki_der)
+                .map_err(|error| format!("parse P-256 public key: {error}"))?;
+            let sig = p256::ecdsa::DerSignature::from_bytes(sig_bytes)
+                .map_err(|error| format!("parse P-256 ASN.1 signature: {error}"))?;
+            key.verify(payload_bytes, &sig)
+                .map_err(|error| format!("verify P-256 signature: {error}"))
+        }
+        EcdsaCurve::P384 => {
+            let key = p384::ecdsa::VerifyingKey::from_public_key_der(&spki_der)
+                .map_err(|error| format!("parse P-384 public key: {error}"))?;
+            let sig = p384::ecdsa::DerSignature::from_bytes(sig_bytes)
+                .map_err(|error| format!("parse P-384 ASN.1 signature: {error}"))?;
+            key.verify(payload_bytes, &sig)
+                .map_err(|error| format!("verify P-384 signature: {error}"))
+        }
     }
-    if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(&spki_der) {
-        let sig = p384::ecdsa::DerSignature::from_bytes(sig_bytes)
-            .map_err(|error| format!("parse P-384 ASN.1 signature: {error}"))?;
-        return key
-            .verify(payload_bytes, &sig)
-            .map_err(|error| format!("verify P-384 signature: {error}"));
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn verify_leaf_crypto_signature(
+    cert: &Certificate,
+    payload_bytes: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), String> {
+    use skyzen_cloudflare::worker::send::{IntoSendFuture as _, SendWrapper};
+    use wasm_bindgen::{JsCast as _, JsValue};
+
+    let curve = ecdsa_curve_from_spki(cert)?;
+    let spki_der = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .to_der()
+        .map_err(|error| format!("encode SPKI DER: {error}"))?;
+    let p1363_sig = der_ecdsa_sig_to_p1363(sig_bytes, curve.coord_len())?;
+    let curve_name = curve.webcrypto_named_curve();
+
+    let subtle = SendWrapper::new({
+        let crypto: web_sys::Crypto =
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("crypto"))
+                .map_err(|error| format!("webcrypto global: {error:?}"))?
+                .unchecked_into();
+        crypto.subtle()
+    });
+
+    let import_promise = {
+        let import_alg = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &import_alg,
+            &JsValue::from_str("name"),
+            &JsValue::from_str("ECDSA"),
+        )
+        .map_err(|error| format!("set ECDSA import algorithm: {error:?}"))?;
+        js_sys::Reflect::set(
+            &import_alg,
+            &JsValue::from_str("namedCurve"),
+            &JsValue::from_str(curve_name),
+        )
+        .map_err(|error| format!("set ECDSA namedCurve: {error:?}"))?;
+        let key_data: js_sys::Object =
+            js_sys::Uint8Array::from(spki_der.as_slice()).unchecked_into();
+        let usages: JsValue = js_sys::Array::of1(&JsValue::from_str("verify")).into();
+        subtle
+            .import_key_with_object("spki", &key_data, &import_alg, false, &usages)
+            .map_err(|error| format!("import {curve_name} SPKI key: {error:?}"))?
+    };
+    let key = SendWrapper::new(
+        wasm_bindgen_futures::JsFuture::from(import_promise)
+            .into_send()
+            .await
+            .map_err(|error| format!("import {curve_name} SPKI key: {error:?}"))?
+            .unchecked_into::<web_sys::CryptoKey>(),
+    );
+
+    let verify_promise = {
+        let verify_alg = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &verify_alg,
+            &JsValue::from_str("name"),
+            &JsValue::from_str("ECDSA"),
+        )
+        .map_err(|error| format!("set ECDSA verify algorithm: {error:?}"))?;
+        js_sys::Reflect::set(
+            &verify_alg,
+            &JsValue::from_str("hash"),
+            &JsValue::from_str(curve.webcrypto_hash()),
+        )
+        .map_err(|error| format!("set ECDSA hash: {error:?}"))?;
+        subtle
+            .verify_with_object_and_u8_array_and_u8_array(
+                &verify_alg,
+                &key,
+                &p1363_sig,
+                payload_bytes,
+            )
+            .map_err(|error| format!("verify {curve_name} signature: {error:?}"))?
+    };
+    let valid = wasm_bindgen_futures::JsFuture::from(verify_promise)
+        .into_send()
+        .await
+        .map_err(|error| format!("verify {curve_name} signature: {error:?}"))?;
+    if valid.is_truthy() {
+        Ok(())
+    } else {
+        Err(format!("verify {curve_name} signature: invalid signature"))
     }
-    Err("unsupported certificate public key algorithm (expected ECDSA P-256 or P-384)".to_owned())
 }
 
 fn decode_base64(value: &str, what: &str) -> Result<Vec<u8>, String> {
@@ -666,8 +875,8 @@ mod tests {
         outer.to_string()
     }
 
-    #[test]
-    fn unsigned_manifest_with_plausible_annotations_is_rejected() {
+    #[tokio::test]
+    async fn unsigned_manifest_with_plausible_annotations_is_rejected() {
         let unsigned = signed_manifest_json(TASK_ID);
         assert!(matches!(
             verify_records_manifest(
@@ -676,17 +885,19 @@ mod tests {
                 TASK_ID,
                 BUILD,
                 TrustMode::FulcioBuildWorkflow
-            ),
+            )
+            .await,
             RecordsVerdict::Invalid(_)
         ));
         assert!(matches!(
-            verify_records_manifest(&unsigned, RUSTC, TASK_ID, BUILD, TrustMode::MockEnvelope),
+            verify_records_manifest(&unsigned, RUSTC, TASK_ID, BUILD, TrustMode::MockEnvelope)
+                .await,
             RecordsVerdict::Invalid(_)
         ));
     }
 
-    #[test]
-    fn valid_fulcio_signed_records_manifest_verifies() {
+    #[tokio::test]
+    async fn valid_fulcio_signed_records_manifest_verifies() {
         let san = format!("{}1.2.3", TrustedWorkflow::BUILD.san_prefix());
         let manifest = make_fulcio_signed_manifest(&san, CERTIFICATE_ISSUER, None, false);
         assert_eq!(
@@ -696,13 +907,106 @@ mod tests {
                 TASK_ID,
                 BUILD,
                 TrustMode::FulcioBuildWorkflow
-            ),
+            )
+            .await,
             RecordsVerdict::Verified
         );
     }
 
-    #[test]
-    fn tampered_signature_wrong_builder_identity_and_wrong_digest_are_rejected() {
+    #[tokio::test]
+    async fn valid_p384_fulcio_signed_records_manifest_verifies() {
+        let san = format!("{}1.2.3", TrustedWorkflow::BUILD.san_prefix());
+        let rcgen_key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("rcgen p384 key");
+        let signing_key =
+            p384::ecdsa::SigningKey::from_pkcs8_der(rcgen_key.serialized_der()).expect("p384 key");
+        let mut params = CertificateParams::new(Vec::new()).expect("params");
+        params.subject_alt_names = vec![SanType::URI(san.try_into().expect("uri"))];
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::minutes(5);
+        params.not_after = now + time::Duration::minutes(5);
+        params
+            .custom_extensions
+            .push(CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 4, 1, 57264, 1, 1],
+                CERTIFICATE_ISSUER.as_bytes().to_vec(),
+            ));
+        let cert = params.self_signed(&rcgen_key).expect("self-signed p384");
+        let cert_pem = cert.pem();
+
+        let inner = signed_manifest_json(TASK_ID);
+        let actual_digest = sha256_digest(inner.as_bytes());
+        let rustc = stow_types::identity::WireRustcVersion::parse(RUSTC).expect("rustc");
+        let oci_ref = cache_repository(&rustc).reference(&records_tag(RUSTC, TASK_ID, BUILD));
+        let payload = serde_json::json!({
+            "critical": {
+                "identity": { "docker-reference": oci_ref },
+                "image": { "docker-manifest-digest": actual_digest },
+                "type": "cosign container image signature"
+            },
+            "optional": null
+        })
+        .to_string();
+
+        let sig: p384::ecdsa::DerSignature = signing_key.sign(payload.as_bytes());
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_bytes());
+        let cert_b64 = base64::engine::general_purpose::STANDARD.encode(cert_pem.as_bytes());
+        let body = serde_json::json!({
+            "kind": "hashedrekord",
+            "spec": {
+                "signature": {
+                    "content": sig_b64,
+                    "publicKey": { "content": cert_b64 }
+                },
+                "data": {
+                    "hash": {
+                        "algorithm": "sha256",
+                        "value": hex::encode(Sha256::digest(payload.as_bytes()))
+                    }
+                }
+            }
+        });
+        let body_b64 = base64::engine::general_purpose::STANDARD.encode(body.to_string());
+        let rekor_bundle = serde_json::json!({
+            "SignedEntryTimestamp": "AAAA",
+            "Payload": {
+                "body": body_b64,
+                "integratedTime": now.unix_timestamp(),
+                "logIndex": 1,
+                "logID": "00"
+            }
+        })
+        .to_string();
+
+        let envelope = RecordsSignatureEnvelope {
+            signed_manifest: inner.clone(),
+            signatures: vec![RecordsSignature {
+                payload,
+                signature: sig_b64,
+                certificate_pem: cert_pem,
+                rekor_bundle_json: Some(rekor_bundle),
+            }],
+        };
+        let mut outer: serde_json::Value = serde_json::from_str(&inner).expect("inner");
+        outer["annotations"][RECORDS_SIGNATURES_ANNOTATION] =
+            serde_json::Value::String(serde_json::to_string(&envelope).expect("env"));
+        let manifest = outer.to_string();
+
+        assert_eq!(
+            verify_records_manifest(
+                &manifest,
+                RUSTC,
+                TASK_ID,
+                BUILD,
+                TrustMode::FulcioBuildWorkflow
+            )
+            .await,
+            RecordsVerdict::Verified
+        );
+    }
+
+    #[tokio::test]
+    async fn tampered_signature_wrong_builder_identity_and_wrong_digest_are_rejected() {
         let good_san = format!("{}1.2.3", TrustedWorkflow::BUILD.san_prefix());
         let bad_sig = make_fulcio_signed_manifest(&good_san, CERTIFICATE_ISSUER, None, true);
         assert!(matches!(
@@ -712,7 +1016,8 @@ mod tests {
                 TASK_ID,
                 BUILD,
                 TrustMode::FulcioBuildWorkflow
-            ),
+            )
+            .await,
             RecordsVerdict::Invalid(_)
         ));
 
@@ -725,7 +1030,8 @@ mod tests {
                 TASK_ID,
                 BUILD,
                 TrustMode::FulcioBuildWorkflow
-            ),
+            )
+            .await,
             RecordsVerdict::Invalid(_)
         ));
 
@@ -738,7 +1044,8 @@ mod tests {
                 TASK_ID,
                 BUILD,
                 TrustMode::FulcioBuildWorkflow
-            ),
+            )
+            .await,
             RecordsVerdict::Invalid(_)
         ));
 
@@ -755,9 +1062,115 @@ mod tests {
                 TASK_ID,
                 BUILD,
                 TrustMode::FulcioBuildWorkflow
-            ),
+            )
+            .await,
             RecordsVerdict::Invalid(_)
         ));
+    }
+
+    /// Build a DER `SEQUENCE { INTEGER r_der, INTEGER s_der }` from raw
+    /// ASN.1 INTEGER value octets (including any leading sign byte).
+    fn der_seq(r_val: &[u8], s_val: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for val in [r_val, s_val] {
+            body.push(0x02);
+            body.push(u8::try_from(val.len()).expect("short len"));
+            body.extend_from_slice(val);
+        }
+        let mut out = vec![0x30, u8::try_from(body.len()).expect("short seq")];
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn der_to_p1363_strips_leading_sign_zero_and_zero_pads_short_scalars() {
+        // P-256: r has MSB=1 (33 DER bytes with leading 0x00), s is short (31 bytes).
+        let mut r_der = vec![0x00, 0x80];
+        r_der.extend(std::iter::repeat_n(0xAB, 31));
+        assert_eq!(r_der.len(), 33);
+
+        let mut s_der = vec![0x7F];
+        s_der.extend(std::iter::repeat_n(0xCD, 30));
+        assert_eq!(s_der.len(), 31);
+
+        let der = der_seq(&r_der, &s_der);
+        let p1363 = der_ecdsa_sig_to_p1363(&der, EcdsaCurve::P256.coord_len()).expect("convert");
+        assert_eq!(p1363.len(), 64);
+        assert_eq!(&p1363[..32], &r_der[1..]);
+        assert_eq!(p1363[32], 0x00);
+        assert_eq!(&p1363[33..], s_der.as_slice());
+
+        // P-384: r is 1 byte (0x01 -> 47 leading zeros), s has MSB=1 (49 DER bytes).
+        let r384_der = [0x01u8];
+        let mut s384_der = vec![0x00, 0xFF];
+        s384_der.extend(std::iter::repeat_n(0x42, 47));
+        assert_eq!(s384_der.len(), 49);
+
+        let der384 = der_seq(&r384_der, &s384_der);
+        let p1363_384 =
+            der_ecdsa_sig_to_p1363(&der384, EcdsaCurve::P384.coord_len()).expect("convert p384");
+        assert_eq!(p1363_384.len(), 96);
+        assert!(p1363_384[..47].iter().all(|&b| b == 0));
+        assert_eq!(p1363_384[47], 0x01);
+        assert_eq!(&p1363_384[48..], &s384_der[1..]);
+    }
+
+    #[test]
+    fn der_to_p1363_matches_p256_and_p384_fixed_signatures() {
+        let p256_rcgen = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256");
+        let p256_key = SigningKey::from_pkcs8_der(p256_rcgen.serialized_der()).expect("p256 key");
+        for i in 0..16_u8 {
+            let msg = [i; 32];
+            let der_sig: p256::ecdsa::DerSignature = p256_key.sign(&msg);
+            let fixed = p256::ecdsa::Signature::from_der(der_sig.as_bytes()).expect("p256 fixed");
+            let converted =
+                der_ecdsa_sig_to_p1363(der_sig.as_bytes(), EcdsaCurve::P256.coord_len())
+                    .expect("p256 convert");
+            assert_eq!(converted.as_slice(), fixed.to_bytes().as_slice());
+        }
+
+        let p384_rcgen = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("p384");
+        let p384_key =
+            p384::ecdsa::SigningKey::from_pkcs8_der(p384_rcgen.serialized_der()).expect("p384 key");
+        for i in 0..16_u8 {
+            let msg = [i; 48];
+            let der_sig: p384::ecdsa::DerSignature = p384_key.sign(&msg);
+            let fixed = p384::ecdsa::Signature::from_der(der_sig.as_bytes()).expect("p384 fixed");
+            let converted =
+                der_ecdsa_sig_to_p1363(der_sig.as_bytes(), EcdsaCurve::P384.coord_len())
+                    .expect("p384 convert");
+            assert_eq!(converted.as_slice(), fixed.to_bytes().as_slice());
+        }
+    }
+
+    #[test]
+    fn der_to_p1363_rejects_malformed_or_oversized_signatures() {
+        // Negative integer (MSB=1 without leading 0x00).
+        let negative = der_seq(&[0x80, 0x01], &[0x01]);
+        assert!(der_ecdsa_sig_to_p1363(&negative, 32).is_err());
+
+        // Non-canonical leading zero (0x00 followed by 0x7F).
+        let non_canonical = der_seq(&[0x00, 0x7F], &[0x01]);
+        assert!(der_ecdsa_sig_to_p1363(&non_canonical, 32).is_err());
+
+        // Oversized scalar (33 significant bytes for P-256).
+        let oversized = der_seq(&[0x01; 33], &[0x01]);
+        assert!(der_ecdsa_sig_to_p1363(&oversized, 32).is_err());
+
+        // Trailing bytes after SEQUENCE.
+        let mut trailing = der_seq(&[0x01], &[0x02]);
+        trailing.push(0x00);
+        assert!(der_ecdsa_sig_to_p1363(&trailing, 32).is_err());
+
+        // Truncated DER.
+        let truncated = &der_seq(&[0x01], &[0x02])[..4];
+        assert!(der_ecdsa_sig_to_p1363(truncated, 32).is_err());
+
+        // Extra third INTEGER inside SEQUENCE.
+        let extra = [
+            0x30, 0x09, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x02, 0x01, 0x03,
+        ];
+        assert!(der_ecdsa_sig_to_p1363(&extra, 32).is_err());
     }
 
     #[test]

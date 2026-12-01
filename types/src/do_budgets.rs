@@ -1075,37 +1075,36 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 5000,
     },
     DriveBudget {
-        // 512 KiB snapshot rows (`STATEMENT_ROWS = 2`, <= 320 rows in
-        // <= 160 SELECT statements) + 128 tail rows (<= 9 pages) + 4
-        // (watermark, meter, checkpoint) + tail `published_buckets`
-        // reads (1k-node merge <= 64, feed event graph <= 64, 4 single
-        // submits <= 4, 1 members scan <= 130 = <= 262): 714 reads, 5
-        // writes.
+        // 112 KiB snapshot rows (`STATEMENT_ROWS = 9`, staying under
+        // V8's 128 KiB `kMaxRegularHeapObjectSize` so chunk strings stay
+        // in `NEW_SPACE` instead of promoting to `LO_SPACE`; bound 850
+        // snapshot rows in <= 95 SELECT statements) + 128 tail rows
+        // (<= 9 pages) + 4 (watermark, meter, checkpoint) + tail
+        // `published_buckets` reads (1k-node merge <= 64, feed event
+        // graph <= 64, 4 single submits <= 4, 1 members scan <= 130 =
+        // <= 262): 1,244 reads, 5 writes.
         name: "wake (snapshot + log replay)",
         statements: 225,
-        rows_read: 714,
+        rows_read: 1244,
         rows_written: 5,
         wall_ms: 5000,
     },
     DriveBudget {
-        // Incremental snapshot: 512 KiB `snapshot_chunks` upserts
-        // (<= 36 rows on 18 dirty spans, skipping no-op stale-tail
-        // DELETEs when spans do not shrink) + `digest_overlay` flush
-        // into `node_digest_blocks` (24 fresh slots moved off `Submit`
-        // -> <= 24 touched buckets in <= 2 SELECT + <= 2 UPSERT, billing
-        // <= 48 reads and <= 24 writes on workerd; capped at <= 256
-        // buckets at any batch size) + `published` overlay flush into
-        // `published_buckets` (45 delta masks in 1 slice -> <= 45
-        // touched buckets in <= 2 SELECT + <= 2 UPSERT, billing <= 90
-        // reads and <= 45 writes on workerd; capped at <= 64 buckets
-        // per slice) + covered-log drop (<= 16) + meta (4 R / 2 W) +
-        // max_seq (1 R) + checkpoint (2 R / 1 W).
-        // Total worst-case on workerd: <= 45 statements, <= 197 reads
-        // (200 bound), <= 100 writes (in practice ~84 on 1M fixture).
+        // Incremental snapshot: 112 KiB `snapshot_chunks` upserts
+        // (`STATEMENT_ROWS = 9`, skipping no-op stale-tail DELETEs when
+        // spans do not shrink) + `digest_overlay` flush into
+        // `node_digest_blocks` (24 fresh slots moved off `Submit` ->
+        // <= 24 touched buckets in <= 2 SELECT + <= 2 UPSERT, billing
+        // <= 48 reads and <= 24 writes on workerd) + `published`
+        // overlay flush into `published_buckets` (45 delta masks in 1
+        // slice -> <= 45 touched buckets in <= 2 SELECT + <= 2 UPSERT,
+        // billing <= 90 reads and <= 45 writes on workerd; capped at
+        // <= 64 buckets per slice) + covered-log drop + meta + max_seq
+        // + checkpoint.
         name: "snapshot write",
         statements: 45,
-        rows_read: 200,
-        rows_written: 100,
+        rows_read: 225,
+        rows_written: 208,
         wall_ms: 5000,
     },
 ];

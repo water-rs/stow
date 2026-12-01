@@ -1,4 +1,5 @@
 use skyzen::header::{CONTENT_TYPE, HeaderValue, USER_AGENT};
+use skyzen::utils::Bytes;
 use skyzen::{Body, Method, Request, Response, Uri};
 use skyzen_cloudflare::CfDurableNamespace;
 
@@ -96,20 +97,19 @@ pub async fn send_enqueue(
 /// The trusted submit channel: `/tasks/submit/trusted` skips the
 /// pending-depth cap because every caller arrives through the edge's
 /// repo-writer credential check. Anonymous callers keep `send_enqueue`.
+/// Forwards the caller's validated raw JSON bytes directly so the Worker
+/// skips deserializing and re-serializing large submission batches.
 pub async fn send_enqueue_trusted(
     namespace: &CfDurableNamespace,
-    trees: &[stow_types::api::SubmissionTree],
+    body: Bytes,
     actor: &str,
 ) -> Result<u32, SchedulerClientError> {
     #[derive(serde::Deserialize)]
     struct InsertedResponse {
         inserted: u32,
     }
-    if trees.is_empty() {
-        return Ok(0);
-    }
     let response: InsertedResponse =
-        post_json_as(namespace, SCHEDULER_SUBMIT_TRUSTED_URL, trees, actor).await?;
+        post_raw_json_as(namespace, SCHEDULER_SUBMIT_TRUSTED_URL, body, actor).await?;
     Ok(response.inserted)
 }
 
@@ -202,17 +202,17 @@ pub async fn get_request(
 
 /// The resolve job's outcome report — the caller is trusted (the
 /// job's OIDC identity rides the `/api/v1/scheduler` gate), so the
-/// report's tasks enqueue verbatim.
+/// report's raw JSON bytes forward verbatim.
 pub async fn send_request_outcome(
     namespace: &CfDurableNamespace,
     request_id: &str,
-    report: &stow_types::api::RequestOutcomeReport,
+    body: Bytes,
     actor: &str,
 ) -> Result<stow_types::api::CrateRequestStatus, SchedulerClientError> {
-    post_json_as(
+    post_raw_json_as(
         namespace,
         &format!("{SCHEDULER_REQUESTS_URL}/{request_id}/outcome"),
-        report,
+        body,
         actor,
     )
     .await
@@ -238,13 +238,15 @@ pub async fn send_request_run_update(
 /// The index-publish path's report that a run's slices went live —
 /// the semantic identities they serve, which become the membership
 /// the scheduler's dependency gate checks (stow#940: one report per
-/// publish run).
+/// publish run). Forwards the caller's validated raw JSON bytes directly
+/// to avoid deserializing and re-serializing multi-hundred-KiB reports in
+/// the Worker.
 pub async fn record_published_index(
     namespace: &CfDurableNamespace,
-    report: &stow_types::api::PublishedRunReport,
+    body: Bytes,
     actor: &str,
 ) -> Result<(), SchedulerClientError> {
-    send_json_as(namespace, SCHEDULER_PUBLISHED_INDEX_URL, report, actor).await
+    send_raw_json_as(namespace, SCHEDULER_PUBLISHED_INDEX_URL, body, actor).await
 }
 
 /// Reset the scheduler store — the operator endpoint behind
@@ -662,6 +664,56 @@ async fn send_json(
         .map_err(|error| SchedulerClientError::Decode(error.to_string()))
 }
 
+/// [`send_json_as`] forwarding pre-serialized raw JSON bytes directly.
+async fn send_raw_json_as(
+    namespace: &CfDurableNamespace,
+    url: &str,
+    body: Bytes,
+    actor: &str,
+) -> Result<(), SchedulerClientError> {
+    let response = fetch_body(
+        namespace,
+        Method::POST,
+        url,
+        Body::from_bytes(body),
+        true,
+        Some(actor),
+        None,
+    )
+    .await?;
+    response
+        .into_body()
+        .into_bytes()
+        .await
+        .map(|_| ())
+        .map_err(|error| SchedulerClientError::Decode(error.to_string()))
+}
+
+/// [`post_json_as`] forwarding pre-serialized raw JSON bytes directly and
+/// decoding the Durable Object's JSON answer.
+async fn post_raw_json_as<T: serde::de::DeserializeOwned>(
+    namespace: &CfDurableNamespace,
+    url: &str,
+    body: Bytes,
+    actor: &str,
+) -> Result<T, SchedulerClientError> {
+    let mut response = fetch_body(
+        namespace,
+        Method::POST,
+        url,
+        Body::from_bytes(body),
+        true,
+        Some(actor),
+        None,
+    )
+    .await?;
+    response
+        .body_mut()
+        .into_json::<T>()
+        .await
+        .map_err(|error| SchedulerClientError::Decode(error.to_string()))
+}
+
 /// Resolve the stub, dispatch the request, and gate on a 2xx status — a
 /// non-2xx body is read for diagnostics before the [`SchedulerClientError::Http`]
 /// goes out.
@@ -686,19 +738,44 @@ async fn fetch_forwarding(
     actor: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<Response, SchedulerClientError> {
+    let (body, content_type_json) = match payload {
+        Some(payload) => (
+            Body::from_json(payload)
+                .map_err(|error| SchedulerClientError::BuildRequest(error.to_string()))?,
+            true,
+        ),
+        None => (Body::empty(), false),
+    };
+    fetch_body(
+        namespace,
+        method,
+        url,
+        body,
+        content_type_json,
+        actor,
+        user_agent,
+    )
+    .await
+}
+
+async fn fetch_body(
+    namespace: &CfDurableNamespace,
+    method: Method,
+    url: &str,
+    body: Body,
+    content_type_json: bool,
+    actor: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<Response, SchedulerClientError> {
     let stub = namespace
         .get_by_name(SCHEDULER_SINGLETON_NAME)
         .map_err(|error| SchedulerClientError::Stub(error.to_string()))?;
-    let mut request = Request::new(match payload {
-        Some(payload) => Body::from_json(payload)
-            .map_err(|error| SchedulerClientError::BuildRequest(error.to_string()))?,
-        None => Body::empty(),
-    });
+    let mut request = Request::new(body);
     *request.method_mut() = method;
     *request.uri_mut() = url
         .parse::<Uri>()
         .map_err(|error| SchedulerClientError::BuildRequest(error.to_string()))?;
-    if payload.is_some() {
+    if content_type_json {
         request
             .headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
