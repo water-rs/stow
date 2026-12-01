@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.2](https://github.com/water-rs/stow/compare/v0.22.1...v0.22.2) - 2026-12-01
+
+### Added
+
+- *(cli)* add two-tier heel test sandboxing for cargo test and nextest
+
+### Fixed
+
+- *(cli)* harden Linux pure test sandbox, keep target table order, and seal test cargo
+- *(cli)* remove legacy ancestor .cargo/config.toml cleanup
+
 ## [0.22.1](https://github.com/water-rs/stow/compare/v0.22.0...v0.22.1) - 2026-12-01
 
 ### Fixed
