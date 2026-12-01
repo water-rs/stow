@@ -80,6 +80,7 @@ struct SetupPlan {
     real_cc: Option<String>,
     real_cxx: Option<String>,
     build_dir: BuildDirPlacement,
+    test_runner: TestRunnerPlacement,
     mold: mold::GlobalMoldPlan,
     daemon_service: Option<DaemonServicePlan>,
     index_refresh_schedule: Option<SchedulePlan>,
@@ -92,6 +93,7 @@ struct SetupPlan {
 struct SetupOutcome {
     config_path: PathBuf,
     build_dir: BuildDirPlacement,
+    test_runner: TestRunnerPlacement,
     mold_bin_dir: Option<PathBuf>,
     selects_mold: bool,
     daemon_service: Option<DaemonServicePlan>,
@@ -215,6 +217,12 @@ fn render_setup_plan(plan: &SetupPlan, palette: Palette) -> String {
         push_kv(&mut out, palette, "STOW_REAL_CXX", real_cxx);
     }
     push_kv(&mut out, palette, "build-dir", plan.build_dir.value_text());
+    push_kv(
+        &mut out,
+        palette,
+        "test-runner",
+        plan.test_runner.value_text(&plan.host_target),
+    );
     render_setup_plan_extras(&mut out, plan, palette);
     out
 }
@@ -357,6 +365,12 @@ fn render_setup_complete(outcome: &SetupOutcome, palette: Palette) -> String {
         "build-dir",
         outcome.build_dir.value_text(),
     );
+    push_kv(
+        &mut out,
+        palette,
+        "test-runner",
+        outcome.test_runner.value_text_brief(),
+    );
     if let Some(service) = &outcome.daemon_service {
         match service {
             DaemonServicePlan::LaunchAgent { plist, .. } => {
@@ -434,6 +448,11 @@ async fn prepare_setup(
         None if args.no_build_dir => BuildDirPlacement::Disabled,
         None => BuildDirPlacement::Stow(stow_build_dir_template(&config::cache_dir(&env)?)?),
     };
+    let test_runner = match user_test_runner(&cargo_home, &host_target, &env)? {
+        Some(user) => TestRunnerPlacement::User(user),
+        None if args.no_test_runner => TestRunnerPlacement::Disabled,
+        None => TestRunnerPlacement::Stow(shim_path(&planned_shims.test_runner, "test runner")?),
+    };
     let stow_config = StowConfig::load(state_db.clone())?;
     let interactive = SetupPromptContext {
         yes: args.yes,
@@ -464,6 +483,7 @@ async fn prepare_setup(
         real_cc,
         real_cxx,
         build_dir,
+        test_runner,
         mold: mold_plan,
         daemon_service: planned_daemon_service()?,
         index_refresh_schedule: planned_index_schedule(args)?,
@@ -528,6 +548,7 @@ async fn apply_setup(
         configured_cxx_compiler(&prepared.plan.host_target).as_deref(),
         mold_bin_dir.as_deref(),
         prepared.plan.build_dir.stow_template(),
+        prepared.plan.test_runner.stow_runner(&wrappers.test_runner),
     )
     .await?;
     if cfg!(target_os = "linux") {
@@ -596,6 +617,7 @@ async fn apply_setup(
     Ok(SetupOutcome {
         config_path,
         build_dir: prepared.plan.build_dir.clone(),
+        test_runner: prepared.plan.test_runner.clone(),
         mold_bin_dir,
         selects_mold,
         daemon_service: installed_service,
@@ -950,6 +972,10 @@ async fn install_launch_agent(
 /// instead of appending duplicates. Returns the config path and whether
 /// the written document selects mold, so the caller's report follows the
 /// file rather than the probe answer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cargo config wiring carries each independent setup decision explicitly"
+)]
 async fn write_cargo_config(
     cargo_dir: &Path,
     wrappers: &WrapperCommands,
@@ -958,6 +984,7 @@ async fn write_cargo_config(
     real_cxx: Option<&str>,
     mold_bin_dir: Option<&Path>,
     build_dir: Option<&str>,
+    test_runner: Option<&str>,
 ) -> stow_types::error::Result<(PathBuf, bool)> {
     let config_path = cargo_dir.join("config.toml");
     async_fs::create_dir_all(cargo_dir)
@@ -1004,6 +1031,7 @@ async fn write_cargo_config(
         ),
         mold_bin_dir,
         build_dir,
+        test_runner.map(|runner| (host_target, runner)),
     )?;
     let selects_mold = document_selects_mold(&document);
 
@@ -1029,11 +1057,15 @@ fn configure_document(
     env_entries: Vec<(String, String)>,
     mold_bin_dir: Option<&Path>,
     build_dir: Option<&str>,
+    test_runner: Option<(&str, &str)>,
 ) -> stow_types::error::Result<()> {
     clean_stow_owned_entries(document, LinkerSelection::Keep);
     set_build_wrapper(document, &wrappers.rustc);
     if let Some(build_dir) = build_dir {
         ensure_table(document, "build")["build-dir"] = Item::Value(Value::from(build_dir));
+    }
+    if let Some((host_target, runner)) = test_runner {
+        set_target_runner(document, host_target, runner);
     }
     // The selection writes `env.COMPILER_PATH`, so it goes ahead of the
     // rewritten env keys: remove-then-write appends after the entries a
@@ -1159,6 +1191,8 @@ enum CargoWiringStatus {
         cxx_compiler: Option<String>,
         cc_launcher: Option<String>,
         build_dir: String,
+        test_runner: Option<String>,
+        test_sandbox: Option<String>,
         linker_mold: bool,
     },
 }
@@ -1249,6 +1283,8 @@ fn render_cargo_wiring_section(out: &mut String, cargo: &CargoWiringStatus, pale
             cxx_compiler,
             cc_launcher,
             build_dir,
+            test_runner,
+            test_sandbox,
             linker_mold,
         } => {
             push_kv(out, palette, "config", config_path.display());
@@ -1277,6 +1313,12 @@ fn render_cargo_wiring_section(out: &mut String, cargo: &CargoWiringStatus, pale
                 render_optional_wiring(cc_launcher.as_deref(), palette),
             );
             push_kv(out, palette, "build-dir", build_dir);
+            if let Some(runner) = test_runner {
+                push_kv(out, palette, "test-runner", runner);
+            }
+            if let Some(sandbox) = test_sandbox {
+                push_kv(out, palette, "test-sandbox", sandbox);
+            }
             if *linker_mold {
                 push_kv(out, palette, "linker", "mold");
             }
@@ -1365,71 +1407,96 @@ fn render_cache_perf_section(
     );
 }
 
+async fn inspect_cargo_wiring(config_path: &Path) -> stow_types::error::Result<CargoWiringStatus> {
+    if async_fs::metadata(config_path).await.is_err() {
+        return Ok(CargoWiringStatus::NotConfigured {
+            config_path: config_path.to_path_buf(),
+        });
+    }
+    let document = async_fs::read_to_string(config_path)
+        .await
+        .wrap_err_with(|| format!("read {}", config_path.display()))?
+        .parse::<DocumentMut>()
+        .wrap_err_with(|| format!("parse {}", config_path.display()))?;
+
+    let rustc_wrapper = document
+        .get("build")
+        .and_then(Item::as_table)
+        .and_then(|table| table.get("rustc-wrapper"))
+        .and_then(Item::as_str)
+        .map(str::to_owned);
+
+    // The shims are wired under the `cc` crate's target-scoped keys for the
+    // host triple; an unrecognized answer still reports whatever scoped
+    // keys are present rather than pretending nothing is wired.
+    let scoped = |base: &str| -> Option<String> {
+        document
+            .get("env")
+            .and_then(Item::as_table)
+            .map(|env| {
+                env.iter()
+                    .filter(|(key, _)| key.starts_with(&format!("{base}_")) || *key == base)
+                    .filter_map(|(_, item)| env_item_value(item).map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|values| !values.is_empty())
+            .map(|values| values.join(", "))
+    };
+    let cc_compiler = scoped("CC");
+    let cxx_compiler = scoped("CXX");
+    let cc_launcher = env_value(&document, "CMAKE_C_COMPILER_LAUNCHER").map(str::to_owned);
+    let build_dir = std::env::var_os("CARGO_BUILD_BUILD_DIR").map_or_else(
+        || {
+            document
+                .get("build")
+                .and_then(Item::as_table_like)
+                .and_then(|table| table.get("build-dir"))
+                .and_then(Item::as_str)
+                .map_or_else(|| "target/ (default)".to_owned(), str::to_owned)
+        },
+        |env_val| format!("{} (CARGO_BUILD_BUILD_DIR)", env_val.to_string_lossy()),
+    );
+    let test_runner = document
+        .get("target")
+        .and_then(Item::as_table_like)
+        .and_then(|target| {
+            target.iter().find_map(|(_, table)| {
+                table
+                    .as_table_like()
+                    .and_then(|entry| entry.get("runner"))
+                    .and_then(runner_item_display)
+            })
+        });
+    let test_sandbox = SessionEnv::of_this_process()
+        .ok()
+        .and_then(|env| config::load_test_sandbox_config(&env).ok())
+        .map(|cfg| {
+            if cfg.offline && cfg.mode != crate::test_sandbox::TestSandboxMode::Off {
+                format!("{} (offline)", cfg.mode.as_str())
+            } else {
+                cfg.mode.as_str().to_owned()
+            }
+        });
+    let linker_mold = cfg!(target_os = "linux") && document_selects_mold(&document);
+    Ok(CargoWiringStatus::Configured {
+        config_path: config_path.to_path_buf(),
+        rustc_wrapper,
+        cc_compiler,
+        cxx_compiler,
+        cc_launcher,
+        build_dir,
+        test_runner,
+        test_sandbox,
+        linker_mold,
+    })
+}
+
 /// `stow status`: print Cargo wrapper wiring, remote and daemon state,
 /// and cache performance counters.
 pub async fn status_project(state_db: &StateDb) -> stow_types::error::Result<()> {
     let cargo_home = config::require_cargo_home()?;
     let config_path = cargo_home.join("config.toml");
-
-    let cargo = if async_fs::metadata(&config_path).await.is_ok() {
-        let document = async_fs::read_to_string(&config_path)
-            .await
-            .wrap_err_with(|| format!("read {}", config_path.display()))?
-            .parse::<DocumentMut>()
-            .wrap_err_with(|| format!("parse {}", config_path.display()))?;
-
-        let rustc_wrapper = document
-            .get("build")
-            .and_then(Item::as_table)
-            .and_then(|table| table.get("rustc-wrapper"))
-            .and_then(Item::as_str)
-            .map(str::to_owned);
-
-        // The shims are wired under the `cc` crate's target-scoped keys for the
-        // host triple; an unrecognized answer still reports whatever scoped
-        // keys are present rather than pretending nothing is wired.
-        let scoped = |base: &str| -> Option<String> {
-            document
-                .get("env")
-                .and_then(Item::as_table)
-                .map(|env| {
-                    env.iter()
-                        .filter(|(key, _)| key.starts_with(&format!("{base}_")) || *key == base)
-                        .filter_map(|(_, item)| env_item_value(item).map(str::to_owned))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|values| !values.is_empty())
-                .map(|values| values.join(", "))
-        };
-        let cc_compiler = scoped("CC");
-        let cxx_compiler = scoped("CXX");
-        let cc_launcher = env_value(&document, "CMAKE_C_COMPILER_LAUNCHER").map(str::to_owned);
-        let build_dir = std::env::var_os("CARGO_BUILD_BUILD_DIR").map_or_else(
-            || {
-                document
-                    .get("build")
-                    .and_then(Item::as_table_like)
-                    .and_then(|table| table.get("build-dir"))
-                    .and_then(Item::as_str)
-                    .map_or_else(|| "target/ (default)".to_owned(), str::to_owned)
-            },
-            |env_val| format!("{} (CARGO_BUILD_BUILD_DIR)", env_val.to_string_lossy()),
-        );
-        let linker_mold = cfg!(target_os = "linux") && document_selects_mold(&document);
-        CargoWiringStatus::Configured {
-            config_path: config_path.clone(),
-            rustc_wrapper,
-            cc_compiler,
-            cxx_compiler,
-            cc_launcher,
-            build_dir,
-            linker_mold,
-        }
-    } else {
-        CargoWiringStatus::NotConfigured {
-            config_path: config_path.clone(),
-        }
-    };
+    let cargo = inspect_cargo_wiring(&config_path).await?;
 
     let daemon_fut = tokio::task::spawn_blocking(|| {
         std::env::current_exe().map_or_else(
@@ -2131,6 +2198,8 @@ pub struct WrapperCommands {
     pub(crate) cc_compiler: String,
     /// Compiler-shaped, for C++.
     pub(crate) cxx_compiler: String,
+    /// Cargo `target.<host_triple>.runner` shim for sandboxed test runs.
+    pub(crate) test_runner: String,
     /// The executable the shims resolve to — the path
     /// [`crate::config::shims_dir`] keyed on, and the binary the daemon's
     /// launch agent runs (stow#645).
@@ -2206,6 +2275,7 @@ fn materialize_wrappers(plan: &ResolvedWrapperPlan) -> stow_types::error::Result
         cc_launcher: shim_path(&shims.cc_launcher, "cc launcher")?,
         cc_compiler: shim_path(&shims.cc_compiler, "cc compiler")?,
         cxx_compiler: shim_path(&shims.cxx_compiler, "cxx compiler")?,
+        test_runner: shim_path(&shims.test_runner, "test runner")?,
         runtime_executable: plan.runtime_executable.clone(),
     })
 }
@@ -2638,6 +2708,120 @@ fn user_build_dir(
         .map(str::to_owned))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TestRunnerPlacement {
+    /// `stow setup` writes `[target.<host_target>].runner = <path>`.
+    Stow(String),
+    /// The user already configured a custom runner for `<host_target>` (via
+    /// `CARGO_TARGET_<TRIPLE>_RUNNER` or `$CARGO_HOME/config.toml`) — left alone.
+    User(String),
+    /// Explicitly skipped via `--no-test-runner`.
+    Disabled,
+}
+
+impl TestRunnerPlacement {
+    const fn stow_runner<'a>(&self, materialized: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Stow(_) => Some(materialized),
+            Self::User(_) | Self::Disabled => None,
+        }
+    }
+
+    fn value_text(&self, host_target: &str) -> String {
+        match self {
+            Self::Stow(path) => format!("{path} (target.{host_target}.runner)"),
+            Self::User(user) => format!("{user} (already configured, left alone)"),
+            Self::Disabled => "disabled (--no-test-runner)".to_owned(),
+        }
+    }
+
+    fn value_text_brief(&self) -> String {
+        match self {
+            Self::Stow(path) => path.clone(),
+            Self::User(user) => format!("{user} (already configured, left alone)"),
+            Self::Disabled => "disabled (--no-test-runner)".to_owned(),
+        }
+    }
+}
+
+fn runner_item_program(item: &Item) -> Option<&str> {
+    if let Some(value) = item.as_str() {
+        return value.split_whitespace().next();
+    }
+    item.as_array()
+        .and_then(|arr| arr.iter().next())
+        .and_then(Value::as_str)
+}
+
+fn runner_item_display(item: &Item) -> Option<String> {
+    if let Some(value) = item.as_str() {
+        return Some(value.to_owned());
+    }
+    item.as_array().map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
+fn is_stow_runner_item(item: &Item) -> bool {
+    runner_item_program(item).is_some_and(is_stow_owned_value)
+}
+
+fn set_target_runner(document: &mut DocumentMut, host_target: &str, runner: &str) {
+    let target_table = ensure_table(document, "target");
+    let entry = target_table.entry(host_target).or_insert_with(|| {
+        let mut table = Table::new();
+        table.set_implicit(false);
+        Item::Table(table)
+    });
+    if !entry.is_table() {
+        let mut table = Table::new();
+        table.set_implicit(false);
+        *entry = Item::Table(table);
+    }
+    entry["runner"] = Item::Value(Value::from(runner));
+}
+
+fn user_test_runner(
+    cargo_home: &Path,
+    host_target: &str,
+    env: &SessionEnv,
+) -> stow_types::error::Result<Option<String>> {
+    let env_key = format!(
+        "CARGO_TARGET_{}_RUNNER",
+        host_target.replace(['-', '.'], "_").to_ascii_uppercase()
+    );
+    if let Some(value) = env.var_os(&env_key) {
+        let text = value.to_string_lossy().into_owned();
+        if !text
+            .split_whitespace()
+            .next()
+            .is_some_and(is_stow_owned_value)
+        {
+            return Ok(Some(text));
+        }
+    }
+    let path = cargo_home.join("config.toml");
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).wrap_err_with(|| format!("read {}", path.display())),
+    };
+    let document = contents
+        .parse::<DocumentMut>()
+        .wrap_err_with(|| format!("parse {}", path.display()))?;
+    Ok(document
+        .get("target")
+        .and_then(Item::as_table_like)
+        .and_then(|target| target.get(host_target))
+        .and_then(Item::as_table_like)
+        .and_then(|entry| entry.get("runner"))
+        .filter(|item| !is_stow_runner_item(item))
+        .and_then(runner_item_display))
+}
+
 /// Whether `document` holds any value stow's wiring owns — a
 /// `rustc-wrapper` or an `[env]` entry pointing at a stow shim or the
 /// tools dir.
@@ -2726,6 +2910,23 @@ fn clean_stow_owned_entries(document: &mut DocumentMut, linker_selection: Linker
         }
     }
 
+    if let Some(target) = document.get_mut("target").and_then(Item::as_table_mut) {
+        let empty_targets: Vec<String> = target
+            .iter_mut()
+            .filter_map(|(key, item)| {
+                let table = item.as_table_like_mut()?;
+                if table.get("runner").is_some_and(is_stow_runner_item) {
+                    table.remove("runner");
+                    changed = true;
+                }
+                table.is_empty().then(|| key.to_owned())
+            })
+            .collect();
+        for key in empty_targets {
+            target.remove(&key);
+        }
+    }
+
     // Stow's linker selection lives in `target` rustflags — strip it only
     // where the document already proved stow-wired by value, and only on
     // the caller that owns removal; the global config's copy is rewritten
@@ -2772,6 +2973,7 @@ pub fn is_stow_owned_value(value: &str) -> bool {
         "stow-cc",
         "stow-cxx",
         "stow-cc-launcher",
+        "stow-test-runner",
         "stow-runtime",
         "stow-capture",
     ];
@@ -2876,12 +3078,26 @@ mod tests {
 
         let wrappers = test_wrappers();
         let mut document = toml_edit::DocumentMut::new();
-        super::configure_document(&mut document, &wrappers, Vec::new(), None, Some(&template))
-            .expect("configure");
+        super::configure_document(
+            &mut document,
+            &wrappers,
+            Vec::new(),
+            None,
+            Some(&template),
+            None,
+        )
+        .expect("configure");
         assert!(super::document_build_dir_is_stow(&document));
         // Re-running replaces the key in place.
-        super::configure_document(&mut document, &wrappers, Vec::new(), None, Some(&template))
-            .expect("configure again");
+        super::configure_document(
+            &mut document,
+            &wrappers,
+            Vec::new(),
+            None,
+            Some(&template),
+            None,
+        )
+        .expect("configure again");
         assert_eq!(document.to_string().matches("build-dir =").count(), 1);
 
         super::clean_stow_owned_entries(&mut document, super::LinkerSelection::Strip);
@@ -2890,7 +3106,7 @@ mod tests {
         let mut user: toml_edit::DocumentMut = "[build]\nbuild-dir = \"/home/user/mine\"\n"
             .parse()
             .expect("parse");
-        super::configure_document(&mut user, &wrappers, Vec::new(), None, None)
+        super::configure_document(&mut user, &wrappers, Vec::new(), None, None, None)
             .expect("configure user");
         super::clean_stow_owned_entries(&mut user, super::LinkerSelection::Strip);
         assert!(user.to_string().contains("/home/user/mine"));
@@ -2902,6 +3118,7 @@ mod tests {
             cc_launcher: format!("{TEST_TOOLS_DIR}/stow-cc-launcher"),
             cc_compiler: format!("{TEST_TOOLS_DIR}/stow-cc"),
             cxx_compiler: format!("{TEST_TOOLS_DIR}/stow-cxx"),
+            test_runner: format!("{TEST_TOOLS_DIR}/stow-test-runner"),
             runtime_executable: PathBuf::from("/usr/local/bin/stow-cli"),
         }
     }
@@ -3030,6 +3247,7 @@ mod tests {
             Some("clang++"),
             None,
             None,
+            None,
         )
         .await
         .expect("first setup");
@@ -3041,6 +3259,7 @@ mod tests {
             "x86_64-unknown-linux-gnu",
             Some("clang"),
             Some("clang++"),
+            None,
             None,
             None,
         )
@@ -3143,11 +3362,18 @@ mod tests {
         let bin_dir = std::path::Path::new("/home/user/.local/share/stow/tools/mold/bin");
 
         let mut document = toml_edit::DocumentMut::new();
-        super::configure_document(&mut document, &wrappers, env_entries(), Some(bin_dir), None)
-            .expect("first configure");
+        super::configure_document(
+            &mut document,
+            &wrappers,
+            env_entries(),
+            Some(bin_dir),
+            None,
+            None,
+        )
+        .expect("first configure");
         let written = document.to_string();
 
-        super::configure_document(&mut document, &wrappers, env_entries(), None, None)
+        super::configure_document(&mut document, &wrappers, env_entries(), None, None, None)
             .expect("already-configured configure");
         assert_eq!(
             document.to_string(),
@@ -3155,8 +3381,15 @@ mod tests {
             "the already-reachable answer dropped the selection"
         );
 
-        super::configure_document(&mut document, &wrappers, env_entries(), Some(bin_dir), None)
-            .expect("provisioned configure");
+        super::configure_document(
+            &mut document,
+            &wrappers,
+            env_entries(),
+            Some(bin_dir),
+            None,
+            None,
+        )
+        .expect("provisioned configure");
         assert_eq!(document.to_string(), written, "rewriting drifted");
     }
 
@@ -3179,6 +3412,7 @@ mod tests {
             &mut document,
             &wrappers,
             super::compiler_env_entries(&wrappers, "x86_64-unknown-linux-gnu", None, None),
+            None,
             None,
             None,
         )
@@ -3520,6 +3754,7 @@ mod tests {
             Vec::new(),
             None,
             super::BuildDirPlacement::Disabled.stow_template(),
+            None,
         )
         .expect("configure with --no-build-dir");
         assert!(!doc.to_string().contains("build-dir ="), "{doc}");
@@ -3533,6 +3768,7 @@ mod tests {
             Vec::new(),
             None,
             super::BuildDirPlacement::Disabled.stow_template(),
+            None,
         )
         .expect("configure keeping user build-dir");
         assert!(
@@ -3560,6 +3796,9 @@ mod tests {
             real_cxx: None,
             build_dir: super::BuildDirPlacement::Stow(
                 "/Users/u/.stow/build-dir/{workspace-path-hash}".to_owned(),
+            ),
+            test_runner: super::TestRunnerPlacement::Stow(
+                "/Users/u/.cargo/stow/shims/0123456789abcdef/stow-test-runner".to_owned(),
             ),
             mold: crate::mold::GlobalMoldPlan::Managed {
                 bin_dir: PathBuf::from("/Users/u/.local/share/stow/tools/mold/bin"),
@@ -3606,6 +3845,7 @@ mod tests {
             "cc-launcher: /Users/u/.cargo/stow/shims/0123456789abcdef/stow-cc-launcher",
             "STOW_REAL_CC: clang",
             "build-dir: /Users/u/.stow/build-dir/{workspace-path-hash}",
+            "test-runner: /Users/u/.cargo/stow/shims/0123456789abcdef/stow-test-runner",
             expected_linker.as_str(),
             "shims: /Users/u/.cargo/stow/shims/0123456789abcdef",
             "launch agent: /Users/u/Library/LaunchAgents/dev.waterui.stow.plist (dev.waterui.stow)",
@@ -3708,6 +3948,8 @@ mod tests {
                 cxx_compiler: Some("/Users/u/.cargo/stow/shims/abc/stow-cxx".to_owned()),
                 cc_launcher: Some("/Users/u/.cargo/stow/shims/abc/stow-cc-launcher".to_owned()),
                 build_dir: "/Users/u/.stow/build-dir/{workspace-path-hash}".to_owned(),
+                test_runner: Some("/Users/u/.cargo/stow/shims/abc/stow-test-runner".to_owned()),
+                test_sandbox: Some("protect".to_owned()),
                 linker_mold: true,
             },
             remote: super::RemoteDaemonStatus {
@@ -3750,6 +3992,8 @@ mod tests {
             "cxx: /Users/u/.cargo/stow/shims/abc/stow-cxx",
             "cc-launcher: /Users/u/.cargo/stow/shims/abc/stow-cc-launcher",
             "build-dir: /Users/u/.stow/build-dir/{workspace-path-hash}",
+            "test-runner: /Users/u/.cargo/stow/shims/abc/stow-test-runner",
+            "test-sandbox: protect",
             "linker: mold",
             "Remote & daemon",
             "edge-url: https://stow.waterui.dev",
@@ -3851,6 +4095,54 @@ mod tests {
         assert!(
             !super::cargo_home_uses_stow_build_dir_in(&cargo_home, &other_cache_dir),
             "another cache_dir must not match"
+        );
+    }
+
+    #[test]
+    fn test_runner_setup_writes_replaces_and_uninstall_strips_only_stow_runner() {
+        let wrappers = test_wrappers();
+        let host = "aarch64-apple-darwin";
+        let mut doc = toml_edit::DocumentMut::new();
+        super::configure_document(
+            &mut doc,
+            &wrappers,
+            Vec::new(),
+            None,
+            None,
+            Some((host, &wrappers.test_runner)),
+        )
+        .expect("configure with test runner");
+        let text = doc.to_string();
+        assert!(
+            text.contains("[target.aarch64-apple-darwin]") && text.contains("stow-test-runner"),
+            "missing stow-test-runner wiring:\n{text}"
+        );
+
+        assert!(super::clean_stow_owned_entries(
+            &mut doc,
+            super::LinkerSelection::Strip
+        ));
+        let cleaned = doc.to_string();
+        assert!(
+            !cleaned.contains("stow-test-runner"),
+            "stow-test-runner survived clean:\n{cleaned}"
+        );
+        assert!(
+            !cleaned.contains("aarch64-apple-darwin"),
+            "empty target table survived clean:\n{cleaned}"
+        );
+
+        let mut user_doc: toml_edit::DocumentMut =
+            "[target.aarch64-apple-darwin]\nrunner = \"/usr/local/bin/my-runner\"\n"
+                .parse()
+                .expect("parse user runner");
+        super::configure_document(&mut user_doc, &wrappers, Vec::new(), None, None, None)
+            .expect("configure preserving user runner");
+        assert!(
+            user_doc
+                .to_string()
+                .contains("runner = \"/usr/local/bin/my-runner\""),
+            "user runner was dropped:\n{user_doc}"
         );
     }
 }

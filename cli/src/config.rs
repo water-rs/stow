@@ -793,6 +793,45 @@ pub fn load_isolation_config(
         .unwrap_or_default())
 }
 
+/// The `[test_sandbox]` table of the global config, overridden by
+/// `STOW_TEST_SANDBOX` when set. If `[test_sandbox]` is absent and
+/// `STOW_TEST_SANDBOX` is unset while `[isolation] level = "off"`, test
+/// sandboxing defaults to `off` as well so hosts where `heel` is disabled stay
+/// unaffected.
+///
+/// # Errors
+///
+/// A config file that cannot be read or parsed, an invalid `STOW_TEST_SANDBOX`
+/// value, or a malformed `[test_sandbox]` path/env entry.
+pub fn load_test_sandbox_config(
+    env: &SessionEnv,
+) -> stow_types::error::Result<crate::test_sandbox::TestSandboxConfig> {
+    let user_config = load_user_config(env)?;
+    let env_mode = text_var(env, crate::test_sandbox::STOW_TEST_SANDBOX_ENV)
+        .map(|raw| crate::test_sandbox::TestSandboxMode::parse_env(&raw))
+        .transpose()?;
+    let mut cfg = user_config
+        .as_ref()
+        .and_then(|c| c.test_sandbox.clone())
+        .unwrap_or_else(|| {
+            let mut cfg = crate::test_sandbox::TestSandboxConfig::default();
+            if env_mode.is_none()
+                && user_config
+                    .as_ref()
+                    .and_then(|c| c.isolation.as_ref())
+                    .is_some_and(|iso| iso.level == crate::isolation::Level::Off)
+            {
+                cfg.mode = crate::test_sandbox::TestSandboxMode::Off;
+            }
+            cfg
+        });
+    if let Some(mode) = env_mode {
+        cfg.mode = mode;
+    }
+    cfg.validate()?;
+    Ok(cfg)
+}
+
 /// The directory the isolation audit logs are written to: the per-user data
 /// directory, apart from the artifact cache, since an audit trail is written
 /// at every cache mode.
@@ -1034,6 +1073,7 @@ struct StowUserConfig {
     fuse: Option<bool>,
     verify_mode: Option<String>,
     isolation: Option<crate::isolation::IsolationConfig>,
+    test_sandbox: Option<crate::test_sandbox::TestSandboxConfig>,
     #[cfg(feature = "mock-verify")]
     mock_public_key_path: Option<String>,
 }
@@ -1686,5 +1726,56 @@ operation_timeout_secs = 45
         let configured =
             super::load_isolation_config(&bare).expect("load configured isolation config");
         assert!(configured.audit_file_read_denials);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_sandbox_config_loads_defaults_toml_env_override_and_isolation_off_inheritance() {
+        use std::ffi::OsStr;
+
+        use crate::session_env::SessionEnv;
+        use crate::test_sandbox::TestSandboxMode;
+
+        let home = tempfile::tempdir().expect("home");
+        let bare = SessionEnv::for_tests([("HOME", home.path().as_os_str())]);
+        let defaults = super::load_test_sandbox_config(&bare).expect("load default test_sandbox");
+        assert_eq!(defaults.mode, TestSandboxMode::Protect);
+        assert!(!defaults.offline);
+
+        let file = super::config_file_path(&bare).expect("config path");
+        std::fs::create_dir_all(file.parent().expect("config parent")).expect("mkdir");
+
+        // When `[test_sandbox]` is omitted and `[isolation] level = "off"`, test
+        // sandboxing inherits `off` unless `STOW_TEST_SANDBOX` overrides it.
+        std::fs::write(&file, "[isolation]\nlevel = \"off\"\n").expect("write isolation off");
+        let inherited =
+            super::load_test_sandbox_config(&bare).expect("load inherited test_sandbox");
+        assert_eq!(inherited.mode, TestSandboxMode::Off);
+
+        let env_override = SessionEnv::for_tests([
+            ("HOME", home.path().as_os_str()),
+            ("STOW_TEST_SANDBOX", OsStr::new("pure")),
+        ]);
+        let overridden =
+            super::load_test_sandbox_config(&env_override).expect("load overridden test_sandbox");
+        assert_eq!(overridden.mode, TestSandboxMode::Pure);
+
+        // Explicit `[test_sandbox]` table takes precedence over `[isolation] level = "off"`.
+        std::fs::write(
+            &file,
+            "[isolation]\nlevel = \"off\"\n\n[test_sandbox]\nmode = \"pure\"\noffline = true\nwrite = [\"/tmp\"]\n",
+        )
+        .expect("write test_sandbox");
+        let configured =
+            super::load_test_sandbox_config(&bare).expect("load configured test_sandbox");
+        assert_eq!(configured.mode, TestSandboxMode::Pure);
+        assert!(configured.offline);
+        assert_eq!(configured.write, vec![std::path::PathBuf::from("/tmp")]);
+
+        let invalid_env = SessionEnv::for_tests([
+            ("HOME", home.path().as_os_str()),
+            ("STOW_TEST_SANDBOX", OsStr::new("bogus")),
+        ]);
+        assert!(super::load_test_sandbox_config(&invalid_env).is_err());
     }
 }

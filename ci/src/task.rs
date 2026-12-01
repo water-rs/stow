@@ -4397,6 +4397,7 @@ checksum = "33"
             cc_compiler: tools_dir.path().join(format!("stow-cc{exe}")),
             cxx_compiler: tools_dir.path().join(format!("stow-cxx{exe}")),
             bs_launcher: tools_dir.path().join(format!("stow-bs-launcher{exe}")),
+            test_runner: tools_dir.path().join(format!("stow-test-runner{exe}")),
         };
         let wrapper = std::env::current_exe().expect("current exe");
         let (_collector, capture_command) = crate::capture::CaptureCollector::channel();
@@ -4948,6 +4949,7 @@ checksum = "33"
                 cc_compiler: tools_dir.path().join(format!("stow-cc{exe}")),
                 cxx_compiler: tools_dir.path().join(format!("stow-cxx{exe}")),
                 bs_launcher: tools_dir.path().join(format!("stow-bs-launcher{exe}")),
+                test_runner: tools_dir.path().join(format!("stow-test-runner{exe}")),
             };
             let wrapper = std::env::current_exe().expect("current exe");
 

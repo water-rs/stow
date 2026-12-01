@@ -19,6 +19,7 @@ const CC_LAUNCHER_PATH: &str = "stow-cc-launcher";
 const CC_COMPILER_PATH: &str = "stow-cc";
 const CXX_COMPILER_PATH: &str = "stow-cxx";
 const BS_LAUNCHER_PATH: &str = "stow-bs-launcher";
+const TEST_RUNNER_PATH: &str = "stow-test-runner";
 const RUNTIME_LINK_PATH: &str = "stow-runtime";
 const CAPTURE_LINK_PATH: &str = "stow-capture";
 const BUILD_SCRIPT_REAL_SUFFIX: &str = ".stow-real";
@@ -62,6 +63,8 @@ pub enum WrapperRole {
     Cxx,
     /// Build-script launcher: argv is `<real_exe> <args…>`.
     BuildScript,
+    /// Cargo `target.<triple>.runner` shim: argv is `<test_exe> <args…>`.
+    TestRunner,
 }
 
 impl WrapperRole {
@@ -75,6 +78,7 @@ impl WrapperRole {
             CC_COMPILER_PATH => Some(Self::Cc),
             CXX_COMPILER_PATH => Some(Self::Cxx),
             BS_LAUNCHER_PATH => Some(Self::BuildScript),
+            TEST_RUNNER_PATH => Some(Self::TestRunner),
             _ => None,
         }
     }
@@ -96,6 +100,7 @@ impl WrapperRole {
                 std::env::var_os(REAL_CXX_ENV).unwrap_or_else(|| OsString::from(RESOLVE_CXX)),
             ],
             Self::BuildScript => vec![OsString::from("build-script")],
+            Self::TestRunner => vec![OsString::from("test-runner")],
         };
         args.extend(wrapped.iter().cloned());
         args
@@ -152,6 +157,8 @@ pub struct WrapperShimPaths {
     pub cxx_compiler: PathBuf,
     /// Thin-client launcher for cached crates.io build-script executions.
     pub bs_launcher: PathBuf,
+    /// Sandboxed Cargo `target.<triple>.runner` shim for `cargo test` and `cargo nextest`.
+    pub test_runner: PathBuf,
 }
 
 /// Compute the wrapper paths [`materialize_wrapper_shims`] will place under
@@ -164,6 +171,7 @@ pub fn planned_wrapper_shims(tools_dir: &Path) -> WrapperShimPaths {
         cc_compiler: tools_dir.join(executable_file_name(CC_COMPILER_PATH)),
         cxx_compiler: tools_dir.join(executable_file_name(CXX_COMPILER_PATH)),
         bs_launcher: tools_dir.join(executable_file_name(BS_LAUNCHER_PATH)),
+        test_runner: tools_dir.join(executable_file_name(TEST_RUNNER_PATH)),
     }
 }
 
@@ -262,6 +270,7 @@ fn materialize_in(
         cc_compiler: wrapper_link(CC_COMPILER_PATH)?,
         cxx_compiler: wrapper_link(CXX_COMPILER_PATH)?,
         bs_launcher: wrapper_link(BS_LAUNCHER_PATH)?,
+        test_runner: wrapper_link(TEST_RUNNER_PATH)?,
     })
 }
 
@@ -323,6 +332,12 @@ fn materialize_in(
         bs_launcher: place_executable(
             base,
             BS_LAUNCHER_PATH,
+            runtime_executable,
+            &mut runtime_bytes,
+        )?,
+        test_runner: place_executable(
+            base,
+            TEST_RUNNER_PATH,
             runtime_executable,
             &mut runtime_bytes,
         )?,
@@ -609,6 +624,7 @@ pub fn resolve_build_script_real_exe(program: &Path) -> Option<PathBuf> {
             | CC_COMPILER_PATH
             | CXX_COMPILER_PATH
             | BS_LAUNCHER_PATH
+            | TEST_RUNNER_PATH
     ) {
         return None;
     }
@@ -923,6 +939,7 @@ mod tests {
             &paths.cc_compiler,
             &paths.cxx_compiler,
             &paths.bs_launcher,
+            &paths.test_runner,
         ] {
             assert_eq!(
                 std::fs::read_link(wrapper).expect("wrapper is a link"),
@@ -978,6 +995,14 @@ mod tests {
         assert_eq!(
             WrapperRole::from_program(Path::new("stow-bs-launcher")),
             Some(WrapperRole::BuildScript)
+        );
+        assert_eq!(
+            WrapperRole::from_program(Path::new("stow-test-runner")),
+            Some(WrapperRole::TestRunner)
+        );
+        assert_eq!(
+            WrapperRole::from_program(Path::new("stow-test-runner.exe")),
+            Some(WrapperRole::TestRunner)
         );
         assert_eq!(WrapperRole::from_program(Path::new("stow-cli.exe")), None);
         assert_eq!(WrapperRole::from_program(Path::new("cargo-stow")), None);

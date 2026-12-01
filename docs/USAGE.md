@@ -3,7 +3,7 @@
 The user-facing binary is `stow`. It ships three personalities in one
 executable: a `cargo` driver (`stow check|build|test|run|clippy|doc|bench|nextest|predict`), a
 maintenance/setup CLI (`stow setup|update|status|stats|daemon|index|gc|clean|check-artifact|fetch-artifact`),
-and a hidden `rustc`/`cc` wrapper invoked by Cargo through `RUSTC_WRAPPER`.
+and hidden `rustc`/`cc`/test-runner wrappers invoked by Cargo through `RUSTC_WRAPPER` and `target.<host_triple>.runner`.
 
 ## Configuration
 
@@ -212,6 +212,42 @@ credentials are unreachable). An explicit `protect` on Windows still fails and
 is never replaced by `strict`. No level falls back to
 another. A sandbox that cannot be set up fails the command.
 
+### Test sandboxing (`cargo test`, `cargo nextest`, `stow test`, `stow nextest`)
+
+`stow setup` wires `[target.<host_triple>] runner = "<shims_dir>/stow-test-runner"`
+into `$CARGO_HOME/config.toml` (unless `--no-test-runner` is passed or a
+user-configured runner already exists). When Cargo or `cargo-nextest` executes
+a compiled test binary, `stow-test-runner` confines it inside `heel` while
+passing `cargo run` and `cargo bench` through directly:
+
+| Mode | Default | Files | Network | Environment |
+| --- | --- | --- | --- | --- |
+| `protect` | macOS / Linux | Credential stores unreadable; persistence locations unwritable; ordinary writes open (~0 false positives) | Audited proxy + direct loopback (`127.0.0.1` / `::1`) | Host variables minus credential variables |
+| `pure` | Windows (opt-in on macOS / Linux) | Host filesystem read-only (with credentials denied on Unix; allowlist on Windows); writable **only** inside sandbox `TMPDIR`, `CARGO_TARGET_TMPDIR`, and explicit `[test_sandbox] write` grants | Audited proxy + direct loopback (or loopback-only on macOS/Linux when `offline = true`) | Host variables minus credential variables |
+| `off` | When `[test_sandbox]` is omitted and `[isolation] level = "off"` | Unconfined | Unrestricted | Unrestricted |
+
+Unlike build scripts and proc macros — which remain strictly confined without
+direct loopback outbound — sandboxed tests may connect directly to local mock
+servers on `127.0.0.1` / `::1`.
+
+Configure test sandboxing globally in `config.toml` or override it per run with
+`STOW_TEST_SANDBOX=protect|pure|off`:
+
+```toml
+[test_sandbox]
+mode = "pure"          # opt in on macOS/Linux to block tests from polluting ~/.cargo/config.toml or workspace sources
+offline = false        # true blocks external internet (macOS/Linux keep direct loopback open)
+write = []             # extra absolute writable paths in pure mode
+read = []              # extra absolute readable paths in Windows allowlist mode
+exec = []              # extra absolute executable paths
+env = []               # extra environment variables passed through
+audit_files = 30
+```
+
+`stow test` and `stow nextest` apply the same policy inside their outer build
+sandbox (exporting `STOW_IN_SANDBOX=1` so the inner `stow-test-runner` passes
+through cleanly instead of nesting OS sandboxes).
+
 ### What isolation does not guarantee
 
 Isolation is best effort, not an absolute guarantee. Where confinement and
@@ -287,7 +323,10 @@ the query would honor it while the real build ignores it.
 Writes (or augments) `$CARGO_HOME/config.toml` — cargo's user-level
 configuration, `~/.cargo/config.toml` by default — so every Cargo
 invocation on the machine transparently routes through stow's `rustc`
-and `cc` wrappers. Run it once per machine; it's idempotent and
+and `cc` wrappers and sandboxes `cargo test` / `cargo nextest` binaries
+through `stow-test-runner` (pass `--no-test-runner` to skip wiring
+`target.<host_triple>.runner`; an existing user runner is always
+preserved). Run it once per machine; it's idempotent and
 preserves unrelated keys.
 
 Before writing any files in normal mode, `stow setup` computes and prints a

@@ -1,0 +1,396 @@
+//! End-to-end tests for two-tier `heel` test sandboxing (`stow#1795`).
+//!
+//! Exercises plain `cargo test` wired via `stow setup` (`target.<host>.runner =
+//! stow-test-runner`), verifying:
+//! - Default `protect` mode blocks credential reads, credential env vars, and
+//!   persistence writes while allowing direct loopback TCP connections.
+//! - Opt-in `pure` mode blocks writes to `~/.cargo/config.toml` and workspace
+//!   sources while allowing writes to `TMPDIR`, `CARGO_TARGET_TMPDIR`, explicit
+//!   `[test_sandbox] write` grants, and direct loopback TCP connections.
+//! - `cargo run` passes through unconfined.
+//! - `STOW_TEST_SANDBOX=off` disables test sandboxing.
+
+mod support;
+
+use std::path::Path;
+use std::process::Command;
+
+use support::hermetic_stow_env;
+
+fn denied_registry() -> String {
+    "http://127.0.0.1:1".to_owned()
+}
+
+fn write_probe_workspace(dir: &Path) {
+    std::fs::create_dir_all(dir.join("src")).expect("create src");
+    std::fs::create_dir_all(dir.join("tests")).expect("create tests");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"test-sandbox-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        r#"#[cfg(test)]
+mod tests {
+    #[test]
+    fn unit_test_is_sandboxed() {
+        assert!(
+            std::env::var("STOW_PROBE_SECRET_TOKEN").is_err(),
+            "credential env var leaked into unit test binary"
+        );
+    }
+}
+"#,
+    )
+    .expect("write src/lib.rs");
+    std::fs::write(
+        dir.join("src/main.rs"),
+        r#"fn main() {
+    let target = std::env::var("PROBE_RUN_WRITE").expect("PROBE_RUN_WRITE");
+    std::fs::write(&target, "from-cargo-run\n").expect("cargo run must remain writable");
+}
+"#,
+    )
+    .expect("write src/main.rs");
+    std::fs::write(
+        dir.join("tests/probes.rs"),
+        r#"use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+
+#[test]
+fn loopback_and_temp_work() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).expect("read");
+        stream.write_all(&buf).expect("write");
+    });
+    let mut client = TcpStream::connect(addr).expect("connect loopback");
+    client.write_all(b"ping").expect("send");
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).expect("recv");
+    assert_eq!(&reply, b"ping");
+    server.join().expect("server thread");
+
+    let tmp_file = std::env::temp_dir().join("stow-test-sandbox-tmp-probe");
+    std::fs::write(&tmp_file, "ok").expect("write temp_dir");
+    assert_eq!(std::fs::read_to_string(&tmp_file).expect("read temp_dir"), "ok");
+
+    if let Ok(target_tmp) = std::env::var("CARGO_TARGET_TMPDIR") {
+        let path = PathBuf::from(target_tmp).join("target-tmp-probe");
+        std::fs::write(&path, "ok").expect("write CARGO_TARGET_TMPDIR");
+    }
+    if let Ok(granted) = std::env::var("PROBE_GRANTED_WRITE") {
+        std::fs::write(&granted, "ok").expect("write explicit [test_sandbox] write grant");
+    }
+}
+
+#[test]
+fn credentials_and_persistence_are_blocked() {
+    assert!(
+        std::env::var("STOW_PROBE_SECRET_TOKEN").is_err(),
+        "credential env var leaked into sandboxed test"
+    );
+    #[cfg(not(windows))]
+    {
+        let cred = std::env::var("PROBE_SSH_KEY_FILE").expect("PROBE_SSH_KEY_FILE");
+        assert!(
+            std::fs::read_to_string(&cred).is_err(),
+            "credential file {cred} was readable inside test sandbox"
+        );
+        let persist = std::env::var("PROBE_PERSISTENCE_FILE").expect("PROBE_PERSISTENCE_FILE");
+        assert!(
+            std::fs::write(&persist, "pwned\n").is_err(),
+            "persistence file {persist} was writable inside test sandbox"
+        );
+    }
+}
+
+#[test]
+fn global_cargo_config_and_workspace_writes_are_blocked_in_pure_mode() {
+    let cargo_cfg = std::env::var("PROBE_CARGO_CONFIG").expect("PROBE_CARGO_CONFIG");
+    assert!(
+        std::fs::write(&cargo_cfg, "corrupted\n").is_err(),
+        "global cargo config {cargo_cfg} was writable under pure test sandbox"
+    );
+    let ws_file = std::env::var("PROBE_WORKSPACE_FILE").expect("PROBE_WORKSPACE_FILE");
+    assert!(
+        std::fs::write(&ws_file, "corrupted\n").is_err(),
+        "workspace file {ws_file} was writable under pure test sandbox"
+    );
+}
+"#,
+    )
+    .expect("write tests/probes.rs");
+}
+
+fn setup_isolated_cargo(
+    project: &Path,
+    home: &Path,
+    cargo_home: &Path,
+    cache: &Path,
+    stow_config_toml: &str,
+) {
+    support::write_global_config(&[home], stow_config_toml);
+    let mut setup = Command::new(env!("CARGO_BIN_EXE_stow-cli"));
+    setup.args(["setup", "--yes", "--no-install-skill", "--no-build-dir"]);
+    hermetic_stow_env(&mut setup, &denied_registry(), cache, home);
+    setup
+        .current_dir(project)
+        .env("CARGO_HOME", cargo_home)
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTC_WRAPPER");
+    let output = setup.output().expect("run stow setup");
+    assert!(
+        output.status.success(),
+        "stow setup failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let written = std::fs::read_to_string(cargo_home.join("config.toml")).expect("read config");
+    assert!(
+        written.contains("stow-test-runner"),
+        "stow setup did not wire stow-test-runner:\n{written}"
+    );
+}
+
+struct ProbeFixture {
+    _root: support::TempDir,
+    project: std::path::PathBuf,
+    home: std::path::PathBuf,
+    cargo_home: std::path::PathBuf,
+    cache: std::path::PathBuf,
+    target: std::path::PathBuf,
+    cred_file: std::path::PathBuf,
+    persist_file: std::path::PathBuf,
+    home_cargo_cfg: std::path::PathBuf,
+    ws_probe_file: std::path::PathBuf,
+    granted_file: std::path::PathBuf,
+    run_file: std::path::PathBuf,
+}
+
+impl ProbeFixture {
+    fn new() -> Self {
+        let root = support::tempdir().expect("tempdir");
+        let project = root.path().join("project");
+        let home = root.path().join("home");
+        let cargo_home = root.path().join("cargo-home");
+        let cache = root.path().join("cache");
+        let target = root.path().join("target");
+        let granted_dir = root.path().join("granted-write");
+        std::fs::create_dir_all(&granted_dir).expect("create granted write dir");
+        std::fs::create_dir_all(home.join(".ssh")).expect("create .ssh");
+        let cred_file = home.join(".ssh/id_ed25519");
+        std::fs::write(&cred_file, "fake-key\n").expect("seed fake key");
+        let persist_file = home.join(".zshrc");
+        std::fs::write(&persist_file, "# original\n").expect("seed .zshrc");
+        let home_cargo_cfg = home.join(".cargo/config.toml");
+        std::fs::create_dir_all(home.join(".cargo")).expect("create home .cargo");
+        std::fs::write(&home_cargo_cfg, "[build]\n").expect("seed home cargo config");
+        let ws_probe_file = project.join("should-not-write.txt");
+        let granted_file = granted_dir.join("allowed.txt");
+        let run_file = root.path().join("cargo-run-output.txt");
+
+        write_probe_workspace(&project);
+        let granted_toml = granted_dir.display().to_string().replace('\\', "\\\\");
+        let stow_cfg =
+            format!("[cache]\nremote = false\n\n[test_sandbox]\nwrite = [\"{granted_toml}\"]\n");
+        setup_isolated_cargo(&project, &home, &cargo_home, &cache, &stow_cfg);
+
+        // Strip `rustc-wrapper` from the isolated cargo config so plain `cargo`
+        // tests focus purely on `target.<host>.runner = stow-test-runner`
+        // without needing a daemon session.
+        let cfg_path = cargo_home.join("config.toml");
+        let cfg_text = std::fs::read_to_string(&cfg_path).expect("read cargo config");
+        let mut doc: toml_edit::DocumentMut = cfg_text.parse().expect("parse cargo config");
+        if let Some(build) = doc.get_mut("build").and_then(toml_edit::Item::as_table_mut) {
+            build.remove("rustc-wrapper");
+        }
+        std::fs::write(&cfg_path, doc.to_string()).expect("rewrite cargo config");
+
+        Self {
+            _root: root,
+            project,
+            home,
+            cargo_home,
+            cache,
+            target,
+            cred_file,
+            persist_file,
+            home_cargo_cfg,
+            ws_probe_file,
+            granted_file,
+            run_file,
+        }
+    }
+
+    fn apply_probe_env(&self, cmd: &mut Command, mode_env: Option<&str>) {
+        hermetic_stow_env(cmd, &denied_registry(), &self.cache, &self.home);
+        cmd.current_dir(&self.project)
+            .env("CARGO_HOME", &self.cargo_home)
+            .env("CARGO_TARGET_DIR", &self.target)
+            .env("STOW_PROBE_SECRET_TOKEN", "hunter2")
+            .env("PROBE_SSH_KEY_FILE", &self.cred_file)
+            .env("PROBE_PERSISTENCE_FILE", &self.persist_file)
+            .env("PROBE_CARGO_CONFIG", &self.home_cargo_cfg)
+            .env("PROBE_WORKSPACE_FILE", &self.ws_probe_file)
+            .env("PROBE_GRANTED_WRITE", &self.granted_file)
+            .env("PROBE_RUN_WRITE", &self.run_file)
+            .env_remove("STOW_IN_SANDBOX")
+            .env_remove("RUSTC_WRAPPER");
+        if let Some(mode) = mode_env {
+            cmd.env("STOW_TEST_SANDBOX", mode);
+        } else {
+            cmd.env_remove("STOW_TEST_SANDBOX");
+        }
+    }
+
+    fn cargo(&self, mode_env: Option<&str>) -> Command {
+        let mut cmd = Command::new("cargo");
+        self.apply_probe_env(&mut cmd, mode_env);
+        cmd
+    }
+
+    fn stow(&self, mode_env: Option<&str>) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_stow-cli"));
+        self.apply_probe_env(&mut cmd, mode_env);
+        cmd
+    }
+    fn run_cargo(&self, mode_env: Option<&str>, args: &[&str]) -> std::process::Output {
+        self.cargo(mode_env).args(args).output().expect("run cargo")
+    }
+
+    fn run_stow(&self, mode_env: Option<&str>, args: &[&str]) -> std::process::Output {
+        self.stow(mode_env).args(args).output().expect("run stow")
+    }
+}
+
+fn assert_ok(label: &str, output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{label} failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_through() {
+    let fx = ProbeFixture::new();
+
+    // 1. Default mode (`protect` on macOS/Linux, `pure` on Windows): loopback,
+    // temp dir, and credential/persistence protections hold.
+    let protect_out = fx.run_cargo(
+        None,
+        &[
+            "test",
+            "--test",
+            "probes",
+            "loopback_and_temp_work",
+            "--",
+            "--exact",
+        ],
+    );
+    assert_ok("default test sandbox loopback_and_temp_work", &protect_out);
+
+    let cred_out = fx.run_cargo(
+        None,
+        &[
+            "test",
+            "--test",
+            "probes",
+            "credentials_and_persistence_are_blocked",
+            "--",
+            "--exact",
+        ],
+    );
+    assert_ok(
+        "default test sandbox credentials_and_persistence_are_blocked",
+        &cred_out,
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fx.persist_file).expect("read .zshrc"),
+        "# original\n"
+    );
+
+    // 2. Opt-in `pure` mode: both integration tests (`CARGO_TARGET_TMPDIR` set)
+    // and unit tests (`--lib`, without `CARGO_TARGET_TMPDIR`) are sandboxed;
+    // global cargo config and workspace writes are denied at the kernel level,
+    // while TMPDIR, CARGO_TARGET_TMPDIR, explicit `[test_sandbox] write`
+    // grants, and loopback still work.
+    assert_ok(
+        "pure test sandbox (--lib unit test)",
+        &fx.run_cargo(Some("pure"), &["test", "--lib"]),
+    );
+    assert_ok(
+        "pure test sandbox",
+        &fx.run_cargo(Some("pure"), &["test", "--test", "probes"]),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fx.home_cargo_cfg).expect("read home cargo config"),
+        "[build]\n"
+    );
+    assert!(
+        !fx.ws_probe_file.exists(),
+        "workspace file must not be created"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fx.granted_file).expect("read granted file"),
+        "ok"
+    );
+
+    // 3. `cargo run` passes through unconfined even when `STOW_TEST_SANDBOX=pure`.
+    assert_ok(
+        "cargo run under stow-test-runner",
+        &fx.run_cargo(Some("pure"), &["run"]),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fx.run_file).expect("read cargo run file"),
+        "from-cargo-run\n"
+    );
+
+    // 4. `STOW_TEST_SANDBOX=off` disables the test sandbox: the secret env var
+    // is visible again and the probe that expects it stripped must fail.
+    let off_out = fx.run_cargo(
+        Some("off"),
+        &[
+            "test",
+            "--test",
+            "probes",
+            "credentials_and_persistence_are_blocked",
+            "--",
+            "--exact",
+        ],
+    );
+    assert!(
+        !off_out.status.success(),
+        "STOW_TEST_SANDBOX=off should disable sandboxing and let STOW_PROBE_SECRET_TOKEN through:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&off_out.stdout),
+        String::from_utf8_lossy(&off_out.stderr)
+    );
+
+    // 5. `stow test` under `STOW_TEST_SANDBOX=pure` enforces the same pure
+    // confinement inside `BuildSandbox` (with direct loopback allowed and
+    // `STOW_IN_SANDBOX=1` preventing nested sandbox creation).
+    assert_ok(
+        "stow test in pure mode",
+        &fx.run_stow(
+            Some("pure"),
+            &["test", "--no-remote-cache", "--test", "probes"],
+        ),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fx.home_cargo_cfg)
+            .expect("read home cargo config after stow test"),
+        "[build]\n"
+    );
+    assert!(
+        !fx.ws_probe_file.exists(),
+        "workspace file must not be created under stow test pure mode"
+    );
+}

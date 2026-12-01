@@ -141,6 +141,19 @@ local_git = true
 # write = []
 # exec = []
 # env = ["OPENSSL_DIR"]
+
+# Test-binary sandbox enforced via heel for `cargo test`, `cargo nextest`,
+# `stow test`, and `stow nextest` (wired by `stow setup` as
+# `target.<host_triple>.runner = <shims_dir>/stow-test-runner`).
+# Overridden for one invocation by `$STOW_TEST_SANDBOX`.
+# [test_sandbox]
+# mode = "protect"                     # "protect" (default on macOS/Linux: block credential reads/env/persistence writes), "pure" (opt-in on macOS/Linux, default on Windows: host read-only; writable only inside TMPDIR, CARGO_TARGET_TMPDIR, and `write` grants), or "off"
+# offline = false                      # Deny external outbound network (macOS/Linux still permit direct loopback 127.0.0.1/::1 so local mock servers work). Default false.
+# write = []                           # Extra absolute paths granted read+write+exec in `pure` mode.
+# read = []                            # Extra absolute paths granted read access in Windows allowlist mode.
+# exec = []                            # Extra absolute paths granted read+exec access.
+# env = []                             # Extra environment variables passed through into sandboxed test processes.
+# audit_files = 30                     # Daily network-audit / denied-access log files retained. Default 30.
 ```
 
 ## Resolution order
@@ -159,8 +172,10 @@ exits with an actionable error if it is unresolved.
 Stow does not read project-local TOML files; the wiring lives in
 `$CARGO_HOME/config.toml` — cargo's user-level configuration — which
 `stow setup` writes for you. Specifically,
-`stow setup` writes `[build] rustc-wrapper = <stow rustc shim>` and force-set
-`[env]` entries pointing the C toolchain at the same shims — the `cc`
+`stow setup` writes `[build] rustc-wrapper = <stow rustc shim>`,
+`[target.<host_triple>] runner = <stow test runner shim>` (unless
+`--no-test-runner` is passed or a user-configured runner already exists),
+and force-set `[env]` entries pointing the C toolchain at the same shims — the `cc`
 crate's target-scoped keys `CC_<triple>` and `CXX_<triple>` for the host
 target (so `*-windows-gnu`, `wasm32` and cross builds keep the toolchain
 cc-rs resolves for them), plus `CMAKE_C_COMPILER_LAUNCHER` and
