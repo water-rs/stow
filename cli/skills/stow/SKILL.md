@@ -123,7 +123,7 @@ steps:
 
 ## 6. Diagnostics & Maintenance Commands
 
-- `stow status` — grouped summary of active Cargo wrapper wiring (`build-dir` included), remote cache and non-spawning daemon state, cache hit rates / CPU saved / bytes served & downloaded, and any stale per-project configs detected.
+- `stow status` — grouped summary of active Cargo wrapper wiring (`build-dir` included), remote cache and non-spawning daemon state, and cache hit rates / CPU saved / bytes served & downloaded.
 - `stow stats` (`--json`) — local hits, misses, bytes downloaded, and compile CPU time saved.
 - `stow index status` / `stow index refresh` — inspect or force-revalidate cached `(target, rustc)` signed index slices (`~/.stow/index/`).
 - `STOW_IDENTITY_TRACE=/tmp/stow-trace cargo check` — writes per-invocation JSON identity records to diagnose why a specific unit missed an index row.

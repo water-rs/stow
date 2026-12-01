@@ -123,8 +123,8 @@ pub enum Command {
     Uninstall,
     /// Update this install to the latest stow-cli release.
     Update,
-    /// Print Cargo wrapper wiring, remote and daemon state, stale per-project
-    /// wiring, and cache performance counters.
+    /// Print Cargo wrapper wiring, remote and daemon state, and cache
+    /// performance counters.
     Status,
     /// Print this install's own cache statistics — hits, CPU time
     /// saved, bytes downloaded — kept in `stats.json` next to the
