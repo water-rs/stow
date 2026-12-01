@@ -8,7 +8,7 @@ table). Commands that take `--yes` require it before applying their plan;
 Run outside GitHub Actions, the mutating commands — `scheduler reset`,
 `scheduler demand-feed`, `queue retry|cancel|promote|purge`,
 `dispatch-freeze engage|clear`, `dispatch-cap set`, `dispatch-rate set`,
-`release-priority set`, `min-cli-version set`,
+`release-priority set`, `min-cli-version set`, `cost-budget set`,
 `memory-line set`, `submit`,
 `maintenance`, `watchdog`
 (not `--dry-run`), and the `preheat` lanes under `--yes` — do not call
@@ -94,6 +94,17 @@ accept nothing else. See [`DEPLOYMENT.md`](DEPLOYMENT.md#operator-mutations).
   `stow-admin min-cli-version set --version X.Y.Z` replaces it until
   the next `set` — there is no clear and no expiry, no ceiling is
   checked, and the next report is judged against it with no deploy.
+- `stow-admin cost-budget status` — the scheduler Durable Object's
+  self-metered SQL cost budget in force (daily multiplier, monthly
+  `rowsRead` / `rowsWritten` allowances, effective daily budgets, and
+  today's UTC metered row totals) and whether it comes from the deploy
+  bindings (`STOW_COST_BUDGET_MULTIPLIER`,
+  `STOW_CF_DO_ROWS_READ_MONTHLY`, `STOW_CF_DO_ROWS_WRITTEN_MONTHLY`)
+  or the operator setting.
+  `stow-admin cost-budget set --multiplier M [--rows-read-monthly N] [--rows-written-monthly N]`
+  replaces it until the next `set` — there is no clear, no expiry, and
+  no ceiling, and the next settle evaluates against it immediately
+  without a deploy.
 - `stow-admin memory-line status` — the scheduler graph's memory lines
   in force (normal line, small line and small increment, in resident
   bytes) and whether they are the deploy bindings

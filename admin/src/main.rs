@@ -51,10 +51,10 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use keyring_core::api::CredentialStoreApi;
 use stow_types::api::{
-    AdminStatus, ChannelOutcome, DispatchCapSet, DispatchCaps, DispatchFreeze,
-    DispatchFreezeTrigger, DispatchRate, DispatchRateSet, FreezeTransitionEvent, MemoryLineSet,
-    MemoryLines, MinCliVersion, MinCliVersionSet, ReleasePriority, ReleasePrioritySet,
-    SchedulerSubmitResponse,
+    AdminStatus, ChannelOutcome, CostBudget, CostBudgetSet, DispatchCapSet, DispatchCaps,
+    DispatchFreeze, DispatchFreezeTrigger, DispatchRate, DispatchRateSet, FreezeTransitionEvent,
+    MemoryLineSet, MemoryLines, MinCliVersion, MinCliVersionSet, ReleasePriority,
+    ReleasePrioritySet, SchedulerSubmitResponse,
 };
 use stow_types::identity::{
     CrateName, CrateVersion as TypedCrateVersion, FeaturesJson, TargetTriple, WireRustcVersion,
@@ -144,6 +144,10 @@ enum Command {
     /// Read or adjust the oldest CLI version whose miss and inexact-hit
     /// reports the scheduler queues (stow#1605).
     MinCliVersion(MinCliVersionArgs),
+    /// Read or adjust the scheduler Durable Object's self-metered SQL
+    /// cost budget (`STOW_COST_BUDGET_MULTIPLIER` and monthly row
+    /// allowances) without a deploy.
+    CostBudget(CostBudgetArgs),
     /// Read or adjust the scheduler graph's memory lines — the bounds
     /// the deploy bindings `STOW_SCHEDULER_MEMORY_LINE`,
     /// `STOW_SCHEDULER_SMALL_MEMORY_LINE` and
@@ -326,6 +330,42 @@ struct MinCliVersionSetArgs {
 }
 
 #[derive(Args)]
+struct CostBudgetArgs {
+    /// `status` prints the DO SQL cost budget in force and today's
+    /// metered row totals; `set` replaces the deploy bindings until
+    /// the next set — there is no clear.
+    #[command(subcommand)]
+    command: CostBudgetCommand,
+}
+
+#[derive(Subcommand)]
+enum CostBudgetCommand {
+    /// Print the DO SQL cost budget in force, its source, and today's
+    /// metered row totals.
+    Status,
+    /// Set the budget multiplier (and optionally monthly DO row
+    /// allowances); without `--yes` prints the plan and exits 0.
+    Set(CostBudgetSetArgs),
+}
+
+#[derive(Args)]
+struct CostBudgetSetArgs {
+    /// Multiplier over the daily budget share (finite and `> 0`). No
+    /// ceiling is checked.
+    #[arg(long)]
+    multiplier: f64,
+    /// Optional override for monthly DO `rowsRead` allowance (`> 0`).
+    #[arg(long)]
+    rows_read_monthly: Option<u64>,
+    /// Optional override for monthly DO `rowsWritten` allowance (`> 0`).
+    #[arg(long)]
+    rows_written_monthly: Option<u64>,
+    /// Apply the change.
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Args)]
 struct MemoryLineArgs {
     /// `status` prints the lines in force and where they come from;
     /// `set` replaces the deploy bindings' values until the next set —
@@ -476,6 +516,9 @@ async fn dispatch(command: Command, output: Output) -> stow_types::error::Result
         }
         Command::MinCliVersion(args) => {
             min_cli_version_command(&Edge::connect(&*store)?, args, output).await
+        }
+        Command::CostBudget(args) => {
+            cost_budget_command(&Edge::connect(&*store)?, args, output).await
         }
         Command::MemoryLine(args) => {
             memory_line_command(&Edge::connect(&*store)?, args, output).await
@@ -1175,6 +1218,93 @@ async fn min_cli_version_command(
             .await
         }
     }
+}
+
+/// `stow-admin cost-budget status|set` — read the scheduler Durable
+/// Object's self-metered SQL cost budget in force (and today's metered
+/// row totals) or write the operator setting that replaces the deploy
+/// bindings. `set` is a mutation: it prints the plan and only applies
+/// under `--yes`.
+async fn cost_budget_command(
+    edge: &Edge,
+    args: CostBudgetArgs,
+    output: Output,
+) -> stow_types::error::Result<()> {
+    match args.command {
+        CostBudgetCommand::Status => {
+            let view: CostBudget = edge.get_json("/api/v1/admin/cost-budget").await?;
+            render::emit(output, &view, render_cost_budget)
+        }
+        CostBudgetCommand::Set(args) => {
+            if !args.multiplier.is_finite() || args.multiplier <= 0.0 {
+                return Err(stow_error!(
+                    "--multiplier must be finite and positive, got {}",
+                    args.multiplier
+                ));
+            }
+            if args.rows_read_monthly == Some(0) {
+                return Err(stow_error!("--rows-read-monthly must be greater than zero"));
+            }
+            if args.rows_written_monthly == Some(0) {
+                return Err(stow_error!(
+                    "--rows-written-monthly must be greater than zero"
+                ));
+            }
+            let plan = CostBudgetSet {
+                multiplier: args.multiplier,
+                do_rows_read_monthly: args.rows_read_monthly,
+                do_rows_written_monthly: args.rows_written_monthly,
+            };
+            render::mutation(
+                output,
+                plan,
+                |envelope: &render::Planned<CostBudgetSet, CostBudget>| {
+                    let mut out =
+                        format!("set cost budget multiplier {}\n", envelope.plan.multiplier);
+                    if let Some(read) = envelope.plan.do_rows_read_monthly {
+                        let _ = writeln!(out, "  rows_read_monthly    {read}");
+                    }
+                    if let Some(written) = envelope.plan.do_rows_written_monthly {
+                        let _ = writeln!(out, "  rows_written_monthly {written}");
+                    }
+                    if let Some(result) = &envelope.result {
+                        let _ = writeln!(out, "{}", render_cost_budget(result));
+                    }
+                    let _ = write!(out, "{}", render::plan_footer(envelope.dry_run));
+                    out
+                },
+                args.yes.then_some(async move |plan: &CostBudgetSet| {
+                    edge.post_json("/api/v1/admin/cost-budget", plan).await
+                }),
+            )
+            .await
+        }
+    }
+}
+
+/// Human rendering of the DO SQL cost budget in force and today's meter.
+fn render_cost_budget(view: &CostBudget) -> String {
+    let mut out = format!(
+        "cost budget multiplier {} ({})\nrowsRead    {} / {:.0} daily ({} monthly)\nrowsWritten {} / {:.0} daily ({} monthly)\nmeter day   {}",
+        view.multiplier,
+        if view.setting.is_some() {
+            "operator"
+        } else {
+            "deploy bindings"
+        },
+        view.today_rows_read,
+        view.daily_rows_read_budget,
+        view.do_rows_read_monthly,
+        view.today_rows_written,
+        view.daily_rows_written_budget,
+        view.do_rows_written_monthly,
+        view.meter_day,
+    );
+    if let Some(setting) = &view.setting {
+        let _ = write!(out, "\nset at {}", setting.set_at);
+        let _ = write!(out, "\nset by {}", setting.actor);
+    }
+    out
 }
 
 /// `stow-admin memory-line status|set` — read the scheduler graph's

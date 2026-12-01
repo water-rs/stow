@@ -317,6 +317,10 @@ struct SnapshotHead {
     /// until the first `set`, when the default applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     min_cli_version: Option<stow_types::api::MinCliVersionSetting>,
+    /// The operator's DO SQL cost-budget override — `None` until the
+    /// first `set`, when deploy bindings apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cost_budget: Option<stow_types::api::CostBudgetSetting>,
     external_runs: Vec<(u64, u8)>,
     /// The generation of the index each reported slice last applied,
     /// by target and rustc id.
@@ -937,6 +941,7 @@ impl Graph {
             recent_claims: self.recent_claims.iter().copied().collect(),
             release_priority: self.release_priority.clone(),
             min_cli_version: self.min_cli_version.clone(),
+            cost_budget: self.cost_budget.clone(),
             external_runs: self.external_runs.iter().map(|(&k, &v)| (k, v)).collect(),
             slice_generations: self
                 .slice_generations
@@ -1253,6 +1258,7 @@ impl SnapshotLoader {
         graph.recent_claims = head.recent_claims.into();
         graph.release_priority = head.release_priority;
         graph.min_cli_version = head.min_cli_version;
+        graph.cost_budget = head.cost_budget;
         graph.external_runs = head.external_runs.into_iter().collect();
         graph.slice_generations = head.slice_generations.into_iter().collect();
         for meta in head.staged_slices {

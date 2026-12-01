@@ -317,6 +317,7 @@ impl Meter {
         budgets: CostBudgetConfig,
     ) -> Option<Vec<stow_types::api::DispatchFreezeCostEntry>> {
         let totals = self.settle(graph, now_ms)?;
+        let budgets = graph.with(|graph| graph.effective_cost_budget(budgets));
         let mut over = Vec::new();
         let read_budget = daily_budget(budgets.do_rows_read_monthly, budgets.multiplier);
         let write_budget = daily_budget(budgets.do_rows_written_monthly, budgets.multiplier);
@@ -884,5 +885,51 @@ mod tests {
         let expected = DO_ROWS_WRITTEN_MONTHLY * stow_types::do_budgets::DAILY_SHARE;
         assert!((budget - expected).abs() < f64::EPSILON);
         assert!((daily_budget(30.0, 2.0) - 1.6).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn runtime_cost_budget_setting_overrides_deploy_bindings() {
+        let owner = cell();
+        let (db, meter) = metered(&owner).await;
+        let cell = owner.loaded().expect("installed");
+
+        // Tight deploy bindings: 100 rows/mo -> ~2.67 rows/day.
+        let tight_deploy = super::CostBudgetConfig {
+            multiplier: 1.0,
+            do_rows_read_monthly: 1e18,
+            do_rows_written_monthly: 100.0,
+        };
+        for _ in 0..5 {
+            store::append_events(&db, None, &[mutate()], NOW_MS)
+                .await
+                .expect("append");
+        }
+        assert!(
+            meter.budget_verdict(cell, NOW_MS, tight_deploy).is_some(),
+            "deploy binding trips at 5 writes"
+        );
+
+        // Operator raises multiplier at runtime -> same day's 5+ writes stay under budget.
+        let raise = stow_types::api::SchedulerEvent::CostBudget {
+            setting: Box::new(stow_types::api::CostBudgetSetting {
+                multiplier: 10.0,
+                do_rows_read_monthly: None,
+                do_rows_written_monthly: None,
+                set_at: "2026-12-01T15:00:00Z".to_owned(),
+                actor: "ops".to_owned(),
+            }),
+        };
+        store::append_events(&db, Some("ops"), std::slice::from_ref(&raise), NOW_MS)
+            .await
+            .expect("append cost budget");
+        cell.with(|g| g.apply(&raise, NOW_MS));
+        assert!(
+            meter.budget_verdict(cell, NOW_MS, tight_deploy).is_none(),
+            "raised runtime multiplier keeps the same day under budget"
+        );
+        let view = cell.with(|g| g.cost_budget_view(tight_deploy, NOW_MS));
+        assert!((view.multiplier - 10.0).abs() < f64::EPSILON);
+        assert_eq!(view.do_rows_written_monthly, 100);
+        assert!(view.today_rows_written >= 6);
     }
 }

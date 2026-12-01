@@ -463,6 +463,57 @@ pub async fn set_min_cli_version(
     Ok(Json(stored))
 }
 
+/// GET /api/v1/admin/cost-budget
+///
+/// The DO SQL cost budget in force — the operator setting behind it when
+/// `stow-admin cost-budget set` wrote one, the deploy bindings otherwise —
+/// plus today's metered row totals.
+pub async fn get_cost_budget(
+    SchedulerCaller(_caller): SchedulerCaller,
+    State(scheduler): State<CfDurableNamespace>,
+) -> Result<Json<stow_types::api::CostBudget>, GetArtifactError> {
+    Ok(Json(scheduler_client::get_cost_budget(&scheduler).await?))
+}
+
+/// POST /api/v1/admin/cost-budget
+///
+/// The operator's `set` — overrides the daily budget multiplier (and
+/// optionally monthly DO row allowances) in force until the next `set`.
+pub async fn set_cost_budget(
+    Mutator { caller, actor, .. }: Mutator<OperatorRoute>,
+    Json(set): Json<stow_types::api::CostBudgetSet>,
+    State(scheduler): State<CfDurableNamespace>,
+) -> Result<Json<stow_types::api::CostBudget>, GetArtifactError> {
+    if !set.multiplier.is_finite() || set.multiplier <= 0.0 {
+        return Err(crate::errors::ResolverError::BadRequest(format!(
+            "cost budget multiplier must be finite and positive, got {}",
+            set.multiplier
+        ))
+        .into());
+    }
+    if set.do_rows_read_monthly == Some(0) {
+        return Err(crate::errors::ResolverError::BadRequest(
+            "do_rows_read_monthly must be greater than zero".to_owned(),
+        )
+        .into());
+    }
+    if set.do_rows_written_monthly == Some(0) {
+        return Err(crate::errors::ResolverError::BadRequest(
+            "do_rows_written_monthly must be greater than zero".to_owned(),
+        )
+        .into());
+    }
+    let stored = scheduler_client::set_cost_budget(&scheduler, &set, &actor).await?;
+    tracing::warn!(
+        multiplier = stored.multiplier,
+        rows_read_monthly = stored.do_rows_read_monthly,
+        rows_written_monthly = stored.do_rows_written_monthly,
+        %caller,
+        "cost budget set via admin endpoint"
+    );
+    Ok(Json(stored))
+}
+
 /// GET /api/v1/admin/memory-line
 ///
 /// The scheduler graph's memory lines in force — the operator setting

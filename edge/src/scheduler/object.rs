@@ -430,6 +430,9 @@ impl Scheduler {
                 "/min-cli-version"
                     .at(read_min_cli_version)
                     .post(write_min_cli_version),
+                // The operator's DO SQL cost budget: reached from
+                // `GET`/`POST /api/v1/admin/cost-budget`.
+                "/cost-budget".at(read_cost_budget).post(write_cost_budget),
                 // The operator's memory lines (stow#1501): reached from
                 // `GET`/`POST /api/v1/admin/memory-line`, and served
                 // without a wake.
@@ -1884,6 +1887,79 @@ async fn write_min_cli_version(
     let deployed = deployed_min_cli_version(&env)?;
     Ok(Json(
         graph.with(|graph| graph.min_cli_version_view(&deployed)),
+    ))
+}
+
+/// `GET /cost-budget` — the DO SQL cost budget in force, the operator
+/// setting behind it, and today's metered row totals.
+async fn read_cost_budget(
+    State(graph): State<graph::GraphCell>,
+    env: WasmEnv,
+    db: DurableDb,
+) -> Result<Json<stow_types::api::CostBudget>> {
+    let graph = ensure_graph(&env, &db, &graph).await?;
+    let defaults = cost_budget_config(&env)?;
+    Ok(Json(
+        graph.with(|graph| graph.cost_budget_view(defaults, now_ms())),
+    ))
+}
+
+/// `POST /cost-budget` — the operator's `set`: one `CostBudget` event
+/// appended, in force until the next `set`. `Meter::budget_verdict`
+/// reads the live graph's effective budget during the same request's
+/// settle pass, so raising the budget takes effect immediately.
+async fn write_cost_budget(
+    State(graph): State<graph::GraphCell>,
+    env: WasmEnv,
+    db: DurableDb,
+    actor: Actor,
+    Json(set): Json<stow_types::api::CostBudgetSet>,
+) -> Result<Json<stow_types::api::CostBudget>> {
+    if !set.multiplier.is_finite() || set.multiplier <= 0.0 {
+        return Err(skyzen::Error::msg(format!(
+            "cost budget multiplier must be finite and positive, got {}",
+            set.multiplier
+        )));
+    }
+    if set.do_rows_read_monthly == Some(0) {
+        return Err(skyzen::Error::msg(
+            "do_rows_read_monthly must be greater than zero",
+        ));
+    }
+    if set.do_rows_written_monthly == Some(0) {
+        return Err(skyzen::Error::msg(
+            "do_rows_written_monthly must be greater than zero",
+        ));
+    }
+    let graph = ensure_graph(&env, &db, &graph).await?;
+    let now = now_ms();
+    routes::commit_as(
+        graph,
+        &db,
+        Some(&actor.0),
+        &[SchedulerEvent::CostBudget {
+            setting: Box::new(stow_types::api::CostBudgetSetting {
+                multiplier: set.multiplier,
+                do_rows_read_monthly: set.do_rows_read_monthly,
+                do_rows_written_monthly: set.do_rows_written_monthly,
+                set_at: iso_now(),
+                actor: actor.0.clone(),
+            }),
+        }],
+        now,
+    )
+    .await
+    .map_err(to_error)?;
+    tracing::warn!(
+        multiplier = set.multiplier,
+        rows_read_monthly = ?set.do_rows_read_monthly,
+        rows_written_monthly = ?set.do_rows_written_monthly,
+        actor = %actor.0,
+        "cost budget set by operator"
+    );
+    let defaults = cost_budget_config(&env)?;
+    Ok(Json(
+        graph.with(|graph| graph.cost_budget_view(defaults, now)),
     ))
 }
 

@@ -268,6 +268,9 @@ fn trusted_nodes(gate: &github_auth::TrustRateLimitGate) -> [RouteNode; 2] {
                     "/min-cli-version"
                         .at(api::get_min_cli_version)
                         .post(api::set_min_cli_version),
+                    "/cost-budget"
+                        .at(api::get_cost_budget)
+                        .post(api::set_cost_budget),
                 )),
                 "/release-priority"
                     .at(api::get_release_priority)

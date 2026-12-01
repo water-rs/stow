@@ -182,6 +182,10 @@ pub fn traced(
             crate::MinCliVersionCommand::Set(a) if a.yes => &[],
             _ => return None,
         },
+        crate::Command::CostBudget(a) => match &a.command {
+            crate::CostBudgetCommand::Set(a) if a.yes => &[],
+            _ => return None,
+        },
         crate::Command::MemoryLine(a) => match &a.command {
             crate::MemoryLineCommand::Set(a) if a.yes => &[],
             _ => return None,

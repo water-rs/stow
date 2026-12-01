@@ -3287,6 +3287,74 @@ pub const DRIVES: &[Drive] = &[
         }),
     },
     Drive {
+        name: "GET /cost-budget",
+        setup: None,
+        run: |_db, _shape, _settings, ctx| {
+            Box::pin(async move {
+                ctx.loaded().with(|graph| {
+                    graph.cost_budget_view(super::meter::CostBudgetConfig::default(), now_ms())
+                });
+                Ok(())
+            })
+        },
+        cleanup: None,
+    },
+    Drive {
+        // The operator's `set`: one `CostBudget` append and nothing
+        // after it — `Meter::budget_verdict` reads the live graph's
+        // effective budget per settle, so the route runs no dispatch
+        // pass. Cleanup restores the seed's unset state.
+        name: "POST /cost-budget",
+        setup: Some(|_db, _shape, _settings, ctx| {
+            Box::pin(async move {
+                if ctx
+                    .loaded()
+                    .with(|graph| graph.cost_budget_setting().is_some())
+                {
+                    return Err(
+                        "POST /cost-budget drive expects the seed's unset cost budget".to_owned(),
+                    );
+                }
+                Ok(())
+            })
+        }),
+        run: |db, _shape, _settings, ctx| {
+            Box::pin(async move {
+                let now = now_ms();
+                routes::commit_as(
+                    ctx.loaded(),
+                    db,
+                    Some(DRIVE_ACTOR),
+                    &[SchedulerEvent::CostBudget {
+                        setting: Box::new(stow_types::api::CostBudgetSetting {
+                            multiplier: 2.0,
+                            do_rows_read_monthly: None,
+                            do_rows_written_monthly: None,
+                            set_at: "2026-01-01T00:00:00.000Z".to_owned(),
+                            actor: DRIVE_ACTOR.to_owned(),
+                        }),
+                    }],
+                    now,
+                )
+                .await
+                .map_err(text)?;
+                ctx.loaded().with(|graph| {
+                    graph.cost_budget_view(super::meter::CostBudgetConfig::default(), now)
+                });
+                Ok(())
+            })
+        },
+        cleanup: Some(|db, _shape, _settings, ctx| {
+            Box::pin(async move {
+                ctx.loaded()
+                    .with(super::graph::Graph::restore_unset_cost_budget);
+                routes::snapshot(ctx.loaded(), db, now_ms())
+                    .await
+                    .map_err(text)
+            })
+        }),
+    },
+    Drive {
         // The memory lines in force (stow#1501): the `memory_line` row,
         // read once per isolate, over the bindings. No wake.
         name: "GET /memory-line",
