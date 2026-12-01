@@ -2,12 +2,14 @@
 //!
 //! Exercises plain `cargo test` wired via `stow setup` (`target.<host>.runner =
 //! stow-test-runner`), verifying:
-//! - Default `protect` mode blocks credential reads, credential env vars, and
-//!   persistence writes while allowing direct loopback TCP connections.
+//! - Default mode is `off` (passes through unconfined until opted in).
+//! - Opt-in `protect` mode (macOS/Linux) blocks credential reads, credential
+//!   env vars, and persistence writes while allowing direct loopback TCP
+//!   connections and proxy loopback bypass.
 //! - Opt-in `pure` mode blocks writes to `~/.cargo/config.toml` and workspace
 //!   sources while allowing writes to `TMPDIR`, `CARGO_TARGET_TMPDIR`, explicit
 //!   `[test_sandbox] write` grants, and direct loopback TCP connections.
-//! - `cargo run` passes through unconfined.
+//! - `cargo run` passes through unconfined even when `STOW_TEST_SANDBOX=pure`.
 //! - `STOW_TEST_SANDBOX=off` disables test sandboxing.
 
 mod support;
@@ -324,26 +326,9 @@ fn assert_ok(label: &str, output: &std::process::Output) {
     );
 }
 
-#[test]
-fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_through() {
-    let fx = ProbeFixture::new();
-
-    // 1. Default mode (`protect` on macOS/Linux, `pure` on Windows): loopback,
-    // temp dir, proxy loopback bypass, and credential/persistence protections hold.
-    let mut protect_cmd = fx.cargo(None);
-    protect_cmd.env("PROBE_EXPECT_HTTP_PROXY", "1").args([
-        "test",
-        "--test",
-        "probes",
-        "loopback_and_temp_work",
-        "--",
-        "--exact",
-    ]);
-    let protect_out = protect_cmd.output().expect("run cargo");
-    assert_ok("default test sandbox loopback_and_temp_work", &protect_out);
-
-    let cred_out = fx.run_cargo(
-        None,
+fn assert_unsandboxed_secret_visible(fx: &ProbeFixture, mode: Option<&str>, reason: &str) {
+    let out = fx.run_cargo(
+        mode,
         &[
             "test",
             "--test",
@@ -353,16 +338,64 @@ fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_t
             "--exact",
         ],
     );
-    assert_ok(
-        "default test sandbox credentials_and_persistence_are_blocked",
-        &cred_out,
+    assert!(
+        !out.status.success(),
+        "{reason}:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(
-        std::fs::read_to_string(&fx.persist_file).expect("read .zshrc"),
-        "# original\n"
+}
+
+#[test]
+fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_through() {
+    let fx = ProbeFixture::new();
+
+    // 1. Default mode is `off`: `STOW_PROBE_SECRET_TOKEN` passes through
+    // unconfined so `credentials_and_persistence_are_blocked` fails.
+    assert_unsandboxed_secret_visible(
+        &fx,
+        None,
+        "default test sandbox mode must be off and let STOW_PROBE_SECRET_TOKEN through",
     );
 
-    // 2. Opt-in `pure` mode: both integration tests (`CARGO_TARGET_TMPDIR` set)
+    // 2. Opt-in `protect` mode (macOS/Linux): loopback, temp dir, proxy
+    // loopback bypass, and credential/persistence protections hold.
+    #[cfg(not(windows))]
+    {
+        let mut protect_cmd = fx.cargo(Some("protect"));
+        protect_cmd.env("PROBE_EXPECT_HTTP_PROXY", "1").args([
+            "test",
+            "--test",
+            "probes",
+            "loopback_and_temp_work",
+            "--",
+            "--exact",
+        ]);
+        let protect_out = protect_cmd.output().expect("run cargo");
+        assert_ok("protect test sandbox loopback_and_temp_work", &protect_out);
+
+        let cred_out = fx.run_cargo(
+            Some("protect"),
+            &[
+                "test",
+                "--test",
+                "probes",
+                "credentials_and_persistence_are_blocked",
+                "--",
+                "--exact",
+            ],
+        );
+        assert_ok(
+            "protect test sandbox credentials_and_persistence_are_blocked",
+            &cred_out,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fx.persist_file).expect("read .zshrc"),
+            "# original\n"
+        );
+    }
+
+    // 3. Opt-in `pure` mode: both integration tests (`CARGO_TARGET_TMPDIR` set)
     // and unit tests (`--lib`, without `CARGO_TARGET_TMPDIR`) are sandboxed;
     // global cargo config and workspace writes are denied at the kernel level,
     // while TMPDIR, CARGO_TARGET_TMPDIR, explicit `[test_sandbox] write`
@@ -392,7 +425,7 @@ fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_t
         "ok"
     );
 
-    // 3. `cargo run` passes through unconfined even when `STOW_TEST_SANDBOX=pure`.
+    // 4. `cargo run` passes through unconfined even when `STOW_TEST_SANDBOX=pure`.
     assert_ok(
         "cargo run under stow-test-runner",
         &fx.run_cargo(Some("pure"), &["run"]),
@@ -402,27 +435,15 @@ fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_t
         "from-cargo-run\n"
     );
 
-    // 4. `STOW_TEST_SANDBOX=off` disables the test sandbox: the secret env var
+    // 5. `STOW_TEST_SANDBOX=off` disables the test sandbox: the secret env var
     // is visible again and the probe that expects it stripped must fail.
-    let off_out = fx.run_cargo(
+    assert_unsandboxed_secret_visible(
+        &fx,
         Some("off"),
-        &[
-            "test",
-            "--test",
-            "probes",
-            "credentials_and_persistence_are_blocked",
-            "--",
-            "--exact",
-        ],
-    );
-    assert!(
-        !off_out.status.success(),
-        "STOW_TEST_SANDBOX=off should disable sandboxing and let STOW_PROBE_SECRET_TOKEN through:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&off_out.stdout),
-        String::from_utf8_lossy(&off_out.stderr)
+        "STOW_TEST_SANDBOX=off should disable sandboxing and let STOW_PROBE_SECRET_TOKEN through",
     );
 
-    // 5. `stow test` under `STOW_TEST_SANDBOX=pure` enforces the same pure
+    // 6. `stow test` under `STOW_TEST_SANDBOX=pure` enforces the same pure
     // confinement inside `BuildSandbox` (with direct loopback allowed and
     // `STOW_IN_SANDBOX=1` preventing nested sandbox creation).
     assert_ok(

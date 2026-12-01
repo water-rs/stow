@@ -2,23 +2,24 @@
 //!
 //! `stow setup` wires `target.<host_triple>.runner = <shims_dir>/stow-test-runner`
 //! into `$CARGO_HOME/config.toml` (leaving any user-configured runner alone).
-//! When Cargo or `cargo-nextest` invokes the runner:
+//! Test sandboxing is **off by default** (`[test_sandbox] mode = "off"`):
 //!
-//! - Non-test commands (`cargo run`, `cargo bench`) and invocations already
-//!   inside a stow sandbox (`STOW_IN_SANDBOX=1`) pass through directly without
-//!   spinning up a sandbox.
-//! - Test binaries run inside `heel` at the resolved [`TestSandboxMode`]:
-//!   - [`TestSandboxMode::Protect`] (default on macOS/Linux): credential stores
+//! - Non-test commands (`cargo run`, `cargo bench`), invocations already
+//!   inside a stow sandbox (`STOW_IN_SANDBOX=1`), and the default `off` mode
+//!   pass through directly without spinning up a sandbox.
+//! - When opted in via `[test_sandbox] mode` or `STOW_TEST_SANDBOX`, test
+//!   binaries run inside `heel` at the resolved [`TestSandboxMode`]:
+//!   - [`TestSandboxMode::Protect`] (opt-in on macOS/Linux): credential stores
 //!     unreadable, persistence locations unwritable, credential env vars
 //!     stripped, audited network + direct loopback outbound allowed — prevents
 //!     credential theft with near-zero false positives.
-//!   - [`TestSandboxMode::Pure`] (opt-in on macOS/Linux; default on Windows
-//!     where `AppContainer` is allowlist-only): host filesystem read-only with
-//!     credentials denied, writable **only** inside the sandbox's `TMPDIR`,
-//!     `CARGO_TARGET_TMPDIR` (when set), and explicit `[test_sandbox] write`
-//!     grants — prevents tests from polluting global user state such as
-//!     `~/.cargo/config.toml`.
-//!   - [`TestSandboxMode::Off`]: runs test binaries directly without a sandbox.
+//!   - [`TestSandboxMode::Pure`] (opt-in on all platforms): host filesystem
+//!     read-only with credentials denied (allowlist on Windows), writable
+//!     **only** inside the sandbox's `TMPDIR`, `CARGO_TARGET_TMPDIR` (when set),
+//!     and explicit `[test_sandbox] write` grants — prevents tests from
+//!     polluting global user state such as `~/.cargo/config.toml`.
+//!   - [`TestSandboxMode::Off`] (default): runs test binaries directly without
+//!     a sandbox.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -48,30 +49,21 @@ pub const STOW_TEST_SANDBOX_ENV: &str = "STOW_TEST_SANDBOX";
 pub const STOW_IN_SANDBOX_ENV: &str = "STOW_IN_SANDBOX";
 
 /// How `stow-test-runner` (and `stow test` / `stow nextest`) confines test binaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum TestSandboxMode {
     /// Credential stores unreadable, persistence locations unwritable,
     /// credential env vars stripped; ordinary writes remain open (~0 false
-    /// positives). Default on macOS and Linux.
+    /// positives). Opt-in on macOS and Linux.
     Protect,
-    /// Host filesystem read-only (with credentials denied) and writable only in
-    /// the sandbox's `TMPDIR`, `CARGO_TARGET_TMPDIR`, and explicit
-    /// `[test_sandbox] write` grants. Opt-in on macOS and Linux; default on
-    /// Windows.
+    /// Host filesystem read-only (with credentials denied; allowlist on
+    /// Windows) and writable only in the sandbox's `TMPDIR`,
+    /// `CARGO_TARGET_TMPDIR`, and explicit `[test_sandbox] write` grants.
+    /// Opt-in on all platforms.
     Pure,
-    /// No test sandboxing; binaries run directly.
+    /// No test sandboxing; binaries run directly. Default on all platforms.
+    #[default]
     Off,
-}
-
-impl Default for TestSandboxMode {
-    fn default() -> Self {
-        if cfg!(windows) {
-            Self::Pure
-        } else {
-            Self::Protect
-        }
-    }
 }
 
 impl TestSandboxMode {
@@ -372,7 +364,7 @@ fn configure_builder<N: NetworkPolicy>(
         .allow_loopback_outbound(!cfg!(windows) || !config.offline);
 
     let mut grants: Vec<(PathBuf, Access)> = Vec::new();
-    collect_common_test_grants(exe, config, &mut grants);
+    collect_common_test_grants(exe, cwd, config, &mut grants);
 
     let mut env_names =
         test_env_names(std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()));
@@ -461,6 +453,7 @@ fn configure_builder<N: NetworkPolicy>(
 
 fn collect_common_test_grants(
     exe: &Path,
+    cwd: &Path,
     config: &TestSandboxConfig,
     grants: &mut Vec<(PathBuf, Access)>,
 ) {
@@ -513,11 +506,102 @@ fn collect_common_test_grants(
         grants.push((rustup_home, Access::READ | Access::EXEC));
     }
 
+    // On Linux, Landlock only grants `Execute` under heel's built-in system
+    // roots (`/usr`, `/lib*`, `/bin`, `/sbin`) and, in `protect` mode, `$HOME`.
+    // Grant `READ | EXEC` to existing non-temp/non-workspace `PATH` directories
+    // and immutable `/nix/store` so tools installed via Nix, `/opt`, `/snap`,
+    // or Linuxbrew remain executable inside sandboxed tests.
+    if cfg!(target_os = "linux") {
+        let mut excluded = vec![cwd.to_path_buf()];
+        if let Some(target_tmpdir) = std::env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from) {
+            excluded.push(target_tmpdir);
+        }
+        for dir in linux_path_exec_dirs(
+            std::env::var_os("PATH").as_deref(),
+            &excluded,
+            Path::new("/nix/store"),
+        ) {
+            grants.push((dir, Access::READ | Access::EXEC));
+        }
+    }
+
     for path in &config.exec {
         if path.exists() {
             grants.push((path.clone(), Access::READ | Access::EXEC));
         }
     }
+}
+
+/// Resolve extra Linux Landlock `READ | EXEC` directories for tools on `PATH`
+/// and immutable `/nix/store` packages outside `heel`'s built-in system exec
+/// roots (`/usr`, `/lib`, `/lib64`, `/lib32`, `/bin`, `/sbin`), while never
+/// granting execute to temporary or workspace directories.
+pub fn linux_path_exec_dirs(
+    path_var: Option<&OsStr>,
+    excluded: &[PathBuf],
+    nix_store: &Path,
+) -> Vec<PathBuf> {
+    const BUILTIN_EXEC_ROOTS: &[&str] = &["/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin"];
+
+    let mut excluded_canonical: Vec<PathBuf> = excluded
+        .iter()
+        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        .collect();
+    for temp_root in [
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+        PathBuf::from("/dev/shm"),
+        std::env::temp_dir(),
+    ] {
+        let canonical = std::fs::canonicalize(&temp_root).unwrap_or(temp_root);
+        if !excluded_canonical.contains(&canonical) {
+            excluded_canonical.push(canonical);
+        }
+    }
+
+    let mut dirs = Vec::new();
+    let nix_store_canonical = nix_store
+        .is_dir()
+        .then(|| std::fs::canonicalize(nix_store).unwrap_or_else(|_| nix_store.to_path_buf()));
+    if let Some(ref store) = nix_store_canonical {
+        // On NixOS / Determinate Nix hosts, binaries under `/nix/store/*/bin`
+        // also load their `PT_INTERP` dynamic linker and shared libraries from
+        // sibling `/nix/store/*/lib` entries, all of which need Landlock EXEC.
+        dirs.push(store.clone());
+    }
+
+    if let Some(path_var) = path_var {
+        for entry in std::env::split_paths(path_var) {
+            if !entry.is_absolute() || !entry.is_dir() {
+                continue;
+            }
+            let Ok(canonical) = std::fs::canonicalize(&entry) else {
+                continue;
+            };
+            if excluded_canonical
+                .iter()
+                .any(|prefix| canonical.starts_with(prefix))
+            {
+                continue;
+            }
+            if BUILTIN_EXEC_ROOTS
+                .iter()
+                .any(|root| canonical.starts_with(root))
+            {
+                continue;
+            }
+            if nix_store_canonical
+                .as_ref()
+                .is_some_and(|store| canonical.starts_with(store))
+            {
+                continue;
+            }
+            if !dirs.contains(&canonical) {
+                dirs.push(canonical);
+            }
+        }
+    }
+    dirs
 }
 
 fn collect_pure_write_grants(
@@ -772,5 +856,46 @@ mod tests {
         assert!(!kept.contains(&"HTTP_PROXY".to_owned()));
         assert!(!kept.contains(&"https_proxy".to_owned()));
         assert!(!kept.contains(&"TMPDIR".to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_path_exec_dirs_grants_external_path_and_nix_store_while_excluding_temp_and_cwd() {
+        // Place the fixture outside `std::env::temp_dir()`? On Unix, temp_dir
+        // itself is excluded by `linux_path_exec_dirs`, so create a fake root
+        // under `$HOME` or test with an explicit custom non-temp path; instead
+        // verify nix_store collapsing, builtin skipping, relative skipping,
+        // and temp/cwd exclusion directly.
+        let root = tempfile::tempdir().expect("tempdir");
+        let nix_store = root.path().join("nix-store");
+        let nix_coreutils = nix_store.join("abc-coreutils/bin");
+        let workspace = root.path().join("workspace");
+        let workspace_bin = workspace.join("bin");
+        let missing = root.path().join("does-not-exist");
+        std::fs::create_dir_all(&nix_coreutils).expect("create nix coreutils");
+        std::fs::create_dir_all(&workspace_bin).expect("create workspace bin");
+
+        // `/var` (or `/etc`) is an existing non-temp, non-builtin absolute dir
+        // outside `/usr`, `/lib*`, `/bin`, `/sbin`.
+        let external_dir = Path::new("/etc");
+        let joined = std::env::join_paths([
+            Path::new("relative/bin"),
+            missing.as_path(),
+            Path::new("/usr/bin"),
+            nix_coreutils.as_path(),
+            workspace_bin.as_path(),
+            external_dir,
+            external_dir,
+        ])
+        .expect("join PATH");
+
+        let resolved = linux_path_exec_dirs(Some(joined.as_os_str()), &[workspace], &nix_store);
+        let canonical_nix = std::fs::canonicalize(&nix_store).expect("canonical nix");
+        let canonical_ext = std::fs::canonicalize(external_dir).expect("canonical external");
+        assert_eq!(
+            resolved,
+            vec![canonical_nix, canonical_ext],
+            "nix_store collapses subdirs, external PATH dir is kept once, and builtin/temp/cwd/relative/missing entries are skipped"
+        );
     }
 }

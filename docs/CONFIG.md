@@ -145,9 +145,9 @@ local_git = true
 # Test-binary sandbox enforced via heel for `cargo test`, `cargo nextest`,
 # `stow test`, and `stow nextest` (wired by `stow setup` as
 # `target.<host_triple>.runner = <shims_dir>/stow-test-runner`).
-# Overridden for one invocation by `$STOW_TEST_SANDBOX`.
+# Off by default; overridden for one invocation by `$STOW_TEST_SANDBOX`.
 # [test_sandbox]
-# mode = "protect"                     # "protect" (default on macOS/Linux: block credential reads/env/persistence writes), "pure" (opt-in on macOS/Linux, default on Windows: host read-only; writable only inside TMPDIR, CARGO_TARGET_TMPDIR, and `write` grants), or "off"
+# mode = "off"                         # "off" (default), "protect" (opt-in on macOS/Linux: block credential reads/env/persistence writes), or "pure" (opt-in on all platforms: host read-only; writable only inside TMPDIR, CARGO_TARGET_TMPDIR, and `write` grants)
 # offline = false                      # Deny external outbound network (macOS/Linux still permit direct loopback 127.0.0.1/::1 so local mock servers work). Default false.
 # write = []                           # Extra absolute paths granted read+write+exec in `pure` mode.
 # read = []                            # Extra absolute paths granted read access in Windows allowlist mode.

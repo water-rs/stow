@@ -94,10 +94,10 @@ env = ["OPENSSL_DIR"]
 ```
 
 ### Test sandboxing (`cargo test` / `cargo nextest` / `stow test` / `stow nextest`)
-`stow setup` wires `target.<host_triple>.runner = stow-test-runner` so test binaries run inside `heel` (passing `cargo run` and `cargo bench` through unconfined, and allowing direct loopback `127.0.0.1`/`::1` for local mock servers while keeping `build.rs` and proc-macros strictly confined):
-- `protect` (default on macOS/Linux): blocks credential reads, credential env vars, and persistence writes with near-zero false positives.
-- `pure` (opt-in on macOS/Linux via `[test_sandbox] mode = "pure"` or `STOW_TEST_SANDBOX=pure`; default on Windows): host filesystem read-only (writable only in sandbox `TMPDIR`, `CARGO_TARGET_TMPDIR`, and explicit `[test_sandbox] write` grants), preventing tests from polluting `~/.cargo/config.toml` or workspace sources.
-- `off`: disables test sandboxing (`STOW_TEST_SANDBOX=off`, e.g. for tests that launch their own nested OS sandboxes).
+`stow setup` wires `target.<host_triple>.runner = stow-test-runner` so test binaries can run inside `heel` (passing `cargo run` and `cargo bench` through unconfined, and allowing direct loopback `127.0.0.1`/`::1` for local mock servers while keeping `build.rs` and proc-macros strictly confined). Test sandboxing is **off by default** and opted into via `[test_sandbox] mode` or `STOW_TEST_SANDBOX`:
+- `off` (default): passes test binaries through unconfined (`STOW_TEST_SANDBOX=off` also overrides a configured `[test_sandbox]` mode, e.g. for tests that launch their own nested OS sandboxes).
+- `protect` (opt-in on macOS/Linux): blocks credential reads, credential env vars, and persistence writes with near-zero false positives.
+- `pure` (opt-in on all platforms via `[test_sandbox] mode = "pure"` or `STOW_TEST_SANDBOX=pure`): host filesystem read-only (writable only in sandbox `TMPDIR`, `CARGO_TARGET_TMPDIR`, and explicit `[test_sandbox] write` grants), preventing tests from polluting `~/.cargo/config.toml` or workspace sources.
 
 ## 5. GitHub Actions Setup
 

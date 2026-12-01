@@ -428,6 +428,34 @@ impl DeniedAccessLog {
     }
 }
 
+fn extend_linux_test_path_grants(
+    request: &SandboxRequest<'_>,
+    grants: &mut Vec<(PathBuf, Access, &'static str)>,
+) {
+    if !cfg!(target_os = "linux") || !request.allow_loopback_outbound {
+        return;
+    }
+    let mut excluded: Vec<PathBuf> = request.source_roots.to_vec();
+    excluded.push(request.target_dir.to_path_buf());
+    if let Some(build_dir) = request.build_dir {
+        excluded.push(build_dir.to_path_buf());
+    }
+    if let Some(target_tmpdir) = std::env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from) {
+        excluded.push(target_tmpdir);
+    }
+    for dir in crate::test_sandbox::linux_path_exec_dirs(
+        std::env::var_os("PATH").as_deref(),
+        &excluded,
+        Path::new("/nix/store"),
+    ) {
+        grants.push((
+            dir,
+            Access::READ | Access::EXEC,
+            "external PATH or Nix store executable tree for Linux sandboxed tests",
+        ));
+    }
+}
+
 /// The part of the sandbox configuration that does not depend on the
 /// network policy: the level's file and environment policy, the grants and
 /// the stable identity.
@@ -478,6 +506,7 @@ async fn confined_builder<N: NetworkPolicy>(
             create_output_dirs(request)?;
             let mut grants = protect_grants(request);
             grants.extend(toolchain_grants(request, &cargo_home, rustup_home().as_deref()).await?);
+            extend_linux_test_path_grants(request, &mut grants);
             if let Some(extra_writes) = request.test_pure_writes {
                 builder = builder.writable_file_system(false);
                 pure_test_grants(&cargo_home, extra_writes, &mut grants)?;
