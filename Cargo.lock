@@ -4707,9 +4707,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heel"
-version = "0.10.6"
+version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "433b99cd84f95746f64005f41b0856584fda2870bd99f897f3d381ccd1e58c12"
+checksum = "74d926c54ef2043f14330fbedd61cbbe794a83b5f306ba638b4f6e2af80ed2e9"
 dependencies = [
  "askama 0.12.1",
  "async-channel",
