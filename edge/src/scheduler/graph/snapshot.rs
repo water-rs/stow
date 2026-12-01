@@ -21,7 +21,7 @@
 //! takes the full path — delete every row, then write every range —
 //! which is also how a shrunk extent's stale rows go.
 //!
-//! The node and edge rows are fixed-size records written
+//! The node, edge and staged-mask rows are fixed-size records written
 //! little-endian, back to back, as base64 (`TEXT` payloads); a node's
 //! optional [`Extra`] rides its record as a length-prefixed
 //! `MessagePack` blob. The side states are `MessagePack` in base64;
@@ -121,12 +121,11 @@ const FEED_BUCKETS: u32 = 16;
 /// about a dozen rows, and the object hits its memory bound first.
 const BATCHES_BUCKETS: u32 = 64;
 
-/// Staged-report buckets, by slice: an incomplete multi-part full
-/// report lives only until its last part arrives or a newer one
-/// supersedes it, so the staged set is a few slices' parts. Each part
-/// is at most `SLICE_REPORT_PART_BYTES` (half a mebibyte) and a row is
-/// never split inside an item, so a staged row that closes at
-/// `CHUNK_TEXT_BYTES` holds under 0.6 MiB.
+/// Staged-report buckets, by slice: an incomplete multi-part report
+/// lives only until its last part arrives or a newer one supersedes it.
+/// Its metadata rides `SnapshotHead`, and its folded `(slice, key, mask)`
+/// entries stream as 19-byte raw records (`Encoding::Raw`) without cloning
+/// the map — ~2,580 entries per 64 KiB row, up to ~2.6M entries per bucket.
 const STAGED_BUCKETS: u32 = 16;
 
 /// How a row's payload is encoded.
@@ -196,14 +195,11 @@ impl ChunkKind {
 
     const fn encoding(self) -> Encoding {
         match self {
-            Self::Nodes | Self::Edges => Encoding::Raw,
+            Self::Nodes | Self::Edges | Self::Staged => Encoding::Raw,
             Self::Outcomes => Encoding::Packed,
-            Self::Meta
-            | Self::Intern
-            | Self::Requests
-            | Self::Feed
-            | Self::Batches
-            | Self::Staged => Encoding::Json,
+            Self::Meta | Self::Intern | Self::Requests | Self::Feed | Self::Batches => {
+                Encoding::Json
+            }
         }
     }
 }
@@ -325,6 +321,9 @@ struct SnapshotHead {
     /// The generation of the index each reported slice last applied,
     /// by target and rustc id.
     slice_generations: Vec<(SliceId, i64)>,
+    /// Metadata for incomplete multi-part slice reports — their folded
+    /// `(IdKey -> mask)` entries ride the `staged` raw chunks.
+    staged_slices: Vec<StagedSliceHead>,
     human_budget: (i64, i64),
     freeze_history: std::collections::VecDeque<stow_types::api::DispatchFreezeTransition>,
     /// Feed sessions without their staged pages — those ride the
@@ -346,6 +345,18 @@ struct SnapshotHead {
     lens: SectionLens,
 }
 
+/// Header metadata of one incomplete multi-part slice report in
+/// [`SnapshotHead`]; its folded `(IdKey -> mask)` entries ride
+/// [`ChunkKind::Staged`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StagedSliceHead {
+    slice: SliceId,
+    base_generation: Option<i64>,
+    generation: i64,
+    parts: u32,
+    received: u32,
+}
+
 /// Item counts of every decodable kind — the load check a missing row
 /// fails.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,7 +374,7 @@ struct SectionLens {
     requests: usize,
     feed_pages: usize,
     batches: usize,
-    staged_parts: usize,
+    staged_masks: usize,
 }
 
 /// One row being encoded.
@@ -589,16 +600,6 @@ fn decode_raw(
     Ok(())
 }
 
-/// One persisted staged part: its slice, report generation and part
-/// count, its index, and its rows.
-type StagedItem = (
-    SliceId,
-    i64,
-    u32,
-    u32,
-    Vec<stow_types::api::PublishedSliceRow>,
-);
-
 /// One keyed span's materialized entries — collected sorted at the
 /// encoder's creation, bounded by the bucket's own size (the graph is
 /// never copied whole).
@@ -607,7 +608,6 @@ struct SpanItems {
     requests: Vec<(String, RequestRecord)>,
     feed: Vec<(String, usize, Vec<stow_types::api::SchedulerDemandEntry>)>,
     batches: Vec<(String, (String, i64))>,
-    staged: Vec<StagedItem>,
     outcomes: Vec<AttemptOutcome>,
 }
 
@@ -618,6 +618,9 @@ pub struct SpanEncoder {
     /// The next item inside the span — the absolute index for the
     /// indexed kinds, a position in `items` for the keyed kinds.
     at: u32,
+    /// Last emitted `(slice, key)` for [`ChunkKind::Staged`], streamed
+    /// straight from `graph.staged_slices` without cloning its maps.
+    staged_cursor: Option<(SliceId, IdKey)>,
     /// The keyed kinds' entries, sorted for a stable encoding.
     items: SpanItems,
 }
@@ -674,7 +677,36 @@ impl SpanEncoder {
             ChunkKind::Requests => writer.fill(self.items.requests[at..].iter())?,
             ChunkKind::Feed => writer.fill(self.items.feed[at..].iter())?,
             ChunkKind::Batches => writer.fill(self.items.batches[at..].iter())?,
-            ChunkKind::Staged => writer.fill(self.items.staged[at..].iter())?,
+            ChunkKind::Staged => {
+                let bucket = self.span.range;
+                let start = self.staged_cursor;
+                let iter = graph
+                    .staged_slices
+                    .iter()
+                    .filter(move |&(slice, _)| staged_bucket(*slice) == bucket)
+                    .filter(move |&(slice, _)| start.is_none_or(|(s, _)| *slice >= s))
+                    .flat_map(move |(&slice, staged)| {
+                        let bound = match start {
+                            Some((s, key)) if s == slice => std::ops::Bound::Excluded(key),
+                            _ => std::ops::Bound::Unbounded,
+                        };
+                        staged
+                            .masks
+                            .range((bound, std::ops::Bound::Unbounded))
+                            .map(move |(&key, &mask)| (slice, key, mask))
+                    });
+                let mut last = self.staged_cursor;
+                let taken = writer.fill_raw(iter, |buf, (slice, key, mask)| {
+                    buf.push(slice.0);
+                    buf.push(slice.1);
+                    buf.extend_from_slice(&key);
+                    buf.push(mask);
+                    last = Some((slice, key));
+                    Ok(())
+                })?;
+                self.staged_cursor = last;
+                taken
+            }
             ChunkKind::Outcomes => writer.fill(self.items.outcomes[at..].iter())?,
         };
         if taken == 0 {
@@ -848,24 +880,6 @@ impl Graph {
                     .map(|(id, batch)| (id.clone(), batch.clone()))
                     .collect();
             }
-            ChunkKind::Staged => {
-                materialized.staged = self
-                    .staged_slices
-                    .iter()
-                    .filter(|(slice, _)| staged_bucket(**slice) == bucket)
-                    .flat_map(|(&slice, staged)| {
-                        staged.rows.iter().enumerate().map(move |(part, rows)| {
-                            (
-                                slice,
-                                staged.generation,
-                                staged.parts,
-                                u32::try_from(part).expect("part fits u32"),
-                                rows.clone(),
-                            )
-                        })
-                    })
-                    .collect();
-            }
             ChunkKind::Outcomes => {
                 materialized.outcomes = self.attempt_outcomes.iter().cloned().collect();
             }
@@ -881,6 +895,7 @@ impl Graph {
         SpanEncoder {
             span,
             at,
+            staged_cursor: None,
             items: materialized,
         }
     }
@@ -927,6 +942,17 @@ impl Graph {
                 .slice_generations
                 .iter()
                 .map(|(&slice, &generation)| (slice, generation))
+                .collect(),
+            staged_slices: self
+                .staged_slices
+                .iter()
+                .map(|(&slice, staged)| StagedSliceHead {
+                    slice,
+                    base_generation: staged.base_generation,
+                    generation: staged.generation,
+                    parts: staged.parts,
+                    received: staged.received,
+                })
                 .collect(),
             human_budget: self.human_budget,
             freeze_history: self.freeze_history.clone(),
@@ -996,10 +1022,10 @@ impl Graph {
                 .map(|session| session.staged.len())
                 .sum(),
             batches: self.demand_batches.len(),
-            staged_parts: self
+            staged_masks: self
                 .staged_slices
                 .values()
-                .map(|staged| staged.rows.len())
+                .map(|staged| staged.masks.len())
                 .sum(),
         }
     }
@@ -1090,43 +1116,36 @@ impl SnapshotLoader {
                     Ok(())
                 })
             }
-            ChunkKind::Staged => decode_items(kind, payload, |item| Self::load_staged(graph, item)),
+            ChunkKind::Staged => {
+                decode_raw(kind, payload, |bytes| Self::load_staged_mask(graph, bytes))
+            }
         }
     }
 
-    /// Join one staged part to the report its earlier parts started.
-    fn load_staged(
-        graph: &mut Graph,
-        (slice, generation, parts, part, rows): StagedItem,
-    ) -> Result<(), QueueError> {
-        let base_generation = rows.is_empty().then_some(generation - 1);
-        if part == 0 {
-            let staged = StagedSlice {
-                base_generation,
-                generation,
-                parts,
-                rows: vec![rows],
-            };
-            if graph.staged_slices.insert(slice, staged).is_some() {
-                return Err(QueueError::Invariant(format!(
-                    "snapshot stages slice {slice:?} twice"
-                )));
-            }
-            return Ok(());
-        }
-        let staged = graph.staged_slices.get_mut(&slice).ok_or_else(|| {
-            QueueError::Invariant(format!("staged part {part} of unknown slice {slice:?}"))
-        })?;
-        if staged.base_generation != base_generation
-            || staged.generation != generation
-            || staged.parts != parts
-            || staged.rows.len() != part as usize
-        {
+    /// Decode one folded `(slice, key, mask)` entry into the staged slice
+    /// metadata `apply_head` installed.
+    fn load_staged_mask(graph: &mut Graph, bytes: &mut Bytes<'_>) -> Result<(), QueueError> {
+        let slice = (bytes.u8()?, bytes.u8()?);
+        let key: IdKey = bytes.take()?;
+        let mask = bytes.u8()?;
+        if mask == 0 {
             return Err(QueueError::Invariant(format!(
-                "staged part {part} of slice {slice:?} out of order"
+                "snapshot staged slice {slice:?} carries zero mask"
             )));
         }
-        staged.rows.push(rows);
+        let staged = graph.staged_slices.get_mut(&slice).ok_or_else(|| {
+            QueueError::Invariant(format!("staged mask for unknown slice {slice:?}"))
+        })?;
+        if staged.base_generation.is_some() {
+            return Err(QueueError::Invariant(format!(
+                "snapshot staged delta slice {slice:?} carries staged masks"
+            )));
+        }
+        if staged.masks.insert(key, mask).is_some() {
+            return Err(QueueError::Invariant(format!(
+                "snapshot staged slice {slice:?} repeats key"
+            )));
+        }
         Ok(())
     }
 
@@ -1218,6 +1237,7 @@ impl SnapshotLoader {
             strings: head.lens.intern,
             text: head.lens.text,
             ready: 0,
+            staged_masks: head.lens.staged_masks,
         }
         .bytes();
         if needed > budget {
@@ -1235,6 +1255,27 @@ impl SnapshotLoader {
         graph.min_cli_version = head.min_cli_version;
         graph.external_runs = head.external_runs.into_iter().collect();
         graph.slice_generations = head.slice_generations.into_iter().collect();
+        for meta in head.staged_slices {
+            if meta.parts <= 1 || meta.received == 0 || meta.received >= meta.parts {
+                return Err(QueueError::Invariant(format!(
+                    "snapshot staged slice {:?} has invalid part cursor {}/{}",
+                    meta.slice, meta.received, meta.parts
+                )));
+            }
+            let staged = StagedSlice {
+                base_generation: meta.base_generation,
+                generation: meta.generation,
+                parts: meta.parts,
+                received: meta.received,
+                masks: BTreeMap::new(),
+            };
+            if graph.staged_slices.insert(meta.slice, staged).is_some() {
+                return Err(QueueError::Invariant(format!(
+                    "snapshot stages slice {:?} twice",
+                    meta.slice
+                )));
+            }
+        }
         graph.human_budget = head.human_budget;
         graph.freeze_history = head.freeze_history;
         graph.feed_sessions = head.feed_sessions;
