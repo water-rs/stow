@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ "$(uname -s)" = Darwin ]; then
+  config_dir="$HOME/Library/Application Support/stow"
+elif [ -n "${XDG_CONFIG_HOME:-}" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then
+  config_dir="$XDG_CONFIG_HOME/stow"
+else
+  config_dir="$HOME/.config/stow"
+fi
+config_file="$config_dir/config.toml"
+wanted=$'# managed by water-rs/stow/local\n[cache]\nremote = false\n'
+
 if [ "${STOW_LOCAL_ONLY:-0}" = "1" ]; then
-  if [ "$(uname -s)" = Darwin ]; then
-    config_dir="$HOME/Library/Application Support/stow"
-  elif [ -n "${XDG_CONFIG_HOME:-}" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then
-    config_dir="$XDG_CONFIG_HOME/stow"
-  else
-    config_dir="$HOME/.config/stow"
-  fi
-  config_file="$config_dir/config.toml"
-  wanted=$'[cache]\nremote = false\n'
-  if [ -e "$config_file" ] && [ "$(cat "$config_file")" != "$wanted" ]; then
+  if [ -e "$config_file" ] && ! printf '%s' "$wanted" | cmp -s - "$config_file"; then
     echo "::error::$config_file already exists with custom contents; refusing to overwrite it" >&2
     exit 1
   fi
   mkdir -p "$config_dir"
   printf '%s' "$wanted" > "$config_file"
+elif [ -f "$config_file" ] && [ ! -L "$config_file" ] && printf '%s' "$wanted" | cmp -s - "$config_file"; then
+  # Clear the local-only file left by an earlier `water-rs/stow/local` job on
+  # a reused self-hosted runner without touching any operator-authored config.
+  rm -f "$config_file"
 fi
 
 version="$STOW_VERSION"
