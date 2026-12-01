@@ -197,11 +197,13 @@ pub struct HeldSlice {
 
 /// The parts received so far of one slice's multi-part report.
 ///
-/// A full report (`base_generation` `None`) keeps each part's non-empty
-/// `added` rows until the last part replaces the slice's set; a delta
+/// A full report (`base_generation` `None`) folds each part's `added` rows
+/// straight into `masks` (`IdKey -> unit-shape mask`) so no raw
+/// `PublishedSliceRow` strings accumulate in memory across parts, then
+/// replaces the slice's membership with the last part; a delta
 /// (`base_generation` `Some`) applies each part's `retired` and `added`
-/// rows as it arrives and keeps only empty part slots (`rows.len()` is
-/// the next part index) until the last part advances the generation.
+/// rows as it arrives and keeps `masks` empty until the last part advances
+/// the generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StagedSlice {
     /// Base generation every part of a delta names; `None` for a full report.
@@ -210,9 +212,11 @@ struct StagedSlice {
     generation: i64,
     /// The part count every part of the report names.
     parts: u32,
-    /// For a full report, the rows of parts `0..rows.len()`; for a delta,
-    /// `rows.len()` empty vectors marking the applied parts.
-    rows: Vec<Vec<PublishedSliceRow>>,
+    /// Consecutive parts received so far (`0..received`).
+    received: u32,
+    /// Folded `(IdKey -> unit-shape mask)` accumulated across the parts of a
+    /// multi-part full report; empty for a multi-part delta.
+    masks: BTreeMap<IdKey, u8>,
 }
 
 /// The identity of one canonical task id.
@@ -2138,10 +2142,10 @@ impl Graph {
                 staged.parts
             )));
         }
-        if staged.rows.len() != part as usize {
+        if staged.received != part {
             return Err(QueueError::SliceReportConflict(format!(
                 "slice report part {part} arrived where part {} was next",
-                staged.rows.len()
+                staged.received
             )));
         }
         Ok(())
@@ -2152,7 +2156,7 @@ impl Graph {
     pub fn staged_part_count(&self) -> usize {
         self.staged_slices
             .values()
-            .map(|staged| staged.rows.len())
+            .map(|staged| staged.received as usize)
             .sum()
     }
 
@@ -2224,7 +2228,12 @@ impl Graph {
         base: &mut impl PublishedSource,
     ) -> Result<u32, QueueError> {
         if report.base_generation.is_none() {
-            return self.apply_full_slice(of, report.generation, report.added, base);
+            let mut next = BTreeMap::new();
+            for row in report.added {
+                let (keys, bit) = Self::slice_row_key(of.target, of.rustc, row);
+                *next.entry(keys.key).or_default() |= bit;
+            }
+            return self.apply_full_slice_masks(of, report.generation, next, base);
         }
         self.slice_generations.insert(of.id, report.generation);
         let flips = self.apply_delta_rows(of, report.retired, report.added, base)?;
@@ -2298,15 +2307,6 @@ impl Graph {
             }
             return self.apply_single_part(&of, report, base);
         }
-        let staged_rows = if base_generation.is_some() {
-            Vec::new()
-        } else {
-            assert!(
-                retired.is_empty() && !added.is_empty(),
-                "a multi-part full slice report carries non-empty added rows and no retired rows"
-            );
-            added.to_vec()
-        };
         if part == 0 {
             self.staged_slices.insert(
                 slice,
@@ -2314,7 +2314,8 @@ impl Graph {
                     base_generation,
                     generation,
                     parts,
-                    rows: vec![staged_rows],
+                    received: 1,
+                    masks: BTreeMap::new(),
                 },
             );
         } else {
@@ -2326,15 +2327,29 @@ impl Graph {
                 staged.base_generation == base_generation
                     && staged.generation == generation
                     && staged.parts == parts
-                    && staged.rows.len() == part as usize,
+                    && staged.received == part,
                 "slice report part {part} of {parts} (generation {generation}, base {base_generation:?}) \
                  does not continue the staged {}/{} (generation {}, base {:?})",
-                staged.rows.len(),
+                staged.received,
                 staged.parts,
                 staged.generation,
                 staged.base_generation
             );
-            staged.rows.push(staged_rows);
+            staged.received += 1;
+        }
+        if base_generation.is_none() {
+            assert!(
+                retired.is_empty() && !added.is_empty(),
+                "a multi-part full slice report carries non-empty added rows and no retired rows"
+            );
+            let staged = self
+                .staged_slices
+                .get_mut(&slice)
+                .expect("staged full slice just inserted or validated");
+            for row in added {
+                let (keys, bit) = Self::slice_row_key(target, rustc_version, row);
+                *staged.masks.entry(keys.key).or_default() |= bit;
+            }
         }
         self.touch_staged(slice);
         if base_generation.is_some() {
@@ -2350,37 +2365,32 @@ impl Graph {
             return Ok(0);
         }
         let staged = self.staged_slices.remove(&slice).expect("staged report");
-        self.apply_full_slice(&of, generation, staged.rows.iter().flatten(), base)
+        self.apply_full_slice_masks(&of, generation, staged.masks, base)
     }
 
-    fn apply_full_slice<'a>(
+    fn apply_full_slice_masks(
         &mut self,
         of: &ReportSlice<'_>,
         generation: i64,
-        rows: impl IntoIterator<Item = &'a PublishedSliceRow>,
+        next: BTreeMap<IdKey, u8>,
         base: &mut impl PublishedSource,
     ) -> Result<u32, QueueError> {
         self.slice_generations.insert(of.id, generation);
-        let flips = self.replace_slice(of, rows, base)?;
+        let flips = self.replace_slice_masks(of, next, base)?;
         self.maybe_compact();
         Ok(flips)
     }
 
-    /// A full report: `rows` become the slice's whole set. Cost is the
-    /// report's rows plus the slice's own members, which `base` holds as
+    /// A full report: `next` becomes the slice's whole set. Cost is the
+    /// report's keys plus the slice's own members, which `base` holds as
     /// the table's rows under the slice, overridden by the changes since
     /// the last snapshot.
-    fn replace_slice<'a>(
+    fn replace_slice_masks(
         &mut self,
         of: &ReportSlice<'_>,
-        rows: impl IntoIterator<Item = &'a PublishedSliceRow>,
+        next: BTreeMap<IdKey, u8>,
         base: &mut impl PublishedSource,
     ) -> Result<u32, QueueError> {
-        let mut next: HashMap<IdKey, u8> = HashMap::new();
-        for row in rows {
-            let (keys, bit) = Self::slice_row_key(of.target, of.rustc, row);
-            *next.entry(keys.key).or_default() |= bit;
-        }
         // A slice the graph never held has no rows to list.
         let mut held: HashMap<IdKey, u8> = if of.known.is_some() {
             base.members(of.id)?.into_iter().collect()
@@ -7272,12 +7282,8 @@ mod tests {
         assert_eq!(graph.slice_generation(TARGET, RUSTC), Some(292));
         assert_eq!(graph.staged_part_count(), 1);
         assert!(
-            graph
-                .staged_slices
-                .values()
-                .flat_map(|s| &s.rows)
-                .all(Vec::is_empty),
-            "staged delta parts retain no PublishedSliceRow allocations"
+            graph.staged_slices.values().all(|s| s.masks.is_empty()),
+            "staged delta parts retain no staged mask entries"
         );
         let mut restored = round_trip(&graph);
         assert_eq!(restored.staged_slices, graph.staged_slices);
@@ -7311,6 +7317,120 @@ mod tests {
             assert!(restored.is_published(&id(name)), "{name}");
         }
         assert_eq!(restored.staged_part_count(), 0);
+    }
+
+    /// A large multi-part full report folds shapes into `(IdKey -> mask)` on
+    /// arrival, streams across multiple 64 KiB raw `ChunkKind::Staged` rows
+    /// without losing or repeating keys, and counts toward `resident_bytes`.
+    #[test]
+    fn staged_full_report_folds_masks_streams_multi_row_snapshot_and_counts_in_budget() {
+        let mut graph = Graph::default();
+        let names: Vec<String> = (0..3_200).map(|i| format!("crate-{i:04}")).collect();
+        let part0_rows: Vec<PublishedSliceRow> = names
+            .iter()
+            .map(|name| published_row(name, UnitKind::Linked))
+            .collect();
+        let part1_rows: Vec<PublishedSliceRow> = names[..1_600]
+            .iter()
+            .map(|name| published_row(name, UnitKind::Unlinked))
+            .collect();
+        let part2_rows: Vec<PublishedSliceRow> = names[1_600..]
+            .iter()
+            .map(|name| published_row(name, UnitKind::Unlinked))
+            .collect();
+
+        let base_bytes = graph.resident_bytes();
+        graph
+            .check_slice_report(TARGET, RUSTC, None, 10, 0, 3)
+            .expect("check part 0");
+        graph.apply_slice_report_part(SliceReportPart {
+            target: TARGET,
+            rustc_version: RUSTC,
+            base_generation: None,
+            generation: 10,
+            part: 0,
+            parts: 3,
+            added: &part0_rows,
+            retired: &[],
+        });
+        graph
+            .check_slice_report(TARGET, RUSTC, None, 10, 1, 3)
+            .expect("check part 1");
+        graph.apply_slice_report_part(SliceReportPart {
+            target: TARGET,
+            rustc_version: RUSTC,
+            base_generation: None,
+            generation: 10,
+            part: 1,
+            parts: 3,
+            added: &part1_rows,
+            retired: &[],
+        });
+
+        assert_eq!(graph.resident_counts().staged_masks, names.len());
+        let with_staged_bytes = graph.resident_bytes();
+        assert!(
+            with_staged_bytes > base_bytes,
+            "staged masks must count toward resident_bytes"
+        );
+        assert!(
+            matches!(
+                graph.ensure_within(with_staged_bytes - 1),
+                Err(QueueError::GraphExceedsBudget { .. })
+            ),
+            "ensure_within must enforce staged_masks budget"
+        );
+        // 3,200 folded 17-byte entries stay far under raw PublishedSliceRow storage.
+        let staged_mem = graph.occupancy().staged_slices;
+        assert!(
+            staged_mem < 256 * 1024,
+            "3,200 staged keys should stay compact, got {staged_mem} B"
+        );
+
+        // Verify the raw staged chunk spans >1 64 KiB row and round-trips cleanly.
+        let plan = graph.snapshot_plan().expect("plan");
+        let staged_rows: usize = plan
+            .spans
+            .iter()
+            .filter(|span| format!("{span:?}").contains("Staged"))
+            .map(|&span| {
+                let mut encoder = graph.snapshot_encoder(span);
+                let mut rows = 0;
+                while encoder.next_row(&graph).expect("row").is_some() {
+                    rows += 1;
+                }
+                rows
+            })
+            .sum();
+        assert!(
+            staged_rows >= 2,
+            "3,200 × 19 B records must span at least 2 raw rows, got {staged_rows}"
+        );
+
+        let mut restored = round_trip(&graph);
+        assert_eq!(restored.staged_slices, graph.staged_slices);
+        assert_eq!(restored.resident_counts().staged_masks, names.len());
+
+        restored
+            .check_slice_report(TARGET, RUSTC, None, 10, 2, 3)
+            .expect("check part 2");
+        restored.apply_slice_report_part(SliceReportPart {
+            target: TARGET,
+            rustc_version: RUSTC,
+            base_generation: None,
+            generation: 10,
+            part: 2,
+            parts: 3,
+            added: &part2_rows,
+            retired: &[],
+        });
+        assert_eq!(restored.staged_part_count(), 0);
+        assert_eq!(restored.resident_counts().staged_masks, 0);
+        assert_eq!(restored.slice_generation(TARGET, RUSTC), Some(10));
+        assert!(restored.is_published(&id(&names[0])));
+        assert!(restored.is_published(&id(&names[1_599])));
+        assert!(restored.is_published(&id(&names[1_600])));
+        assert!(restored.is_published(&id(&names[3_199])));
     }
 
     /// A newer full report supersedes an incomplete one: its part 0
@@ -8776,6 +8896,7 @@ mod tests {
             strings: graph.intern.len(),
             text,
             ready,
+            staged_masks: 0,
         };
         assert_eq!(
             counts,

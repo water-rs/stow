@@ -89,20 +89,15 @@ fn request_bytes(id: &str, record: &RequestRecord) -> usize {
         + optional(&record.error)
 }
 
-/// A staged slice report's rows, inline.
+/// A staged slice report's folded `(IdKey -> mask)` map and metadata.
 fn staged_bytes(staged: &StagedSlice) -> usize {
-    size_of::<StagedSlice>()
-        + staged.rows.capacity() * size_of::<Vec<stow_types::api::PublishedSliceRow>>()
-        + staged
-            .rows
-            .iter()
-            .map(|rows| rows.capacity() * size_of::<stow_types::api::PublishedSliceRow>())
-            .sum::<usize>()
+    size_of::<StagedSlice>() + map_bytes::<super::IdKey, u8>(staged.masks.len())
 }
 
 /// The counts the resident-bytes formula reads: the ones a snapshot
-/// head records, the interned text and the ready entries. Every one is
-/// held as a count, so a graph's footprint is known in O(1) per event.
+/// head records, the interned text, the ready entries and the folded
+/// masks of any staged full slice reports. Every one is held as a count,
+/// so a graph's footprint is known in O(1) per event.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::scheduler) struct ResidentCounts {
     /// Node slots, freed ones included until the next compaction.
@@ -117,6 +112,8 @@ pub(in crate::scheduler) struct ResidentCounts {
     pub(in crate::scheduler) text: usize,
     /// Entries of the ready queues.
     pub(in crate::scheduler) ready: usize,
+    /// Folded `(IdKey -> mask)` entries held in staged full slice reports.
+    pub(in crate::scheduler) staged_masks: usize,
 }
 
 /// What a merge adds to the structures [`resident_bytes`] counts,
@@ -153,6 +150,7 @@ impl ResidentCounts {
             strings: self.strings + growth.strings,
             text: self.text + growth.text,
             ready: self.ready + growth.stateful,
+            staged_masks: self.staged_masks,
         }
     }
 
@@ -275,6 +273,7 @@ pub(in crate::scheduler) fn resident_bytes(counts: &ResidentCounts) -> usize {
         strings,
         text,
         ready,
+        staged_masks,
     } = *counts;
     // An arena allocates whole fragments of 1024 records.
     let arena = |records: usize, record: usize| records.div_ceil(1024) * 1024 * record;
@@ -294,6 +293,7 @@ pub(in crate::scheduler) fn resident_bytes(counts: &ResidentCounts) -> usize {
         + arena(nodes + 1, size_of::<u32>())
         + nodes.div_ceil(8)
         + btree_bytes(ready, size_of::<(i64, u32)>())
+        + map_bytes::<super::IdKey, u8>(staged_masks)
 }
 
 /// Heap bytes by structure. [`Self::accounted`] is their sum.
@@ -409,6 +409,11 @@ impl Graph {
             ready: self.ready_sets().map(BTreeSet::len).sum::<usize>()
                 + self.deferred.len()
                 + self.deferred_macos.len(),
+            staged_masks: self
+                .staged_slices
+                .values()
+                .map(|staged| staged.masks.len())
+                .sum(),
         }
     }
 
