@@ -2517,6 +2517,7 @@ pub const DRIVES: &[Drive] = &[
                         return Err(format!("alarm reads {armed:?} after arm at {future_ms}"));
                     }
                     queue::arm_alarm(alarm, plan).await.map_err(text)?;
+                    ctx.graph.clear_alarm_cache();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if !matches!(plan, queue::AlarmPlan::At(_)) {
@@ -4274,7 +4275,7 @@ pub const DRIVES: &[Drive] = &[
         // into a fresh graph — the only operation that reads the
         // graph's bulk. Bounded by the snapshot chunks plus the
         // `SNAPSHOT_EVENT_THRESHOLD`-bounded tail. Rows are billed,
-        // statements are not: the chunks are 64 KiB rows read 16 to a
+        // statements are not: the chunks are 512 KiB rows read one per
         // statement, the tail pages 16 rows to a statement — the
         // derivation is the drive's budget row in `DO_BUDGETS`. The
         // published masks are table rows, not chunks (stow#1379): the
@@ -4310,8 +4311,9 @@ pub const DRIVES: &[Drive] = &[
         // `fixture::DELTA_DEPENDENTS` dependents the fixture plants on
         // its members at every size — so the snapshot's rows scale with
         // the events since the last one, never with the stored graph. A
-        // dirty span rewrites its whole range as 64 KiB rows (up to 13
-        // for the widest), upserted 16 to a statement; the derivation
+        // dirty span rewrites its whole range as 512 KiB rows (at most 2
+        // for the widest), upserted one per statement, and skips stale-tail
+        // deletes whenever the span did not shrink; the derivation
         // is the drive's budget row in `DO_BUDGETS`. The turn also
         // writes the published overlay (the batch's slice report) to the
         // `published` table and clears it (stow#1379).

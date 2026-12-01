@@ -10,16 +10,19 @@
 //! `published` table holds them and the snapshot's storage turn
 //! upserts the changes since the last one (`store.rs`); only their count
 //! rides the head. A row closes at
-//! `CHUNK_TEXT_BYTES` (64 KiB) of text, so a range whose items spill
+//! `CHUNK_TEXT_BYTES` (512 KiB) of text, so a range whose items spill
 //! past one row — a skewed bucket, a long run of nodes — splits into
 //! sub-rows; `sub` bounds a range to `SNAPSHOT_SPAN_ROWS` of them.
 //!
 //! Dirty tracking lives in memory (`Graph::dirty` plus the interner's
 //! `intern_committed` watermark), never persisted: a wake starts clean
-//! and the replayed log tail marks its own changes. A compaction
-//! renumbers every index, so it marks `all` and the next snapshot
-//! takes the full path — delete every row, then write every range —
-//! which is also how a shrunk extent's stale rows go.
+//! and the replayed log tail marks its own changes. Freed (`Status::Free`)
+//! nodes stay in place across incremental snapshots until
+//! [`Graph::maybe_compact`] crosses its compaction threshold; a
+//! compaction renumbers every index, so it marks `all` and the next
+//! snapshot takes the full path — writing every range into the alternate
+//! epoch and clearing the old one — which is also how a shrunk extent's
+//! stale rows go.
 //!
 //! The node, edge and staged-mask rows are fixed-size records written
 //! little-endian, back to back, as base64 (`TEXT` payloads); a node's
@@ -49,25 +52,24 @@ use crate::errors::QueueError;
 
 /// The payload text one row carries, about: a range's row closes once
 /// its encoded items reach this size, so a row is this plus at most
-/// one item. 64 KiB keeps every row — and the JavaScript string it
-/// crosses the heap as — small enough that a statement of
-/// [`STATEMENT_ROWS`] rows carries about 1 MiB (stow#1380).
-const CHUNK_TEXT_BYTES: usize = 1 << 16;
+/// one item. 512 KiB keeps each row — and the JavaScript string it
+/// crosses the heap as — well under SQLite's row bound while cutting
+/// `snapshot_chunks` row counts by 8× relative to 64 KiB rows.
+const CHUNK_TEXT_BYTES: usize = 1 << 19;
 
 /// The binary bytes that encode to [`CHUNK_TEXT_BYTES`] of base64.
 const CHUNK_BINARY_BYTES: usize = CHUNK_TEXT_BYTES / 4 * 3;
 
 /// Rows per 1 MiB statement: how many [`CHUNK_TEXT_BYTES`] rows a wake
 /// read or a snapshot upsert carries so that one statement holds about
-/// 1 MiB of payload (16 rows of 64 KiB).
+/// 1 MiB of payload (2 rows of 512 KiB).
 pub const STATEMENT_ROWS: usize = (1 << 20) / CHUNK_TEXT_BYTES;
 
 /// Rows one range may emit — the sub-key bound of a chunk key. A range
 /// needing more fails the snapshot as an invariant rather than
 /// silently colliding with the next range's keys.
 ///
-/// A span keeps its byte capacity across row sizes: 1024 rows of
-/// [`CHUNK_TEXT_BYTES`] is 64 MiB, the 64 rows of 1 MiB it replaces. A
+/// 1024 rows of [`CHUNK_TEXT_BYTES`] is 512 MiB per span. A
 /// key is `kind << 48 | range * SNAPSHOT_SPAN_ROWS + sub`; the widest
 /// range ordinal is `u32::MAX`, so the product stays under
 /// `2^32 * 2^10 = 2^42`, below the kind bits at 2^48 and inside `i64`,
@@ -125,7 +127,7 @@ const BATCHES_BUCKETS: u32 = 64;
 /// lives only until its last part arrives or a newer one supersedes it.
 /// Its metadata rides `SnapshotHead`, and its folded `(slice, key, mask)`
 /// entries stream as 19-byte raw records (`Encoding::Raw`) without cloning
-/// the map — ~2,580 entries per 64 KiB row, up to ~2.6M entries per bucket.
+/// the map — ~20,695 entries per 512 KiB row, up to ~21M entries per bucket.
 const STAGED_BUCKETS: u32 = 16;
 
 /// How a row's payload is encoded.
@@ -142,7 +144,7 @@ enum Encoding {
 /// A chunk kind — the high bits of every row's key, in load order:
 /// `meta` first (the loader allocates against it), then the arenas,
 /// then the keyed tables. `feed` rides on `meta`'s sessions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum ChunkKind {
     Meta,
     Intern,
@@ -205,7 +207,7 @@ impl ChunkKind {
 }
 
 /// One dirty range of one kind — the snapshot's unit of rewrite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChunkSpan {
     kind: ChunkKind,
     /// The range ordinal: `first item index / range width` for the
@@ -216,6 +218,17 @@ pub struct ChunkSpan {
 impl ChunkSpan {
     const fn new(kind: ChunkKind, range: u32) -> Self {
         Self { kind, range }
+    }
+
+    /// Split an epoch-stripped snapshot row key into its owning span
+    /// and sub-row index.
+    fn of_key(key: i64) -> Result<(Self, i64), QueueError> {
+        let kind = ChunkKind::of_key(key)?;
+        let within_kind = key & ((1i64 << 48) - 1);
+        let range = u32::try_from(within_kind / SNAPSHOT_SPAN_ROWS)
+            .map_err(|_| QueueError::Invariant(format!("snapshot chunk key {key} out of range")))?;
+        let sub = within_kind % SNAPSHOT_SPAN_ROWS;
+        Ok((Self { kind, range }, sub))
     }
 
     /// The first row key this span may write.
@@ -230,14 +243,20 @@ impl ChunkSpan {
 }
 
 /// What the next snapshot rewrites. `all` after a compaction
-/// renumbered the arena — the full path drops every row first, which
-/// also retires the stale rows of a shrunk extent.
+/// renumbered the arena — the full path writes every range into the
+/// alternate epoch and clears the old one, which also retires the stale
+/// rows of a shrunk extent.
 #[derive(Debug)]
 pub struct SnapshotPlan {
     /// Whether every chunk rewrites.
     pub all: bool,
     /// The spans to rewrite, in key order; the meta row leads.
     pub spans: Vec<ChunkSpan>,
+    /// Prior persisted sub-row count parallel to `spans`, when known.
+    /// `Some(counts)` lets incremental writes skip the stale-tail
+    /// `DELETE` whenever a span emits at least as many rows as before;
+    /// `None` always clears each span's tail.
+    pub prev_rows: Option<Vec<i64>>,
 }
 
 /// The chunks a mutation dirtied — in memory only, cleared by the
@@ -768,16 +787,8 @@ impl Graph {
     /// The ranges the next snapshot rewrites — always the meta row,
     /// every dirty range, and the intern ranges the append-only
     /// interner grew past its persisted watermark.
-    ///
-    /// # Errors
-    /// `QueueError::Invariant` when freed nodes are still in the arena
-    /// (the caller compacts first).
-    pub fn snapshot_plan(&self) -> Result<SnapshotPlan, QueueError> {
-        if self.counts[Status::Free.index()] != 0 {
-            return Err(QueueError::Invariant(
-                "snapshot written over freed nodes: compact first".into(),
-            ));
-        }
+    #[must_use]
+    pub fn snapshot_plan(&self) -> SnapshotPlan {
         let all = self.dirty.all;
         let ranges = |len: usize, width: u32| {
             u32::try_from(len.div_ceil(width as usize)).unwrap_or(u32::MAX)
@@ -840,7 +851,17 @@ impl Graph {
             STAGED_BUCKETS,
             &self.dirty.staged,
         );
-        Ok(SnapshotPlan { all, spans })
+        let prev_rows = (!all).then(|| {
+            spans
+                .iter()
+                .map(|span| self.snapshot_span_rows.get(span).copied().unwrap_or(0))
+                .collect()
+        });
+        SnapshotPlan {
+            all,
+            spans,
+            prev_rows,
+        }
     }
 
     /// The row producer of one dirty span: the keyed kinds materialize
@@ -902,8 +923,25 @@ impl Graph {
 
     /// The store holds every dirty range and, in its `published` table,
     /// every published change: clear the marks, lift the intern
-    /// watermark to the interner's end and drop the changes.
-    pub(crate) fn snapshot_written(&mut self) {
+    /// watermark to the interner's end, update the persisted sub-row
+    /// counts, and drop the changes.
+    pub(crate) fn snapshot_written(&mut self, written: &[(ChunkSpan, i64)], all: bool) {
+        self.clear_dirty_after_load();
+        if all {
+            self.snapshot_span_rows.clear();
+        }
+        for &(span, rows) in written {
+            if rows > 0 {
+                self.snapshot_span_rows.insert(span, rows);
+            } else {
+                self.snapshot_span_rows.remove(&span);
+            }
+        }
+    }
+
+    /// Clear dirty tracking after loading or committing a snapshot,
+    /// keeping `snapshot_span_rows` intact.
+    fn clear_dirty_after_load(&mut self) {
         self.dirty = Dirty::default();
         self.intern_committed = self.intern.len();
         self.published_flushed();
@@ -1059,13 +1097,16 @@ impl SnapshotLoader {
     /// `QueueError::Invariant` on an unknown kind, a row before the
     /// meta row, or a corrupt payload.
     pub fn apply(&mut self, chunk: i64, payload: &str) -> Result<(), QueueError> {
-        let kind = ChunkKind::of_key(chunk)?;
+        let (span, sub) = ChunkSpan::of_key(chunk)?;
+        let kind = span.kind;
         if kind != ChunkKind::Meta && self.lens.is_none() {
             return Err(QueueError::Invariant(format!(
                 "snapshot {} row before the meta row",
                 kind.tag()
             )));
         }
+        let rows = self.graph.snapshot_span_rows.entry(span).or_insert(0);
+        *rows = (*rows).max(sub + 1);
         let graph = &mut self.graph;
         match kind {
             ChunkKind::Meta => Self::apply_head(graph, &mut self.lens, payload, self.budget),
@@ -1330,7 +1371,7 @@ impl SnapshotLoader {
         }
         graph.intern.index();
         graph.rebuild_after_load()?;
-        graph.snapshot_written();
+        graph.clear_dirty_after_load();
         Ok(graph)
     }
 }
@@ -1359,6 +1400,7 @@ mod store_tests {
         let plan = SnapshotPlan {
             all: false,
             spans: spans[..64].to_vec(),
+            prev_rows: None,
         };
         let mut current = None;
         let mut emitted = 0;

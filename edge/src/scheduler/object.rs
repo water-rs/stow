@@ -492,7 +492,7 @@ async fn reset_scheduler(
     .await
     .map_err(to_error)?;
     graph.clear();
-    queue::arm_alarm(&alarm, queue::AlarmPlan::Delete)
+    arm_alarm_cached(&alarm, &graph, queue::AlarmPlan::Delete)
         .await
         .map_err(to_error)?;
     tracing::warn!(dropped = report.dropped, "scheduler store reset");
@@ -645,11 +645,13 @@ async fn scheduler_demand(
     // an exact replay included: a replay repairs a schedule a
     // previously lost response never armed, and an under-floor queue
     // arms nothing (stow#525).
-    queue::arm_alarm(&alarm, plan).await.map_err(|error| {
-        let error = to_error(error);
-        tracing::error!(%error, "scheduler demand schedule_alarm failed");
-        error
-    })?;
+    arm_alarm_cached(&alarm, graph.cell(), plan)
+        .await
+        .map_err(|error| {
+            let error = to_error(error);
+            tracing::error!(%error, "scheduler demand schedule_alarm failed");
+            error
+        })?;
     Ok(Json(report))
 }
 
@@ -743,11 +745,13 @@ async fn demand_feed_deliver(
         routes::feed_deliver(graph, &db, &request.hour, &settings, &actor.0, now_ms)
             .await
             .map_err(demand_feed_error)?;
-    queue::arm_alarm(&alarm, plan).await.map_err(|error| {
-        let error = to_error(error);
-        tracing::error!(%error, "demand feed deliver schedule_alarm failed");
-        error
-    })?;
+    arm_alarm_cached(&alarm, graph.cell(), plan)
+        .await
+        .map_err(|error| {
+            let error = to_error(error);
+            tracing::error!(%error, "demand feed deliver schedule_alarm failed");
+            error
+        })?;
     Ok(Json(report))
 }
 
@@ -1115,11 +1119,13 @@ async fn apply_enterprise_job_update(
     }
     let settings = scheduler_settings(&env, graph)?;
     let plan = routes::wake_plan(graph, &settings, now);
-    queue::arm_alarm(&alarm, plan).await.map_err(|error| {
-        skyzen::Error::msg(format!(
-            "arm scheduler alarm after enterprise yield: {error}"
-        ))
-    })?;
+    arm_alarm_cached(&alarm, graph.cell(), plan)
+        .await
+        .map_err(|error| {
+            skyzen::Error::msg(format!(
+                "arm scheduler alarm after enterprise yield: {error}"
+            ))
+        })?;
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -2242,6 +2248,9 @@ async fn run_alarm(
     residency: Residency,
 ) -> Result<&'static str> {
     let _invocation = budget_probe_enabled(&env).then(|| graph.probe_invocation());
+    // The platform just consumed the scheduled alarm to enter this
+    // handler, so the isolate no longer has an armed alarm.
+    graph.clear_alarm_cache();
     let budgets = cost_budget_config(&env)?;
     let (metered, meter) = Meter::wrap(db.clone(), &graph);
     let meter = if budget_probe_enabled(&env) {
@@ -2558,6 +2567,24 @@ pub(super) fn now_ms() -> i64 {
     }
 }
 
+/// Perform `plan` on the Durable Object alarm, skipping the platform
+/// call when this isolate already committed the exact same plan.
+async fn arm_alarm_cached(
+    alarm: &Alarm,
+    cell: &graph::GraphCell,
+    plan: queue::AlarmPlan,
+) -> std::result::Result<(), QueueError> {
+    if cell.cached_alarm() == Some(plan) {
+        return Ok(());
+    }
+    // Clear before awaiting so a failed or interrupted platform write
+    // never leaves a stale match cached.
+    cell.clear_alarm_cache();
+    queue::arm_alarm(alarm, plan).await?;
+    cell.set_cached_alarm(plan);
+    Ok(())
+}
+
 async fn schedule_alarm(
     env: &WasmEnv,
     db: &DurableDb,
@@ -2567,11 +2594,13 @@ async fn schedule_alarm(
     let graph = ensure_graph(env, db, graph).await?;
     let (now_ms, settings) = alarm_inputs(env, graph)?;
     let plan = routes::wake_plan(graph, &settings, now_ms);
-    queue::arm_alarm(alarm, plan).await.map_err(|error| {
-        let error = to_error(error);
-        tracing::error!(%error, "failed to perform scheduler alarm plan");
-        error
-    })?;
+    arm_alarm_cached(alarm, graph.cell(), plan)
+        .await
+        .map_err(|error| {
+            let error = to_error(error);
+            tracing::error!(%error, "failed to perform scheduler alarm plan");
+            error
+        })?;
     // The flat log is bounded by snapshots: once the appended tail
     // crosses the threshold, this turn writes the chunked snapshot —
     // covered prefix dropped — before the next wake plans against the

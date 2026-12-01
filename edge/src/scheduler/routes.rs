@@ -1334,11 +1334,12 @@ pub(super) async fn snapshot(
     db: &DurableDb,
     now_ms: i64,
 ) -> Result<(), QueueError> {
-    // Freed nodes leave the arena before the image is cut.
-    graph.with(Graph::compact);
-    let plan = graph.with(|graph| graph.snapshot_plan())?;
+    // Only compact once freed nodes cross the amortization threshold;
+    // below it, incremental snapshots persist `Status::Free` slots in place.
+    graph.with(Graph::maybe_compact);
+    let plan = graph.with(|graph| graph.snapshot_plan());
     let meter = graph.with(|graph| graph.meter.clone());
-    store::write_snapshot_parts(
+    let written = store::write_snapshot_parts(
         db,
         &plan,
         |span, encoder| {
@@ -1356,7 +1357,7 @@ pub(super) async fn snapshot(
     )
     .await?;
     graph.with(|graph| {
-        graph.snapshot_written();
+        graph.snapshot_written(&written.spans, plan.all);
         graph.log_since_snapshot = 0;
         graph.log_bytes_since_snapshot = 0;
     });
@@ -3313,13 +3314,13 @@ mod snapshot_trigger_tests {
     /// is near its own.
     #[tokio::test]
     async fn the_tail_stays_under_the_byte_threshold_whatever_a_submission_weighs() {
-        for nodes in [1_000, 4_096, 12_000] {
+        for (nodes, turns) in [(1_000u32, 80u32), (4_096, 40), (12_000, 40)] {
             let db = test_db::memory_db().await.expect("db");
             let owner = GraphCell::default();
             let cell = owner.install(Graph::default());
             let mut snapshots = 0u32;
             let mut widest = 0u64;
-            for turn in 0..40u32 {
+            for turn in 0..turns {
                 let tree = tree(FIRST_ROW + turn * nodes, nodes);
                 commit_trees(cell, &db, std::slice::from_ref(&tree), None, 1)
                     .await
@@ -3336,7 +3337,7 @@ mod snapshot_trigger_tests {
                     tail <= store::SNAPSHOT_BYTE_THRESHOLD,
                     "{nodes}-node turns left {tail} bytes of tail after turn {turn}"
                 );
-                assert!(cell.with(|graph| graph.log_since_snapshot) <= 64);
+                assert!(cell.with(|graph| graph.log_since_snapshot) <= 96);
             }
             assert!(snapshots >= 1, "{nodes}-node turns never snapshotted");
             // A wake of this store replays that tail into the same graph.

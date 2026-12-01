@@ -723,6 +723,11 @@ pub struct Graph {
     /// Interned strings the persisted chunks already cover — the
     /// interner's only dirty mark, since it is append-only.
     intern_committed: usize,
+    /// Persisted `snapshot_chunks` sub-row count per span as of the
+    /// last wake or committed snapshot: in memory only — an incremental
+    /// snapshot skips the stale-tail `DELETE` for any span whose write
+    /// emits at least as many rows as the store already holds.
+    snapshot_span_rows: HashMap<ChunkSpan, i64>,
     /// Unit tests that drive a graph without a store read digests from
     /// here, filled by every merge; production reads the rows.
     #[cfg(test)]
@@ -1575,7 +1580,7 @@ impl Graph {
 
     /// Squeeze the freed records out once they are an eighth of the
     /// arena.
-    fn maybe_compact(&mut self) {
+    pub(crate) fn maybe_compact(&mut self) {
         let dead = self.counts[Status::Free.index()] as usize;
         if dead >= COMPACT_FLOOR && dead * 8 >= self.nodes.len() {
             self.compact();
@@ -1667,7 +1672,10 @@ impl Graph {
     }
 
     /// Rebuild the id and identity tables and the reverse edges over
-    /// the current arena.
+    /// the current arena. `ids` and `idents` index every slot `0..n`
+    /// (including freed ones, which lookups skip) so `IxTable`'s
+    /// dense `0..used` growth invariant holds; reverse edges index
+    /// only live nodes.
     fn rebuild_indexes_over_nodes(&mut self) {
         self.by_status = Default::default();
         for ix in 0..u32::try_from(self.nodes.len()).expect("node indexes fit u32") {
@@ -1704,13 +1712,17 @@ impl Graph {
         }
         self.edges.rebuild_reverse(
             nodes.len(),
-            nodes.iter().enumerate().map(|(at, node)| {
-                (
-                    u32::try_from(at).expect("node indexes fit u32"),
-                    node.edges_start as usize,
-                    usize::from(node.edges_len),
-                )
-            }),
+            nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.status != Status::Free)
+                .map(|(at, node)| {
+                    (
+                        u32::try_from(at).expect("node indexes fit u32"),
+                        node.edges_start as usize,
+                        usize::from(node.edges_len),
+                    )
+                }),
         );
     }
 }
@@ -1842,13 +1854,22 @@ impl Graph {
                 if self.node(ix).status.has_state() {
                     // A node reached from several entry points takes
                     // the highest priority; its first-requested instant
-                    // never moves (stow#879).
-                    self.remove_ready(ix);
-                    let priority = self.priorities.intern(self.operand_of(ix).max(priority));
-                    let state = self.state_mut(ix);
-                    state.downloads = state.downloads.max(sub.downloads);
-                    state.priority = priority;
-                    self.refresh_ready(ix);
+                    // never moves (stow#879). Only touch the node (and
+                    // re-key the ready set when priority changes) if
+                    // either field actually increases.
+                    let cur_downloads = self.state(ix).downloads;
+                    let cur_priority = self.operand_of(ix);
+                    let next_priority = cur_priority.max(priority);
+                    if next_priority != cur_priority {
+                        self.remove_ready(ix);
+                        let priority_id = self.priorities.intern(next_priority);
+                        let state = self.state_mut(ix);
+                        state.downloads = cur_downloads.max(sub.downloads);
+                        state.priority = priority_id;
+                        self.refresh_ready(ix);
+                    } else if sub.downloads > cur_downloads {
+                        self.state_mut(ix).downloads = sub.downloads;
+                    }
                 }
                 node_ixs.push(ix);
                 is_fresh.push(false);
@@ -4030,17 +4051,35 @@ impl Graph {
         })
     }
 
+    /// Coalescing horizon when the dispatch-rate window is saturated:
+    /// claims expiring within this span of the earliest expiring claim
+    /// wake together in one alarm pass instead of waking once per token.
+    const RATE_COALESCE_WINDOW_MS: i64 = 2_000;
+
     /// The instant the rate bound next allows a claim, when it stops
     /// one at `now` and a window expiry will free one: the instant the
-    /// claim that leaves the window to open a place does. `None` when
-    /// the bound allows a claim now, or is `0` — nothing expires into
-    /// a place.
-    fn rate_release(&self, now: i64) -> Option<i64> {
+    /// claim that leaves the window to open a place does, coalesced
+    /// with any further claims expiring within
+    /// [`Self::RATE_COALESCE_WINDOW_MS`] up to `batch_cap` tokens.
+    /// `None` when the bound allows a claim now, or is `0` — nothing
+    /// expires into a place.
+    fn rate_release(&self, now: i64, batch_cap: u32) -> Option<i64> {
         let limit = self.rate_limit().filter(|&limit| limit > 0)?;
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut live = self.live_claims(now);
         let over = live.len().checked_sub(limit)?;
-        live.nth(over).map(|at| at + DISPATCH_RATE_WINDOW_MS)
+        let first_at = live.nth(over)?;
+        let horizon = first_at.saturating_add(Self::RATE_COALESCE_WINDOW_MS);
+        let extra = usize::try_from(batch_cap.saturating_sub(1)).unwrap_or(usize::MAX);
+        let mut wake_at = first_at;
+        for at in live.take(extra) {
+            if at <= horizon {
+                wake_at = at;
+            } else {
+                break;
+            }
+        }
+        Some(wake_at + DISPATCH_RATE_WINDOW_MS)
     }
 
     /// Dispatch slots free under `settings`: the cap minus in-flight,
@@ -4334,7 +4373,8 @@ impl Graph {
         // place — a wake planned there, or the queue stalls with no
         // claim to arm one (stow#1564).
         let rate_free = self.rate_free(now);
-        let rate_wake = self.rate_release(now);
+        let batch_cap = free.min(self.ready_count()).max(1);
+        let rate_wake = self.rate_release(now, batch_cap);
         let mut wake: Option<i64> = None;
         let record_wake = |wake: &mut Option<i64>, at: i64| {
             if wake.is_none_or(|w| at < w) {
@@ -5529,8 +5569,26 @@ impl Graph {
             }
         }
         self.free_states = VacantSlots::from_held(held);
+        self.free_edges = 0;
         for ix in 0..self.nodes.len() {
             let ix = u32::try_from(ix).expect("node indexes fit u32");
+            let status = self.node(ix).status;
+            let target = usize::from(self.node(ix).target);
+            if status == Status::Free {
+                let edges_len = usize::from(self.node(ix).edges_len);
+                self.free_edges += edges_len;
+                for edge in self.edge_range(ix) {
+                    let dep = self.edges.dep(edge) as usize;
+                    if dep >= self.nodes.len() {
+                        return Err(QueueError::Invariant(format!(
+                            "snapshot edge names node {dep} past the arena"
+                        )));
+                    }
+                }
+                self.counts[status.index()] += 1;
+                self.targets[target].counts[status.index()] += 1;
+                continue;
+            }
             let range = self.edge_range(ix);
             let mut unmet = 0u16;
             for edge in range {
@@ -5538,6 +5596,11 @@ impl Graph {
                 let held = self.nodes.get_mut(dep).ok_or_else(|| {
                     QueueError::Invariant(format!("snapshot edge names node {dep} past the arena"))
                 })?;
+                if held.status == Status::Free {
+                    return Err(QueueError::Invariant(format!(
+                        "snapshot live node {ix} depends on freed node {dep}"
+                    )));
+                }
                 held.refs += 1;
                 if !self.edges.met(edge) {
                     unmet += 1;
@@ -5545,8 +5608,6 @@ impl Graph {
             }
             let node = self.node_mut(ix);
             node.unmet = unmet;
-            let status = node.status;
-            let target = usize::from(node.target);
             self.counts[status.index()] += 1;
             self.targets[target].counts[status.index()] += 1;
             if status.in_flight() {
@@ -5605,6 +5666,12 @@ pub struct GraphCell {
     /// The residency hold while the graph has work (stow#1574) —
     /// see [`GraphCell::settle_residency`].
     resident: std::sync::Arc<std::sync::Mutex<Option<skyzen::durable::KeepResident>>>,
+    /// The last alarm plan committed to the Durable Object platform
+    /// (`None` on cold start, after reset, when `alarm()` fires, or
+    /// after a failed platform call), so repeated requests with an
+    /// identical plan skip redundant `set_alarm` / `delete_alarm` calls.
+    #[cfg(target_arch = "wasm32")]
+    last_alarm: std::sync::Arc<std::sync::Mutex<Option<super::queue::AlarmPlan>>>,
 }
 
 impl std::fmt::Debug for GraphCell {
@@ -5769,9 +5836,29 @@ impl GraphCell {
         #[cfg(target_arch = "wasm32")]
         self.exceeded_alerted
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(target_arch = "wasm32")]
+        self.clear_alarm_cache();
         *self.graph.lock().expect("graph cell poisoned") = Graph::default();
         self.loaded
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+    /// The last alarm plan committed to the platform by this isolate,
+    /// or `None` when unknown.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn cached_alarm(&self) -> Option<super::queue::AlarmPlan> {
+        *self.last_alarm.lock().expect("last alarm poisoned")
+    }
+    /// Record `plan` as the alarm plan currently committed on the
+    /// platform.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn set_cached_alarm(&self, plan: super::queue::AlarmPlan) {
+        *self.last_alarm.lock().expect("last alarm poisoned") = Some(plan);
+    }
+    /// Forget the cached alarm plan (on reset, when the alarm fires,
+    /// or before a platform alarm write).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn clear_alarm_cache(&self) {
+        *self.last_alarm.lock().expect("last alarm poisoned") = None;
     }
     /// Hold residency while `needed` and release it otherwise, so an
     /// idle scheduler still hibernates and costs nothing. Taken once
@@ -7320,21 +7407,21 @@ mod tests {
     }
 
     /// A large multi-part full report folds shapes into `(IdKey -> mask)` on
-    /// arrival, streams across multiple 64 KiB raw `ChunkKind::Staged` rows
+    /// arrival, streams across multiple 512 KiB raw `ChunkKind::Staged` rows
     /// without losing or repeating keys, and counts toward `resident_bytes`.
     #[test]
     fn staged_full_report_folds_masks_streams_multi_row_snapshot_and_counts_in_budget() {
         let mut graph = Graph::default();
-        let names: Vec<String> = (0..3_200).map(|i| format!("crate-{i:04}")).collect();
+        let names: Vec<String> = (0..22_000).map(|i| format!("crate-{i:05}")).collect();
         let part0_rows: Vec<PublishedSliceRow> = names
             .iter()
             .map(|name| published_row(name, UnitKind::Linked))
             .collect();
-        let part1_rows: Vec<PublishedSliceRow> = names[..1_600]
+        let part1_rows: Vec<PublishedSliceRow> = names[..11_000]
             .iter()
             .map(|name| published_row(name, UnitKind::Unlinked))
             .collect();
-        let part2_rows: Vec<PublishedSliceRow> = names[1_600..]
+        let part2_rows: Vec<PublishedSliceRow> = names[11_000..]
             .iter()
             .map(|name| published_row(name, UnitKind::Unlinked))
             .collect();
@@ -7380,15 +7467,15 @@ mod tests {
             ),
             "ensure_within must enforce staged_masks budget"
         );
-        // 3,200 folded 17-byte entries stay far under raw PublishedSliceRow storage.
+        // 22,000 folded 17-byte entries stay far under raw PublishedSliceRow storage.
         let staged_mem = graph.occupancy().staged_slices;
         assert!(
-            staged_mem < 256 * 1024,
-            "3,200 staged keys should stay compact, got {staged_mem} B"
+            staged_mem < 2 * 1024 * 1024,
+            "22,000 staged keys should stay compact, got {staged_mem} B"
         );
 
-        // Verify the raw staged chunk spans >1 64 KiB row and round-trips cleanly.
-        let plan = graph.snapshot_plan().expect("plan");
+        // Verify the raw staged chunk spans >1 512 KiB row and round-trips cleanly.
+        let plan = graph.snapshot_plan();
         let staged_rows: usize = plan
             .spans
             .iter()
@@ -7404,7 +7491,7 @@ mod tests {
             .sum();
         assert!(
             staged_rows >= 2,
-            "3,200 × 19 B records must span at least 2 raw rows, got {staged_rows}"
+            "22,000 × 19 B records must span at least 2 raw rows, got {staged_rows}"
         );
 
         let mut restored = round_trip(&graph);
@@ -7624,7 +7711,7 @@ mod tests {
     /// What a wake decodes when the store holds exactly this graph's
     /// plan — every row of every dirty span, in key order.
     fn round_trip(graph: &Graph) -> Graph {
-        let plan = graph.snapshot_plan().expect("plan");
+        let plan = graph.snapshot_plan();
         let mut loader = SnapshotLoader::new(u64::MAX);
         for span in plan.spans {
             let mut encoder = graph.snapshot_encoder(span);
@@ -10080,14 +10167,170 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_refuses_a_graph_with_freed_nodes() {
+    fn snapshot_preserves_freed_nodes_incrementally_across_round_trip() {
         let mut graph = Graph::default();
-        graph.merge(&solo(), 0).expect("merge");
+        // `b` depends on `a`; `solo` is independent. Publishing `solo`
+        // frees it in place without crossing `COMPACT_FLOOR`.
+        graph.merge(&chain(), 0).expect("merge chain");
+        graph.merge(&solo(), 0).expect("merge solo");
+        let initial_plan = graph.snapshot_plan();
+        let initial_written: Vec<_> = initial_plan.spans.iter().map(|&span| (span, 1)).collect();
+        graph.snapshot_written(&initial_written, initial_plan.all);
+
         publish(&mut graph, "solo");
         assert_eq!(graph.counts[Status::Free.index()], 1);
-        assert!(graph.snapshot_plan().is_err());
-        graph.compact();
-        assert!(graph.snapshot_plan().is_ok());
+        let plan = graph.snapshot_plan();
+        assert!(
+            !plan.all,
+            "freed nodes under threshold keep incremental plan"
+        );
+
+        // Full round-trip over all spans preserves `Status::Free`, `free_edges`,
+        // live `refs`, `ids`, `idents`, and `status()`.
+        graph.dirty.all = true;
+        let mut restored = round_trip(&graph);
+        assert_eq!(restored.counts, graph.counts);
+        assert_eq!(restored.free_edges, graph.free_edges);
+        assert_eq!(restored.status(), graph.status());
+        assert_eq!(restored.sizes(), graph.sizes());
+        assert!(restored.node_ix(&id("solo")).is_none());
+        assert!(restored.node_ix(&id("a")).is_some());
+        assert!(restored.node_ix(&id("b")).is_some());
+        // Publishing `c` then `b` keeps them alive because `a -> b -> c`;
+        // publishing `a` then cascades free across all three, proving
+        // `refs` was preserved and not inflated by the freed `solo` node.
+        publish(&mut restored, "c");
+        assert_eq!(restored.counts[Status::Free.index()], 1);
+        publish(&mut restored, "b");
+        assert_eq!(restored.counts[Status::Free.index()], 1);
+        publish(&mut restored, "a");
+        assert_eq!(restored.counts[Status::Free.index()], 4);
+        restored.compact();
+        assert_eq!(restored.counts[Status::Free.index()], 0);
+        assert_eq!(restored.free_edges, 0);
+        assert_eq!(restored.nodes.len(), 0);
+    }
+
+    #[test]
+    fn remerging_existing_node_without_increase_does_not_dirty_nodes_or_ready_set() {
+        let mut graph = Graph::default();
+        let mut base = sub("hot");
+        base.downloads = 500;
+        let tree_miss = forest(SubmissionSource::CacheMiss, vec![base.clone()]);
+        graph.merge(&tree_miss, 1_000).expect("initial merge");
+        let plan = graph.snapshot_plan();
+        let written: Vec<_> = plan.spans.iter().map(|&span| (span, 1)).collect();
+        graph.snapshot_written(&written, plan.all);
+        assert!(graph.dirty.nodes.is_empty());
+
+        // Equal downloads & equal priority: must not dirty `dirty.nodes` or mutate ready.
+        let ready_before = graph.ready.clone();
+        graph
+            .merge(
+                &forest(SubmissionSource::CacheMiss, vec![base.clone()]),
+                2_000,
+            )
+            .expect("equal remerge");
+        assert!(
+            graph.dirty.nodes.is_empty(),
+            "equal remerge must not dirty node spans"
+        );
+        assert_eq!(graph.ready, ready_before);
+
+        // Lower downloads & lower priority (Preheat < CacheMiss): still clean.
+        let mut lower = base.clone();
+        lower.downloads = 100;
+        graph
+            .merge(&forest(SubmissionSource::Preheat, vec![lower]), 3_000)
+            .expect("lower remerge");
+        assert!(
+            graph.dirty.nodes.is_empty(),
+            "lower remerge must not dirty node spans"
+        );
+        assert_eq!(graph.ready, ready_before);
+
+        // Higher downloads with equal priority: dirties node span, leaves ready intact.
+        let mut more_downloads = base.clone();
+        more_downloads.downloads = 900;
+        graph
+            .merge(
+                &forest(SubmissionSource::CacheMiss, vec![more_downloads]),
+                4_000,
+            )
+            .expect("downloads bump");
+        assert!(
+            !graph.dirty.nodes.is_empty(),
+            "higher downloads must dirty node span"
+        );
+        assert_eq!(graph.ready, ready_before);
+        let ix = graph.node_ix(&id("hot")).expect("node");
+        assert_eq!(graph.state(ix).downloads, 900);
+
+        // Higher priority (HumanRequest > CacheMiss): dirties node span and re-keys ready.
+        graph.dirty.nodes.clear();
+        graph
+            .merge(&forest(SubmissionSource::HumanRequest, vec![base]), 5_000)
+            .expect("priority bump");
+        assert!(
+            !graph.dirty.nodes.is_empty(),
+            "higher priority must dirty node span"
+        );
+        assert_ne!(graph.ready, ready_before);
+    }
+
+    #[test]
+    fn rate_release_coalesces_saturated_bursts_without_stalling_sparse_or_single_slot() {
+        let (mut graph, settings, t0) = rate_fixture(30);
+        // 10 runs/min, staggered every 400 ms across 4 seconds:
+        // t0, t0+400, ..., t0+3600.
+        graph.apply(&rate_event(Some(10)), t0);
+        for k in 0..10i64 {
+            let claimed = graph
+                .claim_nodes(&settings, t0 + k * 400, 1)
+                .expect("claim")
+                .claims
+                .len();
+            assert_eq!(claimed, 1);
+        }
+        let now = t0 + 4_000;
+        assert_eq!(
+            graph
+                .claim_nodes(&settings, now, u32::MAX)
+                .expect("claim")
+                .claims
+                .len(),
+            0
+        );
+        // Claims at t0..=t0+2000 (6 tokens) all fall within RATE_COALESCE_WINDOW_MS (2s)
+        // of the oldest claim t0, so wake coalesces to t0 + 2_000 + 60_000 instead of
+        // waking 6 separate times 400 ms apart.
+        let expected_wake = t0 + 2_000 + DISPATCH_RATE_WINDOW_MS;
+        assert_eq!(
+            graph.wake_plan(now, &settings),
+            queue::AlarmPlan::At(expected_wake)
+        );
+        // When only 2 runner slots remain free (10 in flight, cap = 12),
+        // wake caps coalescing at 2 tokens (t0 and t0+400).
+        let tight = claim_settings(12, 12);
+        assert_eq!(
+            graph.wake_plan(now, &tight),
+            queue::AlarmPlan::At(t0 + 400 + DISPATCH_RATE_WINDOW_MS)
+        );
+        // At the coalesced instant all 6 tokens claim in one pass.
+        assert_eq!(
+            graph
+                .claim_nodes(&settings, expected_wake, u32::MAX)
+                .expect("coalesced claim")
+                .claims
+                .len(),
+            6
+        );
+        // Remaining 4 old claims are at t0+2400..=t0+3600 (within 1.2s of each other):
+        // coalescing stops at t0+3600 without delaying past when those claims clear.
+        assert_eq!(
+            graph.wake_plan(expected_wake, &settings),
+            queue::AlarmPlan::At(t0 + 3_600 + DISPATCH_RATE_WINDOW_MS)
+        );
     }
 
     #[test]
