@@ -825,10 +825,17 @@ fn occupied_slots(ctx: &DriveContext) -> (u32, u32) {
 }
 
 /// One dispatch pass exactly as `run_alarm` runs it, minus the metering
-/// tail. On workerd the real `dispatch_pass` (stale recovery, the claim,
-/// the `MAX_OUTBOUND_INFLIGHT`-bounded dispatch fan-out to the local-CI
+/// tail and live CI status reconciliation. On workerd the real
+/// `dispatch_pass` (stale recovery, the claim, the
+/// `MAX_OUTBOUND_INFLIGHT`-bounded dispatch fan-out to the local-CI
 /// dispatcher); on host the claim, the `Claims` append and a synthetic
 /// binding per claim. Returns the claimed ids.
+///
+/// The budget fixture seeds 30 synthetic `in_flight` rows (`97501..97530`)
+/// that `local-ci` never dispatched, so claim/idle/stale-recovery drives
+/// pass `PassReconcile::Never`; missing-run reconcile is measured separately
+/// by `alarm pass (lost-delivery reconcile)` against a controlled active-run
+/// listing.
 async fn pass(
     db: &DurableDb,
     settings: &SchedulerSettings,
@@ -847,7 +854,7 @@ async fn pass(
             db,
             settings,
             u32::MAX,
-            super::object::PassReconcile::Due,
+            super::object::PassReconcile::Never,
         )
         .await
         .map_err(text)?;
@@ -2773,9 +2780,9 @@ pub const DRIVES: &[Drive] = &[
         // stale sweep, the claim, and on workerd the concurrent
         // fan-out of `workflow_dispatch` POSTs to the local-CI
         // dispatcher — the HTTP wall the launch gate's peak-wall bound
-        // exists to measure — then the wake re-plan. External-run
-        // occupancy (stow#877) reconciles at most once per ten minutes
-        // and only while the graph holds work. A pass that claims reads
+        // exists to measure — then the wake re-plan. Batch CI status
+        // reconciliation is measured separately by `alarm pass
+        // (lost-delivery reconcile)`. A pass that claims reads
         // the claimed slots' digest rows (stow#1378): one statement and
         // two rows read per claim (the list row and the table row) — at
         // most the dispatch cap — ahead of the `Claims` append; a pass
