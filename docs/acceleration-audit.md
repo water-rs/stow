@@ -101,14 +101,6 @@ artifacts: cargo and wrapper dispatch, daemon work, sandbox startup under
 `heel protect`, and link/staging work on a clean `target/`. This audit does not
 split the 31.4 s aggregate gap among those components.
 
-## Baseline
-
-The first audit of this harness measured a **1.02x median** for warm `stow` —
-statistically indistinguishable from plain cargo — and **0.91x** when the cache
-path was forced. The same warm suite now measures a **4.90x median** with
-complete warm dependency coverage; the analysis above is limited to costs that
-remain in the current measurement.
-
 ## Reproducing
 
 `docs/bench/README.md` describes the harness, `docs/bench/projects.txt` the 13
