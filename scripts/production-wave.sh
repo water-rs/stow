@@ -39,7 +39,7 @@
 #                                  (default: the `targets` input's
 #                                  default in preheat-admin.yml)
 #   STOW_PRODUCTION_WAVE_DEADLINE  seconds each lane may take before it
-#                                  is killed (default 3300)
+#                                  is killed (default 5400)
 #   STOW_RESOLVE_CARGO_HOME        the root every lane's resolve
 #                                  CARGO_HOMEs live under — lane <NN>-<name>
 #                                  resolves against <root>/<NN>-<name>, so
@@ -57,7 +57,7 @@ set -m
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREHEAT_ADMIN_WORKFLOW="$REPO_ROOT/.github/workflows/preheat-admin.yml"
-LANE_DEADLINE="${STOW_PRODUCTION_WAVE_DEADLINE:-3300}"
+LANE_DEADLINE="${STOW_PRODUCTION_WAVE_DEADLINE:-5400}"
 
 export RUSTUP_TOOLCHAIN="${STOW_E2E_TOOLCHAIN:-stable}"
 

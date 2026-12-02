@@ -2530,14 +2530,9 @@ pub(super) async fn dispatch_pass(
             }
         }
     };
-    // External occupancy (stow#877): runs this scheduler did not
-    // dispatch are tracked from `workflow_run` deliveries —
-    // `in_progress` for an unbound run adds, `completed` removes —
-    // and `status` only reconciles the set: at most once per
-    // STATUS_RECONCILE minutes and only while the graph holds work,
-    // so an idle scheduler costs zero calls. A reconcile failure is
-    // not worth burning the pass over — the delivery-tracked set is
-    // the primary source; `status` only corrects its drift.
+    // Batch CI settlement (stow#1819): while builds are in flight or human
+    // requests are active, reconcile active/completed workflow runs once per
+    // `STOW_BATCH_SETTLE_INTERVAL_SECS` (0 calls when idle).
     if matches!(reconcile, PassReconcile::Due)
         && graph.with(|graph| graph.reconcile_due(now_ms(), settings))
     {

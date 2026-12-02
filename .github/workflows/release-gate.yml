@@ -406,8 +406,9 @@ jobs:
     if: github.ref_type != 'tag'
     name: Production wave
     runs-on: ubuntu-26.04
-    # Measured 37 minutes (the projects lane dominates), plus half.
-    timeout-minutes: 55
+    # Full projects lane (224 repos × 9 targets) exceeded 55m cold in run
+    # 46976225625; 95m matches the 90m lane deadline plus setup/upload margin.
+    timeout-minutes: 95
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
