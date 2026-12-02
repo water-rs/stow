@@ -29,9 +29,10 @@ Per project, from a clean target directory (and clean `$STOW_CACHE_DIR/build-dir
 the build costs when only first-party code needs compiling.
 
 A build that fails exits early and can look fast. `report.py` therefore refuses
-to print a gain for a run that did not exit zero; every measured run below
-exited zero. Gains are computed from unrounded medians, so recomputing them
-from the displayed two-decimal times can differ in the last place.
+to print a gain for a run that did not exit zero; all 195 measured
+invocations below exited zero. Gains are computed from unrounded medians, so
+recomputing them from the displayed two-decimal times can differ in the last
+place.
 
 ## Result
 
