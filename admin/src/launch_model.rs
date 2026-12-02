@@ -317,6 +317,13 @@ const TASKS_PER_HUMAN_REQUEST: f64 = 5.0;
 /// window measurement.
 const HEALTH_PROBES_PER_DAY: f64 = 24.0 * 60.0;
 
+/// Periodic index-publish cadence floor per day (stow#1820).
+///
+/// `index-publish-cron.yml` fires on `*/10 * * * *` in `edge/Skyzen.toml`
+/// (144/day = 4,320/mo). Pricing at least this floor keeps historical low-rate
+/// snapshots from understating the monthly index-publish load.
+const INDEX_PUBLISHES_PER_DAY: f64 = 24.0 * 6.0;
+
 /// Periodic enterprise runner occupancy polls per day (stow#1819).
 ///
 /// Flat 30-minute cadence, not install-scaled: `enterprise-occupancy.yml`
@@ -607,7 +614,7 @@ pub fn derive_model(snapshot: &WindowSnapshot) -> stow_types::error::Result<Laun
             stats_view: round4(per_install_day(count(RouteKind::StatsView))),
             miss_node: round4(per_install_day(snapshot.miss_nodes)),
             admin_operations_per_day: round4(per_day(admin_operations)),
-            index_publishes_per_day: round4(per_day(index_publishes)),
+            index_publishes_per_day: round4(per_day(index_publishes).max(INDEX_PUBLISHES_PER_DAY)),
             health_probes_per_day: HEALTH_PROBES_PER_DAY,
             enterprise_occupancy_polls_per_day: ENTERPRISE_OCCUPANCY_POLLS_PER_DAY,
             scheduler_wakes_per_day: SCHEDULER_WAKES_PER_DAY,
@@ -839,5 +846,47 @@ Version 0.3  (2012-07-12)
             stable_releases: Vec::new(),
         };
         assert!(derive_model(&snapshot).is_err());
+    }
+
+    /// Periodic cadences in `launch-model.toml` must stay aligned with the
+    /// cron expressions `edge/Skyzen.toml` declares in `STOW_PERIODIC_WORKFLOWS`
+    /// so manifest cadence changes cannot silently understate monthly cost (stow#1820).
+    #[test]
+    fn periodic_cadences_match_skyzen_manifest() {
+        let manifest_text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../edge/Skyzen.toml"))
+                .expect("read edge/Skyzen.toml");
+        let manifest: toml::Value = toml::from_str(&manifest_text).expect("parse edge/Skyzen.toml");
+        let raw_schedule = manifest
+            .get("cloudflare")
+            .and_then(|cf| cf.get("vars"))
+            .and_then(|vars| vars.get("STOW_PERIODIC_WORKFLOWS"))
+            .and_then(toml::Value::as_str)
+            .expect("STOW_PERIODIC_WORKFLOWS in edge/Skyzen.toml");
+        let schedule: BTreeMap<String, Vec<String>> =
+            serde_json::from_str(raw_schedule).expect("parse STOW_PERIODIC_WORKFLOWS JSON");
+
+        let daily_cadence_for = |workflow: &str| -> f64 {
+            let (cron, _) = schedule
+                .iter()
+                .find(|(_, workflows)| workflows.iter().any(|w| w == workflow))
+                .unwrap_or_else(|| panic!("{workflow} missing from STOW_PERIODIC_WORKFLOWS"));
+            let step: u32 = cron
+                .strip_prefix("*/")
+                .and_then(|rest| rest.strip_suffix(" * * * *"))
+                .and_then(|mins| mins.parse().ok())
+                .unwrap_or_else(|| panic!("unexpected cron cadence for {workflow}: {cron}"));
+            1440.0 / f64::from(step)
+        };
+
+        assert!(
+            (INDEX_PUBLISHES_PER_DAY - daily_cadence_for("index-publish-cron.yml")).abs()
+                < f64::EPSILON
+        );
+        assert!(
+            (ENTERPRISE_OCCUPANCY_POLLS_PER_DAY - daily_cadence_for("enterprise-occupancy.yml"))
+                .abs()
+                < f64::EPSILON
+        );
     }
 }

@@ -2088,4 +2088,288 @@ mod tests {
         assert!(Arc::ptr_eq(&s1a, &s1b));
         assert!(!Arc::ptr_eq(&s1a, &s2));
     }
+
+    /// Scale regression (stow#1820): 200 in-flight rows spanning 3 rustc
+    /// versions skip fresh claims inside `RECONCILE_IN_FLIGHT_MIN_AGE` (120s)
+    /// and reconcile older claims concurrently under `RECONCILE_CONCURRENCY`.
+    #[tokio::test]
+    async fn scale_200_in_flight_rows_respects_grace_window_and_bounded_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ConcurrencyTrackingProber {
+            runs: HashMap<u64, WorkflowRunDetails>,
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            probed: Mutex<Vec<u64>>,
+        }
+
+        impl RunProber for ConcurrencyTrackingProber {
+            async fn probe_run(&self, run_id: u64) -> ProbeOutcome {
+                let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(current, Ordering::SeqCst);
+                self.probed.lock().expect("lock").push(run_id);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                self.runs
+                    .get(&run_id)
+                    .cloned()
+                    .map_or(ProbeOutcome::Missing, ProbeOutcome::Found)
+            }
+        }
+
+        let now = OffsetDateTime::parse("2026-12-02T17:00:00Z", &Rfc3339).expect("now");
+        let rustcs = ["1.99.0", "1.100.0", "1.101.0"];
+        let mut in_flight = Vec::with_capacity(200);
+        let mut runs = HashMap::with_capacity(200);
+        let mut outcomes = HashMap::with_capacity(100);
+
+        for i in 0..200_u64 {
+            let task_id = format!("scale-task-{i:03}");
+            let run_id = 10_000 + i;
+            let rustc = rustcs[(i % 3) as usize];
+            let claimed_at = if i < 100 {
+                // 60s old -> inside the 120s grace window.
+                "2026-12-02T16:59:00Z"
+            } else {
+                // 300s old -> eligible for reconciliation.
+                "2026-12-02T16:55:00Z"
+            };
+            let mut row = in_flight_row(&task_id, Some(run_id), i + 1, claimed_at);
+            row.rustc_version = WireRustcVersion::parse(rustc).expect("rustc");
+            in_flight.push(row);
+
+            let mut details = run_details(run_id, &task_id, "completed", Some("success"));
+            details.display_title = format!("{rustc}-{task_id}");
+            runs.insert(run_id, details);
+
+            if i >= 100 {
+                outcomes.insert(
+                    task_id,
+                    RecordsCheckOutcome::Verified {
+                        signed_digest: format!("sha256:{i:064x}"),
+                    },
+                );
+            }
+        }
+
+        let prober = ConcurrencyTrackingProber {
+            runs,
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            probed: Mutex::new(Vec::new()),
+        };
+        let verifier = StubVerifier { outcomes };
+        let applier = RecordingApplier::new();
+        let mut report = ReconcileReport::default();
+
+        reconcile_in_flight_at(
+            &in_flight,
+            &prober,
+            &verifier,
+            &applier,
+            false,
+            now,
+            RECONCILE_IN_FLIGHT_MIN_AGE,
+            &mut report,
+        )
+        .await;
+
+        assert_eq!(report.still_active, 100);
+        assert_eq!(report.in_flight_checked, 100);
+        assert_eq!(report.applied.len(), 100);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        assert_eq!(prober.probed.lock().expect("lock").len(), 100);
+        let peak = prober.max_active.load(Ordering::SeqCst);
+        assert!(
+            peak > 1 && peak <= RECONCILE_CONCURRENCY,
+            "expected bounded concurrency in 2..={RECONCILE_CONCURRENCY}, got {peak}"
+        );
+    }
+
+    struct ConcurrentSliceSource {
+        slices: HashMap<(String, String), ArtifactIndex>,
+        active: std::sync::atomic::AtomicUsize,
+        max_active: std::sync::atomic::AtomicUsize,
+    }
+
+    impl IndexSliceSource for ConcurrentSliceSource {
+        async fn load_verified_slice(
+            &self,
+            target: &TargetTriple,
+            rustc_version: &WireRustcVersion,
+        ) -> Result<Option<ArtifactIndex>, String> {
+            use std::sync::atomic::Ordering;
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(self
+                .slices
+                .get(&(
+                    target.as_str().to_owned(),
+                    rustc_version.as_str().to_owned(),
+                ))
+                .cloned())
+        }
+    }
+
+    struct ConcurrentQueueProbe {
+        active: std::sync::atomic::AtomicUsize,
+        max_active: std::sync::atomic::AtomicUsize,
+    }
+
+    impl QueueProbe for ConcurrentQueueProbe {
+        async fn probe_tasks(
+            &self,
+            task_ids: &[String],
+        ) -> stow_types::error::Result<Vec<QueueTask>> {
+            use std::sync::atomic::Ordering;
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(task_ids
+                .iter()
+                .map(|id| sample_queue_task(id, QueueTaskStatus::Completed))
+                .collect())
+        }
+    }
+
+    /// Scale regression (stow#1820): 27 slices (9 targets × 3 rustc versions)
+    /// load and probe concurrently under `RECONCILE_CONCURRENCY` while keeping
+    /// findings in deterministic slice order.
+    #[tokio::test]
+    async fn scale_27_slices_runs_concurrently_in_deterministic_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let targets = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+            "wasm32-unknown-unknown",
+            "wasm32-wasip1",
+        ];
+        let rustcs = ["1.99.0", "1.100.0", "1.101.0"];
+
+        let mut slices = Vec::with_capacity(27);
+        let mut slice_map = HashMap::with_capacity(27);
+        for (idx, (rustc, target)) in rustcs
+            .iter()
+            .flat_map(|r| targets.iter().map(move |t| (*r, *t)))
+            .enumerate()
+        {
+            let ghcr_gen = i64::try_from(idx).expect("idx fits i64") + 10;
+            let mut index = sample_index(ghcr_gen, 4);
+            index.header.target = target.parse().expect("target");
+            index.header.rustc_version = WireRustcVersion::parse(rustc).expect("rustc");
+            slice_map.insert((target.to_owned(), rustc.to_owned()), index);
+            // Trigger generation drift on every 9th slice to verify ordering.
+            let reported_gen = if idx % 9 == 0 { ghcr_gen - 1 } else { ghcr_gen };
+            slices.push(AdminIndexSlice {
+                target: target.parse().expect("target"),
+                rustc_version: WireRustcVersion::parse(rustc).expect("rustc"),
+                generation: reported_gen,
+                staged_generation: None,
+            });
+        }
+        assert_eq!(slices.len(), 27);
+
+        let slice_source = ConcurrentSliceSource {
+            slices: slice_map,
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+        };
+        let queue_probe = ConcurrentQueueProbe {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+        };
+        let mut cursor = PublishedDriftCursor::default();
+        let mut report = ReconcileReport::default();
+
+        reconcile_published_drift(
+            &slices,
+            &slice_source,
+            &queue_probe,
+            &mut cursor,
+            4,
+            &mut report,
+        )
+        .await;
+
+        assert_eq!(report.slices_checked, 27);
+        assert_eq!(report.rows_sampled, 27 * 4);
+        let slice_peak = slice_source.max_active.load(Ordering::SeqCst);
+        let probe_peak = queue_probe.max_active.load(Ordering::SeqCst);
+        assert!(
+            slice_peak > 1 && slice_peak <= RECONCILE_CONCURRENCY,
+            "expected slice concurrency in 2..={RECONCILE_CONCURRENCY}, got {slice_peak}"
+        );
+        assert!(
+            probe_peak > 1 && probe_peak <= RECONCILE_CONCURRENCY,
+            "expected probe concurrency in 2..={RECONCILE_CONCURRENCY}, got {probe_peak}"
+        );
+        // The three drifted slices (index 0, 9, 18) must appear in input order.
+        let drift_prefixes: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.kind == DriftKind::IndexGenerationDrift)
+            .map(|f| f.summary.split(':').next().expect("prefix"))
+            .collect();
+        assert_eq!(
+            drift_prefixes,
+            vec![
+                "x86_64-unknown-linux-gnu/1.99.0",
+                "x86_64-unknown-linux-gnu/1.100.0",
+                "x86_64-unknown-linux-gnu/1.101.0",
+            ]
+        );
+    }
+
+    /// Scale regression (stow#1820): 200 in-flight rows and 27 slices spanning
+    /// 3 rustc versions create at most 3 cached `RegistrySession`s total.
+    #[tokio::test]
+    async fn scale_oci_reconcile_source_bounds_sessions_to_three_rustcs() {
+        let sigstore = MiniSigstore::new();
+        let source = Arc::new(OciReconcileSource {
+            base: stow_oci::RegistryBase::parse("http://127.0.0.1:5000").expect("base"),
+            http: stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT)
+                .await
+                .expect("http"),
+            trust: sigstore.trust,
+            sessions: Mutex::new(HashMap::new()),
+        });
+        let rustcs: Vec<WireRustcVersion> = ["1.99.0", "1.100.0", "1.101.0"]
+            .into_iter()
+            .map(|r| WireRustcVersion::parse(r).expect("rustc"))
+            .collect();
+
+        // Simulate 200 in-flight verifications + 27 slice loads concurrently.
+        let handles: Vec<_> = (0..227_usize)
+            .map(|i| {
+                let source = Arc::clone(&source);
+                let rustc = rustcs[i % rustcs.len()].clone();
+                tokio::spawn(async move { (i % 3, source.session_for(&rustc)) })
+            })
+            .collect();
+
+        let mut by_bucket: [Option<Arc<stow_oci::RegistrySession>>; 3] = [None, None, None];
+        for handle in handles {
+            let (bucket, session) = handle.await.expect("join");
+            if let Some(existing) = &by_bucket[bucket] {
+                assert!(Arc::ptr_eq(existing, &session));
+            } else {
+                by_bucket[bucket] = Some(session);
+            }
+        }
+
+        let cached = source.sessions.lock().expect("lock").len();
+        assert_eq!(
+            cached, 3,
+            "expected at most 3 sessions across 227 operations"
+        );
+    }
 }

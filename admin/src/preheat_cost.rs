@@ -80,6 +80,106 @@ pub struct MeasuredReport {
     pub cpu: cpu::PreheatCpu,
 }
 
+impl MeasuredReport {
+    /// Merge one or more disjoint runner-family `preheat-cost` reports into a
+    /// single cross-platform report for monthly projection (stow#1820).
+    ///
+    /// # Errors
+    /// Fails when `reports` is empty, when two shards built under different
+    /// rustc versions, or when two shards overlap on a target triple.
+    pub fn merge(reports: Vec<Self>) -> Result<Self, String> {
+        let mut iter = reports.into_iter();
+        let Some(mut merged) = iter.next() else {
+            return Err("at least one preheat cost report is required".to_owned());
+        };
+        for shard in iter {
+            if shard.report.rustc_version != merged.report.rustc_version {
+                return Err(format!(
+                    "preheat cost shards built different rustc versions: {} vs {}",
+                    merged.report.rustc_version, shard.report.rustc_version
+                ));
+            }
+            for (target, count) in shard.report.nodes_per_target {
+                if merged
+                    .report
+                    .nodes_per_target
+                    .insert(target.clone(), count)
+                    .is_some()
+                {
+                    return Err(format!("preheat cost shards overlap on target {target}"));
+                }
+            }
+            merged.report.nodes = merged
+                .report
+                .nodes
+                .checked_add(shard.report.nodes)
+                .ok_or_else(|| "merged preheat node count overflowed u64".to_owned())?;
+            merge_phase_cost(&mut merged.report.wave, shard.report.wave);
+            merge_phase_cost(&mut merged.report.resubmit, shard.report.resubmit);
+            merged.report.resubmit_passes = merged
+                .report
+                .resubmit_passes
+                .max(shard.report.resubmit_passes);
+            merged.report.drift_passes.extend(shard.report.drift_passes);
+            merged.report.layers.extend(shard.report.layers);
+            merged.report.lanes.extend(shard.report.lanes);
+            merged.report.checks.extend(shard.report.checks);
+
+            merge_phase_cpu(&mut merged.cpu.wave, shard.cpu.wave);
+            merge_phase_cpu(&mut merged.cpu.resubmit, shard.cpu.resubmit);
+            merged.cpu.drift.extend(shard.cpu.drift);
+        }
+        Ok(merged)
+    }
+}
+
+fn merge_phase_cost(target: &mut report::PhaseCost, shard: report::PhaseCost) {
+    let mut kinds: BTreeMap<report::EventKind, report::KindCost> = target
+        .kinds
+        .drain(..)
+        .map(|entry| (entry.kind, entry))
+        .collect();
+    for entry in shard.kinds {
+        kinds
+            .entry(entry.kind)
+            .and_modify(|existing| {
+                existing.events += entry.events;
+                existing.rows_read += entry.rows_read;
+                existing.rows_written += entry.rows_written;
+            })
+            .or_insert(entry);
+    }
+    target.kinds = kinds.into_values().collect();
+
+    let mut other_ops: BTreeMap<String, stow_types::api::SchedulerLedgerOp> = target
+        .other_ops
+        .drain(..)
+        .map(|op| (op.op.clone(), op))
+        .collect();
+    for op in shard.other_ops {
+        other_ops
+            .entry(op.op.clone())
+            .and_modify(|existing| {
+                existing.events += op.events;
+                existing.rows_read += op.rows_read;
+                existing.rows_written += op.rows_written;
+            })
+            .or_insert(op);
+    }
+    target.other_ops = other_ops.into_values().collect();
+
+    target.rows_read += shard.rows_read;
+    target.rows_written += shard.rows_written;
+    target.tasks += shard.tasks;
+    target.wall_ms += shard.wall_ms;
+    target.active_ms += shard.active_ms;
+}
+
+fn merge_phase_cpu(target: &mut cpu::PhaseCpu, shard: cpu::PhaseCpu) {
+    target.resumed.push(shard.initial);
+    target.resumed.extend(shard.resumed);
+}
+
 /// `stow-admin preheat cost`.
 #[derive(Args)]
 pub struct CostArgs {
@@ -680,4 +780,146 @@ fn render_report(measured: &MeasuredReport) -> String {
         layers.render(),
         checks.render()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::report::{EventKind, KindCost, PhaseCost, PreheatCostReport};
+    use super::{MeasuredReport, cpu};
+
+    fn shard(
+        rustc: &str,
+        target: &str,
+        nodes: u64,
+        events: u64,
+        rows_read: u64,
+        rows_written: u64,
+        cpu_ms: (f64, f64),
+    ) -> MeasuredReport {
+        let phase = PhaseCost {
+            kinds: vec![KindCost {
+                kind: EventKind::Dispatch,
+                events,
+                rows_read,
+                rows_written,
+            }],
+            other_ops: Vec::new(),
+            rows_read,
+            rows_written,
+            tasks: nodes,
+            wall_ms: 1_000,
+            active_ms: 100,
+        };
+        MeasuredReport {
+            report: PreheatCostReport {
+                rustc_version: rustc.to_owned(),
+                nodes,
+                nodes_per_target: BTreeMap::from([(target.to_owned(), nodes)]),
+                wave: phase.clone(),
+                resubmit: phase,
+                resubmit_passes: 1,
+                drift_passes: Vec::new(),
+                layers: Vec::new(),
+                lanes: Vec::new(),
+                checks: Vec::new(),
+            },
+            cpu: cpu::test_cpu(cpu_ms.0, cpu_ms.1),
+        }
+    }
+
+    #[test]
+    fn merge_aggregates_disjoint_runner_family_shards() {
+        let merged = MeasuredReport::merge(vec![
+            shard(
+                "1.99.0",
+                "x86_64-unknown-linux-gnu",
+                10,
+                4,
+                400,
+                120,
+                (50.0, 10.0),
+            ),
+            shard(
+                "1.99.0",
+                "aarch64-unknown-linux-gnu",
+                12,
+                5,
+                500,
+                150,
+                (60.0, 12.0),
+            ),
+            shard("1.99.0", "aarch64-apple-darwin", 8, 3, 300, 90, (40.0, 8.0)),
+            shard(
+                "1.99.0",
+                "x86_64-pc-windows-msvc",
+                15,
+                6,
+                600,
+                180,
+                (75.0, 15.0),
+            ),
+        ])
+        .expect("disjoint shards merge");
+
+        assert_eq!(merged.report.rustc_version, "1.99.0");
+        assert_eq!(merged.report.nodes, 45);
+        assert_eq!(merged.report.nodes_per_target.len(), 4);
+        assert_eq!(merged.report.wave.tasks, 45);
+        assert_eq!(merged.report.wave.rows_read, 1_800);
+        assert_eq!(merged.report.wave.rows_written, 540);
+        assert_eq!(merged.report.wave.requests(), 18);
+        assert!((merged.cpu.wave.total_ms() - 225.0).abs() < 1e-9);
+        assert!((merged.cpu.resubmit.total_ms() - 45.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn merge_rejects_empty_mismatched_rustc_and_duplicate_targets() {
+        assert!(MeasuredReport::merge(Vec::new()).is_err());
+
+        let rustc_mismatch = MeasuredReport::merge(vec![
+            shard(
+                "1.99.0",
+                "x86_64-unknown-linux-gnu",
+                10,
+                4,
+                400,
+                120,
+                (50.0, 10.0),
+            ),
+            shard(
+                "1.100.0",
+                "aarch64-apple-darwin",
+                8,
+                3,
+                300,
+                90,
+                (40.0, 8.0),
+            ),
+        ]);
+        assert!(rustc_mismatch.is_err());
+
+        let overlap = MeasuredReport::merge(vec![
+            shard(
+                "1.99.0",
+                "x86_64-unknown-linux-gnu",
+                10,
+                4,
+                400,
+                120,
+                (50.0, 10.0),
+            ),
+            shard(
+                "1.99.0",
+                "x86_64-unknown-linux-gnu",
+                5,
+                2,
+                200,
+                60,
+                (25.0, 5.0),
+            ),
+        ]);
+        assert!(overlap.is_err());
+    }
 }
