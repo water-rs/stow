@@ -363,7 +363,7 @@ Completion is not what releases a waiting dependent, though: completed
 is not servable. The `index-publish` workflow reports each signed
 slice's semantic membership to the edge after a publish lands
 (`POST /api/v1/admin/index/published`, persisted in the scheduler's
-`published` table and mirrored in its in-memory published mask), and the
+`published_buckets` table and mirrored in its in-memory published overlay), and the
 scheduler's in-memory dependency gate lets a pending node claim only when
 every edge resolves to a node served by the latest report for that
 dependency's own `(target, rustc_version)`. Ordering here is correctness, not a

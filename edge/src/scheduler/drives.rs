@@ -3577,8 +3577,9 @@ pub const DRIVES: &[Drive] = &[
         // Direct-probe recovery of one bound in-flight claim whose
         // `completed` delivery was lost (stow#1071): the active CI run
         // listing omits the bound run id, so `reconcile_missing_runs`
-        // mints the missing claim from `node_digests` (1 SELECT, 2 rows
-        // read on workerd), probes `GET /repos/.../actions/runs/{id}`,
+        // mints the missing claim from `digest_overlay` /
+        // `node_digest_blocks` (0 reads for fresh overlay slots, or 1
+        // SELECT / 1 row read on workerd for snapshot-committed slots),
         // verifies its signed records manifest, and appends one
         // generation-fenced `RunFinished` event (1 INSERT, 1 row read,
         // 1 row written) — freeing the dispatch slot within one
@@ -4383,8 +4384,9 @@ pub const DRIVES: &[Drive] = &[
         // for the widest), upserted in batches of `STATEMENT_ROWS`, and skips stale-tail
         // deletes whenever the span did not shrink; the derivation
         // is the drive's budget row in `DO_BUDGETS`. The turn also
-        // writes the published overlay (the batch's slice report) to the
-        // `published` table and clears it (stow#1379).
+        // writes both overlays (fresh digests and the batch's slice
+        // report) to `node_digest_blocks` and `published_buckets` and
+        // clears them.
         name: "snapshot write",
         setup: Some(|db, shape, settings, ctx| {
             Box::pin(async move {

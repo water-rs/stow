@@ -310,6 +310,7 @@ pub(super) struct Occupancy {
     pub(super) edge_array: usize,
     pub(super) edge_overlay: usize,
     pub(super) published_overlay: usize,
+    pub(super) digest_overlay: usize,
     pub(super) extra: usize,
     /// The seven per-status candidate bitsets.
     pub(super) by_status: usize,
@@ -336,6 +337,7 @@ impl Occupancy {
             + self.edge_array
             + self.edge_overlay
             + self.published_overlay
+            + self.digest_overlay
             + self.extra
             + self.by_status
             + self.ready
@@ -360,6 +362,7 @@ impl Graph {
             edge_array: self.edges.array_bytes(),
             edge_overlay: self.edges.overlay_bytes(),
             published_overlay: self.published.heap_bytes(),
+            digest_overlay: self.digest_overlay.heap_bytes(),
             extra: self.extras.capacity() * size_of::<(u32, Extra)>(),
             by_status: self
                 .by_status
@@ -564,6 +567,8 @@ impl Graph {
             published_identities = self.published_ids,
             published_overlay_entries = self.published.len(),
             published_overlay_bytes = held.published_overlay,
+            digest_overlay_entries = self.digest_overlay.len(),
+            digest_overlay_bytes = held.digest_overlay,
             pending_age_entries = self.pending_ages.len(),
             human_pending_entries = self.human_pending.len(),
             inflight_entries = self.inflight.len(),

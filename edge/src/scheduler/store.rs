@@ -1,17 +1,21 @@
 //! The scheduler's flat persistence substrate (stow#878): an
 //! append-only `event_log`, chunked `snapshot_chunks`, and one
-//! `store_meta` row carrying the snapshot watermark, plus the
-//! `node_digests` rows holding the dependency digest of every node that
-//! has queue state — the only tables the in-memory
-//! [`super::graph::Graph`] survives a forced eviction by. A merge
-//! writes the digest rows of its fresh state slots in the turn that
-//! appends its log rows; replay writes none, because it allocates the
-//! slots the live graph did and the rows are already there.
+//! `store_meta` row carrying the snapshot watermark, plus
+//! `node_digest_blocks` holding the dependency digest of every node that
+//! has queue state as of the snapshot watermark (packed into 1,024 fixed
+//! modulo buckets) — the tables the in-memory [`super::graph::Graph`]
+//! survives a forced eviction by. Fresh merges keep their digests in
+//! the graph's in-memory `digest_overlay` (backed durably by `event_log`
+//! `Submit` rows) and flush them into `node_digest_blocks` inside a
+//! snapshot's storage turn; replay writes nothing, because it allocates
+//! the slots the live graph did and rebuilds `digest_overlay` from the
+//! tail.
 //!
-//! The `published` table (stow#1379) holds the published masks, keyed
-//! by slice then node key. The graph keeps only the changes since the
-//! last snapshot; a snapshot writes them to the table in its storage
-//! turn, and every graph operation that reads a mask gets its rows from
+//! `published_buckets` holds the published masks as of the snapshot
+//! watermark, packed into 64 hash buckets per slice (`key[0] & 63`).
+//! The graph keeps only the changes since the last snapshot; a snapshot
+//! merges them into `published_buckets` in its storage turn, and every
+//! graph operation that reads a mask gets its rows from
 //! [`read_published`] beforehand.
 //!
 //! Every accepted event is appended, stamped with the instant it was
@@ -44,8 +48,9 @@ use stow_types::api::{
 
 use super::graph::{
     ChunkSpan, Digest, Digests, Fetched, FreshDigest, Graph, GraphCell, IdKey, Meter,
-    PublishedNeeds, PublishedRow, SNAPSHOT_EPOCH_SHIFT, SNAPSHOT_SPAN_ROWS, STATEMENT_ROWS,
-    SnapshotLoader, SnapshotPlan, SpanEncoder, ValidatedSubmission, slice_column, utc_day,
+    PUBLISHED_BUCKETS, PublishedNeeds, PublishedRow, SNAPSHOT_EPOCH_SHIFT, SNAPSHOT_SPAN_ROWS,
+    STATEMENT_ROWS, SliceId, SnapshotLoader, SnapshotPlan, SpanEncoder, ValidatedSubmission,
+    digest_bucket, published_bucket, slice_column, utc_day,
 };
 use crate::errors::QueueError;
 
@@ -501,6 +506,8 @@ pub async fn write_snapshot(
 ) -> Result<i64, QueueError> {
     graph.maybe_compact();
     let plan = graph.snapshot_plan();
+    let digest_buckets = graph.digest_dirty_buckets();
+    let published_slices = graph.published_dirty_slices();
     let graph_ref = &*graph;
     let written = write_snapshot_parts(
         db,
@@ -511,7 +518,10 @@ pub async fn write_snapshot(
             }
             encoder.as_mut().expect("encoder").next_row(graph_ref)
         },
-        |after, limit| graph_ref.published_page(after, limit),
+        &digest_buckets,
+        |bucket| graph_ref.digest_bucket_entries(bucket),
+        &published_slices,
+        |slice, bucket| graph_ref.published_bucket_entries(slice, bucket),
         &graph_ref.meter,
         cell,
         now_ms,
@@ -534,23 +544,30 @@ pub async fn write_snapshot(
 /// persisted row count (`emitted < prev`, or prior count unknown). An
 /// `all` plan writes every range into the alternate epoch and clears
 /// the old one after the watermark commits, which also retires any
-/// extents a compaction shrank. The published changes
-/// since the last snapshot follow into the `published` table, `published`
-/// paging them out of the graph in key order, so the table always
-/// equals the state at the watermark this turn stamps. The watermark
-/// stamps after the rows and the covered log drops last: the drop is the
-/// commit point. The meter checkpoint lands after it, in the same
-/// storage-only turn, covering every append through `covered`.
+/// extents a compaction shrank. Unflushed state-slot digests follow
+/// into `node_digest_blocks`, and unflushed published mask changes into
+/// `published_buckets`, so both tables equal the state at the watermark
+/// this turn stamps. The watermark stamps after the rows and the
+/// covered log drops last: the drop is the commit point. The meter
+/// checkpoint lands after it, in the same storage-only turn, covering
+/// every append through `covered`.
 ///
 /// Returns the watermark and written span row counts.
 ///
 /// # Errors
 /// `QueueError` on a failed storage op or the provider's own error.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "snapshot commit passes the store, plan, sync encoders for chunks/digests/published, meter, cell and clock"
+)]
 pub async fn write_snapshot_parts(
     db: &DurableDb,
     plan: &SnapshotPlan,
     mut row: impl FnMut(ChunkSpan, &mut Option<SpanEncoder>) -> Result<Option<String>, QueueError>,
-    published: impl FnMut(Option<&IdKey>, usize) -> Vec<PublishedRow>,
+    digest_buckets: &[u16],
+    digests: impl FnMut(u16) -> Vec<FreshDigest>,
+    published_slices: &[(SliceId, Vec<u8>)],
+    published: impl FnMut(SliceId, u8) -> Vec<(IdKey, u8)>,
     meter: &Meter,
     cell: &GraphCell,
     now_ms: i64,
@@ -617,7 +634,8 @@ pub async fn write_snapshot_parts(
                 .map_err(|error| QueueError::Sql(format!("snapshot span clear: {error}")))?;
         }
     }
-    write_published_changes(db, published).await?;
+    write_digest_changes(db, digest_buckets, digests).await?;
+    write_published_changes(db, published_slices, published).await?;
     db.query(
         "INSERT INTO store_meta(key, value) VALUES ('snapshot_seq', ?), ('snapshot_epoch', ?) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -650,31 +668,6 @@ pub async fn write_snapshot_parts(
     })
 }
 
-/// Write every published change `page` yields — pages of at most
-/// [`LIST_BATCH`] rows in key order — to the `published` table. The
-/// graph keeps the changes until its snapshot completes, so a failure
-/// here loses none.
-///
-/// # Errors
-/// `QueueError::Sql` on a failed statement.
-pub async fn write_published_changes(
-    db: &DurableDb,
-    mut page: impl FnMut(Option<&IdKey>, usize) -> Vec<PublishedRow>,
-) -> Result<(), QueueError> {
-    let mut after: Option<IdKey> = None;
-    loop {
-        let rows = page(after.as_ref(), LIST_BATCH);
-        let Some(&(_, last, _)) = rows.last() else {
-            return Ok(());
-        };
-        write_published(db, &rows).await?;
-        if rows.len() < LIST_BATCH {
-            return Ok(());
-        }
-        after = Some(last);
-    }
-}
-
 /// Write the buffered `(key, payload)` rows as one UPSERT: at most
 /// [`STATEMENT_ROWS`] rows, about 1 MiB of payload, so the JavaScript
 /// heap holds one statement's strings, never a second copy of the graph.
@@ -698,236 +691,481 @@ async fn flush_upserts(db: &DurableDb, pending: &mut Vec<(i64, String)>) -> Resu
     Ok(())
 }
 
-/// Entries one list statement carries. The platform binds at most 100
-/// parameters per query, so a list travels as ONE parameter — a JSON
-/// array a statement unpacks with `json_each` — whose size is bounded
-/// by the 8 MB string limit, not the parameter count: at ~80 bytes an
-/// entry this batch is ~330 KB. A call costs `ceil(entries /
-/// LIST_BATCH)` statements; the platform bills the rows `json_each`
-/// yields as well as the table rows, so a keyed read through `JOIN
-/// json_each` is two rows read per row found (one per list entry
-/// without a row) and a write through `json_each` two rows read plus
-/// one written per entry (the sqlite test backend's meter counts only
-/// the table rows).
-const LIST_BATCH: usize = 4_096;
+/// Fixed binary record width inside `node_digest_blocks.entries`:
+/// `slot: u32 LE` (4 bytes) followed by `digest: [u8; 32]`.
+const DIGEST_RECORD_BYTES: usize = 36;
 
-/// `batch` as the one JSON parameter of a list statement.
-fn list_json<T: serde::Serialize>(batch: &[T], what: &str) -> Result<String, QueueError> {
-    serde_json::to_string(batch).map_err(|error| QueueError::Invariant(format!("{what}: {error}")))
-}
+/// `node_digest_blocks` buckets per batched SELECT/UPSERT statement.
+///
+/// At 1,000,000 state slots across 1,024 buckets, one bucket holds
+/// `~977 × 36 B ≈ 35 KiB` binary (`~70 KiB` hex on read — strictly under
+/// V8's 128 KiB `kMaxRegularHeapObjectSize`, so strings stay in
+/// `NEW_SPACE` instead of promoting to `LO_SPACE`). Sixteen buckets cap
+/// per-statement payload at `~1.1 MiB` hex read / `~560 KiB` binary
+/// write, bind at most `32 <= 100` SQLite parameters, and cover all
+/// 1,024 buckets in at most 64 statements.
+const DIGEST_BATCH: usize = 16;
 
-/// Run the write `sql` once per [`LIST_BATCH`] entries of `entries`,
-/// each batch bound as the statement's one JSON list.
-async fn execute_listed<T: serde::Serialize + Sync>(
-    db: &DurableDb,
-    sql: &str,
-    entries: &[T],
-    what: &str,
-) -> Result<(), QueueError> {
-    for batch in entries.chunks(LIST_BATCH) {
-        db.query(sql)
-            .bind(list_json(batch, what)?)
-            .execute()
-            .await
-            .map_err(|error| QueueError::Sql(format!("{what}: {error}")))?;
+/// Fixed binary record width inside `published_buckets.entries`:
+/// `key: [u8; 16]` followed by `mask: u8`.
+const PUBLISHED_RECORD_BYTES: usize = 17;
+
+/// `published_buckets` buckets per batched SELECT/UPSERT/DELETE
+/// statement.
+///
+/// At 200,000 crates per slice across 64 buckets, one bucket holds
+/// `~3,125 × 17 B ≈ 53 KiB` binary (`106 KiB` hex on read), so 32
+/// buckets cap per-statement payload at `~3.4 MiB` hex read / `~1.7 MiB`
+/// binary write, bind at most `96 <= 100` SQLite parameters on upsert
+/// (`33 <= 100` on lookup/delete), and cover a full slice in at most 2
+/// statements.
+const PUBLISHED_BATCH: usize = 32;
+
+const _: () = assert!(
+    DIGEST_BATCH * 2 <= 100,
+    "digest bucket upsert must stay within DO SQLite's 100-parameter limit"
+);
+const _: () = assert!(
+    PUBLISHED_BATCH * 3 <= 100,
+    "published bucket upsert must stay within DO SQLite's 100-parameter limit"
+);
+const _: () = assert!(
+    PUBLISHED_BATCH < 100,
+    "published bucket lookup/delete must stay within DO SQLite's 100-parameter limit"
+);
+
+/// Build `count` comma-separated `?` SQL parameter placeholders.
+fn placeholders(count: usize) -> String {
+    debug_assert!(count > 0);
+    let mut sql = String::with_capacity(count * 3);
+    sql.push('?');
+    for _ in 1..count {
+        sql.push_str(", ?");
     }
-    Ok(())
+    sql
 }
 
-/// Run the read `sql` once per [`LIST_BATCH`] entries of `entries`,
-/// each batch bound as the statement's one JSON list, and hand `each`
-/// the batch with the rows it returned.
-async fn fetch_listed<T: serde::Serialize + Sync, R: skyzen_services::FromRow>(
-    db: &DurableDb,
-    sql: &str,
-    entries: &[T],
-    what: &str,
-    mut each: impl FnMut(&[T], Vec<R>) -> Result<(), QueueError> + Send,
-) -> Result<(), QueueError> {
-    for batch in entries.chunks(LIST_BATCH) {
-        let rows = db
-            .query(sql)
-            .bind(list_json(batch, what)?)
-            .fetch_all::<R>()
-            .await
-            .map_err(|error| QueueError::Sql(format!("{what}: {error}")))?;
-        each(batch, rows)?;
-    }
-    Ok(())
-}
-
+/// One packed bucket row read via `hex(entries)` so both host SQLite
+/// and workerd return a `TEXT` value (skyzen's `CfDurableDb` decodes
+/// rows through `serde_json::Value`, which rejects raw `ArrayBuffer`
+/// blobs and would otherwise bloat host reads into integer arrays).
 #[derive(skyzen::FromRow)]
-struct DigestRow {
-    slot: i64,
-    digest: String,
+struct BucketRow {
+    bucket: i64,
+    entries: String,
 }
 
-/// Read the dependency digest of every state slot in `slots` — the
-/// rows a task id is minted from, in `ceil(slots / LIST_BATCH)`
-/// statements. The statement joins the `json_each` list to the table,
-/// probing it once per distinct slot: two rows read per slot (the list
-/// row and the table row), of which the sqlite test backend's meter
-/// counts only the table row.
+fn decode_digest_bucket_id(raw: i64) -> Result<u16, QueueError> {
+    let bucket = u16::try_from(raw).map_err(|_| {
+        QueueError::Invariant(format!("node_digest_blocks bucket {raw} is out of range"))
+    })?;
+    if u32::from(bucket) >= super::graph::DIGEST_BUCKETS {
+        return Err(QueueError::Invariant(format!(
+            "node_digest_blocks bucket {bucket} exceeds limit {}",
+            super::graph::DIGEST_BUCKETS
+        )));
+    }
+    Ok(bucket)
+}
+
+fn decode_published_bucket_id(raw: i64) -> Result<u8, QueueError> {
+    let bucket = u8::try_from(raw).map_err(|_| {
+        QueueError::Invariant(format!("published_buckets bucket {raw} is out of range"))
+    })?;
+    if bucket >= PUBLISHED_BUCKETS {
+        return Err(QueueError::Invariant(format!(
+            "published_buckets bucket {bucket} exceeds limit {PUBLISHED_BUCKETS}"
+        )));
+    }
+    Ok(bucket)
+}
+
+fn decode_block_hex(encoded: &str, record_bytes: usize, what: &str) -> Result<Vec<u8>, QueueError> {
+    let bytes = hex::decode(encoded)
+        .map_err(|error| QueueError::Invariant(format!("{what} hex decode: {error}")))?;
+    if !bytes.len().is_multiple_of(record_bytes) {
+        return Err(QueueError::Invariant(format!(
+            "{what} blob length {} is not a multiple of {record_bytes}",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn digest_slot_at(bytes: &[u8], index: usize) -> u32 {
+    let offset = index * DIGEST_RECORD_BYTES;
+    u32::from_le_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .expect("4-byte slot prefix"),
+    )
+}
+
+fn lookup_digest_in_block(bytes: &[u8], slot: u32) -> Option<Digest> {
+    let mut lo = 0usize;
+    let mut hi = bytes.len() / DIGEST_RECORD_BYTES;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match digest_slot_at(bytes, mid).cmp(&slot) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => {
+                let offset = mid * DIGEST_RECORD_BYTES;
+                let mut digest = Digest::default();
+                digest.copy_from_slice(&bytes[offset + 4..offset + DIGEST_RECORD_BYTES]);
+                return Some(digest);
+            }
+        }
+    }
+    None
+}
+
+fn merge_digest_block(existing: &[u8], updates: &[FreshDigest]) -> Vec<u8> {
+    let existing_count = existing.len() / DIGEST_RECORD_BYTES;
+    let mut out = Vec::with_capacity(existing.len() + updates.len() * DIGEST_RECORD_BYTES);
+    let mut ei = 0usize;
+    let mut ui = 0usize;
+    while ei < existing_count && ui < updates.len() {
+        let existing_slot = digest_slot_at(existing, ei);
+        let (update_slot, update_digest) = updates[ui];
+        match existing_slot.cmp(&update_slot) {
+            std::cmp::Ordering::Less => {
+                let offset = ei * DIGEST_RECORD_BYTES;
+                out.extend_from_slice(&existing[offset..offset + DIGEST_RECORD_BYTES]);
+                ei += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.extend_from_slice(&update_slot.to_le_bytes());
+                out.extend_from_slice(&update_digest);
+                ei += 1;
+                ui += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.extend_from_slice(&update_slot.to_le_bytes());
+                out.extend_from_slice(&update_digest);
+                ui += 1;
+            }
+        }
+    }
+    if ei < existing_count {
+        out.extend_from_slice(&existing[ei * DIGEST_RECORD_BYTES..]);
+    }
+    for &(slot, digest) in &updates[ui..] {
+        out.extend_from_slice(&slot.to_le_bytes());
+        out.extend_from_slice(&digest);
+    }
+    out
+}
+
+fn lookup_published_in_block(bytes: &[u8], key: &IdKey) -> u8 {
+    let mut lo = 0usize;
+    let mut hi = bytes.len() / PUBLISHED_RECORD_BYTES;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let offset = mid * PUBLISHED_RECORD_BYTES;
+        match bytes[offset..offset + 16].cmp(key.as_slice()) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return bytes[offset + 16],
+        }
+    }
+    0
+}
+
+fn decode_published_block(bytes: &[u8], out: &mut Vec<(IdKey, u8)>) {
+    let (records, _) = bytes.as_chunks::<PUBLISHED_RECORD_BYTES>();
+    out.reserve(records.len());
+    for chunk in records {
+        let mut key = IdKey::default();
+        key.copy_from_slice(&chunk[..16]);
+        out.push((key, chunk[16]));
+    }
+}
+
+fn merge_published_block(existing: &[u8], updates: &[(IdKey, u8)]) -> Vec<u8> {
+    let existing_count = existing.len() / PUBLISHED_RECORD_BYTES;
+    let mut out = Vec::with_capacity(existing.len() + updates.len() * PUBLISHED_RECORD_BYTES);
+    let mut ei = 0usize;
+    let mut ui = 0usize;
+    while ei < existing_count && ui < updates.len() {
+        let offset = ei * PUBLISHED_RECORD_BYTES;
+        let existing_key = &existing[offset..offset + 16];
+        let (update_key, update_mask) = updates[ui];
+        match existing_key.cmp(update_key.as_slice()) {
+            std::cmp::Ordering::Less => {
+                out.extend_from_slice(&existing[offset..offset + PUBLISHED_RECORD_BYTES]);
+                ei += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if update_mask != 0 {
+                    out.extend_from_slice(&update_key);
+                    out.push(update_mask);
+                }
+                ei += 1;
+                ui += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if update_mask != 0 {
+                    out.extend_from_slice(&update_key);
+                    out.push(update_mask);
+                }
+                ui += 1;
+            }
+        }
+    }
+    if ei < existing_count {
+        out.extend_from_slice(&existing[ei * PUBLISHED_RECORD_BYTES..]);
+    }
+    for &(key, mask) in &updates[ui..] {
+        if mask != 0 {
+            out.extend_from_slice(&key);
+            out.push(mask);
+        }
+    }
+    out
+}
+
+async fn fetch_digest_blocks(
+    db: &DurableDb,
+    buckets: &[u16],
+) -> Result<std::collections::HashMap<u16, Vec<u8>>, QueueError> {
+    let sql = format!(
+        "SELECT bucket, hex(entries) AS entries FROM node_digest_blocks \
+         WHERE bucket IN ({})",
+        placeholders(buckets.len())
+    );
+    let mut query = db.query(&sql);
+    for &bucket in buckets {
+        query = query.bind(i64::from(bucket));
+    }
+    let rows = query
+        .fetch_all::<BucketRow>()
+        .await
+        .map_err(|error| QueueError::Sql(format!("digest block read: {error}")))?;
+    let mut blocks = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        let bucket = decode_digest_bucket_id(row.bucket)?;
+        let bytes = decode_block_hex(&row.entries, DIGEST_RECORD_BYTES, "node_digest_blocks")?;
+        blocks.insert(bucket, bytes);
+    }
+    Ok(blocks)
+}
+
+/// Read the dependency digest of every state slot in `slots` from
+/// `node_digest_blocks` into `digests`, querying each distinct bucket
+/// (`slot & 1023`) at most once in batches of [`DIGEST_BATCH`] buckets.
 ///
 /// # Errors
-/// `QueueError::Invariant` when a slot has no row or its digest does
-/// not decode — every live state slot has a digest, so either is a
-/// corrupt store — `QueueError::Sql` on a failed read.
-pub async fn read_digests(db: &DurableDb, slots: &[u32]) -> Result<Digests, QueueError> {
-    let wanted: Vec<u32> = slots
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut digests = Digests::default();
-    fetch_listed(
-        db,
-        "SELECT d.slot, d.digest FROM json_each(?) AS j \
-         JOIN node_digests AS d ON d.slot = j.value",
-        &wanted,
-        "digest read",
-        |batch, rows: Vec<DigestRow>| {
-            for row in rows {
-                let slot = u32::try_from(row.slot).map_err(|_| {
-                    QueueError::Invariant(format!("digest slot {} is out of range", row.slot))
-                })?;
-                let mut digest = Digest::default();
-                hex::decode_to_slice(&row.digest, &mut digest).map_err(|error| {
-                    QueueError::Invariant(format!("digest of state slot {slot} decode: {error}"))
-                })?;
+/// `QueueError::Invariant` when any slot is absent or a bucket blob is
+/// malformed, `QueueError::Sql` on a failed read.
+pub async fn read_digests_into(
+    db: &DurableDb,
+    slots: &[u32],
+    digests: &mut Digests,
+) -> Result<(), QueueError> {
+    let mut by_bucket: std::collections::BTreeMap<u16, Vec<u32>> =
+        std::collections::BTreeMap::new();
+    for &slot in slots {
+        if !digests.holds(slot) {
+            by_bucket.entry(digest_bucket(slot)).or_default().push(slot);
+        }
+    }
+    if by_bucket.is_empty() {
+        return Ok(());
+    }
+    for bucket_slots in by_bucket.values_mut() {
+        bucket_slots.sort_unstable();
+        bucket_slots.dedup();
+    }
+    let buckets: Vec<u16> = by_bucket.keys().copied().collect();
+    for chunk in buckets.chunks(DIGEST_BATCH) {
+        let blocks = fetch_digest_blocks(db, chunk).await?;
+        for &bucket in chunk {
+            let wanted = &by_bucket[&bucket];
+            let Some(bytes) = blocks.get(&bucket) else {
+                return Err(QueueError::Invariant(format!(
+                    "no digest row for live state slot {}",
+                    wanted[0]
+                )));
+            };
+            for &slot in wanted {
+                let Some(digest) = lookup_digest_in_block(bytes, slot) else {
+                    return Err(QueueError::Invariant(format!(
+                        "no digest row for live state slot {slot}"
+                    )));
+                };
                 digests.insert(slot, digest);
             }
-            if let Some(&missing) = batch.iter().find(|&&slot| !digests.holds(slot)) {
-                return Err(QueueError::Invariant(format!(
-                    "no digest row for live state slot {missing}"
-                )));
-            }
-            Ok(())
-        },
-    )
-    .await?;
-    Ok(digests)
+        }
+    }
+    Ok(())
 }
 
-/// Write the digests of the fresh state slots a merge allocated — in
-/// the turn that appended its log rows, so the rows always describe the
-/// state slab as of the log's end. One UPSERT row per fresh slot (a
-/// slot named twice keeps its last digest) and no read of the table, in
-/// `ceil(slots / LIST_BATCH)` statements. Each slot is two rows read
-/// (the `json_each` row and its source row) plus one row written; the
-/// sqlite test backend's meter counts only the written row.
+/// Merge unflushed digests for `dirty_buckets` into `node_digest_blocks`
+/// in chunks of [`DIGEST_BATCH`] touched buckets (at most 1,024 rows read
+/// and 1,024 rows written regardless of how many fresh slots accumulated).
 ///
 /// # Errors
-/// `QueueError::Sql` on a failed statement.
+/// `QueueError::Sql`/`QueueError::Invariant` on a failed read or write.
+pub async fn write_digest_changes(
+    db: &DurableDb,
+    dirty_buckets: &[u16],
+    mut entries: impl FnMut(u16) -> Vec<FreshDigest>,
+) -> Result<(), QueueError> {
+    if dirty_buckets.is_empty() {
+        return Ok(());
+    }
+    for chunk in dirty_buckets.chunks(DIGEST_BATCH) {
+        let existing = fetch_digest_blocks(db, chunk).await?;
+        let mut upserts: Vec<(u16, Vec<u8>)> = Vec::with_capacity(chunk.len());
+        for &bucket in chunk {
+            let updates = entries(bucket);
+            if updates.is_empty() {
+                continue;
+            }
+            let current = existing.get(&bucket).map_or(&[][..], Vec::as_slice);
+            upserts.push((bucket, merge_digest_block(current, &updates)));
+        }
+        if upserts.is_empty() {
+            continue;
+        }
+        let mut sql = String::from("INSERT INTO node_digest_blocks(bucket, entries) VALUES (?, ?)");
+        for _ in 1..upserts.len() {
+            sql.push_str(", (?, ?)");
+        }
+        sql.push_str(" ON CONFLICT(bucket) DO UPDATE SET entries = excluded.entries");
+        let mut query = db.query(&sql);
+        for (bucket, bytes) in upserts {
+            query = query.bind(i64::from(bucket)).bind(DbValue::Blob(bytes));
+        }
+        query
+            .execute()
+            .await
+            .map_err(|error| QueueError::Sql(format!("digest block write: {error}")))?;
+    }
+    Ok(())
+}
+
+/// Merge `fresh` state-slot digests into `node_digest_blocks` (a slot
+/// named twice keeps its last digest). Used by fixture seeding and
+/// tests; live merges buffer in `Graph::digest_overlay` until snapshot.
+///
+/// # Errors
+/// `QueueError::Sql`/`QueueError::Invariant` on a failed statement.
 pub async fn write_digests(db: &DurableDb, fresh: &[FreshDigest]) -> Result<(), QueueError> {
-    let latest: std::collections::BTreeMap<u32, Digest> = fresh.iter().copied().collect();
-    let entries: Vec<(u32, String)> = latest
-        .into_iter()
-        .map(|(slot, digest)| (slot, hex::encode(digest)))
-        .collect();
-    execute_listed(
-        db,
-        "INSERT INTO node_digests(slot, digest) \
-         SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') \
-         FROM json_each(?) WHERE true \
-         ON CONFLICT(slot) DO UPDATE SET digest = excluded.digest",
-        &entries,
-        "digest write",
-    )
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let mut grouped: std::collections::BTreeMap<u16, std::collections::BTreeMap<u32, Digest>> =
+        std::collections::BTreeMap::new();
+    for &(slot, digest) in fresh {
+        grouped
+            .entry(digest_bucket(slot))
+            .or_default()
+            .insert(slot, digest);
+    }
+    let dirty_buckets: Vec<u16> = grouped.keys().copied().collect();
+    write_digest_changes(db, &dirty_buckets, |bucket| {
+        grouped
+            .remove(&bucket)
+            .map_or_else(Vec::new, |slots| slots.into_iter().collect())
+    })
     .await
 }
 
-/// Rows one members page reads — a page of the slice listing is one
-/// statement of at most this many table rows.
-const MEMBERS_PAGE: usize = LIST_BATCH;
-
-/// A `published` row as the reads return it: the key in hex (a blob
-/// travels as an array of integers otherwise) and its mask.
-#[derive(skyzen::FromRow)]
-struct PublishedRead {
-    key: String,
-    mask: i64,
-}
-
-impl PublishedRead {
-    fn decode(self) -> Result<(IdKey, u8), QueueError> {
-        let mut key = IdKey::default();
-        hex::decode_to_slice(&self.key, &mut key).map_err(|error| {
-            QueueError::Invariant(format!("published key {} decode: {error}", self.key))
-        })?;
-        let mask = u8::try_from(self.mask).map_err(|_| {
-            QueueError::Invariant(format!(
-                "published mask {} of key {} is out of range",
-                self.mask, self.key
-            ))
-        })?;
-        Ok((key, mask))
+async fn fetch_published_blocks(
+    db: &DurableDb,
+    slice_col: i64,
+    buckets: &[u8],
+) -> Result<std::collections::HashMap<u8, Vec<u8>>, QueueError> {
+    let sql = format!(
+        "SELECT bucket, hex(entries) AS entries FROM published_buckets \
+         WHERE slice = ? AND bucket IN ({})",
+        placeholders(buckets.len())
+    );
+    let mut query = db.query(&sql).bind(slice_col);
+    for &bucket in buckets {
+        query = query.bind(i64::from(bucket));
     }
+    let rows = query
+        .fetch_all::<BucketRow>()
+        .await
+        .map_err(|error| QueueError::Sql(format!("published bucket read: {error}")))?;
+    let mut blocks = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        let bucket = decode_published_bucket_id(row.bucket)?;
+        let bytes = decode_block_hex(&row.entries, PUBLISHED_RECORD_BYTES, "published_buckets")?;
+        blocks.insert(bucket, bytes);
+    }
+    Ok(blocks)
 }
 
-/// Read what a graph operation named in `needs` from the `published`
-/// table, which holds the masks as of the snapshot watermark: every
-/// key asked for in `ceil(keys / LIST_BATCH)` statements, and every
-/// slice listed in full in `ceil(rows / MEMBERS_PAGE)` statements, the
-/// pages keyed on `(slice, key)` so each reads only the rows it
-/// returns. A key without a row is held as mask 0.
-///
-/// The keyed statement joins the `json_each` list to the table's
-/// primary key: workerd bills one row read per key listed and one per
-/// key found (the sqlite test backend's meter counts only the table
-/// rows). A members page bills two rows read per member it returns and
-/// the row that ends the range.
+/// Read what a graph operation named in `needs` from `published_buckets`,
+/// which holds the masks as of the snapshot watermark. Every key lookup
+/// reads at most 64 bucket rows per slice in batches of
+/// [`PUBLISHED_BATCH`]; every full-slice listing reads at most 64 bucket
+/// rows in pages of [`PUBLISHED_BATCH`]. A key without an entry is held
+/// as mask 0.
 ///
 /// # Errors
 /// `QueueError::Sql` on a failed read, `QueueError::Invariant` on a
-/// row that does not decode.
+/// malformed bucket blob.
 pub async fn read_published(db: &DurableDb, needs: &PublishedNeeds) -> Result<Fetched, QueueError> {
     let mut fetched = Fetched::default();
-    let mut listed: Vec<(i64, String)> = Vec::new();
+    let mut by_slice: std::collections::BTreeMap<i64, std::collections::BTreeMap<u8, Vec<IdKey>>> =
+        std::collections::BTreeMap::new();
     for (key, slice) in needs.keys() {
         fetched.expect(key);
         if let Some(slice) = slice {
-            listed.push((slice_column(slice), hex::encode(key)));
+            by_slice
+                .entry(slice_column(slice))
+                .or_default()
+                .entry(published_bucket(&key))
+                .or_default()
+                .push(key);
         }
     }
-    fetch_listed(
-        db,
-        "SELECT hex(p.key) AS key, p.mask AS mask FROM json_each(?) AS j \
-         JOIN published AS p ON p.slice = json_extract(j.value, '$[0]') \
-         AND p.key = unhex(json_extract(j.value, '$[1]'))",
-        &listed,
-        "published read",
-        |_, rows: Vec<PublishedRead>| {
-            for row in rows {
-                let (key, mask) = row.decode()?;
-                fetched.set_mask(key, mask);
+    for (slice_col, by_bucket) in by_slice {
+        let buckets: Vec<u8> = by_bucket.keys().copied().collect();
+        for chunk in buckets.chunks(PUBLISHED_BATCH) {
+            let blocks = fetch_published_blocks(db, slice_col, chunk).await?;
+            for (bucket, bytes) in blocks {
+                if let Some(keys) = by_bucket.get(&bucket) {
+                    for key in keys {
+                        let mask = lookup_published_in_block(&bytes, key);
+                        if mask != 0 {
+                            fetched.set_mask(*key, mask);
+                        }
+                    }
+                }
             }
-            Ok(())
-        },
-    )
-    .await?;
+        }
+    }
     for slice in needs.slices() {
+        let slice_col = slice_column(slice);
         let mut members = Vec::new();
-        let mut after = String::new();
+        let mut after = -1i64;
         loop {
             let rows = db
                 .query(
-                    "SELECT hex(key) AS key, mask FROM published \
-                     WHERE slice = ? AND key > unhex(?) ORDER BY key LIMIT ?",
+                    "SELECT bucket, hex(entries) AS entries FROM published_buckets \
+                     WHERE slice = ? AND bucket > ? ORDER BY bucket LIMIT ?",
                 )
-                .bind(slice_column(slice))
-                .bind(after.clone())
-                .bind(i64::try_from(MEMBERS_PAGE).expect("members page fits i64"))
-                .fetch_all::<PublishedRead>()
+                .bind(slice_col)
+                .bind(after)
+                .bind(i64::try_from(PUBLISHED_BATCH).expect("published batch fits i64"))
+                .fetch_all::<BucketRow>()
                 .await
                 .map_err(|error| QueueError::Sql(format!("published members: {error}")))?;
-            let done = rows.len() < MEMBERS_PAGE;
+            let done = rows.len() < PUBLISHED_BATCH;
             for row in rows {
-                after.clone_from(&row.key);
-                members.push(row.decode()?);
+                let bucket = decode_published_bucket_id(row.bucket)?;
+                after = i64::from(bucket);
+                let bytes =
+                    decode_block_hex(&row.entries, PUBLISHED_RECORD_BYTES, "published_buckets")?;
+                decode_published_block(&bytes, &mut members);
             }
-            if done {
+            if done || after >= i64::from(PUBLISHED_BUCKETS - 1) {
                 break;
             }
         }
@@ -936,39 +1174,114 @@ pub async fn read_published(db: &DurableDb, needs: &PublishedNeeds) -> Result<Fe
     Ok(fetched)
 }
 
-/// Write published rows to the `published` table: a non-zero mask
-/// upserts, a zero mask deletes the row. One statement per kind per
-/// [`LIST_BATCH`] rows; workerd bills an upsert of a new row as one row
-/// read (its `json_each` row) and one written (the sqlite test
-/// backend's meter counts only the written rows). Only a snapshot's
-/// storage turn, and the fixture seed that stands in for one, call
-/// this.
+/// Merge unflushed published changes for `dirty_slices` into
+/// `published_buckets` in batches of [`PUBLISHED_BATCH`] buckets per
+/// slice (at most 64 rows read and 64 rows written/deleted per slice).
+/// Buckets that become empty are deleted cleanly.
 ///
 /// # Errors
-/// `QueueError::Sql` on a failed statement.
+/// `QueueError::Sql`/`QueueError::Invariant` on a failed statement.
+pub async fn write_published_changes(
+    db: &DurableDb,
+    dirty_slices: &[(SliceId, Vec<u8>)],
+    mut entries: impl FnMut(SliceId, u8) -> Vec<(IdKey, u8)>,
+) -> Result<(), QueueError> {
+    for (slice, buckets) in dirty_slices {
+        if buckets.is_empty() {
+            continue;
+        }
+        let slice_col = slice_column(*slice);
+        for chunk in buckets.chunks(PUBLISHED_BATCH) {
+            let existing = fetch_published_blocks(db, slice_col, chunk).await?;
+            let mut upserts: Vec<(u8, Vec<u8>)> = Vec::new();
+            let mut deletes: Vec<u8> = Vec::new();
+            for &bucket in chunk {
+                let updates = entries(*slice, bucket);
+                if updates.is_empty() {
+                    continue;
+                }
+                let existed = existing.contains_key(&bucket);
+                let current = existing.get(&bucket).map_or(&[][..], Vec::as_slice);
+                let merged = merge_published_block(current, &updates);
+                if merged.is_empty() {
+                    if existed {
+                        deletes.push(bucket);
+                    }
+                } else {
+                    upserts.push((bucket, merged));
+                }
+            }
+            if !upserts.is_empty() {
+                let mut sql = String::from(
+                    "INSERT INTO published_buckets(slice, bucket, entries) VALUES (?, ?, ?)",
+                );
+                for _ in 1..upserts.len() {
+                    sql.push_str(", (?, ?, ?)");
+                }
+                sql.push_str(
+                    " ON CONFLICT(slice, bucket) DO UPDATE SET entries = excluded.entries",
+                );
+                let mut query = db.query(&sql);
+                for (bucket, bytes) in upserts {
+                    query = query
+                        .bind(slice_col)
+                        .bind(i64::from(bucket))
+                        .bind(DbValue::Blob(bytes));
+                }
+                query.execute().await.map_err(|error| {
+                    QueueError::Sql(format!("published bucket upsert: {error}"))
+                })?;
+            }
+            if !deletes.is_empty() {
+                let sql = format!(
+                    "DELETE FROM published_buckets WHERE slice = ? AND bucket IN ({})",
+                    placeholders(deletes.len())
+                );
+                let mut query = db.query(&sql).bind(slice_col);
+                for bucket in deletes {
+                    query = query.bind(i64::from(bucket));
+                }
+                query.execute().await.map_err(|error| {
+                    QueueError::Sql(format!("published bucket delete: {error}"))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Merge published `rows` into `published_buckets` (a non-zero mask
+/// upserts, a zero mask deletes, empty buckets are removed). Used by
+/// fixture seeding and tests.
+///
+/// # Errors
+/// `QueueError::Sql`/`QueueError::Invariant` on a failed statement.
 pub async fn write_published(db: &DurableDb, rows: &[PublishedRow]) -> Result<(), QueueError> {
-    let entry = |&(slice, key, mask): &PublishedRow| (slice_column(slice), hex::encode(key), mask);
-    let upserts: Vec<_> = rows.iter().filter(|row| row.2 != 0).map(entry).collect();
-    let deletes: Vec<_> = rows.iter().filter(|row| row.2 == 0).map(entry).collect();
-    execute_listed(
-        db,
-        "INSERT INTO published(slice, key, mask) \
-         SELECT json_extract(value, '$[0]'), unhex(json_extract(value, '$[1]')), \
-                json_extract(value, '$[2]') \
-         FROM json_each(?) WHERE true \
-         ON CONFLICT(slice, key) DO UPDATE SET mask = excluded.mask",
-        &upserts,
-        "published upsert",
-    )
-    .await?;
-    execute_listed(
-        db,
-        "DELETE FROM published WHERE (slice, key) IN \
-         (SELECT json_extract(value, '$[0]'), unhex(json_extract(value, '$[1]')) \
-          FROM json_each(?))",
-        &deletes,
-        "published delete",
-    )
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut grouped: std::collections::BTreeMap<
+        SliceId,
+        std::collections::BTreeMap<u8, std::collections::BTreeMap<IdKey, u8>>,
+    > = std::collections::BTreeMap::new();
+    for &(slice, key, mask) in rows {
+        grouped
+            .entry(slice)
+            .or_default()
+            .entry(published_bucket(&key))
+            .or_default()
+            .insert(key, mask);
+    }
+    let dirty_slices: Vec<(SliceId, Vec<u8>)> = grouped
+        .iter()
+        .map(|(&slice, buckets)| (slice, buckets.keys().copied().collect()))
+        .collect();
+    write_published_changes(db, &dirty_slices, |slice, bucket| {
+        grouped
+            .get_mut(&slice)
+            .and_then(|buckets| buckets.remove(&bucket))
+            .map_or_else(Vec::new, |keys| keys.into_iter().collect())
+    })
     .await
 }
 
@@ -1115,7 +1428,7 @@ struct PendingSubmit {
 /// whose parts span them. Feed it the tail page after page with
 /// [`feed`](Self::feed), then [`finish`](Self::finish).
 ///
-/// The `published` table holds the masks as of the snapshot watermark
+/// `published_buckets` holds the masks as of the snapshot watermark
 /// the tail starts after, and the graph the changes the replayed rows
 /// made so far. Before each event that consults a published mask — a
 /// completed `Submit`, a slice report — the replay asks the graph what
@@ -1317,6 +1630,12 @@ mod tests {
 
     async fn store() -> DurableDb {
         test_db::memory_db().await.expect("db")
+    }
+
+    async fn read_digests(db: &DurableDb, slots: &[u32]) -> Result<Digests, QueueError> {
+        let mut digests = Digests::default();
+        read_digests_into(db, slots, &mut digests).await?;
+        Ok(digests)
     }
 
     #[tokio::test]
@@ -1599,10 +1918,8 @@ mod tests {
             .expect("rewrite");
         let read = read_digests(&db, &[7]).await.expect("reread");
         assert_eq!(read.digest_for_test(7), Some(digest(9)));
-        // A batch past one statement's bound still lands every slot.
-        let many: Vec<FreshDigest> = (0..2 * u32::try_from(LIST_BATCH).unwrap() + 5)
-            .map(|slot| (100 + slot, digest(4)))
-            .collect();
+        // A batch spanning all 1,024 buckets with many slots per bucket still lands every slot.
+        let many: Vec<FreshDigest> = (0..8_197u32).map(|slot| (100 + slot, digest(4))).collect();
         write_digests(&db, &many).await.expect("many");
         let slots: Vec<u32> = many.iter().map(|&(slot, _)| slot).collect();
         let read = read_digests(&db, &slots).await.expect("many read");
@@ -2711,6 +3028,8 @@ mod tests {
         graph.compact();
         let plan = graph.snapshot_plan();
         assert!(plan.all, "compaction requests a full snapshot");
+        let digest_buckets = graph.digest_dirty_buckets();
+        let published_slices = graph.published_dirty_slices();
         let graph_ref = &graph;
         let mut emitted = 0usize;
         let err = write_snapshot_parts(
@@ -2729,7 +3048,10 @@ mod tests {
                 }
                 Ok(next)
             },
-            |after, limit| graph_ref.published_page(after, limit),
+            &digest_buckets,
+            |bucket| graph_ref.digest_bucket_entries(bucket),
+            &published_slices,
+            |slice, bucket| graph_ref.published_bucket_entries(slice, bucket),
             &graph_ref.meter,
             &GraphCell::default(),
             NOW_MS + 1_000,
@@ -3007,5 +3329,113 @@ mod tests {
             .filter(|s| s.sql.starts_with("DELETE FROM snapshot_chunks"))
             .count();
         assert_eq!(idle_deletes, 0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_flushes_thousands_of_fresh_digests_into_at_most_1024_blocks() {
+        let (db, log) = test_db::counting_memory_db().await.expect("db");
+        let cell = GraphCell::default();
+        let mut graph = Graph::default();
+        let count = 3_000u32;
+        let tree = SubmissionTree {
+            source: SubmissionSource::CacheMiss,
+            roots: (0..count).collect(),
+            nodes: (0..count).map(|i| node(&format!("pack-{i:04}"))).collect(),
+        };
+        let events: Vec<_> = submission_events(&tree).collect();
+        let appended = append_events(&db, None, &events, 0).await.expect("append");
+        apply_events(&db, &mut graph, &logged(&events, 0, appended)).await;
+        assert_eq!(graph.digest_overlay_len(), count as usize);
+
+        log.lock().expect("log").clear();
+        write_snapshot(&db, &mut graph, &cell, NOW_MS)
+            .await
+            .expect("snapshot");
+        assert_eq!(graph.digest_overlay_len(), 0);
+
+        let digest_written: u64 = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|s| s.sql.contains("INSERT INTO node_digest_blocks"))
+            .map(|s| s.rows_written)
+            .sum();
+        assert!(
+            digest_written > 0
+                && digest_written <= u64::from(crate::scheduler::graph::DIGEST_BUCKETS),
+            "3,000 fresh slots must flush into <= 1,024 digest blocks, got {digest_written}"
+        );
+        let stored_rows: i64 = db
+            .query("SELECT COUNT(*) FROM node_digest_blocks")
+            .fetch_scalar()
+            .await
+            .expect("count");
+        assert_eq!(
+            stored_rows,
+            i64::from(crate::scheduler::graph::DIGEST_BUCKETS)
+        );
+
+        let slots: Vec<u32> = (0..count).collect();
+        let read = read_digests(&db, &slots).await.expect("read all slots");
+        for slot in slots {
+            assert!(read.holds(slot), "slot {slot} missing after snapshot flush");
+        }
+    }
+
+    #[tokio::test]
+    async fn published_buckets_bound_full_slice_io_at_64_rows_and_delete_empty_buckets() {
+        let (db, log) = test_db::counting_memory_db().await.expect("db");
+        let slice: SliceId = (3, 7);
+        let mut rows: Vec<PublishedRow> = Vec::with_capacity(4_000);
+        for i in 0..4_000u32 {
+            let hash = blake3::hash(&i.to_le_bytes());
+            let mut key = IdKey::default();
+            key.copy_from_slice(&hash.as_bytes()[..16]);
+            rows.push((slice, key, u8::try_from((i % 7) + 1).expect("mask")));
+        }
+
+        log.lock().expect("log").clear();
+        write_published(&db, &rows).await.expect("write slice");
+        let written: u64 = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|s| s.sql.contains("INSERT INTO published_buckets"))
+            .map(|s| s.rows_written)
+            .sum();
+        assert!(
+            written > 0 && written <= u64::from(PUBLISHED_BUCKETS),
+            "4,000 published keys must write <= 64 buckets, got {written}"
+        );
+
+        let mut needs = PublishedNeeds::default();
+        let _ = crate::scheduler::graph::PublishedSource::members(&mut needs, slice)
+            .expect("record slice");
+        log.lock().expect("log").clear();
+        let mut fetched = read_published(&db, &needs).await.expect("read full slice");
+        let read_rows: u64 = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|s| s.sql.contains("FROM published_buckets"))
+            .map(|s| s.rows_read)
+            .sum();
+        assert!(
+            read_rows > 0 && read_rows <= u64::from(PUBLISHED_BUCKETS),
+            "full-slice read of 4,000 keys must read <= 64 rows, got {read_rows}"
+        );
+        let members = crate::scheduler::graph::PublishedSource::members(&mut fetched, slice)
+            .expect("members");
+        assert_eq!(members.len(), 4_000);
+
+        // Retire every key in the slice: every bucket becomes empty and must be deleted.
+        let retire: Vec<PublishedRow> = rows.iter().map(|&(s, k, _)| (s, k, 0)).collect();
+        write_published(&db, &retire).await.expect("retire all");
+        let remaining: i64 = db
+            .query("SELECT COUNT(*) FROM published_buckets")
+            .fetch_scalar()
+            .await
+            .expect("count remaining");
+        assert_eq!(remaining, 0, "empty published buckets must be deleted");
     }
 }

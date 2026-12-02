@@ -628,3 +628,56 @@ async fn capacity_fixture_fills_enterprise_dispatch_slots() {
         (500, 50)
     );
 }
+
+/// Modulo-1024 `node_digest_blocks` keeps `GET /tasks` flat across
+/// fixture sizes (`grew()` is false from 1k to 8k+ rows, capped at
+/// `<= 1,024` rows read at every scale, and `<= 500` for an unblocked
+/// 500-row listing).
+#[tokio::test]
+async fn get_tasks_is_flat_across_1k_and_8k_fixtures() {
+    let settings = SchedulerSettings::default();
+    let drive = drives::DRIVES
+        .iter()
+        .find(|d| d.name == "GET /tasks")
+        .expect("GET /tasks drive");
+    let mut measured = Vec::new();
+    for queue_rows in [1_000u32, 8_000] {
+        let shape = FixtureShape { queue_rows };
+        let (db, log) = counting_memory_db().await.expect("counting db");
+        let cell = GraphCell::default();
+        fixture::seed(&db, &cell, shape, &settings, drives::HOST_NOW_MS)
+            .await
+            .expect("seed");
+        let ctx = DriveContext::host(cell);
+        let row = run_one_drive(&db, shape, &settings, &ctx, &log, drive)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(
+            row.rows_read <= 1_024,
+            "GET /tasks at {queue_rows} read {} rows (> 1024)",
+            row.rows_read
+        );
+        measured.push(row);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "row counts fit f64 exactly to 2^53"
+    )]
+    {
+        assert!(
+            !grew(measured[0].rows_read as f64, measured[1].rows_read as f64),
+            "GET /tasks rows_read grew from 1k ({}) to 8k ({})",
+            measured[0].rows_read,
+            measured[1].rows_read
+        );
+        assert!(
+            !grew(
+                measured[0].rows_written as f64,
+                measured[1].rows_written as f64
+            ),
+            "GET /tasks rows_written grew from 1k ({}) to 8k ({})",
+            measured[0].rows_written,
+            measured[1].rows_written
+        );
+    }
+}

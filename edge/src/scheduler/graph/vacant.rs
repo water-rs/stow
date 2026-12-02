@@ -3,7 +3,7 @@
 //! A wave that publishes vacates nearly every slot of the slab, so the
 //! set costs a bit per slot rather than the four bytes a heap of slot
 //! numbers does. The lowest vacant slot is always the one taken next:
-//! the `node_digests` rows are keyed by state slot, and a graph rebuilt
+//! `node_digest_blocks` entries are keyed by state slot, and a graph rebuilt
 //! from a snapshot and the log tail must allocate the slots the live one
 //! did.
 
