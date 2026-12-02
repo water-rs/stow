@@ -340,7 +340,13 @@ fn release_gate_requires_full_nightly_certification() {
     );
 
     // Every heavy certification leg runs unconditionally on the resolved SHA.
-    for job in ["mock-e2e", "traffic-cost", "preheat-cost", "release-flow"] {
+    for job in [
+        "mock-e2e",
+        "traffic-cost",
+        "preheat-cost",
+        "production-wave",
+        "release-flow",
+    ] {
         assert_eq!(
             at(&wf, &format!("jobs.{job}.if")).map(scalar).as_deref(),
             Some("github.ref_type != 'tag'"),
@@ -478,6 +484,53 @@ fn release_gate_parallelizes_cost_legs_without_dropping_coverage() {
 }
 
 #[test]
+fn release_gate_projects_monthly_cloudflare_quotas() {
+    let wf = load_yaml(".github/workflows/release-gate.yml");
+
+    // `projection` enforces monthly Cloudflare DO (90%) and Worker (80%)
+    // allowances over the sharded traffic-cost, preheat-cost, and
+    // production-wave artifacts (stow#1820).
+    assert_eq!(
+        at(&wf, "jobs.projection.if").map(scalar).as_deref(),
+        Some("github.ref_type != 'tag'")
+    );
+    let projection_needs: BTreeSet<String> = string_list(at(&wf, "jobs.projection.needs"))
+        .into_iter()
+        .collect();
+    assert_eq!(
+        projection_needs,
+        BTreeSet::from([
+            "resolve".to_owned(),
+            "tools".to_owned(),
+            "traffic-cost".to_owned(),
+            "preheat-cost".to_owned(),
+            "production-wave".to_owned(),
+        ])
+    );
+    let projection_run = steps_of(&wf, "jobs.projection.steps")
+        .iter()
+        .filter_map(|step| field(step, "run").map(scalar))
+        .find(|run| run.contains("traffic-cost project"))
+        .expect("projection must run `traffic-cost project`");
+    for needle in [
+        "budget-small.json",
+        "budget-after.json",
+        "worker-cpu.json",
+        "preheat-cost/linux/preheat-cost-report.json",
+        "preheat-cost/linux-arm/preheat-cost-report.json",
+        "preheat-cost/macos/preheat-cost-report.json",
+        "preheat-cost/windows/preheat-cost-report.json",
+        "production-wave.json",
+        "launch-model.toml",
+    ] {
+        assert!(
+            projection_run.contains(needle),
+            "projection missing {needle}: {projection_run}"
+        );
+    }
+}
+
+#[test]
 fn release_gate_verdict_and_release_pr() {
     let wf = load_yaml(".github/workflows/release-gate.yml");
 
@@ -493,6 +546,8 @@ fn release_gate_verdict_and_release_pr() {
         "traffic-cost".to_owned(),
         "traffic-cost-verdict".to_owned(),
         "preheat-cost".to_owned(),
+        "production-wave".to_owned(),
+        "projection".to_owned(),
     ]);
     let gate_needs: BTreeSet<String> = string_list(at(&wf, "jobs.gate.needs"))
         .into_iter()

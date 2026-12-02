@@ -73,11 +73,12 @@ pub struct ProjectArgs {
     /// The Worker CPU report `traffic-cost cpu` wrote.
     #[arg(long)]
     pub cpu: PathBuf,
-    /// The Preheat cost job's `preheat-cost-report.json`. Required: there
-    /// is no traffic-only projection, because a stable release's wave
-    /// and the daily resubmit are part of every month's bill.
-    #[arg(long)]
-    pub preheat: PathBuf,
+    /// One or more Preheat cost `preheat-cost-report.json` files (repeat
+    /// `--preheat` once per runner-family shard). Required: there is no
+    /// traffic-only projection, because a stable release's wave and the
+    /// daily resubmit are part of every month's bill.
+    #[arg(long, required = true)]
+    pub preheat: Vec<PathBuf>,
     /// The Production wave job's `production-wave.json`: the node count
     /// the preheat costs scale to. Required for the same reason.
     #[arg(long)]
@@ -1299,7 +1300,11 @@ pub async fn run(args: &ProjectArgs, output: Output) -> stow_types::error::Resul
     let small: SchedulerBudgetReport = super::read_json("budget report", &args.small).await?;
     let after: SchedulerBudgetReport = super::read_json("budget report", &args.after).await?;
     let cpu: WorkerCpuReport = super::read_json("Worker CPU report", &args.cpu).await?;
-    let preheat: MeasuredReport = super::read_json("preheat cost report", &args.preheat).await?;
+    let mut preheat_reports = Vec::with_capacity(args.preheat.len());
+    for path in &args.preheat {
+        preheat_reports.push(super::read_json("preheat cost report", path).await?);
+    }
+    let preheat = MeasuredReport::merge(preheat_reports).map_err(|error| stow_error!("{error}"))?;
     let production: ProductionWave = super::read_json("production wave", &args.production).await?;
     let model = super::read_model(&args.model).await?;
     let report = project_with(
