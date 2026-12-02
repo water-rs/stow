@@ -4,27 +4,25 @@ This document describes how to deploy the production trust topology:
 
 ```
 GitHub Actions ──records artifact (keyless-signed)─► GHCR (OCI)
-     ▲                                               │
-     │ workflow_dispatch                             │ reads + verifies
-     │                                               ▼
+     ▲  │                                            │
+     │  │ alarm batch settle (Actions API + records) │ reads + verifies
+     │  ▼                                            ▼
      └─── Scheduler DO ──► Edge Worker
-                               ▲
-     GitHub webhook ──workflow_run──┘
 ```
 
 CI is the only producer of artifacts and writes them — bundles and
-records alike — straight into GHCR; the edge learns build completion
-from GitHub's `workflow_run` webhook; end users only ever talk to the
-edge. Detailed trust analysis lives in
+records alike — straight into GHCR; the scheduler learns build completion
+in batch inside its alarm pass from GitHub Actions and GHCR; end users
+only ever talk to the edge. Detailed trust analysis lives in
 [`ARCHITECTURE.md`](ARCHITECTURE.md#trust-boundaries).
 
 ## One-time Cloudflare setup
 
 The production manifest is [`edge/Skyzen.toml`](../edge/Skyzen.toml). It
 declares the `Scheduler` Durable Object with its
-`v1` class declaration, the eight runtime `[[secret]]` names (never values), the
+`v1` class declaration, the six runtime `[[secret]]` names (never values), the
 non-secret `vars`, and the path-scoped `stow.waterui.dev/api/*` Worker route via
-`[cloudflare.raw]` routes (Cloudflare Pages owns the `stow.waterui.dev` custom domain).
+[cloudflare.raw] routes (Cloudflare Pages owns the `stow.waterui.dev` custom domain).
 
 1. Set the Worker secrets. Each name must be declared in `[[secret]]`
    first, which the manifest already does:
@@ -34,8 +32,6 @@ non-secret `vars`, and the path-scoped `stow.waterui.dev/api/*` Worker route via
    skyzen secret set STOW_POW_CHALLENGE_SECRET  # HMAC key for enqueue-admission challenges
    skyzen secret set TURNSTILE_SECRET_KEY       # Turnstile secret key paired with the site's Turnstile site key
    skyzen secret set CF_ANALYTICS_TOKEN         # API token with Analytics Engine read, used by GET /api/v1/stats
-   skyzen secret set STOW_GITHUB_WEBHOOK_SECRET # HMAC key verifying GitHub's repository workflow_run webhook (below)
-   skyzen secret set WORKFLOW_WEBHOOK_SECRET    # HMAC key verifying GitHub's org/enterprise workflow_job webhook (below)
    skyzen secret set STOW_NEWRELEASES_WEBHOOK_SECRET # HMAC key verifying newreleases.io deliveries (below)
    skyzen secret set STOW_STATS_SALT_SECRET     # key for the daily install-hash salt of the usage statistics
    ```
@@ -47,11 +43,9 @@ non-secret `vars`, and the path-scoped `stow.waterui.dev/api/*` Worker route via
    queries against the Analytics Engine SQL API. The `CF_ACCOUNT_ID`
    var in the manifest names the account those queries run under.
 
-   The shared webhook secrets on the edge write surface are
-   `STOW_GITHUB_WEBHOOK_SECRET` (repository `workflow_run` deliveries),
-   `WORKFLOW_WEBHOOK_SECRET` (organization/enterprise `workflow_job`
-   deliveries), and `STOW_NEWRELEASES_WEBHOOK_SECRET` (newreleases.io
-   channel-release notifications). Every operator/CI-facing trusted endpoint
+   The only shared webhook secret on the edge write surface is
+   `STOW_NEWRELEASES_WEBHOOK_SECRET` (newreleases.io channel-release
+   notifications). Every operator/CI-facing trusted endpoint
    still authenticates a GitHub identity, never a shared token (see
    [Trusted-endpoint authentication](#trusted-endpoint-authentication)),
    and every mutation runs through `operations.yml` (see
@@ -468,13 +462,6 @@ Required GitHub Actions secrets:
   token against it.
 - `CF_ANALYTICS_TOKEN` → Worker `CF_ANALYTICS_TOKEN` — the
   Analytics-Engine-read API token `GET /api/v1/stats` queries with.
-- `STOW_GITHUB_WEBHOOK_SECRET` → Worker `STOW_GITHUB_WEBHOOK_SECRET` —
-  the HMAC key of the repository's `workflow_run` webhook (see GitHub
-  webhook below); the repository secret and the webhook's secret hold
-  the same value.
-- `WORKFLOW_WEBHOOK_SECRET` → Worker `WORKFLOW_WEBHOOK_SECRET` — the HMAC key
-  of the organization/enterprise `workflow_job` webhook delivered to
-  `/api/v1/github/workflow-run`.
 - `STOW_NEWRELEASES_WEBHOOK_SECRET` → Worker `STOW_NEWRELEASES_WEBHOOK_SECRET` —
   signing secret for newreleases.io `rust-lang/rust` release notifications.
 - `STOW_STATS_SALT_SECRET` → Worker `STOW_STATS_SALT_SECRET` — daily salt
@@ -674,33 +661,24 @@ the Workers Paid account allowance of 250 Cron Triggers
 Cron Triggers per account"). The `POST /periodic/dispatch` drive in
 `edge/src/scheduler/drives.rs` pins the zero-row budget.
 
-### GitHub webhooks — `workflow_run` and `workflow_job`
+### Batch completion settlement and enterprise occupancy polling
 
-Task completion reaches the scheduler through GitHub's webhook, not
-through CI: `build-crate.yml` sets `run-name` to `<rustc>-<task_id>` and a
-repository webhook POSTs `workflow_run` `completed` (and unowned
-`in_progress`) events to `https://stow.waterui.dev/api/v1/github/workflow-run`
-(verified with `STOW_GITHUB_WEBHOOK_SECRET`), while organization/enterprise
-`workflow_job` deliveries share the same endpoint (verified with
-`WORKFLOW_WEBHOOK_SECRET`). Configure the repository webhook once in repo
-settings:
+No GitHub repository or organization webhooks are required:
 
-- **Payload URL:** `https://stow.waterui.dev/api/v1/github/workflow-run`
-- **Content type:** `application/json`
-- **Secret:** the `STOW_GITHUB_WEBHOOK_SECRET` value (the edge verifies
-  `X-Hub-Signature-256` with it)
-- **Events:** *Workflow runs* only
-- **Active:** on
-
-The route acts only on `build-crate.yml` and `resolve-request.yml` runs
-dispatched on a release tag (`head_branch` is `v<MAJOR.MINOR.PATCH>`; any
-release tag, since a run the previous release dispatched still completes
-after a deploy), and forwards only the deliveries the scheduler consumes (see
-`AGENTS.md`, Architecture). On a build run's `completed` it parses
-`display_title` into the run's rustc and task id and forwards the run's outcome to the scheduler's
-`POST /tasks/complete-run`. A `success` conclusion counts only once the
-records artifact its publish job pushed (tagged by run id and attempt)
-exists in GHCR, so a spoofed success cannot mint a catalog entry.
+- **Build and resolve-request settlement:** `build-crate.yml` sets `run-name`
+  to `<rustc>-<task_id>` and `resolve-request.yml` sets `run-name` to
+  `resolve-a<attempt>-<request_id>`. While builds are in flight or human
+  requests are active, the scheduler's Durable Object alarm wakes every
+  `STOW_BATCH_SETTLE_INTERVAL_SECS` (default `30` s; `0` alarms when idle),
+  lists active and completed runs via the GitHub Actions API, verifies the
+  records artifact in GHCR on `success` conclusions (tagged by run id and
+  attempt), commits all completions in one batched log append, and refills
+  freed slots in the same pass.
+- **Enterprise occupancy yielding:** `enterprise-occupancy.yml` runs every
+  30 minutes via the edge Cron Trigger (`*/30 * * * *`), polls active runs
+  across the GitHub App's other installations, and posts a single
+  `EnterpriseOccupancySnapshot` to `POST /api/v1/admin/enterprise/occupancy`
+  (0 SQL rows, 45-minute TTL).
 
 Failed completions carry the run id and attempt. The scheduler checks the
 attempt's `verify source failure` job before excluding an independently

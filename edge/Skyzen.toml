@@ -7,12 +7,6 @@ workers_dev = false
 [cloudflare.vars]
 GITHUB_APP_ID = "4985635"
 GITHUB_APP_INSTALLATION_ID = "162649982"
-# The App's slug — its bot login (`<slug>[bot]`) is the
-# `triggering_actor` a scheduler-dispatched run carries, which is how
-# the webhook tells own runs from external ones (stow#940). A wrong
-# value only re-adds own runs' `in_progress` forwards — the cost, not
-# a correctness break.
-GITHUB_APP_SLUG = "stow-ci"
 GITHUB_REPO = "water-rs/stow"
 GHCR_BASE_URL = "https://ghcr.io"
 STOW_DISPATCH_MIN_AGE_MINUTES = "5"
@@ -24,6 +18,10 @@ STOW_DISPATCH_MIN_AGE_MINUTES = "5"
 STOW_MAX_CONCURRENT_JOBS = "45"
 STOW_MAX_CONCURRENT_MACOS_JOBS = "11"
 STOW_STALE_DISPATCH_MINUTES = "60"
+# Interval between scheduler DO alarm batch-settlement passes while builds or
+# human requests are live (stow#1819): 30 s = at most 120 alarms/h while
+# building, 0 when idle.
+STOW_BATCH_SETTLE_INTERVAL_SECS = "30"
 # Enqueue-admission scaling: one extra proof-of-work bit per 50 pending
 # tasks, floored at STOW_POW_MIN_BITS and capped at 24 bits.
 # Floor on enqueue proof-of-work difficulty: an enqueue is never free,
@@ -118,11 +116,6 @@ name = "GITHUB_APP_PRIVATE_KEY"
 
 [[secret]]
 name = "STOW_POW_CHALLENGE_SECRET"
-
-# HMAC secret verifying GitHub's workflow_run webhook deliveries to
-# /api/v1/github/workflow-run — the scheduler's completion channel.
-[[secret]]
-name = "STOW_GITHUB_WEBHOOK_SECRET"
 
 # HMAC secret verifying newreleases.io deliveries to
 # /api/v1/newreleases/release — the new-stable-release wake for preheat.

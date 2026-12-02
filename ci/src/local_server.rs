@@ -36,8 +36,6 @@ use async_net::TcpListener;
 use executor_core::tokio::TokioGlobal;
 use futures_lite::stream;
 use futures_util::StreamExt as _;
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
 use skyzen::Server;
 use skyzen::extract::Query;
 use skyzen::routing::{CreateRouteNode, Params, Route, Router};
@@ -49,12 +47,10 @@ use stow_types::local_ci::{
     LocalCiSeededStatus,
 };
 use stow_types::runs::VERDICT_STEPS;
-use tokio::time::{Duration, sleep};
-use zenwave::{Client, ResponseExt};
 
 use crate::runners::{Runner, RunnerPool};
 
-type HmacSha256 = Hmac<Sha256>;
+const LOCAL_APP_BOT_LOGIN: &str = "mock-stow-ci[bot]";
 
 /// One task's `build-crate.yml` concurrency group: the run the group
 /// runs and the one queued behind it.
@@ -71,21 +67,10 @@ struct GroupRuns {
 /// Per-process state injected into every `/dispatch` invocation.
 #[derive(Clone)]
 pub struct LocalServerState {
-    /// Edge URL prefix (no trailing slash) — the `workflow_run` webhook
-    /// posts to `{edge_url}/api/v1/github/workflow-run`.
-    pub edge_url: String,
-    /// Shared secret the webhook signature is computed with — the
-    /// `STOW_GITHUB_WEBHOOK_SECRET` binding's local value.
-    pub webhook_secret: String,
     /// Filesystem path to the mock cosign private key.
     pub mock_private_key_path: String,
     /// Root directory the mock OCI registry serves out of.
     pub mock_registry_root: String,
-    /// The App's slug — the `GITHUB_APP_SLUG` the edge deploys under.
-    /// Every run dispatched through this server reports
-    /// `triggering_actor.login` = `<slug>[bot]`; seeded runs report
-    /// [`stow_types::local_ci::SEEDED_RUN_OPERATOR_LOGIN`] (stow#940).
-    pub app_slug: String,
     /// Every dispatched run's state, served by `GET /tasks`.
     pub runs: Arc<Mutex<BTreeMap<String, LocalCiRun>>>,
     /// Every run's job rows by run id — the rows GitHub's jobs
@@ -133,7 +118,6 @@ pub struct LocalServerState {
 impl std::fmt::Debug for LocalServerState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalServerState")
-            .field("edge_url", &self.edge_url)
             .field("mock_registry_root", &self.mock_registry_root)
             .field("listen", &self.listen)
             .finish_non_exhaustive()
@@ -144,19 +128,13 @@ impl LocalServerState {
     /// Assemble the state `serve` runs with; `listen` is overwritten by
     /// the bound address once the socket opens.
     pub fn new(
-        edge_url: String,
-        webhook_secret: String,
         mock_private_key_path: String,
         mock_registry_root: String,
-        app_slug: String,
         runners: RunnerPool,
     ) -> Self {
         Self {
-            edge_url,
-            webhook_secret,
             mock_private_key_path,
             mock_registry_root,
-            app_slug,
             runs: Arc::new(Mutex::new(BTreeMap::new())),
             jobs: Arc::new(Mutex::new(BTreeMap::new())),
             cancels: Arc::new(Mutex::new(BTreeSet::new())),
@@ -177,12 +155,6 @@ impl LocalServerState {
     pub fn with_release_forge(mut self, root: PathBuf) -> Self {
         self.release = Some(Arc::new(crate::local_release::ReleaseForge::new(root)));
         self
-    }
-
-    /// The `triggering_actor.login` a run dispatched through this
-    /// server reports — the App's bot login, `<slug>[bot]`.
-    fn app_bot_login(&self) -> String {
-        format!("{}[bot]", self.app_slug)
     }
 
     /// A fresh run or job id — GitHub assigns every dispatch and every
@@ -221,7 +193,7 @@ impl LocalServerState {
                 delivery_errors: Vec::new(),
                 task_id: None,
                 built: false,
-                triggering_actor_login: self.app_bot_login(),
+                triggering_actor_login: LOCAL_APP_BOT_LOGIN.to_owned(),
             });
         status.clone_into(&mut entry.status);
         entry.conclusion = conclusion.map(str::to_owned);
@@ -372,18 +344,6 @@ impl LocalServerState {
             if let Some(error) = error {
                 entry.error = Some(error.to_owned());
             }
-        }
-    }
-
-    /// Record one refused `workflow_run` delivery attempt.
-    fn record_delivery_error(&self, workflow_run_id: u64, error: &str) {
-        if let Some(run) = self
-            .runs
-            .lock()
-            .expect("runs mutex poisoned")
-            .get_mut(&workflow_run_id.to_string())
-        {
-            run.delivery_errors.push(error.to_owned());
         }
     }
 
@@ -889,6 +849,7 @@ fn run_response(state: &LocalServerState, run_id: u64) -> Response {
             "path": run.path,
             "event": "workflow_dispatch",
             "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+            "head_repository": {"full_name": stow_types::trusted_builder::REPOSITORY},
             "triggering_actor": {"login": run.triggering_actor_login},
         }),
         StatusCode::OK,
@@ -1182,7 +1143,7 @@ async fn dispatch(
         },
         "resolve-request" => {
             match serde_json::from_value::<RequestDispatch>(event.client_payload) {
-                Ok(dispatch) => dispatch_resolve(state, dispatch),
+                Ok(dispatch) => dispatch_resolve(&state, &dispatch),
                 Err(error) => json_response(
                     &bad_request(&format!("resolve-request payload: {error}")),
                     StatusCode::BAD_REQUEST,
@@ -1218,6 +1179,7 @@ async fn dispatch(
         | "index-publish-cron"
         | "demand-feed"
         | "build-failure-digest"
+        | "enterprise-occupancy"
         | "test"
         | "release-gate"
         | "preheat-projects"
@@ -1255,7 +1217,7 @@ fn bad_request(error: &str) -> serde_json::Value {
 /// when the publish settles.
 fn dispatch_build(state: LocalServerState, task: BuildTaskPayload) -> Response {
     let workflow_run_id = state.allocate_id();
-    let run = task_workflow_run(&state, &task, workflow_run_id, "queued", None, None);
+    let run = task_workflow_run(&state, &task, workflow_run_id);
     state.mark_run(
         workflow_run_id,
         run.workflow_file,
@@ -1282,7 +1244,7 @@ fn dispatch_build(state: LocalServerState, task: BuildTaskPayload) -> Response {
             }
             (_, superseded) => {
                 if let Some(superseded_id) = superseded {
-                    tokio::spawn(cancel_superseded(state.clone(), superseded_id));
+                    cancel_superseded(&state, superseded_id);
                 }
                 group.pending = Some(workflow_run_id);
                 false
@@ -1299,26 +1261,15 @@ fn dispatch_build(state: LocalServerState, task: BuildTaskPayload) -> Response {
 }
 
 /// The pending run a newer dispatch in its concurrency group replaced:
-/// its jobs never ran, its `completed`/`cancelled` `workflow_run`
-/// delivery goes out as any cancellation's does — the scheduler must
-/// see it to re-queue the task rather than record a failure (stow#877).
-async fn cancel_superseded(state: LocalServerState, workflow_run_id: u64) {
+/// its jobs never ran, and its `completed`/`cancelled` state is observed
+/// by the scheduler's alarm reconciliation so the task is re-queued
+/// rather than failed (stow#877, stow#1819).
+fn cancel_superseded(state: &LocalServerState, workflow_run_id: u64) {
     let Some(task) = state.task_payload(workflow_run_id) else {
         return;
     };
     state.close_unstarted_job(workflow_run_id, build_job_name(&task), "cancelled");
     state.skip_job(workflow_run_id);
-    let report = task_workflow_run(
-        &state,
-        &task,
-        workflow_run_id,
-        "completed",
-        Some("cancelled"),
-        None,
-    );
-    if let Err(error) = post_workflow_run(&state, &report).await {
-        state.record_error(workflow_run_id, &format!("workflow_run webhook: {error}"));
-    }
     state.set_task(workflow_run_id, "completed", Some("cancelled"), None);
 }
 
@@ -1401,15 +1352,7 @@ async fn drive_task(state: LocalServerState, task: BuildTaskPayload, workflow_ru
     if let Some(error) = &run_error {
         state.record_error(workflow_run_id, error);
     }
-    let report = task_workflow_run(
-        &state,
-        &task,
-        workflow_run_id,
-        "completed",
-        Some(conclusion),
-        failure,
-    );
-    let reported = post_workflow_run(&state, &report).await;
+    let report = task_workflow_run(&state, &task, workflow_run_id);
     state.mark_run(
         workflow_run_id,
         report.workflow_file,
@@ -1417,28 +1360,15 @@ async fn drive_task(state: LocalServerState, task: BuildTaskPayload, workflow_ru
         "completed",
         Some(conclusion),
     );
-    if let Err(error) = reported {
-        tracing::error!(
-            task_id = %task.task_id,
-            %error,
-            "failed to report local CI build run via webhook"
-        );
-        state.record_error(workflow_run_id, &format!("workflow_run webhook: {error}"));
-    }
     promote_pending(&state, &task.task_id);
 }
 
 /// The early-exit path of [`drive_task`]: the records marker exists, so
-/// the run delivers `in_progress`, skips its build, re-tags the
-/// existing records manifest under its own `records-<…>-<run_id>-<1>`
-/// tag — the webhook's per-run check still resolves — and completes
-/// `success` having compiled nothing (`built` stays `false`).
+/// the run skips its build, re-tags the existing records manifest under
+/// its own `records-<…>-<run_id>-<1>` tag, and completes `success` having
+/// compiled nothing (`built` stays `false`).
 async fn early_exit(state: LocalServerState, task: BuildTaskPayload, workflow_run_id: u64) {
     state.set_task(workflow_run_id, "in_progress", None, None);
-    let started = task_workflow_run(&state, &task, workflow_run_id, "in_progress", None, None);
-    if let Err(error) = post_workflow_run(&state, &started).await {
-        tracing::warn!(task_id = %task.task_id, %error, "in_progress delivery refused");
-    }
     state.close_unstarted_job(workflow_run_id, build_job_name(&task), "skipped");
     let publish_job = state.begin_job(workflow_run_id, publish_job_name(), PUBLISH_JOB_STEPS);
     // Re-tag AND re-sign — readers bind the signature to the tag they
@@ -1460,17 +1390,6 @@ async fn early_exit(state: LocalServerState, task: BuildTaskPayload, workflow_ru
     } else {
         "success"
     };
-    let report = task_workflow_run(
-        &state,
-        &task,
-        workflow_run_id,
-        "completed",
-        Some(conclusion),
-        error.clone(),
-    );
-    if let Err(error) = post_workflow_run(&state, &report).await {
-        state.record_error(workflow_run_id, &format!("workflow_run webhook: {error}"));
-    }
     state.set_task(
         workflow_run_id,
         "completed",
@@ -1480,18 +1399,14 @@ async fn early_exit(state: LocalServerState, task: BuildTaskPayload, workflow_ru
     promote_pending(&state, &task.task_id);
 }
 
-/// A `resolve-request` dispatch (stow#428): the stub absorbs the hop
-/// the admit pass pays, records the run and reports `in_progress`
-/// through the same signed `workflow_run` webhook a real Actions job
-/// emits when its job starts. The resolve itself — `stow-admin request
-/// resolve`, its outcome report, run completion — is not simulated:
-/// the record the admit pass wrote stays `resolving` here until the
-/// operator drives the resolve for real.
-fn dispatch_resolve(state: LocalServerState, dispatch: RequestDispatch) -> Response {
+/// A `resolve-request` dispatch (stow#428): records the run as `in_progress`
+/// so the scheduler alarm's `resolve-request.yml` listing observes it
+/// (`accepted` → `resolving`) until the operator drives `stow-admin request
+/// resolve` to report the outcome.
+fn dispatch_resolve(state: &LocalServerState, dispatch: &RequestDispatch) -> Response {
     let workflow_run_id = state.allocate_id();
     let display_title =
         stow_types::records::resolve_run_title(dispatch.attempt, &dispatch.request_id);
-    let run_key = resolve_run_key(&dispatch);
     state.mark_run(
         workflow_run_id,
         stow_types::trusted_builder::RESOLVE_WORKFLOW_FILE,
@@ -1501,25 +1416,11 @@ fn dispatch_resolve(state: LocalServerState, dispatch: RequestDispatch) -> Respo
     );
     let report = WorkflowRunReport {
         workflow_run_id,
-        run_key,
         workflow_file: stow_types::trusted_builder::RESOLVE_WORKFLOW_FILE,
         display_title,
-        action: "in_progress",
-        conclusion: None,
         html_url: format!("http://{}/tasks/{workflow_run_id}", state.listen),
-        triggering_actor_login: state.app_bot_login(),
-        error: None,
     };
     let response = dispatch_response(&report);
-    tokio::spawn(async move {
-        if let Err(error) = post_workflow_run(&state, &report).await {
-            tracing::error!(
-                request_id = %dispatch.request_id,
-                %error,
-                "failed to report resolve run in_progress via webhook"
-            );
-        }
-    });
     json_response(&response, StatusCode::ACCEPTED)
 }
 
@@ -1684,12 +1585,6 @@ async fn drive_stages(run: &TaskRun) -> Result<(), String> {
         return Ok(());
     }
     state.set_task(workflow_run_id, "in_progress", None, None);
-    let started = task_workflow_run(state, &run.task, workflow_run_id, "in_progress", None, None);
-    if let Err(error) = post_workflow_run(state, &started).await {
-        // A refused `in_progress` lands in `delivery_errors` and is
-        // retried by the caller's clock — the run still builds.
-        tracing::warn!(task_id = %run.task.task_id, %error, "in_progress delivery refused");
-    }
 
     let build_job = state.begin_job(workflow_run_id, build_job_name(&run.task), BUILD_JOB_STEPS);
     let layout = match build_stage(run).await {
@@ -1915,7 +1810,6 @@ fn untrusted_command(run: &TaskRun, runner: &Runner) -> async_process::Command {
     for name in [
         "SCHEDULER_URL",
         "STOW_EDGE_URL",
-        "STOW_GITHUB_WEBHOOK_SECRET",
         "GH_TOKEN",
         "GITHUB_TOKEN",
         "GHCR_TOKEN",
@@ -2085,133 +1979,30 @@ async fn retag_records(
     ))
 }
 
-/// The `workflow_run` event a mock run reports — the fields GitHub's
-/// payload carries that the edge's signature check, authority boundary
-/// and title correlation consume. `run_key` (task id or request id)
-/// identifies the workflow's title context; `workflow_run_id` is the
-/// per-dispatch identity shared by the response and callback.
+/// The dispatched workflow run identity returned to callers and recorded
+/// in the local CI's run listing.
 struct WorkflowRunReport {
-    /// The id allocated for this dispatch. Every response and webhook for
-    /// the run carries this captured value.
+    /// The id allocated for this dispatch.
     workflow_run_id: u64,
-    run_key: String,
     /// The workflow file — `build-crate.yml` or `resolve-request.yml`.
     workflow_file: &'static str,
     display_title: String,
-    /// `in_progress` or `completed` — GitHub's `action` field.
-    action: &'static str,
-    /// `success`/`failure` — present on `completed` deliveries only.
-    conclusion: Option<&'static str>,
     /// The run's link — the mock's own `GET /tasks` page.
     html_url: String,
-    /// `triggering_actor.login` — every run this server was dispatched
-    /// reports the App's bot login (stow#940).
-    triggering_actor_login: String,
-    /// Failure detail worth logging alongside the report.
-    error: Option<String>,
-}
-
-fn resolve_run_key(dispatch: &RequestDispatch) -> String {
-    format!("{}:{}", dispatch.request_id, dispatch.attempt)
 }
 
 /// A dispatched task run's report under `build-crate.yml`'s run-name.
-/// `conclusion` and `error` are present on `completed` reports only.
 fn task_workflow_run(
     state: &LocalServerState,
     task: &BuildTaskPayload,
     workflow_run_id: u64,
-    action: &'static str,
-    conclusion: Option<&'static str>,
-    error: Option<String>,
 ) -> WorkflowRunReport {
     WorkflowRunReport {
         workflow_run_id,
-        run_key: task.task_id.clone(),
         workflow_file: stow_types::trusted_builder::WORKFLOW_FILE,
         display_title: stow_types::records::run_title(task.rustc_version.as_str(), &task.task_id),
-        action,
-        conclusion,
         html_url: format!("http://{}/tasks/{workflow_run_id}", state.listen),
-        triggering_actor_login: state.app_bot_login(),
-        error,
     }
-}
-
-/// POST a synthetic `workflow_run` webhook to the edge — the exact
-/// event shape and signature header GitHub delivers, so the mock edge
-/// verifies the same HMAC the production one does.
-async fn post_workflow_run(
-    state: &LocalServerState,
-    run: &WorkflowRunReport,
-) -> stow_types::error::Result<()> {
-    const MAX_ATTEMPTS: u32 = 5;
-    if let Some(error) = &run.error {
-        tracing::warn!(run_key = %run.run_key, %error, "workflow_run reports {:?}", run.conclusion);
-    }
-    // The production pin: same path/branch/event/repository fields the
-    // webhook requires, with the run title the workflow stamps.
-    let payload = serde_json::json!({
-        "action": run.action,
-        "repository": {"full_name": stow_types::trusted_builder::REPOSITORY},
-        "workflow_run": {
-            "id": run.workflow_run_id,
-            // The local server models a fresh run per dispatch — every
-            // run is attempt 1, the same attempt the records push above
-            // tags the artifact under.
-            "run_attempt": RUN_ATTEMPT,
-            "name": run.workflow_file,
-            "path": format!(".github/workflows/{}", run.workflow_file),
-            "event": "workflow_dispatch",
-            "display_title": run.display_title,
-            "head_branch": stow_types::trusted_builder::RELEASE_TAG,
-            "conclusion": run.conclusion,
-            "html_url": run.html_url,
-            "head_repository": {"full_name": stow_types::trusted_builder::REPOSITORY},
-            "triggering_actor": {"login": run.triggering_actor_login},
-        },
-    });
-    let body = serde_json::to_vec(&payload)?;
-    let signature = {
-        let mut mac = HmacSha256::new_from_slice(state.webhook_secret.as_bytes())
-            .map_err(|error| stow_types::stow_error!("init webhook HMAC: {error}"))?;
-        mac.update(&body);
-        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
-    };
-    let url = format!(
-        "{}/api/v1/github/workflow-run",
-        state.edge_url.trim_end_matches('/')
-    );
-    let mut last_error: Option<stow_types::error::Error> = None;
-    for attempt in 0..MAX_ATTEMPTS {
-        let attempt_result = async {
-            let mut client = zenwave::client();
-            client
-                .post(&url)?
-                .header("X-GitHub-Event", "workflow_run")?
-                .header("X-Hub-Signature-256", &signature)?
-                .header("Content-Type", "application/json")?
-                .bytes_body(body.clone())
-                .await?
-                .error_for_status()
-                .await?;
-            Ok::<(), zenwave::Error>(())
-        }
-        .await;
-        match attempt_result {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                state.record_delivery_error(run.workflow_run_id, &error.to_string());
-                last_error = Some(stow_types::stow_error!("POST {url}: {error}"));
-                if attempt + 1 < MAX_ATTEMPTS {
-                    sleep(Duration::from_millis(250)).await;
-                }
-            }
-        }
-    }
-    Err(last_error.unwrap_or_else(|| {
-        stow_types::stow_error!("post_workflow_run: all {MAX_ATTEMPTS} attempts failed")
-    }))
 }
 
 #[cfg(test)]
@@ -2234,9 +2025,6 @@ mod tests {
         LocalServerState::new(
             String::new(),
             String::new(),
-            String::new(),
-            String::new(),
-            "mock-stow-ci".to_owned(),
             // Runner directories are never created: these tests run stubbed
             // stages or fake executables that read no cargo home.
             RunnerPool::new(
@@ -2260,14 +2048,9 @@ mod tests {
         let state = state();
         let first = WorkflowRunReport {
             workflow_run_id: state.allocate_id(),
-            run_key: "task".to_owned(),
             workflow_file: "build-crate.yml",
             display_title: "1.86.0-abc123".to_owned(),
-            action: "completed",
-            conclusion: None,
             html_url: String::new(),
-            triggering_actor_login: state.app_bot_login(),
-            error: None,
         };
         let first_response = dispatch_response(&first);
         state.mark_run(
@@ -2280,14 +2063,9 @@ mod tests {
 
         let second = WorkflowRunReport {
             workflow_run_id: state.allocate_id(),
-            run_key: first.run_key.clone(),
             workflow_file: first.workflow_file,
             display_title: first.display_title.clone(),
-            action: first.action,
-            conclusion: None,
             html_url: String::new(),
-            triggering_actor_login: state.app_bot_login(),
-            error: None,
         };
         let second_response = dispatch_response(&second);
         state.mark_run(

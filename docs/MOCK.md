@@ -259,7 +259,7 @@ cargo build --release -p stow-cli --features mock-verify -p stow-build --feature
          │ POST /api/v1/admin/index/published (index report)      ▼
 ┌──────────────────────────────┐  POST {STOW_LOCAL_CI_URL}/dispatch  ┌──────────────┐
 │ wrangler dev (port 8788)     │────────────────────────────────────►│ stow-build   │
-│ stow-edge wasm + miniflare   │  POST /api/v1/github/workflow-run   │ local CI     │
+│ stow-edge wasm + miniflare   │  GET .../actions/workflows/.../runs │ local CI     │
 │ Durable Object               │◄────────────────────────────────────│ port 28124   │
 └──────────┬───────────────────┘                                     └─────┬────────┘
            │ GET /api/v1/bundles/{rustc_version}/{digest} (bundle bytes), POST /api/v1/admissions │ bundles + records
@@ -273,9 +273,9 @@ cargo build --release -p stow-cli --features mock-verify -p stow-build --feature
 
 The trust path is unchanged from production: stow-build signs and
 pushes the bundle and the records artifact to the mock registry — it
-never calls the edge — and reports completion through the same
-`workflow_run` webhook shape GitHub sends, HMAC-signed with the
-fixture's `STOW_GITHUB_WEBHOOK_SECRET`. `stow-admin index report` then
+never calls the edge — and the scheduler alarm polls the local CI's
+workflow-runs API (`STOW_BATCH_SETTLE_INTERVAL_SECS = 1` in mock) to
+settle completions in batch. `stow-admin index report` then
 tells the scheduler which identities each published slice serves.
 
 The edge's mutating routes take only a workflow's OIDC token run on
@@ -360,9 +360,6 @@ the scheduler store has not been initialized yet.
 **Terminal 3 — local CI dispatch endpoint:**
 
 ```sh
-STOW_EDGE_URL=http://127.0.0.1:8788 \
-STOW_GITHUB_WEBHOOK_SECRET=mock-github-webhook-secret \
-GITHUB_APP_SLUG=stow-ci \
 STOW_MOCK_PRIVATE_KEY_PATH=/tmp/stow-bench/keys/private.pem \
 STOW_MOCK_REGISTRY_ROOT=/tmp/stow-bench/mock-registry \
 target/release/stow-build serve --listen 127.0.0.1:28124

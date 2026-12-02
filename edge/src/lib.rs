@@ -78,5 +78,3 @@ mod scheduler_client;
 // logic is what the tests exercise — test builds need them on host too.
 #[cfg(any(target_arch = "wasm32", test))]
 mod release_hook;
-#[cfg(any(target_arch = "wasm32", test))]
-mod webhook;

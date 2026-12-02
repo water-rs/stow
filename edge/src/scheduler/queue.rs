@@ -168,7 +168,11 @@ pub struct SchedulerSettings {
     /// family — the smallest pool in the org's fleet.
     pub max_concurrent_macos_jobs: u32,
     pub dispatch_min_age_minutes: u32,
+    /// Maximum age of an in-flight dispatch lease before stale recovery reclaims it.
     pub stale_dispatch_minutes: u32,
+    /// Interval between alarm batch-settlement passes while builds or human
+    /// requests are live (`STOW_BATCH_SETTLE_INTERVAL_SECS`, stow#1819).
+    pub batch_settle_interval_secs: u32,
     /// Pending-queue depth at which [`enqueue`] refuses miss-lane
     /// submits. Human-lane tasks and [`enqueue_trusted`] callers are
     /// exempt.
@@ -254,6 +258,7 @@ impl Default for SchedulerSettings {
             max_concurrent_macos_jobs: DEFAULT_MAX_CONCURRENT_MACOS_JOBS,
             dispatch_min_age_minutes: DEFAULT_DISPATCH_MIN_AGE_MINUTES,
             stale_dispatch_minutes: DEFAULT_STALE_DISPATCH_MINUTES,
+            batch_settle_interval_secs: stow_types::api::DEFAULT_BATCH_SETTLE_INTERVAL_SECS,
             max_queue_pending: DEFAULT_MAX_QUEUE_PENDING,
             human_daily_task_budget: DEFAULT_HUMAN_DAILY_TASK_BUDGET,
             min_dispatch_value: DEFAULT_MIN_DISPATCH_VALUE,

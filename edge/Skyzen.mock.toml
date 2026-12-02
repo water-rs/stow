@@ -7,10 +7,6 @@ workers_dev = false
 [cloudflare.vars]
 GHCR_BASE_URL = "http://127.0.0.1:28123"
 GITHUB_REPO = "water-rs/stow"
-# Mock value for the App's slug — the local CI stamps `<slug>[bot]` as
-# `triggering_actor` on the runs it was dispatched, which is what the
-# webhook's `in_progress` filter reads (stow#940).
-GITHUB_APP_SLUG = "mock-stow-ci"
 # The audience the mock OIDC issuer (`stow-mock-registry oidc-token`)
 # signs — every mutating route takes only a workflow's OIDC token
 # (stow#955), so the two must agree; a test in mock-registry pins it.
@@ -43,6 +39,9 @@ STOW_MAX_QUEUE_PENDING = "100000"
 # the lease must sit well above any drive's run time or stale recovery
 # would reclaim fixture rows mid-measurement (stow#786).
 STOW_STALE_DISPATCH_MINUTES = "10080"
+# Fast 1 s batch-settlement cadence on the local mock stack so e2e and cost
+# runs settle completed local CI runs promptly without waiting 30 s per layer.
+STOW_BATCH_SETTLE_INTERVAL_SECS = "1"
 # Unlock the scheduler Durable Object's budget probe (/budget, /budget/seed)
 # — the workerd cost harness drives it via `stow-admin scheduler budget`.
 # Never set on production deploys.
@@ -53,7 +52,6 @@ STOW_SCHEDULER_BUDGET = "1"
 # on fixture writes. Production stays at the Skyzen.toml value.
 STOW_COST_BUDGET_MULTIPLIER = "10000"
 STOW_POW_CHALLENGE_SECRET = "mock-pow-challenge-secret"
-STOW_GITHUB_WEBHOOK_SECRET = "mock-github-webhook-secret"
 STOW_NEWRELEASES_WEBHOOK_SECRET = "mock-newreleases-webhook-secret"
 # Cloudflare's documented always-pass Turnstile test pair: any token sent
 # through the request API verifies in the mock deployment. The site key

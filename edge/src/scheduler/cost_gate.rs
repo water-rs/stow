@@ -325,21 +325,24 @@ async fn capacity_drives_include_external_occupancy() {
     .await
     .expect("seed fixture");
     let ctx = DriveContext::host(cell);
-    super::routes::task_run_update(
-        ctx.loaded(),
-        &db,
-        &stow_types::api::TaskRunUpdate {
-            task_id: stow_types::fixture::named_task_id(
-                "external-capacity",
-                1,
-                "x86_64-unknown-linux-gnu",
-            ),
-            github_run_id: "9000200000".to_owned(),
-        },
-        drives::HOST_NOW_MS,
-    )
-    .await
-    .expect("external run");
+    ctx.loaded().with(|graph| {
+        graph.reconcile_runs(
+            &[stow_types::ci::CiRunListing {
+                workflow_run_id: 9_000_200_000,
+                title: format!(
+                    "1.85.0-{}",
+                    stow_types::fixture::named_task_id(
+                        "external-capacity",
+                        1,
+                        "x86_64-unknown-linux-gnu",
+                    )
+                ),
+                family: Some(stow_types::api::RunnerFamily::Linux),
+                status: stow_types::ci::CiRunStatus::InProgress,
+            }],
+            drives::HOST_NOW_MS,
+        );
+    });
     assert_eq!(ctx.loaded().with(|graph| graph.external_total()), 1);
     for name in ["POST /dispatch-cap", "alarm pass (stale recovery)"] {
         let drive = drives::DRIVES

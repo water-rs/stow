@@ -10,7 +10,6 @@ const SCHEDULER_SUBMIT_URL: &str = "https://scheduler.internal/tasks/submit";
 const SCHEDULER_SUBMIT_TRUSTED_URL: &str = "https://scheduler.internal/tasks/submit/trusted";
 const SCHEDULER_SUBMIT_IDS_URL: &str = "https://scheduler.internal/tasks/submit/ids";
 const SCHEDULER_COMPLETE_RUN_URL: &str = "https://scheduler.internal/tasks/complete-run";
-const SCHEDULER_RUN_UPDATE_URL: &str = "https://scheduler.internal/tasks/run-update";
 const SCHEDULER_ENTERPRISE_OCCUPANCY_URL: &str = "https://scheduler.internal/enterprise/occupancy";
 const SCHEDULER_REQUESTS_URL: &str = "https://scheduler.internal/requests";
 const SCHEDULER_STATUS_URL: &str = "https://scheduler.internal/status";
@@ -123,25 +122,13 @@ pub async fn send_task_ids(
     post_json_as(namespace, SCHEDULER_SUBMIT_IDS_URL, request, actor).await
 }
 
-/// The `workflow_run` webhook's completion channel for a
-/// `build-crate.yml` run (stow#876): `POST /tasks/complete-run`
-/// carries the verified outcome — one forward per task, one task per
-/// run.
+/// Operator / watchdog completion reconciliation channel:
+/// `POST /tasks/complete-run` applies a verified build outcome.
 pub async fn send_run_complete(
     namespace: &CfDurableNamespace,
     report: &stow_types::api::WorkflowRunComplete,
 ) -> Result<(), SchedulerClientError> {
     send_json(namespace, SCHEDULER_COMPLETE_RUN_URL, report).await
-}
-
-/// The `workflow_run` webhook's `in_progress` channel for a
-/// `build-crate.yml` run: `POST /tasks/run-update` moves the bound row
-/// `dispatched` → `running` (stow#876).
-pub async fn send_task_run_update(
-    namespace: &CfDurableNamespace,
-    update: &stow_types::api::TaskRunUpdate,
-) -> Result<(), SchedulerClientError> {
-    send_json(namespace, SCHEDULER_RUN_UPDATE_URL, update).await
 }
 
 /// The enterprise runner occupancy polling channel (stow#1819):
@@ -213,23 +200,6 @@ pub async fn send_request_outcome(
         &format!("{SCHEDULER_REQUESTS_URL}/{request_id}/outcome"),
         body,
         actor,
-    )
-    .await
-}
-
-/// The `workflow_run` webhook's lifecycle channel for a
-/// `resolve-request.yml` run: `in_progress` marks the record
-/// `resolving`; `completed` is the failure backstop for a run that
-/// never reported an outcome.
-pub async fn send_request_run_update(
-    namespace: &CfDurableNamespace,
-    request_id: &str,
-    update: &stow_types::api::RequestRunUpdate,
-) -> Result<(), SchedulerClientError> {
-    send_json(
-        namespace,
-        &format!("{SCHEDULER_REQUESTS_URL}/{request_id}/run-update"),
-        update,
     )
     .await
 }

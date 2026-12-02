@@ -34,10 +34,6 @@ pub struct PeakArgs {
     /// for a smoke run, `1.0` for the launch rate.
     #[arg(long, default_value_t = 1.0)]
     pub rate_scale: f64,
-    /// Absolute events per second for each build workflow delivery lane.
-    /// Omitted uses the launch model and global rate multiplier.
-    #[arg(long)]
-    pub build_callback_eps: Option<f64>,
     /// Per-lane p99 bound in milliseconds — the serialization sanity
     /// check, not a latency SLO.
     #[arg(long, default_value_t = 10_000.0)]
@@ -108,8 +104,6 @@ struct LoadReport {
     duration_secs: u64,
     /// `rate_scale` the lanes ran at.
     rate_scale: f64,
-    /// Explicit build delivery rate, independent of other traffic, when supplied.
-    build_callback_eps: Option<f64>,
     /// The bounded number of independent request slots in each lane.
     max_in_flight_per_lane: usize,
     /// Per-lane stats keyed by lane name.
@@ -268,12 +262,9 @@ async fn run_lane(
     duration: Duration,
     concurrency: usize,
 ) -> LaneStats {
-    // Prepared identities and callback rearming each have one owner;
-    // ready + take must stay in the same request slot. Other lanes overlap.
-    let concurrency = if matches!(
-        lane.fire,
-        lanes::Fire::WorkflowRun(_) | lanes::Fire::HumanLifecycle(_)
-    ) {
+    // Prepared human-lifecycle identities have one owner; ready + take
+    // must stay in the same request slot. Other lanes overlap.
+    let concurrency = if matches!(lane.fire, lanes::Fire::HumanLifecycle(_)) {
         1
     } else {
         concurrency
@@ -397,13 +388,8 @@ pub async fn run(edge: &Edge, args: &PeakArgs, output: Output) -> stow_types::er
 
 async fn drive(edge: &Edge, args: &PeakArgs) -> stow_types::error::Result<LoadReport> {
     let model = super::read_model(&args.lanes.model).await?;
-    let lanes = lanes::build_lanes(
-        &args.lanes,
-        &model,
-        args.rate_scale,
-        args.build_callback_eps,
-    )
-    .map_err(|error| stow_error!("{error}"))?;
+    let lanes = lanes::build_lanes(&args.lanes, &model, args.rate_scale)
+        .map_err(|error| stow_error!("{error}"))?;
 
     let duration = Duration::from_secs(args.duration_secs);
     let concurrency = match args.max_in_flight_per_lane {
@@ -428,7 +414,6 @@ async fn drive(edge: &Edge, args: &PeakArgs) -> stow_types::error::Result<LoadRe
     let report = LoadReport {
         duration_secs: args.duration_secs,
         rate_scale: args.rate_scale,
-        build_callback_eps: args.build_callback_eps,
         max_in_flight_per_lane: concurrency.get(),
         lanes: lanes_map,
         breaches,
@@ -532,8 +517,88 @@ mod tests {
         assert_eq!(stats.latencies_ms.len(), 4);
     }
 
+    fn human_prep_failure_router(request_id: String) -> axum::Router {
+        let prepared_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let admitted_id = request_id.clone();
+        let outcome_id = request_id;
+        let targets: Vec<serde_json::Value> = stow_types::api::CI_TARGET_TRIPLES
+            .iter()
+            .map(|target| {
+                serde_json::json!({
+                    "target": target,
+                    "state": "queued"
+                })
+            })
+            .collect();
+        axum::Router::new()
+            .route(
+                "/api/v1/crates/serde/versions",
+                axum::routing::get(move || {
+                    let prepared_calls = prepared_calls.clone();
+                    async move {
+                        if prepared_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "crate_name": "serde",
+                                    "versions": ["1.0.219"]
+                                })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({"error": "versions failed"})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/requests/{id}",
+                axum::routing::get(|| async { axum::http::StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/api/v1/requests",
+                axum::routing::post(move || {
+                    let admitted_id = admitted_id.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "request_id": admitted_id,
+                            "crate_name": "serde",
+                            "version": "1.0.219",
+                            "features_json": "[]",
+                            "rustc_version": "1.99.1",
+                            "status": "accepted",
+                            "targets": []
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/scheduler/requests/{id}/outcome",
+                axum::routing::post(move || {
+                    let outcome_id = outcome_id.clone();
+                    let targets = targets.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "request_id": outcome_id,
+                            "crate_name": "serde",
+                            "version": "1.0.219",
+                            "features_json": "[]",
+                            "rustc_version": "1.99.1",
+                            "status": "enqueued",
+                            "targets": targets
+                        }))
+                    }
+                }),
+            )
+            .fallback(|| async { "complete body" })
+    }
+
     #[tokio::test]
     async fn preparation_failure_preserves_completed_requests_and_other_lanes() {
+        let token_file = tempfile::NamedTempFile::new().expect("token file");
+        std::fs::write(token_file.path(), "resolve-token\n").expect("write token");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -541,36 +606,17 @@ mod tests {
             "http://{}",
             listener.local_addr().expect("address")
         ));
-        let rearmed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let router = axum::Router::new()
-            .route(
-                "/api/v1/admin/scheduler/budget/rearm",
-                axum::routing::post(move || {
-                    let rearmed = rearmed.clone();
-                    async move {
-                        if rearmed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                            (
-                                axum::http::StatusCode::OK,
-                                axum::Json(serde_json::json!({"armed": [0]})),
-                            )
-                        } else {
-                            (
-                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                                axum::Json(serde_json::json!({"error": "rearm failed"})),
-                            )
-                        }
-                    }
-                }),
-            )
-            .fallback(|| async { "complete body" });
+        let request_id = stow_types::api::request_id("serde", "1.0.219", "[]", "1.99.1");
+        let router = human_prep_failure_router(request_id);
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.expect("serve");
         });
-        let callback = super::Lane {
-            name: "callback",
+        let human = super::Lane {
+            name: "human-lifecycle",
             eps: 10.0,
-            fire: super::lanes::Fire::WorkflowRun(
-                super::lanes::CallbackLane::new("secret".to_owned(), 100_000).expect("callback"),
+            fire: super::lanes::Fire::HumanLifecycle(
+                super::super::human::HumanLane::new(token_file.path().to_path_buf(), "1.99.1")
+                    .expect("human lane"),
             ),
             expected: |status| status == 200,
         };
@@ -584,7 +630,7 @@ mod tests {
         let duration = Duration::from_millis(150);
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             futures_util::join!(
-                super::run_lane(&callback, &edge, start, duration, 1),
+                super::run_lane(&human, &edge, start, duration, 1),
                 super::run_lane(&healthy, &edge, start, duration, 1),
             )
         })
@@ -596,13 +642,9 @@ mod tests {
         assert_eq!(failed.statuses.get(&200), Some(&1));
         assert_eq!(failed.latencies_ms.len(), 1);
         assert_eq!(failed.observations.len(), 1);
-        let observations = serde_json::to_value(&failed.observations).expect("observations");
-        assert!(observations[0]["phases_ms"]["body"].is_number());
-        assert!(observations[0]["started_ms"].is_number());
-        assert!(observations[0]["preparation_ms"].is_number());
         assert_eq!(failed.preparation_errors.len(), 1);
         assert!(failed.requests >= failed.required_requests);
-        let breaches = super::lane_breaches(&callback, &failed, f64::INFINITY);
+        let breaches = super::lane_breaches(&human, &failed, f64::INFINITY);
         assert_eq!(breaches.len(), 1);
         assert!(breaches[0].contains("preparation failed"));
         assert!(breaches[0].contains("503"));

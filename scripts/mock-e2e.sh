@@ -7,8 +7,8 @@
 #      `stow-build serve` (28124), running the scheduler store reset
 #      the deploy pipeline runs before the new build takes traffic
 #   3. submit one small registry crate (itoa, latest 1.0.x, host target)
-#      through `stow-admin` and wait for the scheduler to report
-#      completion via the local CI's `workflow_run` webhook POST
+#      through `stow-admin` and wait for the scheduler alarm to settle
+#      completion from the local CI's completed-run listing
 #   4. export the signed artifact index from the registry's records
 #      artifacts, publish it back, report each slice to the scheduler
 #      gate (`stow-admin index export` + `index publish` +
@@ -1231,9 +1231,6 @@ fi
         STOW_VERIFY_MODE="mock-key" \
         STOW_CACHE_DIR="$WORK_DIR/ci-cache" \
         SCHEDULER_URL="$SCHEDULER_URL" \
-        STOW_EDGE_URL="$EDGE_URL" \
-        STOW_GITHUB_WEBHOOK_SECRET="mock-github-webhook-secret" \
-        GITHUB_APP_SLUG="mock-stow-ci" \
         STOW_MOCK_PRIVATE_KEY_PATH="$WORK_DIR/keys/private.pem" \
         STOW_MOCK_REGISTRY_ROOT="$WORK_DIR/mock-registry" \
         GH_TOKEN="$EDGE_BEARER" \

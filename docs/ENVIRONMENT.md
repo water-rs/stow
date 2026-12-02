@@ -152,8 +152,8 @@ The runner exposes subcommands for every CI build stage: `stow-build build --out
 the untrusted stage (compiles the task's crate, writes task, plan and blobs
 into `<dir>`); `stow-build publish --input-dir <dir>` is the trusted stage
 (validates `<dir>`, then pushes and signs the bundle plus the task's
-records artifact into GHCR — GitHub's `workflow_run` webhook reports
-the run, so publish never calls the edge); `stow-build verify-failure`,
+records artifact into GHCR — the scheduler alarm settles completions from
+GitHub Actions and GHCR directly, so publish never calls the edge); `stow-build verify-failure`,
 `stow-build records-exist`, and `stow-build repack`
 handle failure classification, pre-build records checks, and registry sweeps;
 and `stow-build serve --listen <host:port>` is the dev-only local dispatch
@@ -185,12 +185,9 @@ endpoint. `build` and `publish` read the task from the dispatch event file
 | `STOW_PROVISIONAL_BUILD` | build, publish, records-exist | `1`/`true` when the build runs against a pre-release toolchain staged on `https://dev-static.rust-lang.org` (`0`/`false` or unset for shipped stable toolchains; any other value fails fast). In provisional mode `build` consumes `provisional-index.<target>.<rustc>` slices matching the compiler commit, `publish` stamps `provisional: true` on `BuildRecords`, and `records-exist` / `publish` ignore `built-*` markers whose `provisional` flag or `rustc_full_version` disagrees. Set automatically by `.github/actions/build-environment/resolve-toolchain-source.py`. |
 | `STOW_EXPECTED_RUSTC_FULL_VERSION` | build, publish, records-exist | Optional exact `rustc --version` string (including commit hash and date, e.g. `rustc 1.99.0 (a1b2c3d4e 2026-08-17)`) that the installed toolchain must match before building, checking existing records, or publishing. Guards pre-release and release-day waves against a compiler respin. Set automatically by `.github/actions/build-environment/resolve-toolchain-source.py` and `preheat-admin.yml`. |
 | `RUSTUP_DIST_SERVER` | build, publish, `preheat-admin.yml` | Standard rustup distribution server override, set to `https://dev-static.rust-lang.org` exclusively during pre-release preheat waves so `dtolnay/rust-toolchain` installs the staged upcoming stable release before release day. Any other pre-release dist server is refused. |
-| `STOW_EDGE_URL` | serve | Edge base URL the local server's `workflow_run` webhook POSTs to. Required. |
-| `STOW_GITHUB_WEBHOOK_SECRET` | serve | HMAC key the webhook signature is computed with — the same value the edge verifies `X-Hub-Signature-256` against. Required. |
-| `GITHUB_APP_SLUG` | serve | The App slug the server renders into `triggering_actor.login` (`<slug>[bot]`) on the `workflow_run` deliveries of every run it was dispatched — the value the edge's `GITHUB_APP_SLUG` binding names, so the webhook reads its own runs as dispatched by the App. Required. |
 | `STOW_MOCK_PRIVATE_KEY_PATH` / `STOW_MOCK_REGISTRY_ROOT` | serve | Mock cosign signing key and mock registry root the local dispatcher populates. Required. |
 | `STOW_MOCK_GIT_ROOT` | serve | Optional. A directory of bare `<owner>/<repo>.git` repositories; when set, the server also answers the mock GitHub REST (`/api/v3/…`) and GraphQL (`/api/graphql`) endpoints `scripts/release-flow-e2e.sh` runs release-plz and the release scripts against (`docs/MOCK.md`). Unset, those routes are refused. |
-| `STOW_LOCAL_CI_STUB` | serve | **Mock/test-only.** When set (any value), the local CI server short-circuits each task's build and publish work — the dispatch POST the budget probe and the launch-load run measure stays real, while a stubbed run still pushes the task's (empty) records artifact and completes through the same signed `workflow_run` webhook. |
+| `STOW_LOCAL_CI_STUB` | serve | **Mock/test-only.** When set (any value), the local CI server short-circuits each task's build and publish work — the dispatch POST the budget probe and the launch-load run measure stays real, while a stubbed run still pushes the task's (empty) records artifact and marks the run completed for the scheduler alarm to settle. |
 | `RUST_LOG` | unset (defaults to `info,stow_oci::client=debug`) | Standard tracing-env-filter directive. The default keeps `stow_oci`'s per-attempt registry retry lines — `debug` for end users (stow#633), visible in CI logs here. |
 
 Toolchain environment passthrough does not itself grant filesystem access.
@@ -346,7 +343,6 @@ oidc-token`.
 | `STOW_TRAFFIC_SIZES` | `100000 480000` | The two fixture sizes, small then large, the budget pass measures; an event drive whose rows grow by more than 10% + 50 between them fails (the wake and the snapshot write follow the stored bulk and are held by their row budgets). The CPU pass, the peak drive and the post-load pass run on the small one. |
 | `STOW_TRAFFIC_DURATION_SECS` | `1800` | Seconds of peak-rate drive. |
 | `STOW_TRAFFIC_SEGMENTS` | `4` | Segments the drive runs in; the edge restarts between them to bound `wrangler dev`'s per-request memory retention. |
-| `STOW_TRAFFIC_BUILD_CALLBACK_EPS` | unset | Optional absolute events per second for each build workflow delivery lane in the mock peak test; other lanes retain their model rates and global multiplier. |
 | `STOW_TRAFFIC_RATE_SCALE` | `1.0` | Multiplier over the launch model's peak rates. |
 | `STOW_TRAFFIC_MAX_JOBS` | Manifest defaults | Overrides both the budget probe's dispatch limit and the running mock scheduler's total dispatch cap. Unset preserves the production manifest's probe limit and the mock manifest's runtime limit. |
 | `STOW_TRAFFIC_MAX_MACOS_JOBS` | Scheduler default | Overrides the running mock scheduler's macOS dispatch cap. |
@@ -402,10 +398,8 @@ oidc-token`.
 | `TURNSTILE_HOSTNAME` | `stow.waterui.dev` | Hostname the Turnstile widget is registered for; a `POST /api/v1/requests` token whose siteverify report names another host is rejected `hostname-mismatch`. Mock fixtures use `example.com`, the hostname Cloudflare's test keys always report. |
 | `TURNSTILE_SECRET_KEY` | _required_ (secret) | Turnstile secret key the worker posts to siteverify for `POST /api/v1/requests` token checks. Never logged or returned in a response. Mock fixtures use the always-pass test secret `1x0000000000000000000000000000000AA`; production deploys source it from the `STOW_TURNSTILE_SECRET_KEY` repository secret. |
 | `GITHUB_APP_ID` / `GITHUB_APP_INSTALLATION_ID` | `4985635` / `162649982` | The `stow-ci` GitHub App's ID and its installation ID on `water-rs`. Required when `STOW_LOCAL_CI_URL` is unset. |
-| `GITHUB_APP_SLUG` | `stow-ci` | The App's slug — its bot login (`<slug>[bot]`) is the `triggering_actor` a scheduler-dispatched `build-crate.yml` run reports, which is how the webhook tells the scheduler's own runs from operator-dispatched ones (stow#940). Required always, including under `STOW_LOCAL_CI_URL`: the mock CI stamps the mock manifest's value on its dispatches, so the same check applies there. |
+| `STOW_BATCH_SETTLE_INTERVAL_SECS` | `30` (`1` in mock) | Scheduler alarm batch-settlement interval in seconds while builds are in flight or human requests are active (0 alarms when idle). Controls how often the scheduler lists active/completed Actions runs, verifies signed GHCR records, settles completed tasks in one batched append, and refills freed slots. |
 | `GITHUB_APP_PRIVATE_KEY` | _required when STOW_LOCAL_CI_URL is unset_ (secret) | The App's private-key PEM. The scheduler signs an RS256 JWT with it (WebCrypto) and exchanges it for an installation token that authorizes `workflow_dispatch` — the App needs **Actions: Read and write** on `GITHUB_REPO` (deliberately no `issues`: the edge is untrusted serving infrastructure; the `incident` issue record is the watchdog's job). The token is cached in the Durable Object's SQL storage while more than 5 minutes of validity remain. Deploy jobs source it from the `STOW_APP_PRIVATE_KEY` repository secret — the same one release-plz uses. |
-| `STOW_GITHUB_WEBHOOK_SECRET` | _required_ (secret) | HMAC-SHA256 secret verifying GitHub repository `workflow_run` deliveries (`X-Hub-Signature-256`) on `POST /api/v1/github/workflow-run`. |
-| `WORKFLOW_WEBHOOK_SECRET` | _required_ (secret) | HMAC-SHA256 secret verifying GitHub organization/enterprise `workflow_job` deliveries (`X-Hub-Signature-256`) on `POST /api/v1/github/workflow-run`. |
 | `STOW_NEWRELEASES_WEBHOOK_SECRET` | _required_ (secret) | Signing secret of the newreleases.io webhook on `rust-lang/rust` releases (stow#880), verifying `X-Newreleases-Signature` (hex HMAC-SHA256 of `<X-Newreleases-Timestamp>.<body>`, timestamp inside ±300 s) on `POST /api/v1/newreleases/release`. |
 
 ### Demand feed (stow#523)

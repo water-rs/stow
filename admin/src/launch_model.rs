@@ -162,14 +162,12 @@ fn classify_path(method: &str, path: &str) -> Option<RouteKind> {
         ("POST", "/api/v1/admissions") => Some(RouteKind::Admission),
         ("POST", "/api/v1/enqueue") => Some(RouteKind::EnqueueRedemption),
         ("POST", "/api/v1/requests") => Some(RouteKind::HumanRequest),
-        // Priced from fixed shapes, never from the window: a build
-        // run's and a resolve run's webhook deliveries and a request's
-        // outcome post by their lifecycle (`stow_types::forwards`), a
+        // Priced from fixed shapes, never from the window: a request's
+        // outcome post by its lifecycle (`stow_types::forwards`), a
         // trusted submit by the preheat side, the health probe at its
         // stated cadence. Counting them here too would book them a
         // second time as operator work under the catch-all below.
-        ("POST", "/api/v1/github/workflow-run" | "/api/v1/scheduler/tasks/submit")
-        | ("GET", "/api/v1/scheduler/health") => None,
+        ("POST", "/api/v1/scheduler/tasks/submit") | ("GET", "/api/v1/scheduler/health") => None,
         ("POST", p) if p.starts_with("/api/v1/scheduler/requests/") => None,
         ("GET", "/api/v1/stats") => Some(RouteKind::StatsView),
         ("POST", p) if p.starts_with("/api/v1/admin/index/") => Some(RouteKind::IndexPublish),
@@ -664,7 +662,6 @@ fn render_model(model: &LaunchModel) -> String {
         ("admin op", EventKind::AdminOperation),
         ("index publish", EventKind::IndexPublish),
         ("build", EventKind::Build),
-        ("build callback", EventKind::BuildCallback),
         ("health probe", EventKind::HealthProbe),
         (
             "enterprise occupancy poll",

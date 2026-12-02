@@ -9709,7 +9709,6 @@ dependencies = [
  "futures-util",
  "heel",
  "hex",
- "hmac 0.13.0",
  "http",
  "libc",
  "object 0.41.0",

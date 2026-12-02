@@ -3173,15 +3173,14 @@ impl Graph {
                     // `in_progress` to `Running`.
                     if self.node(ix).status.in_flight() {
                         self.edit_extra(ix, |extra| extra.lease_at = now);
-                        if self.node(ix).status != Status::Running
-                            && run.status == CiRunStatus::InProgress
-                        {
-                            self.set_status(ix, Status::Running);
-                            self.state_mut(ix).touch(now);
-                            // First sight of the run holding a runner —
-                            // the instant the health rule's staleness
-                            // measures from, in place of the
-                            // `in_progress` delivery's stamp.
+                        if run.status == CiRunStatus::InProgress {
+                            if self.node(ix).status != Status::Running {
+                                self.set_status(ix, Status::Running);
+                                self.state_mut(ix).touch(now);
+                            }
+                            // Active poll observed the run holding a runner —
+                            // stamp the health check's liveness clock so long
+                            // builds stay healthy while polling runs (stow#1819).
                             self.last_run_update_ms = Some(now);
                         }
                     }
@@ -4401,21 +4400,92 @@ impl Graph {
         false
     }
 
+    /// Whether any human request is waiting for its `resolve-request.yml` run
+    /// (`accepted` or `resolving`).
+    #[must_use]
+    pub fn has_active_requests(&self) -> bool {
+        self.requests
+            .values()
+            .any(|req| req.state == "accepted" || req.state == "resolving")
+    }
+
+    /// Snapshot of active human requests `(request_id, attempt, state, dispatched_at)`
+    /// for alarm reconciliation of `resolve-request.yml` runs (stow#1819).
+    #[must_use]
+    pub fn active_requests(&self) -> Vec<(String, u32, String, i64)> {
+        self.requests
+            .iter()
+            .filter(|(_, req)| req.state == "accepted" || req.state == "resolving")
+            .map(|(id, req)| {
+                (
+                    id.clone(),
+                    req.attempt,
+                    req.state.clone(),
+                    req.dispatched_at,
+                )
+            })
+            .collect()
+    }
+
+    /// The batch-settlement interval in milliseconds while in-flight builds or
+    /// active human requests exist (at least 1 s).
+    const fn settle_interval_ms(settings: &queue::SchedulerSettings) -> i64 {
+        let secs = if settings.batch_settle_interval_secs == 0 {
+            1
+        } else {
+            settings.batch_settle_interval_secs
+        };
+        (secs as i64) * 1_000
+    }
+
+    /// Earliest dispatch/start instant across currently in-flight builds and
+    /// active human requests, combined with `reconcile_attempted_at`.
+    ///
+    /// Anchoring the first batch-settlement poll against
+    /// `reconcile_attempted_at.max(earliest_active_started_at)` prevents a
+    /// scheduler waking from idle (with an old `reconcile_attempted_at`) from
+    /// firing an immediate extra poll 0 ms after claiming a fresh build or
+    /// admitting a fresh human request.
+    fn settle_anchor(&self) -> Option<i64> {
+        let inflight_min = self
+            .inflight
+            .iter()
+            .map(|&ix| self.lease_since_of(ix))
+            .min();
+        let request_min = self
+            .requests
+            .values()
+            .filter(|req| req.state == "accepted" || req.state == "resolving")
+            .map(|req| req.dispatched_at)
+            .min();
+        let earliest = match (inflight_min, request_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }?;
+        Some(self.reconcile_attempted_at.max(earliest))
+    }
+
+    /// Next scheduled batch-settlement instant while in-flight builds or active
+    /// human requests exist, guaranteed strictly after `now` once
+    /// `!reconcile_due`.
+    fn next_settle_wake(&self, now: i64, settings: &queue::SchedulerSettings) -> Option<i64> {
+        let anchor = self.settle_anchor()?;
+        let interval = Self::settle_interval_ms(settings);
+        Some(anchor.saturating_add(interval).max(now.saturating_add(1)))
+    }
+
     /// The wake the graph plans: the earliest instant an alarm can make
     /// progress, or a delete when nothing can. Pending work counts only
     /// while a slot is free for it and it clears the floor, its
-    /// dependencies and its age gate; in-flight work counts by its lease
-    /// expiry — including while frozen, so expired leases are still
-    /// reclaimed and residency releases once nothing is in flight.
+    /// dependencies and its age gate; in-flight builds and active human
+    /// requests wake on the batch-settlement interval (including while frozen,
+    /// so already-dispatched runs settle cleanly and residency releases once
+    /// drained).
     pub fn wake_plan(&self, now: i64, settings: &queue::SchedulerSettings) -> queue::AlarmPlan {
         let stale = i64::from(settings.stale_dispatch_minutes) * 60_000;
-        if self.freeze.is_some() {
-            return self
-                .earliest_inflight_expiry(now, stale)
-                .map_or(queue::AlarmPlan::Delete, queue::AlarmPlan::At);
-        }
+        let has_live = !self.inflight.is_empty() || self.has_active_requests();
         if self.ci_not_before > now {
-            if !self.ready.is_empty() || !self.ready_macos.is_empty() || !self.inflight.is_empty() {
+            if !self.ready.is_empty() || !self.ready_macos.is_empty() || has_live {
                 return queue::AlarmPlan::At(self.ci_not_before);
             }
             return self
@@ -4424,9 +4494,22 @@ impl Graph {
                     queue::AlarmPlan::At(self.ci_not_before.max(at))
                 });
         }
-        // A due run-listing reconcile is timer work of its own: the
-        // request passes that skip it — the completion's bounded pass
-        // (stow#940) — leave it to the alarm.
+        if self.freeze.is_some() {
+            if !has_live {
+                return queue::AlarmPlan::Delete;
+            }
+            if self.reconcile_due(now, settings) {
+                return queue::AlarmPlan::At(now);
+            }
+            let mut wake = self.next_settle_wake(now, settings);
+            if let Some(expiry) = self.earliest_inflight_expiry(now, stale)
+                && wake.is_none_or(|w| expiry < w)
+            {
+                wake = Some(expiry);
+            }
+            return wake.map_or(queue::AlarmPlan::Delete, queue::AlarmPlan::At);
+        }
+        // A due run-listing / batch-settlement pass is timer work of its own.
         if self.reconcile_due(now, settings) {
             return queue::AlarmPlan::At(now);
         }
@@ -4484,6 +4567,9 @@ impl Graph {
                     record_wake(&mut wake, expiry.max(rate_wake.unwrap_or(i64::MIN)));
                 }
             }
+        }
+        if let Some(settle_at) = self.next_settle_wake(now, settings) {
+            record_wake(&mut wake, settle_at);
         }
         if let Some(expiry) = self.earliest_inflight_expiry(now, stale) {
             record_wake(&mut wake, expiry);
@@ -4581,28 +4667,32 @@ impl Graph {
     /// calls each, ≤12 calls/hour while the queue has work (stow#877).
     pub(super) const STATUS_RECONCILE_MS: i64 = stow_types::api::STATUS_RECONCILE_MS;
 
-    /// Whether the run listing is due for another reconcile:
-    /// [`Self::STATUS_RECONCILE_MS`] passed since the last attempt and
-    /// the listing can change what a pass does — in-flight work, or
-    /// dispatchable work while dispatch is not paused (a paused
-    /// scheduler claims nothing whatever the occupancy). An idle or
-    /// paused-and-drained scheduler never asks.
+    /// Whether the run listing / batch settlement is due:
+    /// - While builds are in flight or human requests are active, every
+    ///   `batch_settle_interval_secs` (default 30 s; stow#1819), including
+    ///   while frozen so already-dispatched runs settle cleanly.
+    /// - Otherwise, once per [`Self::STATUS_RECONCILE_MS`] while ready work
+    ///   can be claimed (not frozen and not paused).
+    ///
+    /// An idle or drained-and-frozen/paused scheduler never asks.
     pub fn reconcile_due(&self, now: i64, settings: &queue::SchedulerSettings) -> bool {
-        self.ci_not_before <= now
+        if self.ci_not_before > now {
+            return false;
+        }
+        if let Some(anchor) = self.settle_anchor() {
+            return now - anchor >= Self::settle_interval_ms(settings);
+        }
+        self.freeze.is_none()
+            && !matches!(settings.dispatch, queue::Dispatch::Paused)
+            && self.has_ready()
             && now - self.reconcile_attempted_at >= Self::STATUS_RECONCILE_MS
-            && (!self.inflight.is_empty()
-                || (self.has_ready() && !matches!(settings.dispatch, queue::Dispatch::Paused)))
     }
 
     /// Whether the object should stay resident (stow#1574): while work
-    /// has an unexpired in-flight lease, completions and the alarm keep
-    /// calling it; while ready work can be claimed, the alarm or the next
-    /// completion claims it. Either way the next event comes soon, and a
-    /// hibernation between them would make it reload the snapshot.
-    /// Ready work that nothing will claim — dispatch frozen or paused —
-    /// waits for an operator, and expired in-flight leases wait on
-    /// stale recovery rather than completions, so neither holds
-    /// residency and an idle or frozen-drained scheduler hibernates.
+    /// has an unexpired in-flight lease or active human request, the
+    /// batch-settlement alarm keeps calling it; while ready work can be
+    /// claimed, the alarm claims it. An idle or drained-and-frozen/paused
+    /// scheduler hibernates.
     pub fn needs_residency(&self, settings: &queue::SchedulerSettings, now: i64) -> bool {
         let stale = i64::from(settings.stale_dispatch_minutes) * 60_000;
         let live_inflight = self
@@ -4610,6 +4700,7 @@ impl Graph {
             .iter()
             .any(|&ix| self.lease_since_of(ix) + stale > now);
         live_inflight
+            || self.has_active_requests()
             || (self.has_ready()
                 && self.freeze.is_none()
                 && !matches!(settings.dispatch, queue::Dispatch::Paused))
@@ -8458,14 +8549,20 @@ mod tests {
             )],
             renewed,
         );
-        // Inside the reconcile interval: the plan reads the renewed
-        // lease rather than asking for another listing.
-        let now = renewed + 5 * 60_000;
+        // Inside the batch-settlement interval: the plan waits for the next
+        // settle pass, and the renewed lease keeps the claim alive well past
+        // the original `stale` deadline until `renewed + stale`.
+        let now = renewed + 5_000;
         assert!(!graph.reconcile_due(now, &settings));
         assert_eq!(
             graph.wake_plan(now, &settings),
-            queue::AlarmPlan::At(renewed + stale)
+            queue::AlarmPlan::At(renewed + Graph::settle_interval_ms(&settings))
         );
+        assert_eq!(
+            graph.earliest_inflight_expiry(now, stale),
+            Some(renewed + stale)
+        );
+        assert_eq!(graph.recover_stale_leases(&settings, stale + 1), 0);
     }
 
     /// While frozen, in-flight claims still arm the alarm for their lease
@@ -8497,9 +8594,11 @@ mod tests {
             },
             0,
         );
-        // Before expiry: frozen wake plan tracks the lease deadline and
-        // holds residency while completions can still arrive.
-        let before = stale - 60_000;
+        // Before expiry: frozen wake plan settles in-flight completions on the
+        // batch-settlement cadence (capped by the lease deadline) and holds
+        // residency while completions can still arrive.
+        let before = stale - 10_000;
+        graph.reconcile_failed(before);
         assert_eq!(
             graph.wake_plan(before, &settings),
             queue::AlarmPlan::At(stale)
@@ -8554,7 +8653,10 @@ mod tests {
         assert_eq!(graph.wake_plan(now, &settings), queue::AlarmPlan::At(now));
         graph.reconcile_failed(now);
         assert!(!graph.reconcile_due(now, &settings));
-        assert_eq!(graph.wake_plan(now, &settings), queue::AlarmPlan::At(stale));
+        assert_eq!(
+            graph.wake_plan(now, &settings),
+            queue::AlarmPlan::At(now + Graph::settle_interval_ms(&settings))
+        );
     }
 
     /// stow#940: a paused scheduler holding only queued work has
@@ -10973,7 +11075,9 @@ mod tests {
         assert_no_spin_invariant(&mut g, base_settings, t0, "gate: rate_limited (1/min)");
         assert_eq!(
             g.wake_plan(t0, base_settings),
-            queue::AlarmPlan::At(t0 + DISPATCH_RATE_WINDOW_MS)
+            queue::AlarmPlan::At(
+                t0 + Graph::settle_interval_ms(base_settings).min(DISPATCH_RATE_WINDOW_MS)
+            )
         );
         g.apply(&rate_event(Some(0)), t0);
         assert_no_spin_invariant(&mut g, base_settings, t0, "gate: rate_limited (0/min)");

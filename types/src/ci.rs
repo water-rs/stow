@@ -670,6 +670,87 @@ impl<T: CiTransport> CiInterface<T> {
             .collect())
     }
 
+    /// List recently completed `build-crate.yml` runs matching `target_run_ids`
+    /// via `?status=completed&per_page=100` (no `created=` search filter, so
+    /// zero search-index lag), walking at most `max_pages` and stopping as
+    /// soon as every target run id is found (stow#1819).
+    ///
+    /// Only runs whose `head_repository.full_name` matches this endpoint's
+    /// repository are returned.
+    ///
+    /// # Errors
+    /// Transport, auth, rate-limit, API, pagination, or decode failures.
+    pub async fn completed_build_runs(
+        &self,
+        target_run_ids: &std::collections::HashSet<u64>,
+        max_pages: usize,
+    ) -> Result<Vec<WorkflowRunDetails>, DispatchError> {
+        if target_run_ids.is_empty() || max_pages == 0 {
+            return Ok(Vec::new());
+        }
+        let mut url = self.endpoint.resolve(&format!(
+            "repos/{}/actions/workflows/{}/runs?status=completed&per_page=100",
+            self.endpoint.repo(),
+            crate::trusted_builder::WORKFLOW_FILE,
+        ))?;
+        let mut matched = Vec::with_capacity(target_run_ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(target_run_ids.len());
+        let expected_repo = self.endpoint.repo();
+        for _ in 0..max_pages {
+            let response = self
+                .send_checked(self.endpoint.api_request("GET", &url, None))
+                .await?;
+            let page: WireDetailsPage = serde_json::from_slice(&response.body)
+                .map_err(|error| DispatchError::Response(error.to_string()))?;
+            for run in page.workflow_runs {
+                if run.head_repository.full_name != expected_repo {
+                    continue;
+                }
+                if target_run_ids.contains(&run.id) && seen.insert(run.id) {
+                    matched.push(run.into_details());
+                    if seen.len() == target_run_ids.len() {
+                        return Ok(matched);
+                    }
+                }
+            }
+            let Some(next) = crate::runs::link_next(response.header("link")) else {
+                break;
+            };
+            url = self.endpoint.resolve(next)?;
+        }
+        Ok(matched)
+    }
+
+    /// List the most recent `resolve-request.yml` runs (`per_page=100`, single
+    /// page) for reconciling active human requests inside the scheduler alarm
+    /// (stow#1819). Only called when at least one request is `accepted` or
+    /// `resolving`.
+    ///
+    /// Only runs whose `head_repository.full_name` matches this endpoint's
+    /// repository are returned.
+    ///
+    /// # Errors
+    /// Transport, auth, rate-limit, API, or decode failures.
+    pub async fn resolve_request_runs(&self) -> Result<Vec<WorkflowRunDetails>, DispatchError> {
+        let url = self.endpoint.resolve(&format!(
+            "repos/{}/actions/workflows/{}/runs?per_page=100",
+            self.endpoint.repo(),
+            crate::trusted_builder::RESOLVE_WORKFLOW_FILE,
+        ))?;
+        let response = self
+            .send_checked(self.endpoint.api_request("GET", &url, None))
+            .await?;
+        let page: WireDetailsPage = serde_json::from_slice(&response.body)
+            .map_err(|error| DispatchError::Response(error.to_string()))?;
+        let expected_repo = self.endpoint.repo();
+        Ok(page
+            .workflow_runs
+            .into_iter()
+            .filter(|run| run.head_repository.full_name == expected_repo)
+            .map(WireDetailsRun::into_details)
+            .collect())
+    }
+
     /// `build-crate.yml` runs queued and in progress, per runner
     /// family — [`CiInterface::status_runs`] folded into counts.
     ///
@@ -810,6 +891,46 @@ pub struct CiRunsPage<Row> {
     pub total_count: u64,
     /// Complete rows; consumers choose the fields they need.
     pub workflow_runs: Vec<Row>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WireRepo {
+    full_name: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WireDetailsRun {
+    id: u64,
+    display_title: String,
+    path: String,
+    event: String,
+    head_branch: String,
+    status: String,
+    conclusion: Option<String>,
+    run_attempt: std::num::NonZeroU32,
+    html_url: Option<String>,
+    head_repository: WireRepo,
+}
+
+impl WireDetailsRun {
+    fn into_details(self) -> WorkflowRunDetails {
+        WorkflowRunDetails {
+            id: self.id,
+            display_title: self.display_title,
+            path: self.path,
+            event: self.event,
+            head_branch: self.head_branch,
+            status: self.status,
+            conclusion: self.conclusion,
+            run_attempt: self.run_attempt.get(),
+            html_url: self.html_url,
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WireDetailsPage {
+    workflow_runs: Vec<WireDetailsRun>,
 }
 
 /// A caller-owned reader, optionally retaining each page's `ETag` and body.

@@ -53,7 +53,7 @@ use stow_types::do_budgets::{
     DO_DURATION_CEILING_GB_S_MONTHLY, DO_OBJECTS, DO_REQUEST_ALLOWANCE_FRACTION,
     LONGEST_MONTH_SECONDS, SNAPSHOT_EVENT_THRESHOLD,
 };
-use stow_types::forwards::{self, RunForwards};
+use stow_types::forwards;
 use stow_types::launch_model::{EventKind, LaunchModel};
 use stow_types::stow_error;
 
@@ -182,17 +182,11 @@ impl EventCost {
     }
 }
 
-/// Worker requests one build run's `workflow_run` deliveries bill.
-const RUN_DELIVERIES: f64 = RunForwards::DELIVERIES as f64;
-
-/// Per-event costs, from the route handlers in `edge/src/api.rs` and
-/// the webhook in `edge/src/webhook.rs`. A route handler that is one
-/// scheduler call names it in its comment; the webhook's and the human
-/// request's counts come from `stow_types::forwards`, which the edge's
-/// handler tests hold to what the handler sends. The DO drives are
+/// Per-event costs, from the route handlers in `edge/src/api.rs`. A route
+/// handler that is one scheduler call names it in its comment; the human
+/// request's counts come from `stow_types::forwards`. The DO drives are
 /// billed per call from the measured row; subrequest counts are the
-/// handler's lookup shapes (a callback's one subrequest is its forward
-/// to the scheduler).
+/// handler's lookup shapes.
 const EVENT_COSTS: &[EventCost] = &[
     EventCost {
         kind: EventKind::CliBytePathFetch,
@@ -241,24 +235,12 @@ const EVENT_COSTS: &[EventCost] = &[
         kind: EventKind::HumanRequest,
         route: "POST /api/v1/requests",
         // The request's whole lifecycle per event: the admit (dedup +
-        // budget probe + resolve dispatch), the resolve run's webhook
-        // forwards, and the outcome post whose `enqueue_trusted` writes
-        // the task rows and dispatches them inline. A run that fails
-        // trades the outcome for the `completed` backstop at the same
-        // request count (`human_request_forwards`), so the success path
-        // prices both — its outcome is the heavier row. Worker
-        // requests: the `POST /api/v1/requests`, the resolve run's
-        // deliveries and the outcome post.
+        // budget probe + resolve dispatch) and the outcome post whose
+        // `enqueue_trusted` writes the task rows and dispatches them inline.
+        // Resolve run progress and failed-run backstop settle inside the
+        // scheduler alarm with zero webhook deliveries (stow#1819).
         forwards: &[
             call("POST /requests", forwards::HUMAN_REQUEST_ADMIT),
-            call(
-                "POST /requests/{id}/run-update (in_progress)",
-                forwards::SUCCESSFUL_RESOLVE_RUN.in_progress,
-            ),
-            call(
-                "POST /requests/{id}/run-update (completed)",
-                forwards::SUCCESSFUL_RESOLVE_RUN.completed,
-            ),
             call(
                 "POST /requests/{id}/outcome",
                 forwards::HUMAN_REQUEST_OUTCOME,
@@ -325,25 +307,14 @@ const EVENT_COSTS: &[EventCost] = &[
     EventCost {
         kind: EventKind::IndexPublish,
         route: "POST /api/v1/admin/index/published",
-        // One report per publish run (stow#940):
+        // One report per publish run (stow#940, stow#1819):
         // `api::record_published_index` makes one scheduler call, which
         // applies the run's slices and dispatches what they release
-        // inline. Worker requests: the report plus the `index-publish.yml`
-        // run's `workflow_run` deliveries (`forwards::INDEX_PUBLISH_RUN`),
-        // consumed without a DO forward.
-        // A routine run is deltas in one body; a full membership over
-        // one body (reset recovery, a first publish) is one request per
-        // body, each a `(part)` drive plus the last one's `(full)`, a
-        // rare operator-triggered cost the monthly model does not price.
+        // inline. Zero `workflow_run` webhook deliveries.
         forwards: &[call("POST /index/published (full)", 1)],
         claims: 0.0,
-        worker_requests: 1.0 + RUN_DELIVERIES,
-        cpu: CpuPricing::Lanes(&[
-            ("index-report", 1.0),
-            ("index-requested", 1.0),
-            ("index-in-progress", 1.0),
-            ("index-completed", 1.0),
-        ]),
+        worker_requests: 1.0,
+        cpu: CpuPricing::Lanes(&[("index-report", 1.0)]),
         subrequests: 2.0,
         r2_ops: 0.0,
     },
@@ -373,12 +344,8 @@ const EVENT_COSTS: &[EventCost] = &[
             call("POST /enterprise/occupancy", 1),
         ],
         claims: 0.0,
-        worker_requests: 2.0 + RUN_DELIVERIES,
-        cpu: CpuPricing::Lanes(&[
-            ("preheat-scheduled", 1.0),
-            ("admin-status", 1.0),
-            ("index-requested", RUN_DELIVERIES),
-        ]),
+        worker_requests: 2.0,
+        cpu: CpuPricing::Lanes(&[("preheat-scheduled", 1.0), ("admin-status", 1.0)]),
         subrequests: 1.0,
         r2_ops: 0.0,
     },
@@ -394,37 +361,20 @@ const EVENT_COSTS: &[EventCost] = &[
     },
     EventCost {
         kind: EventKind::Build,
-        route: "dispatched builds (claim marginal)",
-        forwards: &[],
+        route: "dispatched builds (claim + batch settle)",
+        // Each dispatched build pays its claim marginal plus one completion
+        // SQL append (`RunFinished`), settled in batch inside the scheduler
+        // alarm with 0 extra DO requests and 0 Worker webhook requests
+        // (stow#1819).
+        forwards: &[Forward {
+            row: "POST /tasks/complete-run (success)",
+            requests: 0.0,
+            share: 1.0,
+        }],
         claims: 1.0,
         worker_requests: 0.0,
         cpu: CpuPricing::NoWorkerRequest,
         subrequests: 0.0,
-        r2_ops: 0.0,
-    },
-    EventCost {
-        kind: EventKind::BuildCallback,
-        route: "POST /api/v1/github/workflow-run",
-        // One task is one `build-crate.yml` run the scheduler
-        // dispatched: GitHub delivers each `workflow_run` action to the
-        // Worker, and the webhook forwards what `OWN_BUILD_RUN` says —
-        // `completed` alone (stow#940). The completion's inline dispatch is
-        // the build's claim, priced under `Build`. Worker CPU is conservatively
-        // bounded at `workflow-callback` for every delivery.
-        forwards: &[
-            call(
-                "POST /tasks/run-update (in_progress)",
-                forwards::OWN_BUILD_RUN.in_progress,
-            ),
-            call(
-                "POST /tasks/complete-run (success)",
-                forwards::OWN_BUILD_RUN.completed,
-            ),
-        ],
-        claims: 0.0,
-        worker_requests: RUN_DELIVERIES,
-        cpu: CpuPricing::Lanes(&[("workflow-callback", RUN_DELIVERIES)]),
-        subrequests: 1.0,
         r2_ops: 0.0,
     },
     EventCost {
@@ -1785,8 +1735,8 @@ mod tests {
         let mut cpu = fixture_cpu(|_| 0.0);
         cpu.rows
             .iter_mut()
-            .find(|row| row.lane == "build-requested")
-            .expect("requested budget")
+            .find(|row| row.lane == "preheat-release")
+            .expect("release trigger budget")
             .budget_ms = WORKER_CPU_MS_MONTHLY;
         let report = project(
             &model(),
@@ -1802,7 +1752,7 @@ mod tests {
             .breaches
             .iter()
             .find(|breach| breach.dimension == "cpu_ms_at_budget")
-            .expect("preheat lifecycle budgets must be included");
+            .expect("preheat trigger budgets must be included");
         assert!(breach.traffic < breach.bound);
         assert!(breach.preheat > breach.bound);
         assert_eq!(breach.top_route, super::PREHEAT_ROUTE);
@@ -1898,61 +1848,36 @@ mod tests {
             .expect("every priced kind has a cost row")
     }
 
-    /// A build run bills the Worker one request per `workflow_run`
-    /// delivery plus its executed jobs' own-repo `workflow_job` deliveries,
-    /// and bills the object what the webhook forwards for a run the
-    /// scheduler dispatched — `completed` alone (stow#937, stow#940,
-    /// stow#1750). Both come from `stow_types::forwards`, which the edge's
-    /// webhook test holds to the handler, so a handler that forwards
-    /// another delivery moves this price with it.
+    /// Builds settle in batch inside the scheduler alarm (stow#1819):
+    /// each build pays 0 extra DO requests and 0 Worker webhook requests,
+    /// while carrying its claim marginal and completion SQL append share.
     #[test]
-    fn a_build_run_prices_its_forwards_and_its_deliveries() {
-        use stow_types::forwards::{OWN_BUILD_RUN, RunForwards};
-        let cost = cost_of(stow_types::launch_model::EventKind::BuildCallback);
-        assert!((cost.do_requests() - f64::from(OWN_BUILD_RUN.total())).abs() < 1e-12);
-        assert!((cost.do_requests() - 1.0).abs() < 1e-12);
-        let expected_worker_requests = f64::from(RunForwards::DELIVERIES);
-        assert!((cost.worker_requests - expected_worker_requests).abs() < 1e-12);
-        assert!((cost.worker_requests - 3.0).abs() < 1e-12);
-        // Each forwarded action is a whole call to the route that
-        // serves it; the `requested` delivery has no route.
-        assert_eq!(OWN_BUILD_RUN.requested, 0);
-        let row = |name: &str| {
-            cost.forwards
-                .iter()
-                .find(|forward| forward.row == name)
-                .expect("forward row")
-                .requests
-        };
-        assert!(
-            (row("POST /tasks/run-update (in_progress)") - f64::from(OWN_BUILD_RUN.in_progress))
-                .abs()
-                < 1e-12
-        );
-        assert!(
-            (row("POST /tasks/complete-run (success)") - f64::from(OWN_BUILD_RUN.completed)).abs()
-                < 1e-12
-        );
+    fn a_build_run_prices_its_batch_settle_rows_with_zero_webhooks() {
+        let cost = cost_of(stow_types::launch_model::EventKind::Build);
+        assert!(cost.do_requests().abs() < 1e-12);
+        assert!(cost.worker_requests.abs() < 1e-12);
+        assert!((cost.claims - 1.0).abs() < 1e-12);
+        let complete = cost
+            .forwards
+            .iter()
+            .find(|forward| forward.row == "POST /tasks/complete-run (success)")
+            .expect("completion row marginal");
+        assert!(complete.requests.abs() < 1e-12);
+        assert!((complete.share - 1.0).abs() < 1e-12);
     }
 
-    /// A human request's lifecycle is three scheduler calls whether its
-    /// resolve run succeeds or fails, and five Worker requests on the
-    /// success path (admit + 3 `workflow_run` + outcome).
+    /// A human request's lifecycle is two scheduler calls (admit + outcome)
+    /// and two Worker requests, with zero webhook deliveries (stow#1819).
     #[test]
     fn a_human_request_prices_its_whole_lifecycle() {
         use stow_types::forwards::{human_request_forwards, human_request_worker_requests};
         let cost = cost_of(stow_types::launch_model::EventKind::HumanRequest);
-        for success in [true, false] {
-            assert!(
-                (cost.do_requests() - f64::from(human_request_forwards(success))).abs() < 1e-12,
-                "success = {success}"
-            );
-        }
-        assert!((cost.do_requests() - 3.0).abs() < 1e-12);
+        assert!((cost.do_requests() - f64::from(human_request_forwards(true))).abs() < 1e-12);
+        assert!((cost.do_requests() - 2.0).abs() < 1e-12);
         assert!(
             (cost.worker_requests - f64::from(human_request_worker_requests(true))).abs() < 1e-12
         );
-        assert!((cost.worker_requests - 5.0).abs() < 1e-12);
+        assert!((cost.worker_requests - 2.0).abs() < 1e-12);
         assert!(matches!(cost.cpu, super::CpuPricing::Lanes(rows)
             if rows == [("human-lifecycle", 1.0)]));
     }
@@ -1966,9 +1891,9 @@ mod tests {
             (EventKind::EnqueueRedemption, 1.0, 1.0),
             (EventKind::RequestStatusRead, 1.0, 1.0),
             (EventKind::AdminOperation, 1.0, 1.0),
-            (EventKind::IndexPublish, 1.0, 4.0),
+            (EventKind::IndexPublish, 1.0, 1.0),
             (EventKind::HealthProbe, 1.0, 1.0),
-            (EventKind::EnterpriseOccupancyPoll, 2.0, 5.0),
+            (EventKind::EnterpriseOccupancyPoll, 2.0, 2.0),
             (EventKind::AlarmPass, 1.0, 0.0),
             (EventKind::SchedulerWake, 0.0, 0.0),
             (EventKind::Admission, 0.0, 1.0),
@@ -2002,7 +1927,7 @@ mod tests {
         );
         let cost = cost_of(stow_types::launch_model::EventKind::EnterpriseOccupancyPoll);
         assert!((cost.do_requests() - 2.0).abs() < 1e-12);
-        assert!((cost.worker_requests - 5.0).abs() < 1e-12);
+        assert!((cost.worker_requests - 2.0).abs() < 1e-12);
         assert!(
             cost.forwards
                 .iter()

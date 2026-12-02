@@ -523,6 +523,7 @@ mod tests {
             max_concurrent_macos_jobs: 16,
             dispatch_min_age_minutes: 5,
             stale_dispatch_minutes: 60,
+            batch_settle_interval_secs: stow_types::api::DEFAULT_BATCH_SETTLE_INTERVAL_SECS,
             max_queue_pending: 2_000,
             human_daily_task_budget: 2_000,
             min_dispatch_value: 0,

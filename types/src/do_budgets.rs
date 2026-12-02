@@ -568,13 +568,6 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 600,
     },
     DriveBudget {
-        name: "POST /requests/{id}/run-update (in_progress)",
-        statements: 3,
-        rows_read: 5,
-        rows_written: 5,
-        wall_ms: 150,
-    },
-    DriveBudget {
         // stow#1378: the tree's fresh nodes upsert their digest rows (at
         // most the tree's 2 nodes: 2 written, 1 statement) and the
         // post-merge probe mints at most one blocked-by id per root
@@ -593,13 +586,6 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         rows_read: 17,
         rows_written: 8,
         wall_ms: 600,
-    },
-    DriveBudget {
-        name: "POST /requests/{id}/run-update (completed)",
-        statements: 3,
-        rows_read: 5,
-        rows_written: 5,
-        wall_ms: 150,
     },
     DriveBudget {
         name: "POST /enqueue (untrusted)",
@@ -945,13 +931,6 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 300,
     },
     DriveBudget {
-        name: "POST /tasks/run-update (in_progress)",
-        statements: 2,
-        rows_read: 4,
-        rows_written: 4,
-        wall_ms: 150,
-    },
-    DriveBudget {
         // stow#1819: in-memory enterprise occupancy snapshot with 45m TTL — zero SQLite I/O.
         name: "POST /enterprise/occupancy",
         statements: 0,
@@ -1288,8 +1267,8 @@ impl WorkerCpuBudget {
 /// (`cpu_ms_at_budget`), and prints each route's share of the allowance
 /// at its measured figure and at its budget.
 pub const WORKER_CPU_BUDGETS: &[WorkerCpuBudget] = &[
-    // Fixed preheat entrypoints compose the existing dispatch and signed
-    // webhook route-class bounds; these are bounds, not measurements.
+    // Fixed preheat entrypoints compose the existing dispatch route-class
+    // bounds; these are bounds, not measurements.
     WorkerCpuBudget {
         lane: "preheat-release",
         relative_cpu: 0.60,
@@ -1298,32 +1277,7 @@ pub const WORKER_CPU_BUDGETS: &[WorkerCpuBudget] = &[
         lane: "preheat-scheduled",
         relative_cpu: 0.25,
     },
-    WorkerCpuBudget {
-        lane: "preheat-requested",
-        relative_cpu: 0.35,
-    },
-    WorkerCpuBudget {
-        lane: "preheat-in-progress",
-        relative_cpu: 0.35,
-    },
-    WorkerCpuBudget {
-        lane: "preheat-completed",
-        relative_cpu: 0.35,
-    },
-    WorkerCpuBudget {
-        lane: "preheat-cron-requested",
-        relative_cpu: 0.35,
-    },
-    WorkerCpuBudget {
-        lane: "preheat-cron-in-progress",
-        relative_cpu: 0.35,
-    },
-    WorkerCpuBudget {
-        lane: "preheat-cron-completed",
-        relative_cpu: 0.35,
-    },
-    // Initial bounds from status-read, trusted-submit and workflow-callback,
-    // respectively; these are route-class bounds, not measurements of new lanes.
+    // Initial bounds from status-read and trusted-submit.
     WorkerCpuBudget {
         lane: "health-probe",
         relative_cpu: 0.15,
@@ -1331,22 +1285,6 @@ pub const WORKER_CPU_BUDGETS: &[WorkerCpuBudget] = &[
     WorkerCpuBudget {
         lane: "index-report",
         relative_cpu: 0.25,
-    },
-    WorkerCpuBudget {
-        lane: "index-requested",
-        relative_cpu: 0.35,
-    },
-    WorkerCpuBudget {
-        lane: "build-requested",
-        relative_cpu: 0.35,
-    },
-    WorkerCpuBudget {
-        lane: "index-in-progress",
-        relative_cpu: 0.35,
-    },
-    WorkerCpuBudget {
-        lane: "index-completed",
-        relative_cpu: 0.35,
     },
     WorkerCpuBudget {
         // Eight Analytics Engine SQL queries per page (stow#896);
@@ -1395,10 +1333,10 @@ pub const WORKER_CPU_BUDGETS: &[WorkerCpuBudget] = &[
         relative_cpu: 0.25,
     },
     WorkerCpuBudget {
-        // One whole lifecycle: two scheduler mutations and three signed
-        // deliveries, composed from their existing per-request bounds.
+        // One whole lifecycle: two scheduler mutations (admit + outcome),
+        // composed from their existing per-request bounds (stow#1819).
         lane: "human-lifecycle",
-        relative_cpu: 3.0f64.mul_add(0.35, 2.0 * 0.25),
+        relative_cpu: 2.0 * 0.25,
     },
     WorkerCpuBudget {
         // Run 40631853262: 0.038 (0.85 ms of 22.2 ms).
@@ -1409,13 +1347,6 @@ pub const WORKER_CPU_BUDGETS: &[WorkerCpuBudget] = &[
         // Run 40631853262: 0.113 (2.51 ms of 22.2 ms).
         lane: "enqueue-redeem",
         relative_cpu: 0.25,
-    },
-    WorkerCpuBudget {
-        // The signed `workflow_run` callback: HMAC check, the run's
-        // title decode and the forward to the scheduler.
-        // Run 40631853262: 0.161 (3.575 ms of 22.2 ms).
-        lane: "workflow-callback",
-        relative_cpu: 0.35,
     },
 ];
 

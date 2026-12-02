@@ -638,7 +638,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let report = poll_enterprise_occupancy(&format!("http://{addr}"), "4985635", &pem)
+        let report = poll_enterprise_occupancy(&format!("http://{addr}"), "4985635", pem)
             .await
             .expect("poll enterprise occupancy");
         server.abort();

@@ -1212,6 +1212,19 @@ pub const BUILD_CRATE_RUN_TIMEOUT_MINUTES: i64 = 120 + 120;
 /// traffic, which the traffic projection prices from it (stow#940).
 pub const STATUS_RECONCILE_MS: i64 = 10 * 60 * 1000;
 
+/// Default interval between scheduler Durable Object alarm batch-settlement
+/// passes while builds or human requests are in flight (stow#1819).
+///
+/// Thirty seconds bounds the scheduler to at most 120 alarm invocations per
+/// hour even at full 500-runner saturation (0 when idle), settling all
+/// completions from the window in one batched SQL append and refilling freed
+/// slots immediately without per-run webhook traffic.
+pub const DEFAULT_BATCH_SETTLE_INTERVAL_SECS: u32 = 30;
+
+/// [`DEFAULT_BATCH_SETTLE_INTERVAL_SECS`] in milliseconds.
+pub const DEFAULT_BATCH_SETTLE_INTERVAL_MS: i64 =
+    (DEFAULT_BATCH_SETTLE_INTERVAL_SECS as i64) * 1_000;
+
 /// One line of the dispatch-freeze transition log.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct DispatchFreezeTransition {

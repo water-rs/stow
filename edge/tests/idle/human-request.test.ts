@@ -45,31 +45,6 @@ async function status(requestId: string) {
 	return response.json() as Promise<{ status: string; error: string; github_run_id: string }>;
 }
 
-async function delivery(requestId: string, action: string, conclusion: string | null) {
-	const body = JSON.stringify({
-		action,
-		repository: { full_name: "water-rs/stow" },
-		workflow_run: {
-			display_title: `resolve-a1-${requestId}`, event: "workflow_dispatch",
-			head_branch: RELEASE_REF.replace("refs/tags/", ""), path: ".github/workflows/resolve-request.yml",
-			conclusion, id: 12345, run_attempt: 1,
-			html_url: "https://github.com/water-rs/stow/actions/runs/12345",
-			head_repository: { full_name: "water-rs/stow" },
-			triggering_actor: { login: "octo-dispatcher" },
-		},
-	});
-	const key = await crypto.subtle.importKey("raw",
-		new TextEncoder().encode("mock-github-webhook-secret"),
-		{ name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-	const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)));
-	const hex = Array.from(signature, (byte) => byte.toString(16).padStart(2, "0")).join("");
-	const response = await exports.default.fetch("https://stow.test/api/v1/github/workflow-run", {
-		method: "POST", body,
-		headers: { "content-type": "application/json", "x-github-event": "workflow_run", "x-hub-signature-256": `sha256=${hex}` },
-	});
-	expect(response.status, await response.text()).toBe(200);
-}
-
 describe("human requests on the native outbound boundary", { timeout: 60_000 }, () => {
 	beforeEach(async () => {
 		const response = await fetch(`${CONTROL}/human-reset`, { method: "POST" });
@@ -112,20 +87,15 @@ describe("human requests on the native outbound boundary", { timeout: 60_000 }, 
 		expect(refused.status).toBe(401);
 		await refused.arrayBuffer();
 		expect((await status(id)).status).toBe("accepted");
-		await delivery(id, "in_progress", null);
-		expect(await status(id)).toMatchObject({ status: "resolving", github_run_id: "12345" });
 		const settled = await report(id, await resolveToken(), outcome);
 		expect(settled.status, await settled.text()).toBe(200);
-		await delivery(id, "completed", "failure");
 		expect(await status(id)).toMatchObject({ status: "failed", error: outcome.error });
 	});
 
-	it("enqueues a nonempty resolved tree and keeps it after completion", async () => {
+	it("enqueues a nonempty resolved tree and keeps it", async () => {
 		const response = await request("pass", "1.0.219");
 		const { request_id: id } = await response.json() as { request_id: string };
-		await delivery(id, "requested", null);
 		expect((await status(id)).status).toBe("accepted");
-		await delivery(id, "in_progress", null);
 		const featuresHash = id.slice("req-serde-1.0.219-".length, -"-1.99.1".length);
 		// The same synthetic dependency digest convention as idle.test.ts.
 		const digest = "1".padStart(64, "0");
@@ -146,7 +116,6 @@ describe("human requests on the native outbound boundary", { timeout: 60_000 }, 
 		expect(settled.status, JSON.stringify(result)).toBe(200);
 		expect(result.status).toBe("enqueued");
 		expect(result.targets).toHaveLength(targets.length);
-		await delivery(id, "completed", "success");
 		expect((await status(id)).status).toBe("enqueued");
 	});
 
