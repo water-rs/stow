@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.3](https://github.com/water-rs/stow/compare/types/v0.22.2...types/v0.22.3) - 2026-12-02
+
+### Fixed
+
+- *(scheduler)* keep snapshot chunks under V8 NEW_SPACE limit (112 KiB)
+- *(edge,types)* admit preheat-missed on submit-ids and align self-twin coherence
+
+### Other
+
+- Merge pull request #1808 from water-rs/perf/worker-cpu-and-webhook-lower-bound
+- Merge pull request #1809 from water-rs/perf/do-snapshot-write-read-lower-bound
+- *(scheduler)* cut DO snapshot writes, reads, and alarm churn without schema changes
+
 ## [0.22.0](https://github.com/water-rs/stow/compare/types/v0.21.17...types/v0.22.0) - 2026-11-30
 
 ### Added
