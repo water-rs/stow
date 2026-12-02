@@ -717,46 +717,46 @@ impl Watcher<'_> {
     ) -> (Vec<Reading>, Vec<CollectFailure>) {
         let mut readings = Vec::new();
         let mut failures = Vec::new();
-        // Sequential collectors keep a run at ~20 outbound calls total —
-        // deliberate under AGENTS.md's spend rules, and each run
-        // already rides one HTTP request.
-        macro_rules! gather {
-            ($scope:literal, $fut:expr) => {
-                match $fut.await {
-                    Ok(group) => readings.extend(group),
-                    Err(error) => failures.push(CollectFailure {
-                        scope: $scope,
-                        error,
-                    }),
+        // Run independent collectors concurrently while keeping each
+        // collector's internal outbound concurrency bounded; queue_readings
+        // chains directly into reconcile_reading so reconciliation starts on
+        // a fresh AdminStatus instead of waiting behind pipeline_readings.
+        let (cf, overloaded, pipeline, queue_and_reconcile, preheat, history, freeze, endpoints) = tokio::join!(
+            Box::pin(self.cf_readings(hourly, allowances, billing_anchor)),
+            Box::pin(self.overloaded_reading()),
+            Box::pin(self.pipeline_readings()),
+            Box::pin(async {
+                match self.queue_readings(liveness).await {
+                    Ok((group, status)) => {
+                        let reconcile = self.reconcile_reading(&status, dry_run).await;
+                        (Ok(group), Some(reconcile))
+                    }
+                    Err(error) => (Err(error), None),
                 }
-            };
-        }
-        gather!(
-            "cloudflare-usage",
-            self.cf_readings(hourly, allowances, billing_anchor)
+            }),
+            Box::pin(self.preheat_reading(liveness)),
+            Box::pin(self.history_readings(history)),
+            Box::pin(self.freeze_reading()),
+            Box::pin(self.endpoint_readings()),
         );
-        gather!("overloaded-events", self.overloaded_reading());
-        gather!("pipeline", self.pipeline_readings());
-        let admin_status = match self.queue_readings(liveness).await {
-            Ok((group, status)) => {
-                readings.extend(group);
-                Some(status)
-            }
-            Err(error) => {
-                failures.push(CollectFailure {
-                    scope: "queue",
-                    error,
-                });
-                None
-            }
-        };
-        if let Some(status) = &admin_status {
-            gather!("reconcile", self.reconcile_reading(status, dry_run));
+
+        let mut push_group =
+            |scope: &'static str, result: Result<Vec<Reading>, String>| match result {
+                Ok(group) => readings.extend(group),
+                Err(error) => failures.push(CollectFailure { scope, error }),
+            };
+        push_group("cloudflare-usage", cf);
+        push_group("overloaded-events", overloaded);
+        push_group("pipeline", pipeline);
+        let (queue_res, reconcile_res) = queue_and_reconcile;
+        push_group("queue", queue_res);
+        if let Some(reconcile_res) = reconcile_res {
+            push_group("reconcile", reconcile_res);
         }
-        gather!("preheat", self.preheat_reading(liveness));
-        gather!("workflow-history", self.history_readings(history));
-        gather!("dispatch-freeze", self.freeze_reading());
-        let (endpoint_readings, endpoint_failure) = self.endpoint_readings().await;
+        push_group("preheat", preheat);
+        push_group("workflow-history", history);
+        push_group("dispatch-freeze", freeze);
+        let (endpoint_readings, endpoint_failure) = endpoints;
         readings.extend(endpoint_readings);
         if let Some(error) = endpoint_failure {
             failures.push(CollectFailure {
@@ -1025,6 +1025,7 @@ impl Watcher<'_> {
             std::collections::BTreeMap::new();
         let mut by_class: std::collections::BTreeMap<&'static str, u32> =
             std::collections::BTreeMap::new();
+        let mut job_ids = Vec::new();
         for task in failed.iter().take(MAX_CLASSIFIED_TASKS) {
             let page = &pages[task.run];
             if let Some(target) = runs::build_job(page)
@@ -1039,22 +1040,29 @@ impl Watcher<'_> {
                 )
                 | crate::runs::TaskFailure::Concluded { job, .. } => job.as_str(),
             };
-            let Some(job) = page.iter().find(|job| job.name == job_name) else {
-                continue;
-            };
-            let log_url = format!(
-                "https://api.github.com/repos/{}/actions/jobs/{}/logs",
-                github::REPO,
-                job.id
-            );
-            let log = match github::get_text(self.gh_token, &log_url, Backoff::new()).await {
-                Ok(log) => log,
+            if let Some(job) = page.iter().find(|job| job.name == job_name) {
+                job_ids.push(job.id);
+            }
+        }
+        let logs: Vec<(u64, stow_types::error::Result<String>)> =
+            futures_util::stream::iter(job_ids.into_iter().map(|job_id| async move {
+                let log_url = format!(
+                    "https://api.github.com/repos/{}/actions/jobs/{job_id}/logs",
+                    github::REPO
+                );
+                let result = github::get_text(self.gh_token, &log_url, Backoff::new()).await;
+                (job_id, result)
+            }))
+            .buffer_unordered(JOBS_READ_CONCURRENCY)
+            .collect()
+            .await;
+        for (job_id, result) in logs {
+            match result {
+                Ok(log) => *by_class.entry(classify_one(&log)).or_default() += 1,
                 Err(error) => {
-                    tracing::warn!(job_id = job.id, %error, "job log unavailable");
-                    continue;
+                    tracing::warn!(job_id, %error, "job log unavailable");
                 }
-            };
-            *by_class.entry(classify_one(&log)).or_default() += 1;
+            }
         }
         let targets = by_target
             .iter()
@@ -1152,10 +1160,15 @@ impl Watcher<'_> {
         status: &AdminStatus,
         dry_run: bool,
     ) -> Result<Vec<Reading>, String> {
-        let report =
-            crate::reconcile::run_watchdog_reconcile(self.edge, self.gh_token, status, dry_run)
-                .await
-                .map_err(|error| error.to_string())?;
+        let report = crate::reconcile::run_watchdog_reconcile(
+            self.edge,
+            self.gh_token,
+            status,
+            self.now,
+            dry_run,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         Ok(vec![reconcile_drift_reading(&report)])
     }
 

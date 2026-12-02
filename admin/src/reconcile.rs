@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -34,12 +35,22 @@ use stow_types::index::{ArtifactIndex, ArtifactIndexRow, index_tag};
 use stow_types::records::{BuildRun, missing_records_error, parse_run_title, records_tag};
 use stow_types::registry::cache_repository;
 use stow_types::trusted_builder::{ReleaseTag, TrustedWorkflow};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use zenwave::{Client, ResponseExt};
 
 use crate::{Edge, github, index_cmd, queue};
 
-/// Stated concurrency bound for direct workflow run probes and records checks.
-pub const RECONCILE_CONCURRENCY: usize = 4;
+/// Stated concurrency bound for direct workflow run probes, records checks,
+/// and per-slice published-drift probes.
+pub const RECONCILE_CONCURRENCY: usize = 16;
+
+/// Minimum `claimed_at` age before watchdog reconciliation probes an
+/// `in_flight` row (stow#1817). Fresh dispatches settle through the normal
+/// `workflow_run` `completed` webhook without racing GHCR records pulls and
+/// duplicate `complete-run` DO requests; any lost completion is picked up on
+/// the next watchdog cycle well ahead of the stale-dispatch lease.
+pub const RECONCILE_IN_FLIGHT_MIN_AGE: Duration = Duration::from_secs(120);
 
 /// Maximum rows sampled per verified GHCR index slice in one watchdog cycle.
 pub const PUBLISHED_DRIFT_SLICE_LIMIT: usize = 64;
@@ -338,10 +349,15 @@ impl RunProber for GitHubRunProber {
 }
 
 /// Production GHCR records & index verifier backed by Sigstore TUF trust root.
+///
+/// Reuses one [`stow_oci::RegistrySession`] per cache repository so all
+/// concurrent records and slice pulls for the same rustc share one registry
+/// challenge and bearer token mint (stow#1817).
 pub struct OciReconcileSource {
     base: stow_oci::RegistryBase,
     http: stow_oci::RegistryHttp,
     trust: Trust,
+    sessions: Mutex<HashMap<String, Arc<stow_oci::RegistrySession>>>,
 }
 
 impl OciReconcileSource {
@@ -349,7 +365,29 @@ impl OciReconcileSource {
         let base = index_cmd::registry_base()?;
         let http = stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT).await?;
         let trust = stow_oci::verify::records_trust().await?;
-        Ok(Self { base, http, trust })
+        Ok(Self {
+            base,
+            http,
+            trust,
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn session_for(&self, rustc_version: &WireRustcVersion) -> Arc<stow_oci::RegistrySession> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = Arc::clone(
+            sessions
+                .entry(rustc_version.as_str().to_owned())
+                .or_insert_with(|| {
+                    let repository = cache_repository(rustc_version);
+                    Arc::new(self.base.session(&repository, &self.http))
+                }),
+        );
+        drop(sessions);
+        session
     }
 }
 
@@ -360,8 +398,7 @@ impl RecordsVerifier for OciReconcileSource {
         task_id: &str,
         build: BuildRun,
     ) -> RecordsCheckOutcome {
-        let repository = cache_repository(rustc_version);
-        let session = self.base.session(&repository, &self.http);
+        let session = self.session_for(rustc_version);
         let tag = records_tag(rustc_version.as_str(), task_id, build);
         match stow_oci::pull_optional_records_by_tag(&session, &tag).await {
             Ok(None) => RecordsCheckOutcome::Missing,
@@ -380,7 +417,7 @@ impl IndexSliceSource for OciReconcileSource {
         rustc_version: &WireRustcVersion,
     ) -> Result<Option<ArtifactIndex>, String> {
         let repository = cache_repository(rustc_version);
-        let session = self.base.session(&repository, &self.http);
+        let session = self.session_for(rustc_version);
         let tag = index_tag(target.as_str(), rustc_version.as_str());
         let Some(pulled) = stow_oci::pull_index(&session, target.as_str(), rustc_version.as_str())
             .await
@@ -652,8 +689,20 @@ async fn check_one_in_flight(
     }
 }
 
+fn is_within_in_flight_grace(claimed_at: &str, now: OffsetDateTime, min_age: Duration) -> bool {
+    if min_age.is_zero() {
+        return false;
+    }
+    let Ok(claimed) = OffsetDateTime::parse(claimed_at, &Rfc3339) else {
+        return false;
+    };
+    let min_age = time::Duration::try_from(min_age).unwrap_or(time::Duration::MAX);
+    (now - claimed) < min_age
+}
+
 /// Reconcile ONLY the current `in_flight` rows directly by persisted run id
 /// under [`RECONCILE_CONCURRENCY`].
+#[cfg(test)]
 pub async fn reconcile_in_flight(
     in_flight: &[AdminInFlight],
     prober: &impl RunProber,
@@ -662,7 +711,49 @@ pub async fn reconcile_in_flight(
     dry_run: bool,
     report: &mut ReconcileReport,
 ) {
-    let results: Vec<InFlightStep> = futures_util::stream::iter(in_flight)
+    reconcile_in_flight_at(
+        in_flight,
+        prober,
+        verifier,
+        applier,
+        dry_run,
+        OffsetDateTime::now_utc(),
+        Duration::ZERO,
+        report,
+    )
+    .await;
+}
+
+/// Reconcile `in_flight` rows whose `claimed_at` is at least `min_age` older
+/// than `now`, treating younger bound rows as still active without probing
+/// GitHub or GHCR so normal `workflow_run` webhooks settle without racing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reconciliation takes explicit seams and clock/grace parameters for deterministic tests"
+)]
+pub async fn reconcile_in_flight_at(
+    in_flight: &[AdminInFlight],
+    prober: &impl RunProber,
+    verifier: &impl RecordsVerifier,
+    applier: &impl CompletionApplier,
+    dry_run: bool,
+    now: OffsetDateTime,
+    min_age: Duration,
+    report: &mut ReconcileReport,
+) {
+    let mut eligible = Vec::with_capacity(in_flight.len());
+    for row in in_flight {
+        if row.github_run_id.is_none() {
+            continue;
+        }
+        if is_within_in_flight_grace(&row.claimed_at, now, min_age) {
+            report.still_active += 1;
+            continue;
+        }
+        eligible.push(row);
+    }
+
+    let results: Vec<InFlightStep> = futures_util::stream::iter(eligible)
         .map(|row| check_one_in_flight(row, prober, verifier, applier, dry_run))
         .buffer_unordered(RECONCILE_CONCURRENCY)
         .collect()
@@ -687,8 +778,49 @@ pub async fn reconcile_in_flight(
     }
 }
 
+fn fold_published_probe_results(
+    pending_probes: Vec<(String, Vec<String>)>,
+    probe_results: Vec<stow_types::error::Result<Vec<QueueTask>>>,
+    report: &mut ReconcileReport,
+) {
+    for ((slice_key, task_ids), result) in pending_probes.into_iter().zip(probe_results) {
+        match result {
+            Ok(tasks) => {
+                let by_id: HashMap<&str, &QueueTask> = tasks
+                    .iter()
+                    .map(|task| (task.task_id.as_str(), task))
+                    .collect();
+                for task_id in &task_ids {
+                    if let Some(task) = by_id.get(task_id.as_str())
+                        && task.status != QueueTaskStatus::Completed
+                    {
+                        report.findings.push(DriftFinding {
+                            kind: DriftKind::PublishedQueueDrift,
+                            summary: format!(
+                                "{slice_key}: published task {} is still `{}` in scheduler queue",
+                                task.task_id,
+                                task.status.as_str()
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                report.findings.push(DriftFinding {
+                    kind: DriftKind::IndexSliceVerificationFailed,
+                    summary: format!("{slice_key}: queue probe failed: {error}"),
+                });
+            }
+        }
+    }
+}
+
 /// Read-only published-state drift report against verified GHCR index slices
 /// using a bounded per-slice cursor (`slice_limit` rows per slice).
+///
+/// Slice verification and queue probes run concurrently under
+/// [`RECONCILE_CONCURRENCY`] while cursor advances and findings stay in the
+/// input slice order.
 pub async fn reconcile_published_drift(
     slices: &[AdminIndexSlice],
     slice_source: &impl IndexSliceSource,
@@ -697,7 +829,14 @@ pub async fn reconcile_published_drift(
     slice_limit: usize,
     report: &mut ReconcileReport,
 ) {
-    for slice in slices {
+    let loaded: Vec<Result<Option<ArtifactIndex>, String>> = futures_util::stream::iter(slices)
+        .map(|slice| slice_source.load_verified_slice(&slice.target, &slice.rustc_version))
+        .buffered(RECONCILE_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut pending_probes: Vec<(String, Vec<String>)> = Vec::new();
+    for (slice, outcome) in slices.iter().zip(loaded) {
         let slice_key = format!("{}/{}", slice.target, slice.rustc_version);
         if let Some(staged) = slice.staged_generation {
             report.findings.push(DriftFinding {
@@ -708,10 +847,7 @@ pub async fn reconcile_published_drift(
                 ),
             });
         }
-        let index = match slice_source
-            .load_verified_slice(&slice.target, &slice.rustc_version)
-            .await
-        {
+        let index = match outcome {
             Ok(Some(index)) => index,
             Ok(None) => {
                 if slice.generation > 0 {
@@ -757,38 +893,19 @@ pub async fn reconcile_published_drift(
             }
         }
         report.rows_sampled += task_ids.len();
-        if task_ids.is_empty() {
-            continue;
-        }
-        match queue_probe.probe_tasks(&task_ids).await {
-            Ok(tasks) => {
-                let by_id: HashMap<&str, &QueueTask> = tasks
-                    .iter()
-                    .map(|task| (task.task_id.as_str(), task))
-                    .collect();
-                for task_id in &task_ids {
-                    if let Some(task) = by_id.get(task_id.as_str())
-                        && task.status != QueueTaskStatus::Completed
-                    {
-                        report.findings.push(DriftFinding {
-                            kind: DriftKind::PublishedQueueDrift,
-                            summary: format!(
-                                "{slice_key}: published task {} is still `{}` in scheduler queue",
-                                task.task_id,
-                                task.status.as_str()
-                            ),
-                        });
-                    }
-                }
-            }
-            Err(error) => {
-                report.findings.push(DriftFinding {
-                    kind: DriftKind::IndexSliceVerificationFailed,
-                    summary: format!("{slice_key}: queue probe failed: {error}"),
-                });
-            }
+        if !task_ids.is_empty() {
+            pending_probes.push((slice_key, task_ids));
         }
     }
+
+    let probe_results: Vec<stow_types::error::Result<Vec<QueueTask>>> =
+        futures_util::stream::iter(&pending_probes)
+            .map(|(_, task_ids)| queue_probe.probe_tasks(task_ids))
+            .buffered(RECONCILE_CONCURRENCY)
+            .collect()
+            .await;
+
+    fold_published_probe_results(pending_probes, probe_results, report);
 }
 
 /// Run the watchdog's full in-flight + published-state reconciliation pass.
@@ -799,6 +916,7 @@ pub async fn run_watchdog_reconcile(
     edge: &Edge,
     gh_token: &str,
     status: &AdminStatus,
+    now: OffsetDateTime,
     dry_run: bool,
 ) -> stow_types::error::Result<ReconcileReport> {
     let api_base = github::api_base()?;
@@ -807,30 +925,39 @@ pub async fn run_watchdog_reconcile(
     let edge_client = EdgeReconcileClient(edge);
     let path = cursor_path();
     let mut cursor = PublishedDriftCursor::load_from(&path);
-    let mut report = ReconcileReport::default();
+    let mut in_flight_report = ReconcileReport::default();
+    let mut published_report = ReconcileReport::default();
 
-    reconcile_in_flight(
-        &status.in_flight,
-        &prober,
-        &oci,
-        &edge_client,
-        dry_run,
-        &mut report,
-    )
-    .await;
-    reconcile_published_drift(
-        &status.index_slices,
-        &oci,
-        &edge_client,
-        &mut cursor,
-        PUBLISHED_DRIFT_SLICE_LIMIT,
-        &mut report,
+    futures_util::future::join(
+        reconcile_in_flight_at(
+            &status.in_flight,
+            &prober,
+            &oci,
+            &edge_client,
+            dry_run,
+            now,
+            RECONCILE_IN_FLIGHT_MIN_AGE,
+            &mut in_flight_report,
+        ),
+        reconcile_published_drift(
+            &status.index_slices,
+            &oci,
+            &edge_client,
+            &mut cursor,
+            PUBLISHED_DRIFT_SLICE_LIMIT,
+            &mut published_report,
+        ),
     )
     .await;
 
     if !dry_run {
         cursor.save_to(&path);
     }
+
+    let mut report = in_flight_report;
+    report.slices_checked = published_report.slices_checked;
+    report.rows_sampled = published_report.rows_sampled;
+    report.findings.extend(published_report.findings);
     Ok(report)
 }
 
@@ -1866,5 +1993,99 @@ mod tests {
         assert_eq!(batches[0].len(), 2);
         assert_eq!(batches[1].len(), 2);
         assert_eq!(batches[2].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn in_flight_grace_window_skips_fresh_claims_and_reconciles_older_ones() {
+        let now = OffsetDateTime::parse("2026-12-02T17:00:00Z", &Rfc3339).expect("now");
+        let fresh_task = "fresh-task";
+        let old_task = "old-task";
+        let bad_ts_task = "bad-ts-task";
+        let in_flight = vec![
+            in_flight_row(fresh_task, Some(101), 1, "2026-12-02T16:59:00Z"),
+            in_flight_row(old_task, Some(102), 2, "2026-12-02T16:57:00Z"),
+            in_flight_row(bad_ts_task, Some(103), 3, "not-a-timestamp"),
+        ];
+        let prober = StubProber::new(HashMap::from([
+            (
+                101,
+                ProbeOutcome::Found(run_details(101, fresh_task, "completed", Some("success"))),
+            ),
+            (
+                102,
+                ProbeOutcome::Found(run_details(102, old_task, "completed", Some("success"))),
+            ),
+            (
+                103,
+                ProbeOutcome::Found(run_details(103, bad_ts_task, "completed", Some("success"))),
+            ),
+        ]));
+        let verifier = StubVerifier {
+            outcomes: HashMap::from([
+                (
+                    old_task.to_owned(),
+                    RecordsCheckOutcome::Verified {
+                        signed_digest: "sha256:aaa".to_owned(),
+                    },
+                ),
+                (
+                    bad_ts_task.to_owned(),
+                    RecordsCheckOutcome::Verified {
+                        signed_digest: "sha256:bbb".to_owned(),
+                    },
+                ),
+            ]),
+        };
+        let applier = RecordingApplier::new();
+        let mut report = ReconcileReport::default();
+
+        reconcile_in_flight_at(
+            &in_flight,
+            &prober,
+            &verifier,
+            &applier,
+            false,
+            now,
+            RECONCILE_IN_FLIGHT_MIN_AGE,
+            &mut report,
+        )
+        .await;
+
+        assert_eq!(report.still_active, 1);
+        assert_eq!(report.in_flight_checked, 2);
+        assert_eq!(report.applied.len(), 2);
+        assert!(report.applied.contains(&old_task.to_owned()));
+        assert!(report.applied.contains(&bad_ts_task.to_owned()));
+        assert_eq!(report.findings, Vec::new());
+        let checked_runs = prober.probed_ids.lock().expect("lock").clone();
+        assert!(!checked_runs.contains(&101));
+        assert!(checked_runs.contains(&102));
+        assert!(checked_runs.contains(&103));
+        let applied_ids: HashSet<String> = applier.take().into_iter().map(|r| r.task_id).collect();
+        assert!(!applied_ids.contains(fresh_task));
+        assert!(applied_ids.contains(old_task));
+        assert!(applied_ids.contains(bad_ts_task));
+    }
+
+    #[tokio::test]
+    async fn oci_reconcile_source_reuses_session_per_rustc_repository() {
+        let sigstore = MiniSigstore::new();
+        let source = OciReconcileSource {
+            base: stow_oci::RegistryBase::parse("http://127.0.0.1:5000").expect("base"),
+            http: stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT)
+                .await
+                .expect("http"),
+            trust: sigstore.trust,
+            sessions: Mutex::new(HashMap::new()),
+        };
+        let r1 = WireRustcVersion::parse("1.100.0").expect("r1");
+        let r2 = WireRustcVersion::parse("1.100.1").expect("r2");
+
+        let s1a = source.session_for(&r1);
+        let s1b = source.session_for(&r1);
+        let s2 = source.session_for(&r2);
+
+        assert!(Arc::ptr_eq(&s1a, &s1b));
+        assert!(!Arc::ptr_eq(&s1a, &s2));
     }
 }
