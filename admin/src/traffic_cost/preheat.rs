@@ -35,17 +35,9 @@
 
 use crate::preheat_cost::MeasuredReport;
 use crate::preheat_cost::report::{EventKind, PhaseCost, ProductionWave};
-use stow_types::forwards::{
-    BUILD_RUN_JOBS, INDEX_PUBLISH_RUN_JOBS, JobForwards, PREHEAT_RUN_JOBS, RunForwards,
-};
 use stow_types::launch_model::LaunchModel;
 
 use super::cpu::WorkerCpuReport;
-
-/// Own-repo `workflow_job` Worker deliveries per workflow run (0 DO forwards).
-const BUILD_JOB_DELIVERIES: f64 = (BUILD_RUN_JOBS * JobForwards::DELIVERIES) as f64;
-const INDEX_JOB_DELIVERIES: f64 = (INDEX_PUBLISH_RUN_JOBS * JobForwards::DELIVERIES) as f64;
-const PREHEAT_JOB_DELIVERIES: f64 = (PREHEAT_RUN_JOBS * JobForwards::DELIVERIES) as f64;
 
 /// Measured CPU and its route budget for a group of fixed events.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -54,52 +46,11 @@ pub struct CpuCost {
     pub budget_ms: f64,
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "phase event counts fit f64 exactly"
-)]
-fn lifecycle_cpu(phase: &PhaseCost, cpu: &WorkerCpuReport) -> Result<CpuCost, String> {
-    let mut result = CpuCost {
-        measured_ms: 0.0,
-        budget_ms: 0.0,
-    };
-    for cost in &phase.kinds {
-        let lanes: &[(&str, f64)] = match cost.kind {
-            // Un-forwarded `workflow_run` `requested` plus own-repo `workflow_job`
-            // deliveries absent from the local mock run.
-            EventKind::Completion => &[("build-requested", 1.0 + BUILD_JOB_DELIVERIES)],
-            EventKind::SliceReport => &[
-                ("index-requested", 1.0 + INDEX_JOB_DELIVERIES),
-                ("index-in-progress", 1.0),
-                ("index-completed", 1.0),
-            ],
-            EventKind::Submit | EventKind::Dispatch | EventKind::ExternalRunUpdate => &[],
-        };
-        for &(lane, count) in lanes {
-            let events = cost.events as f64 * count;
-            result.measured_ms = events.mul_add(cpu.lane_cpu_ms(lane)?, result.measured_ms);
-            result.budget_ms = events.mul_add(cpu.lane_budget_ms(lane)?, result.budget_ms);
-        }
-    }
-    Ok(result)
-}
-
-fn trigger_cpu(
-    cpu: &WorkerCpuReport,
-    trigger: &str,
-    workflows: &[&[(&str, f64)]],
-) -> Result<CpuCost, String> {
-    let mut cost = CpuCost {
+fn trigger_cpu(cpu: &WorkerCpuReport, trigger: &str) -> Result<CpuCost, String> {
+    Ok(CpuCost {
         measured_ms: cpu.lane_cpu_ms(trigger)?,
         budget_ms: cpu.lane_budget_ms(trigger)?,
-    };
-    for lanes in workflows {
-        for &(lane, count) in *lanes {
-            cost.measured_ms = count.mul_add(cpu.lane_cpu_ms(lane)?, cost.measured_ms);
-            cost.budget_ms = count.mul_add(cpu.lane_budget_ms(lane)?, cost.budget_ms);
-        }
-    }
-    Ok(cost)
+    })
 }
 
 /// A phase's measured cost per node of the wave that measured it.
@@ -125,41 +76,31 @@ impl PerNode {
         clippy::cast_precision_loss,
         reason = "measured counters fit f64 exactly past any wave"
     )]
-    fn of(
-        phase: &PhaseCost,
-        nodes: u64,
-        cpu_ms: f64,
-        cpu: &WorkerCpuReport,
-    ) -> Result<Self, String> {
+    fn of(phase: &PhaseCost, nodes: u64, cpu_ms: f64) -> Result<Self, String> {
         if !phase.other_ops.is_empty() {
             return Err(format!(
                 "preheat Worker request count has unsupported operations: {:?}",
                 phase.other_ops
             ));
         }
-        let deliveries = f64::from(RunForwards::DELIVERIES);
         let worker_requests: f64 = phase
             .kinds
             .iter()
             .map(|cost| {
                 let requests = match cost.kind {
-                    EventKind::Submit => 1.0,
-                    EventKind::Completion => deliveries + BUILD_JOB_DELIVERIES,
-                    EventKind::SliceReport => 1.0 + deliveries + INDEX_JOB_DELIVERIES,
-                    // Alarms invoke the object directly. An external
-                    // in_progress delivery is already in its completed
-                    // build run's lifecycle, not another lifecycle.
-                    EventKind::Dispatch | EventKind::ExternalRunUpdate => 0.0,
+                    EventKind::Submit | EventKind::SliceReport => 1.0,
+                    // Alarms invoke the object directly; builds settle in batch inside
+                    // alarms with zero Worker webhook deliveries (stow#1819).
+                    EventKind::Dispatch => 0.0,
                 };
                 cost.events as f64 * requests
             })
             .sum();
         let nodes = nodes as f64;
-        let lifecycle = lifecycle_cpu(phase, cpu)?;
         Ok(Self {
             worker_requests: worker_requests / nodes,
-            worker_cpu_ms: (cpu_ms + lifecycle.measured_ms) / nodes,
-            worker_cpu_ms_at_lifecycle_budget: (cpu_ms + lifecycle.budget_ms) / nodes,
+            worker_cpu_ms: cpu_ms / nodes,
+            worker_cpu_ms_at_lifecycle_budget: cpu_ms / nodes,
             requests: phase.requests() as f64 / nodes,
             rows_read: phase.rows_read as f64 / nodes,
             rows_written: phase.rows_written as f64 / nodes,
@@ -234,53 +175,23 @@ impl PreheatMonthly {
                 "daily_preheat_churn_rate must be within 0.0..=1.0, got {daily_churn_rate}"
             ));
         }
-        let preheat_run_deliveries = f64::from(RunForwards::DELIVERIES) + PREHEAT_JOB_DELIVERIES;
         Ok(Self {
             wave_trigger_do_requests: 1.0,
             resubmit_trigger_do_requests: 1.0,
-            wave_trigger_worker_requests: 1.0 + preheat_run_deliveries,
-            resubmit_trigger_worker_requests: 2.0_f64.mul_add(preheat_run_deliveries, 1.0),
-            wave_trigger_cpu: trigger_cpu(
-                cpu,
-                "preheat-release",
-                &[&[
-                    ("preheat-requested", 1.0 + PREHEAT_JOB_DELIVERIES),
-                    ("preheat-in-progress", 1.0),
-                    ("preheat-completed", 1.0),
-                ]],
-            )?,
-            resubmit_trigger_cpu: trigger_cpu(
-                cpu,
-                "preheat-scheduled",
-                &[
-                    &[
-                        ("preheat-requested", 1.0 + PREHEAT_JOB_DELIVERIES),
-                        ("preheat-in-progress", 1.0),
-                        ("preheat-completed", 1.0),
-                    ],
-                    &[
-                        ("preheat-cron-requested", 1.0 + PREHEAT_JOB_DELIVERIES),
-                        ("preheat-cron-in-progress", 1.0),
-                        ("preheat-cron-completed", 1.0),
-                    ],
-                ],
-            )?,
+            wave_trigger_worker_requests: 1.0,
+            resubmit_trigger_worker_requests: 1.0,
+            wave_trigger_cpu: trigger_cpu(cpu, "preheat-release")?,
+            resubmit_trigger_cpu: trigger_cpu(cpu, "preheat-scheduled")?,
             measured_nodes: report.nodes,
             production_nodes: production.nodes,
             releases_per_month: model.monthly_stable_releases(),
             resubmits_per_month: model.monthly_resubmits(),
             daily_churn_rate,
-            wave: PerNode::of(
-                &report.wave,
-                report.nodes,
-                measured.cpu.wave.total_ms(),
-                cpu,
-            )?,
+            wave: PerNode::of(&report.wave, report.nodes, measured.cpu.wave.total_ms())?,
             resubmit: PerNode::of(
                 &report.resubmit,
                 report.nodes,
                 measured.cpu.resubmit.total_ms(),
-                cpu,
             )?,
             wave_tasks: report.wave.tasks,
             resubmit_tasks: report.resubmit.tasks,
@@ -359,7 +270,7 @@ pub(super) fn test_report(nodes: u64) -> MeasuredReport {
     let phase = PhaseCost {
         active_ms: 0,
         kinds: vec![KindCost {
-            kind: EventKind::Completion,
+            kind: EventKind::Dispatch,
             events: 100,
             rows_read: 1_000,
             rows_written: 500,
@@ -402,91 +313,6 @@ mod tests {
         .expect("scale")
     }
 
-    #[test]
-    fn missing_lifecycle_cpu_prices_only_deliveries_absent_from_the_phase() {
-        use crate::preheat_cost::report::{EventKind, KindCost};
-
-        let mut report = test_report(10);
-        report.report.wave.kinds = [
-            (EventKind::Completion, 10),
-            (EventKind::SliceReport, 3),
-            (EventKind::Submit, 7),
-            (EventKind::ExternalRunUpdate, 4),
-            (EventKind::Dispatch, 5),
-        ]
-        .into_iter()
-        .map(|(kind, events)| KindCost {
-            kind,
-            events,
-            rows_read: 0,
-            rows_written: 0,
-        })
-        .collect();
-        let mut cpu = crate::traffic_cost::test_support::fixture_cpu(|_| 0.0);
-        for row in &mut cpu.rows {
-            row.cpu_ms = match row.lane.as_str() {
-                "build-requested" => 2.0,
-                "index-requested" => 3.0,
-                "index-in-progress" => 5.0,
-                "index-completed" => 7.0,
-                _ => 1_000.0,
-            };
-            row.budget_ms = row.cpu_ms * 2.0;
-        }
-        let extra = super::lifecycle_cpu(&report.report.wave, &cpu).expect("lifecycle cost");
-        assert_eq!(extra.measured_ms, 239.0);
-        assert_eq!(extra.budget_ms, 478.0);
-        let preheat = PreheatMonthly::new(&model(), &report, &test_production(1_000), &cpu)
-            .expect("priced phases");
-        assert_eq!(preheat.wave.worker_cpu_ms, 33.9);
-        assert_eq!(preheat.resubmit.worker_cpu_ms, 142.0);
-        let churn = preheat.daily_churn_rate;
-        let wave_mult = preheat
-            .resubmits_per_month
-            .mul_add(churn, preheat.releases_per_month);
-        let resubmit_mult = preheat.resubmits_per_month * (1.0 - churn);
-        let expected = wave_mult.mul_add(
-            33_900.0,
-            resubmit_mult.mul_add(
-                142_000.0,
-                preheat.releases_per_month.mul_add(
-                    preheat.wave_trigger_cpu.measured_ms,
-                    preheat.resubmits_per_month * preheat.resubmit_trigger_cpu.measured_ms,
-                ),
-            ),
-        );
-        assert!((preheat.monthly("workers", "cpu_ms").expect("CPU") - expected).abs() < 1e-6);
-        let expected_budget = wave_mult.mul_add(
-            57_800.0,
-            resubmit_mult.mul_add(
-                282_000.0,
-                preheat.releases_per_month.mul_add(
-                    preheat.wave_trigger_cpu.budget_ms,
-                    preheat.resubmits_per_month * preheat.resubmit_trigger_cpu.budget_ms,
-                ),
-            ),
-        );
-        assert!(
-            (preheat
-                .monthly("workers", "cpu_ms_at_lifecycle_budget")
-                .expect("budget")
-                - expected_budget)
-                .abs()
-                < 1e-6
-        );
-        cpu.rows.retain(|row| row.lane != "index-completed");
-        assert!(
-            super::lifecycle_cpu(&report.report.wave, &cpu)
-                .expect_err("missing price")
-                .contains("index-completed")
-        );
-        assert!(
-            PreheatMonthly::new(&model(), &report, &test_production(1_000), &cpu)
-                .expect_err("projection needs all lifecycle prices")
-                .contains("index-completed")
-        );
-    }
-
     /// Per-node cost is the phase total over the measured wave's nodes.
     #[test]
     fn per_node_cost_is_the_phase_total_over_the_measured_nodes() {
@@ -521,10 +347,6 @@ mod tests {
             row.cpu_ms = match row.lane.as_str() {
                 "preheat-release" => 2.0,
                 "preheat-scheduled" => 3.0,
-                "preheat-requested" | "preheat-in-progress" | "preheat-completed" => 5.0,
-                "preheat-cron-requested"
-                | "preheat-cron-in-progress"
-                | "preheat-cron-completed" => 7.0,
                 _ => 0.0,
             };
             row.budget_ms = row.cpu_ms * 2.0;
@@ -533,8 +355,8 @@ mod tests {
             let preheat =
                 PreheatMonthly::new(&model(), &test_report(10), &test_production(nodes), &cpu)
                     .expect("fixed trigger prices");
-            assert_eq!(preheat.wave_trigger_cpu.measured_ms, 32.0);
-            assert_eq!(preheat.resubmit_trigger_cpu.measured_ms, 75.0);
+            assert_eq!(preheat.wave_trigger_cpu.measured_ms, 2.0);
+            assert_eq!(preheat.resubmit_trigger_cpu.measured_ms, 3.0);
             let n = f64::from(u32::try_from(nodes).expect("test node count"));
             let wave_mult = preheat
                 .resubmits_per_month
@@ -546,14 +368,14 @@ mod tests {
             );
             let fixed = preheat
                 .releases_per_month
-                .mul_add(32.0, preheat.resubmits_per_month * 75.0);
+                .mul_add(2.0, preheat.resubmits_per_month * 3.0);
             let actual = preheat.monthly("workers", "cpu_ms").expect("CPU");
             assert!((actual - phase - fixed).abs() < 1e-6);
         }
         let mut incomplete = cpu;
         incomplete
             .rows
-            .retain(|row| row.lane != "preheat-cron-completed");
+            .retain(|row| row.lane != "preheat-scheduled");
         assert!(
             PreheatMonthly::new(
                 &model(),
@@ -562,7 +384,7 @@ mod tests {
                 &incomplete
             )
             .expect_err("fixed lanes are required")
-            .contains("preheat-cron-completed")
+            .contains("preheat-scheduled")
         );
     }
 
@@ -618,9 +440,7 @@ mod tests {
         report.report.wave.kinds = [
             (EventKind::Submit, 2),
             (EventKind::Dispatch, 500),
-            (EventKind::Completion, 10),
             (EventKind::SliceReport, 3),
-            (EventKind::ExternalRunUpdate, 4),
         ]
         .into_iter()
         .map(|(kind, events)| KindCost {
@@ -638,20 +458,18 @@ mod tests {
             &fixture_cpu(|_| 0.0),
         )
         .expect("scale");
-        // Two submits, ten complete build lifecycles (workflow_run + own-repo
-        // workflow_job), three report + index-run lifecycles (workflow_run +
-        // own-repo workflow_job). Neither alarms nor in_progress adds another
-        // Worker lifecycle.
-        assert!((preheat.wave.worker_requests - 12.2).abs() < 1e-12);
+        // Two submits and three slice reports over 10 nodes = 0.5/node.
+        // Alarms invoke the DO directly with zero Worker webhook deliveries.
+        assert!((preheat.wave.worker_requests - 0.5).abs() < 1e-12);
         assert_eq!(preheat.resubmit.worker_requests, 0.0);
         let wave_mult = preheat
             .resubmits_per_month
             .mul_add(preheat.daily_churn_rate, preheat.releases_per_month);
         let expected = wave_mult.mul_add(
-            12_200.0,
+            500.0,
             preheat
                 .releases_per_month
-                .mul_add(7.0, preheat.resubmits_per_month * 13.0),
+                .mul_add(1.0, preheat.resubmits_per_month * 1.0),
         );
         let requests = preheat.monthly("workers", "requests").expect("counted");
         assert!((requests - expected).abs() < 1e-6);
@@ -665,7 +483,7 @@ mod tests {
 
         let mut report = test_report(100);
         report.report.wave.kinds = vec![KindCost {
-            kind: EventKind::Completion,
+            kind: EventKind::Dispatch,
             events: 100,
             rows_read: 500,
             rows_written: 200,

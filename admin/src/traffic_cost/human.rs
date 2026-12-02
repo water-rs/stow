@@ -15,7 +15,7 @@ use stow_types::identity::{CrateVersion, FeaturesJson, WireRustcVersion};
 use stow_types::node_profile::NodeProfile;
 use zenwave::Client;
 
-use super::lanes::{Outcome, sign_body, workflow_delivery_body};
+use super::lanes::Outcome;
 use crate::Edge;
 
 #[derive(Debug)]
@@ -27,16 +27,14 @@ struct Case {
 /// One owner prepares identities before they are timed or profiled.
 #[derive(Debug)]
 pub struct HumanLane {
-    secret: String,
     token_file: PathBuf,
     rustc: WireRustcVersion,
     prepared: Mutex<VecDeque<Case>>,
 }
 
 impl HumanLane {
-    pub(super) fn new(secret: String, token_file: PathBuf, rustc: &str) -> Result<Self, String> {
+    pub(super) fn new(token_file: PathBuf, rustc: &str) -> Result<Self, String> {
         Ok(Self {
-            secret,
             token_file,
             rustc: rustc
                 .parse::<WireRustcVersion>()
@@ -149,10 +147,6 @@ impl HumanLane {
         {
             return Err(format!("human admission was not fresh: {admitted:?}"));
         }
-        let title = stow_types::records::resolve_run_title(1, &case.request_id);
-        for action in ["requested", "in_progress"] {
-            self.delivery(client, edge.base(), action, &title).await?;
-        }
         let token = tokio::fs::read_to_string(&self.token_file)
             .await
             .map_err(|error| error.to_string())?;
@@ -181,48 +175,10 @@ impl HumanLane {
                 "human outcome did not enqueue all targets: {settled:?}"
             ));
         }
-        self.delivery(client, edge.base(), "completed", &title)
-            .await?;
         Ok(Outcome::Response {
             status: 200,
             overloaded: false,
         })
-    }
-
-    async fn delivery(
-        &self,
-        client: &mut zenwave::DefaultClient,
-        base: &str,
-        action: &str,
-        title: &str,
-    ) -> Result<(), String> {
-        let body = workflow_delivery_body(
-            action,
-            stow_types::trusted_builder::RESOLVE_WORKFLOW_FILE,
-            12345,
-            title,
-        );
-        let response = client
-            .post(format!("{base}/api/v1/github/workflow-run"))
-            .map_err(|error| error.to_string())?
-            .header("X-GitHub-Event", "workflow_run")
-            .map_err(|error| error.to_string())?
-            .header(
-                "X-Hub-Signature-256",
-                sign_body(&self.secret, body.as_bytes()),
-            )
-            .map_err(|error| error.to_string())?
-            .header("Content-Type", "application/json")
-            .map_err(|error| error.to_string())?
-            .bytes_body(body.into_bytes())
-            .await
-            .map_err(|error| error.to_string())?;
-        response
-            .into_body()
-            .into_bytes()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
     }
 }
 

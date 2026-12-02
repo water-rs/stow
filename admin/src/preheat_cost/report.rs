@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use stow_types::api::{SchedulerLedger, SchedulerLedgerOp};
-use stow_types::do_budgets::{DO_BUDGETS, LEDGER_OP_ALARM, LEDGER_OP_TASK_COMPLETE, grew};
+use stow_types::do_budgets::{LEDGER_OP_ALARM, grew};
 use stow_types::local_ci::LocalCiRun;
 
 /// The event kinds a wave is made of, each one scheduler operation.
@@ -30,29 +30,16 @@ use stow_types::local_ci::LocalCiRun;
 pub enum EventKind {
     /// A preheat lane's trusted task submit.
     Submit,
-    /// The alarm's dispatch pass.
+    /// The alarm's batch-settlement and dispatch pass (stow#1819).
     Dispatch,
-    /// A build run's `workflow_run` completion — one per
-    /// `build-crate.yml` run, so one per task.
-    Completion,
     /// An `index-publish` run's slice report, which also dispatches
     /// the dependents it releases — one per publish run (stow#940).
     SliceReport,
-    /// A build run's `in_progress` — forwarded only for a run the
-    /// scheduler did not dispatch (stow#940), so a wave of its own runs
-    /// books none.
-    ExternalRunUpdate,
 }
 
 impl EventKind {
     /// Every kind, in the order a wave meets them.
-    pub const ALL: [Self; 5] = [
-        Self::Submit,
-        Self::Dispatch,
-        Self::Completion,
-        Self::SliceReport,
-        Self::ExternalRunUpdate,
-    ];
+    pub const ALL: [Self; 3] = [Self::Submit, Self::Dispatch, Self::SliceReport];
 
     /// The probe-ledger operation this kind books under.
     #[must_use]
@@ -60,22 +47,7 @@ impl EventKind {
         match self {
             Self::Submit => "POST /tasks/submit/trusted",
             Self::Dispatch => LEDGER_OP_ALARM,
-            Self::Completion => LEDGER_OP_TASK_COMPLETE,
             Self::SliceReport => "POST /index/published",
-            Self::ExternalRunUpdate => "POST /tasks/run-update",
-        }
-    }
-
-    /// The stow#433 drive whose budget one event of this kind must fit,
-    /// for the kinds whose event has a fixed size: one alarm pass claims
-    /// at most the dispatch cap. A submit, a completion and a
-    /// slice report scale with what they carry, so their fixture drives
-    /// do not bound a wave's events.
-    #[must_use]
-    pub const fn drive(self) -> Option<&'static str> {
-        match self {
-            Self::Dispatch => Some("alarm pass"),
-            Self::Submit | Self::Completion | Self::SliceReport | Self::ExternalRunUpdate => None,
         }
     }
 }
@@ -861,104 +833,85 @@ fn check(name: impl Into<String>, passed: bool, detail: impl Into<String>) -> Ch
     }
 }
 
-/// Every build run a phase dispatched completes through exactly one
-/// `POST /tasks/complete-run`, and nothing else books one —
-/// the count the projection prices completions at. Fewer means a
-/// completion never reached the scheduler or was booked under another
-/// ledger key; more means a run's completion was paid twice.
-fn completions_check(name: &str, cost: &PhaseCost) -> Check {
-    let completions = kind(&cost.kinds, EventKind::Completion).events;
-    check(
-        name,
-        completions == cost.tasks,
-        format!(
-            "{completions} completions booked under `{}`, {} build runs dispatched",
-            EventKind::Completion.ledger_op(),
-            cost.tasks
-        ),
-    )
-}
-
-/// The webhook forwards a build run's `in_progress` only when the
-/// scheduler did not dispatch the run (stow#940): the phase's
-/// `POST /tasks/run-update` events are at most its external build runs
-/// — on the local CI, the runs seeded under
-/// [`stow_types::local_ci::SEEDED_RUN_OPERATOR_LOGIN`] rather than
-/// dispatched through it. More means own runs' deliveries reach the
-/// scheduler again, a DO request per node the projection does not
-/// price.
-fn external_run_updates_check(
-    name: &str,
-    cost: &PhaseCost,
-    phase: &PhaseObservations,
-    runs: &[LocalCiRun],
-) -> Check {
-    let updates = kind(&cost.kinds, EventKind::ExternalRunUpdate).events;
-    let path = format!(
-        ".github/workflows/{}",
-        stow_types::trusted_builder::WORKFLOW_FILE
-    );
-    let external = runs
-        .iter()
-        .filter(|run| {
-            run.path == path
-                && run.triggering_actor_login == stow_types::local_ci::SEEDED_RUN_OPERATOR_LOGIN
-                && run.dispatched_at_ms > phase.start.taken_at_ms
-                && run.dispatched_at_ms <= phase.end.taken_at_ms
-        })
-        .count() as u64;
-    check(
-        name,
-        updates <= external,
-        format!(
-            "{updates} `{}` events, {external} external build runs",
-            EventKind::ExternalRunUpdate.ledger_op()
-        ),
-    )
-}
-
-/// Per-event growth first → last layer for the kinds whose events
-/// scale with what they carry: completions and slice reports. The
-/// alarm pass is fixed-size and held to its drive budget in every layer
-/// instead ([`drive_checks`]); since the in-memory scheduler a slice
-/// report dispatches the dependents it releases in its own turn
-/// (stow#878), so the alarm may dispatch in the first layer alone.
+/// Per-event growth first → last layer for slice reports, plus per-task growth
+/// for batched alarm settlement/dispatch passes (stow#1819).
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "row and task counts stay far below f64's exact-integer range"
+)]
 fn growth_checks(layers: &[LayerCost]) -> Vec<Check> {
-    [EventKind::Completion, EventKind::SliceReport]
+    let mut checks = Vec::with_capacity(2);
+    let slice_measured: Vec<(usize, (f64, f64))> = layers
         .iter()
-        .map(|&event| {
-            let measured: Vec<(usize, (f64, f64))> = layers
-                .iter()
-                .filter_map(|layer| {
-                    kind(&layer.kinds, event)
-                        .per_event()
-                        .map(|rate| (layer.layer, rate))
-                })
-                .collect();
-            let name = format!("{event:?} per-event cost flat across layers");
-            match (measured.first(), measured.last()) {
-                (Some(&(first, (r0, w0))), Some(&(last, (r1, w1)))) if first != last => {
-                    let passed = !grew(r0, r1) && !grew(w0, w1);
-                    check(
-                        name,
-                        passed,
-                        format!(
-                            "layer {first}: {r0:.1} read / {w0:.1} written per event; \
-                         layer {last}: {r1:.1} read / {w1:.1} written (tolerance 10% + 50 rows)"
-                        ),
-                    )
-                }
-                _ => check(
-                    name,
-                    false,
-                    format!(
-                        "{event:?} events landed in {} layer(s); flatness needs two",
-                        measured.len()
-                    ),
-                ),
-            }
+        .filter_map(|layer| {
+            kind(&layer.kinds, EventKind::SliceReport)
+                .per_event()
+                .map(|rate| (layer.layer, rate))
         })
-        .collect()
+        .collect();
+    let slice_name = "SliceReport per-event cost flat across layers".to_owned();
+    checks.push(match (slice_measured.first(), slice_measured.last()) {
+        (Some(&(first, (r0, w0))), Some(&(last, (r1, w1)))) if first != last => {
+            let passed = !grew(r0, r1) && !grew(w0, w1);
+            check(
+                slice_name,
+                passed,
+                format!(
+                    "layer {first}: {r0:.1} read / {w0:.1} written per event; \
+                     layer {last}: {r1:.1} read / {w1:.1} written (tolerance 10% + 50 rows)"
+                ),
+            )
+        }
+        _ => check(
+            slice_name,
+            false,
+            format!(
+                "SliceReport events landed in {} layer(s); flatness needs two",
+                slice_measured.len()
+            ),
+        ),
+    });
+
+    let dispatch_measured: Vec<(usize, (f64, f64))> = layers
+        .iter()
+        .filter_map(|layer| {
+            let dispatch = kind(&layer.kinds, EventKind::Dispatch);
+            (layer.tasks > 0 && dispatch.events > 0).then(|| {
+                (
+                    layer.layer,
+                    (
+                        dispatch.rows_read as f64 / layer.tasks as f64,
+                        dispatch.rows_written as f64 / layer.tasks as f64,
+                    ),
+                )
+            })
+        })
+        .collect();
+    let dispatch_name = "Dispatch per-task cost flat across layers".to_owned();
+    checks.push(
+        match (dispatch_measured.first(), dispatch_measured.last()) {
+            (Some(&(first, (r0, w0))), Some(&(last, (r1, w1)))) if first != last => {
+                let passed = !grew(r0, r1) && !grew(w0, w1);
+                check(
+                    dispatch_name,
+                    passed,
+                    format!(
+                        "layer {first}: {r0:.1} read / {w0:.1} written per task; \
+                         layer {last}: {r1:.1} read / {w1:.1} written (tolerance 10% + 50 rows)"
+                    ),
+                )
+            }
+            _ => check(
+                dispatch_name,
+                false,
+                format!(
+                    "Dispatch tasks landed in {} layer(s); flatness needs two",
+                    dispatch_measured.len()
+                ),
+            ),
+        },
+    );
+    checks
 }
 
 /// Submit cost per inserted unit — a queue row or a dependency edge —
@@ -1008,56 +961,6 @@ fn submit_growth_check(lanes: &[LaneCost]) -> Check {
             first.lane, last.lane
         ),
     )
-}
-
-/// The fixed-size kinds' per-event average in every layer against their
-/// stow#433 drive budget.
-fn drive_checks(layers: &[LayerCost]) -> Vec<Check> {
-    EventKind::ALL
-        .iter()
-        .filter_map(|&event| event.drive().map(|drive| (event, drive)))
-        .map(|(event, drive)| {
-            let budget = DO_BUDGETS
-                .iter()
-                .find(|budget| budget.name == drive)
-                .expect("EventKind::drive names a DO_BUDGETS row");
-            let breaches: Vec<String> = layers
-                .iter()
-                .filter_map(|layer| {
-                    let (read, written) = kind(&layer.kinds, event).per_event()?;
-                    #[allow(
-                        clippy::cast_precision_loss,
-                        reason = "budget rows stay far below f64's exact-integer range"
-                    )]
-                    let over =
-                        read > budget.rows_read as f64 || written > budget.rows_written as f64;
-                    over.then(|| {
-                        format!(
-                            "layer {}: {read:.0} read / {written:.0} written per event",
-                            layer.layer
-                        )
-                    })
-                })
-                .collect();
-            check(
-                format!("{event:?} per-event cost within the `{drive}` drive budget"),
-                breaches.is_empty(),
-                if breaches.is_empty() {
-                    format!(
-                        "every layer within {} read / {} written",
-                        budget.rows_read, budget.rows_written
-                    )
-                } else {
-                    format!(
-                        "budget {} read / {} written; {}",
-                        budget.rows_read,
-                        budget.rows_written,
-                        breaches.join("; ")
-                    )
-                },
-            )
-        })
-        .collect()
 }
 
 /// The marker the build stage's foreign-unit refusal prints — a build
@@ -1339,20 +1242,6 @@ pub fn analyse(observed: &WaveObservations) -> stow_types::error::Result<Preheat
     let mut checks = vec![
         resubmit_clean_check(last, observed.resubmit.len(), &resubmit),
         no_pass_rebuilt_check(observed),
-        completions_check("Wave completions equal its build runs", &wave),
-        completions_check("Resubmit completions equal its build runs", &resubmit),
-        external_run_updates_check(
-            "Wave run updates come from external runs only",
-            &wave,
-            &wave_reads,
-            &observed.runs,
-        ),
-        external_run_updates_check(
-            "Resubmit run updates come from external runs only",
-            &resubmit,
-            &resubmit_reads,
-            &observed.runs,
-        ),
         check(
             "Wave ran in at least three layers",
             layers.len() >= 3,
@@ -1361,7 +1250,6 @@ pub fn analyse(observed: &WaveObservations) -> stow_types::error::Result<Preheat
     ];
     checks.extend(growth_checks(&layers));
     checks.push(submit_growth_check(&lanes));
-    checks.extend(drive_checks(&layers));
     checks.push(restart_check(observed));
     checks.push(order_check(observed));
     checks.push(published_check(observed));
@@ -1432,23 +1320,18 @@ mod tests {
         assert!(super::active_delta(&restarts[0].after.ledger, &regressed).is_err());
     }
 
-    /// A ledger whose kinds each ran `events` times — completions
-    /// `completions` times, one per build run — at `rate` rows read and
-    /// one written per event, plus `completion_extra` reads on
-    /// completions.
-    fn ledger(events: u64, completions: u64, rate: u64, completion_extra: u64) -> SchedulerLedger {
+    /// A ledger whose kinds each ran `events` times at `rate` rows read and
+    /// one written per event, plus `dispatch_extra` reads on `Dispatch`.
+    fn ledger(events: u64, rate: u64, dispatch_extra: u64) -> SchedulerLedger {
         SchedulerLedger {
             active_ms: events * 10,
             woken_at_ms: 0,
             ops: EventKind::ALL
                 .iter()
                 .map(|kind| {
-                    let (events, extra) = match kind {
-                        EventKind::Completion => (completions, completion_extra),
-                        // The scheduler dispatched every run, so no
-                        // `in_progress` reaches it.
-                        EventKind::ExternalRunUpdate => (0, 0),
-                        _ => (events, 0),
+                    let extra = match kind {
+                        EventKind::Dispatch => dispatch_extra,
+                        _ => 0,
                     };
                     SchedulerLedgerOp {
                         op: kind.ledger_op().to_owned(),
@@ -1520,15 +1403,10 @@ mod tests {
         let start = snapshot(0, SchedulerLedger::default());
         let rounds: Vec<Round> = (1..=3u64)
             .map(|layer| Round {
-                before_report: snapshot(layer * 100 - 10, ledger(layer * 10, layer - 1, 2, 0)),
+                before_report: snapshot(layer * 100 - 10, ledger(layer * 10, 2, 0)),
                 end: snapshot(
                     layer * 100,
-                    ledger(
-                        layer * 10,
-                        layer,
-                        2,
-                        completion_growth * (layer - 1) * layer / 2,
-                    ),
+                    ledger(layer * 10, 2, completion_growth * (layer - 1) * layer / 2),
                 ),
                 published: BTreeSet::from([
                     ["a", "b", "c"][usize::try_from(layer - 1).unwrap()].to_owned()
@@ -1543,7 +1421,7 @@ mod tests {
             inserted_edges: 2,
             submit_failures: vec![],
             before: start.clone(),
-            after: snapshot(5, ledger(1, 0, 2, 0)),
+            after: snapshot(5, ledger(1, 2, 0)),
         };
         WaveObservations {
             rustc_version: "1.99.1".to_owned(),
@@ -1669,13 +1547,13 @@ mod tests {
                 stop_at: 150,
                 after_at: 160,
                 truth: observed.wave.rounds[0].end.ledger.clone(),
-                reloaded: reloaded(ledger(4, 0, 2, 0), 158),
+                reloaded: reloaded(ledger(4, 2, 0), 158),
             },
             Replayed {
                 stop_at: 330,
                 after_at: 340,
                 truth: observed.wave.end.ledger.clone(),
-                reloaded: reloaded(ledger(25, 1, 2, 0), 338),
+                reloaded: reloaded(ledger(25, 2, 0), 338),
             },
         ]
     }
@@ -1707,11 +1585,11 @@ mod tests {
     }
 
     #[test]
-    fn a_completion_that_scans_the_queue_fails_growth() {
-        // Each later layer's 10 completions read 100 more rows each.
+    fn a_dispatch_that_scans_the_queue_fails_growth() {
+        // Each later layer's alarm pass reads 1,000 more rows per task.
         let report = analyse(&chain(1_000)).expect("analyse");
         assert!(
-            failed(&report).contains(&"Completion per-event cost flat across layers"),
+            failed(&report).contains(&"Dispatch per-task cost flat across layers"),
             "{:?}",
             report.checks
         );
@@ -1927,19 +1805,19 @@ mod tests {
 
     #[test]
     fn a_ledger_that_went_backwards_is_refused() {
-        assert!(ledger_delta(&ledger(10, 1, 2, 0), &ledger(5, 1, 2, 0)).is_err());
+        assert!(ledger_delta(&ledger(10, 2, 0), &ledger(5, 2, 0)).is_err());
         // An operation that vanished went back to zero.
-        let mut vanished = ledger(10, 1, 2, 0);
+        let mut vanished = ledger(10, 2, 0);
         vanished
             .ops
             .retain(|op| op.op != EventKind::SliceReport.ledger_op());
-        let error = ledger_delta(&ledger(10, 1, 2, 0), &vanished).unwrap_err();
+        let error = ledger_delta(&ledger(10, 2, 0), &vanished).unwrap_err();
         assert!(error.to_string().contains("reset mid-run"), "{error}");
         // A reload whose counters all grew past the earlier read's is
         // still a reset: the graph's wake tells it.
-        let mut reloaded = ledger(20, 2, 2, 0);
+        let mut reloaded = ledger(20, 2, 0);
         reloaded.woken_at_ms = 7;
-        let error = ledger_delta(&ledger(10, 1, 2, 0), &reloaded).unwrap_err();
+        let error = ledger_delta(&ledger(10, 2, 0), &reloaded).unwrap_err();
         assert!(error.to_string().contains("reset mid-run"), "{error}");
     }
 
@@ -1983,7 +1861,7 @@ mod tests {
         assert!(error.to_string().contains("reset mid-run"), "{error}");
         // Nor does a recorded restart excuse a second reset after it.
         let mut observed = restarted(baseline.clone(), &two_restarts(&baseline));
-        observed.wave.rounds[2].end.ledger = ledger(1, 0, 2, 0);
+        observed.wave.rounds[2].end.ledger = ledger(1, 2, 0);
         assert!(analyse(&observed).is_err());
     }
 
@@ -2063,58 +1941,8 @@ mod tests {
     #[test]
     fn a_phase_bills_every_counted_operation_as_a_request() {
         let report = analyse(&chain(0)).expect("analyse");
-        // Three kinds at 30 events each over the three layers, one
-        // completion per build run, and no run update.
-        assert_eq!(report.wave.requests(), 3 * 30 + 3);
-    }
-
-    /// `chain(0)` with `updates` `in_progress` forwards booked by the
-    /// wave's last round, carried into every later read.
-    fn with_run_updates(updates: u64) -> WaveObservations {
-        let mut observed = chain(0);
-        let book = |read: &mut LedgerSnapshot| {
-            for op in &mut read.ledger.ops {
-                if op.op == EventKind::ExternalRunUpdate.ledger_op() {
-                    op.events += updates;
-                    op.rows_read += updates;
-                    op.rows_written += updates;
-                }
-            }
-        };
-        book(&mut observed.wave.rounds[2].end);
-        book(&mut observed.wave.end);
-        book(&mut observed.resubmit[0].phase.start);
-        book(&mut observed.resubmit[0].phase.end);
-        observed
-    }
-
-    /// A wave of runs the scheduler dispatched forwards no
-    /// `in_progress` (stow#940); one that books them fails the gate,
-    /// since the projection prices none.
-    #[test]
-    fn own_runs_book_no_run_update() {
-        let name = "Wave run updates come from external runs only";
-        let clean = analyse(&chain(0)).expect("analyse");
-        assert!(!failed(&clean).contains(&name), "{:?}", clean.checks);
-        let forwarded = analyse(&with_run_updates(3)).expect("analyse");
-        assert!(failed(&forwarded).contains(&name), "{:?}", forwarded.checks);
-        // The forwards are still billed: the phase's requests carry them.
-        assert_eq!(forwarded.wave.requests(), clean.wave.requests() + 3);
-    }
-
-    /// An external run's `in_progress` is the forward the route still
-    /// serves — one per external run passes.
-    #[test]
-    fn an_external_run_may_book_its_run_update() {
-        let mut observed = with_run_updates(1);
-        observed.runs[2].triggering_actor_login =
-            stow_types::local_ci::SEEDED_RUN_OPERATOR_LOGIN.to_owned();
-        let report = analyse(&observed).expect("analyse");
-        assert!(
-            !failed(&report).contains(&"Wave run updates come from external runs only"),
-            "{:?}",
-            report.checks
-        );
+        // Three kinds at 30 events each over the three layers.
+        assert_eq!(report.wave.requests(), 3 * 30);
     }
 
     #[test]
@@ -2130,36 +1958,5 @@ mod tests {
         let layers: Vec<u64> = report.layers.iter().map(|layer| layer.tasks).collect();
         assert_eq!(layers, [2, 1, 0]);
         assert!(failed(&report).is_empty(), "{:?}", report.checks);
-    }
-
-    #[test]
-    fn a_completion_count_off_the_build_runs_fails() {
-        // A fourth build run whose completion never booked.
-        let mut observed = chain(0);
-        observed.runs.push(run("c", 196));
-        let report = analyse(&observed).expect("analyse");
-        assert_eq!(failed(&report), ["Wave completions equal its build runs"]);
-
-        // Completions booked under a different op name, as a ledger
-        // that keys completions elsewhere books them.
-        let mut observed = chain(0);
-        for round in &mut observed.wave.rounds {
-            for snapshot in [&mut round.before_report, &mut round.end] {
-                for op in &mut snapshot.ledger.ops {
-                    if op.op == EventKind::Completion.ledger_op() {
-                        op.op = "POST /tasks/7/complete-run".to_owned();
-                    }
-                }
-            }
-        }
-        observed.wave.end = observed.wave.rounds.last().unwrap().end.clone();
-        observed.resubmit[0].phase.start = observed.wave.end.clone();
-        observed.resubmit[0].phase.end.ledger = observed.wave.end.ledger.clone();
-        let report = analyse(&observed).expect("analyse");
-        assert!(
-            failed(&report).contains(&"Wave completions equal its build runs"),
-            "{:?}",
-            report.checks
-        );
     }
 }

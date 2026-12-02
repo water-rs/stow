@@ -1,0 +1,47 @@
+name: Enterprise occupancy
+
+# Periodic poll of active non-`stow` GitHub-hosted jobs across all installations
+# of the stow GitHub App (stow#1819). Dispatched every 30 minutes by the edge
+# Worker's Cron Trigger (`STOW_PERIODIC_WORKFLOWS`) on the deployed release tag.
+#
+# Replaces the enterprise `workflow_job` push webhook, reporting one in-memory
+# `EnterpriseOccupancySnapshot` to `POST /api/v1/admin/enterprise/occupancy`
+# (zero DO SQLite reads/writes, 45-minute TTL).
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: enterprise-occupancy
+  cancel-in-progress: false
+
+jobs:
+  occupancy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read # pull the pinned stow toolchain from GHCR
+      # Mints the run's OIDC token — the edge's enterprise occupancy route
+      # admits only this workflow's runs on a release tag.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - uses: ./.github/actions/stow-toolchain
+        with:
+          sha: ${{ github.sha }}
+          binaries: stow-admin
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Poll enterprise runner occupancy and report to scheduler
+        env:
+          STOW_APP_ID: ${{ vars.STOW_APP_ID }}
+          STOW_APP_PRIVATE_KEY: ${{ secrets.STOW_APP_PRIVATE_KEY }}
+          STOW_EDGE_URL: ${{ vars.STOW_EDGE_URL }}
+          STOW_OIDC_AUDIENCE: ${{ vars.STOW_OIDC_AUDIENCE }}
+        run: |
+          set -euo pipefail
+          stow-admin enterprise occupancy --yes

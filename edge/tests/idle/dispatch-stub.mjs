@@ -16,6 +16,7 @@ const PERIODIC_EVENTS = new Set([
 	"index-publish-cron",
 	"demand-feed",
 	"build-failure-digest",
+	"enterprise-occupancy",
 	"release-gate",
 	"preheat-projects",
 	"preheat-missed",
@@ -97,6 +98,17 @@ export default {
 				externalCalls.length = 0;
 				return new Response(null, { status: 204 });
 			}
+			if (url.pathname === "/__control/runs-reset" && request.method === "POST") {
+				runs.clear();
+				return new Response(null, { status: 204 });
+			}
+			if (url.pathname === "/__control/complete-run" && request.method === "POST") {
+				const { run_id } = await request.json();
+				const entry = runs.get(Number(run_id));
+				if (!entry) return new Response("unknown run", { status: 404 });
+				entry.status = "completed";
+				return new Response(null, { status: 204 });
+			}
 			if (url.pathname === "/__control/resolve") return Response.json(resolves);
 			if (url.pathname === "/__control/external") return Response.json(externalCalls);
 			if (url.pathname === "/__control/periodic") {
@@ -130,7 +142,7 @@ export default {
 					return new Response("unexpected dispatch event", { status: 500 });
 				}
 				const runId = nextRunId++;
-				runs.set(runId, body.client_payload);
+				runs.set(runId, { payload: body.client_payload, status: "in_progress" });
 				const name = body.client_payload.crate_name;
 				if (name === "timeout-headers") {
 					await new Promise((resolve) => setTimeout(resolve, 8000));
@@ -158,28 +170,62 @@ export default {
 				});
 			}
 			let match = url.pathname.match(
+				/^\/repos\/([^/]+\/[^/]+)\/actions\/workflows\/([^/]+)\/runs$/,
+			);
+			if (match) {
+				const repo = match[1];
+				const workflow = match[2];
+				const status = url.searchParams.get("status");
+				if (workflow === "build-crate.yml" && (status === "in_progress" || status === "completed")) {
+					const workflowRuns = Array.from(runs.entries())
+						.filter(([, entry]) => entry.status === status)
+						.map(([runId, entry]) => {
+							const task = entry.payload;
+							return {
+								id: runId,
+								display_title: task.rustc_version + "-" + task.task_id,
+								path: ".github/workflows/build-crate.yml",
+								event: "workflow_dispatch",
+								head_branch: "v0.21.17",
+								status,
+								conclusion: status === "completed" ? "success" : null,
+								run_attempt: 1,
+								html_url: origin + "/runs/" + runId,
+								head_repository: { full_name: repo },
+							};
+						});
+					return Response.json({
+						total_count: workflowRuns.length,
+						workflow_runs: workflowRuns,
+					});
+				}
+				return Response.json({ total_count: 0, workflow_runs: [] });
+			}
+			match = url.pathname.match(
 				/^\/repos\/[^/]+\/[^/]+\/actions\/runs\/([0-9]+)$/,
 			);
 			if (match && runs.has(Number(match[1]))) {
 				const runId = Number(match[1]);
-				const task = runs.get(runId);
+				const entry = runs.get(runId);
+				const task = entry.payload;
 				return Response.json({
 					id: runId,
 					display_title: task.rustc_version + "-" + task.task_id,
 					path: ".github/workflows/build-crate.yml",
 					event: "workflow_dispatch",
 					head_branch: "v0.21.17",
-					status: "completed",
-					conclusion: "success",
+					status: entry.status,
+					conclusion: entry.status === "completed" ? "success" : null,
 					run_attempt: 1,
 					html_url: origin + "/runs/" + match[1],
+					head_repository: { full_name: "water-rs/stow" },
 				});
 			}
 			match = url.pathname.match(
 				/^\/repos\/[^/]+\/[^/]+\/actions\/runs\/([0-9]+)\/attempts\/([0-9]+)\/jobs$/,
 			);
 			if (match && runs.has(Number(match[1]))) {
-				const task = runs.get(Number(match[1]));
+				const task = runs.get(Number(match[1])).payload;
 				return Response.json({
 					jobs: taskJobs(task, Number(match[2]), origin + "/runs/" + match[1]),
 				});
@@ -215,7 +261,7 @@ export default {
 				const repo = match[1];
 				const tag = match[2];
 				const runId = tag.split("-").slice(-2)[0];
-				const task = runs.get(Number(runId));
+				const task = runs.get(Number(runId))?.payload;
 				if (task) {
 					const innerManifest = JSON.stringify({
 						schemaVersion: 2,

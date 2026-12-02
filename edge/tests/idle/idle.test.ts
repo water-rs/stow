@@ -117,6 +117,12 @@ async function freshStub() {
 const ACTOR = { "x-stow-actor": "idle-proof" };
 
 async function reset(stub: DurableObjectStub) {
+	// Clear runs from earlier tests so the stub's in-progress listing reflects
+	// only this test's dispatches.
+	const cleared = await fetch("http://127.0.0.1:28124/__control/runs-reset", {
+		method: "POST",
+	});
+	expect(cleared.status).toBe(204);
 	// Operator route only — the one place DDL may issue.
 	const res = await stub.fetch(`${DO}/reset`, { method: "POST", headers: ACTOR });
 	expect(res.status).toBe(200);
@@ -330,25 +336,18 @@ describe("scheduler idle proof (stow#593)", () => {
 		const rows = await waitForStatus(stub, "dispatched");
 		const task = rows.find((r) => r.status === "dispatched")!;
 
-		// The same route the workflow_run webhook drives: the report
-		// names the task and its bound run, and lands the outcome on
-		// its row for the alarm's resolution pass.
+		// Mark the bound run completed in the local CI stub; the scheduler's
+		// next batch-settlement alarm discovers it via the completed-runs
+		// listing, verifies its jobs page and signed GHCR records manifest,
+		// settles the row to `completed`, and drops its alarm once idle.
 		const runId = await waitForRun(stub, task.task_id);
-		const res = await stub.fetch(`${DO}/tasks/complete-run`, {
+		const res = await fetch("http://127.0.0.1:28124/__control/complete-run", {
 			method: "POST",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({
-				task_id: task.task_id,
-				success: true,
-				github_run_id: runId,
-				github_run_attempt: 1,
-			}),
+			body: JSON.stringify({ run_id: Number(runId) }),
 		});
-		expect(res.status).toBe(200);
+		expect(res.status).toBe(204);
 
-		// The completion armed the pass at `resolve_after = now`; the
-		// live alarm then read the run's jobs page and the task's
-		// records manifest off the stub before completing the row.
 		await waitForStatus(stub, "completed");
 		const after = await statusCounts(stub);
 		expect(after).toEqual({ completed: 1 });
@@ -366,15 +365,15 @@ describe("scheduler idle proof (stow#593)", () => {
 		const counts = await statusCounts(stub);
 		expect(counts.dispatched ?? counts.running).toBe(1);
 
-		// The lease is a per-task fact: the claiming pass wakes at the
-		// in-flight row's `claimed_at + STOW_STALE_DISPATCH_MINUTES`
-		// (`Graph::next_wake` minimizes it over
-		// `dispatched`/`running`) — so the armed wake is exactly that
-		// stored instant. Poll until the claiming pass has re-armed: a
-		// mid-pass read would find the alarm still consumed.
+		// While a build is in flight, the claiming pass arms the batch-settlement
+		// alarm at `claimed_at + min(STOW_BATCH_SETTLE_INTERVAL_SECS, STOW_STALE_DISPATCH_MINUTES)`.
 		const staleMs =
 			Number((env as Env2).STOW_STALE_DISPATCH_MINUTES) * 60_000;
+		const settleMs =
+			Number((env as Env2).STOW_BATCH_SETTLE_INTERVAL_SECS) * 1_000;
 		expect(staleMs).toBeGreaterThan(0);
+		expect(settleMs).toBeGreaterThan(0);
+		const expectedDeltaMs = Math.min(settleMs, staleMs);
 		let armed: number | null = null;
 		for (let i = 0; i < 80; i++) {
 			const admin = (await (await stub.fetch(`${DO}/admin/status`)).json()) as {
@@ -385,12 +384,11 @@ describe("scheduler idle proof (stow#593)", () => {
 					? null
 					: Date.parse(admin.in_flight[0].claimed_at);
 			const alarm = await getAlarm(stub);
-			const leaseMs = claimedMs === null ? null : claimedMs + staleMs;
-			// `claimed_at` is second-granular; the alarm holds the exact claim.
+			const targetMs = claimedMs === null ? null : claimedMs + expectedDeltaMs;
 			if (
-				leaseMs !== null &&
+				targetMs !== null &&
 				alarm !== null &&
-				Math.abs(alarm - leaseMs) < 1_000
+				Math.abs(alarm - targetMs) < 2_000
 			) {
 				armed = alarm;
 				break;
@@ -398,18 +396,15 @@ describe("scheduler idle proof (stow#593)", () => {
 			await new Promise((r) => setTimeout(r, 25));
 		}
 		expect(armed).not.toBeNull();
-		// The stored lease is the claim plus the configured stale window,
-		// checked against the binding itself rather than the row it
-		// reads — a wrong lease formula cannot pass by agreeing with
-		// itself. The tolerance covers claim-to-assert time.
-		expect(Math.abs((armed as number) - (Date.now() + staleMs))).toBeLessThan(60_000);
+		expect(Math.abs((armed as number) - (Date.now() + expectedDeltaMs))).toBeLessThan(10_000);
 
-		// A fired pass finds the task inside its lease — nothing
-		// claimed, nothing resolved — and re-arms the same instant: a
-		// disconnected or no-op instance cannot pass this check.
+		// A fired pass sees the run still `in_progress` on the stub — nothing
+		// settled, task stays in flight — and re-arms the next settle wake.
 		expect(await runDurableObjectAlarm(stub)).toBe(true);
-		expect(await getAlarm(stub)).toBe(armed);
-		expect(await statusCounts(stub)).toEqual(counts);
+		const nextAlarm = await getAlarm(stub);
+		expect(nextAlarm).not.toBeNull();
+		const afterCounts = await statusCounts(stub);
+		expect((afterCounts.dispatched ?? 0) + (afterCounts.running ?? 0)).toBe(1);
 	});
 
 	it("dependency-gated queue: unmet deps arm nothing and never spin", async () => {

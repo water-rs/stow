@@ -479,19 +479,17 @@ pub struct RequestRecord {
 /// is runs per minute.
 const DISPATCH_RATE_WINDOW_MS: i64 = 60_000;
 
-/// Ephemeral state for one live external enterprise GitHub-hosted job
-/// (stow#1697). Kept in memory with a TTL so missed `completed` deliveries
-/// never permanently hold back scheduler capacity.
+/// Ephemeral snapshot of active external enterprise GitHub-hosted jobs
+/// reported on a 30-minute polling cadence (stow#1819). Kept in memory with a
+/// 45-minute TTL so a halted poller never permanently holds back scheduler
+/// capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EnterpriseJob {
-    family: RunnerFamily,
-    queued: bool,
-    updated_at: i64,
+struct EnterpriseOccupancyState {
+    total: u32,
+    macos: u32,
+    has_queued: bool,
+    observed_at: i64,
 }
-
-/// Drop an uncompleted enterprise job entry after 60 minutes (matching
-/// `DEFAULT_STALE_DISPATCH_MINUTES`) so a lost webhook cannot wedge dispatch.
-const ENTERPRISE_JOB_TTL_MS: i64 = 60 * 60 * 1_000;
 
 /// The whole in-memory graph. Nothing here serializes whole: the
 /// snapshot (`snapshot.rs`) walks it one byte-bounded chunk at a time,
@@ -605,9 +603,9 @@ pub struct Graph {
     pending_ages: BTreeMap<i64, u32>,
     /// External `build-crate.yml` runs (stow#877): run id → family bit.
     external_runs: HashMap<u64, u8>,
-    /// Live non-`stow` GitHub-hosted jobs across the shared enterprise
-    /// (stow#1697): job id → ephemeral occupancy & queued state.
-    enterprise_jobs: HashMap<u64, EnterpriseJob>,
+    /// Latest polled snapshot of non-`stow` GitHub-hosted jobs across the
+    /// shared enterprise (stow#1819).
+    enterprise_occupancy: Option<EnterpriseOccupancyState>,
     /// The CI API recovery deadline in epoch milliseconds.
     ci_not_before: i64,
     /// The dispatch freeze record while engaged.
@@ -2903,7 +2901,7 @@ impl Graph {
         if self.freeze.is_some() || self.ci_not_before > now {
             return Ok(ClaimPass::default());
         }
-        self.prune_enterprise_jobs(now);
+        self.prune_enterprise_occupancy(now);
         let yielding_bulk = self.has_queued_enterprise_job();
         let (total_free, macos_free) = self.free_slots(settings);
         let total_free = total_free.min(bound);
@@ -3175,15 +3173,14 @@ impl Graph {
                     // `in_progress` to `Running`.
                     if self.node(ix).status.in_flight() {
                         self.edit_extra(ix, |extra| extra.lease_at = now);
-                        if self.node(ix).status != Status::Running
-                            && run.status == CiRunStatus::InProgress
-                        {
-                            self.set_status(ix, Status::Running);
-                            self.state_mut(ix).touch(now);
-                            // First sight of the run holding a runner —
-                            // the instant the health rule's staleness
-                            // measures from, in place of the
-                            // `in_progress` delivery's stamp.
+                        if run.status == CiRunStatus::InProgress {
+                            if self.node(ix).status != Status::Running {
+                                self.set_status(ix, Status::Running);
+                                self.state_mut(ix).touch(now);
+                            }
+                            // Active poll observed the run holding a runner —
+                            // stamp the health check's liveness clock so long
+                            // builds stay healthy while polling runs (stow#1819).
                             self.last_run_update_ms = Some(now);
                         }
                     }
@@ -4194,109 +4191,97 @@ impl Graph {
         (total, macos)
     }
 
-    /// Record or clear one external enterprise GitHub-hosted job (stow#1697).
-    /// Returns `true` when the update freed capacity or cleared a queued
-    /// yield so the caller can re-arm the scheduler alarm.
-    pub fn apply_enterprise_job_update(
+    /// Apply a polled snapshot of active external enterprise GitHub-hosted jobs
+    /// (stow#1819). Returns `true` when the update freed capacity or cleared a
+    /// queued yield so the caller can re-arm the scheduler alarm.
+    pub fn apply_enterprise_occupancy(
         &mut self,
-        update: &stow_types::api::EnterpriseJobUpdate,
+        snapshot: &stow_types::api::EnterpriseOccupancySnapshot,
         now: i64,
     ) -> bool {
-        let had_queued = self.has_queued_enterprise_job();
-        let before = self.enterprise_jobs.len();
-        self.prune_enterprise_jobs(now);
-        if update.active {
-            self.enterprise_jobs.insert(
-                update.job_id,
-                EnterpriseJob {
-                    family: update.family,
-                    queued: update.queued,
-                    updated_at: now,
-                },
-            );
-        } else {
-            self.enterprise_jobs.remove(&update.job_id);
-        }
-        let freed_slots = self.enterprise_jobs.len() < before;
-        let cleared_yield = had_queued && !self.has_queued_enterprise_job();
+        let (prev_total, prev_macos) = self.enterprise_occupancy_at(now);
+        let prev_queued = self.has_queued_enterprise_job_at(now);
+        let active = snapshot.total > 0 || snapshot.macos > 0 || snapshot.has_queued;
+        self.enterprise_occupancy = active.then_some(EnterpriseOccupancyState {
+            total: snapshot.total,
+            macos: snapshot.macos,
+            has_queued: snapshot.has_queued,
+            observed_at: now,
+        });
+        let freed_slots = snapshot.total < prev_total || snapshot.macos < prev_macos;
+        let cleared_yield = prev_queued && !snapshot.has_queued;
         freed_slots || cleared_yield
     }
 
-    /// Whether an external enterprise job entry is still within its TTL at `now`.
-    const fn enterprise_job_live(job: &EnterpriseJob, now: i64) -> bool {
-        now.saturating_sub(job.updated_at) < ENTERPRISE_JOB_TTL_MS
+    /// Whether a polled enterprise occupancy snapshot is still within its TTL at `now`.
+    const fn enterprise_occupancy_live(state: &EnterpriseOccupancyState, now: i64) -> bool {
+        now.saturating_sub(state.observed_at) < stow_types::api::ENTERPRISE_OCCUPANCY_TTL_MS
     }
 
-    /// Drop stale enterprise job entries whose `completed` webhook never arrived.
-    pub fn prune_enterprise_jobs(&mut self, now: i64) {
-        self.enterprise_jobs
-            .retain(|_, job| Self::enterprise_job_live(job, now));
+    /// Drop an expired enterprise occupancy snapshot.
+    pub fn prune_enterprise_occupancy(&mut self, now: i64) {
+        if self
+            .enterprise_occupancy
+            .as_ref()
+            .is_some_and(|state| !Self::enterprise_occupancy_live(state, now))
+        {
+            self.enterprise_occupancy = None;
+        }
     }
 
     /// Live external enterprise job occupancy: `(total, macos)`.
     #[must_use]
-    pub fn enterprise_occupancy(&self) -> (u32, u32) {
-        let total = u32::try_from(self.enterprise_jobs.len()).unwrap_or(u32::MAX);
-        let macos = u32::try_from(
-            self.enterprise_jobs
-                .values()
-                .filter(|job| job.family == RunnerFamily::MacOs)
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
-        (total, macos)
+    pub const fn enterprise_occupancy(&self) -> (u32, u32) {
+        match self.enterprise_occupancy {
+            Some(state) => (state.total, state.macos),
+            None => (0, 0),
+        }
     }
 
     /// Live external enterprise job occupancy at `now`: `(total, macos)`.
     ///
     /// Mirrors [`Self::enterprise_occupancy`] after
-    /// [`Self::prune_enterprise_jobs`] without mutating `&self`, so
+    /// [`Self::prune_enterprise_occupancy`] without mutating `&self`, so
     /// [`Self::wake_plan`] agrees with [`Self::claim_scanned`] at any clock
     /// instant.
     fn enterprise_occupancy_at(&self, now: i64) -> (u32, u32) {
-        let mut total = 0u32;
-        let mut macos = 0u32;
-        for job in self.enterprise_jobs.values() {
-            if Self::enterprise_job_live(job, now) {
-                total = total.saturating_add(1);
-                if job.family == RunnerFamily::MacOs {
-                    macos = macos.saturating_add(1);
-                }
-            }
-        }
-        (total, macos)
+        self.enterprise_occupancy
+            .filter(|state| Self::enterprise_occupancy_live(state, now))
+            .map_or((0, 0), |state| (state.total, state.macos))
     }
 
-    /// Whether any live external enterprise job is currently `queued`.
+    /// Whether the live external enterprise occupancy snapshot reports a queued job.
     #[must_use]
-    pub fn has_queued_enterprise_job(&self) -> bool {
-        self.enterprise_jobs.values().any(|job| job.queued)
+    pub const fn has_queued_enterprise_job(&self) -> bool {
+        match self.enterprise_occupancy {
+            Some(state) => state.has_queued,
+            None => false,
+        }
     }
 
-    /// Whether any external enterprise job still live at `now` is `queued`.
+    /// Whether the enterprise occupancy snapshot still live at `now` reports a queued job.
     fn has_queued_enterprise_job_at(&self, now: i64) -> bool {
-        self.enterprise_jobs
-            .values()
-            .any(|job| job.queued && Self::enterprise_job_live(job, now))
+        self.enterprise_occupancy
+            .filter(|state| Self::enterprise_occupancy_live(state, now))
+            .is_some_and(|state| state.has_queued)
     }
 
-    /// Earliest TTL expiry among live external enterprise jobs matching
-    /// `predicate`, guaranteed strictly after `now` so a dropped webhook
-    /// recovers automatically without spinning.
-    fn earliest_enterprise_expiry(
+    /// TTL expiry of the live enterprise occupancy snapshot when it satisfies
+    /// `predicate`, guaranteed strictly after `now` so a halted poller recovers
+    /// automatically without spinning.
+    fn enterprise_expiry(
         &self,
         now: i64,
-        predicate: impl Fn(&EnterpriseJob) -> bool,
+        predicate: impl Fn(&EnterpriseOccupancyState) -> bool,
     ) -> Option<i64> {
-        self.enterprise_jobs
-            .values()
-            .filter(|job| Self::enterprise_job_live(job, now) && predicate(job))
-            .map(|job| {
-                job.updated_at
-                    .saturating_add(ENTERPRISE_JOB_TTL_MS)
+        self.enterprise_occupancy
+            .filter(|state| Self::enterprise_occupancy_live(state, now) && predicate(state))
+            .map(|state| {
+                state
+                    .observed_at
+                    .saturating_add(stow_types::api::ENTERPRISE_OCCUPANCY_TTL_MS)
                     .max(now.saturating_add(1))
             })
-            .min()
     }
 
     /// Return a completed, unpublished node to the queue as never
@@ -4415,21 +4400,92 @@ impl Graph {
         false
     }
 
+    /// Whether any human request is waiting for its `resolve-request.yml` run
+    /// (`accepted` or `resolving`).
+    #[must_use]
+    pub fn has_active_requests(&self) -> bool {
+        self.requests
+            .values()
+            .any(|req| req.state == "accepted" || req.state == "resolving")
+    }
+
+    /// Snapshot of active human requests `(request_id, attempt, state, dispatched_at)`
+    /// for alarm reconciliation of `resolve-request.yml` runs (stow#1819).
+    #[must_use]
+    pub fn active_requests(&self) -> Vec<(String, u32, String, i64)> {
+        self.requests
+            .iter()
+            .filter(|(_, req)| req.state == "accepted" || req.state == "resolving")
+            .map(|(id, req)| {
+                (
+                    id.clone(),
+                    req.attempt,
+                    req.state.clone(),
+                    req.dispatched_at,
+                )
+            })
+            .collect()
+    }
+
+    /// The batch-settlement interval in milliseconds while in-flight builds or
+    /// active human requests exist (at least 1 s).
+    const fn settle_interval_ms(settings: &queue::SchedulerSettings) -> i64 {
+        let secs = if settings.batch_settle_interval_secs == 0 {
+            1
+        } else {
+            settings.batch_settle_interval_secs
+        };
+        (secs as i64) * 1_000
+    }
+
+    /// Earliest dispatch/start instant across currently in-flight builds and
+    /// active human requests, combined with `reconcile_attempted_at`.
+    ///
+    /// Anchoring the first batch-settlement poll against
+    /// `reconcile_attempted_at.max(earliest_active_started_at)` prevents a
+    /// scheduler waking from idle (with an old `reconcile_attempted_at`) from
+    /// firing an immediate extra poll 0 ms after claiming a fresh build or
+    /// admitting a fresh human request.
+    fn settle_anchor(&self) -> Option<i64> {
+        let inflight_min = self
+            .inflight
+            .iter()
+            .map(|&ix| self.lease_since_of(ix))
+            .min();
+        let request_min = self
+            .requests
+            .values()
+            .filter(|req| req.state == "accepted" || req.state == "resolving")
+            .map(|req| req.dispatched_at)
+            .min();
+        let earliest = match (inflight_min, request_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }?;
+        Some(self.reconcile_attempted_at.max(earliest))
+    }
+
+    /// Next scheduled batch-settlement instant while in-flight builds or active
+    /// human requests exist, guaranteed strictly after `now` once
+    /// `!reconcile_due`.
+    fn next_settle_wake(&self, now: i64, settings: &queue::SchedulerSettings) -> Option<i64> {
+        let anchor = self.settle_anchor()?;
+        let interval = Self::settle_interval_ms(settings);
+        Some(anchor.saturating_add(interval).max(now.saturating_add(1)))
+    }
+
     /// The wake the graph plans: the earliest instant an alarm can make
     /// progress, or a delete when nothing can. Pending work counts only
     /// while a slot is free for it and it clears the floor, its
-    /// dependencies and its age gate; in-flight work counts by its lease
-    /// expiry — including while frozen, so expired leases are still
-    /// reclaimed and residency releases once nothing is in flight.
+    /// dependencies and its age gate; in-flight builds and active human
+    /// requests wake on the batch-settlement interval (including while frozen,
+    /// so already-dispatched runs settle cleanly and residency releases once
+    /// drained).
     pub fn wake_plan(&self, now: i64, settings: &queue::SchedulerSettings) -> queue::AlarmPlan {
         let stale = i64::from(settings.stale_dispatch_minutes) * 60_000;
-        if self.freeze.is_some() {
-            return self
-                .earliest_inflight_expiry(now, stale)
-                .map_or(queue::AlarmPlan::Delete, queue::AlarmPlan::At);
-        }
+        let has_live = !self.inflight.is_empty() || self.has_active_requests();
         if self.ci_not_before > now {
-            if !self.ready.is_empty() || !self.ready_macos.is_empty() || !self.inflight.is_empty() {
+            if !self.ready.is_empty() || !self.ready_macos.is_empty() || has_live {
                 return queue::AlarmPlan::At(self.ci_not_before);
             }
             return self
@@ -4438,9 +4494,22 @@ impl Graph {
                     queue::AlarmPlan::At(self.ci_not_before.max(at))
                 });
         }
-        // A due run-listing reconcile is timer work of its own: the
-        // request passes that skip it — the completion's bounded pass
-        // (stow#940) — leave it to the alarm.
+        if self.freeze.is_some() {
+            if !has_live {
+                return queue::AlarmPlan::Delete;
+            }
+            if self.reconcile_due(now, settings) {
+                return queue::AlarmPlan::At(now);
+            }
+            let mut wake = self.next_settle_wake(now, settings);
+            if let Some(expiry) = self.earliest_inflight_expiry(now, stale)
+                && wake.is_none_or(|w| expiry < w)
+            {
+                wake = Some(expiry);
+            }
+            return wake.map_or(queue::AlarmPlan::Delete, queue::AlarmPlan::At);
+        }
+        // A due run-listing / batch-settlement pass is timer work of its own.
         if self.reconcile_due(now, settings) {
             return queue::AlarmPlan::At(now);
         }
@@ -4478,7 +4547,7 @@ impl Graph {
                 return queue::AlarmPlan::At(now);
             }
             if let Some(bulk_eligible_at) = bulk_wake
-                && let Some(expiry) = self.earliest_enterprise_expiry(now, |job| job.queued)
+                && let Some(expiry) = self.enterprise_expiry(now, |state| state.has_queued)
             {
                 record_wake(&mut wake, expiry.max(bulk_eligible_at));
             }
@@ -4486,19 +4555,21 @@ impl Graph {
                 if free == 0
                     && enterprise_total > 0
                     && self.has_ready()
-                    && let Some(expiry) = self.earliest_enterprise_expiry(now, |_| true)
+                    && let Some(expiry) = self.enterprise_expiry(now, |_| true)
                 {
                     record_wake(&mut wake, expiry.max(rate_wake.unwrap_or(i64::MIN)));
                 } else if free > 0
                     && macos_free == 0
                     && enterprise_macos > 0
                     && (!self.ready_macos.is_empty() || !self.deferred_macos.is_empty())
-                    && let Some(expiry) = self
-                        .earliest_enterprise_expiry(now, |job| job.family == RunnerFamily::MacOs)
+                    && let Some(expiry) = self.enterprise_expiry(now, |state| state.macos > 0)
                 {
                     record_wake(&mut wake, expiry.max(rate_wake.unwrap_or(i64::MIN)));
                 }
             }
+        }
+        if let Some(settle_at) = self.next_settle_wake(now, settings) {
+            record_wake(&mut wake, settle_at);
         }
         if let Some(expiry) = self.earliest_inflight_expiry(now, stale) {
             record_wake(&mut wake, expiry);
@@ -4596,28 +4667,32 @@ impl Graph {
     /// calls each, ≤12 calls/hour while the queue has work (stow#877).
     pub(super) const STATUS_RECONCILE_MS: i64 = stow_types::api::STATUS_RECONCILE_MS;
 
-    /// Whether the run listing is due for another reconcile:
-    /// [`Self::STATUS_RECONCILE_MS`] passed since the last attempt and
-    /// the listing can change what a pass does — in-flight work, or
-    /// dispatchable work while dispatch is not paused (a paused
-    /// scheduler claims nothing whatever the occupancy). An idle or
-    /// paused-and-drained scheduler never asks.
+    /// Whether the run listing / batch settlement is due:
+    /// - While builds are in flight or human requests are active, every
+    ///   `batch_settle_interval_secs` (default 30 s; stow#1819), including
+    ///   while frozen so already-dispatched runs settle cleanly.
+    /// - Otherwise, once per [`Self::STATUS_RECONCILE_MS`] while ready work
+    ///   can be claimed (not frozen and not paused).
+    ///
+    /// An idle or drained-and-frozen/paused scheduler never asks.
     pub fn reconcile_due(&self, now: i64, settings: &queue::SchedulerSettings) -> bool {
-        self.ci_not_before <= now
+        if self.ci_not_before > now {
+            return false;
+        }
+        if let Some(anchor) = self.settle_anchor() {
+            return now - anchor >= Self::settle_interval_ms(settings);
+        }
+        self.freeze.is_none()
+            && !matches!(settings.dispatch, queue::Dispatch::Paused)
+            && self.has_ready()
             && now - self.reconcile_attempted_at >= Self::STATUS_RECONCILE_MS
-            && (!self.inflight.is_empty()
-                || (self.has_ready() && !matches!(settings.dispatch, queue::Dispatch::Paused)))
     }
 
     /// Whether the object should stay resident (stow#1574): while work
-    /// has an unexpired in-flight lease, completions and the alarm keep
-    /// calling it; while ready work can be claimed, the alarm or the next
-    /// completion claims it. Either way the next event comes soon, and a
-    /// hibernation between them would make it reload the snapshot.
-    /// Ready work that nothing will claim — dispatch frozen or paused —
-    /// waits for an operator, and expired in-flight leases wait on
-    /// stale recovery rather than completions, so neither holds
-    /// residency and an idle or frozen-drained scheduler hibernates.
+    /// has an unexpired in-flight lease or active human request, the
+    /// batch-settlement alarm keeps calling it; while ready work can be
+    /// claimed, the alarm claims it. An idle or drained-and-frozen/paused
+    /// scheduler hibernates.
     pub fn needs_residency(&self, settings: &queue::SchedulerSettings, now: i64) -> bool {
         let stale = i64::from(settings.stale_dispatch_minutes) * 60_000;
         let live_inflight = self
@@ -4625,6 +4700,7 @@ impl Graph {
             .iter()
             .any(|&ix| self.lease_since_of(ix) + stale > now);
         live_inflight
+            || self.has_active_requests()
             || (self.has_ready()
                 && self.freeze.is_none()
                 && !matches!(settings.dispatch, queue::Dispatch::Paused))
@@ -8473,14 +8549,20 @@ mod tests {
             )],
             renewed,
         );
-        // Inside the reconcile interval: the plan reads the renewed
-        // lease rather than asking for another listing.
-        let now = renewed + 5 * 60_000;
+        // Inside the batch-settlement interval: the plan waits for the next
+        // settle pass, and the renewed lease keeps the claim alive well past
+        // the original `stale` deadline until `renewed + stale`.
+        let now = renewed + 5_000;
         assert!(!graph.reconcile_due(now, &settings));
         assert_eq!(
             graph.wake_plan(now, &settings),
-            queue::AlarmPlan::At(renewed + stale)
+            queue::AlarmPlan::At(renewed + Graph::settle_interval_ms(&settings))
         );
+        assert_eq!(
+            graph.earliest_inflight_expiry(now, stale),
+            Some(renewed + stale)
+        );
+        assert_eq!(graph.recover_stale_leases(&settings, stale + 1), 0);
     }
 
     /// While frozen, in-flight claims still arm the alarm for their lease
@@ -8512,9 +8594,11 @@ mod tests {
             },
             0,
         );
-        // Before expiry: frozen wake plan tracks the lease deadline and
-        // holds residency while completions can still arrive.
-        let before = stale - 60_000;
+        // Before expiry: frozen wake plan settles in-flight completions on the
+        // batch-settlement cadence (capped by the lease deadline) and holds
+        // residency while completions can still arrive.
+        let before = stale - 10_000;
+        graph.reconcile_failed(before);
         assert_eq!(
             graph.wake_plan(before, &settings),
             queue::AlarmPlan::At(stale)
@@ -8569,7 +8653,10 @@ mod tests {
         assert_eq!(graph.wake_plan(now, &settings), queue::AlarmPlan::At(now));
         graph.reconcile_failed(now);
         assert!(!graph.reconcile_due(now, &settings));
-        assert_eq!(graph.wake_plan(now, &settings), queue::AlarmPlan::At(stale));
+        assert_eq!(
+            graph.wake_plan(now, &settings),
+            queue::AlarmPlan::At(now + Graph::settle_interval_ms(&settings))
+        );
     }
 
     /// stow#940: a paused scheduler holding only queued work has
@@ -10665,8 +10752,8 @@ mod tests {
     }
 
     #[test]
-    fn enterprise_jobs_reduce_free_slots_yield_preheat_when_queued_and_expire() {
-        use stow_types::api::EnterpriseJobUpdate;
+    fn enterprise_occupancy_reduces_free_slots_yields_preheat_when_queued_and_expires() {
+        use stow_types::api::{ENTERPRISE_OCCUPANCY_TTL_MS, EnterpriseOccupancySnapshot};
 
         let mut graph = Graph::default();
         let settings = queue::SchedulerSettings {
@@ -10678,12 +10765,11 @@ mod tests {
 
         // Queued enterprise macOS job reduces both total and macOS slots and
         // marks bulk yielding active.
-        let freed = graph.apply_enterprise_job_update(
-            &EnterpriseJobUpdate {
-                job_id: 1,
-                family: RunnerFamily::MacOs,
-                active: true,
-                queued: true,
+        let freed = graph.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 1,
+                macos: 1,
+                has_queued: true,
             },
             1_000,
         );
@@ -10692,12 +10778,11 @@ mod tests {
         assert!(graph.has_queued_enterprise_job());
 
         // Transitioning queued -> in_progress clears bulk yield and signals re-arm.
-        let freed = graph.apply_enterprise_job_update(
-            &EnterpriseJobUpdate {
-                job_id: 1,
-                family: RunnerFamily::MacOs,
-                active: true,
-                queued: false,
+        let freed = graph.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 1,
+                macos: 1,
+                has_queued: false,
             },
             2_000,
         );
@@ -10705,31 +10790,29 @@ mod tests {
         assert_eq!(graph.free_slots(&settings), (9, 3));
         assert!(!graph.has_queued_enterprise_job());
 
-        // Completing the job frees the slot and signals re-arm.
-        let freed = graph.apply_enterprise_job_update(
-            &EnterpriseJobUpdate {
-                job_id: 1,
-                family: RunnerFamily::MacOs,
-                active: false,
-                queued: false,
+        // Clearing active jobs frees the slot and signals re-arm.
+        let freed = graph.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 0,
+                macos: 0,
+                has_queued: false,
             },
             3_000,
         );
         assert!(freed);
         assert_eq!(graph.free_slots(&settings), (10, 4));
 
-        // A dropped `completed` delivery expires after ENTERPRISE_JOB_TTL_MS.
-        graph.apply_enterprise_job_update(
-            &EnterpriseJobUpdate {
-                job_id: 2,
-                family: RunnerFamily::Linux,
-                active: true,
-                queued: true,
+        // A stale polled snapshot expires after ENTERPRISE_OCCUPANCY_TTL_MS.
+        graph.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 1,
+                macos: 0,
+                has_queued: true,
             },
             10_000,
         );
         assert_eq!(graph.free_slots(&settings), (9, 4));
-        graph.prune_enterprise_jobs(10_000 + ENTERPRISE_JOB_TTL_MS);
+        graph.prune_enterprise_occupancy(10_000 + ENTERPRISE_OCCUPANCY_TTL_MS);
         assert_eq!(graph.free_slots(&settings), (10, 4));
         assert!(!graph.has_queued_enterprise_job());
     }
@@ -10790,15 +10873,15 @@ mod tests {
         }
     }
 
-    /// Regression test for stow#1750: while an external enterprise job is
-    /// `queued`, `wake_plan` skips bulk classes (`operand < MISS_PRIORITY`)
-    /// just like `claim_scanned`, schedules recovery at the earliest queued
-    /// enterprise job TTL expiry, still wakes immediately for miss/human work,
-    /// and recovers automatically once the TTL expires even before a mutable
-    /// prune runs.
+    /// Regression test for stow#1750 / stow#1819: while the enterprise
+    /// occupancy snapshot reports `has_queued`, `wake_plan` skips bulk classes
+    /// (`operand < MISS_PRIORITY`) just like `claim_scanned`, schedules
+    /// recovery at the snapshot's TTL expiry, still wakes immediately for
+    /// miss/human work, and recovers automatically once the TTL expires even
+    /// before a mutable prune runs.
     #[test]
     fn wake_plan_yields_bulk_to_queued_enterprise_jobs_without_spinning() {
-        use stow_types::api::EnterpriseJobUpdate;
+        use stow_types::api::{ENTERPRISE_OCCUPANCY_TTL_MS, EnterpriseOccupancySnapshot};
 
         let settings = claim_settings(10, 4);
         let t0 = 10_000_000;
@@ -10813,34 +10896,23 @@ mod tests {
             )
             .expect("merge bulk");
 
-        // Two staggered queued enterprise jobs: earliest TTL is t0 + TTL.
-        graph.apply_enterprise_job_update(
-            &EnterpriseJobUpdate {
-                job_id: 1,
-                family: RunnerFamily::Linux,
-                active: true,
-                queued: true,
+        graph.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 2,
+                macos: 1,
+                has_queued: true,
             },
             t0,
-        );
-        graph.apply_enterprise_job_update(
-            &EnterpriseJobUpdate {
-                job_id: 2,
-                family: RunnerFamily::MacOs,
-                active: true,
-                queued: true,
-            },
-            t0 + 5_000,
         );
 
         let now = t0 + 10_000;
         assert!(!graph.reconcile_due(now, &settings));
         assert_eq!(
             graph.wake_plan(now, &settings),
-            queue::AlarmPlan::At(t0 + ENTERPRISE_JOB_TTL_MS),
-            "yielding bulk wakes at earliest queued job TTL expiry, never At(now)"
+            queue::AlarmPlan::At(t0 + ENTERPRISE_OCCUPANCY_TTL_MS),
+            "yielding bulk wakes at snapshot TTL expiry, never At(now)"
         );
-        assert_no_spin_invariant(&mut graph, &settings, now, "yielding_bulk two queued jobs");
+        assert_no_spin_invariant(&mut graph, &settings, now, "yielding_bulk snapshot");
 
         // A miss task (`operand >= MISS_PRIORITY`) still wakes immediately and claims.
         graph
@@ -10860,24 +10932,32 @@ mod tests {
             "yielding_bulk after miss claimed",
         );
 
-        // At job 1's TTL expiry, job 2 is still live-queued: no spin, advances to job 2's TTL.
-        let t_exp1 = t0 + ENTERPRISE_JOB_TTL_MS;
+        // A fresher snapshot extends the TTL window.
+        graph.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 1,
+                macos: 1,
+                has_queued: true,
+            },
+            t0 + 5_000,
+        );
+        let t_exp1 = t0 + ENTERPRISE_OCCUPANCY_TTL_MS;
         graph.reconcile_attempted_at = t_exp1;
         assert_eq!(
             graph.wake_plan(t_exp1, &settings),
-            queue::AlarmPlan::At(t0 + 5_000 + ENTERPRISE_JOB_TTL_MS),
-            "read-only wake_plan ignores expired job 1 and advances to live job 2"
+            queue::AlarmPlan::At(t0 + 5_000 + ENTERPRISE_OCCUPANCY_TTL_MS),
+            "read-only wake_plan tracks the refreshed snapshot TTL"
         );
-        assert_no_spin_invariant(&mut graph, &settings, t_exp1, "after job 1 TTL expiry");
+        assert_no_spin_invariant(&mut graph, &settings, t_exp1, "after earlier TTL");
 
-        // At job 2's TTL expiry (without calling prune first), wake_plan wakes at once
-        // and claim_scanned prunes job 2 and claims both bulk tasks.
-        let t_exp2 = t0 + 5_000 + ENTERPRISE_JOB_TTL_MS;
+        // At the refreshed snapshot's TTL expiry (without calling prune first),
+        // wake_plan wakes at once and claim_scanned prunes it and claims both bulk tasks.
+        let t_exp2 = t0 + 5_000 + ENTERPRISE_OCCUPANCY_TTL_MS;
         graph.reconcile_attempted_at = t_exp2;
         assert_eq!(
             graph.wake_plan(t_exp2, &settings),
             queue::AlarmPlan::At(t_exp2),
-            "all queued enterprise jobs expired: wake immediately to prune and claim bulk"
+            "enterprise occupancy snapshot expired: wake immediately to prune and claim bulk"
         );
         let pass = graph
             .claim_scanned(&settings, t_exp2, u32::MAX, &mut scans)
@@ -10886,7 +10966,7 @@ mod tests {
     }
 
     fn assert_cap_saturated_gates_no_spin(base_settings: &queue::SchedulerSettings, t0: i64) {
-        use stow_types::api::EnterpriseJobUpdate;
+        use stow_types::api::{ENTERPRISE_OCCUPANCY_TTL_MS, EnterpriseOccupancySnapshot};
 
         // Total cap saturated by inflight tasks.
         let mut g = graph_reconciled_at(t0);
@@ -10907,21 +10987,18 @@ mod tests {
         // Total cap saturated by running enterprise jobs.
         let mut g = graph_reconciled_at(t0);
         g.merge(&solo(), 0).expect("merge");
-        for job_id in [30, 31] {
-            g.apply_enterprise_job_update(
-                &EnterpriseJobUpdate {
-                    job_id,
-                    family: RunnerFamily::Linux,
-                    active: true,
-                    queued: false,
-                },
-                t0,
-            );
-        }
+        g.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 2,
+                macos: 0,
+                has_queued: false,
+            },
+            t0,
+        );
         assert_no_spin_invariant(&mut g, base_settings, t0, "gate: cap_saturated enterprise");
         assert_eq!(
             g.wake_plan(t0, base_settings),
-            queue::AlarmPlan::At(t0 + ENTERPRISE_JOB_TTL_MS)
+            queue::AlarmPlan::At(t0 + ENTERPRISE_OCCUPANCY_TTL_MS)
         );
 
         // macOS cap saturated by a macOS enterprise job with only macOS work ready.
@@ -10934,19 +11011,18 @@ mod tests {
             0,
         )
         .expect("merge");
-        g.apply_enterprise_job_update(
-            &EnterpriseJobUpdate {
-                job_id: 32,
-                family: RunnerFamily::MacOs,
-                active: true,
-                queued: false,
+        g.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 1,
+                macos: 1,
+                has_queued: false,
             },
             t0,
         );
         assert_no_spin_invariant(&mut g, base_settings, t0, "gate: cap_saturated macos");
         assert_eq!(
             g.wake_plan(t0, base_settings),
-            queue::AlarmPlan::At(t0 + ENTERPRISE_JOB_TTL_MS)
+            queue::AlarmPlan::At(t0 + ENTERPRISE_OCCUPANCY_TTL_MS)
         );
     }
 
@@ -10999,7 +11075,9 @@ mod tests {
         assert_no_spin_invariant(&mut g, base_settings, t0, "gate: rate_limited (1/min)");
         assert_eq!(
             g.wake_plan(t0, base_settings),
-            queue::AlarmPlan::At(t0 + DISPATCH_RATE_WINDOW_MS)
+            queue::AlarmPlan::At(
+                t0 + Graph::settle_interval_ms(base_settings).min(DISPATCH_RATE_WINDOW_MS)
+            )
         );
         g.apply(&rate_event(Some(0)), t0);
         assert_no_spin_invariant(&mut g, base_settings, t0, "gate: rate_limited (0/min)");
@@ -11011,7 +11089,7 @@ mod tests {
     /// `reconcile_due` (after reconcile).
     #[test]
     fn no_spin_invariant_holds_across_all_scheduler_gates() {
-        use stow_types::api::EnterpriseJobUpdate;
+        use stow_types::api::{ENTERPRISE_OCCUPANCY_TTL_MS, EnterpriseOccupancySnapshot};
 
         let t0 = 20_000_000;
         let base_settings = claim_settings(2, 1);
@@ -11026,19 +11104,18 @@ mod tests {
             0,
         )
         .expect("merge");
-        g.apply_enterprise_job_update(
-            &EnterpriseJobUpdate {
-                job_id: 10,
-                family: RunnerFamily::Linux,
-                active: true,
-                queued: true,
+        g.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 1,
+                macos: 0,
+                has_queued: true,
             },
             t0,
         );
         assert_no_spin_invariant(&mut g, &base_settings, t0, "gate: yielding_bulk");
         assert_eq!(
             g.wake_plan(t0, &base_settings),
-            queue::AlarmPlan::At(t0 + ENTERPRISE_JOB_TTL_MS)
+            queue::AlarmPlan::At(t0 + ENTERPRISE_OCCUPANCY_TTL_MS)
         );
 
         // 2-4. freeze, ci_waiting, rate_limited.
@@ -11052,12 +11129,11 @@ mod tests {
         let mut g = graph_reconciled_at(t0);
         g.merge(&forest(SubmissionSource::Preheat, vec![sub("p1")]), 0)
             .expect("merge");
-        g.apply_enterprise_job_update(
-            &EnterpriseJobUpdate {
-                job_id: 20,
-                family: RunnerFamily::Linux,
-                active: true,
-                queued: true,
+        g.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 1,
+                macos: 0,
+                has_queued: true,
             },
             t0,
         );
@@ -11071,12 +11147,11 @@ mod tests {
         let mut g = Graph::default();
         g.merge(&forest(SubmissionSource::Preheat, vec![sub("rec1")]), 0)
             .expect("merge");
-        g.apply_enterprise_job_update(
-            &EnterpriseJobUpdate {
-                job_id: 40,
-                family: RunnerFamily::Linux,
-                active: true,
-                queued: true,
+        g.apply_enterprise_occupancy(
+            &EnterpriseOccupancySnapshot {
+                total: 1,
+                macos: 0,
+                has_queued: true,
             },
             t0,
         );
@@ -11107,7 +11182,7 @@ mod tests {
         next_task_seq: &mut u32,
         active_claims: &mut Vec<(String, u64, u64)>,
     ) {
-        use stow_types::api::EnterpriseJobUpdate;
+        use stow_types::api::EnterpriseOccupancySnapshot;
 
         match rng.next_u64() % 10 {
             0..=2 => {
@@ -11129,24 +11204,15 @@ mod tests {
                     .expect("merge");
             }
             3..=4 => {
-                let job_id = (rng.next_u64() % 6) + 1;
-                let family = match rng.next_u64() % 4 {
-                    0 => RunnerFamily::Linux,
-                    1 => RunnerFamily::LinuxArm,
-                    2 => RunnerFamily::MacOs,
-                    _ => RunnerFamily::Windows,
-                };
-                let (active, queued) = match rng.next_u64() % 3 {
-                    0 => (true, true),
-                    1 => (true, false),
-                    _ => (false, false),
-                };
-                let _ = graph.apply_enterprise_job_update(
-                    &EnterpriseJobUpdate {
-                        job_id,
-                        family,
-                        active,
-                        queued,
+                let total = u32::try_from(rng.next_u64() % 5).expect("total fits u32");
+                let macos =
+                    u32::try_from(rng.next_u64() % u64::from(total + 1)).expect("macos fits u32");
+                let has_queued = total > 0 && rng.next_u64().is_multiple_of(2);
+                let _ = graph.apply_enterprise_occupancy(
+                    &EnterpriseOccupancySnapshot {
+                        total,
+                        macos,
+                        has_queued,
                     },
                     now,
                 );
@@ -11197,7 +11263,7 @@ mod tests {
     }
 
     /// Deterministic pseudo-random state-machine test driving submit, claim,
-    /// complete, `enterprise_job_update`, `dispatch_rate`, freeze/unfreeze,
+    /// complete, `enterprise_occupancy`, `dispatch_rate`, freeze/unfreeze,
     /// `ci_waiting`, pause, reconcile, and clock advances over 300 steps,
     /// asserting the universal no-spin invariant at every single step.
     #[test]
@@ -11217,7 +11283,7 @@ mod tests {
                 2 => 30_000,
                 3 => 60_000,
                 4 => 10 * 60_000,
-                _ => ENTERPRISE_JOB_TTL_MS / 2,
+                _ => stow_types::api::ENTERPRISE_OCCUPANCY_TTL_MS / 2,
             };
             now += dt;
 

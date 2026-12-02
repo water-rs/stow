@@ -26,6 +26,7 @@ const STOW_DISPATCH_MIN_AGE_MINUTES_BINDING: &str = "STOW_DISPATCH_MIN_AGE_MINUT
 const STOW_MAX_CONCURRENT_JOBS_BINDING: &str = "STOW_MAX_CONCURRENT_JOBS";
 const STOW_MAX_CONCURRENT_MACOS_JOBS_BINDING: &str = "STOW_MAX_CONCURRENT_MACOS_JOBS";
 const STOW_STALE_DISPATCH_MINUTES_BINDING: &str = "STOW_STALE_DISPATCH_MINUTES";
+const STOW_BATCH_SETTLE_INTERVAL_SECS_BINDING: &str = "STOW_BATCH_SETTLE_INTERVAL_SECS";
 const STOW_MAX_QUEUE_PENDING_BINDING: &str = "STOW_MAX_QUEUE_PENDING";
 const STOW_MIN_CLI_VERSION_BINDING: &str = "STOW_MIN_CLI_VERSION";
 const STOW_HUMAN_DAILY_TASK_BUDGET_BINDING: &str = "STOW_HUMAN_DAILY_TASK_BUDGET";
@@ -94,61 +95,16 @@ async fn ensure_graph<'a>(
     // The admission floor is a deploy binding, never persisted: every
     // wake plan and claim reads the one stamped here.
     loaded.with(|graph| graph.set_floor(settings.min_dispatch_value));
-    if loaded.with(|graph| graph.freeze().is_some() && graph.inflight().0 == 0) {
-        // Frozen with nothing in flight: nothing to bind or renew; leave
+    if loaded.with(|graph| {
+        graph.freeze().is_some() && graph.inflight().0 == 0 && !graph.has_active_requests()
+    }) {
+        // Frozen with nothing in flight or active: nothing to bind or renew; leave
         // `reconcile_attempted_at = 0` so the first pass after unfreeze
         // reconciles live occupancy without spending a CI call on wake.
         let _ = cell.take_reconcile();
     } else if !loaded.with(|graph| graph.ci_waiting(now_ms())) && cell.take_reconcile() {
-        // The CI `status` listing is the truth for runs a snapshot's
-        // eviction could have orphaned (claims whose bindings never
-        // landed). A failure leaves the replayed state: the delivery
-        // stream and the stale lease repair the same drift.
-        match ci_interface(env, loaded).await {
-            Ok(interface) => match interface.status_runs().await {
-                Ok(runs) => {
-                    loaded.with(|graph| graph.reconcile_runs(&runs, now_ms()));
-                    let ghcr = ghcr_config(env, loaded);
-                    match routes::reconcile_missing_runs(
-                        loaded,
-                        db,
-                        &interface,
-                        &ghcr,
-                        &runs,
-                        now_ms(),
-                    )
-                    .await
-                    {
-                        Ok(outcome) if outcome.probed > 0 => {
-                            tracing::info!(
-                                probed = outcome.probed,
-                                settled = outcome.settled,
-                                renewed = outcome.renewed,
-                                unapplied = outcome.unapplied,
-                                "post-wake lost-delivery reconcile probed missing bound claims"
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(error) => return Err(route_error(error)),
-                    }
-                }
-                Err(error) => {
-                    dispatch::retain_ci_limit(loaded, db, &error, now_ms())
-                        .await
-                        .map_err(route_error)?;
-                    loaded.with(|graph| graph.reconcile_failed(now_ms()));
-                    tracing::warn!(%error, "post-wake CI status reconcile failed — keeping replayed state");
-                }
-            },
-            Err(error) => {
-                loaded.with(|graph| graph.reconcile_failed(now_ms()));
-                tracing::warn!(%error, "post-wake CI status reconcile failed — keeping replayed state");
-            }
-        }
-        // Living runs just renewed their leases above; reclaim any
-        // already-expired leases in memory so a cold wake while frozen or
-        // paused neither displays dead runs nor re-arms spurious alarms.
         let live_settings = scheduler_settings(env, loaded)?;
+        settle_ci_state(loaded, env, db, &live_settings).await?;
         let recovered = loaded.with(|graph| graph.recover_stale_leases(&live_settings, now_ms()));
         if recovered > 0 {
             tracing::info!(
@@ -252,6 +208,11 @@ fn binding_settings(env: &WasmEnv) -> Result<SchedulerSettings> {
             STOW_STALE_DISPATCH_MINUTES_BINDING,
         )?
         .unwrap_or(defaults.stale_dispatch_minutes),
+        batch_settle_interval_secs: read_optional_u32_binding(
+            env,
+            STOW_BATCH_SETTLE_INTERVAL_SECS_BINDING,
+        )?
+        .unwrap_or(defaults.batch_settle_interval_secs),
         max_queue_pending: read_optional_u32_binding(env, STOW_MAX_QUEUE_PENDING_BINDING)?
             .unwrap_or(defaults.max_queue_pending),
         human_daily_task_budget: read_optional_u32_binding(
@@ -354,26 +315,19 @@ impl Scheduler {
                 "/promote".post(queue_promote),
                 "/purge".post(queue_purge),
             )),
-            // The build run's lifecycle channel (stow#876): the
-            // webhook forwards a `build-crate.yml` run's verified
-            // `completed` delivery to `complete-run`, and to
-            // `run-update` the `in_progress` delivery of a run the
-            // scheduler did not dispatch — external occupancy is
-            // delivery-tracked (stow#940); both fence on the queue
-            // row's bound generation.
+            // Operator / watchdog reconciliation completion endpoint (stow#526);
+            // routine build completions settle in batch inside the scheduler
+            // alarm (stow#1819).
             "/tasks/complete-run".post(complete_run),
-            "/tasks/run-update".post(apply_task_run_update),
             // The human request lane (stow#428): admit deduplicates on
             // the request id and dispatches `resolve-request.yml`;
-            // `outcome` is the resolve job's report channel and
-            // `run-update` the webhook's `workflow_run` lifecycle events
-            // for that run — the record's status is what
-            // `GET /api/v1/requests/{id}` serves.
+            // `outcome` is the resolve job's report channel, and the
+            // scheduler alarm reconciles `resolving` / failure backstop
+            // state while requests are live (stow#1819).
             "/requests".route((
                 "".post(admit_request),
                 "/{request_id}".at(read_request),
                 "/{request_id}/outcome".post(apply_request_outcome),
-                "/{request_id}/run-update".post(apply_request_run_update),
             )),
             "/status".at(status),
             "/admin/status".at(admin_status),
@@ -449,9 +403,9 @@ impl Scheduler {
                 // scheduled handler names one due periodic workflow,
                 // and the object dispatches it on `main`.
                 "/periodic/dispatch".post(periodic_dispatch),
-                // External enterprise `workflow_job` lifecycle updates
-                // (stow#1697) for dynamic runner-slot yielding.
-                "/enterprise/job-update".post(apply_enterprise_job_update),
+                // External enterprise GitHub-hosted runner occupancy snapshot
+                // (stow#1819) for dynamic runner-slot yielding.
+                "/enterprise/occupancy".post(apply_enterprise_occupancy),
             )),
         ))
         // The alarm endpoint runs without the router's middleware, so it
@@ -1073,50 +1027,20 @@ pub(super) async fn complete_run_pass(
     }
 }
 
-/// `POST /tasks/run-update` — the webhook's `in_progress` delivery,
-/// which since stow#940 only a run the scheduler did not dispatch
-/// sends: its occupancy records here. An own run's `dispatched` →
-/// `running` transition arrives through the post-wake CI-listing
-/// reconcile instead.
-///
-/// A task the queue never held answers 404; a report naming a run the
-/// row is not bound to — or a row that already moved past it —
-/// answers 409, which the webhook logs rather than propagating.
-async fn apply_task_run_update(
-    State(graph): State<graph::GraphCell>,
-    env: WasmEnv,
-    db: DurableDb,
-    Json(update): Json<stow_types::api::TaskRunUpdate>,
-) -> Result<Json<OkResponse>> {
-    let graph = ensure_graph(&env, &db, &graph).await?;
-    let outcome = routes::task_run_update(graph, &db, &update, now_ms())
-        .await
-        .map_err(route_error)?;
-    match outcome {
-        // Own runs change nothing persistent — the post-wake reconcile
-        // restores running state (review); an external run's occupancy
-        // was appended by the core.
-        graph::StartOutcome::Applied
-        | graph::StartOutcome::Stale
-        | graph::StartOutcome::External => {}
-    }
-    Ok(Json(OkResponse { ok: true }))
-}
-
-/// `POST /enterprise/job-update` — in-memory dynamic yielding for external
-/// enterprise GitHub-hosted jobs (stow#1697). Re-arms the alarm when a job
-/// finishes or leaves the `queued` state so `stow` immediately reclaims the
-/// shared pool once developer CI finishes.
-async fn apply_enterprise_job_update(
+/// `POST /enterprise/occupancy` — in-memory dynamic yielding from the
+/// 30-minute polled snapshot of external enterprise GitHub-hosted jobs
+/// (stow#1819). Re-arms the alarm when occupancy drops or queued yield clears
+/// so `stow` immediately reclaims shared runner capacity.
+async fn apply_enterprise_occupancy(
     State(graph): State<graph::GraphCell>,
     env: WasmEnv,
     db: DurableDb,
     alarm: Alarm,
-    Json(update): Json<stow_types::api::EnterpriseJobUpdate>,
+    Json(snapshot): Json<stow_types::api::EnterpriseOccupancySnapshot>,
 ) -> Result<Json<OkResponse>> {
     let graph = ensure_graph(&env, &db, &graph).await?;
     let now = now_ms();
-    let freed = routes::enterprise_job_update(graph, &update, now);
+    let freed = routes::enterprise_occupancy(graph, &snapshot, now);
     if !freed || graph.with(|graph| graph.freeze().is_some()) {
         return Ok(Json(OkResponse { ok: true }));
     }
@@ -1126,7 +1050,7 @@ async fn apply_enterprise_job_update(
         .await
         .map_err(|error| {
             skyzen::Error::msg(format!(
-                "arm scheduler alarm after enterprise yield: {error}"
+                "arm scheduler alarm after enterprise occupancy update: {error}"
             ))
         })?;
     Ok(Json(OkResponse { ok: true }))
@@ -1305,6 +1229,7 @@ async fn admit_request(
     State(graph): State<graph::GraphCell>,
     env: WasmEnv,
     db: DurableDb,
+    alarm: Alarm,
     Json(admission): Json<stow_types::api::RequestAdmission>,
 ) -> Result<Json<stow_types::api::CrateRequestStatus>> {
     let graph = ensure_graph(&env, &db, &graph).await?;
@@ -1313,9 +1238,9 @@ async fn admit_request(
     // payload's `dispatched_at` wants unix seconds.
     #[allow(clippy::cast_possible_truncation)]
     let dispatched_at = (js_sys::Date::now() / 1_000.0) as i64;
-    admit_request_pass(graph, &env, &db, &settings, &admission, dispatched_at)
-        .await
-        .map(Json)
+    let status = admit_request_pass(graph, &env, &db, &settings, &admission, dispatched_at).await?;
+    schedule_alarm(&env, &db, &alarm, graph.cell()).await?;
+    Ok(Json(status))
 }
 
 /// The admission's work: insert the record (or answer the live one for
@@ -1508,28 +1433,6 @@ pub(super) async fn request_outcome_pass(
         })?;
     schedule_alarm(env, db, alarm, graph.cell()).await?;
     Ok((status, claimed))
-}
-
-/// `POST /requests/{request_id}/run-update` — the `workflow_run`
-/// webhook's lifecycle events for a `resolve-request.yml` run.
-/// `in_progress` flips `accepted` → `resolving`; `completed` is the
-/// backstop that fails a still-live attempt without overwriting a
-/// record its outcome route already settled. Unknown record → 404,
-/// superseded attempt → 409, and an event on an already-settled record
-/// is an applied no-op.
-async fn apply_request_run_update(
-    State(graph): State<graph::GraphCell>,
-    env: WasmEnv,
-    db: DurableDb,
-    params: Params,
-    Json(update): Json<stow_types::api::RequestRunUpdate>,
-) -> Result<Json<OkResponse>> {
-    let request_id = request_id_param(&params)?;
-    let graph = ensure_graph(&env, &db, &graph).await?;
-    routes::request_run_update(graph, &db, request_id, &update, now_ms())
-        .await
-        .map_err(route_error)?;
-    Ok(Json(OkResponse { ok: true }))
 }
 
 /// The `{request_id}` path parameter — verbatim, the id is opaque to the
@@ -2409,6 +2312,16 @@ async fn dispatch_pending(
     // precedes binding resolution on purpose: while frozen there is no
     // dispatch pass at all, not even its failures.
     if graph.with(|graph| graph.freeze().is_some()) {
+        // Even while frozen, settle already-dispatched in-flight runs and
+        // active human requests so they drain cleanly without waiting out
+        // stale_dispatch_minutes; never claim or dispatch any new work.
+        if graph.with(|graph| {
+            (graph.inflight().0 > 0 || graph.has_active_requests())
+                && graph.reconcile_due(now_ms(), &settings)
+        }) {
+            settle_ci_state(graph, env, db, &settings).await?;
+            admit_backlog(graph, db, &settings).await;
+        }
         let recovered = graph.with(|graph| graph.recover_stale_leases(&settings, now_ms()));
         if recovered > 0 {
             tracing::info!(
@@ -2421,6 +2334,77 @@ async fn dispatch_pending(
         return Ok(Vec::new());
     }
     dispatch_pass(graph.cell(), env, db, &settings, bound, PassReconcile::Due).await
+}
+
+/// Batch-settle completed `build-crate.yml` runs and reconcile active
+/// `resolve-request.yml` runs against GitHub Actions in one pass (stow#1819).
+async fn settle_ci_state(
+    graph: graph::LoadedGraph<'_>,
+    env: &WasmEnv,
+    db: &DurableDb,
+    settings: &SchedulerSettings,
+) -> Result<()> {
+    let interface = match ci_interface(env, graph).await {
+        Ok(interface) => interface,
+        Err(error) => {
+            graph.with(|graph| graph.reconcile_failed(now_ms()));
+            tracing::warn!(%error, "CI batch settle failed to resolve interface");
+            return Ok(());
+        }
+    };
+    settle_ci_state_with(graph, env, db, settings, &interface).await
+}
+
+async fn settle_ci_state_with(
+    graph: graph::LoadedGraph<'_>,
+    env: &WasmEnv,
+    db: &DurableDb,
+    settings: &SchedulerSettings,
+    interface: &dispatch::CiInterface<dispatch::CfTransport>,
+) -> Result<()> {
+    match interface.status_runs().await {
+        Ok(listed) => {
+            graph.with(|graph| graph.reconcile_runs(&listed, now_ms()));
+            let ghcr = ghcr_config(env, graph);
+            match routes::reconcile_missing_runs(graph, db, interface, &ghcr, &listed, now_ms())
+                .await
+            {
+                Ok(outcome) if outcome.probed > 0 => {
+                    tracing::info!(
+                        probed = outcome.probed,
+                        settled = outcome.settled,
+                        renewed = outcome.renewed,
+                        unapplied = outcome.unapplied,
+                        "batch settle processed completed or missing bound claims"
+                    );
+                    if outcome.settled > 0 {
+                        admit_backlog(graph, db, settings).await;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => return Err(route_error(error)),
+            }
+            if graph.with(|graph| graph.has_active_requests()) {
+                match routes::reconcile_active_requests(graph, db, interface, settings, now_ms())
+                    .await
+                {
+                    Ok(updated) if updated > 0 => {
+                        tracing::info!(updated, "alarm reconciled active human requests");
+                    }
+                    Ok(_) => {}
+                    Err(error) => return Err(route_error(error)),
+                }
+            }
+        }
+        Err(error) => {
+            dispatch::retain_ci_limit(graph, db, &error, now_ms())
+                .await
+                .map_err(route_error)?;
+            graph.with(|graph| graph.reconcile_failed(now_ms()));
+            tracing::warn!(%error, "CI status batch settle failed — keeping in-memory state");
+        }
+    }
+    Ok(())
 }
 
 /// The CI interface one pass resolves — same credential arm as
@@ -2557,44 +2541,7 @@ pub(super) async fn dispatch_pass(
     if matches!(reconcile, PassReconcile::Due)
         && graph.with(|graph| graph.reconcile_due(now_ms(), settings))
     {
-        match interface.status_runs().await {
-            Ok(listed) => {
-                graph.with(|graph| graph.reconcile_runs(&listed, now_ms()));
-                let ghcr = ghcr_config(env, graph);
-                match routes::reconcile_missing_runs(
-                    graph,
-                    db,
-                    &interface,
-                    &ghcr,
-                    &listed,
-                    now_ms(),
-                )
-                .await
-                {
-                    Ok(outcome) if outcome.probed > 0 => {
-                        tracing::info!(
-                            probed = outcome.probed,
-                            settled = outcome.settled,
-                            renewed = outcome.renewed,
-                            unapplied = outcome.unapplied,
-                            "dispatch-pass lost-delivery reconcile probed missing bound claims"
-                        );
-                        if outcome.settled > 0 {
-                            admit_backlog(graph, db, settings).await;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => return Err(route_error(error)),
-                }
-            }
-            Err(error) => {
-                dispatch::retain_ci_limit(graph, db, &error, now_ms())
-                    .await
-                    .map_err(route_error)?;
-                graph.with(|graph| graph.reconcile_failed(now_ms()));
-                tracing::warn!(%error, "CI status reconcile failed — keeping delivery-tracked external occupancy");
-            }
-        }
+        settle_ci_state_with(graph, env, db, settings, &interface).await?;
     }
     let now = now_ms();
     // The breaker is evaluated every pass: the outcome ring it reads

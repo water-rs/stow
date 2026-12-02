@@ -53,6 +53,9 @@ jiff = { version = "0.2.37", default-features = false, features = ["std", "tz-sy
 hmac = "0.13"
 sha2 = "0.11"
 hex.workspace = true
+jsonwebtoken = { version = "10.4", default-features = false, features = ["aws_lc_rs"] }
+pem = "4"
+pkcs8 = { version = "0.10", default-features = false, features = ["alloc"] }
 keyring-core = { version = "1.0.1", default-features = false }
 
 [dev-dependencies]

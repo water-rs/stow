@@ -781,19 +781,6 @@ fn request_report(shape: FixtureShape) -> stow_types::api::RequestOutcomeReport 
     }
 }
 
-fn run_update(
-    action: stow_types::api::RequestRunAction,
-    conclusion: Option<&str>,
-) -> stow_types::api::RequestRunUpdate {
-    stow_types::api::RequestRunUpdate {
-        attempt: 1,
-        action,
-        conclusion: conclusion.map(str::to_owned),
-        run_id: Some("43".to_owned()),
-        run_url: Some("https://github.com/water-rs/stow/actions/runs/43".to_owned()),
-    }
-}
-
 /// The `POST /requests` drive: the full pass on wasm (freeze and budget
 /// probes, the dedup, the `Admitted` append and the serialized hop to
 /// the local-CI dispatcher), the core on host.
@@ -921,17 +908,12 @@ async fn focused_claim_pass(
 /// transitions, and the stale sweep reads only the clock.
 pub const RUN_DRIVE_RUN_ID: u64 = 9_000_000_001;
 
-/// The run id the run-update drive's seeded external run carries —
-/// its own namespace, disjoint from the ids runs bind.
-const RUN_UPDATE_RUN_ID: u64 = 9_000_100_000;
-
 /// Seed families of the run drives' own nodes. Each drive lands one
 /// fresh node in setup and claims it, so the claimable surface nets out
 /// to what it was: the node leaves `pending` again by completing or by
 /// the cleanup's cancel.
 const TAG_RUN_SUCCESS: u64 = 10;
 const TAG_RUN_FAILURE: u64 = 11;
-const TAG_RUN_UPDATE: u64 = 12;
 const TAG_RUN_STALE: u64 = 13;
 /// The dispatching complete-run drive's own node.
 const TAG_RUN_DISPATCH: u64 = 14;
@@ -1979,26 +1961,6 @@ pub const DRIVES: &[Drive] = &[
         cleanup: None,
     },
     Drive {
-        // `in_progress` on the record the admit drive just inserted:
-        // the fenced `accepted -> resolving` event.
-        name: "POST /requests/{id}/run-update (in_progress)",
-        setup: None,
-        run: |db, _shape, _settings, ctx| {
-            Box::pin(async move {
-                routes::request_run_update(
-                    ctx.loaded(),
-                    db,
-                    DRIVE_REQUEST_ID,
-                    &run_update(stow_types::api::RequestRunAction::InProgress, None),
-                    now_ms(),
-                )
-                .await
-                .map_err(text)
-            })
-        },
-        cleanup: None,
-    },
-    Drive {
         // A `Resolved` report on the live record: the trusted merge of
         // its tree, the pre/post status probes and the `enqueued`
         // event — the same merge machinery the submit drives price, at
@@ -2041,30 +2003,6 @@ pub const DRIVES: &[Drive] = &[
                 .await
             })
         }),
-    },
-    Drive {
-        // `completed` on the now-`enqueued` record — the fenced event
-        // the backstop must never apply over a settled record: the real
-        // event costs one appended row.
-        name: "POST /requests/{id}/run-update (completed)",
-        setup: None,
-        run: |db, _shape, _settings, ctx| {
-            Box::pin(async move {
-                routes::request_run_update(
-                    ctx.loaded(),
-                    db,
-                    DRIVE_REQUEST_ID,
-                    &run_update(
-                        stow_types::api::RequestRunAction::Completed,
-                        Some("success"),
-                    ),
-                    now_ms(),
-                )
-                .await
-                .map_err(text)
-            })
-        },
-        cleanup: None,
     },
     Drive {
         // The pending-depth check is a graph count; the cap's refusal
@@ -3440,67 +3378,17 @@ pub const DRIVES: &[Drive] = &[
         }),
     },
     Drive {
-        // The webhook's `in_progress` forward serves external runs
-        // only (stow#940): a run the scheduler never dispatched —
-        // its task id attributes to a runner family but names no live
-        // node — appends `ExternalRunStarted` occupancy. Own runs'
-        // running state comes from the CI listing's reconcile instead.
-        // The cleanup settles the run as an external completion does,
-        // returning the occupancy the drive added.
-        name: "POST /tasks/run-update (in_progress)",
-        setup: None,
-        run: |db, _shape, _settings, ctx| {
-            Box::pin(async move {
-                routes::task_run_update(
-                    ctx.loaded(),
-                    db,
-                    &stow_types::api::TaskRunUpdate {
-                        task_id: run_node_id(TAG_RUN_UPDATE),
-                        github_run_id: RUN_UPDATE_RUN_ID.to_string(),
-                    },
-                    now_ms(),
-                )
-                .await
-                .map(|_| ())
-                .map_err(text)
-            })
-        },
-        cleanup: Some(|db, _shape, _settings, ctx| {
-            Box::pin(async move {
-                routes::complete_run(
-                    ctx.loaded(),
-                    db,
-                    &stow_types::api::WorkflowRunComplete {
-                        source_failure: None,
-                        github_run_attempt: 1,
-                        task_id: run_node_id(TAG_RUN_UPDATE),
-                        success: true,
-                        error: None,
-                        cancelled: false,
-                        github_run_id: RUN_UPDATE_RUN_ID.to_string(),
-                        generation: None,
-                    },
-                    now_ms(),
-                )
-                .await
-                .map(|_| ())
-                .map_err(text)
-            })
-        }),
-    },
-    Drive {
-        // stow#1697: in-memory enterprise yield map — zero SQLite reads or writes.
-        name: "POST /enterprise/job-update",
+        // stow#1819: in-memory enterprise occupancy snapshot — zero SQLite reads or writes.
+        name: "POST /enterprise/occupancy",
         setup: None,
         run: |_db, _shape, _settings, ctx| {
             Box::pin(async move {
-                let _ = routes::enterprise_job_update(
+                let _ = routes::enterprise_occupancy(
                     ctx.loaded(),
-                    &stow_types::api::EnterpriseJobUpdate {
-                        job_id: 99_999_001,
-                        family: RunnerFamily::Linux,
-                        active: true,
-                        queued: true,
+                    &stow_types::api::EnterpriseOccupancySnapshot {
+                        total: 1,
+                        macos: 0,
+                        has_queued: true,
                     },
                     now_ms(),
                 );
@@ -3509,13 +3397,12 @@ pub const DRIVES: &[Drive] = &[
         },
         cleanup: Some(|_db, _shape, _settings, ctx| {
             Box::pin(async move {
-                let _ = routes::enterprise_job_update(
+                let _ = routes::enterprise_occupancy(
                     ctx.loaded(),
-                    &stow_types::api::EnterpriseJobUpdate {
-                        job_id: 99_999_001,
-                        family: RunnerFamily::Linux,
-                        active: false,
-                        queued: false,
+                    &stow_types::api::EnterpriseOccupancySnapshot {
+                        total: 0,
+                        macos: 0,
+                        has_queued: false,
                     },
                     now_ms(),
                 );
@@ -3888,15 +3775,7 @@ pub const DRIVES: &[Drive] = &[
                 .await
                 .map(|_| ())
                 .map_err(text)?;
-                routes::request_run_update(
-                    ctx.loaded(),
-                    db,
-                    DISPATCH_REQUEST_ID,
-                    &run_update(stow_types::api::RequestRunAction::InProgress, None),
-                    now_ms(),
-                )
-                .await
-                .map_err(text)
+                Ok(())
             })
         }),
         run: |db, shape, settings, ctx| {

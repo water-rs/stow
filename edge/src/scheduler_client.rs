@@ -10,9 +10,7 @@ const SCHEDULER_SUBMIT_URL: &str = "https://scheduler.internal/tasks/submit";
 const SCHEDULER_SUBMIT_TRUSTED_URL: &str = "https://scheduler.internal/tasks/submit/trusted";
 const SCHEDULER_SUBMIT_IDS_URL: &str = "https://scheduler.internal/tasks/submit/ids";
 const SCHEDULER_COMPLETE_RUN_URL: &str = "https://scheduler.internal/tasks/complete-run";
-const SCHEDULER_RUN_UPDATE_URL: &str = "https://scheduler.internal/tasks/run-update";
-const SCHEDULER_ENTERPRISE_JOB_UPDATE_URL: &str =
-    "https://scheduler.internal/enterprise/job-update";
+const SCHEDULER_ENTERPRISE_OCCUPANCY_URL: &str = "https://scheduler.internal/enterprise/occupancy";
 const SCHEDULER_REQUESTS_URL: &str = "https://scheduler.internal/requests";
 const SCHEDULER_STATUS_URL: &str = "https://scheduler.internal/status";
 const SCHEDULER_HEALTH_URL: &str = "https://scheduler.internal/health";
@@ -124,10 +122,8 @@ pub async fn send_task_ids(
     post_json_as(namespace, SCHEDULER_SUBMIT_IDS_URL, request, actor).await
 }
 
-/// The `workflow_run` webhook's completion channel for a
-/// `build-crate.yml` run (stow#876): `POST /tasks/complete-run`
-/// carries the verified outcome — one forward per task, one task per
-/// run.
+/// Operator / watchdog completion reconciliation channel:
+/// `POST /tasks/complete-run` applies a verified build outcome.
 pub async fn send_run_complete(
     namespace: &CfDurableNamespace,
     report: &stow_types::api::WorkflowRunComplete,
@@ -135,25 +131,15 @@ pub async fn send_run_complete(
     send_json(namespace, SCHEDULER_COMPLETE_RUN_URL, report).await
 }
 
-/// The `workflow_run` webhook's `in_progress` channel for a
-/// `build-crate.yml` run: `POST /tasks/run-update` moves the bound row
-/// `dispatched` → `running` (stow#876).
-pub async fn send_task_run_update(
+/// The enterprise runner occupancy polling channel (stow#1819):
+/// `POST /enterprise/occupancy` records the 30-minute snapshot of active
+/// non-`stow` GitHub-hosted jobs in memory so `stow` yields runner slots
+/// while developer CI is running or queued.
+pub async fn send_enterprise_occupancy(
     namespace: &CfDurableNamespace,
-    update: &stow_types::api::TaskRunUpdate,
+    snapshot: &stow_types::api::EnterpriseOccupancySnapshot,
 ) -> Result<(), SchedulerClientError> {
-    send_json(namespace, SCHEDULER_RUN_UPDATE_URL, update).await
-}
-
-/// The enterprise `workflow_job` dynamic-yield channel (stow#1697):
-/// `POST /enterprise/job-update` tracks live non-`stow` GitHub-hosted jobs
-/// in memory so `stow` yields runner slots while developer CI is running
-/// or queued.
-pub async fn send_enterprise_job_update(
-    namespace: &CfDurableNamespace,
-    update: &stow_types::api::EnterpriseJobUpdate,
-) -> Result<(), SchedulerClientError> {
-    send_json(namespace, SCHEDULER_ENTERPRISE_JOB_UPDATE_URL, update).await
+    send_json(namespace, SCHEDULER_ENTERPRISE_OCCUPANCY_URL, snapshot).await
 }
 
 pub async fn get_status(
@@ -214,23 +200,6 @@ pub async fn send_request_outcome(
         &format!("{SCHEDULER_REQUESTS_URL}/{request_id}/outcome"),
         body,
         actor,
-    )
-    .await
-}
-
-/// The `workflow_run` webhook's lifecycle channel for a
-/// `resolve-request.yml` run: `in_progress` marks the record
-/// `resolving`; `completed` is the failure backstop for a run that
-/// never reported an outcome.
-pub async fn send_request_run_update(
-    namespace: &CfDurableNamespace,
-    request_id: &str,
-    update: &stow_types::api::RequestRunUpdate,
-) -> Result<(), SchedulerClientError> {
-    send_json(
-        namespace,
-        &format!("{SCHEDULER_REQUESTS_URL}/{request_id}/run-update"),
-        update,
     )
     .await
 }

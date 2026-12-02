@@ -120,11 +120,8 @@ git init -q --bare --initial-branch=main "$ORIGIN"
 (
     cd "$WORK_DIR"
     STOW_MOCK_GIT_ROOT="$GIT_ROOT" \
-        STOW_EDGE_URL="http://127.0.0.1:9" \
-        STOW_GITHUB_WEBHOOK_SECRET="release-flow" \
         STOW_MOCK_PRIVATE_KEY_PATH="$WORK_DIR/unused-key.pem" \
         STOW_MOCK_REGISTRY_ROOT="$WORK_DIR/unused-registry" \
-        GITHUB_APP_SLUG="${APP_LOGIN%\[bot\]}" \
         exec "$BIN/stow-build" serve --listen "$FORGE_ADDR"
 ) >"$LOG_DIR/forge.log" 2>&1 &
 SERVER_PID=$!

@@ -17,7 +17,7 @@ use stow_types::api::{
 use super::backlog;
 use super::graph::{
     Claimed, Fetched, FinishOutcome, Graph, GraphCell, LoadedGraph, PublishedNeeds, ReadSource,
-    Reads, Room, RootProbe, StartOutcome, ValidatedSubmission, Wanted,
+    Reads, Room, RootProbe, ValidatedSubmission, Wanted,
 };
 use super::queue::{self, AlarmPlan, SchedulerSettings};
 use super::store;
@@ -917,6 +917,60 @@ enum MissingProbeResult {
 const BUILD_WORKFLOW_PATH: &str = ".github/workflows/build-crate.yml";
 
 #[cfg(any(test, target_arch = "wasm32"))]
+const RESOLVE_WORKFLOW_PATH: &str = ".github/workflows/resolve-request.yml";
+
+/// Maximum completed `build-crate.yml` pages walked per batch-settle pass
+/// (4 × 100 = 400 recent completed runs). Runs not found in this window fall
+/// back to direct `GET /actions/runs/{id}` probes.
+#[cfg(any(test, target_arch = "wasm32"))]
+const MAX_COMPLETED_PAGES: usize = 4;
+
+/// Maximum missing bound in-flight claims settled in one alarm pass. Keeps
+/// combined subrequests (GHCR records verify + failure checks + refill
+/// dispatches) safely within Cloudflare Workers' per-invocation subrequest
+/// budget while covering a full 30 s window at 150 runs/min.
+#[cfg(any(test, target_arch = "wasm32"))]
+const MAX_BATCH_SETTLE_PER_PASS: usize = 64;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn validate_probed_build_run(
+    claim: &super::graph::MissingBoundClaim,
+    probed: &stow_types::ci::WorkflowRunDetails,
+) -> Result<(), String> {
+    if probed.path != BUILD_WORKFLOW_PATH {
+        return Err(format!(
+            "workflow path `{}` does not match {BUILD_WORKFLOW_PATH}",
+            probed.path
+        ));
+    }
+    if probed.event != "workflow_dispatch" {
+        return Err(format!(
+            "workflow event `{}` is not workflow_dispatch",
+            probed.event
+        ));
+    }
+    if probed
+        .head_branch
+        .parse::<stow_types::trusted_builder::ReleaseTag>()
+        .is_err()
+    {
+        return Err(format!(
+            "workflow head_branch {:?} is not a release tag",
+            probed.head_branch
+        ));
+    }
+    if stow_types::records::parse_run_title(&probed.display_title)
+        != Some((claim.rustc_version.as_str(), claim.task_id.as_str()))
+    {
+        return Err(format!(
+            "workflow title {:?} does not match {}-{}",
+            probed.display_title, claim.rustc_version, claim.task_id
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
 fn run_conclusion_error(run: &stow_types::ci::WorkflowRunDetails) -> String {
     format!(
         "workflow run concluded `{}`{}",
@@ -1024,53 +1078,29 @@ where
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
-async fn probe_missing_claim<T, R>(
+async fn settle_listed_or_probe_claim<T, R>(
     interface: &stow_types::ci::CiInterface<T>,
     records: &R,
     claim: super::graph::MissingBoundClaim,
+    listed_completed: Option<stow_types::ci::WorkflowRunDetails>,
 ) -> (super::graph::MissingBoundClaim, MissingProbeResult)
 where
     T: stow_types::ci::CiTransport,
     R: crate::records_verify::RecordsVerifier,
 {
-    let probed = match interface.get_run(claim.run_id).await {
-        Ok(stow_types::ci::ProbedRun::Found(run)) => run,
-        Ok(stow_types::ci::ProbedRun::Missing) => {
-            return (claim, MissingProbeResult::Missing);
-        }
-        Err(error) => {
-            return (claim, MissingProbeResult::CiError(error));
-        }
+    let probed = match listed_completed {
+        Some(run) => run,
+        None => match interface.get_run(claim.run_id).await {
+            Ok(stow_types::ci::ProbedRun::Found(run)) => run,
+            Ok(stow_types::ci::ProbedRun::Missing) => {
+                return (claim, MissingProbeResult::Missing);
+            }
+            Err(error) => {
+                return (claim, MissingProbeResult::CiError(error));
+            }
+        },
     };
-    if probed.path != BUILD_WORKFLOW_PATH {
-        let reason = format!(
-            "workflow path `{}` does not match {BUILD_WORKFLOW_PATH}",
-            probed.path
-        );
-        return (claim, MissingProbeResult::Unapplied(reason));
-    }
-    if probed.event != "workflow_dispatch" {
-        let reason = format!("workflow event `{}` is not workflow_dispatch", probed.event);
-        return (claim, MissingProbeResult::Unapplied(reason));
-    }
-    if probed
-        .head_branch
-        .parse::<stow_types::trusted_builder::ReleaseTag>()
-        .is_err()
-    {
-        let reason = format!(
-            "workflow head_branch {:?} is not a release tag",
-            probed.head_branch
-        );
-        return (claim, MissingProbeResult::Unapplied(reason));
-    }
-    if stow_types::records::parse_run_title(&probed.display_title)
-        != Some((claim.rustc_version.as_str(), claim.task_id.as_str()))
-    {
-        let reason = format!(
-            "workflow title {:?} does not match {}-{}",
-            probed.display_title, claim.rustc_version, claim.task_id
-        );
+    if let Err(reason) = validate_probed_build_run(&claim, &probed) {
         return (claim, MissingProbeResult::Unapplied(reason));
     }
     let result = match probed.status.as_str() {
@@ -1153,20 +1183,24 @@ async fn record_missing_probe_result(
     Ok(())
 }
 
-/// Probe every bound in-flight claim absent from `listed` directly by
-/// its persisted `run_id` and end finished runs within one reconcile
-/// (stow#1071, stow#526).
+/// Settle bound in-flight claims absent from `listed` in one batched alarm
+/// pass (stow#1071, stow#526, stow#1819).
+///
+/// First fetches recently completed `build-crate.yml` runs in bulk
+/// (`?status=completed&per_page=100`, up to [`MAX_COMPLETED_PAGES`], early-
+/// exiting once every missing run id is matched); any run absent from the
+/// completed listing falls back to direct `GET /repos/{repo}/actions/runs/{id}`.
 ///
 /// Cost:
 /// - Steady state (0 missing bound claims): 0 SQLite statements, 0
 ///   rows read/written, 0 GitHub/GHCR calls.
-/// - `k` missing bound claims (`1 <= k <= dispatch_cap`, `m <= k`
+/// - `k` missing bound claims (`1 <= k <= MAX_BATCH_SETTLE_PER_PASS`, `m <= k`
 ///   settled): 1 `node_digests` SELECT (`2*k` `rowsRead` on workerd)
 ///   plus 1 batched `event_log` append (`m` `rowsRead` + `m`
-///   `rowsWritten`), `k` direct `GET /repos/{repo}/actions/runs/{id}`
-///   calls bounded to [`crate::fetch_guard::MAX_OUTBOUND_INFLIGHT`],
+///   `rowsWritten`), 1–4 `completed` listing calls (usually 1),
 ///   plus 1 GHCR records manifest fetch per `success` run or 1
-///   `attempts/{attempt}/jobs` fetch per non-cancelled failure.
+///   `attempts/{attempt}/jobs` fetch per non-cancelled failure, bounded to
+///   [`crate::fetch_guard::MAX_OUTBOUND_INFLIGHT`].
 ///
 /// # Errors
 /// `QueueError::Sql` or `QueueError::Invariant` on a failed digest
@@ -1184,16 +1218,35 @@ where
     T: stow_types::ci::CiTransport,
     R: crate::records_verify::RecordsVerifier,
 {
+    use std::collections::{HashMap, HashSet};
+
     use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
-    let indices = graph.with(|graph| graph.bound_in_flight_missing_from(listed));
+    let mut indices = graph.with(|graph| graph.bound_in_flight_missing_from(listed));
     if indices.is_empty() {
         return Ok(ReconcileMissingOutcome::default());
     }
+    indices.truncate(MAX_BATCH_SETTLE_PER_PASS);
     let missing = with_digests(graph, db, &MissingBoundClaims { indices: &indices }).await?;
     if missing.is_empty() {
         return Ok(ReconcileMissingOutcome::default());
     }
+
+    let target_ids: HashSet<u64> = missing.iter().map(|claim| claim.run_id).collect();
+    let mut completed_by_id: HashMap<u64, stow_types::ci::WorkflowRunDetails> = match interface
+        .completed_build_runs(&target_ids, MAX_COMPLETED_PAGES)
+        .await
+    {
+        Ok(runs) => runs.into_iter().map(|run| (run.id, run)).collect(),
+        Err(error) => {
+            super::dispatch::retain_ci_limit(graph, db, &error, now).await?;
+            tracing::warn!(
+                %error,
+                "completed build-crate listing failed — falling back to direct run probes"
+            );
+            HashMap::new()
+        }
+    };
 
     let mut outcome = ReconcileMissingOutcome::default();
     let mut pending = missing.into_iter();
@@ -1202,7 +1255,10 @@ where
         .by_ref()
         .take(crate::fetch_guard::MAX_OUTBOUND_INFLIGHT)
     {
-        active.push(probe_missing_claim(interface, records, claim));
+        let matched = completed_by_id.remove(&claim.run_id);
+        active.push(settle_listed_or_probe_claim(
+            interface, records, claim, matched,
+        ));
     }
 
     let mut to_settle = Vec::new();
@@ -1212,7 +1268,10 @@ where
         if !graph.with(|graph| graph.ci_waiting(now))
             && let Some(claim) = pending.next()
         {
-            active.push(probe_missing_claim(interface, records, claim));
+            let matched = completed_by_id.remove(&claim.run_id);
+            active.push(settle_listed_or_probe_claim(
+                interface, records, claim, matched,
+            ));
         }
     }
 
@@ -1236,60 +1295,132 @@ where
     Ok(outcome)
 }
 
-/// `POST /tasks/run-update`: the route serves external runs only —
-/// the webhook forwards `in_progress` just for a run the scheduler did
-/// not dispatch (stow#940), whose delivery appends its occupancy
-/// (`ExternalRunStarted`) and stamps the health check's last-delivery
-/// instant (stow#860). An own run's `in_progress` still lands through
-/// the same path when one arrives — replayed events, or a run whose
-/// actor a misnamed slug binding could not classify — `RunUpdate`
-/// marks the acceptance so a wake replays it.
+/// Reconcile active human requests (`accepted` / `resolving`) against recent
+/// `resolve-request.yml` runs inside the scheduler alarm (stow#1819).
+///
+/// Cost:
+/// - Steady state (0 active human requests): 0 GitHub calls, 0 SQLite I/O.
+/// - Active human requests present: 1 GitHub GET (`resolve-request.yml/runs`)
+///   + 1 batched `event_log` append if any request transitioned.
 ///
 /// # Errors
-/// `QueueError::Sql` on a failed append, `QueueError::Invariant` on a
-/// malformed run id or a task id attributing to no runner family.
-pub(super) async fn task_run_update(
+/// `QueueError::Sql` on a failed append.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) async fn reconcile_active_requests<T>(
     graph: LoadedGraph<'_>,
     db: &DurableDb,
-    update: &stow_types::api::TaskRunUpdate,
+    interface: &stow_types::ci::CiInterface<T>,
+    settings: &SchedulerSettings,
     now: i64,
-) -> Result<StartOutcome, QueueError> {
-    let run_id = update.github_run_id.parse::<u64>().map_err(|error| {
-        QueueError::Invariant(format!(
-            "run-update github_run_id {:?}: {error}",
-            update.github_run_id
-        ))
-    })?;
-    let family = stow_types::ci::family_of_task_id(&update.task_id).ok_or_else(|| {
-        QueueError::Invariant(format!(
-            "run-update task {} attributes to no runner family",
-            update.task_id
-        ))
-    })?;
-    let outcome = graph.with(|graph| {
-        graph.last_run_update_ms = Some(now);
-        graph.run_started(&update.task_id, run_id, family, now)
-    });
-    let event = match outcome {
-        StartOutcome::External => SchedulerEvent::ExternalRunStarted {
-            run_id: update.github_run_id.clone(),
-            family,
-        },
-        StartOutcome::Applied | StartOutcome::Stale => SchedulerEvent::RunUpdate,
+) -> Result<u32, QueueError>
+where
+    T: stow_types::ci::CiTransport,
+{
+    use std::collections::HashMap;
+
+    let active = graph.with(|graph| graph.active_requests());
+    if active.is_empty() {
+        return Ok(0);
+    }
+    let runs = match interface.resolve_request_runs().await {
+        Ok(runs) => runs,
+        Err(error) => {
+            super::dispatch::retain_ci_limit(graph, db, &error, now).await?;
+            tracing::warn!(%error, "resolve-request listing failed");
+            return Ok(0);
+        }
     };
-    append(graph, db, None, std::slice::from_ref(&event), now).await?;
-    Ok(outcome)
+    let mut by_key: HashMap<(u32, &str), &stow_types::ci::WorkflowRunDetails> = HashMap::new();
+    for run in &runs {
+        if run.path != RESOLVE_WORKFLOW_PATH
+            || run.event != "workflow_dispatch"
+            || run
+                .head_branch
+                .parse::<stow_types::trusted_builder::ReleaseTag>()
+                .is_err()
+        {
+            continue;
+        }
+        if let Some((attempt, request_id)) =
+            stow_types::records::parse_resolve_run_title(&run.display_title)
+        {
+            // Listing is newest-first; keep the most recent run for (attempt, request_id).
+            by_key.entry((attempt, request_id)).or_insert(run);
+        }
+    }
+    let stale_secs = i64::from(settings.stale_dispatch_minutes) * 60;
+    let now_secs = now / 1_000;
+    let mut updates: Vec<(String, stow_types::api::RequestRunUpdate)> = Vec::new();
+    for (request_id, attempt, state, dispatched_at) in &active {
+        if let Some(run) = by_key.get(&(*attempt, request_id.as_str())) {
+            match run.status.as_str() {
+                "in_progress" if state == "accepted" => {
+                    updates.push((
+                        request_id.clone(),
+                        stow_types::api::RequestRunUpdate {
+                            attempt: *attempt,
+                            action: stow_types::api::RequestRunAction::InProgress,
+                            conclusion: None,
+                            run_id: Some(run.id.to_string()),
+                            run_url: run.html_url.clone(),
+                        },
+                    ));
+                }
+                "completed" if run.conclusion.as_deref() != Some("success") => {
+                    updates.push((
+                        request_id.clone(),
+                        stow_types::api::RequestRunUpdate {
+                            attempt: *attempt,
+                            action: stow_types::api::RequestRunAction::Completed,
+                            conclusion: run.conclusion.clone(),
+                            run_id: Some(run.id.to_string()),
+                            run_url: run.html_url.clone(),
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        } else if now_secs.saturating_sub(*dispatched_at) >= stale_secs {
+            updates.push((
+                request_id.clone(),
+                stow_types::api::RequestRunUpdate {
+                    attempt: *attempt,
+                    action: stow_types::api::RequestRunAction::Completed,
+                    conclusion: Some("timed_out".to_owned()),
+                    run_id: None,
+                    run_url: None,
+                },
+            ));
+        }
+    }
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let mut events = Vec::with_capacity(updates.len());
+    for (request_id, update) in &updates {
+        if let Ok(event) =
+            graph.with(|graph| queue::record_request_run_update(graph, request_id, update))
+        {
+            events.push(event);
+        }
+    }
+    if events.is_empty() {
+        return Ok(0);
+    }
+    let count = u32::try_from(events.len()).unwrap_or(u32::MAX);
+    commit(graph, db, &events, now).await?;
+    Ok(count)
 }
 
-/// `POST /enterprise/job-update`: in-memory dynamic yielding for non-`stow`
-/// GitHub-hosted jobs across the shared enterprise (stow#1697). Costs zero
-/// SQLite reads and zero SQLite writes.
-pub(super) fn enterprise_job_update(
+/// `POST /enterprise/occupancy`: in-memory dynamic yielding from the 30-minute
+/// polled snapshot of non-`stow` GitHub-hosted jobs across the shared
+/// enterprise (stow#1819). Costs zero SQLite reads and zero SQLite writes.
+pub(super) fn enterprise_occupancy(
     graph: LoadedGraph<'_>,
-    update: &stow_types::api::EnterpriseJobUpdate,
+    snapshot: &stow_types::api::EnterpriseOccupancySnapshot,
     now: i64,
 ) -> bool {
-    graph.with(|graph| graph.apply_enterprise_job_update(update, now))
+    graph.with(|graph| graph.apply_enterprise_occupancy(snapshot, now))
 }
 
 /// The wake the graph plans — see [`Graph::wake_plan`].
@@ -1582,23 +1713,6 @@ pub(super) async fn request_outcome(
         commit(graph, db, &[event], now).await?;
     }
     Ok(status)
-}
-
-/// `POST /requests/{id}/run-update`: the webhook's lifecycle event for
-/// a resolve run.
-///
-/// # Errors
-/// `UnknownRequest`/`RequestAttemptSuperseded` from the record fence,
-/// `QueueError::Sql` on a failed append.
-pub(super) async fn request_run_update(
-    graph: LoadedGraph<'_>,
-    db: &DurableDb,
-    request_id: &str,
-    update: &stow_types::api::RequestRunUpdate,
-    now: i64,
-) -> Result<(), QueueError> {
-    let event = graph.with(|graph| queue::record_request_run_update(graph, request_id, update))?;
-    commit(graph, db, &[event], now).await
 }
 
 /// `POST /requests` admission, before the resolve run dispatches:
@@ -4450,5 +4564,295 @@ mod backlog_tests {
             inflight_before,
             "only the verified run settled; invalid/404/500/running stay in flight"
         );
+    }
+
+    /// Transport serving workflow-runs listings (`?status=completed` and
+    /// `resolve-request.yml/runs`) plus direct `actions/runs/{id}` fallback,
+    /// recording every request URL so tests assert batch-listing short-circuits
+    /// per-run probes (stow#1819).
+    struct BatchListingTransport {
+        completed_pages: Vec<Vec<u8>>,
+        resolve_runs_body: Vec<u8>,
+        fallback_runs: std::collections::HashMap<u64, (u16, Vec<u8>)>,
+        urls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl stow_types::ci::CiTransport for BatchListingTransport {
+        fn send(
+            &self,
+            request: stow_types::ci::CiRequest,
+        ) -> impl std::future::Future<
+            Output = Result<stow_types::ci::CiResponse, stow_types::ci::DispatchError>,
+        > {
+            self.urls
+                .lock()
+                .expect("urls lock")
+                .push(request.url.clone());
+            let response = if request.url.contains("resolve-request.yml/runs") {
+                stow_types::ci::CiResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: self.resolve_runs_body.clone(),
+                }
+            } else if request.url.contains("status=completed") {
+                let page = request
+                    .url
+                    .split("&page=")
+                    .nth(1)
+                    .and_then(|rest| rest.split('&').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(1);
+                let body = self
+                    .completed_pages
+                    .get(page.saturating_sub(1))
+                    .cloned()
+                    .unwrap_or_else(|| br#"{"workflow_runs":[]}"#.to_vec());
+                stow_types::ci::CiResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body,
+                }
+            } else {
+                let run_id = request
+                    .url
+                    .rsplit('/')
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if let Some((status, body)) = self.fallback_runs.get(&run_id) {
+                    stow_types::ci::CiResponse {
+                        status: *status,
+                        headers: Vec::new(),
+                        body: body.clone(),
+                    }
+                } else {
+                    stow_types::ci::CiResponse {
+                        status: 404,
+                        headers: Vec::new(),
+                        body: br#"{"message":"Not Found"}"#.to_vec(),
+                    }
+                }
+            };
+            std::future::ready(Ok(response))
+        }
+    }
+
+    fn completed_listing_row(
+        run_id: u64,
+        rustc: &str,
+        task_id: &str,
+        conclusion: Option<&str>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": run_id,
+            "display_title": format!("{rustc}-{task_id}"),
+            "status": "completed",
+            "conclusion": conclusion,
+            "run_attempt": 1,
+            "path": ".github/workflows/build-crate.yml",
+            "event": "workflow_dispatch",
+            "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+            "html_url": format!("https://github.com/water-rs/stow/actions/runs/{run_id}"),
+            "head_repository": { "full_name": stow_types::trusted_builder::REPOSITORY },
+        })
+    }
+
+    /// stow#1819: `reconcile_missing_runs` settles multiple finished builds from
+    /// one `?status=completed` listing page without issuing per-run `GET
+    /// /actions/runs/{id}` calls, while still verifying signed GHCR records on
+    /// `success` and falling back to direct `get_run` only for runs absent from
+    /// the listing.
+    #[tokio::test]
+    async fn batch_completed_listing_settles_without_per_run_probes() {
+        let (db, owner) = seeded_for_reconcile().await;
+        let cell = owner.loaded().expect("seeded");
+        let all_listed: Vec<stow_types::ci::CiRunListing> = (0..FixtureShape::IN_FLIGHT_ROWS)
+            .map(|k| {
+                let run = RECONCILE_SHAPE.in_flight_run(k);
+                stow_types::ci::CiRunListing {
+                    workflow_run_id: run.run_id,
+                    title: format!("{}-{}", run.rustc_version, run.task_id),
+                    family: stow_types::ci::family_of_task_id(&run.task_id),
+                    status: stow_types::ci::CiRunStatus::InProgress,
+                }
+            })
+            .collect();
+        let r0 = RECONCILE_SHAPE.in_flight_run(0); // in completed listing (success + verified)
+        let r1 = RECONCILE_SHAPE.in_flight_run(1); // in completed listing (cancelled)
+        let r2 = RECONCILE_SHAPE.in_flight_run(2); // absent from completed listing -> direct get_run
+
+        let page1 = serde_json::to_vec(&serde_json::json!({
+            "workflow_runs": [
+                completed_listing_row(r0.run_id, r0.rustc_version, &r0.task_id, Some("success")),
+                completed_listing_row(r1.run_id, r1.rustc_version, &r1.task_id, Some("cancelled")),
+            ]
+        }))
+        .expect("page1");
+        let mut fallback_runs = std::collections::HashMap::new();
+        fallback_runs.insert(
+            r2.run_id,
+            (
+                200,
+                completed_run_json(
+                    r2.run_id,
+                    r2.rustc_version,
+                    &r2.task_id,
+                    "completed",
+                    Some("cancelled"),
+                ),
+            ),
+        );
+        let urls_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = BatchListingTransport {
+            completed_pages: vec![page1],
+            resolve_runs_body: br#"{"workflow_runs":[]}"#.to_vec(),
+            fallback_runs,
+            urls: std::sync::Arc::clone(&urls_log),
+        };
+        let interface = stow_types::ci::CiInterface::github("water-rs/stow", "tok", transport);
+        let mut verdicts = std::collections::HashMap::new();
+        verdicts.insert(
+            r0.task_id.clone(),
+            crate::records_verify::RecordsVerdict::Verified,
+        );
+        let verifier = MapRecordsVerifier { verdicts };
+
+        let outcome = reconcile_missing_runs(
+            cell,
+            &db,
+            &interface,
+            &verifier,
+            &all_listed[3..],
+            HOST_NOW_MS + 2_000,
+        )
+        .await
+        .expect("batch reconcile");
+        assert_eq!(
+            outcome,
+            ReconcileMissingOutcome {
+                probed: 3,
+                settled: 3,
+                renewed: 0,
+                unapplied: 0,
+            }
+        );
+        // Only r2 needed a direct `actions/runs/{id}` fallback; r0 and r1 were
+        // settled purely from the single `?status=completed` listing page.
+        let urls = urls_log.lock().expect("urls").clone();
+        assert!(
+            !urls
+                .iter()
+                .any(|u| u.ends_with(&format!("/actions/runs/{}", r0.run_id))),
+            "r0 must not fall back to direct get_run: {urls:?}"
+        );
+        assert!(
+            !urls
+                .iter()
+                .any(|u| u.ends_with(&format!("/actions/runs/{}", r1.run_id))),
+            "r1 must not fall back to direct get_run: {urls:?}"
+        );
+        assert!(
+            urls.iter()
+                .any(|u| u.ends_with(&format!("/actions/runs/{}", r2.run_id))),
+            "r2 missing from listing must fall back to direct get_run: {urls:?}"
+        );
+    }
+
+    /// stow#1819: `reconcile_active_requests` drives `accepted -> resolving` and
+    /// `resolving -> failed` directly from `resolve-request.yml/runs` without
+    /// any `workflow_run` webhook.
+    #[tokio::test]
+    async fn active_requests_reconcile_from_resolve_runs_listing() {
+        let (db, owner) = seeded_for_reconcile().await;
+        let settings = SchedulerSettings::default();
+        let cell = owner.loaded().expect("loaded");
+        let req_id = stow_types::api::request_id("serde", "1.0.219", "[]", "1.99.1");
+        let admission = stow_types::api::RequestAdmission {
+            request_id: req_id.clone(),
+            crate_name: "serde".parse().expect("crate"),
+            version: "1.0.219".parse().expect("version"),
+            features_json: stow_types::identity::FeaturesJson::default(),
+            rustc_version: "1.99.1".parse().expect("rustc"),
+            max_closure: 500,
+        };
+        let admitted = admit_request(cell, &db, &settings, &admission, 1_000, 1_000)
+            .await
+            .expect("admit");
+        let queue::RequestAdmissionStep::Dispatch { attempt, .. } = admitted else {
+            panic!("expected fresh dispatch admission");
+        };
+        assert_eq!(attempt, 1);
+
+        let title = stow_types::records::resolve_run_title(1, &req_id);
+        let in_progress_body = serde_json::to_vec(&serde_json::json!({
+            "workflow_runs": [{
+                "id": 77_001,
+                "display_title": title,
+                "status": "in_progress",
+                "conclusion": null,
+                "run_attempt": 1,
+                "path": ".github/workflows/resolve-request.yml",
+                "event": "workflow_dispatch",
+                "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+                "html_url": "https://github.com/water-rs/stow/actions/runs/77001",
+                "head_repository": { "full_name": stow_types::trusted_builder::REPOSITORY },
+            }]
+        }))
+        .expect("in_progress body");
+        let iface_running = stow_types::ci::CiInterface::github(
+            "water-rs/stow",
+            "tok",
+            BatchListingTransport {
+                completed_pages: Vec::new(),
+                resolve_runs_body: in_progress_body,
+                fallback_runs: std::collections::HashMap::new(),
+                urls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+        );
+        let applied = reconcile_active_requests(cell, &db, &iface_running, &settings, 2_000)
+            .await
+            .expect("reconcile running");
+        assert_eq!(applied, 1);
+        let status = request_status(cell, &db, &req_id, 2_000)
+            .await
+            .expect("status")
+            .expect("exists");
+        assert_eq!(status.status, stow_types::api::CrateRequestPhase::Resolving);
+        assert_eq!(status.github_run_id.as_deref(), Some("77001"));
+
+        let failed_body = serde_json::to_vec(&serde_json::json!({
+            "workflow_runs": [{
+                "id": 77_001,
+                "display_title": title,
+                "status": "completed",
+                "conclusion": "failure",
+                "run_attempt": 1,
+                "path": ".github/workflows/resolve-request.yml",
+                "event": "workflow_dispatch",
+                "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+                "html_url": "https://github.com/water-rs/stow/actions/runs/77001",
+                "head_repository": { "full_name": stow_types::trusted_builder::REPOSITORY },
+            }]
+        }))
+        .expect("failed body");
+        let iface_failed = stow_types::ci::CiInterface::github(
+            "water-rs/stow",
+            "tok",
+            BatchListingTransport {
+                completed_pages: Vec::new(),
+                resolve_runs_body: failed_body,
+                fallback_runs: std::collections::HashMap::new(),
+                urls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+        );
+        let applied = reconcile_active_requests(cell, &db, &iface_failed, &settings, 3_000)
+            .await
+            .expect("reconcile failed");
+        assert_eq!(applied, 1);
+        let status = request_status(cell, &db, &req_id, 3_000)
+            .await
+            .expect("status")
+            .expect("exists");
+        assert_eq!(status.status, stow_types::api::CrateRequestPhase::Failed);
     }
 }

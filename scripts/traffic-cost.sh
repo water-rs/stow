@@ -47,12 +47,12 @@
 # edge's GHCR_BASE_URL and the stats SQL endpoint), the edge under
 # the native workerd test runtime, and `stow-build serve` under
 # STOW_LOCAL_CI_STUB (the edge's STOW_LOCAL_CI_URL — the dispatch POST
-# and the signed `workflow_run` callback are real, the cargo build
+# and the alarm's completed-run listing are real, the cargo build
 # behind them is not). Each pass's dispatches complete asynchronously
 # through that stub, so the script waits until the stub reports no build
-# run in progress — every callback answered — before the next step
+# run in progress before the next step
 # measures anything, and stops the services in reverse start order, so
-# no callback ever meets a registry that is already gone.
+# no completion ever meets a registry that is already gone.
 #
 # Tunables (env):
 #   STOW_TRAFFIC_PHASE          measurement phase to run (default "all";
@@ -69,7 +69,6 @@
 #   STOW_TRAFFIC_SEGMENTS       drive segments; the edge restarts between
 #                               them (default 4 — see the note above the
 #                               edge lifecycle)
-#   STOW_TRAFFIC_BUILD_CALLBACK_EPS  optional absolute build delivery rate
 #   STOW_TRAFFIC_RATE_SCALE     multiplier over the model's peak rates
 #                               (default 1.0)
 #   STOW_TRAFFIC_MAX_JOBS       override both probe and mock dispatch caps
@@ -127,10 +126,6 @@ SIZES="${STOW_TRAFFIC_SIZES:-100000 480000}"
 DURATION_SECS="${STOW_TRAFFIC_DURATION_SECS:-1800}"
 SEGMENTS="${STOW_TRAFFIC_SEGMENTS:-4}"
 RATE_SCALE="${STOW_TRAFFIC_RATE_SCALE:-1.0}"
-PEAK_RATE_ARGS=()
-if [ -n "${STOW_TRAFFIC_BUILD_CALLBACK_EPS:-}" ]; then
-    PEAK_RATE_ARGS+=(--build-callback-eps "$STOW_TRAFFIC_BUILD_CALLBACK_EPS")
-fi
 RUSTC_VERSION="${STOW_TRAFFIC_RUSTC:-1.85.0}"
 # A bundle the size of production's average fetch (stow#738: 1.4 MB
 # per bundle) — the CPU pass streams it through the byte path.
@@ -154,8 +149,6 @@ MOCK_CAP_ARGS=(--var "STOW_MAX_CONCURRENT_JOBS:$MOCK_MAX_JOBS")
 if [ -n "${STOW_TRAFFIC_MAX_MACOS_JOBS:-}" ]; then
     MOCK_CAP_ARGS+=(--var "STOW_MAX_CONCURRENT_MACOS_JOBS:$STOW_TRAFFIC_MAX_MACOS_JOBS")
 fi
-WEBHOOK_SECRET="$(manifest_var Skyzen.mock.toml STOW_GITHUB_WEBHOOK_SECRET)"
-APP_SLUG="$(manifest_var Skyzen.mock.toml GITHUB_APP_SLUG)"
 POW_SECRET="$(manifest_var Skyzen.mock.toml STOW_POW_CHALLENGE_SECRET)"
 
 export RUSTUP_TOOLCHAIN="${STOW_E2E_TOOLCHAIN:-stable}"
@@ -293,9 +286,8 @@ http_listening() {
     curl -s -o /dev/null --max-time 5 "$1"
 }
 
-# True when the local CI stub reports no build run in progress: the stub
-# marks a run completed only after the edge answered its `workflow_run`
-# callback, so nothing a previous step dispatched is still landing.
+# True when the local CI stub reports no build run in progress, so
+# nothing a previous step dispatched is still running.
 builds_drained() {
     curl -sf --max-time 5 "http://${LOCAL_CI_ADDR}/tasks" | jq -e '
         [.tasks[] | select(.path == ".github/workflows/build-crate.yml")
@@ -473,9 +465,6 @@ mkdir -p "$WORK_DIR/local-ci"
 (
     cd "$WORK_DIR/local-ci"
     exec env \
-        STOW_EDGE_URL="$EDGE_URL" \
-        STOW_GITHUB_WEBHOOK_SECRET="$WEBHOOK_SECRET" \
-        GITHUB_APP_SLUG="$APP_SLUG" \
         STOW_MOCK_PUBLIC_KEY_PATH="$WORK_DIR/keys/public.pem" \
         STOW_MOCK_PRIVATE_KEY_PATH="$WORK_DIR/keys/private.pem" \
         STOW_MOCK_REGISTRY_ROOT="$WORK_DIR/mock-registry" \
@@ -597,7 +586,6 @@ prepare_small_lanes() {
         --rustc "$RUSTC_VERSION"
         --bundle-digest "$BUNDLE_DIGEST"
         --scheduler
-        --webhook-secret "$WEBHOOK_SECRET"
         --pow-secret "$POW_SECRET"
     )
 }
@@ -646,7 +634,7 @@ run_peak() {
             --duration-secs "$seg_secs" \
             --inspector-url "$INSPECTOR_URL" \
             --cpu-out "$REPORT_DIR/peak-seg${seg}-cpu.json" \
-            --rate-scale "$RATE_SCALE" "${PEAK_RATE_ARGS[@]}" \
+            --rate-scale "$RATE_SCALE" \
             >"$REPORT_DIR/peak-seg${seg}.json" 2>"$LOG_DIR/peak-seg${seg}.log" \
             || { cat "$LOG_DIR/peak-seg${seg}.log" >&2; \
                  die "peak drive segment $seg breached — see $REPORT_DIR/peak-seg${seg}.json"; }

@@ -125,6 +125,13 @@ impl github_auth::MutationPolicy for IndexPublishRoute {
     const WORKFLOWS: &'static [&'static str] = &["index-publish.yml"];
 }
 
+/// `enterprise/occupancy`: the 30-minute enterprise runner occupancy poll
+/// (stow#1819).
+pub struct EnterpriseOccupancyRoute;
+impl github_auth::MutationPolicy for EnterpriseOccupancyRoute {
+    const WORKFLOWS: &'static [&'static str] = &["enterprise-occupancy.yml"];
+}
+
 /// `requests/{id}/outcome`: the resolve job's verdict.
 pub struct RequestOutcomeRoute;
 impl github_auth::MutationPolicy for RequestOutcomeRoute {
@@ -594,6 +601,27 @@ pub async fn record_published_index(
         rows = scan.rows,
         %caller,
         "recorded a publish run's slices"
+    );
+    Ok(Json(OkResponse { ok: true }))
+}
+
+/// POST /api/v1/admin/enterprise/occupancy
+///
+/// Report a polled snapshot of active non-`stow` GitHub-hosted jobs across
+/// the shared enterprise so the scheduler yields runner capacity during
+/// developer CI bursts (stow#1819).
+pub async fn record_enterprise_occupancy(
+    Mutator { caller, .. }: Mutator<EnterpriseOccupancyRoute>,
+    State(scheduler): State<CfDurableNamespace>,
+    Json(snapshot): Json<stow_types::api::EnterpriseOccupancySnapshot>,
+) -> Result<Json<OkResponse>, GetArtifactError> {
+    scheduler_client::send_enterprise_occupancy(&scheduler, &snapshot).await?;
+    tracing::info!(
+        total = snapshot.total,
+        macos = snapshot.macos,
+        has_queued = snapshot.has_queued,
+        %caller,
+        "recorded enterprise runner occupancy snapshot"
     );
     Ok(Json(OkResponse { ok: true }))
 }

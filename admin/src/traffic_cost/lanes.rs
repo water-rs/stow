@@ -18,9 +18,7 @@
 //! the submits, mutations and completions the lanes drive arm the
 //! dispatch alarm, which is exactly how production earns them.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use clap::Args;
@@ -30,17 +28,15 @@ use stow_types::admission::{DEFAULT_POW_MIN_BITS, difficulty, issue_challenge};
 use stow_types::api::{
     AdmissionRequest, DependencyGraphEntry, EnqueueRequest, EnqueueSource, EnqueueTicket,
     PublishedRunReport, PublishedSlice, PublishedSliceRow, QueueSelector,
-    ResolvedDependencyGraphEntry, SchedulerRearmReport, SchedulerRearmRequest,
+    ResolvedDependencyGraphEntry,
 };
 use stow_types::fixture::{
-    FixtureShape, InFlightRun, REQUEST_FIXTURE_ENQUEUED, REQUEST_FIXTURE_FAILED, fixture_task_id,
+    FixtureShape, REQUEST_FIXTURE_ENQUEUED, REQUEST_FIXTURE_FAILED, fixture_task_id,
 };
 use stow_types::identity::{CrateName, CrateVersion, FeaturesJson, TargetTriple, WireRustcVersion};
 use stow_types::launch_model::{EventKind, LaunchModel};
 use stow_types::node_profile::NodeProfile;
 use stow_types::pow::enqueue_pow_zero_bits;
-use stow_types::records::run_title;
-use stow_types::runs::run_url;
 
 use zenwave::Client;
 
@@ -60,11 +56,6 @@ pub struct LaneArgs {
     /// requires the push-capable credential CI carries.
     #[arg(long)]
     pub scheduler: bool,
-    /// Sign `workflow_run` callback deliveries under this secret — the
-    /// mock manifest's `STOW_GITHUB_WEBHOOK_SECRET`
-    /// (`mock-github-webhook-secret`).
-    #[arg(long)]
-    pub webhook_secret: Option<String>,
     /// Mock newreleases signing secret; enables fixed preheat CPU lanes.
     #[arg(long, requires = "preheat_cron")]
     pub newreleases_secret: Option<String>,
@@ -105,7 +96,7 @@ pub struct LaneArgs {
     #[arg(long, requires = "index_publish_token_file")]
     pub index_publish_rustc: Option<String>,
     /// Mock resolve-request.yml OIDC token for the complete human lifecycle lane.
-    #[arg(long, requires_all = ["webhook_secret", "stable_rustc"])]
+    #[arg(long, requires = "stable_rustc")]
     pub resolve_token_file: Option<PathBuf>,
     /// The stable rustc the edge's channel manifest names: the toolchain
     /// a human request resolves under, which the human lifecycle lane
@@ -148,21 +139,10 @@ pub enum Fire {
     /// `POST /api/v1/scheduler/tasks/submit` — one synthetic task over
     /// a rotating pool of real crates.
     TrustedSubmit { rustc: String },
-    /// HMAC-signed `POST /api/v1/github/workflow_run` reporting a
-    /// seeded in-flight task's `build-crate.yml` run `completed` — each
-    /// event the first delivery for an armed run.
-    WorkflowRun(CallbackLane),
     /// A nonempty signed-index membership report on its own workflow identity.
     IndexReport { token_file: PathBuf, rustc: String },
     /// A signed stable Rust release notification.
     PreheatRelease { secret: String, rustc: String },
-    /// One signed lifecycle delivery under the named workflow identity.
-    WorkflowDelivery {
-        secret: String,
-        action: &'static str,
-        workflow: &'static str,
-        title: &'static str,
-    },
     /// `POST /api/v1/admissions` — one miss entry whose resolved graph
     /// rides in the body, so the lane pays the real mint path without
     /// a crates.io hop.
@@ -176,119 +156,15 @@ pub enum Fire {
     },
 }
 
-/// The callback lane's supply of first deliveries.
-///
-/// Production's per-event cost is a run's *first* `completed`
-/// delivery: the completion write, the alarm arm, then one alarm pass
-/// that resolves the batch and deletes its row. A second delivery for
-/// the same batch is a cheaper duplicate, and one after the resolution a
-/// cheaper 404, so a lane that cycled the fixture's
-/// [`FixtureShape::IN_FLIGHT_ROWS`] bound batches would price the cheap
-/// paths once it went round. The lane instead delivers only armed
-/// batches — bound, with no completion recorded — and refills from the
-/// probe's `POST /api/v1/admin/scheduler/budget/rearm`, which re-arms
-/// the batches its earlier deliveries resolved. The refill is harness
-/// work: it runs before an event is timed or profiled, never inside one.
-#[derive(Debug)]
-pub struct CallbackLane {
-    secret: String,
-    queue_rows: u32,
-    /// Armed, undelivered in-flight indexes `k`, in delivery order.
-    armed: Mutex<VecDeque<u32>>,
-}
-
-impl CallbackLane {
-    /// A lane over the `queue_rows` fixture, nothing armed yet.
-    ///
-    /// # Errors
-    /// `queue_rows` does not fit the fixture's `u32` row space.
-    pub(super) fn new(secret: String, queue_rows: u64) -> Result<Self, String> {
-        Ok(Self {
-            secret,
-            queue_rows: u32::try_from(queue_rows).map_err(|_| {
-                format!("--queue-rows {queue_rows} exceeds the fixture's row space")
-            })?,
-            armed: Mutex::new(VecDeque::new()),
-        })
-    }
-
-    /// Deliver exactly `armed` next — the edge's whole armed set, which
-    /// already holds every run this lane has queued and not delivered.
-    fn replace(&self, armed: impl IntoIterator<Item = u32>) {
-        *self.armed.lock().expect("armed runs") = armed.into_iter().collect();
-    }
-
-    /// Armed runs not yet delivered.
-    fn len(&self) -> usize {
-        self.armed.lock().expect("armed runs").len()
-    }
-
-    /// The next armed run to deliver.
-    ///
-    /// # Errors
-    /// Nothing is armed — the caller fired without [`Fire::ready`].
-    fn take(&self) -> Result<InFlightRun, String> {
-        let k = self
-            .armed
-            .lock()
-            .expect("armed runs")
-            .pop_front()
-            .ok_or_else(|| "the callback lane fired with no armed run".to_owned())?;
-        Ok(shape(u64::from(self.queue_rows)).in_flight_run(k))
-    }
-
-    /// Re-arm until at least `needed` runs are armed. A delivered
-    /// run is re-armable once the alarm pass its delivery armed has
-    /// resolved it, which is the delivery's own aftermath and takes no
-    /// longer than a request; the wait is bounded by
-    /// [`REQUEST_TIMEOUT`], past which the lane fails rather than
-    /// deliver a duplicate.
-    async fn ready(&self, edge: &Edge, needed: usize) -> Result<(), String> {
-        if needed > FixtureShape::IN_FLIGHT_ROWS as usize {
-            return Err(format!(
-                "the callback lane needs {needed} armed runs at once, but the fixture holds \
-                 {} in flight",
-                FixtureShape::IN_FLIGHT_ROWS
-            ));
-        }
-        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
-        while self.len() < needed {
-            let report: SchedulerRearmReport = edge
-                .post_json(
-                    "/api/v1/admin/scheduler/budget/rearm",
-                    &SchedulerRearmRequest {
-                        queue_rows: self.queue_rows,
-                    },
-                )
-                .await
-                .map_err(|error| format!("re-arm the fixture's in-flight runs: {error}"))?;
-            self.replace(report.armed);
-            if self.len() >= needed {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "{} of the {needed} runs the callback lane needs are armed after \
-                     {REQUEST_TIMEOUT:?} — the rest were never resolved after their delivery",
-                    self.len()
-                ));
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        Ok(())
-    }
-}
-
 impl Fire {
     /// Make the next `needed` events fireable, outside any timed or
-    /// profiled window — the callback lane's re-arm; every other lane
-    /// needs nothing.
+    /// profiled window — the human lifecycle lane's identity preparation;
+    /// every other lane needs nothing.
     ///
     /// # Errors
-    /// The re-arm failed or could not arm `needed` runs in time.
+    /// Preparation failed or exceeded its request deadline.
     pub async fn ready(&self, edge: &Edge, needed: usize) -> Result<(), String> {
         match self {
-            Self::WorkflowRun(lane) => lane.ready(edge, needed).await,
             Self::HumanLifecycle(lane) => {
                 tokio::time::timeout(REQUEST_TIMEOUT, lane.ready(edge, needed))
                     .await
@@ -360,70 +236,6 @@ const SUBMIT_POOL: &[(&str, &str)] = &[
     ("log", "0.4.21"),
 ];
 
-/// `POST /api/v1/github/workflow_run`'s `sha256=<hex>` HMAC-SHA256 over
-/// the raw body.
-pub(super) fn sign_body(secret: &str, body: &[u8]) -> String {
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes())
-        .expect("HMAC accepts any key length");
-    mac.update(body);
-    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
-}
-
-/// The signed `completed` delivery GitHub sends when `task`'s
-/// `build-crate.yml` run finishes — the pinned fields `authorized_run`
-/// checks (the trusted repo, the build workflow's path, `main`,
-/// `workflow_dispatch`) and the `<rustc>-<task_id>` title the
-/// webhook decodes into the completion route's task. The `id` is the
-/// run the fixture bound the task to: the scheduler records the
-/// completion only for that run, and the alarm then reads that run's
-/// jobs page from the local CI (`traffic-cost fixture-runs`) and each
-/// task's records artifact under `records-<rustc>-<task_id>-<id>-1`, both
-/// of which `traffic-cost.sh` publishes before the lanes start.
-fn workflow_run_body(task: &InFlightRun) -> String {
-    workflow_delivery_body(
-        "completed",
-        stow_types::trusted_builder::WORKFLOW_FILE,
-        task.run_id,
-        &run_title(task.rustc_version, &task.task_id),
-    )
-}
-
-pub(super) fn workflow_delivery_body(
-    action: &str,
-    workflow: &str,
-    run_id: u64,
-    title: &str,
-) -> String {
-    serde_json::json!({
-        "action": action,
-        "repository": {"full_name": stow_types::trusted_builder::REPOSITORY},
-        "workflow_run": {
-            "display_title": title,
-            "event": "workflow_dispatch",
-            "head_branch": stow_types::trusted_builder::RELEASE_TAG,
-            "path": format!(
-                ".github/workflows/{}",
-                workflow
-            ),
-            "conclusion": (action == "completed").then_some("success"),
-            "id": run_id,
-            "run_attempt": 1,
-            "html_url": run_url(&run_id.to_string()),
-            "head_repository": {
-                "full_name": stow_types::trusted_builder::REPOSITORY
-            },
-            // The fixture's runs are external — seeded on the local CI
-            // without a dispatch through it — so their actor is the
-            // operator login the mock stamps, not the App's bot
-            // (stow#940).
-            "triggering_actor": {
-                "login": stow_types::local_ci::SEEDED_RUN_OPERATOR_LOGIN
-            },
-        },
-    })
-    .to_string()
-}
-
 /// A full, nonempty wasm slice isolated from the Linux fixture and byte-path slice.
 fn index_report(rustc: &str, counter: u64) -> Result<PublishedRunReport, String> {
     use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
@@ -465,19 +277,6 @@ fn index_report(rustc: &str, counter: u64) -> Result<PublishedRunReport, String>
             retired: Vec::new(),
         }],
     })
-}
-
-fn signed_workflow_plan(base: &str, secret: &str, body: String) -> Plan {
-    let signature = sign_body(secret, body.as_bytes());
-    Plan::PostBytes {
-        url: format!("{base}/api/v1/github/workflow-run"),
-        headers: vec![
-            ("X-GitHub-Event".to_owned(), "workflow_run".to_owned()),
-            ("X-Hub-Signature-256".to_owned(), signature),
-            ("Content-Type".to_owned(), "application/json".to_owned()),
-        ],
-        body: body.into_bytes(),
-    }
 }
 
 /// A lane event resolved into an HTTP request — `fire_once` turns the
@@ -739,26 +538,10 @@ async fn plan(fire: &Fire, edge: &Edge, counter: u64) -> Result<Plan, String> {
             ])
             .map_err(|error| error.to_string())?,
         }),
-        Fire::WorkflowRun(lane) => {
-            // An armed run, so the delivery is production's first
-            // delivery: the record write and the alarm arm.
-            let body = workflow_run_body(&lane.take()?);
-            Ok(signed_workflow_plan(base, &lane.secret, body))
-        }
         Fire::IndexReport { token_file, rustc } => {
             index_report_plan(base, token_file, rustc, counter).await
         }
         Fire::PreheatRelease { secret, rustc } => preheat_release_plan(base, secret, rustc),
-        Fire::WorkflowDelivery {
-            secret,
-            action,
-            workflow,
-            title,
-        } => Ok(signed_workflow_plan(
-            base,
-            secret,
-            workflow_delivery_body(action, workflow, counter + 1, title),
-        )),
         Fire::Admission { target, rustc } => Ok(Plan::PostJson {
             url: format!("{base}/api/v1/admissions"),
             bearer: None,
@@ -917,19 +700,9 @@ fn ok_or_404(status: u16) -> bool {
 }
 
 /// Build this run's lane set — the public lanes always, the trusted
-/// scheduler lanes behind `--scheduler`, the signed callback lane
-/// behind `--webhook-secret` — each at `scale` × the model's peak rate,
-/// narrowed to `--lanes` when given. An absolute build callback rate
-/// overrides only the two build workflow delivery lanes.
-pub fn build_lanes(
-    args: &LaneArgs,
-    model: &LaunchModel,
-    scale: f64,
-    build_callback_eps: Option<f64>,
-) -> Result<Vec<Lane>, String> {
-    if build_callback_eps.is_some_and(|rate| !rate.is_finite() || rate <= 0.0) {
-        return Err("build callback rate must be finite and positive".to_owned());
-    }
+/// scheduler lanes behind `--scheduler` — each at `scale` × the model's
+/// peak rate, narrowed to `--lanes` when given.
+pub fn build_lanes(args: &LaneArgs, model: &LaunchModel, scale: f64) -> Result<Vec<Lane>, String> {
     let eps = |kind: EventKind| model.peak_events_per_second(kind) * scale;
 
     let mut lanes = vec![
@@ -994,12 +767,6 @@ pub fn build_lanes(
         ]);
     }
     lanes.extend(preheat_lanes(args, model, scale)?);
-    lanes.extend(build_workflow_lanes(
-        args,
-        model,
-        scale,
-        build_callback_eps,
-    )?);
     if !args.lanes.is_empty() {
         lanes.retain(|lane| args.lanes.iter().any(|name| name == lane.name));
         if lanes.is_empty() {
@@ -1035,47 +802,6 @@ fn preheat_lanes(args: &LaneArgs, model: &LaunchModel, scale: f64) -> Result<Vec
         fire: Fire::PublicGet(vec![format!("/cdn-cgi/local/scheduled?{query}")]),
         expected: ok2xx,
     });
-    let webhook = args
-        .webhook_secret
-        .as_ref()
-        .ok_or("preheat CPU needs --webhook-secret")?;
-    for (name, action) in [
-        ("preheat-requested", "requested"),
-        ("preheat-in-progress", "in_progress"),
-        ("preheat-completed", "completed"),
-    ] {
-        lanes.push(Lane {
-            name,
-            eps: (model.monthly_stable_releases() + model.monthly_resubmits())
-                / (f64::from(model.scale.days_per_month) * 86_400.0)
-                * scale,
-            fire: Fire::WorkflowDelivery {
-                secret: webhook.clone(),
-                action,
-                workflow: stow_types::trusted_builder::PREHEAT_WORKFLOW_FILE,
-                title: "Preheat",
-            },
-            expected: ok2xx,
-        });
-    }
-    for (name, action) in [
-        ("preheat-cron-requested", "requested"),
-        ("preheat-cron-in-progress", "in_progress"),
-        ("preheat-cron-completed", "completed"),
-    ] {
-        lanes.push(Lane {
-            name,
-            eps: model.monthly_resubmits() / (f64::from(model.scale.days_per_month) * 86_400.0)
-                * scale,
-            fire: Fire::WorkflowDelivery {
-                secret: webhook.clone(),
-                action,
-                workflow: "preheat-cron.yml",
-                title: "Preheat cron",
-            },
-            expected: ok2xx,
-        });
-    }
     Ok(lanes)
 }
 
@@ -1087,9 +813,6 @@ fn human_lanes(args: &LaneArgs, model: &LaunchModel, scale: f64) -> Result<Vec<L
         name: "human-lifecycle",
         eps: model.peak_events_per_second(EventKind::HumanRequest) * scale,
         fire: Fire::HumanLifecycle(super::human::HumanLane::new(
-            args.webhook_secret
-                .clone()
-                .ok_or("human lifecycle needs --webhook-secret")?,
             token_file.clone(),
             args.stable_rustc
                 .as_deref()
@@ -1097,37 +820,6 @@ fn human_lanes(args: &LaneArgs, model: &LaunchModel, scale: f64) -> Result<Vec<L
         )?),
         expected: ok2xx,
     }])
-}
-
-fn build_workflow_lanes(
-    args: &LaneArgs,
-    model: &LaunchModel,
-    scale: f64,
-    build_callback_eps: Option<f64>,
-) -> Result<Vec<Lane>, String> {
-    let rate = build_callback_eps
-        .unwrap_or_else(|| model.peak_events_per_second(EventKind::BuildCallback) * scale);
-    let mut lanes = Vec::new();
-    if let Some(secret) = &args.webhook_secret {
-        lanes.push(Lane {
-            name: "build-requested",
-            eps: rate,
-            fire: Fire::WorkflowDelivery {
-                secret: secret.clone(),
-                action: "requested",
-                workflow: stow_types::trusted_builder::WORKFLOW_FILE,
-                title: "Build crate",
-            },
-            expected: ok2xx,
-        });
-        lanes.push(Lane {
-            name: "workflow-callback",
-            eps: rate,
-            fire: Fire::WorkflowRun(CallbackLane::new(secret.clone(), args.queue_rows)?),
-            expected: ok2xx,
-        });
-    }
-    Ok(lanes)
 }
 
 fn index_lanes(args: &LaneArgs, model: &LaunchModel, scale: f64) -> Result<Vec<Lane>, String> {
@@ -1152,25 +844,6 @@ fn index_lanes(args: &LaneArgs, model: &LaunchModel, scale: f64) -> Result<Vec<L
             },
             expected: ok2xx,
         });
-    }
-    if let Some(secret) = &args.webhook_secret {
-        for (name, action) in [
-            ("index-requested", "requested"),
-            ("index-in-progress", "in_progress"),
-            ("index-completed", "completed"),
-        ] {
-            lanes.push(Lane {
-                name,
-                eps: eps(EventKind::IndexPublish),
-                fire: Fire::WorkflowDelivery {
-                    secret: secret.clone(),
-                    action,
-                    workflow: stow_types::trusted_builder::INDEX_WORKFLOW_FILE,
-                    title: "Publish index",
-                },
-                expected: ok2xx,
-            });
-        }
     }
     Ok(lanes)
 }
@@ -1219,15 +892,12 @@ mod tests {
     use stow_types::do_budgets::WORKER_CPU_BUDGETS;
     use stow_types::launch_model::LaunchModel;
 
-    use stow_types::fixture::FixtureShape;
-
-    use super::{CallbackLane, LaneArgs, build_lanes, workflow_run_body};
+    use super::{LaneArgs, build_lanes};
 
     fn lane_args() -> LaneArgs {
         LaneArgs {
             model: "launch-model.toml".into(),
             scheduler: true,
-            webhook_secret: Some("secret".to_owned()),
             newreleases_secret: Some("newreleases-secret".to_owned()),
             preheat_cron: Some("17 0 * * *".to_owned()),
             queue_rows: 100_000,
@@ -1278,32 +948,10 @@ mod tests {
             let mut args = lane_args();
             args.index_publish_rustc = Some(rustc.to_owned());
             assert!(
-                build_lanes(&args, &model, 1.0, None)
+                build_lanes(&args, &model, 1.0)
                     .err()
                     .expect("overlap")
                     .contains("overlaps")
-            );
-        }
-    }
-
-    #[test]
-    fn index_lifecycle_deliveries_use_index_workflow_identity() {
-        for action in ["requested", "in_progress", "completed"] {
-            let body =
-                super::workflow_delivery_body(action, "index-publish.yml", 42, "Publish index");
-            let body: serde_json::Value = serde_json::from_str(&body).expect("delivery");
-            assert_eq!(body["action"], action);
-            assert_eq!(
-                body["workflow_run"]["path"],
-                ".github/workflows/index-publish.yml"
-            );
-            assert_eq!(
-                body["workflow_run"]["head_branch"],
-                stow_types::trusted_builder::RELEASE_TAG
-            );
-            assert_eq!(
-                body["workflow_run"]["conclusion"].as_str(),
-                (action == "completed").then_some("success")
             );
         }
     }
@@ -1372,67 +1020,13 @@ mod tests {
         assert_eq!(server.join().await.len(), 1);
     }
 
-    #[test]
-    fn build_callback_override_preserves_every_other_lane_and_global_scaling() {
-        let model =
-            LaunchModel::from_toml(include_str!("../../../launch-model.toml")).expect("model");
-        let args = lane_args();
-        let scale = 32.0;
-        let baseline = build_lanes(&args, &model, scale, None).expect("baseline");
-        let overridden = build_lanes(&args, &model, scale, Some(6.1)).expect("override");
-        assert_eq!(baseline.len(), overridden.len());
-        let mut changed = 0;
-        for (before, after) in baseline.iter().zip(&overridden) {
-            assert_eq!(before.name, after.name);
-            if matches!(after.name, "build-requested" | "workflow-callback") {
-                assert_eq!(after.eps, 6.1);
-                assert_eq!(
-                    before.eps,
-                    model
-                        .peak_events_per_second(stow_types::launch_model::EventKind::BuildCallback)
-                        * scale
-                );
-                changed += 1;
-            } else {
-                assert_eq!(before.eps, after.eps, "{}", after.name);
-            }
-        }
-        assert_eq!(changed, 2);
-        let stats = overridden
-            .iter()
-            .find(|lane| lane.name == "stats")
-            .expect("stats");
-        let unscaled = build_lanes(&args, &model, 1.0, None).expect("unscaled");
-        assert_eq!(
-            stats.eps,
-            unscaled
-                .iter()
-                .find(|lane| lane.name == "stats")
-                .expect("stats")
-                .eps
-                * scale
-        );
-    }
-
-    #[test]
-    fn build_callback_override_rejects_nonpositive_and_nonfinite_rates() {
-        let model =
-            LaunchModel::from_toml(include_str!("../../../launch-model.toml")).expect("model");
-        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let error = build_lanes(&lane_args(), &model, 1.0, Some(rate))
-                .err()
-                .expect("invalid callback rate");
-            assert!(error.contains("finite and positive"), "{error}");
-        }
-    }
-
     #[tokio::test]
-    async fn preheat_lanes_sign_real_entrypoints_and_keep_workflow_identities() {
+    async fn preheat_lanes_sign_real_entrypoints() {
         use hmac::{KeyInit as _, Mac as _};
         let model =
             LaunchModel::from_toml(include_str!("../../../launch-model.toml")).expect("model");
         let args = lane_args();
-        let lanes = build_lanes(&args, &model, 1.0, None).expect("lanes");
+        let lanes = build_lanes(&args, &model, 1.0).expect("lanes");
         let edge = crate::Edge::for_test("http://127.0.0.1:8080".to_owned());
         let release = lanes
             .iter()
@@ -1479,76 +1073,6 @@ mod tests {
             url,
             format!("http://127.0.0.1:8080/cdn-cgi/local/scheduled?{query}")
         );
-        for (name, workflow, cadence) in [
-            (
-                "preheat-requested",
-                "preheat-admin.yml",
-                model.monthly_stable_releases() + model.monthly_resubmits(),
-            ),
-            (
-                "preheat-cron-requested",
-                "preheat-cron.yml",
-                model.monthly_resubmits(),
-            ),
-        ] {
-            let lane = lanes
-                .iter()
-                .find(|lane| lane.name == name)
-                .expect("workflow lane");
-            assert_eq!(
-                lane.eps,
-                cadence / (f64::from(model.scale.days_per_month) * 86_400.0)
-            );
-            let super::Plan::PostBytes { headers, body, .. } = super::plan(&lane.fire, &edge, 0)
-                .await
-                .expect("workflow request")
-            else {
-                panic!("signed workflow")
-            };
-            assert!(headers.contains(&(
-                "X-Hub-Signature-256".to_owned(),
-                super::sign_body("secret", &body)
-            )));
-            let payload: serde_json::Value = serde_json::from_slice(&body).expect("workflow");
-            assert_eq!(
-                payload["workflow_run"]["path"],
-                format!(".github/workflows/{workflow}")
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn requested_build_lane_signs_the_build_workflow_delivery() {
-        let model =
-            LaunchModel::from_toml(include_str!("../../../launch-model.toml")).expect("model");
-        let mut args = lane_args();
-        args.lanes = vec!["build-requested".to_owned()];
-        let lanes = build_lanes(&args, &model, 1.0, None).expect("requested lane");
-        assert_eq!(lanes.len(), 1);
-        assert_eq!(
-            lanes[0].eps,
-            model.peak_events_per_second(stow_types::launch_model::EventKind::BuildCallback)
-        );
-        let edge = crate::Edge::for_test("http://127.0.0.1:8080".to_owned());
-        let request = super::plan(&lanes[0].fire, &edge, 41)
-            .await
-            .expect("request");
-        let super::Plan::PostBytes { url, headers, body } = request else {
-            panic!("expected signed webhook request");
-        };
-        assert_eq!(url, "http://127.0.0.1:8080/api/v1/github/workflow-run");
-        assert!(headers.contains(&(
-            "X-Hub-Signature-256".to_owned(),
-            super::sign_body("secret", &body),
-        )));
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("delivery");
-        assert_eq!(body["action"], "requested");
-        assert_eq!(body["workflow_run"]["id"], 42);
-        assert_eq!(
-            body["workflow_run"]["path"],
-            ".github/workflows/build-crate.yml"
-        );
-        assert_eq!(body["workflow_run"]["conclusion"], serde_json::Value::Null);
     }
 
     #[tokio::test]
@@ -1586,10 +1110,10 @@ mod tests {
             LaunchModel::from_toml(include_str!("../../../launch-model.toml")).expect("model");
         let mut args = lane_args();
         args.lanes = vec!["bundle-fetch".to_owned()];
-        let lanes = build_lanes(&args, &model, 1.0, None).expect("miss lane");
+        let lanes = build_lanes(&args, &model, 1.0).expect("miss lane");
         assert!((lanes[0].expected)(404));
         args.bundle_digest = Some(format!("sha256:{}", "a".repeat(64)));
-        let lanes = build_lanes(&args, &model, 1.0, None).expect("stored bundle lane");
+        let lanes = build_lanes(&args, &model, 1.0).expect("stored bundle lane");
         assert!((lanes[0].expected)(200));
         assert!(!(lanes[0].expected)(404));
     }
@@ -1602,7 +1126,7 @@ mod tests {
         let model =
             LaunchModel::from_toml(include_str!("../../../launch-model.toml")).expect("model");
         let args = lane_args();
-        let mut lanes: Vec<&str> = build_lanes(&args, &model, 1.0, None)
+        let mut lanes: Vec<&str> = build_lanes(&args, &model, 1.0)
             .expect("lanes")
             .iter()
             .map(|lane| lane.name)
@@ -1614,45 +1138,5 @@ mod tests {
         lanes.sort_unstable();
         budgets.sort_unstable();
         assert_eq!(lanes, budgets);
-    }
-
-    /// The lane delivers exactly the runs armed, in arming order,
-    /// each once: a `build-crate.yml` `completed` whose title decodes
-    /// to that task and whose run id is the one it is bound to. With
-    /// nothing armed it refuses to fire instead of repeating a run.
-    #[test]
-    fn the_callback_lane_completes_each_armed_run_once_under_its_id() {
-        let rows = 100_000;
-        let lane = CallbackLane::new("secret".to_owned(), rows).unwrap();
-        lane.replace((0..FixtureShape::IN_FLIGHT_ROWS).rev());
-        let mut seen = std::collections::BTreeSet::new();
-        for k in (0..FixtureShape::IN_FLIGHT_ROWS).rev() {
-            let task = lane.take().unwrap();
-            assert_eq!(
-                task,
-                FixtureShape {
-                    queue_rows: u32::try_from(rows).unwrap()
-                }
-                .in_flight_run(k)
-            );
-            let body: serde_json::Value = serde_json::from_str(&workflow_run_body(&task)).unwrap();
-            let run = &body["workflow_run"];
-            let title = run["display_title"].as_str().unwrap();
-            assert_eq!(
-                stow_types::records::parse_run_title(title),
-                Some((task.rustc_version, task.task_id.as_str()))
-            );
-            assert_eq!(
-                run["path"],
-                format!(
-                    ".github/workflows/{}",
-                    stow_types::trusted_builder::WORKFLOW_FILE
-                )
-            );
-            assert_eq!(run["id"], task.run_id);
-            assert_eq!(body["action"], "completed");
-            assert!(seen.insert(task.task_id));
-        }
-        assert!(lane.take().is_err());
     }
 }

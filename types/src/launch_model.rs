@@ -102,13 +102,13 @@ pub struct LaunchRates {
     /// operator's decision, not a measurement: once a minute
     /// (stow#940).
     pub health_probes_per_day: f64,
-    /// External-repo GitHub-hosted `workflow_job` lifecycles per day.
+    /// Periodic enterprise occupancy polls per day (stow#1819).
     ///
-    /// Flat org cadence, not install-scaled: each job delivers `queued`,
-    /// `in_progress` and `completed` to `POST /api/v1/github/workflow-run`
-    /// and forwards each to `POST /enterprise/job-update` (stow#1697,
-    /// stow#1750).
-    pub enterprise_jobs_per_day: f64,
+    /// Flat cadence, not install-scaled: `enterprise-occupancy.yml` polls
+    /// active non-`stow` GitHub-hosted jobs every 30 minutes (48/day) and
+    /// posts one snapshot to `POST /api/v1/admin/enterprise/occupancy` →
+    /// `POST /enterprise/occupancy`.
+    pub enterprise_occupancy_polls_per_day: f64,
     /// Expected scheduler Durable Object wakes per day from isolate
     /// evictions and deploys (stow#936): flat cadence, not install-scaled.
     /// Each wake replays the snapshot and log tail inside the incoming
@@ -176,24 +176,19 @@ pub enum EventKind {
     /// `human_request × tasks_per_human_request`.
     HumanTask,
     /// Dispatched builds — `miss_node × builds_per_miss + HumanTask`.
+    /// Each build's completion settles in batch inside the scheduler
+    /// alarm (`EventKind::AlarmPass`, stow#1819) with zero Worker requests.
     Build,
-    /// Build runs reporting through the `workflow_run` webhook — one
-    /// per [`EventKind::Build`]: one task is one `build-crate.yml` run.
-    /// Each is priced as the run's whole delivery set
-    /// ([`crate::forwards::OWN_BUILD_RUN`]).
-    BuildCallback,
     /// [`LaunchRates::health_probes_per_day`]
     HealthProbe,
-    /// [`LaunchRates::enterprise_jobs_per_day`] — external-repo hosted
-    /// `workflow_job` lifecycles forwarding to `POST /enterprise/job-update`.
-    EnterpriseJob,
-    /// Scheduler alarm passes — the wakes only a timer can cause, since
-    /// a completion, a slice report and a request outcome dispatch
-    /// inside their own request (stow#940): one age-gated wake per
-    /// enqueue redemption (an upper bound; wakes that coalesce only
-    /// lower it), plus the status reconcile the completion's pass leaves
-    /// to the alarm, at most one per
-    /// [`crate::api::STATUS_RECONCILE_MS`] while builds are live.
+    /// [`LaunchRates::enterprise_occupancy_polls_per_day`] — 30-minute
+    /// enterprise occupancy snapshots posted to `POST /enterprise/occupancy`.
+    EnterpriseOccupancyPoll,
+    /// Scheduler alarm passes — one age-gated wake per enqueue redemption
+    /// (upper bound) plus the batch-settlement alarm ticks while builds or
+    /// human requests are live, bounded by
+    /// [`crate::api::DEFAULT_BATCH_SETTLE_INTERVAL_MS`] (at most 2,880/day
+    /// = 86,400/month under continuous saturation; 0 when idle; stow#1819).
     AlarmPass,
     /// [`LaunchRates::scheduler_wakes_per_day`] — scheduler Durable Object
     /// cold wakes (snapshot + log replay) after isolate eviction or deploy
@@ -215,21 +210,22 @@ impl EventKind {
         Self::IndexPublish,
         Self::HumanTask,
         Self::Build,
-        Self::BuildCallback,
         Self::HealthProbe,
-        Self::EnterpriseJob,
+        Self::EnterpriseOccupancyPoll,
         Self::AlarmPass,
         Self::SchedulerWake,
     ];
 }
 
-/// Alarm wakes a day the status reconcile can cause while the graph
-/// holds work every minute of it — the launch fleet's steady state.
+/// Maximum daily batch-settlement alarm wakes under continuous build saturation.
+///
+/// 2,880/day = 86,400/month at the default 30 s cadence (stow#1819).
 #[expect(
     clippy::cast_precision_loss,
-    reason = "a day's reconcile count is a small exact integer"
+    reason = "a day's batch-settle wake count is a small exact integer"
 )]
-pub const RECONCILE_WAKES_PER_DAY: f64 = (MS_PER_DAY / crate::api::STATUS_RECONCILE_MS) as f64;
+pub const BATCH_SETTLE_WAKES_PER_DAY: f64 =
+    (MS_PER_DAY / crate::api::DEFAULT_BATCH_SETTLE_INTERVAL_MS) as f64;
 
 /// Milliseconds in a day.
 const MS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
@@ -276,7 +272,7 @@ impl LaunchModel {
             EventKind::AdminOperation => self.rates.admin_operations_per_day,
             EventKind::IndexPublish => self.rates.index_publishes_per_day,
             EventKind::HealthProbe => self.rates.health_probes_per_day,
-            EventKind::EnterpriseJob => self.rates.enterprise_jobs_per_day,
+            EventKind::EnterpriseOccupancyPoll => self.rates.enterprise_occupancy_polls_per_day,
             EventKind::HumanTask => {
                 self.daily_events(EventKind::HumanRequest) * self.ratios.tasks_per_human_request
             }
@@ -284,15 +280,13 @@ impl LaunchModel {
                 self.ratios.builds_per_miss,
                 self.daily_events(EventKind::HumanTask),
             ),
-            EventKind::BuildCallback => self.daily_events(EventKind::Build),
             EventKind::AlarmPass => {
                 // An enqueued miss waits out the dispatch age gate, so
-                // its submit arms a wake for when the gate passes. An
-                // admission calls no scheduler route; a human outcome,
-                // a slice report and a completion claim inside their
-                // own request. The reconcile is the timer work the
-                // completion's bounded pass leaves to the alarm.
-                self.daily_events(EventKind::EnqueueRedemption) + RECONCILE_WAKES_PER_DAY
+                // its submit arms a wake for when the gate passes; active
+                // builds settle in batch on the alarm's 30 s cadence
+                // (at most BATCH_SETTLE_WAKES_PER_DAY under continuous
+                // saturation, 0 when idle; stow#1819).
+                self.daily_events(EventKind::EnqueueRedemption) + BATCH_SETTLE_WAKES_PER_DAY
             }
             EventKind::SchedulerWake => self.rates.scheduler_wakes_per_day,
         }
@@ -369,7 +363,7 @@ mod tests {
                 admin_operations_per_day: 0.0,
                 index_publishes_per_day: 0.0,
                 health_probes_per_day: 0.0,
-                enterprise_jobs_per_day: 0.0,
+                enterprise_occupancy_polls_per_day: 0.0,
                 scheduler_wakes_per_day: 0.0,
             },
             ratios: LaunchRatios {
@@ -393,18 +387,16 @@ mod tests {
         assert!((model(14, 365, 30).monthly_resubmits() - 30.0).abs() < 1e-12);
     }
 
-    /// Alarm passes are the timer's work alone (stow#940): one age-gated
-    /// wake per enqueue redemption plus the reconcile cadence. An
-    /// admission, a human request, a build's completion and an index
-    /// publish dispatch inside their own request, so they add none.
+    /// Alarm passes are the timer's work alone (stow#1819): one age-gated
+    /// wake per enqueue redemption plus the batch-settlement cadence.
     #[test]
-    fn alarm_passes_are_enqueue_wakes_plus_the_reconcile_cadence() {
+    fn alarm_passes_are_enqueue_wakes_plus_the_batch_settle_cadence() {
         let mut model = model(14, 365, 30);
         assert!(
-            (model.daily_events(EventKind::AlarmPass) - super::RECONCILE_WAKES_PER_DAY).abs()
+            (model.daily_events(EventKind::AlarmPass) - super::BATCH_SETTLE_WAKES_PER_DAY).abs()
                 < 1e-12
         );
-        assert!((super::RECONCILE_WAKES_PER_DAY - 144.0).abs() < 1e-12);
+        assert!((super::BATCH_SETTLE_WAKES_PER_DAY - 2_880.0).abs() < 1e-12);
         model.rates.enqueue_redemption = 0.5;
         let idle = model.daily_events(EventKind::AlarmPass);
         model.rates.admission = 3.0;
@@ -413,13 +405,12 @@ mod tests {
         model.ratios.builds_per_miss = 1.0;
         model.rates.index_publishes_per_day = 9.0;
         assert!((model.daily_events(EventKind::AlarmPass) - idle).abs() < 1e-9);
-        assert!((idle - (5_000.0 + 144.0)).abs() < 1e-9, "{idle}");
+        assert!((idle - (5_000.0 + 2_880.0)).abs() < 1e-9, "{idle}");
     }
 
-    /// One build is one `build-crate.yml` run, so a run's delivery set
-    /// is counted once per build.
+    /// Dispatched builds sum miss builds and human-request tasks.
     #[test]
-    fn every_build_reports_as_one_run() {
+    fn builds_sum_miss_and_human_work() {
         let mut model = model(14, 365, 30);
         model.rates.miss_node = 0.2;
         model.ratios.builds_per_miss = 0.5;
@@ -428,7 +419,6 @@ mod tests {
         // 2,000 misses × 0.5 + 100 requests × 5 tasks.
         let builds = model.daily_events(EventKind::Build);
         assert!((builds - 1_500.0).abs() < 1e-9, "{builds}");
-        assert!((model.daily_events(EventKind::BuildCallback) - builds).abs() < 1e-12);
     }
 
     /// The health probe is a flat cadence: 1,440 a day is 43,200 in a
@@ -442,14 +432,14 @@ mod tests {
         assert!((model.monthly_events(EventKind::HealthProbe) - 43_200.0).abs() < 1e-9);
     }
 
-    /// Enterprise jobs are a flat org cadence, independent of install count.
+    /// Enterprise occupancy polls are a flat cadence, independent of install count.
     #[test]
-    fn enterprise_jobs_are_a_flat_cadence() {
+    fn enterprise_occupancy_polls_are_a_flat_cadence() {
         let mut model = model(14, 365, 30);
-        model.rates.enterprise_jobs_per_day = 500.0;
-        assert!((model.monthly_events(EventKind::EnterpriseJob) - 15_000.0).abs() < 1e-9);
+        model.rates.enterprise_occupancy_polls_per_day = 48.0;
+        assert!((model.monthly_events(EventKind::EnterpriseOccupancyPoll) - 1_440.0).abs() < 1e-9);
         model.scale.installs = 1;
-        assert!((model.monthly_events(EventKind::EnterpriseJob) - 15_000.0).abs() < 1e-9);
+        assert!((model.monthly_events(EventKind::EnterpriseOccupancyPoll) - 1_440.0).abs() < 1e-9);
     }
 
     #[test]

@@ -18,8 +18,8 @@
 #   4. drive the wave: every dispatch is a real `stow-build build` +
 #      publish validation whose rustc invocations the mock compiler
 #      answers with empty outputs, its records land in the mock registry
-#      and its completion reaches the edge as a signed workflow_run
-#      webhook; whenever nothing is in flight and new records exist, run
+#      and the scheduler alarm settles its completion in batch by listing
+#      completed `build-crate.yml` runs; whenever nothing is in flight and new records exist, run
 #      one publish round — index export → publish → report, the
 #      loop index-publish.yml drives — which releases the next layer.
 #      The wave is over when the lanes are done and nothing is pending
@@ -139,10 +139,6 @@ LOCAL_CI_ADDR=127.0.0.1:28124
 EDGE_URL="http://127.0.0.1:${EDGE_PORT}"
 SCHEDULER_URL="${EDGE_URL}/api/v1/scheduler"
 LOCAL_CI_URL="http://${LOCAL_CI_ADDR}"
-WEBHOOK_SECRET="mock-github-webhook-secret"
-# The App slug the local CI stamps as `triggering_actor` (`<slug>[bot]`)
-# — the same value the edge's mock manifest deploys (stow#940).
-APP_SLUG="mock-stow-ci"
 EDGE_BEARER="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 if [ -z "$EDGE_BEARER" ]; then
     if command -v gh >/dev/null 2>&1; then
@@ -493,9 +489,6 @@ log "$reset_out"
     cd "$WORK_DIR/local-ci"
     exec env \
         SCHEDULER_URL="$SCHEDULER_URL" \
-        STOW_EDGE_URL="$EDGE_URL" \
-        STOW_GITHUB_WEBHOOK_SECRET="$WEBHOOK_SECRET" \
-        GITHUB_APP_SLUG="$APP_SLUG" \
         STOW_REGISTRY_BASE_URL="http://${REGISTRY_ADDR}" \
         STOW_CACHE_DIR="$WORK_DIR/ci-cache" \
         STOW_VERIFY_MODE="mock-key" \

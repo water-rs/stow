@@ -628,9 +628,9 @@ charges whoever arrives next for a backlog everyone built — which is why
                                            └─┬────────────────────────────┘
                                              │
                                              ▼
-  GitHub ──workflow_run webhook──►  edge worker (skyzen)
-        ▲                              │ CfFetch
-        │                              ▼
+  GitHub Actions ◄──alarm batch settle──  scheduler DO / edge worker (skyzen)
+        ▲                                      │ CfFetch
+        │                                      ▼
   client (cli)  ──── zenwave ──►  GHCR (OCI): bundles, records, index slices
         │
         │ inject
@@ -639,13 +639,13 @@ charges whoever arrives next for a backlog everyone built — which is why
 ```
 
 The build job never calls the edge: records live only in GHCR, and the
-scheduler learns the outcome from GitHub's `workflow_run` webhook — the
-edge verifies `X-Hub-Signature-256`, parses `display_title`
-(`<rustc>-<task_id>`) into its rustc and task id, and forwards the
-run's outcome to the scheduler's `POST /tasks/complete-run`. A
-`success` conclusion counts only once the records artifact its publish
-job pushed exists in GHCR; the edge checks that before it forwards. `stow-admin index export` rebuilds each index slice
-from those signed records — the slices are the only catalog.
+scheduler learns outcomes in batch inside its Durable Object alarm pass
+(`STOW_BATCH_SETTLE_INTERVAL_SECS`) — listing active and completed
+`build-crate.yml` runs on a release tag, parsing `display_title`
+(`<rustc>-<task_id>`), verifying the signed records artifact in GHCR on
+`success` conclusions, and committing all settled runs in one batched log
+append before refilling freed slots. `stow-admin index export` rebuilds each
+index slice from those signed records — the slices are the only catalog.
 
 A failed build may run the separate `verify source failure` job. It rebuilds
 without stow cache artifacts using the same toolchain, wrapper manifest,
@@ -793,13 +793,12 @@ certificate therefore cannot sign anything after that certificate expires.
 > signed `index.*` slices the records fold into — the registry is the
 > only catalog, so nothing can become a second source of truth.
 >
-> **Completion binding.** GitHub's `workflow_run` webhook is HMAC-signed
-> with `STOW_GITHUB_WEBHOOK_SECRET`, which only GitHub and the edge hold;
-> the edge accepts a completion only for a `build-crate.yml` run on a release
-> tag (`v<MAJOR.MINOR.PATCH>`) whose `display_title` parses as `<rustc>-<task_id>`, and the
-> scheduler resolves the task only after
-> the records artifact
-> its publish job pushed verifies in GHCR — a forged "success" cannot mint catalog rows.
+> **Completion binding.** The scheduler settles each bound `build-crate.yml`
+> run directly from the GitHub Actions API on a release tag
+> (`v<MAJOR.MINOR.PATCH>`) whose `display_title` parses as
+> `<rustc>-<task_id>`, and accepts a `success` conclusion only after the
+> signed records artifact its publish job pushed verifies in GHCR — a forged
+> "success" cannot mint catalog rows.
 >
 > **Release-tag identity.** The signing identity is a workflow file at a
 > release tag, never a branch: every reader (the CLI, `stow-admin`, the
@@ -1052,10 +1051,10 @@ unauthorized POSTs short-circuit before deserialization.
 | GET `/api/v1/admin/scheduler/demand-feed/status` | Bearer: repo-workflow OIDC or push user | — | `DemandFeedStatus` | Inspect the hourly demand-feed cursor and watermark |
 | POST `/api/v1/admin/scheduler/demand`, `…/demand-feed/{query\|begin\|page\|complete\|cleanup\|deliver}` | Bearer: `operations.yml` or `demand-feed.yml` OIDC on the edge's release tag | demand-feed request types | demand-feed reports | The demand ledger's input lane — `scheduler demand-feed` |
 | POST `/api/v1/admin/index/published` | Bearer: `index-publish.yml` OIDC on the edge's release tag | `PublishedRunReport` | `OkResponse` | One body of a publish run's slice membership (a large full report arrives as several, in order) — `index report`, `index reconcile` |
-| POST `/api/v1/github/workflow-run` | `X-Hub-Signature-256` HMAC (`STOW_GITHUB_WEBHOOK_SECRET` for `workflow_run`, `WORKFLOW_WEBHOOK_SECRET` for `workflow_job`) | GitHub `workflow_run` / `workflow_job` webhook payload | `OkResponse` | GitHub reports `build-crate.yml` / `resolve-request.yml` run and job transitions; on build `completed`, the edge parses `display_title` (`<rustc>-<task_id>`) and forwards to the scheduler's `POST /tasks/complete-run`, completing a `success` only once the records artifact verifies in GHCR |
+| POST `/api/v1/admin/enterprise/occupancy` | Bearer: `enterprise-occupancy.yml` or `operations.yml` OIDC on the edge's release tag | `EnterpriseOccupancySnapshot` | `OkResponse` | Reports polled external enterprise runner occupancy (total, macOS, queued) every 30 minutes (0 SQL rows, 45-minute TTL) |
 | POST `/api/v1/newreleases/release` | `X-Newreleases-Signature` HMAC (`STOW_NEWRELEASES_WEBHOOK_SECRET`) | newreleases.io webhook payload | `OkResponse` | Notifies the edge of a new `rust-lang/rust` release, triggering preheat confirmation against the official stable channel manifest |
 | GET `/api/v1/scheduler/status` | none | — | `EdgeSchedulerStatus` | Queue introspection — lane depths for `stow-admin status --watch` (stow#853) and the answering edge's own `release_tag`, the ref `stow-admin` dispatches `operations.yml` on; `Cache-Control: no-store` |
-| GET `/api/v1/scheduler/health` | none | — | `SchedulerHealth` | Uncached liveness for uptime monitors (stow#860): worker/scheduler verdict, dispatch-freeze state and last `workflow_run` delivery age; any unhealthy component answers 503, all under `Cache-Control: no-store` |
+| GET `/api/v1/scheduler/health` | none | — | `SchedulerHealth` | Uncached liveness for uptime monitors (stow#860): worker/scheduler verdict, dispatch-freeze state and last run-progress age; any unhealthy component answers 503, all under `Cache-Control: no-store` |
 
 Authenticated POSTs resolve the `Authorization: Bearer` credential to a GitHub identity in the extractor, before the body is parsed. Rows marked `repo-workflow OIDC or push user` are reads; the other authenticated rows name the workflows whose OIDC token, run on the edge's release tag, may call them.
 
@@ -1067,11 +1066,10 @@ its closure at the CLI's prefetch concurrency and the per-`rustc` wrapper
 fetches on demand under cargo's job parallelism, so one address
 legitimately sends tens of bundle requests a second, and a Workers Cache
 hit there spends only the billed request itself — no Worker CPU,
-subrequests or Durable Object work. The trusted
-write endpoints (`scheduler/tasks/submit`,
-`github/workflow-run`) are inside the limited prefix, which is fine at
-their request rate: a wave submits per slice and GitHub
-delivers one webhook per run.
+subrequests or Durable Object work. The trusted write endpoints (`scheduler/tasks/submit`,
+`admin/enterprise/occupancy`) are inside the limited prefix, which is fine at
+their request rate: a wave submits per slice and enterprise occupancy polls
+once every 30 minutes.
 
 When even that is too much — Cloudflare has no spend cap — the zone's
 maintenance rules stop traffic outright. Three WAF custom rules live on

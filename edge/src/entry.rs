@@ -11,7 +11,7 @@ use stow_types::admission;
 
 use crate::api::GhcrConfig;
 use crate::stats::StatsContext;
-use crate::{api, env_binding, ghcr, github_auth, release_hook, runtime_settings, webhook};
+use crate::{api, env_binding, ghcr, github_auth, release_hook, runtime_settings};
 
 const SCHEDULER_BINDING: &str = "SCHEDULER";
 const GITHUB_REPO_BINDING: &str = "GITHUB_REPO";
@@ -22,7 +22,6 @@ const STOW_GITHUB_API_URL_BINDING: &str = "STOW_GITHUB_API_URL";
 const GITHUB_APP_ID_BINDING: &str = "GITHUB_APP_ID";
 const GITHUB_APP_INSTALLATION_ID_BINDING: &str = "GITHUB_APP_INSTALLATION_ID";
 const GITHUB_APP_PRIVATE_KEY_BINDING: &str = "GITHUB_APP_PRIVATE_KEY";
-const GITHUB_APP_SLUG_BINDING: &str = "GITHUB_APP_SLUG";
 const STOW_POW_CHALLENGE_SECRET_BINDING: &str = "STOW_POW_CHALLENGE_SECRET";
 const STOW_POW_MIN_BITS_BINDING: &str = "STOW_POW_MIN_BITS";
 const TURNSTILE_SECRET_KEY_BINDING: &str = "TURNSTILE_SECRET_KEY";
@@ -33,8 +32,6 @@ const CF_ANALYTICS_TOKEN_BINDING: &str = "CF_ANALYTICS_TOKEN";
 const STOW_STATS_SQL_URL_BINDING: &str = "STOW_STATS_SQL_URL";
 const STOW_STATS_BINDING: &str = "STOW_STATS";
 const STOW_STATS_SALT_SECRET_BINDING: &str = "STOW_STATS_SALT_SECRET";
-const STOW_GITHUB_WEBHOOK_SECRET_BINDING: &str = "STOW_GITHUB_WEBHOOK_SECRET";
-const WORKFLOW_WEBHOOK_SECRET_BINDING: &str = "WORKFLOW_WEBHOOK_SECRET";
 const STOW_NEWRELEASES_WEBHOOK_SECRET_BINDING: &str = "STOW_NEWRELEASES_WEBHOOK_SECRET";
 
 /// `WinterCG` `fetch` export the generated Worker shim calls.
@@ -148,13 +145,6 @@ fn worker(
         env_binding::required_string(env, GITHUB_APP_INSTALLATION_ID_BINDING);
         env_binding::required_string(env, GITHUB_APP_PRIVATE_KEY_BINDING);
     }
-    // The webhook's `in_progress` filter needs the App's bot login in
-    // every deployment — under `STOW_LOCAL_CI_URL` the mock CI stamps
-    // the same `<slug>[bot]` on its dispatches (stow#940).
-    let app_bot_login = format!(
-        "{}[bot]",
-        env_binding::required_string(env, GITHUB_APP_SLUG_BINDING)
-    );
     // The bearer check's GitHub probes: `STOW_LOCAL_CI_URL` marks the
     // mock stack, where they must resolve inside it — a mock manifest
     // that forgets `STOW_GITHUB_API_URL` fails startup rather than
@@ -195,12 +185,7 @@ fn worker(
 
     let mut nodes = anonymous_nodes();
     nodes.extend(trusted_nodes(&trust_gate));
-    // The GitHub `workflow_run` webhook's authentication is its
-    // `X-Hub-Signature-256` HMAC — it carries neither the trust gate's
-    // caller credential nor the zone WAF rules' shedding (completions
-    // must drain during a partial reopen).
-    nodes.push("/api/v1/github/workflow-run".post(webhook::github_workflow_run));
-    // Same shape: the newreleases.io delivery's authentication is its
+    // The newreleases.io delivery's authentication is its
     // `X-Newreleases-Signature` HMAC under the webhook's own secret.
     nodes.push("/api/v1/newreleases/release".post(release_hook::newreleases_release));
 
@@ -223,14 +208,6 @@ fn worker(
         }))
         .with(State(github_auth::CfJwks::default()))
         .with(State(github_auth::PushVerdicts::default()))
-        .with(State(webhook::WebhookSecret(env_binding::required_string(
-            env,
-            STOW_GITHUB_WEBHOOK_SECRET_BINDING,
-        ))))
-        .with(State(webhook::WorkflowWebhookSecret(
-            env_binding::required_string(env, WORKFLOW_WEBHOOK_SECRET_BINDING),
-        )))
-        .with(State(webhook::AppBotLogin(app_bot_login)))
         .with(State(release_hook::NewreleasesSecret(
             env_binding::required_string(env, STOW_NEWRELEASES_WEBHOOK_SECRET_BINDING),
         )))
@@ -256,6 +233,7 @@ fn trusted_nodes(gate: &github_auth::TrustRateLimitGate) -> [RouteNode; 2] {
                 // Nested to stay under the router's route-tuple arity —
                 // the URLs are unchanged.
                 Route::new((
+                    "/enterprise/occupancy".post(api::record_enterprise_occupancy),
                     "/dispatch-freeze"
                         .at(api::get_dispatch_freeze)
                         .post(api::set_dispatch_freeze),

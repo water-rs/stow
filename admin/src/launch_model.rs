@@ -162,14 +162,12 @@ fn classify_path(method: &str, path: &str) -> Option<RouteKind> {
         ("POST", "/api/v1/admissions") => Some(RouteKind::Admission),
         ("POST", "/api/v1/enqueue") => Some(RouteKind::EnqueueRedemption),
         ("POST", "/api/v1/requests") => Some(RouteKind::HumanRequest),
-        // Priced from fixed shapes, never from the window: a build
-        // run's and a resolve run's webhook deliveries and a request's
-        // outcome post by their lifecycle (`stow_types::forwards`), a
+        // Priced from fixed shapes, never from the window: a request's
+        // outcome post by its lifecycle (`stow_types::forwards`), a
         // trusted submit by the preheat side, the health probe at its
         // stated cadence. Counting them here too would book them a
         // second time as operator work under the catch-all below.
-        ("POST", "/api/v1/github/workflow-run" | "/api/v1/scheduler/tasks/submit")
-        | ("GET", "/api/v1/scheduler/health") => None,
+        ("POST", "/api/v1/scheduler/tasks/submit") | ("GET", "/api/v1/scheduler/health") => None,
         ("POST", p) if p.starts_with("/api/v1/scheduler/requests/") => None,
         ("GET", "/api/v1/stats") => Some(RouteKind::StatsView),
         ("POST", p) if p.starts_with("/api/v1/admin/index/") => Some(RouteKind::IndexPublish),
@@ -319,13 +317,12 @@ const TASKS_PER_HUMAN_REQUEST: f64 = 5.0;
 /// window measurement.
 const HEALTH_PROBES_PER_DAY: f64 = 24.0 * 60.0;
 
-/// External-repo GitHub-hosted `workflow_job` lifecycles per day.
+/// Periodic enterprise runner occupancy polls per day (stow#1819).
 ///
-/// Flat org cadence, not install-scaled (stow#1697, stow#1750): each job
-/// sends three `workflow_job` deliveries (`queued`, `in_progress`,
-/// `completed`), each forwarding to `POST /enterprise/job-update`
-/// (500 jobs/day = 15k jobs/mo = 45k DO requests/mo).
-const ENTERPRISE_JOBS_PER_DAY: f64 = 500.0;
+/// Flat 30-minute cadence, not install-scaled: `enterprise-occupancy.yml`
+/// polls every 30 minutes (48/day = 1,440/mo) and posts one
+/// `EnterpriseOccupancySnapshot` to `POST /api/v1/admin/enterprise/occupancy`.
+const ENTERPRISE_OCCUPANCY_POLLS_PER_DAY: f64 = 48.0;
 
 /// Expected scheduler Durable Object wakes per day from isolate evictions
 /// and deploys (stow#936): one per hour (720 wakes/month) bounds cold-wake
@@ -612,7 +609,7 @@ pub fn derive_model(snapshot: &WindowSnapshot) -> stow_types::error::Result<Laun
             admin_operations_per_day: round4(per_day(admin_operations)),
             index_publishes_per_day: round4(per_day(index_publishes)),
             health_probes_per_day: HEALTH_PROBES_PER_DAY,
-            enterprise_jobs_per_day: ENTERPRISE_JOBS_PER_DAY,
+            enterprise_occupancy_polls_per_day: ENTERPRISE_OCCUPANCY_POLLS_PER_DAY,
             scheduler_wakes_per_day: SCHEDULER_WAKES_PER_DAY,
         },
         ratios: LaunchRatios {
@@ -665,9 +662,11 @@ fn render_model(model: &LaunchModel) -> String {
         ("admin op", EventKind::AdminOperation),
         ("index publish", EventKind::IndexPublish),
         ("build", EventKind::Build),
-        ("build callback", EventKind::BuildCallback),
         ("health probe", EventKind::HealthProbe),
-        ("enterprise job", EventKind::EnterpriseJob),
+        (
+            "enterprise occupancy poll",
+            EventKind::EnterpriseOccupancyPoll,
+        ),
         ("alarm pass", EventKind::AlarmPass),
         ("scheduler wake", EventKind::SchedulerWake),
     ] {
