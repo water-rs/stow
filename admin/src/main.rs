@@ -17,6 +17,7 @@ mod crates_io;
 mod demand_feed;
 mod deploy;
 mod dump;
+mod enterprise;
 mod github;
 mod index_cmd;
 mod index_migrate_records;
@@ -170,6 +171,8 @@ enum Command {
     Submit(SubmitArgs),
     /// Canary deployment verdicts for the edge Worker.
     Deploy(deploy::DeployArgs),
+    /// Shared enterprise GitHub-hosted runner occupancy polling (stow#1819).
+    Enterprise(enterprise::EnterpriseArgs),
     /// Authorize this machine as your GitHub account: the edge
     /// credential every operator command sends outside Actions.
     Login(login::LoginArgs),
@@ -529,6 +532,7 @@ async fn dispatch(command: Command, output: Output) -> stow_types::error::Result
         Command::Request(args) => request::run(args, output, &*store).await,
         Command::Submit(args) => submit_command(&Edge::connect(&*store)?, args, output).await,
         Command::Deploy(args) => deploy::run(args, output).await,
+        Command::Enterprise(args) => enterprise::run(args, output, &*store).await,
         Command::Login(args) => login::run(args, &*store).await,
     }
 }

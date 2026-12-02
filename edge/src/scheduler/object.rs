@@ -449,9 +449,9 @@ impl Scheduler {
                 // scheduled handler names one due periodic workflow,
                 // and the object dispatches it on `main`.
                 "/periodic/dispatch".post(periodic_dispatch),
-                // External enterprise `workflow_job` lifecycle updates
-                // (stow#1697) for dynamic runner-slot yielding.
-                "/enterprise/job-update".post(apply_enterprise_job_update),
+                // External enterprise GitHub-hosted runner occupancy snapshot
+                // (stow#1819) for dynamic runner-slot yielding.
+                "/enterprise/occupancy".post(apply_enterprise_occupancy),
             )),
         ))
         // The alarm endpoint runs without the router's middleware, so it
@@ -1103,20 +1103,20 @@ async fn apply_task_run_update(
     Ok(Json(OkResponse { ok: true }))
 }
 
-/// `POST /enterprise/job-update` — in-memory dynamic yielding for external
-/// enterprise GitHub-hosted jobs (stow#1697). Re-arms the alarm when a job
-/// finishes or leaves the `queued` state so `stow` immediately reclaims the
-/// shared pool once developer CI finishes.
-async fn apply_enterprise_job_update(
+/// `POST /enterprise/occupancy` — in-memory dynamic yielding from the
+/// 30-minute polled snapshot of external enterprise GitHub-hosted jobs
+/// (stow#1819). Re-arms the alarm when occupancy drops or queued yield clears
+/// so `stow` immediately reclaims shared runner capacity.
+async fn apply_enterprise_occupancy(
     State(graph): State<graph::GraphCell>,
     env: WasmEnv,
     db: DurableDb,
     alarm: Alarm,
-    Json(update): Json<stow_types::api::EnterpriseJobUpdate>,
+    Json(snapshot): Json<stow_types::api::EnterpriseOccupancySnapshot>,
 ) -> Result<Json<OkResponse>> {
     let graph = ensure_graph(&env, &db, &graph).await?;
     let now = now_ms();
-    let freed = routes::enterprise_job_update(graph, &update, now);
+    let freed = routes::enterprise_occupancy(graph, &snapshot, now);
     if !freed || graph.with(|graph| graph.freeze().is_some()) {
         return Ok(Json(OkResponse { ok: true }));
     }
@@ -1126,7 +1126,7 @@ async fn apply_enterprise_job_update(
         .await
         .map_err(|error| {
             skyzen::Error::msg(format!(
-                "arm scheduler alarm after enterprise yield: {error}"
+                "arm scheduler alarm after enterprise occupancy update: {error}"
             ))
         })?;
     Ok(Json(OkResponse { ok: true }))

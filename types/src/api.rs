@@ -1076,23 +1076,28 @@ pub struct TaskRunUpdate {
     pub github_run_id: String,
 }
 
-/// An enterprise `workflow_job` lifecycle transition for a non-`stow`
-/// repository running on a standard GitHub-hosted runner (stow#1697).
+/// Snapshot of active non-`stow` GitHub-hosted jobs across the shared
+/// enterprise, reported on a 30-minute polling cadence (stow#1819).
 ///
-/// Forwarded to the scheduler DO's `POST /enterprise/job-update` so the
-/// scheduler dynamically yields shared GitHub-hosted runner slots while
-/// developer CI is active or queued, with zero Durable Object SQLite I/O.
+/// Sent to `POST /api/v1/admin/enterprise/occupancy` → DO
+/// `POST /enterprise/occupancy` so the scheduler dynamically yields shared
+/// GitHub-hosted runner slots while developer CI is active or queued, with
+/// zero Durable Object SQLite I/O and zero `workflow_job` webhook traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct EnterpriseJobUpdate {
-    /// GitHub Actions job id.
-    pub job_id: u64,
-    /// Runner family inferred from the job's labels.
-    pub family: RunnerFamily,
-    /// `true` for `queued`/`in_progress`, `false` for `completed`.
-    pub active: bool,
-    /// `true` while the job is waiting in the GitHub-hosted queue (`queued`).
-    pub queued: bool,
+pub struct EnterpriseOccupancySnapshot {
+    /// Total active (`queued` + `in_progress`) GitHub-hosted jobs in non-`stow` repos.
+    pub total: u32,
+    /// Active GitHub-hosted macOS jobs in non-`stow` repos.
+    pub macos: u32,
+    /// Whether any non-`stow` GitHub-hosted job is currently `queued` (bulk preheat yields).
+    pub has_queued: bool,
 }
+
+/// How long one polled [`EnterpriseOccupancySnapshot`] stays live in memory.
+///
+/// 45 minutes — 1.5× the 30-minute poll cadence, so one missed tick still
+/// holds occupancy while a halted poller cannot wedge dispatch.
+pub const ENTERPRISE_OCCUPANCY_TTL_MS: i64 = 45 * 60 * 1_000;
 
 /// A normalized dependency entry from a resolved Cargo dependency graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]

@@ -49,13 +49,6 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Debug, Clone)]
 pub struct WebhookSecret(pub String);
 
-/// The `WORKFLOW_WEBHOOK_SECRET` binding, stored via `State` — verifies
-/// enterprise/org `workflow_job` deliveries separately from
-/// `STOW_GITHUB_WEBHOOK_SECRET` so occupancy webhooks cannot forge
-/// trusted `workflow_run` build completions.
-#[derive(Debug, Clone)]
-pub struct WorkflowWebhookSecret(pub String);
-
 /// The `GITHUB_APP_SLUG` binding rendered into the
 /// `triggering_actor.login` a scheduler-dispatched run carries —
 /// `<slug>[bot]`. A `build-crate.yml` `in_progress` delivery whose run
@@ -139,27 +132,7 @@ impl Extractor for VerifiedDelivery {
                         "webhook secret binding missing: {error}"
                     ))
                 })?;
-        let State(job_secret) = State::<WorkflowWebhookSecret>::extract(request)
-            .await
-            .map_err(|error| {
-                GetArtifactError::InternalWithMessage(format!(
-                    "workflow webhook secret binding missing: {error}"
-                ))
-            })?;
-        match delivery.event.as_str() {
-            "workflow_job" => {
-                verify_signature(&job_secret.0, &delivery.signature, &delivery.body).await?;
-            }
-            "ping" => {
-                if verify_signature(&run_secret.0, &delivery.signature, &delivery.body)
-                    .await
-                    .is_err()
-                {
-                    verify_signature(&job_secret.0, &delivery.signature, &delivery.body).await?;
-                }
-            }
-            _ => verify_signature(&run_secret.0, &delivery.signature, &delivery.body).await?,
-        }
+        verify_signature(&run_secret.0, &delivery.signature, &delivery.body).await?;
         Ok(Self {
             event: delivery.event,
             body: delivery.body,
@@ -331,86 +304,6 @@ impl<'de> serde::Deserialize<'de> for DecodedWorkflowRunDelivery {
     }
 }
 
-/// The `workflow_job` payload fields read for enterprise dynamic yielding
-/// (stow#1697).
-#[derive(serde::Deserialize)]
-struct WorkflowJobEvent {
-    action: String,
-    repository: RepoRef,
-    workflow_job: WorkflowJobFields,
-}
-
-#[derive(serde::Deserialize)]
-struct WorkflowJobFields {
-    id: u64,
-    #[serde(default)]
-    labels: Vec<String>,
-}
-
-/// Infer the GitHub-hosted runner family from a `workflow_job`'s `labels`,
-/// returning `None` for self-hosted jobs (which do not consume the shared
-/// GitHub-hosted 500-runner pool).
-fn hosted_runner_family(labels: &[String]) -> Option<stow_types::api::RunnerFamily> {
-    if labels
-        .iter()
-        .any(|label| label.eq_ignore_ascii_case("self-hosted"))
-    {
-        return None;
-    }
-    if labels
-        .iter()
-        .any(|label| label.to_ascii_lowercase().starts_with("macos"))
-    {
-        return Some(stow_types::api::RunnerFamily::MacOs);
-    }
-    if labels
-        .iter()
-        .any(|label| label.to_ascii_lowercase().starts_with("windows"))
-    {
-        return Some(stow_types::api::RunnerFamily::Windows);
-    }
-    if labels.iter().any(|label| {
-        let lower = label.to_ascii_lowercase();
-        (lower.starts_with("ubuntu") || lower.starts_with("linux")) && lower.contains("arm")
-    }) {
-        return Some(stow_types::api::RunnerFamily::LinuxArm);
-    }
-    Some(stow_types::api::RunnerFamily::Linux)
-}
-
-/// Decode a signed `workflow_job` delivery for an external repository on a
-/// GitHub-hosted runner into an [`stow_types::api::EnterpriseJobUpdate`].
-///
-/// Returns `Ok(None)` without touching the scheduler DO when:
-/// - `repository.full_name` is `water-rs/stow` (already tracked via `workflow_run`),
-/// - `action` is not `queued`, `in_progress`, or `completed`, or
-/// - `labels` include `self-hosted`.
-fn decode_enterprise_job_update(
-    delivery: &VerifiedDelivery,
-) -> Result<Option<stow_types::api::EnterpriseJobUpdate>, GetArtifactError> {
-    let event: WorkflowJobEvent = serde_json::from_slice(&delivery.body).map_err(|error| {
-        GetArtifactError::BadRequestWithMessage(format!("malformed workflow_job payload: {error}"))
-    })?;
-    if event.repository.full_name == stow_types::trusted_builder::REPOSITORY {
-        return Ok(None);
-    }
-    let (active, queued) = match event.action.as_str() {
-        "queued" => (true, true),
-        "in_progress" => (true, false),
-        "completed" => (false, false),
-        _ => return Ok(None),
-    };
-    let Some(family) = hosted_runner_family(&event.workflow_job.labels) else {
-        return Ok(None);
-    };
-    Ok(Some(stow_types::api::EnterpriseJobUpdate {
-        job_id: event.workflow_job.id,
-        family,
-        active,
-        queued,
-    }))
-}
-
 /// Decode a signed delivery into the `workflow_run` event plus its
 /// action. `None` covers everything this hook does not consume —
 /// non-`workflow_run` events (`ping`) answer 200 so GitHub's delivery
@@ -551,9 +444,7 @@ mod webcrypto_hmac {
     use crate::errors::GetArtifactError;
 
     /// Bounded per-isolate cache of imported HMAC-SHA256 `CryptoKey`s keyed by
-    /// `SHA-256(secret)` so both `STOW_GITHUB_WEBHOOK_SECRET` and
-    /// `WORKFLOW_WEBHOOK_SECRET` stay warm simultaneously without storing raw
-    /// secret bytes in the cache.
+    /// `SHA-256(secret)` without storing raw secret bytes in the cache.
     const MAX_CACHED_KEYS: usize = 8;
 
     thread_local! {
@@ -710,21 +601,9 @@ pub async fn github_workflow_run(
 async fn consume_delivery(
     delivery: &VerifiedDelivery,
     records: &impl RecordsCheck,
-    forward: &(impl TaskRunForward + RequestRunForward + EnterpriseJobForward),
+    forward: &(impl TaskRunForward + RequestRunForward),
     app_bot_login: &str,
 ) -> Result<(), GetArtifactError> {
-    if delivery.event == "workflow_job" {
-        if let Some(update) = decode_enterprise_job_update(delivery)?
-            && let Err(error) = forward.send_enterprise_job_update(&update).await
-        {
-            tracing::warn!(
-                job_id = update.job_id,
-                %error,
-                "forward enterprise workflow_job update"
-            );
-        }
-        return Ok(());
-    }
     let Some((action, event)) = decode_delivery(delivery)? else {
         tracing::debug!(event = %delivery.event, "ignoring non-workflow_run delivery");
         return Ok(());
@@ -824,26 +703,6 @@ impl RequestRunForward for CfDurableNamespace {
         update: &'a stow_types::api::RequestRunUpdate,
     ) -> impl Future<Output = Result<(), SchedulerClientError>> + Send + 'a {
         scheduler_client::send_request_run_update(self, request_id, update).into_send()
-    }
-}
-
-/// The outbound channel an enterprise `workflow_job` delivery uses:
-/// `POST /enterprise/job-update` (stow#1697).
-trait EnterpriseJobForward: Sync {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    fn send_enterprise_job_update<'a>(
-        &'a self,
-        update: &'a stow_types::api::EnterpriseJobUpdate,
-    ) -> impl Future<Output = Result<(), SchedulerClientError>> + Send + 'a;
-}
-
-#[cfg(target_arch = "wasm32")]
-impl EnterpriseJobForward for CfDurableNamespace {
-    fn send_enterprise_job_update<'a>(
-        &'a self,
-        update: &'a stow_types::api::EnterpriseJobUpdate,
-    ) -> impl Future<Output = Result<(), SchedulerClientError>> + Send + 'a {
-        scheduler_client::send_enterprise_job_update(self, update).into_send()
     }
 }
 
@@ -1091,7 +950,6 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "webhook-secret";
-    const WORKFLOW_SECRET: &str = "workflow-webhook-secret";
 
     fn signed_body(secret: &str, body: &[u8]) -> String {
         let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac accepts any key");
@@ -1100,8 +958,8 @@ mod tests {
     }
 
     /// A request the way GitHub sends it: event + signature headers over
-    /// the raw body, the `STOW_GITHUB_WEBHOOK_SECRET` and
-    /// `WORKFLOW_WEBHOOK_SECRET` bindings layered in as `State`.
+    /// the raw body, the `STOW_GITHUB_WEBHOOK_SECRET` binding layered in
+    /// as `State`.
     fn delivery_request(event: &str, body: &[u8], signature: &str) -> Request {
         let mut request = Request::new(skyzen::Body::from(body.to_vec()));
         request
@@ -1115,18 +973,10 @@ mod tests {
             .extensions_mut()
             .insert(State(WebhookSecret(SECRET.to_owned())));
         request
-            .extensions_mut()
-            .insert(State(WorkflowWebhookSecret(WORKFLOW_SECRET.to_owned())));
-        request
     }
 
     async fn verified(event: &str, body: &[u8]) -> Result<VerifiedDelivery, GetArtifactError> {
-        let secret = if event == "workflow_job" {
-            WORKFLOW_SECRET
-        } else {
-            SECRET
-        };
-        let signature = signed_body(secret, body);
+        let signature = signed_body(SECRET, body);
         let mut request = delivery_request(event, body, &signature);
         VerifiedDelivery::extract(&mut request).await
     }
@@ -1629,23 +1479,9 @@ mod tests {
         updates: std::sync::Mutex<Vec<TaskRunUpdate>>,
         completions: std::sync::Mutex<Vec<WorkflowRunComplete>>,
         request_updates: std::sync::Mutex<Vec<stow_types::api::RequestRunUpdate>>,
-        enterprise_updates: std::sync::Mutex<Vec<stow_types::api::EnterpriseJobUpdate>>,
         /// Scripted status — when `Some`, the stub answers
         /// `SchedulerClientError::Http` with it.
         status: Option<u16>,
-    }
-
-    impl EnterpriseJobForward for CountingForward {
-        fn send_enterprise_job_update<'a>(
-            &'a self,
-            update: &'a stow_types::api::EnterpriseJobUpdate,
-        ) -> impl Future<Output = Result<(), SchedulerClientError>> + Send + 'a {
-            self.enterprise_updates
-                .lock()
-                .expect("enterprise updates")
-                .push(*update);
-            std::future::ready(Ok(()))
-        }
     }
 
     impl RequestRunForward for CountingForward {
@@ -2010,41 +1846,6 @@ mod tests {
                 .request_updates
                 .lock()
                 .expect("request updates")
-                .len()
-            + forward
-                .enterprise_updates
-                .lock()
-                .expect("enterprise updates")
-                .len();
-        u32::try_from(sent).expect("a delivery forwards a handful")
-    }
-
-    /// Scheduler requests the handler forwarded for one `workflow_job` delivery.
-    async fn job_forwards_for(action: &str, repo: &str, labels: &[&str]) -> u32 {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "action": action,
-            "repository": { "full_name": repo },
-            "workflow_job": { "id": 777, "labels": labels }
-        }))
-        .expect("serialize");
-        let delivery = verified("workflow_job", &body)
-            .await
-            .expect("signed delivery verifies");
-        let forward = CountingForward::default();
-        consume_delivery(&delivery, &RecordsPresent, &forward, APP_BOT_LOGIN)
-            .await
-            .expect("consumed");
-        let sent = forward.updates.lock().expect("updates").len()
-            + forward.completions.lock().expect("completions").len()
-            + forward
-                .request_updates
-                .lock()
-                .expect("request updates")
-                .len()
-            + forward
-                .enterprise_updates
-                .lock()
-                .expect("enterprise updates")
                 .len();
         u32::try_from(sent).expect("a delivery forwards a handful")
     }
@@ -2057,9 +1858,8 @@ mod tests {
     #[tokio::test]
     async fn each_lifecycle_forwards_what_the_projection_prices() {
         use stow_types::forwards::{
-            EXTERNAL_BUILD_RUN, EXTERNAL_ENTERPRISE_JOB, FAILED_RESOLVE_RUN, INDEX_PUBLISH_RUN,
-            OWN_BUILD_RUN, OWN_REPO_JOB, SUCCESSFUL_RESOLVE_RUN, WORKFLOW_JOB_ACTIONS,
-            WORKFLOW_RUN_ACTIONS,
+            EXTERNAL_BUILD_RUN, FAILED_RESOLVE_RUN, INDEX_PUBLISH_RUN, OWN_BUILD_RUN,
+            SUCCESSFUL_RESOLVE_RUN, WORKFLOW_RUN_ACTIONS,
         };
         let build = stow_types::trusted_builder::WORKFLOW_FILE;
         let resolve = stow_types::trusted_builder::RESOLVE_WORKFLOW_FILE;
@@ -2116,162 +1916,5 @@ mod tests {
                 );
             }
         }
-        for (name, forwards, repo) in [
-            (
-                "own-repo workflow_job",
-                OWN_REPO_JOB,
-                stow_types::trusted_builder::REPOSITORY,
-            ),
-            (
-                "external enterprise hosted workflow_job",
-                EXTERNAL_ENTERPRISE_JOB,
-                "May-Agent/may",
-            ),
-        ] {
-            for action in WORKFLOW_JOB_ACTIONS {
-                assert_eq!(
-                    job_forwards_for(action, repo, &["ubuntu-latest"]).await,
-                    forwards.on(action).expect("a delivered job action"),
-                    "{name} {action}"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn enterprise_workflow_job_filters_self_hosted_and_stow_and_forwards_hosted() {
-        let records = RecordsPresent;
-        let forward = CountingForward::default();
-
-        // 1. External repo on ubuntu-latest (queued) -> forwarded as Linux, active, queued.
-        let body = serde_json::to_vec(&serde_json::json!({
-            "action": "queued",
-            "repository": { "full_name": "May-Agent/may" },
-            "workflow_job": { "id": 101, "labels": ["ubuntu-latest"] }
-        }))
-        .expect("serialize");
-        let delivery = verified("workflow_job", &body).await.expect("sign");
-        consume_delivery(&delivery, &records, &forward, APP_BOT_LOGIN)
-            .await
-            .expect("consume");
-
-        // 2. External repo on macos-15 (in_progress) -> forwarded as MacOs, active, !queued.
-        let body = serde_json::to_vec(&serde_json::json!({
-            "action": "in_progress",
-            "repository": { "full_name": "lexoliu/helios" },
-            "workflow_job": { "id": 102, "labels": ["macos-15"] }
-        }))
-        .expect("serialize");
-        let delivery = verified("workflow_job", &body).await.expect("sign");
-        consume_delivery(&delivery, &records, &forward, APP_BOT_LOGIN)
-            .await
-            .expect("consume");
-
-        // 3. Self-hosted job -> ignored (0 forwards).
-        let body = serde_json::to_vec(&serde_json::json!({
-            "action": "queued",
-            "repository": { "full_name": "May-Agent/may" },
-            "workflow_job": { "id": 103, "labels": ["self-hosted", "linux", "gcp-spot"] }
-        }))
-        .expect("serialize");
-        let delivery = verified("workflow_job", &body).await.expect("sign");
-        consume_delivery(&delivery, &records, &forward, APP_BOT_LOGIN)
-            .await
-            .expect("consume");
-
-        // 4. water-rs/stow's own workflow_job -> ignored (0 forwards).
-        let body = serde_json::to_vec(&serde_json::json!({
-            "action": "queued",
-            "repository": { "full_name": stow_types::trusted_builder::REPOSITORY },
-            "workflow_job": { "id": 104, "labels": ["ubuntu-latest"] }
-        }))
-        .expect("serialize");
-        let delivery = verified("workflow_job", &body).await.expect("sign");
-        consume_delivery(&delivery, &records, &forward, APP_BOT_LOGIN)
-            .await
-            .expect("consume");
-
-        // 5. External repo on ubuntu-26.04-arm (queued) -> forwarded as LinuxArm.
-        let body = serde_json::to_vec(&serde_json::json!({
-            "action": "queued",
-            "repository": { "full_name": "May-Agent/may" },
-            "workflow_job": { "id": 105, "labels": ["ubuntu-26.04-arm"] }
-        }))
-        .expect("serialize");
-        let delivery = verified("workflow_job", &body).await.expect("sign");
-        consume_delivery(&delivery, &records, &forward, APP_BOT_LOGIN)
-            .await
-            .expect("consume");
-
-        // 6. Completed external job -> forwarded with active=false.
-        let body = serde_json::to_vec(&serde_json::json!({
-            "action": "completed",
-            "repository": { "full_name": "May-Agent/may" },
-            "workflow_job": { "id": 101, "labels": ["ubuntu-latest"] }
-        }))
-        .expect("serialize");
-        let delivery = verified("workflow_job", &body).await.expect("sign");
-        consume_delivery(&delivery, &records, &forward, APP_BOT_LOGIN)
-            .await
-            .expect("consume");
-
-        let sent = forward.enterprise_updates.lock().expect("lock").clone();
-        assert_eq!(
-            sent,
-            vec![
-                stow_types::api::EnterpriseJobUpdate {
-                    job_id: 101,
-                    family: stow_types::api::RunnerFamily::Linux,
-                    active: true,
-                    queued: true,
-                },
-                stow_types::api::EnterpriseJobUpdate {
-                    job_id: 102,
-                    family: stow_types::api::RunnerFamily::MacOs,
-                    active: true,
-                    queued: false,
-                },
-                stow_types::api::EnterpriseJobUpdate {
-                    job_id: 105,
-                    family: stow_types::api::RunnerFamily::LinuxArm,
-                    active: true,
-                    queued: true,
-                },
-                stow_types::api::EnterpriseJobUpdate {
-                    job_id: 101,
-                    family: stow_types::api::RunnerFamily::Linux,
-                    active: false,
-                    queued: false,
-                },
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn workflow_webhook_secret_isolated_from_workflow_run() {
-        let body = b"{}";
-
-        // `workflow_job` accepts WORKFLOW_SECRET and rejects SECRET.
-        let mut ok_job =
-            delivery_request("workflow_job", body, &signed_body(WORKFLOW_SECRET, body));
-        assert!(VerifiedDelivery::extract(&mut ok_job).await.is_ok());
-
-        let mut bad_job = delivery_request("workflow_job", body, &signed_body(SECRET, body));
-        assert!(VerifiedDelivery::extract(&mut bad_job).await.is_err());
-
-        // `workflow_run` accepts SECRET and rejects WORKFLOW_SECRET.
-        let mut ok_run = delivery_request("workflow_run", body, &signed_body(SECRET, body));
-        assert!(VerifiedDelivery::extract(&mut ok_run).await.is_ok());
-
-        let mut bad_run =
-            delivery_request("workflow_run", body, &signed_body(WORKFLOW_SECRET, body));
-        assert!(VerifiedDelivery::extract(&mut bad_run).await.is_err());
-
-        // `ping` accepts either secret so both webhook registrations verify.
-        let mut ping_run = delivery_request("ping", body, &signed_body(SECRET, body));
-        assert!(VerifiedDelivery::extract(&mut ping_run).await.is_ok());
-
-        let mut ping_job = delivery_request("ping", body, &signed_body(WORKFLOW_SECRET, body));
-        assert!(VerifiedDelivery::extract(&mut ping_job).await.is_ok());
     }
 }

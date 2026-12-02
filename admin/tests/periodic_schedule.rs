@@ -51,8 +51,9 @@ fn every_declared_cron_is_mapped_and_every_mapping_is_declared() {
 /// dispatched on the edge's own release tag, which no entry names. The
 /// nightly `0 7 * * *` tick drives `release-gate.yml` alone: it
 /// dispatches the nightly certification on `main` itself.
-const PRODUCTION: [(&str, &[&str]); 8] = [
+const PRODUCTION: [(&str, &[&str]); 9] = [
     ("*/15 * * * *", &["watchdog.yml"]),
+    ("*/30 * * * *", &["enterprise-occupancy.yml"]),
     ("17 0 * * *", &["preheat-cron.yml"]),
     ("*/10 * * * *", &["index-publish-cron.yml"]),
     ("5 * * * *", &["demand-feed.yml"]),

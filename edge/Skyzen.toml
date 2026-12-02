@@ -97,10 +97,10 @@ STOW_COST_BUDGET_MULTIPLIER = "1.0"
 # is missing here fails and is mailed. Retuning a cadence edits the cron in
 # both places, and `admin/tests/periodic_schedule.rs` pins the two sets
 # equal. UTC.
-STOW_PERIODIC_WORKFLOWS = '{"*/15 * * * *": ["watchdog.yml"], "17 0 * * *": ["preheat-cron.yml"], "*/10 * * * *": ["index-publish-cron.yml"], "5 * * * *": ["demand-feed.yml"], "0 13 * * *": ["build-failure-digest.yml"], "0 7 * * *": ["release-gate.yml"], "30 5 * * 1": ["preheat-projects.yml"], "0 6 * * 1": ["preheat-missed.yml"]}'
+STOW_PERIODIC_WORKFLOWS = '{"*/15 * * * *": ["watchdog.yml"], "*/30 * * * *": ["enterprise-occupancy.yml"], "17 0 * * *": ["preheat-cron.yml"], "*/10 * * * *": ["index-publish-cron.yml"], "5 * * * *": ["demand-feed.yml"], "0 13 * * *": ["build-failure-digest.yml"], "0 7 * * *": ["release-gate.yml"], "30 5 * * 1": ["preheat-projects.yml"], "0 6 * * 1": ["preheat-missed.yml"]}'
 
 [cloudflare.triggers]
-crons = ["*/15 * * * *", "17 0 * * *", "*/10 * * * *", "5 * * * *", "0 13 * * *", "0 7 * * *", "30 5 * * 1", "0 6 * * 1"]
+crons = ["*/15 * * * *", "*/30 * * * *", "17 0 * * *", "*/10 * * * *", "5 * * * *", "0 13 * * *", "0 7 * * *", "30 5 * * 1", "0 6 * * 1"]
 
 
 [[cloudflare.durable_objects.bindings]]
@@ -123,12 +123,6 @@ name = "STOW_POW_CHALLENGE_SECRET"
 # /api/v1/github/workflow-run — the scheduler's completion channel.
 [[secret]]
 name = "STOW_GITHUB_WEBHOOK_SECRET"
-
-# HMAC secret verifying enterprise/org workflow_job webhook deliveries to
-# /api/v1/github/workflow-run — isolated from STOW_GITHUB_WEBHOOK_SECRET so
-# enterprise occupancy signals cannot forge workflow_run build completions.
-[[secret]]
-name = "WORKFLOW_WEBHOOK_SECRET"
 
 # HMAC secret verifying newreleases.io deliveries to
 # /api/v1/newreleases/release — the new-stable-release wake for preheat.

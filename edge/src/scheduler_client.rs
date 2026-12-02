@@ -11,8 +11,7 @@ const SCHEDULER_SUBMIT_TRUSTED_URL: &str = "https://scheduler.internal/tasks/sub
 const SCHEDULER_SUBMIT_IDS_URL: &str = "https://scheduler.internal/tasks/submit/ids";
 const SCHEDULER_COMPLETE_RUN_URL: &str = "https://scheduler.internal/tasks/complete-run";
 const SCHEDULER_RUN_UPDATE_URL: &str = "https://scheduler.internal/tasks/run-update";
-const SCHEDULER_ENTERPRISE_JOB_UPDATE_URL: &str =
-    "https://scheduler.internal/enterprise/job-update";
+const SCHEDULER_ENTERPRISE_OCCUPANCY_URL: &str = "https://scheduler.internal/enterprise/occupancy";
 const SCHEDULER_REQUESTS_URL: &str = "https://scheduler.internal/requests";
 const SCHEDULER_STATUS_URL: &str = "https://scheduler.internal/status";
 const SCHEDULER_HEALTH_URL: &str = "https://scheduler.internal/health";
@@ -145,15 +144,15 @@ pub async fn send_task_run_update(
     send_json(namespace, SCHEDULER_RUN_UPDATE_URL, update).await
 }
 
-/// The enterprise `workflow_job` dynamic-yield channel (stow#1697):
-/// `POST /enterprise/job-update` tracks live non-`stow` GitHub-hosted jobs
-/// in memory so `stow` yields runner slots while developer CI is running
-/// or queued.
-pub async fn send_enterprise_job_update(
+/// The enterprise runner occupancy polling channel (stow#1819):
+/// `POST /enterprise/occupancy` records the 30-minute snapshot of active
+/// non-`stow` GitHub-hosted jobs in memory so `stow` yields runner slots
+/// while developer CI is running or queued.
+pub async fn send_enterprise_occupancy(
     namespace: &CfDurableNamespace,
-    update: &stow_types::api::EnterpriseJobUpdate,
+    snapshot: &stow_types::api::EnterpriseOccupancySnapshot,
 ) -> Result<(), SchedulerClientError> {
-    send_json(namespace, SCHEDULER_ENTERPRISE_JOB_UPDATE_URL, update).await
+    send_json(namespace, SCHEDULER_ENTERPRISE_OCCUPANCY_URL, snapshot).await
 }
 
 pub async fn get_status(

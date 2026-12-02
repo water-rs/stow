@@ -53,7 +53,7 @@ use stow_types::do_budgets::{
     DO_DURATION_CEILING_GB_S_MONTHLY, DO_OBJECTS, DO_REQUEST_ALLOWANCE_FRACTION,
     LONGEST_MONTH_SECONDS, SNAPSHOT_EVENT_THRESHOLD,
 };
-use stow_types::forwards::{self, JobForwards, RunForwards};
+use stow_types::forwards::{self, RunForwards};
 use stow_types::launch_model::{EventKind, LaunchModel};
 use stow_types::stow_error;
 
@@ -185,24 +185,6 @@ impl EventCost {
 /// Worker requests one build run's `workflow_run` deliveries bill.
 const RUN_DELIVERIES: f64 = RunForwards::DELIVERIES as f64;
 
-/// Worker requests one job's `workflow_job` deliveries bill (`queued`,
-/// `in_progress`, `completed`).
-const JOB_DELIVERIES: f64 = JobForwards::DELIVERIES as f64;
-
-/// Own-repo `workflow_job` Worker deliveries per `build-crate.yml` run
-/// (0 DO forwards: `OWN_REPO_JOB`).
-const OWN_BUILD_JOB_DELIVERIES: f64 = (forwards::BUILD_RUN_JOBS * JobForwards::DELIVERIES) as f64;
-
-/// Own-repo `workflow_job` Worker deliveries per `resolve-request.yml` run
-/// (0 DO forwards: `OWN_REPO_JOB`).
-const OWN_RESOLVE_JOB_DELIVERIES: f64 =
-    (forwards::RESOLVE_RUN_JOBS * JobForwards::DELIVERIES) as f64;
-
-/// Own-repo `workflow_job` Worker deliveries per `index-publish.yml` run
-/// (0 DO forwards: `OWN_REPO_JOB`).
-const OWN_INDEX_JOB_DELIVERIES: f64 =
-    (forwards::INDEX_PUBLISH_RUN_JOBS * JobForwards::DELIVERIES) as f64;
-
 /// Per-event costs, from the route handlers in `edge/src/api.rs` and
 /// the webhook in `edge/src/webhook.rs`. A route handler that is one
 /// scheduler call names it in its comment; the webhook's and the human
@@ -284,10 +266,7 @@ const EVENT_COSTS: &[EventCost] = &[
         ],
         claims: 0.0,
         worker_requests: forwards::human_request_worker_requests(true) as f64,
-        cpu: CpuPricing::Lanes(&[
-            ("human-lifecycle", 1.0),
-            ("workflow-callback", OWN_RESOLVE_JOB_DELIVERIES),
-        ]),
+        cpu: CpuPricing::Lanes(&[("human-lifecycle", 1.0)]),
         subrequests: 3.0,
         r2_ops: 0.0,
     },
@@ -349,20 +328,19 @@ const EVENT_COSTS: &[EventCost] = &[
         // One report per publish run (stow#940):
         // `api::record_published_index` makes one scheduler call, which
         // applies the run's slices and dispatches what they release
-        // inline. Worker requests: the report, the `index-publish.yml`
+        // inline. Worker requests: the report plus the `index-publish.yml`
         // run's `workflow_run` deliveries (`forwards::INDEX_PUBLISH_RUN`),
-        // and its executed jobs' own-repo `workflow_job` deliveries
-        // (`forwards::OWN_REPO_JOB`), all consumed without a DO forward.
+        // consumed without a DO forward.
         // A routine run is deltas in one body; a full membership over
         // one body (reset recovery, a first publish) is one request per
         // body, each a `(part)` drive plus the last one's `(full)`, a
         // rare operator-triggered cost the monthly model does not price.
         forwards: &[call("POST /index/published (full)", 1)],
         claims: 0.0,
-        worker_requests: 1.0 + RUN_DELIVERIES + OWN_INDEX_JOB_DELIVERIES,
+        worker_requests: 1.0 + RUN_DELIVERIES,
         cpu: CpuPricing::Lanes(&[
             ("index-report", 1.0),
-            ("index-requested", 1.0 + OWN_INDEX_JOB_DELIVERIES),
+            ("index-requested", 1.0),
             ("index-in-progress", 1.0),
             ("index-completed", 1.0),
         ]),
@@ -383,22 +361,25 @@ const EVENT_COSTS: &[EventCost] = &[
         r2_ops: 0.0,
     },
     EventCost {
-        kind: EventKind::EnterpriseJob,
-        route: "POST /api/v1/github/workflow-run (enterprise workflow_job)",
-        // Each external-repo GitHub-hosted job in the shared enterprise
-        // delivers `queued`, `in_progress` and `completed` to the Worker,
-        // and each forwards to `POST /enterprise/job-update`
-        // (`forwards::EXTERNAL_ENTERPRISE_JOB`, stow#1697, stow#1750).
-        // Worker CPU is conservatively bounded at `workflow-callback`
-        // (signed webhook + DO forward).
-        forwards: &[call(
-            "POST /enterprise/job-update",
-            forwards::EXTERNAL_ENTERPRISE_JOB.total(),
-        )],
+        kind: EventKind::EnterpriseOccupancyPoll,
+        route: "POST /api/v1/admin/enterprise/occupancy",
+        // Every 30 minutes (48/day = 1,440/mo), the Cron Trigger dispatches
+        // `enterprise-occupancy.yml` (`POST /periodic/dispatch`, 1 DO req)
+        // and the job posts one snapshot to
+        // `POST /api/v1/admin/enterprise/occupancy` → `POST /enterprise/occupancy`
+        // (1 DO req, 0 SQL rows; stow#1819).
+        forwards: &[
+            call("POST /periodic/dispatch", 1),
+            call("POST /enterprise/occupancy", 1),
+        ],
         claims: 0.0,
-        worker_requests: JOB_DELIVERIES,
-        cpu: CpuPricing::Lanes(&[("workflow-callback", JOB_DELIVERIES)]),
-        subrequests: 0.0,
+        worker_requests: 2.0 + RUN_DELIVERIES,
+        cpu: CpuPricing::Lanes(&[
+            ("preheat-scheduled", 1.0),
+            ("admin-status", 1.0),
+            ("index-requested", RUN_DELIVERIES),
+        ]),
+        subrequests: 1.0,
         r2_ops: 0.0,
     },
     EventCost {
@@ -427,11 +408,8 @@ const EVENT_COSTS: &[EventCost] = &[
         // One task is one `build-crate.yml` run the scheduler
         // dispatched: GitHub delivers each `workflow_run` action to the
         // Worker, and the webhook forwards what `OWN_BUILD_RUN` says —
-        // `completed` alone (stow#940). The org `workflow_job` webhook
-        // also delivers each executed job's `queued`/`in_progress`/
-        // `completed` events (`OWN_BUILD_JOB_DELIVERIES`, 0 DO forwards
-        // per `OWN_REPO_JOB`). The completion's inline dispatch is the
-        // build's claim, priced under `Build`. Worker CPU is conservatively
+        // `completed` alone (stow#940). The completion's inline dispatch is
+        // the build's claim, priced under `Build`. Worker CPU is conservatively
         // bounded at `workflow-callback` for every delivery.
         forwards: &[
             call(
@@ -444,11 +422,8 @@ const EVENT_COSTS: &[EventCost] = &[
             ),
         ],
         claims: 0.0,
-        worker_requests: RUN_DELIVERIES + OWN_BUILD_JOB_DELIVERIES,
-        cpu: CpuPricing::Lanes(&[(
-            "workflow-callback",
-            RUN_DELIVERIES + OWN_BUILD_JOB_DELIVERIES,
-        )]),
+        worker_requests: RUN_DELIVERIES,
+        cpu: CpuPricing::Lanes(&[("workflow-callback", RUN_DELIVERIES)]),
         subrequests: 1.0,
         r2_ops: 0.0,
     },
@@ -1932,17 +1907,13 @@ mod tests {
     /// another delivery moves this price with it.
     #[test]
     fn a_build_run_prices_its_forwards_and_its_deliveries() {
-        use stow_types::forwards::{
-            BUILD_RUN_JOBS, JobForwards, OWN_BUILD_RUN, OWN_REPO_JOB, RunForwards,
-        };
+        use stow_types::forwards::{OWN_BUILD_RUN, RunForwards};
         let cost = cost_of(stow_types::launch_model::EventKind::BuildCallback);
         assert!((cost.do_requests() - f64::from(OWN_BUILD_RUN.total())).abs() < 1e-12);
         assert!((cost.do_requests() - 1.0).abs() < 1e-12);
-        assert_eq!(OWN_REPO_JOB.total(), 0);
-        let expected_worker_requests =
-            f64::from(RunForwards::DELIVERIES + BUILD_RUN_JOBS * JobForwards::DELIVERIES);
+        let expected_worker_requests = f64::from(RunForwards::DELIVERIES);
         assert!((cost.worker_requests - expected_worker_requests).abs() < 1e-12);
-        assert!((cost.worker_requests - 9.0).abs() < 1e-12);
+        assert!((cost.worker_requests - 3.0).abs() < 1e-12);
         // Each forwarded action is a whole call to the route that
         // serves it; the `requested` delivery has no route.
         assert_eq!(OWN_BUILD_RUN.requested, 0);
@@ -1965,9 +1936,8 @@ mod tests {
     }
 
     /// A human request's lifecycle is three scheduler calls whether its
-    /// resolve run succeeds or fails, and eight Worker requests on the
-    /// success path (admit + 3 `workflow_run` + 3 own-repo `workflow_job` +
-    /// outcome).
+    /// resolve run succeeds or fails, and five Worker requests on the
+    /// success path (admit + 3 `workflow_run` + outcome).
     #[test]
     fn a_human_request_prices_its_whole_lifecycle() {
         use stow_types::forwards::{human_request_forwards, human_request_worker_requests};
@@ -1982,9 +1952,9 @@ mod tests {
         assert!(
             (cost.worker_requests - f64::from(human_request_worker_requests(true))).abs() < 1e-12
         );
-        assert!((cost.worker_requests - 8.0).abs() < 1e-12);
+        assert!((cost.worker_requests - 5.0).abs() < 1e-12);
         assert!(matches!(cost.cpu, super::CpuPricing::Lanes(rows)
-            if rows == [("human-lifecycle", 1.0), ("workflow-callback", 3.0)]));
+            if rows == [("human-lifecycle", 1.0)]));
     }
 
     /// The per-request counts of the events whose handler is a single
@@ -1996,9 +1966,9 @@ mod tests {
             (EventKind::EnqueueRedemption, 1.0, 1.0),
             (EventKind::RequestStatusRead, 1.0, 1.0),
             (EventKind::AdminOperation, 1.0, 1.0),
-            (EventKind::IndexPublish, 1.0, 10.0),
+            (EventKind::IndexPublish, 1.0, 4.0),
             (EventKind::HealthProbe, 1.0, 1.0),
-            (EventKind::EnterpriseJob, 3.0, 3.0),
+            (EventKind::EnterpriseOccupancyPoll, 2.0, 5.0),
             (EventKind::AlarmPass, 1.0, 0.0),
             (EventKind::SchedulerWake, 0.0, 0.0),
             (EventKind::Admission, 0.0, 1.0),
@@ -2018,33 +1988,32 @@ mod tests {
         }
     }
 
-    /// External-repo enterprise `workflow_job` updates are priced at nonzero
-    /// monthly frequency in both DO requests (`POST /enterprise/job-update`)
-    /// and Worker requests (stow#1750).
+    /// Periodic enterprise occupancy polling is priced at nonzero monthly
+    /// frequency in both DO requests (`POST /enterprise/occupancy`) and
+    /// Worker requests (stow#1819).
     #[test]
-    fn enterprise_jobs_price_their_do_forwards_and_deliveries() {
-        use stow_types::forwards::{EXTERNAL_ENTERPRISE_JOB, JobForwards};
+    fn enterprise_occupancy_polls_price_their_do_forwards_and_deliveries() {
         let model = model();
-        let jobs = model.monthly_events(stow_types::launch_model::EventKind::EnterpriseJob);
-        assert!(jobs > 0.0, "enterprise job cadence must be nonzero: {jobs}");
-        let cost = cost_of(stow_types::launch_model::EventKind::EnterpriseJob);
-        assert!((cost.do_requests() - f64::from(EXTERNAL_ENTERPRISE_JOB.total())).abs() < 1e-12);
-        assert!((cost.worker_requests - f64::from(JobForwards::DELIVERIES)).abs() < 1e-12);
+        let polls =
+            model.monthly_events(stow_types::launch_model::EventKind::EnterpriseOccupancyPoll);
+        assert!(
+            polls > 0.0,
+            "enterprise occupancy poll cadence must be nonzero: {polls}"
+        );
+        let cost = cost_of(stow_types::launch_model::EventKind::EnterpriseOccupancyPoll);
+        assert!((cost.do_requests() - 2.0).abs() < 1e-12);
+        assert!((cost.worker_requests - 5.0).abs() < 1e-12);
         assert!(
             cost.forwards
                 .iter()
-                .any(|f| f.row == "POST /enterprise/job-update" && f.requests > 0.0),
-            "POST /enterprise/job-update must be explicitly forwarded with nonzero count"
+                .any(|f| f.row == "POST /enterprise/occupancy" && f.requests > 0.0),
+            "POST /enterprise/occupancy must be explicitly forwarded with nonzero count"
         );
     }
 
     /// Drives priced in `preheat.rs` (measured in `preheat-cost-report.json`
     /// or counted as fixed wave/resubmit triggers).
-    const PREHEAT_DRIVES: &[&str] = &[
-        "POST /tasks/submit (preheat)",
-        "POST /preheat/release",
-        "POST /periodic/dispatch",
-    ];
+    const PREHEAT_DRIVES: &[&str] = &["POST /tasks/submit (preheat)", "POST /preheat/release"];
 
     /// Alternate branch, failure, overflow, or inline-dispatch variants of
     /// routes already priced in `EVENT_COSTS` / `Drives::new`.

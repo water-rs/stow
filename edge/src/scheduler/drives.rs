@@ -3489,18 +3489,17 @@ pub const DRIVES: &[Drive] = &[
         }),
     },
     Drive {
-        // stow#1697: in-memory enterprise yield map — zero SQLite reads or writes.
-        name: "POST /enterprise/job-update",
+        // stow#1819: in-memory enterprise occupancy snapshot — zero SQLite reads or writes.
+        name: "POST /enterprise/occupancy",
         setup: None,
         run: |_db, _shape, _settings, ctx| {
             Box::pin(async move {
-                let _ = routes::enterprise_job_update(
+                let _ = routes::enterprise_occupancy(
                     ctx.loaded(),
-                    &stow_types::api::EnterpriseJobUpdate {
-                        job_id: 99_999_001,
-                        family: RunnerFamily::Linux,
-                        active: true,
-                        queued: true,
+                    &stow_types::api::EnterpriseOccupancySnapshot {
+                        total: 1,
+                        macos: 0,
+                        has_queued: true,
                     },
                     now_ms(),
                 );
@@ -3509,13 +3508,12 @@ pub const DRIVES: &[Drive] = &[
         },
         cleanup: Some(|_db, _shape, _settings, ctx| {
             Box::pin(async move {
-                let _ = routes::enterprise_job_update(
+                let _ = routes::enterprise_occupancy(
                     ctx.loaded(),
-                    &stow_types::api::EnterpriseJobUpdate {
-                        job_id: 99_999_001,
-                        family: RunnerFamily::Linux,
-                        active: false,
-                        queued: false,
+                    &stow_types::api::EnterpriseOccupancySnapshot {
+                        total: 0,
+                        macos: 0,
+                        has_queued: false,
                     },
                     now_ms(),
                 );

@@ -952,8 +952,8 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 150,
     },
     DriveBudget {
-        // stow#1697: in-memory enterprise yield map with 60m TTL — zero SQLite I/O.
-        name: "POST /enterprise/job-update",
+        // stow#1819: in-memory enterprise occupancy snapshot with 45m TTL — zero SQLite I/O.
+        name: "POST /enterprise/occupancy",
         statements: 0,
         rows_read: 0,
         rows_written: 0,

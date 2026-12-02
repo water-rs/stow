@@ -102,13 +102,13 @@ pub struct LaunchRates {
     /// operator's decision, not a measurement: once a minute
     /// (stow#940).
     pub health_probes_per_day: f64,
-    /// External-repo GitHub-hosted `workflow_job` lifecycles per day.
+    /// Periodic enterprise occupancy polls per day (stow#1819).
     ///
-    /// Flat org cadence, not install-scaled: each job delivers `queued`,
-    /// `in_progress` and `completed` to `POST /api/v1/github/workflow-run`
-    /// and forwards each to `POST /enterprise/job-update` (stow#1697,
-    /// stow#1750).
-    pub enterprise_jobs_per_day: f64,
+    /// Flat cadence, not install-scaled: `enterprise-occupancy.yml` polls
+    /// active non-`stow` GitHub-hosted jobs every 30 minutes (48/day) and
+    /// posts one snapshot to `POST /api/v1/admin/enterprise/occupancy` →
+    /// `POST /enterprise/occupancy`.
+    pub enterprise_occupancy_polls_per_day: f64,
     /// Expected scheduler Durable Object wakes per day from isolate
     /// evictions and deploys (stow#936): flat cadence, not install-scaled.
     /// Each wake replays the snapshot and log tail inside the incoming
@@ -184,9 +184,9 @@ pub enum EventKind {
     BuildCallback,
     /// [`LaunchRates::health_probes_per_day`]
     HealthProbe,
-    /// [`LaunchRates::enterprise_jobs_per_day`] — external-repo hosted
-    /// `workflow_job` lifecycles forwarding to `POST /enterprise/job-update`.
-    EnterpriseJob,
+    /// [`LaunchRates::enterprise_occupancy_polls_per_day`] — 30-minute
+    /// enterprise occupancy snapshots posted to `POST /enterprise/occupancy`.
+    EnterpriseOccupancyPoll,
     /// Scheduler alarm passes — the wakes only a timer can cause, since
     /// a completion, a slice report and a request outcome dispatch
     /// inside their own request (stow#940): one age-gated wake per
@@ -217,7 +217,7 @@ impl EventKind {
         Self::Build,
         Self::BuildCallback,
         Self::HealthProbe,
-        Self::EnterpriseJob,
+        Self::EnterpriseOccupancyPoll,
         Self::AlarmPass,
         Self::SchedulerWake,
     ];
@@ -276,7 +276,7 @@ impl LaunchModel {
             EventKind::AdminOperation => self.rates.admin_operations_per_day,
             EventKind::IndexPublish => self.rates.index_publishes_per_day,
             EventKind::HealthProbe => self.rates.health_probes_per_day,
-            EventKind::EnterpriseJob => self.rates.enterprise_jobs_per_day,
+            EventKind::EnterpriseOccupancyPoll => self.rates.enterprise_occupancy_polls_per_day,
             EventKind::HumanTask => {
                 self.daily_events(EventKind::HumanRequest) * self.ratios.tasks_per_human_request
             }
@@ -369,7 +369,7 @@ mod tests {
                 admin_operations_per_day: 0.0,
                 index_publishes_per_day: 0.0,
                 health_probes_per_day: 0.0,
-                enterprise_jobs_per_day: 0.0,
+                enterprise_occupancy_polls_per_day: 0.0,
                 scheduler_wakes_per_day: 0.0,
             },
             ratios: LaunchRatios {
@@ -442,14 +442,14 @@ mod tests {
         assert!((model.monthly_events(EventKind::HealthProbe) - 43_200.0).abs() < 1e-9);
     }
 
-    /// Enterprise jobs are a flat org cadence, independent of install count.
+    /// Enterprise occupancy polls are a flat cadence, independent of install count.
     #[test]
-    fn enterprise_jobs_are_a_flat_cadence() {
+    fn enterprise_occupancy_polls_are_a_flat_cadence() {
         let mut model = model(14, 365, 30);
-        model.rates.enterprise_jobs_per_day = 500.0;
-        assert!((model.monthly_events(EventKind::EnterpriseJob) - 15_000.0).abs() < 1e-9);
+        model.rates.enterprise_occupancy_polls_per_day = 48.0;
+        assert!((model.monthly_events(EventKind::EnterpriseOccupancyPoll) - 1_440.0).abs() < 1e-9);
         model.scale.installs = 1;
-        assert!((model.monthly_events(EventKind::EnterpriseJob) - 15_000.0).abs() < 1e-9);
+        assert!((model.monthly_events(EventKind::EnterpriseOccupancyPoll) - 1_440.0).abs() < 1e-9);
     }
 
     #[test]

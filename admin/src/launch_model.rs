@@ -319,13 +319,12 @@ const TASKS_PER_HUMAN_REQUEST: f64 = 5.0;
 /// window measurement.
 const HEALTH_PROBES_PER_DAY: f64 = 24.0 * 60.0;
 
-/// External-repo GitHub-hosted `workflow_job` lifecycles per day.
+/// Periodic enterprise runner occupancy polls per day (stow#1819).
 ///
-/// Flat org cadence, not install-scaled (stow#1697, stow#1750): each job
-/// sends three `workflow_job` deliveries (`queued`, `in_progress`,
-/// `completed`), each forwarding to `POST /enterprise/job-update`
-/// (500 jobs/day = 15k jobs/mo = 45k DO requests/mo).
-const ENTERPRISE_JOBS_PER_DAY: f64 = 500.0;
+/// Flat 30-minute cadence, not install-scaled: `enterprise-occupancy.yml`
+/// polls every 30 minutes (48/day = 1,440/mo) and posts one
+/// `EnterpriseOccupancySnapshot` to `POST /api/v1/admin/enterprise/occupancy`.
+const ENTERPRISE_OCCUPANCY_POLLS_PER_DAY: f64 = 48.0;
 
 /// Expected scheduler Durable Object wakes per day from isolate evictions
 /// and deploys (stow#936): one per hour (720 wakes/month) bounds cold-wake
@@ -612,7 +611,7 @@ pub fn derive_model(snapshot: &WindowSnapshot) -> stow_types::error::Result<Laun
             admin_operations_per_day: round4(per_day(admin_operations)),
             index_publishes_per_day: round4(per_day(index_publishes)),
             health_probes_per_day: HEALTH_PROBES_PER_DAY,
-            enterprise_jobs_per_day: ENTERPRISE_JOBS_PER_DAY,
+            enterprise_occupancy_polls_per_day: ENTERPRISE_OCCUPANCY_POLLS_PER_DAY,
             scheduler_wakes_per_day: SCHEDULER_WAKES_PER_DAY,
         },
         ratios: LaunchRatios {
@@ -667,7 +666,10 @@ fn render_model(model: &LaunchModel) -> String {
         ("build", EventKind::Build),
         ("build callback", EventKind::BuildCallback),
         ("health probe", EventKind::HealthProbe),
-        ("enterprise job", EventKind::EnterpriseJob),
+        (
+            "enterprise occupancy poll",
+            EventKind::EnterpriseOccupancyPoll,
+        ),
         ("alarm pass", EventKind::AlarmPass),
         ("scheduler wake", EventKind::SchedulerWake),
     ] {
