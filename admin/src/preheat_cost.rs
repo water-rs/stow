@@ -328,7 +328,7 @@ async fn lane_plan(lane: &str, dir: &Path) -> stow_types::error::Result<LanePlan
         });
     }
     let plan_path = dir.join("plan.json");
-    if lane == "projects" {
+    if lane == "projects" || lane.starts_with("projects-") {
         let envelope: Planned<ProjectsPlan, SubmitOutcome> = read_json(&plan_path).await?;
         Ok(LanePlan {
             submit_failures: envelope
@@ -921,5 +921,52 @@ mod tests {
             ),
         ]);
         assert!(overlap.is_err());
+    }
+
+    #[tokio::test]
+    async fn production_lanes_accepts_sharded_projects_directories() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let binaries_plan = serde_json::to_string(&crate::render::Planned {
+            dry_run: true,
+            plan: crate::preheat::BinariesPlan {
+                trees: Vec::new(),
+                per_binary: Vec::new(),
+                skipped: Vec::new(),
+            },
+            result: Option::<crate::projects::SubmitOutcome>::None,
+        })
+        .expect("serialize binaries plan");
+        let projects_plan = serde_json::to_string(&crate::render::Planned {
+            dry_run: true,
+            plan: crate::projects::ProjectsPlan {
+                file: "projects-shard.toml".to_owned(),
+                trees: Vec::new(),
+                per_repo: Vec::new(),
+                out_of_scope: Vec::new(),
+                skipped: Vec::new(),
+                submit_failed: Vec::new(),
+            },
+            result: Option::<crate::projects::SubmitOutcome>::None,
+        })
+        .expect("serialize projects plan");
+        for (dir_name, body) in [
+            ("01-top-binaries", binaries_plan.as_str()),
+            ("02-projects-1", projects_plan.as_str()),
+            ("03-projects-2", projects_plan.as_str()),
+        ] {
+            let lane_dir = root.path().join(dir_name);
+            tokio::fs::create_dir_all(&lane_dir).await.expect("mkdir");
+            tokio::fs::write(lane_dir.join("exit"), "0\n")
+                .await
+                .expect("write exit");
+            tokio::fs::write(lane_dir.join("plan.json"), body)
+                .await
+                .expect("write plan");
+        }
+        let lanes = super::production_lanes(root.path())
+            .await
+            .expect("parse sharded production lanes");
+        let names: Vec<&str> = lanes.iter().map(|lane| lane.lane.as_str()).collect();
+        assert_eq!(names, vec!["top-binaries", "projects-1", "projects-2"]);
     }
 }

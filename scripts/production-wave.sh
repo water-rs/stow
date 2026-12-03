@@ -30,6 +30,10 @@
 # count refuses.
 #
 # Tunables (env):
+#   STOW_PRODUCTION_WAVE_SHARD     which shard to run (default "all"; one of
+#                                  all, top-binaries, projects-1, projects-2,
+#                                  projects-3, projects-4; also selectable via
+#                                  `--shard <shard>`)
 #   STOW_PRODUCTION_WAVE_WORK_DIR  work dir instead of a fresh mktemp
 #                                  (must be empty)
 #   STOW_PRODUCTION_WAVE_LIMIT     --limit of `preheat top-binaries`
@@ -58,6 +62,32 @@ set -m
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREHEAT_ADMIN_WORKFLOW="$REPO_ROOT/.github/workflows/preheat-admin.yml"
 LANE_DEADLINE="${STOW_PRODUCTION_WAVE_DEADLINE:-5400}"
+
+SHARD="${STOW_PRODUCTION_WAVE_SHARD:-all}"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --shard)
+            [ "$#" -ge 2 ] || { echo "[production-wave] ERROR: --shard requires a value" >&2; exit 1; }
+            SHARD="$2"
+            shift 2
+            ;;
+        --shard=*)
+            SHARD="${1#--shard=}"
+            shift
+            ;;
+        *)
+            echo "[production-wave] ERROR: unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+case "$SHARD" in
+    all|top-binaries|projects-1|projects-2|projects-3|projects-4) ;;
+    *)
+        echo "[production-wave] ERROR: unknown shard '$SHARD' (expected: all, top-binaries, projects-1..4)" >&2
+        exit 1
+        ;;
+esac
 
 export RUSTUP_TOOLCHAIN="${STOW_E2E_TOOLCHAIN:-stable}"
 
@@ -182,6 +212,7 @@ if ! RUSTUP_TOOLCHAIN="$RUSTC_VERSION" rustc --version >/dev/null 2>&1; then
 fi
 
 log "work dir: $WORK_DIR"
+log "shard: $SHARD"
 log "resolve root: $RESOLVE_ROOT"
 log "rustc $RUSTC_VERSION; limit $LIMIT; targets $TARGETS; lane deadline ${LANE_DEADLINE}s"
 
@@ -215,11 +246,50 @@ start_lane() {
     log "started lane $2 (pid $!)"
 }
 
-start_lane 01 top-binaries top-binaries \
-    --targets "$TARGETS" --rustc-version "$RUSTC_VERSION" --limit "$LIMIT"
-start_lane 02 projects projects submit \
-    --file "$REPO_ROOT/preheat/projects.toml" \
-    --targets "$TARGETS" --rustc-version "$RUSTC_VERSION"
+write_projects_shard() {
+    local shard_index="$1" shard_total="$2" out_file="$3"
+    require_command python3
+    python3 - "$shard_index" "$shard_total" "$REPO_ROOT/preheat/projects.toml" "$out_file" <<'PY'
+import json, sys, tomllib
+shard_idx = int(sys.argv[1]) - 1
+shard_count = int(sys.argv[2])
+with open(sys.argv[3], "rb") as f:
+    data = tomllib.load(f)
+projects = data.get("project", [])
+selected = [p for i, p in enumerate(projects) if i % shard_count == shard_idx]
+if not selected:
+    sys.exit(f"projects shard {shard_idx + 1}/{shard_count} selected 0 projects")
+with open(sys.argv[4], "w", encoding="utf-8") as out:
+    for entry in selected:
+        out.write("[[project]]\n")
+        for key, value in entry.items():
+            out.write(f"{key} = {json.dumps(value)}\n")
+        out.write("\n")
+PY
+}
+
+case "$SHARD" in
+    all)
+        start_lane 01 top-binaries top-binaries \
+            --targets "$TARGETS" --rustc-version "$RUSTC_VERSION" --limit "$LIMIT"
+        start_lane 02 projects projects submit \
+            --file "$REPO_ROOT/preheat/projects.toml" \
+            --targets "$TARGETS" --rustc-version "$RUSTC_VERSION"
+        ;;
+    top-binaries)
+        start_lane 01 top-binaries top-binaries \
+            --targets "$TARGETS" --rustc-version "$RUSTC_VERSION" --limit "$LIMIT"
+        ;;
+    projects-1|projects-2|projects-3|projects-4)
+        shard_num="${SHARD#projects-}"
+        shard_order="0$((shard_num + 1))"
+        shard_file="$WORK_DIR/projects-${shard_num}.toml"
+        write_projects_shard "$shard_num" 4 "$shard_file"
+        start_lane "$shard_order" "$SHARD" projects submit \
+            --file "$shard_file" \
+            --targets "$TARGETS" --rustc-version "$RUSTC_VERSION"
+        ;;
+esac
 
 for i in "${!LANE_PIDS[@]}"; do
     wait "${LANE_PIDS[$i]}" || die "lane runner ${LANE_NAMES[$i]} failed"
