@@ -487,6 +487,29 @@ fn release_gate_parallelizes_cost_legs_without_dropping_coverage() {
 fn release_gate_projects_monthly_cloudflare_quotas() {
     let wf = load_yaml(".github/workflows/release-gate.yml");
 
+    // `production-wave` shards across `top-binaries` and 4 disjoint slices of
+    // `preheat/projects.toml` without fail-fast.
+    assert_eq!(
+        at(&wf, "jobs.production-wave.strategy.fail-fast")
+            .map(scalar)
+            .as_deref(),
+        Some("false")
+    );
+    let wave_shards: BTreeSet<String> =
+        string_list(at(&wf, "jobs.production-wave.strategy.matrix.shard"))
+            .into_iter()
+            .collect();
+    assert_eq!(
+        wave_shards,
+        BTreeSet::from([
+            "top-binaries".to_owned(),
+            "projects-1".to_owned(),
+            "projects-2".to_owned(),
+            "projects-3".to_owned(),
+            "projects-4".to_owned(),
+        ])
+    );
+
     // `projection` enforces monthly Cloudflare DO (90%) and Worker (80%)
     // allowances over the sharded traffic-cost, preheat-cost, and
     // production-wave artifacts (stow#1820).
@@ -513,6 +536,7 @@ fn release_gate_projects_monthly_cloudflare_quotas() {
         .find(|run| run.contains("traffic-cost project"))
         .expect("projection must run `traffic-cost project`");
     for needle in [
+        "preheat cost production",
         "budget-small.json",
         "budget-after.json",
         "worker-cpu.json",
