@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/water-rs/stow/compare/types/v0.22.4...types/v0.22.5) - 2026-12-03
+
+### Other
+
+- *(edge)* settle Actions runs in batch alarms instead of workflow_run webhooks
+- *(scheduler,admin)* replace enterprise workflow_job webhook with 30m occupancy polling
+
 ## [0.22.3](https://github.com/water-rs/stow/compare/types/v0.22.2...types/v0.22.3) - 2026-12-02
 
 ### Fixed
