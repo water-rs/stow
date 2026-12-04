@@ -715,6 +715,73 @@ impl Edge {
             .await
     }
 
+    /// `post_json` for idempotent POST routes under `backoff`: re-mints the
+    /// OIDC bearer on every attempt, retries transient statuses
+    /// (408/429/500/502/503/504) honoring `Retry-After` as well as transport
+    /// and stream failures (such as `H3_MESSAGE_ERROR`), and fails fast on
+    /// non-transient 4xxs and on 503 dispatch-freeze refusals
+    /// (`"code":"dispatch_frozen"` / `"dispatch is frozen"`).
+    pub(crate) async fn post_json_retried<
+        B: serde::Serialize + Sync,
+        T: serde::de::DeserializeOwned,
+    >(
+        &self,
+        path: &str,
+        body: &B,
+        mut backoff: Backoff,
+    ) -> stow_types::error::Result<T> {
+        let url = format!("{}{path}", self.base);
+        loop {
+            let (error_summary, retry_after) =
+                match self.post_send(path, body, REQUEST_TIMEOUT).await? {
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        if response.status().is_success() {
+                            match response.into_bytes().await {
+                                Ok(bytes) => {
+                                    return serde_json::from_slice(&bytes)
+                                        .map_err(|error| stow_error!("decode {url}: {error}"));
+                                }
+                                Err(error) => (error.to_string(), None),
+                            }
+                        } else {
+                            let retry_after = retry_after_hint(response.headers());
+                            let body_text = response.into_string().await.unwrap_or_default();
+                            if !is_transient_status(status)
+                                || is_dispatch_frozen_503(status, &body_text)
+                            {
+                                return Err(stow_error!("POST {url}: HTTP {status}: {body_text}"));
+                            }
+                            (format!("HTTP {status}: {body_text}"), retry_after)
+                        }
+                    }
+                    Err(error) => match &error {
+                        zenwave::Error::Http {
+                            status, response, ..
+                        } => {
+                            let status_u16 = status.as_u16();
+                            let body_text = response.body_text.as_deref().unwrap_or_default();
+                            if !is_transient_status(status_u16)
+                                || is_dispatch_frozen_503(status_u16, body_text)
+                            {
+                                return Err(stow_error!("POST {url}: {error}"));
+                            }
+                            let retry_after = error
+                                .response()
+                                .and_then(|resp| retry_after_hint(resp.headers()));
+                            (error.to_string(), retry_after)
+                        }
+                        _ => (error.to_string(), None),
+                    },
+                };
+            let Some(wait) = backoff.next_wait(retry_after) else {
+                return Err(stow_error!("POST {url}: {error_summary}"));
+            };
+            tracing::warn!(%url, error = %error_summary, wait = ?wait, "edge POST transient; retrying");
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// `POST` a JSON body to an edge path — the one transport every
     /// JSON/unit/stream caller shares: bearer + version header +
     /// timeout. The nested result keeps the send's typed outcome
@@ -848,6 +915,34 @@ impl Edge {
     ) -> stow_types::error::Result<zenwave::Response> {
         self.post_response(path, body, REQUEST_TIMEOUT).await
     }
+}
+
+/// Whether a 503 response is a deliberate dispatch freeze (permanent until an
+/// operator clears it) rather than transient scheduler overload or gateway loss.
+fn is_dispatch_frozen_503(status: u16, body: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct CodedError<'a> {
+        #[serde(default)]
+        code: Option<&'a str>,
+        #[serde(default)]
+        error: Option<&'a str>,
+    }
+    if status != 503 {
+        return false;
+    }
+    if let Ok(parsed) = serde_json::from_str::<CodedError<'_>>(body) {
+        if parsed.code == Some("dispatch_frozen") {
+            return true;
+        }
+        if parsed
+            .error
+            .is_some_and(|msg| msg.to_ascii_lowercase().contains("dispatch is frozen"))
+        {
+            return true;
+        }
+    }
+    body.to_ascii_lowercase().contains("dispatch is frozen")
+        || body.contains(r#""code":"dispatch_frozen""#)
 }
 
 /// Whether the Actions OIDC mint endpoint is advertised — both env vars
@@ -1655,7 +1750,7 @@ pub(crate) async fn submit(
     trees: &[stow_types::api::SubmissionTree],
 ) -> stow_types::error::Result<SchedulerSubmitResponse> {
     let response: SchedulerSubmitResponse = edge
-        .post_json("/api/v1/scheduler/tasks/submit", &trees)
+        .post_json_retried("/api/v1/scheduler/tasks/submit", &trees, Backoff::new())
         .await?;
     tracing::info!(
         submitted = response.submitted,
@@ -1785,5 +1880,103 @@ mod tests {
         })
         .expect("run drives the future");
         std::fs::remove_file(&path).expect("remove probe file");
+    }
+
+    #[tokio::test]
+    async fn post_json_retried_retries_transient_503_and_drop_and_honors_retry_after() {
+        use crate::test_server::{Loopback, Step};
+        use stow_types::transient::Backoff;
+
+        let server = Loopback::start(vec![
+            Step::Respond {
+                status: 503,
+                retry_after: Some(1),
+                body: r#"{"error":"scheduler overloaded; retry later","code":"scheduler_overloaded"}"#,
+            },
+            Step::Drop,
+            Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"submitted":1,"inserted":1,"dropped":0}"#,
+            },
+        ])
+        .await;
+        let edge = super::Edge::for_test(server.url.clone());
+        let response: stow_types::api::SchedulerSubmitResponse = edge
+            .post_json_retried(
+                "/api/v1/scheduler/tasks/submit",
+                &serde_json::json!([]),
+                Backoff::new(),
+            )
+            .await
+            .expect("transient 503 and drop should recover");
+        assert_eq!(response.inserted, 1);
+        let seen = server.join().await;
+        assert_eq!(seen.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn post_json_retried_fails_fast_on_dispatch_frozen_503() {
+        use crate::test_server::{Loopback, Step};
+        use stow_types::transient::Backoff;
+
+        let server = Loopback::start(vec![
+            Step::Respond {
+                status: 503,
+                retry_after: None,
+                body: r#"{"error":"dispatch is frozen: manual freeze by ops","code":"dispatch_frozen"}"#,
+            },
+            Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"submitted":1,"inserted":1,"dropped":0}"#,
+            },
+        ])
+        .await;
+        let edge = super::Edge::for_test(server.url.clone());
+        let error = edge
+            .post_json_retried::<_, stow_types::api::SchedulerSubmitResponse>(
+                "/api/v1/scheduler/tasks/submit",
+                &serde_json::json!([]),
+                Backoff::new(),
+            )
+            .await
+            .expect_err("dispatch_frozen 503 must fail fast without retrying");
+        assert!(
+            error.to_string().contains("503") || error.to_string().contains("dispatch is frozen"),
+            "unexpected error: {error}"
+        );
+        let seen = server.join().await;
+        assert_eq!(seen.len(), 1, "dispatch_frozen 503 must not be retried");
+    }
+
+    #[tokio::test]
+    async fn post_json_retried_fails_fast_on_client_4xx() {
+        use crate::test_server::{Loopback, Step};
+        use stow_types::transient::Backoff;
+
+        let server = Loopback::start(vec![
+            Step::Respond {
+                status: 400,
+                retry_after: None,
+                body: r#"{"error":"bad payload"}"#,
+            },
+            Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"submitted":1,"inserted":1,"dropped":0}"#,
+            },
+        ])
+        .await;
+        let edge = super::Edge::for_test(server.url.clone());
+        edge.post_json_retried::<_, stow_types::api::SchedulerSubmitResponse>(
+            "/api/v1/scheduler/tasks/submit",
+            &serde_json::json!([]),
+            Backoff::new(),
+        )
+        .await
+        .expect_err("400 must fail fast");
+        let seen = server.join().await;
+        assert_eq!(seen.len(), 1, "400 must not be retried");
     }
 }

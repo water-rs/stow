@@ -110,7 +110,7 @@ where
                     return Err(error);
                 }
                 skyzen::log_endpoint_error(error.as_ref(), &method, &path);
-                let mut response = skyzen::error_response(&error);
+                let mut response = crate::errors::scheduler_overloaded_response();
                 response.extensions_mut().insert(OverloadFault);
                 response
             }
@@ -261,6 +261,21 @@ mod tests {
         let response = endpoint.respond(&mut request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.extensions().get::<OverloadFault>().is_some());
+        assert_eq!(
+            response
+                .headers()
+                .get(skyzen::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let body: serde_json::Value = response.into_body().into_json().await.expect("json");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "scheduler overloaded; retry later",
+                "code": "scheduler_overloaded",
+            })
+        );
         assert_eq!(log.points.lock().expect("points").len(), 1);
     }
 

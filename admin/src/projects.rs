@@ -1194,11 +1194,12 @@ pub async fn submit_ids_chunked(
     };
     for chunk in entries.chunks(SUBMIT_IDS_CHUNK) {
         let response: stow_types::api::SubmitTaskIdsResponse = edge
-            .post_json(
+            .post_json_retried(
                 "/api/v1/scheduler/tasks/submit-ids",
                 &stow_types::api::SubmitTaskIdsRequest {
                     tasks: chunk.to_vec(),
                 },
+                Backoff::new(),
             )
             .await?;
         outcome.batches += 1;

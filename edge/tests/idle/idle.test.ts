@@ -486,8 +486,12 @@ describe("scheduler idle proof (stow#593)", () => {
 		expect(await getAlarm(stub)).toBeNull();
 		await expectQuiescent(stub, { pending: 1 });
 
-		// The freeze also declines trusted submits with its reason.
+		// The freeze also declines trusted submits with its unredacted reason and code.
 		const refused = await submitTrusted(stub, [enqueue("idle-frozen-2")]);
 		expect(refused.status).toBe(503);
+		expect(refused.body).toEqual({
+			error: expect.stringContaining("dispatch is frozen:"),
+			code: "dispatch_frozen",
+		});
 	});
 });

@@ -2552,24 +2552,15 @@ pub const DRIVES: &[Drive] = &[
                 )
                 .await
                 .map_err(text)?;
-                let claimed = focused_claim_pass(db, settings, ctx).await?;
-                *ctx.bound.lock().expect("drive binding") = None;
-                ctx.set_bound(BoundRun {
-                    task: claimed.join(","),
-                    run: 0,
-                });
+                let _ = routes::admit_backlog(ctx.loaded(), db, settings)
+                    .await
+                    .map_err(text)?;
+                let _plan = routes::wake_plan(ctx.loaded(), settings, now_ms());
                 Ok(())
             })
         },
         cleanup: Some(|db, _shape, _settings, ctx| {
             Box::pin(async move {
-                let claimed = ctx.bound_run()?.task;
-                let ids = claimed
-                    .split(',')
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                restore_claimed(ctx, db, ids).await?;
                 routes::slice_reports(
                     ctx.loaded(),
                     db,
@@ -2595,13 +2586,13 @@ pub const DRIVES: &[Drive] = &[
         // The part path of a full report larger than one request body
         // (a store-reset reconcile, a first publish): every body but a
         // slice's last stages its part - one bounded `SliceReport`
-        // append, no flips, the same `dispatch_pending` tail. The final
-        // part costs what the `(full)` drive measures (its append plus
-        // the flips of the whole membership), so the report's cost is
-        // one `(part)` per staged body plus one `(full)`. Part 0 of two
-        // on the dedicated slice stages the fixture's membership; the
-        // cleanup supersedes it with the empty whole report the `(full)`
-        // drive leaves, so nothing stays staged.
+        // append, no flips, plus `wake_plan`. The final part costs what
+        // the `(full)` drive measures (its append plus the flips of the
+        // whole membership), so the report's cost is one `(part)` per
+        // staged body plus one `(full)`. Part 0 of two on the dedicated
+        // slice stages the fixture's membership; the cleanup supersedes
+        // it with the empty whole report the `(full)` drive leaves, so
+        // nothing stays staged.
         name: "POST /index/published (part)",
         setup: None,
         run: |db, _shape, settings, ctx| {
@@ -2624,24 +2615,15 @@ pub const DRIVES: &[Drive] = &[
                 )
                 .await
                 .map_err(text)?;
-                let claimed = focused_claim_pass(db, settings, ctx).await?;
-                *ctx.bound.lock().expect("drive binding") = None;
-                ctx.set_bound(BoundRun {
-                    task: claimed.join(","),
-                    run: 0,
-                });
+                let _ = routes::admit_backlog(ctx.loaded(), db, settings)
+                    .await
+                    .map_err(text)?;
+                let _plan = routes::wake_plan(ctx.loaded(), settings, now_ms());
                 Ok(())
             })
         },
         cleanup: Some(|db, _shape, _settings, ctx| {
             Box::pin(async move {
-                let claimed = ctx.bound_run()?.task;
-                let ids = claimed
-                    .split(',')
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                restore_claimed(ctx, db, ids).await?;
                 routes::slice_reports(
                     ctx.loaded(),
                     db,
@@ -2692,23 +2674,15 @@ pub const DRIVES: &[Drive] = &[
                 )
                 .await
                 .map_err(text)?;
-                let claimed = focused_claim_pass(db, settings, ctx).await?;
-                ctx.set_bound(BoundRun {
-                    task: claimed.join(","),
-                    run: 0,
-                });
+                let _ = routes::admit_backlog(ctx.loaded(), db, settings)
+                    .await
+                    .map_err(text)?;
+                let _plan = routes::wake_plan(ctx.loaded(), settings, now_ms());
                 Ok(())
             })
         },
         cleanup: Some(|db, shape, _settings, ctx| {
             Box::pin(async move {
-                let claimed = ctx.bound_run()?.task;
-                let ids = claimed
-                    .split(',')
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                restore_claimed(ctx, db, ids).await?;
                 let (added, retired) = fixture::delta_slice_report(shape);
                 let live = delta_slice_generation(ctx)?;
                 routes::slice_reports(
@@ -3634,9 +3608,9 @@ pub const DRIVES: &[Drive] = &[
     },
     Drive {
         // `index/published` with claimable work behind it: the report's
-        // append plus the inline pass over one outbound round — on wasm
-        // the real `published_index_pass`, on host the same store half
-        // with synthetic bindings.
+        // append, backlog admission, and alarm plan — on wasm the real
+        // `published_index_pass`, on host the same store half. No inline
+        // claiming; newly released dependents dispatch on the alarm pass.
         name: "POST /index/published (dispatching)",
         setup: None,
         run: |db, _shape, settings, ctx| {
@@ -3652,7 +3626,7 @@ pub const DRIVES: &[Drive] = &[
                     retired: Vec::new(),
                 };
                 #[cfg(target_arch = "wasm32")]
-                let claimed = {
+                {
                     let env = ctx
                         .env
                         .as_ref()
@@ -3672,57 +3646,24 @@ pub const DRIVES: &[Drive] = &[
                         DRIVE_ACTOR,
                     )
                     .await
-                    .map_err(text)?
-                };
+                    .map_err(text)?;
+                }
                 #[cfg(not(target_arch = "wasm32"))]
-                let claimed = {
+                {
                     let now = now_ms();
                     routes::slice_reports(ctx.loaded(), db, vec![slice], Some(DRIVE_ACTOR), now)
                         .await
                         .map_err(text)?;
-                    let claims = routes::claim_pass(
-                        ctx.loaded(),
-                        db,
-                        settings,
-                        now,
-                        u32::try_from(crate::fetch_guard::MAX_OUTBOUND_INFLIGHT)
-                            .expect("the outbound bound fits u32"),
-                    )
-                    .await
-                    .map_err(text)?;
-                    let bindings: Vec<DispatchBinding> = claims
-                        .iter()
-                        .zip(HOST_RUN_BASE..)
-                        .map(|(claim, run)| DispatchBinding {
-                            task_id: claim.task_id.clone(),
-                            generation: claim.generation,
-                            run_id: run.to_string(),
-                        })
-                        .collect();
-                    routes::settle_dispatch(ctx.loaded(), db, bindings, Vec::new(), now)
+                    let _ = routes::admit_backlog(ctx.loaded(), db, settings)
                         .await
                         .map_err(text)?;
-                    claims
-                        .into_iter()
-                        .map(|claim| claim.task_id)
-                        .collect::<Vec<_>>()
-                };
-                ctx.set_bound(BoundRun {
-                    task: claimed.join(","),
-                    run: 0,
-                });
+                    let _plan = routes::wake_plan(ctx.loaded(), settings, now);
+                }
                 Ok(())
             })
         },
         cleanup: Some(|db, _shape, _settings, ctx| {
             Box::pin(async move {
-                let claimed = ctx.bound_run()?.task;
-                let ids = claimed
-                    .split(',')
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                restore_claimed(ctx, db, ids).await?;
                 routes::slice_reports(
                     ctx.loaded(),
                     db,

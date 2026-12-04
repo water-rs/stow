@@ -928,9 +928,10 @@ const MAX_COMPLETED_PAGES: usize = 4;
 /// Maximum missing bound in-flight claims settled in one alarm pass. Keeps
 /// combined subrequests (GHCR records verify + failure checks + refill
 /// dispatches) safely within Cloudflare Workers' per-invocation subrequest
-/// budget while covering a full 30 s window at 150 runs/min.
+/// budget while covering a full 30 s window at 150 runs/min (75 completions)
+/// with headroom so completions do not spill into per-run watchdog recovery.
 #[cfg(any(test, target_arch = "wasm32"))]
-const MAX_BATCH_SETTLE_PER_PASS: usize = 64;
+const MAX_BATCH_SETTLE_PER_PASS: usize = 96;
 
 #[cfg(any(test, target_arch = "wasm32"))]
 fn validate_probed_build_run(
