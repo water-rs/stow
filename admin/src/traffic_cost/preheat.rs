@@ -1,15 +1,15 @@
-//! The preheat share of the monthly projection (stow#775).
+//! The preheat share of the monthly projection (stow#775, stow#1832).
 //!
 //! A stable rustc release invalidates the whole public cache, so each
 //! one brings a full preheat wave, and `preheat-cron.yml` resubmits the
 //! whole list every day. The Preheat cost job measures both on a
 //! reduced wave; the Production wave job resolves the production lanes
-//! plan-only for the production node count. This module scales one to
-//! the other:
+//! plan-only for the production node count and graph memory shape. This
+//! module scales one to the other:
 //!
 //! ```text
-//! monthly = releases/month × (wave cost per node × production nodes + wave trigger)
-//!         + days/month    × (((1 - churn) × resubmit + churn × wave) × production nodes + daily trigger)
+//! monthly = releases/month × (wave cost per node × production nodes + wave alarm passes + wave trigger)
+//!         + days/month    × (((1 - churn) × resubmit + churn × wave) × production nodes + churn alarm passes + daily trigger)
 //! ```
 //!
 //! Each daily resubmit also inserts a `churn` fraction of nodes that are new
@@ -17,27 +17,66 @@
 //! stow#1401); those new nodes build and pay the measured wave cost per node,
 //! while the remaining `1 - churn` fraction pays the unchanged resubmit cost.
 //!
-//! The per-node costs are the report's measured phase totals over the
-//! reduced wave's node count. That scaling is valid because the same
-//! report proves per-event cost does not grow across layers.
-//!
-//! A run's completion is paid once per task — one task is one
-//! `build-crate.yml` run — so the measured per-node cost already
-//! carries the completion its node pays.
-//!
-//! Scheduler calls and rows are measured. Worker requests follow the
-//! production delivery contract, including workflows the local mock
-//! does not deliver. Trigger costs are fixed per wave, not per node.
-//! Covered phase CPU includes scheduler and observer CPU. Missing build
-//! and index lifecycle deliveries use their separately measured lanes.
-//! Fixed trigger CPU uses its own entrypoint lanes. DO duration is not
-//! measured here; the projection reports its monthly billing ceiling.
+//! Per-node `Submit` and `SliceReport` DO requests, SQL rows, and Worker CPU
+//! scale linearly with `production_nodes` (valid because the report proves
+//! per-event cost does not grow across layers). Wall-clock `Dispatch` (alarm)
+//! invocations do NOT scale linearly from a small mock run: instead, one
+//! wave's alarm count and active DO duration are derived from its modeled
+//! drain time under production concurrency and dispatch-rate caps divided by
+//! `DEFAULT_BATCH_SETTLE_INTERVAL_SECS` (30 s).
 
-use crate::preheat_cost::MeasuredReport;
-use crate::preheat_cost::report::{EventKind, PhaseCost, ProductionWave};
+use stow_types::api::{DEFAULT_BATCH_SETTLE_INTERVAL_SECS, RunnerFamily, runner_family};
+use stow_types::do_budgets::{DO_BILLED_GB, DO_IDLE_HIBERNATION_SECS, DO_OBJECTS};
 use stow_types::launch_model::LaunchModel;
 
+use crate::preheat_cost::MeasuredReport;
+use crate::preheat_cost::report::{PhaseCost, ProductionWave};
+
 use super::cpu::WorkerCpuReport;
+
+/// Production total concurrent `build-crate.yml` jobs across all runner
+/// families (`docs/DEPLOYMENT.md`: `water-rs` Enterprise allocation).
+pub const PRODUCTION_MAX_CONCURRENT_JOBS: f64 = 500.0;
+
+/// Production concurrent `macos-*` jobs within [`PRODUCTION_MAX_CONCURRENT_JOBS`]
+/// (`docs/DEPLOYMENT.md`: `dispatch-cap set --jobs 500 --macos 60`).
+pub const PRODUCTION_MAX_CONCURRENT_MACOS_JOBS: f64 = 60.0;
+
+/// Production `workflow_dispatch` rate ceiling in dispatches per minute
+/// (`docs/DEPLOYMENT.md`: `dispatch-rate set --per-minute 150`).
+pub const PRODUCTION_DISPATCH_RATE_PER_MINUTE: f64 = 150.0;
+
+/// Modeled mean `build-crate.yml` run duration in seconds on GitHub-hosted
+/// runners (runner boot + toolchain/cache restore + compile + sign + push).
+pub const MEAN_BUILD_DURATION_SECS: f64 = 90.0;
+
+/// Modeled active drain duration of one full [`ProductionWave`] in seconds,
+/// bounded by the tightest of:
+/// - the `150/min` (`2.5/s`) `workflow_dispatch` rate ceiling,
+/// - the `500`-job total concurrency pool at [`MEAN_BUILD_DURATION_SECS`],
+/// - the `60`-job macOS pool for Apple targets in `nodes_per_target`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "node counts fit f64 exactly past any wave"
+)]
+#[must_use]
+pub fn wave_drain_secs(production: &ProductionWave) -> f64 {
+    if production.nodes == 0 {
+        return 0.0;
+    }
+    let total_nodes = production.nodes as f64;
+    let macos_nodes: u64 = production
+        .nodes_per_target
+        .iter()
+        .filter(|(target, _)| runner_family(target.as_str()) == Some(RunnerFamily::MacOs))
+        .map(|(_, &count)| count)
+        .sum();
+    let dispatch_rate_secs = total_nodes / (PRODUCTION_DISPATCH_RATE_PER_MINUTE / 60.0);
+    let total_pool_secs = total_nodes * MEAN_BUILD_DURATION_SECS / PRODUCTION_MAX_CONCURRENT_JOBS;
+    let macos_pool_secs =
+        (macos_nodes as f64) * MEAN_BUILD_DURATION_SECS / PRODUCTION_MAX_CONCURRENT_MACOS_JOBS;
+    dispatch_rate_secs.max(total_pool_secs).max(macos_pool_secs)
+}
 
 /// Measured CPU and its route budget for a group of fixed events.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -56,17 +95,20 @@ fn trigger_cpu(cpu: &WorkerCpuReport, trigger: &str) -> Result<CpuCost, String> 
 /// A phase's measured cost per node of the wave that measured it.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct PerNode {
-    /// Worker requests, including each build and index run's deliveries.
+    /// Worker requests (`Submit` + `SliceReport`), per node.
     pub worker_requests: f64,
     /// Covered isolate CPU, including scheduler and observer work.
     pub worker_cpu_ms: f64,
     /// Captured phase CPU plus missing lifecycle CPU at lane budgets.
     pub worker_cpu_ms_at_lifecycle_budget: f64,
-    /// Durable Object calls the phase was billed.
+    /// Node-scaled Durable Object calls (`Submit` + `SliceReport`), excluding
+    /// wall-clock `Dispatch` (alarm) ticks which are derived from wave drain
+    /// duration divided by `DEFAULT_BATCH_SETTLE_INTERVAL_SECS`.
     pub requests: f64,
-    /// Durable Object `rowsRead`.
+    /// Durable Object `rowsRead` (all counted operations, including claim and
+    /// completion rows inside alarm passes).
     pub rows_read: f64,
-    /// Durable Object `rowsWritten`.
+    /// Durable Object `rowsWritten` (all counted operations).
     pub rows_written: f64,
 }
 
@@ -83,25 +125,13 @@ impl PerNode {
                 phase.other_ops
             ));
         }
-        let worker_requests: f64 = phase
-            .kinds
-            .iter()
-            .map(|cost| {
-                let requests = match cost.kind {
-                    EventKind::Submit | EventKind::SliceReport => 1.0,
-                    // Alarms invoke the object directly; builds settle in batch inside
-                    // alarms with zero Worker webhook deliveries (stow#1819).
-                    EventKind::Dispatch => 0.0,
-                };
-                cost.events as f64 * requests
-            })
-            .sum();
+        let non_alarm_events = phase.non_alarm_requests() as f64;
         let nodes = nodes as f64;
         Ok(Self {
-            worker_requests: worker_requests / nodes,
+            worker_requests: non_alarm_events / nodes,
             worker_cpu_ms: cpu_ms / nodes,
             worker_cpu_ms_at_lifecycle_budget: cpu_ms / nodes,
-            requests: phase.requests() as f64 / nodes,
+            requests: non_alarm_events / nodes,
             rows_read: phase.rows_read as f64 / nodes,
             rows_written: phase.rows_written as f64 / nodes,
         })
@@ -128,6 +158,14 @@ pub struct PreheatMonthly {
     pub measured_nodes: u64,
     /// Distinct nodes the production lanes plan.
     pub production_nodes: u64,
+    /// Exact wasm32 resident-graph bytes of the full [`ProductionWave`].
+    pub wave_resident_bytes: u64,
+    /// Modeled active drain time of one full wave in seconds under production
+    /// concurrency and dispatch-rate caps.
+    pub single_wave_drain_secs: f64,
+    /// Modeled alarm DO requests for one full wave
+    /// (`single_wave_drain_secs / DEFAULT_BATCH_SETTLE_INTERVAL_SECS`).
+    pub single_wave_alarm_requests: f64,
     /// Stable rustc releases per month, from the launch model's cadence.
     pub releases_per_month: f64,
     /// Daily resubmits per month.
@@ -175,6 +213,9 @@ impl PreheatMonthly {
                 "daily_preheat_churn_rate must be within 0.0..=1.0, got {daily_churn_rate}"
             ));
         }
+        let single_wave_drain_secs = wave_drain_secs(production);
+        let single_wave_alarm_requests =
+            single_wave_drain_secs / f64::from(DEFAULT_BATCH_SETTLE_INTERVAL_SECS);
         Ok(Self {
             wave_trigger_do_requests: 1.0,
             resubmit_trigger_do_requests: 1.0,
@@ -184,6 +225,9 @@ impl PreheatMonthly {
             resubmit_trigger_cpu: trigger_cpu(cpu, "preheat-scheduled")?,
             measured_nodes: report.nodes,
             production_nodes: production.nodes,
+            wave_resident_bytes: production.resident_bytes(),
+            single_wave_drain_secs,
+            single_wave_alarm_requests,
             releases_per_month: model.monthly_stable_releases(),
             resubmits_per_month: model.monthly_resubmits(),
             daily_churn_rate,
@@ -198,6 +242,107 @@ impl PreheatMonthly {
         })
     }
 
+    /// Wave-equivalent build drains per month: full stable-release waves plus
+    /// the churn fraction of daily resubmits.
+    #[must_use]
+    pub const fn wave_equivalents_per_month(&self) -> f64 {
+        self.resubmits_per_month
+            .mul_add(self.daily_churn_rate, self.releases_per_month)
+    }
+
+    /// Modeled monthly Durable Object active seconds attributable to preheat
+    /// waves, daily churn build drains, and unchanged daily resubmit passes.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "node counts fit f64 exactly past any wave"
+    )]
+    #[must_use]
+    pub fn monthly_active_secs(&self) -> f64 {
+        let wave_secs = self.wave_equivalents_per_month() * self.single_wave_drain_secs;
+        let resubmit_calls = (self.production_nodes as f64)
+            .mul_add(self.resubmit.requests, self.resubmit_trigger_do_requests);
+        // Back-to-back resubmit POSTs (~0.5 s active per submit batch) plus one
+        // Cloudflare idle hibernation tail after the pass finishes.
+        let per_resubmit_secs = if resubmit_calls > 0.0 {
+            resubmit_calls.mul_add(0.5, DO_IDLE_HIBERNATION_SECS)
+        } else {
+            0.0
+        };
+        let resubmit_secs =
+            self.resubmits_per_month * (1.0 - self.daily_churn_rate) * per_resubmit_secs;
+        wave_secs + resubmit_secs
+    }
+
+    /// Base SQL rows written during one full preheat wave (before incremental
+    /// snapshot overhead).
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "node counts fit f64 exactly past any wave"
+    )]
+    #[must_use]
+    pub fn single_wave_rows_written(&self) -> f64 {
+        self.production_nodes as f64 * self.wave.rows_written
+    }
+
+    /// Peak hourly contribution of one active preheat wave draining, for
+    /// watchdog `cf.*.hourly` burst evaluation (300% of `allowance / 744h`).
+    ///
+    /// A wave shorter than one hour lands wholly within a single 1-hour
+    /// watchdog window (`drain_hours.max(1.0)`), so the hourly sum never
+    /// exceeds the single wave's total.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "node counts fit f64 exactly past any wave"
+    )]
+    #[must_use]
+    pub fn wave_hourly(
+        &self,
+        product: &str,
+        dimension: &str,
+        wave_snapshot_rows_read: f64,
+        wave_snapshot_rows_written: f64,
+    ) -> Option<f64> {
+        let nodes = self.production_nodes as f64;
+        let drain_hours = (self.single_wave_drain_secs / 3600.0).max(1.0);
+        match (product, dimension) {
+            ("workers", "requests") => Some(
+                nodes.mul_add(self.wave.worker_requests, self.wave_trigger_worker_requests)
+                    / drain_hours,
+            ),
+            ("workers", "cpu_ms") => Some(
+                nodes.mul_add(self.wave.worker_cpu_ms, self.wave_trigger_cpu.measured_ms)
+                    / drain_hours,
+            ),
+            ("durable_objects", "requests") => Some(
+                nodes.mul_add(
+                    self.wave.requests,
+                    self.single_wave_alarm_requests + self.wave_trigger_do_requests,
+                ) / drain_hours,
+            ),
+            ("durable_objects", "rows_read") => {
+                Some(nodes.mul_add(self.wave.rows_read, wave_snapshot_rows_read) / drain_hours)
+            }
+            ("durable_objects", "rows_written") => Some(
+                nodes.mul_add(self.wave.rows_written, wave_snapshot_rows_written) / drain_hours,
+            ),
+            ("durable_objects", "duration_gb_s") => {
+                Some(self.single_wave_drain_secs.min(3600.0) * DO_OBJECTS * DO_BILLED_GB)
+            }
+            _ => None,
+        }
+    }
+
+    /// This preheat share scaled to a worst-case 2-release, 31-day billing month.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn for_two_release_month(&self) -> Self {
+        Self {
+            releases_per_month: self.releases_per_month.max(2.0),
+            resubmits_per_month: self.resubmits_per_month.max(31.0),
+            ..*self
+        }
+    }
+
     /// The month's preheat usage of one product dimension, or `None`
     /// when the report does not measure it.
     #[expect(
@@ -205,42 +350,49 @@ impl PreheatMonthly {
         reason = "node counts fit f64 exactly past any wave"
     )]
     pub fn monthly(&self, product: &str, dimension: &str) -> Option<f64> {
-        let (pick, wave_fixed, resubmit_fixed): (fn(&PerNode) -> f64, f64, f64) =
+        if (product, dimension) == ("durable_objects", "duration_gb_s") {
+            return Some(self.monthly_active_secs() * DO_OBJECTS * DO_BILLED_GB);
+        }
+        let (pick, wave_fixed, resubmit_fixed, wave_alarms): (fn(&PerNode) -> f64, f64, f64, f64) =
             match (product, dimension) {
                 ("workers", "requests") => (
                     |cost| cost.worker_requests,
                     self.wave_trigger_worker_requests,
                     self.resubmit_trigger_worker_requests,
+                    0.0,
                 ),
                 ("workers", "cpu_ms") => (
                     |cost| cost.worker_cpu_ms,
                     self.wave_trigger_cpu.measured_ms,
                     self.resubmit_trigger_cpu.measured_ms,
+                    0.0,
                 ),
                 ("workers", "cpu_ms_at_lifecycle_budget") => (
                     |cost| cost.worker_cpu_ms_at_lifecycle_budget,
                     self.wave_trigger_cpu.budget_ms,
                     self.resubmit_trigger_cpu.budget_ms,
+                    0.0,
                 ),
                 ("durable_objects", "requests") => (
                     |cost| cost.requests,
                     self.wave_trigger_do_requests,
                     self.resubmit_trigger_do_requests,
+                    self.single_wave_alarm_requests,
                 ),
-                ("durable_objects", "rows_read") => (|cost| cost.rows_read, 0.0, 0.0),
-                ("durable_objects", "rows_written") => (|cost| cost.rows_written, 0.0, 0.0),
+                ("durable_objects", "rows_read") => (|cost| cost.rows_read, 0.0, 0.0, 0.0),
+                ("durable_objects", "rows_written") => (|cost| cost.rows_written, 0.0, 0.0, 0.0),
                 _ => return None,
             };
         let nodes = self.production_nodes as f64;
-        let wave_equiv_nodes = self
-            .resubmits_per_month
-            .mul_add(self.daily_churn_rate, self.releases_per_month)
-            * nodes;
+        let wave_equiv = self.wave_equivalents_per_month();
+        let wave_equiv_nodes = wave_equiv * nodes;
         let unchanged_resubmit_nodes =
             self.resubmits_per_month * (1.0 - self.daily_churn_rate) * nodes;
-        let fixed = self
-            .releases_per_month
-            .mul_add(wave_fixed, self.resubmits_per_month * resubmit_fixed);
+        let fixed = wave_equiv.mul_add(
+            wave_alarms,
+            self.releases_per_month
+                .mul_add(wave_fixed, self.resubmits_per_month * resubmit_fixed),
+        );
         Some(wave_equiv_nodes.mul_add(
             pick(&self.wave),
             unchanged_resubmit_nodes.mul_add(pick(&self.resubmit), fixed),
@@ -253,13 +405,17 @@ impl PreheatMonthly {
 pub(super) const fn test_production(nodes: u64) -> ProductionWave {
     ProductionWave {
         nodes,
+        edges: 0,
+        distinct_strings: 0,
+        intern_text_bytes: 0,
+        ready_nodes: 0,
         nodes_per_target: std::collections::BTreeMap::new(),
         lanes: Vec::new(),
     }
 }
 
 /// A report of `nodes` measured nodes whose wave and resubmit each cost
-/// 100 calls, 1000 rows read and 500 rows written per phase, over 100
+/// 100 submit calls, 1000 rows read and 500 rows written per phase, over 100
 /// `build-crate.yml` runs — one per task.
 #[cfg(test)]
 pub(super) fn test_report(nodes: u64) -> MeasuredReport {
@@ -270,7 +426,7 @@ pub(super) fn test_report(nodes: u64) -> MeasuredReport {
     let phase = PhaseCost {
         active_ms: 0,
         kinds: vec![KindCost {
-            kind: EventKind::Dispatch,
+            kind: EventKind::Submit,
             events: 100,
             rows_read: 1_000,
             rows_written: 500,
@@ -300,7 +456,16 @@ pub(super) fn test_report(nodes: u64) -> MeasuredReport {
 
 #[cfg(test)]
 mod tests {
-    use super::{PreheatMonthly, test_production, test_report};
+    use std::collections::BTreeMap;
+
+    use stow_types::api::DEFAULT_BATCH_SETTLE_INTERVAL_SECS;
+
+    use super::{
+        MEAN_BUILD_DURATION_SECS, PRODUCTION_DISPATCH_RATE_PER_MINUTE,
+        PRODUCTION_MAX_CONCURRENT_MACOS_JOBS, PreheatMonthly, test_production, test_report,
+        wave_drain_secs,
+    };
+    use crate::preheat_cost::report::{EventKind, KindCost, ProductionWave};
     use crate::traffic_cost::test_support::{fixture_cpu, model};
 
     fn monthly(nodes: u64, production: u64) -> PreheatMonthly {
@@ -398,7 +563,7 @@ mod tests {
     }
 
     /// The monthly usage is releases × wave + days × resubmit, each at
-    /// per-node cost × production nodes.
+    /// per-node cost × production nodes, plus wave-drain alarm passes.
     #[test]
     fn the_month_is_waves_per_release_plus_a_resubmit_per_day() {
         let model = model();
@@ -410,21 +575,29 @@ mod tests {
         let wave = model.monthly_stable_releases() * 20.0 * 5_000.0;
         let resubmits = f64::from(model.scale.days_per_month) * 20.0 * 5_000.0;
         assert!((rows_read - (wave + resubmits)).abs() < 1e-6, "{rows_read}");
-        // 10 rows written per node, 2 calls per node.
+        // 10 rows written per node.
         let rows_written = preheat
             .monthly("durable_objects", "rows_written")
             .expect("measured");
         let expected = (model.monthly_stable_releases() + 30.0) * 10.0 * 5_000.0;
         assert!((rows_written - expected).abs() < 1e-6, "{rows_written}");
+        // 2 submit calls per node + trigger + modeled wave-drain alarm passes.
         let requests = preheat
             .monthly("durable_objects", "requests")
             .expect("measured");
-        let expected = (model.monthly_stable_releases() + 30.0) * 10_001.0;
-        assert!((requests - expected).abs() < 1e-6, "{requests}");
+        let wave_equiv = preheat.wave_equivalents_per_month();
+        let expected = wave_equiv.mul_add(
+            preheat.single_wave_alarm_requests,
+            (model.monthly_stable_releases() + 30.0) * 10_001.0,
+        );
+        assert!(
+            (requests - expected).abs() < 1e-6,
+            "{requests} != {expected}"
+        );
     }
 
-    /// Scaling by production nodes is linear: ten times the nodes at
-    /// the same measured per-node cost is ten times the month.
+    /// Scaling by production nodes is linear for SQL rows: ten times the nodes
+    /// at the same measured per-node cost is ten times the month.
     #[test]
     fn production_scale_is_linear_in_nodes() {
         let small = monthly(50, 1_000).monthly("durable_objects", "rows_written");
@@ -432,10 +605,98 @@ mod tests {
         assert!((large.unwrap() / small.unwrap() - 10.0).abs() < 1e-9);
     }
 
+    /// Wall-clock `Dispatch` (alarm) counts from a small mock run must NOT scale
+    /// linearly with `production_nodes / measured_nodes`; alarm DO requests come
+    /// from modeled wave drain seconds / `DEFAULT_BATCH_SETTLE_INTERVAL_SECS`.
+    #[test]
+    fn dispatch_alarm_requests_derive_from_wave_drain_not_mock_ticks() {
+        let mut low_ticks = test_report(100);
+        low_ticks.report.wave.kinds = vec![
+            KindCost {
+                kind: EventKind::Submit,
+                events: 2,
+                rows_read: 100,
+                rows_written: 50,
+            },
+            KindCost {
+                kind: EventKind::Dispatch,
+                events: 50,
+                rows_read: 400,
+                rows_written: 150,
+            },
+            KindCost {
+                kind: EventKind::SliceReport,
+                events: 3,
+                rows_read: 50,
+                rows_written: 10,
+            },
+        ];
+        low_ticks.report.resubmit.kinds.clear();
+
+        let mut high_ticks = test_report(100);
+        high_ticks.report.wave.kinds = low_ticks.report.wave.kinds.clone();
+        high_ticks.report.wave.kinds[1].events = 50_000;
+        high_ticks.report.resubmit.kinds.clear();
+
+        let production = ProductionWave {
+            nodes: 544_000,
+            edges: 2_257_600,
+            distinct_strings: 30_000,
+            intern_text_bytes: 600_000,
+            ready_nodes: 116_416,
+            nodes_per_target: BTreeMap::from([
+                ("x86_64-unknown-linux-gnu".to_owned(), 200_000),
+                ("aarch64-unknown-linux-gnu".to_owned(), 162_667),
+                ("aarch64-apple-darwin".to_owned(), 181_333),
+            ]),
+            lanes: Vec::new(),
+        };
+
+        let a = PreheatMonthly::new(&model(), &low_ticks, &production, &fixture_cpu(|_| 0.0))
+            .expect("low ticks");
+        let b = PreheatMonthly::new(&model(), &high_ticks, &production, &fixture_cpu(|_| 0.0))
+            .expect("high ticks");
+
+        assert!(
+            (a.monthly("durable_objects", "requests").unwrap()
+                - b.monthly("durable_objects", "requests").unwrap())
+            .abs()
+                < 1e-9,
+            "mock alarm tick count must not change projected DO requests"
+        );
+        // 181,333 macOS nodes × 90 s / 60 slots = 271,999.5 s (~75.56 h) -> ~9,066.65 alarm passes/wave.
+        let expected_drain =
+            181_333.0 * MEAN_BUILD_DURATION_SECS / PRODUCTION_MAX_CONCURRENT_MACOS_JOBS;
+        assert!((a.single_wave_drain_secs - expected_drain).abs() < 1e-6);
+        let expected_alarms = expected_drain / f64::from(DEFAULT_BATCH_SETTLE_INTERVAL_SECS);
+        assert!((a.single_wave_alarm_requests - expected_alarms).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wave_drain_models_dispatch_rate_and_macos_pool_bottlenecks() {
+        // Pure Linux wave: dispatch-rate cap (150/min = 2.5/s) binds before
+        // 500-slot total pool (500 / 90 s = 5.56/s).
+        let linux_only = ProductionWave {
+            nodes: 100_000,
+            nodes_per_target: BTreeMap::from([("x86_64-unknown-linux-gnu".to_owned(), 100_000)]),
+            ..test_production(100_000)
+        };
+        let expected_rate = 100_000.0 / (PRODUCTION_DISPATCH_RATE_PER_MINUTE / 60.0);
+        assert!((wave_drain_secs(&linux_only) - expected_rate).abs() < 1e-6);
+
+        // macOS-heavy wave: 60-slot macOS pool (60 / 90 s = 0.667/s) binds.
+        let macos_heavy = ProductionWave {
+            nodes: 100_000,
+            nodes_per_target: BTreeMap::from([("aarch64-apple-darwin".to_owned(), 50_000)]),
+            ..test_production(100_000)
+        };
+        let expected_macos =
+            50_000.0 * MEAN_BUILD_DURATION_SECS / PRODUCTION_MAX_CONCURRENT_MACOS_JOBS;
+        assert!((wave_drain_secs(&macos_heavy) - expected_macos).abs() < 1e-6);
+    }
+
     #[test]
     fn worker_requests_follow_production_lifecycles() {
-        use crate::preheat_cost::report::{EventKind, KindCost};
-
         let mut report = test_report(10);
         report.report.wave.kinds = [
             (EventKind::Submit, 2),
@@ -461,6 +722,7 @@ mod tests {
         // Two submits and three slice reports over 10 nodes = 0.5/node.
         // Alarms invoke the DO directly with zero Worker webhook deliveries.
         assert!((preheat.wave.worker_requests - 0.5).abs() < 1e-12);
+        assert!((preheat.wave.requests - 0.5).abs() < 1e-12);
         assert_eq!(preheat.resubmit.worker_requests, 0.0);
         let wave_mult = preheat
             .resubmits_per_month
@@ -479,11 +741,9 @@ mod tests {
     /// per-node cost rather than the zero-change resubmit cost.
     #[test]
     fn inter_wave_churn_prices_new_daily_nodes_at_wave_cost() {
-        use crate::preheat_cost::report::{EventKind, KindCost};
-
         let mut report = test_report(100);
         report.report.wave.kinds = vec![KindCost {
-            kind: EventKind::Dispatch,
+            kind: EventKind::Submit,
             events: 100,
             rows_read: 500,
             rows_written: 200,
@@ -521,10 +781,14 @@ mod tests {
         .expect("3.1% churn");
 
         // 30 daily resubmits × 3.1% × 10,000 nodes = 9,300 new nodes/month,
-        // each moving from resubmit's 0.01 DO req/node to wave's 1.0 DO req/node.
+        // each moving from resubmit's 0.01 DO req/node to wave's 1.0 DO req/node,
+        // plus the churn fraction's wave-drain alarm passes.
         let delta_req = churn.monthly("durable_objects", "requests").unwrap()
             - zero.monthly("durable_objects", "requests").unwrap();
-        let expected_delta = 30.0 * 0.031 * 10_000.0 * (1.0 - 0.01);
+        let expected_delta = (30.0_f64 * 0.031).mul_add(
+            churn.single_wave_alarm_requests,
+            30.0 * 0.031 * 10_000.0 * (1.0 - 0.01),
+        );
         assert!(
             (delta_req - expected_delta).abs() < 1e-6,
             "delta {delta_req} != {expected_delta}"
@@ -540,7 +804,8 @@ mod tests {
             &fixture_cpu(|_| 0.0),
         )
         .expect("full churn");
-        let expected_full = (full.releases_per_month + full.resubmits_per_month) * 10_001.0;
+        let expected_full = (full.releases_per_month + full.resubmits_per_month)
+            * (10_001.0 + full.single_wave_alarm_requests);
         assert!(
             (full.monthly("durable_objects", "requests").unwrap() - expected_full).abs() < 1e-6
         );
@@ -586,14 +851,13 @@ mod tests {
             large.monthly("workers", "requests")
         );
         assert!(small.monthly("workers", "requests").unwrap() > 0.0);
-        let scheduler_requests = small.monthly("durable_objects", "requests");
-        assert_eq!(
-            scheduler_requests,
-            large.monthly("durable_objects", "requests")
+        // DO requests grow only by modeled wave-drain alarms, not by trigger count.
+        let expected_small = small.wave_equivalents_per_month().mul_add(
+            small.single_wave_alarm_requests,
+            small.releases_per_month + small.resubmits_per_month,
         );
-        assert_eq!(
-            scheduler_requests,
-            Some(small.releases_per_month + small.resubmits_per_month)
+        assert!(
+            (small.monthly("durable_objects", "requests").unwrap() - expected_small).abs() < 1e-9
         );
     }
 
@@ -620,11 +884,21 @@ mod tests {
         assert!(error.contains("POST /unknown"), "{error}");
     }
 
-    /// DO active duration has no preheat usage, never phase wall time.
+    /// DO active duration models preheat wave drain + daily churn drain.
     #[test]
-    fn duration_has_no_preheat_usage() {
-        let preheat = monthly(50, 50);
-        assert_eq!(preheat.monthly("durable_objects", "duration_gb_s"), None);
+    fn duration_models_preheat_wave_and_churn_drain() {
+        let preheat = monthly(50, 50_000);
+        let duration = preheat
+            .monthly("durable_objects", "duration_gb_s")
+            .expect("modeled preheat duration");
+        assert!(duration > 0.0);
+        assert!(
+            preheat
+                .monthly_active_secs()
+                .mul_add(-stow_types::do_budgets::DO_BILLED_GB, duration)
+                .abs()
+                < 1e-6
+        );
     }
 
     #[test]

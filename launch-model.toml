@@ -35,6 +35,9 @@ admin_operations_per_day = 28.5714
 index_publishes_per_day = 144.0
 health_probes_per_day = 1440.0
 enterprise_occupancy_polls_per_day = 48.0
+watchdog_runs_per_day = 96.0
+demand_feed_runs_per_day = 24.0
+periodic_maintenance_dispatches_per_day = 2.2857
 scheduler_wakes_per_day = 24.0
 
 [ratios]

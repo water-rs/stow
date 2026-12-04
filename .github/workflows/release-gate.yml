@@ -379,7 +379,7 @@ jobs:
           STOW_PREHEAT_COST_MAX_JOBS: ${{ inputs.capacity_jobs }}
           STOW_PREHEAT_COST_MAX_MACOS_JOBS: ${{ inputs.capacity_macos_jobs }}
           STOW_PREHEAT_COST_LIMIT: 2
-          STOW_PREHEAT_COST_PROJECTS: 0
+          STOW_PREHEAT_COST_PROJECTS: 1
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # The report is the run's numbers — kept on a pass too, so the
       # budgets can be calibrated from it.

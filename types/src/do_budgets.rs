@@ -284,14 +284,148 @@ pub const DO_BILLED_GB: f64 = 0.128;
 pub const DO_OBJECTS: f64 = 1.0;
 /// Seconds in the longest calendar month, 31 days.
 pub const LONGEST_MONTH_SECONDS: f64 = 31.0 * 24.0 * 60.0 * 60.0;
-/// The most Durable Object duration a month can bill, in GB-s.
+/// Hours in the longest calendar month, 31 days (`744.0`) — the strictest
+/// hourly-pace divisor `watchdog` uses (`allowance / 744h`).
+pub const HOURS_IN_LONGEST_MONTH: f64 = 31.0 * 24.0;
+/// Cloudflare Durable Objects idle hibernation tail after a request or
+/// alarm finishes before duration billing stops (~10 s).
+/// <https://developers.cloudflare.com/durable-objects/platform/pricing/>
+pub const DO_IDLE_HIBERNATION_SECS: f64 = 10.0;
+/// Physical upper cap on monthly Durable Object duration for a single
+/// object in a 31-day month, in GB-s (`342,835.2 GB-s`).
 ///
 /// Duration is billed per object for every second it is active, shared
 /// across all requests active on it at once, so each object bills at
 /// most its billed memory for every second of the month. The release
-/// gate reports this as the month's usage instead of modelling duration.
+/// gate models active duration from preheat drain and traffic occupancy
+/// and caps the total here against the 80% (`ALLOWANCE_FRACTION`) line.
 /// <https://developers.cloudflare.com/durable-objects/platform/pricing/>
 pub const DO_DURATION_CEILING_GB_S_MONTHLY: f64 = DO_OBJECTS * DO_BILLED_GB * LONGEST_MONTH_SECONDS;
+
+/// Watchdog steady-peak hourly pace alert multiplier (200% of
+/// `allowance / 744h`, matching `STOW_WATCHDOG_HOURLY_ALERT_PERCENTS`).
+pub const WATCHDOG_HOURLY_STEADY_PACE_MULTIPLIER: f64 = 2.0;
+/// Watchdog burst hourly pace alert multiplier (300% of
+/// `allowance / 744h`, matching `STOW_WATCHDOG_HOURLY_ALERT_PERCENTS`).
+pub const WATCHDOG_HOURLY_BURST_PACE_MULTIPLIER: f64 = 3.0;
+
+/// A Durable Object isolate's memory limit — JavaScript heap and Wasm
+/// together — as Cloudflare publishes it: 128 MB.
+/// <https://developers.cloudflare.com/durable-objects/platform/limits/>
+pub const ISOLATE_MEMORY_BYTES: u64 = 128_000_000;
+
+/// Default for `STOW_SCHEDULER_SMALL_MEMORY_LINE` (85 MB): the hard
+/// wake ceiling and small-submission line.
+///
+/// Leaves 43 MB of [`ISOLATE_MEMORY_BYTES`] for transient buffers, JS
+/// heap, and allocator fragmentation.
+pub const DEFAULT_SMALL_MEMORY_LINE: u64 = ISOLATE_MEMORY_BYTES - 43_000_000;
+
+/// Default for `STOW_SCHEDULER_MEMORY_LINE` (75 MB): resident graph
+/// line above which large submissions enter the SQLite backlog.
+pub const DEFAULT_NORMAL_MEMORY_LINE: u64 = DEFAULT_SMALL_MEMORY_LINE - 10_000_000;
+
+/// Watchdog `scheduler.memory` alert threshold: 80% of
+/// [`DEFAULT_SMALL_MEMORY_LINE`] (68 MB).
+pub const MEMORY_ALERT_LINE: u64 = DEFAULT_SMALL_MEMORY_LINE * 80 / 100;
+
+/// Size of one scheduler graph `Node` record in bytes, pinned by unit
+/// test in `stow-edge`.
+pub const GRAPH_NODE_BYTES: usize = 48;
+/// Size of one scheduler graph `State` record in bytes, pinned by unit
+/// test in `stow-edge`.
+pub const GRAPH_STATE_BYTES: usize = 24;
+/// Size of one ready-queue entry `(i64, u32)` in bytes.
+pub const GRAPH_READY_ENTRY_BYTES: usize = 16;
+/// Size of one staged slice mask entry (`[u8; 16]` key + `u8` mask) in
+/// bytes.
+pub const GRAPH_STAGED_MASK_ENTRY_BYTES: usize = 17;
+/// Pointer width of the deployed `wasm32-unknown-unknown` Durable Object
+/// isolate, in bytes.
+pub const WASM32_POINTER_BYTES: usize = 4;
+
+/// Keys a `std::collections::BTreeMap` / `BTreeSet` node holds at most
+/// (`2 * B - 1` with `B = 6`).
+const BTREE_NODE_KEYS: usize = 11;
+/// Keys an average B-tree node holds under insert growth (~2/3 full).
+const BTREE_NODE_FILL: usize = 7;
+
+/// Heap bytes of a B-tree of `len` entries of `entry` bytes each for a
+/// target with `pointer_bytes`-byte pointers.
+#[must_use]
+pub const fn btree_bytes_for_pointer(len: u64, entry: u64, pointer_bytes: u64) -> u64 {
+    let header = 2 * pointer_bytes;
+    let leaf = header + (BTREE_NODE_KEYS as u64) * entry;
+    let internal = leaf + ((BTREE_NODE_KEYS + 1) as u64) * pointer_bytes;
+    let leaves = len.div_ceil(BTREE_NODE_FILL as u64);
+    leaves * leaf + leaves.div_ceil(BTREE_NODE_FILL as u64) * internal
+}
+
+/// Counts the scheduler resident-bytes formula reads: node/state/edge
+/// arenas, interned strings and text bytes, ready-queue entries, and
+/// staged full slice report masks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResidentCounts {
+    /// Node slots, freed ones included until the next compaction.
+    pub nodes: u64,
+    /// State slots, vacant ones included.
+    pub states: u64,
+    /// Dependency edges.
+    pub edges: u64,
+    /// Interned strings.
+    pub strings: u64,
+    /// Bytes of interned text.
+    pub text: u64,
+    /// Entries of the ready queues.
+    pub ready: u64,
+    /// Folded `(IdKey -> mask)` entries held in staged full slice reports.
+    pub staged_masks: u64,
+}
+
+impl ResidentCounts {
+    /// Exact resident-graph footprint by formula for a target with
+    /// `pointer_bytes`-byte pointers (4 on `wasm32-unknown-unknown`, 8 on
+    /// 64-bit hosts).
+    #[must_use]
+    pub const fn resident_bytes_for_pointer(&self, pointer_bytes: usize) -> u64 {
+        const fn arena(records: u64, record: u64) -> u64 {
+            records.div_ceil(1024) * 1024 * record
+        }
+        const fn table(entries: u64) -> u64 {
+            let cap = (entries * 8).div_ceil(7);
+            let cap = if cap < 8 { 8 } else { cap };
+            cap * 4
+        }
+        let ptr = pointer_bytes as u64;
+        arena(self.nodes, GRAPH_NODE_BYTES as u64)
+            + arena(self.states, GRAPH_STATE_BYTES as u64)
+            + self.states.div_ceil(8)
+            + self.text.next_power_of_two()
+            + self.strings * 4
+            + table(self.strings)
+            + 2 * table(self.nodes)
+            + arena(self.edges, 4)
+            + arena(self.edges, 1)
+            + arena(self.edges, 4)
+            + arena(self.nodes + 1, 4)
+            + self.nodes.div_ceil(8)
+            + btree_bytes_for_pointer(self.ready, GRAPH_READY_ENTRY_BYTES as u64, ptr)
+            + btree_bytes_for_pointer(self.staged_masks, GRAPH_STAGED_MASK_ENTRY_BYTES as u64, ptr)
+    }
+
+    /// Resident-graph footprint on the deployed `wasm32-unknown-unknown`
+    /// Durable Object isolate.
+    #[must_use]
+    pub const fn resident_bytes_wasm32(&self) -> u64 {
+        self.resident_bytes_for_pointer(WASM32_POINTER_BYTES)
+    }
+
+    /// Resident-graph footprint for the compiled target's pointer width.
+    #[must_use]
+    pub const fn resident_bytes_target(&self) -> u64 {
+        self.resident_bytes_for_pointer(size_of::<usize>())
+    }
+}
 
 /// Events appended to the scheduler's `event_log` since the last snapshot
 /// that trigger the next incremental snapshot (stow#936).
@@ -308,8 +442,10 @@ pub const LEDGER_OP_ALARM: &str = "alarm";
 pub const LEDGER_OP_TASK_COMPLETE: &str = "POST /tasks/complete-run";
 
 /// The default cost line: 80% of the monthly Workers Paid allowance.
-/// Durable Object requests use [`DO_REQUEST_ALLOWANCE_FRACTION`] and
-/// Durable Object duration [`DO_DURATION_ALLOWANCE_FRACTION`].
+///
+/// Only Durable Object requests use [`DO_REQUEST_ALLOWANCE_FRACTION`]
+/// (90%); every other metered dimension — including Durable Object
+/// duration — is held to this 80% line.
 ///
 /// The release gate's monthly projection bounds other dimensions' totals —
 /// user traffic plus preheat — at this fraction of its allowance
@@ -319,11 +455,6 @@ pub const ALLOWANCE_FRACTION: f64 = 0.8;
 
 /// Monthly request budget for the scheduler Durable Object.
 pub const DO_REQUEST_ALLOWANCE_FRACTION: f64 = 0.9;
-
-/// Monthly duration budget for the scheduler Durable Object: the whole
-/// allowance. The projection's duration usage is the month's ceiling,
-/// so the 80% line is held at run time by the watchdog instead.
-pub const DO_DURATION_ALLOWANCE_FRACTION: f64 = 1.0;
 
 /// One UTC day's share of the line — `ALLOWANCE_FRACTION / 30`.
 ///
@@ -1449,5 +1580,33 @@ mod tests {
         let (start, end) = (BillingAnchor { day: 31 }).cycle_bounds(mar).expect("mar");
         assert_eq!(start, datetime!(2026-02-28 00:00:00 UTC));
         assert_eq!(end, datetime!(2026-03-31 00:00:00 UTC));
+    }
+
+    #[test]
+    fn memory_lines_and_resident_bytes_match_production_scale() {
+        assert_eq!(ISOLATE_MEMORY_BYTES, 128_000_000);
+        assert_eq!(DEFAULT_SMALL_MEMORY_LINE, 85_000_000);
+        assert_eq!(DEFAULT_NORMAL_MEMORY_LINE, 75_000_000);
+        assert_eq!(MEMORY_ALERT_LINE, 68_000_000);
+
+        // Realistic 544k-node production wave (~4.15 edges/node, ~21.4% leaves).
+        let wave = ResidentCounts {
+            nodes: 544_000,
+            states: 544_000,
+            edges: 2_257_600,
+            strings: 30_000,
+            text: 600_000,
+            ready: 116_416,
+            staged_masks: 0,
+        };
+        let bytes = wave.resident_bytes_wasm32();
+        assert!(
+            bytes < DEFAULT_NORMAL_MEMORY_LINE,
+            "544k wave should fit under 75 MB normal line, got {bytes}"
+        );
+        assert!(
+            bytes < DEFAULT_SMALL_MEMORY_LINE,
+            "544k wave must fit under 85 MB small line, got {bytes}"
+        );
     }
 }

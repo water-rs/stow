@@ -109,6 +109,25 @@ pub struct LaunchRates {
     /// posts one snapshot to `POST /api/v1/admin/enterprise/occupancy` →
     /// `POST /enterprise/occupancy`.
     pub enterprise_occupancy_polls_per_day: f64,
+    /// Periodic watchdog runs per day (`watchdog.yml`, `*/15 * * * *` = 96/day).
+    ///
+    /// Flat cadence, not install-scaled: dispatched by the Worker Cron Trigger
+    /// (`POST /periodic/dispatch`) and reads scheduler/admin status + health.
+    pub watchdog_runs_per_day: f64,
+    /// Periodic hourly demand-feed runs per day (`demand-feed.yml`, `5 * * * *` = 24/day).
+    ///
+    /// Flat cadence, not install-scaled: dispatched by the Worker Cron Trigger
+    /// (`POST /periodic/dispatch`) and runs the durable demand-feed staging,
+    /// delivery, and cleanup cycle.
+    pub demand_feed_runs_per_day: f64,
+    /// Remaining daily and weekly periodic workflow dispatches per day
+    /// (`build-failure-digest.yml` + `release-gate.yml` daily,
+    /// `preheat-projects.yml` + `preheat-missed.yml` weekly = 2 + 2/7 ≈ 2.2857/day).
+    ///
+    /// Flat cadence, not install-scaled: each tick dispatches one workflow via
+    /// the Worker Cron Trigger (`POST /periodic/dispatch`). `preheat-cron.yml`
+    /// is priced separately in `PreheatMonthly`.
+    pub periodic_maintenance_dispatches_per_day: f64,
     /// Expected scheduler Durable Object wakes per day from isolate
     /// evictions and deploys (stow#936): flat cadence, not install-scaled.
     /// Each wake replays the snapshot and log tail inside the incoming
@@ -184,6 +203,16 @@ pub enum EventKind {
     /// [`LaunchRates::enterprise_occupancy_polls_per_day`] — 30-minute
     /// enterprise occupancy snapshots posted to `POST /enterprise/occupancy`.
     EnterpriseOccupancyPoll,
+    /// [`LaunchRates::watchdog_runs_per_day`] — 15-minute `watchdog.yml`
+    /// Cron Trigger dispatch + admin/status/health reads.
+    WatchdogRun,
+    /// [`LaunchRates::demand_feed_runs_per_day`] — hourly `demand-feed.yml`
+    /// Cron Trigger dispatch + durable feed staging, delivery, and cleanup.
+    DemandFeedRun,
+    /// [`LaunchRates::periodic_maintenance_dispatches_per_day`] — daily and
+    /// weekly Cron Trigger dispatches (`build-failure-digest.yml`,
+    /// `release-gate.yml`, `preheat-projects.yml`, `preheat-missed.yml`).
+    PeriodicMaintenanceDispatch,
     /// Scheduler alarm passes — one age-gated wake per enqueue redemption
     /// (upper bound) plus the batch-settlement alarm ticks while builds or
     /// human requests are live, bounded by
@@ -212,6 +241,9 @@ impl EventKind {
         Self::Build,
         Self::HealthProbe,
         Self::EnterpriseOccupancyPoll,
+        Self::WatchdogRun,
+        Self::DemandFeedRun,
+        Self::PeriodicMaintenanceDispatch,
         Self::AlarmPass,
         Self::SchedulerWake,
     ];
@@ -273,6 +305,11 @@ impl LaunchModel {
             EventKind::IndexPublish => self.rates.index_publishes_per_day,
             EventKind::HealthProbe => self.rates.health_probes_per_day,
             EventKind::EnterpriseOccupancyPoll => self.rates.enterprise_occupancy_polls_per_day,
+            EventKind::WatchdogRun => self.rates.watchdog_runs_per_day,
+            EventKind::DemandFeedRun => self.rates.demand_feed_runs_per_day,
+            EventKind::PeriodicMaintenanceDispatch => {
+                self.rates.periodic_maintenance_dispatches_per_day
+            }
             EventKind::HumanTask => {
                 self.daily_events(EventKind::HumanRequest) * self.ratios.tasks_per_human_request
             }
@@ -327,6 +364,57 @@ impl LaunchModel {
     pub fn peak_events_per_second(&self, kind: EventKind) -> f64 {
         self.peak_hourly_events(kind) / 3600.0
     }
+
+    /// Physical peak-hour events of `kind` for watchdog hourly-pace checks:
+    /// install-scaled user traffic scales by [`LaunchScale::peak_factor`],
+    /// while fixed-cadence cron triggers, health probes, and the 30 s
+    /// batch-settlement timer stay at their real 1× hourly cadence.
+    #[must_use]
+    pub fn steady_peak_hourly_events(&self, kind: EventKind) -> f64 {
+        match kind {
+            EventKind::CliBytePathFetch
+            | EventKind::Admission
+            | EventKind::EnqueueRedemption
+            | EventKind::HumanRequest
+            | EventKind::RequestStatusRead
+            | EventKind::StatsView
+            | EventKind::MissNode
+            | EventKind::HumanTask
+            | EventKind::Build => self.daily_events(kind) * self.scale.peak_factor / 24.0,
+            EventKind::AlarmPass => {
+                // Enqueue age-gate wakes scale with peak-hour redemptions;
+                // batch-settlement ticks are physically bounded at 3600/30 = 120/h.
+                self.daily_events(EventKind::EnqueueRedemption)
+                    .mul_add(self.scale.peak_factor, BATCH_SETTLE_WAKES_PER_DAY)
+                    / 24.0
+            }
+            EventKind::AdminOperation
+            | EventKind::IndexPublish
+            | EventKind::HealthProbe
+            | EventKind::EnterpriseOccupancyPoll
+            | EventKind::WatchdogRun
+            | EventKind::DemandFeedRun
+            | EventKind::PeriodicMaintenanceDispatch
+            | EventKind::SchedulerWake => self.daily_events(kind) / 24.0,
+        }
+    }
+
+    /// A worst-case 31-day billing month containing two stable rustc releases
+    /// (one 6-week minor release plus one point release).
+    ///
+    /// If this model already projects more than 2 releases/month or more than
+    /// 31 days/month, the higher figure is preserved so the worst-case month
+    /// is never softer than the average month.
+    #[must_use]
+    pub fn worst_case_two_release_month(&self) -> Self {
+        let mut worst = self.clone();
+        worst.scale.days_per_month = worst.scale.days_per_month.max(31);
+        if worst.monthly_stable_releases() < 2.0 {
+            worst.cadence.stable_releases = 2;
+            worst.cadence.period_days = worst.scale.days_per_month;
+        }
+        worst
+    }
 }
 
 #[cfg(test)]
@@ -364,6 +452,9 @@ mod tests {
                 index_publishes_per_day: 0.0,
                 health_probes_per_day: 0.0,
                 enterprise_occupancy_polls_per_day: 0.0,
+                watchdog_runs_per_day: 0.0,
+                demand_feed_runs_per_day: 0.0,
+                periodic_maintenance_dispatches_per_day: 0.0,
                 scheduler_wakes_per_day: 0.0,
             },
             ratios: LaunchRatios {
@@ -447,5 +538,36 @@ mod tests {
         let model = model(14, 365, 30);
         let reparsed = LaunchModel::from_toml(&model.to_toml().expect("serialize")).expect("parse");
         assert_eq!(reparsed, model);
+    }
+
+    #[test]
+    fn worst_case_two_release_month_sets_31_days_and_two_releases() {
+        let avg = model(14, 365, 30);
+        let worst = avg.worst_case_two_release_month();
+        assert_eq!(worst.scale.days_per_month, 31);
+        assert!((worst.monthly_stable_releases() - 2.0).abs() < 1e-12);
+        assert!((worst.monthly_resubmits() - 31.0).abs() < 1e-12);
+
+        // Already above 2 releases/month stays at least as severe.
+        let high = model(3, 30, 30);
+        let worst_high = high.worst_case_two_release_month();
+        assert_eq!(worst_high.scale.days_per_month, 31);
+        assert!(worst_high.monthly_stable_releases() >= 3.0);
+    }
+
+    #[test]
+    fn steady_peak_hourly_events_scales_user_traffic_without_multiplying_crons() {
+        let mut m = model(14, 365, 30);
+        m.rates.enqueue_redemption = 0.09; // 900/day -> 37.5/h avg -> 375/h peak
+        m.rates.health_probes_per_day = 1_440.0; // 60/h fixed
+        m.rates.watchdog_runs_per_day = 96.0; // 4/h fixed
+        m.rates.demand_feed_runs_per_day = 24.0; // 1/h fixed
+        m.rates.periodic_maintenance_dispatches_per_day = 2.2857;
+        assert!((m.steady_peak_hourly_events(EventKind::EnqueueRedemption) - 375.0).abs() < 1e-9);
+        assert!((m.steady_peak_hourly_events(EventKind::HealthProbe) - 60.0).abs() < 1e-9);
+        assert!((m.steady_peak_hourly_events(EventKind::WatchdogRun) - 4.0).abs() < 1e-9);
+        assert!((m.steady_peak_hourly_events(EventKind::DemandFeedRun) - 1.0).abs() < 1e-9);
+        // AlarmPass = 375/h enqueue wakes + 120/h batch-settle ticks.
+        assert!((m.steady_peak_hourly_events(EventKind::AlarmPass) - 495.0).abs() < 1e-9);
     }
 }

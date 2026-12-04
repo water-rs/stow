@@ -421,6 +421,10 @@ async fn production_lanes(lanes_dir: &Path) -> stow_types::error::Result<Vec<Pro
                     Ok(ProductionTask {
                         task_id: node.task_id.clone(),
                         target: node.target.as_str().to_owned(),
+                        edges: node.deps.len() as u64,
+                        crate_name: node.crate_name.as_str().to_owned(),
+                        version: node.version.to_string(),
+                        features_json: node.features_json.raw(),
                     })
                 })
                 .collect::<stow_types::error::Result<_>>()?,
@@ -677,8 +681,14 @@ fn render_production(wave: &ProductionWave) -> String {
         targets.push([target.clone(), count.to_string()]);
     }
     format!(
-        "production wave: {} distinct nodes\n\n{}\n\n{}",
+        "production wave: {} distinct nodes, {} edges, {} ready, {} strings ({} B text), \
+         estimated wasm32 resident {} B\n\n{}\n\n{}",
         wave.nodes,
+        wave.edges,
+        wave.ready_nodes,
+        wave.distinct_strings,
+        wave.intern_text_bytes,
+        wave.resident_bytes(),
         lanes.render(),
         targets.render()
     )
@@ -869,7 +879,16 @@ mod tests {
         assert_eq!(merged.report.wave.tasks, 45);
         assert_eq!(merged.report.wave.rows_read, 1_800);
         assert_eq!(merged.report.wave.rows_written, 540);
-        assert_eq!(merged.report.wave.requests(), 18);
+        assert_eq!(
+            merged
+                .report
+                .wave
+                .kinds
+                .iter()
+                .map(|k| k.events)
+                .sum::<u64>(),
+            18
+        );
         assert!((merged.cpu.wave.total_ms() - 225.0).abs() < 1e-9);
         assert!((merged.cpu.resubmit.total_ms() - 45.0).abs() < 1e-9);
     }

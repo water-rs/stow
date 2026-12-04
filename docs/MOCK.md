@@ -168,21 +168,30 @@ scripts/production-wave.sh
 ## Monthly projection
 
 The release gate's `Monthly projection` job divides the Preheat cost
-report's wave and resubmit totals by the reduced wave's node count and
-multiplies by the production count: one wave per stable rustc release
-(`[cadence]` in `launch-model.toml`, counted from Rust's release
-history by `stow-admin launch-model export`) plus one resubmit per day,
+report's per-node `Submit` and `SliceReport` counts, SQL rows, and
+Worker CPU by the reduced wave's node count and multiplies by the
+production count: one wave per stable rustc release (`[cadence]` in
+`launch-model.toml`, counted from Rust's release history by `stow-admin
+launch-model export`) plus one resubmit per day (with daily churn),
 added to each product's traffic before comparing with its allowance:
-90% for Durable Object requests and 80% for Worker requests, Worker CPU
-and Durable Object rows. `stow-admin traffic-cost project` takes the
-report as `--preheat` and the count as `--production`.
+90% for Durable Object requests and 80% for every other metered
+dimension — Worker requests, Worker CPU, Durable Object rows, and
+Durable Object duration. `stow-admin traffic-cost project` takes the
+report as `--preheat` and the count as `--production`, and evaluates
+both an average month and a worst-case 2-release (31-day) month, plus
+the watchdog hourly pace (`cf.*.hourly`, 200% steady peak / 300% wave
+burst) and the deduplicated production wave's wasm32 resident-graph
+memory against the 85 MB hard wake ceiling.
 
-Durable Object duration is not modelled. Cloudflare bills 128 MB per
-object for every second it is active, so the scheduler, the only
-Durable Object, bills at most 0.128 GB-s for each second of a 31-day
-month: 342,835.2 GB-s. The table reports that ceiling as the duration usage and judges it
-against the full 400,000 GB-s allowance; the 80% line is held at run
-time by the watchdog signal `cf.do.duration_gb_s`.
+Durable Object duration models preheat wave drain under the production
+concurrency and dispatch-rate caps (`500` total / `60` macOS /
+`150/min`) plus non-preheat Poisson traffic occupancy (including
+Cloudflare's ~10 s idle hibernation tail), capped at the physical
+31-day single-object ceiling (`342,835.2 GB-s`) and gated at the 80%
+(`320,000 GB-s`) line matching `watchdog`'s `cf.do.duration_gb_s`.
+Wall-clock wave alarm passes are derived from modeled wave drain
+seconds divided by `STOW_BATCH_SETTLE_INTERVAL_SECS` (`30 s`) rather
+than linearly scaled from the reduced mock wave.
 
 ## Release flow
 
