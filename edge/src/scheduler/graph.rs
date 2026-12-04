@@ -1117,7 +1117,7 @@ impl Graph {
     }
 
     /// Whether any node is dispatchable (immediately ready or time-deferred).
-    fn has_ready(&self) -> bool {
+    pub(super) fn has_ready(&self) -> bool {
         !(self.ready.is_empty()
             && self.ready_macos.is_empty()
             && self.deferred.is_empty()
@@ -4129,25 +4129,27 @@ impl Graph {
         })
     }
 
-    /// Coalescing horizon when the dispatch-rate window is saturated:
-    /// claims expiring within this span of the earliest expiring claim
-    /// wake together in one alarm pass instead of waking once per token.
-    const RATE_COALESCE_WINDOW_MS: i64 = 2_000;
+    /// Coalescing horizon for interactive (`Lane::Human`) work when the
+    /// dispatch-rate window is saturated: claims expiring within this span of
+    /// the earliest expiring claim wake together in one alarm pass instead of
+    /// waking once per token. Non-human bulk work coalesces across
+    /// `settle_interval_ms(settings)` instead.
+    const HUMAN_RATE_COALESCE_WINDOW_MS: i64 = 2_000;
 
     /// The instant the rate bound next allows a claim, when it stops
     /// one at `now` and a window expiry will free one: the instant the
     /// claim that leaves the window to open a place does, coalesced
-    /// with any further claims expiring within
-    /// [`Self::RATE_COALESCE_WINDOW_MS`] up to `batch_cap` tokens.
+    /// with any further claims expiring within `coalesce_window_ms`
+    /// up to `batch_cap` tokens.
     /// `None` when the bound allows a claim now, or is `0` — nothing
     /// expires into a place.
-    fn rate_release(&self, now: i64, batch_cap: u32) -> Option<i64> {
+    fn rate_release(&self, now: i64, batch_cap: u32, coalesce_window_ms: i64) -> Option<i64> {
         let limit = self.rate_limit().filter(|&limit| limit > 0)?;
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut live = self.live_claims(now);
         let over = live.len().checked_sub(limit)?;
         let first_at = live.nth(over)?;
-        let horizon = first_at.saturating_add(Self::RATE_COALESCE_WINDOW_MS);
+        let horizon = first_at.saturating_add(coalesce_window_ms);
         let extra = usize::try_from(batch_cap.saturating_sub(1)).unwrap_or(usize::MAX);
         let mut wake_at = first_at;
         for at in live.take(extra) {
@@ -4316,18 +4318,20 @@ impl Graph {
     }
 
     /// The earliest instant `ix` may dispatch given its age gate, `not_before`,
-    /// and any active dispatch-rate release window.
+    /// and any active dispatch-rate release window (fast 2 s coalescing for
+    /// `Lane::Human`, batch-settlement coalescing for non-human bulk lanes).
     fn node_eligible_at(
         &self,
         ix: u32,
         not_before: i64,
         min_age: i64,
-        rate_wake: Option<i64>,
+        human_rate_wake: Option<i64>,
+        bulk_rate_wake: Option<i64>,
     ) -> i64 {
-        let age_gate = if self.node(ix).flags.lane() == Lane::Human {
-            0
+        let (age_gate, rate_wake) = if self.node(ix).flags.lane() == Lane::Human {
+            (0, human_rate_wake)
         } else {
-            min_age
+            (min_age, bulk_rate_wake)
         };
         (self.state(ix).first_requested + age_gate)
             .max(not_before)
@@ -4342,7 +4346,8 @@ impl Graph {
         &self,
         now: i64,
         min_age: i64,
-        rate_wake: Option<i64>,
+        human_rate_wake: Option<i64>,
+        bulk_rate_wake: Option<i64>,
         macos_free: u32,
         yielding_bulk: bool,
         wake: &mut Option<i64>,
@@ -4356,8 +4361,13 @@ impl Graph {
         {
             let yielded = yielding_bulk && operand < queue::MISS_PRIORITY;
             for &(_, ix) in class {
-                let eligible_at =
-                    self.node_eligible_at(ix, self.not_before_of(ix), min_age, rate_wake);
+                let eligible_at = self.node_eligible_at(
+                    ix,
+                    self.not_before_of(ix),
+                    min_age,
+                    human_rate_wake,
+                    bulk_rate_wake,
+                );
                 if yielded {
                     if bulk_wake.is_none_or(|w| eligible_at < w) {
                         *bulk_wake = Some(eligible_at);
@@ -4382,7 +4392,8 @@ impl Graph {
                     break;
                 }
                 let (operand, _profile) = self.ready_class_of(ix);
-                let eligible_at = self.node_eligible_at(ix, not_before, min_age, rate_wake);
+                let eligible_at =
+                    self.node_eligible_at(ix, not_before, min_age, human_rate_wake, bulk_rate_wake);
                 if yielding_bulk && operand < queue::MISS_PRIORITY {
                     if bulk_wake.is_none_or(|w| eligible_at < w) {
                         *bulk_wake = Some(eligible_at);
@@ -4456,7 +4467,7 @@ impl Graph {
             .requests
             .values()
             .filter(|req| req.state == "accepted" || req.state == "resolving")
-            .map(|req| req.dispatched_at)
+            .map(|req| req.dispatched_at.saturating_mul(1_000))
             .min();
         let earliest = match (inflight_min, request_min) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -4472,6 +4483,38 @@ impl Graph {
         let anchor = self.settle_anchor()?;
         let interval = Self::settle_interval_ms(settings);
         Some(anchor.saturating_add(interval).max(now.saturating_add(1)))
+    }
+
+    /// Compute `(human_rate_wake, bulk_rate_wake)` for a saturated
+    /// dispatch-rate window: `Lane::Human` keeps a fast 2 s coalescing
+    /// horizon, while non-human bulk lanes coalesce across
+    /// `STOW_BATCH_SETTLE_INTERVAL_SECS` and align with `next_settle_wake`
+    /// while builds are in flight.
+    fn rate_wakes(
+        &self,
+        now: i64,
+        settings: &queue::SchedulerSettings,
+        free: u32,
+        settle_at: Option<i64>,
+    ) -> (Option<i64>, Option<i64>) {
+        let settle_ms = Self::settle_interval_ms(settings);
+        let batch_cap = free.min(self.ready_count()).max(1);
+        let human_batch_cap = free
+            .min(u32::try_from(self.human_pending.len()).unwrap_or(u32::MAX))
+            .max(1);
+        let human_rate_wake =
+            self.rate_release(now, human_batch_cap, Self::HUMAN_RATE_COALESCE_WINDOW_MS);
+        let bulk_rate_wake = self.rate_release(now, batch_cap, settle_ms).map(|at| {
+            if !self.inflight.is_empty()
+                && let Some(settle) = settle_at
+                && settle <= now.saturating_add(settle_ms)
+            {
+                at.max(settle)
+            } else {
+                at
+            }
+        });
+        (human_rate_wake, bulk_rate_wake)
     }
 
     /// The wake the graph plans: the earliest instant an alarm can make
@@ -4518,26 +4561,28 @@ impl Graph {
         let (free, macos_free) =
             self.free_slots_with_enterprise(settings, enterprise_total, enterprise_macos);
         let yielding_bulk = self.has_queued_enterprise_job_at(now);
-        // The rate bound (stow#1568) is no slot: while its window is
-        // full, ready work waits for the instant the window frees a
-        // place — a wake planned there, or the queue stalls with no
-        // claim to arm one (stow#1564).
+        let settle_at = self.next_settle_wake(now, settings);
         let rate_free = self.rate_free(now);
-        let batch_cap = free.min(self.ready_count()).max(1);
-        let rate_wake = self.rate_release(now, batch_cap);
+        let (human_rate_wake, bulk_rate_wake) = self.rate_wakes(now, settings, free, settle_at);
+        let enterprise_rate_wake = if self.human_pending.is_empty() {
+            bulk_rate_wake
+        } else {
+            human_rate_wake
+        };
         let mut wake: Option<i64> = None;
         let record_wake = |wake: &mut Option<i64>, at: i64| {
             if wake.is_none_or(|w| at < w) {
                 *wake = Some(at);
             }
         };
-        if rate_free > 0 || rate_wake.is_some() {
+        if rate_free > 0 || human_rate_wake.is_some() || bulk_rate_wake.is_some() {
             let mut bulk_wake: Option<i64> = None;
             if free > 0
                 && self.fold_dispatchable_wake(
                     now,
                     min_age,
-                    rate_wake,
+                    human_rate_wake,
+                    bulk_rate_wake,
                     macos_free,
                     yielding_bulk,
                     &mut wake,
@@ -4557,18 +4602,24 @@ impl Graph {
                     && self.has_ready()
                     && let Some(expiry) = self.enterprise_expiry(now, |_| true)
                 {
-                    record_wake(&mut wake, expiry.max(rate_wake.unwrap_or(i64::MIN)));
+                    record_wake(
+                        &mut wake,
+                        expiry.max(enterprise_rate_wake.unwrap_or(i64::MIN)),
+                    );
                 } else if free > 0
                     && macos_free == 0
                     && enterprise_macos > 0
                     && (!self.ready_macos.is_empty() || !self.deferred_macos.is_empty())
                     && let Some(expiry) = self.enterprise_expiry(now, |state| state.macos > 0)
                 {
-                    record_wake(&mut wake, expiry.max(rate_wake.unwrap_or(i64::MIN)));
+                    record_wake(
+                        &mut wake,
+                        expiry.max(enterprise_rate_wake.unwrap_or(i64::MIN)),
+                    );
                 }
             }
         }
-        if let Some(settle_at) = self.next_settle_wake(now, settings) {
+        if let Some(settle_at) = settle_at {
             record_wake(&mut wake, settle_at);
         }
         if let Some(expiry) = self.earliest_inflight_expiry(now, stale) {
@@ -4715,6 +4766,16 @@ impl Graph {
     /// like a successful one, and the delivery-tracked state stands.
     pub const fn reconcile_failed(&mut self, now: i64) {
         self.reconcile_attempted_at = now;
+    }
+
+    /// Stamp when a batch-settlement or dispatch pass finished so
+    /// `STOW_BATCH_SETTLE_INTERVAL_SECS` enforces real sleep after GHCR
+    /// verification and `workflow_dispatch` fan-out complete rather than
+    /// re-firing with 0 ms sleep when a pass spans the interval.
+    pub const fn mark_reconcile_finished(&mut self, now: i64) {
+        if now > self.reconcile_attempted_at {
+            self.reconcile_attempted_at = now;
+        }
     }
 
     /// External occupancy (runs the scheduler did not dispatch).
@@ -8906,7 +8967,10 @@ mod tests {
     /// lifting the bound claims at once.
     #[test]
     fn the_rate_window_frees_places_as_claims_age_out() {
-        let (mut graph, settings, t0) = rate_fixture(10);
+        let (mut graph, mut settings, t0) = rate_fixture(10);
+        // Keep the bulk coalesce horizon shorter than the 20 s spacing between
+        // staggered claims so this test verifies one-by-one window aging.
+        settings.batch_settle_interval_secs = 10;
         graph.apply(&rate_event(Some(2)), t0);
         let at = |graph: &mut Graph, now: i64| {
             graph
@@ -10451,7 +10515,14 @@ mod tests {
 
     #[test]
     fn rate_release_coalesces_saturated_bursts_without_stalling_sparse_or_single_slot() {
-        let (mut graph, settings, t0) = rate_fixture(30);
+        let mut graph = Graph::default();
+        let nodes = (0..30).map(|n| sub(&format!("h{n}"))).collect();
+        graph
+            .merge(&forest(SubmissionSource::HumanRequest, nodes), 0)
+            .expect("merge");
+        graph.reconcile_attempted_at = i64::MAX / 2;
+        let settings = claim_settings(45, 16);
+        let t0 = 3_600_000;
         // 10 runs/min, staggered every 400 ms across 4 seconds:
         // t0, t0+400, ..., t0+3600.
         graph.apply(&rate_event(Some(10)), t0);
@@ -10472,9 +10543,9 @@ mod tests {
                 .len(),
             0
         );
-        // Claims at t0..=t0+2000 (6 tokens) all fall within RATE_COALESCE_WINDOW_MS (2s)
-        // of the oldest claim t0, so wake coalesces to t0 + 2_000 + 60_000 instead of
-        // waking 6 separate times 400 ms apart.
+        // For interactive human work, claims at t0..=t0+2000 (6 tokens) all fall
+        // within HUMAN_RATE_COALESCE_WINDOW_MS (2 s) of the oldest claim t0, so
+        // wake coalesces to t0 + 2_000 + 60_000 instead of waking every 400 ms.
         let expected_wake = t0 + 2_000 + DISPATCH_RATE_WINDOW_MS;
         assert_eq!(
             graph.wake_plan(now, &settings),
@@ -10501,6 +10572,90 @@ mod tests {
         assert_eq!(
             graph.wake_plan(expected_wake, &settings),
             queue::AlarmPlan::At(t0 + 3_600 + DISPATCH_RATE_WINDOW_MS)
+        );
+    }
+
+    #[test]
+    fn bulk_rate_limit_coalesces_to_settle_interval_instead_of_spinning_every_2s() {
+        let mut graph = Graph::default();
+        let nodes = (0..220).map(|n| sub(&format!("bulk{n}"))).collect();
+        graph
+            .merge(&forest(SubmissionSource::Preheat, nodes), 0)
+            .expect("merge");
+        let settings = claim_settings(300, 16);
+        let t0 = 3_600_000;
+        graph.apply(&rate_event(Some(150)), t0);
+        // Saturate 150 runs/min spread evenly every 400 ms over 60 s.
+        for k in 0..150i64 {
+            let claimed = graph
+                .claim_nodes(&settings, t0 + k * 400, 1)
+                .expect("claim")
+                .claims
+                .len();
+            assert_eq!(claimed, 1);
+        }
+        let now = t0 + 59_600;
+        graph.mark_reconcile_finished(now);
+        assert!(graph.free_slots(&settings).0 > 0);
+        assert_eq!(
+            graph
+                .claim_nodes(&settings, now, u32::MAX)
+                .expect("claim")
+                .claims
+                .len(),
+            0
+        );
+        // Bulk work aligns with the 30 s batch-settlement wake (`now + 30_000`),
+        // never waking every 2 s (`t0 + 2_000 + 60_000 = now + 2_400`).
+        let settle_ms = i64::from(settings.batch_settle_interval_secs) * 1_000;
+        assert_eq!(
+            graph.wake_plan(now, &settings),
+            queue::AlarmPlan::At(now + settle_ms)
+        );
+
+        // Even with only 1 free runner slot, bulk rate-limit wakes align with
+        // `next_settle_wake` while builds are in flight instead of waking 400 ms later.
+        let one_free = claim_settings(151, 16);
+        assert_eq!(
+            graph.wake_plan(now, &one_free),
+            queue::AlarmPlan::At(now + settle_ms)
+        );
+
+        // Adding interactive `Lane::Human` ready work preserves a fast wake
+        // instead of waiting 30 s for the next batch-settlement pass.
+        graph
+            .merge(
+                &forest(SubmissionSource::HumanRequest, vec![sub("human0")]),
+                now,
+            )
+            .expect("merge human");
+        assert_eq!(
+            graph.wake_plan(now, &settings),
+            queue::AlarmPlan::At(t0 + DISPATCH_RATE_WINDOW_MS)
+        );
+    }
+
+    #[test]
+    fn mark_reconcile_finished_prevents_zero_ms_re_fire_after_long_pass() {
+        let mut graph = Graph::default();
+        graph.merge(&solo(), 0).expect("merge");
+        let settings = claim_settings(45, 16);
+        let t0 = 3_600_000;
+        let claimed = graph.claim(&settings, t0, u32::MAX).expect("claim");
+        assert_eq!(claimed.len(), 1);
+        graph.bind(&id("solo"), claimed[0].generation, 99, t0);
+
+        // Simulate a pass where `reconcile_runs` ran at `t0` and GHCR verify +
+        // workflow dispatch took 35 s (>= 30 s settle interval).
+        graph.reconcile_runs(&[], t0);
+        let pass_end = t0 + 35_000;
+        assert!(graph.reconcile_due(pass_end, &settings));
+        graph.mark_reconcile_finished(pass_end);
+        assert!(!graph.reconcile_due(pass_end, &settings));
+        let settle_ms = i64::from(settings.batch_settle_interval_secs) * 1_000;
+        assert_eq!(
+            graph.wake_plan(pass_end, &settings),
+            queue::AlarmPlan::At(pass_end + settle_ms)
         );
     }
 

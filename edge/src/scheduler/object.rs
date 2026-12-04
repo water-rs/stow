@@ -69,10 +69,9 @@ fn route_error(error: QueueError) -> Error {
 
 /// Ensure the isolate's graph is loaded — the wake: snapshot + log
 /// tail replay, installed before anything else awaits so a concurrent
-/// request never replays a log the winner has since appended to. The
-/// one request that installed it then runs the post-wake `status`
-/// reconcile, which re-binds own runs by title (review Q6) and rebuilds
-/// external occupancy.
+/// request never replays a log the winner has since appended to. Post-wake
+/// CI reconciliation (`cell.take_reconcile()`) is deferred to `run_alarm`
+/// so incoming HTTP requests like `submit` never block on GitHub/GHCR calls.
 async fn ensure_graph<'a>(
     env: &WasmEnv,
     db: &DurableDb,
@@ -95,24 +94,6 @@ async fn ensure_graph<'a>(
     // The admission floor is a deploy binding, never persisted: every
     // wake plan and claim reads the one stamped here.
     loaded.with(|graph| graph.set_floor(settings.min_dispatch_value));
-    if loaded.with(|graph| {
-        graph.freeze().is_some() && graph.inflight().0 == 0 && !graph.has_active_requests()
-    }) {
-        // Frozen with nothing in flight or active: nothing to bind or renew; leave
-        // `reconcile_attempted_at = 0` so the first pass after unfreeze
-        // reconciles live occupancy without spending a CI call on wake.
-        let _ = cell.take_reconcile();
-    } else if !loaded.with(|graph| graph.ci_waiting(now_ms())) && cell.take_reconcile() {
-        let live_settings = scheduler_settings(env, loaded)?;
-        settle_ci_state(loaded, env, db, &live_settings).await?;
-        let recovered = loaded.with(|graph| graph.recover_stale_leases(&live_settings, now_ms()));
-        if recovered > 0 {
-            tracing::info!(
-                recovered,
-                "post-wake stale recovery reclaimed expired in-flight leases"
-            );
-        }
-    }
     Ok(loaded)
 }
 
@@ -742,7 +723,7 @@ async fn submit_tasks(
     alarm: Alarm,
     user_agent: crate::scheduler_client::UserAgent,
     Json(trees): Json<Vec<stow_types::api::SubmissionTree>>,
-) -> Result<Json<InsertedResponse>> {
+) -> Result<skyzen::Response> {
     // Only the stow CLI submits here (stow#1605): a CLI below the
     // operator's minimum version mints trees no build can reproduce,
     // so it is refused before its tree reaches the graph — on the
@@ -767,7 +748,7 @@ async fn submit_tasks_trusted(
     alarm: Alarm,
     actor: Actor,
     Json(trees): Json<Vec<stow_types::api::SubmissionTree>>,
-) -> Result<Json<InsertedResponse>> {
+) -> Result<skyzen::Response> {
     submit(&graph, &env, &db, &alarm, &trees, false, Some(&actor.0)).await
 }
 
@@ -784,10 +765,10 @@ async fn submit_tasks_by_id(
     alarm: Alarm,
     actor: Actor,
     Json(body): Json<stow_types::api::SubmitTaskIdsRequest>,
-) -> Result<Json<stow_types::api::SubmitTaskIdsResponse>> {
+) -> Result<skyzen::Response> {
     let graph = ensure_graph(&env, &db, &graph).await?;
-    if graph.with(|graph| graph.freeze().is_some()) {
-        return Err(Error::msg("dispatch is frozen").set_status(StatusCode::SERVICE_UNAVAILABLE));
+    if let Some(response) = frozen_response(graph) {
+        return Ok(response);
     }
     let (inserted, unknown) = routes::submit_ids(graph, &db, &body.tasks, Some(&actor.0), now_ms())
         .await
@@ -803,13 +784,13 @@ async fn submit_tasks_by_id(
     // dispatch age gate, so the first pass after a submit stays the
     // alarm's (stow#940).
     schedule_alarm(&env, &db, &alarm, graph.cell()).await?;
-    Ok(Json(stow_types::api::SubmitTaskIdsResponse {
+    json_response(&stow_types::api::SubmitTaskIdsResponse {
         submitted: u32::try_from(body.tasks.len()).map_err(|_| {
             to_error("submit-ids task count exceeds u32").set_status(StatusCode::PAYLOAD_TOO_LARGE)
         })?,
         inserted: outcome.inserted,
         unknown: outcome.unknown,
-    }))
+    })
 }
 
 async fn submit(
@@ -820,11 +801,11 @@ async fn submit(
     trees: &[stow_types::api::SubmissionTree],
     enforce_pending_cap: bool,
     actor: Option<&str>,
-) -> Result<Json<InsertedResponse>> {
+) -> Result<skyzen::Response> {
     let graph = ensure_graph(env, db, graph).await?;
     let settings = scheduler_settings(env, graph)?;
-    if !enforce_pending_cap && graph.with(|graph| graph.freeze().is_some()) {
-        return Err(Error::msg("dispatch is frozen").set_status(StatusCode::SERVICE_UNAVAILABLE));
+    if !enforce_pending_cap && let Some(response) = frozen_response(graph) {
+        return Ok(response);
     }
     // The pending-depth cap gates miss-lane trees only — trusted and
     // human lanes arrive through their own bound — and every tree's
@@ -860,10 +841,38 @@ async fn submit(
     // behind unmet gates arms nothing, while a stale in-flight lease
     // still arms at its expiry (stow#444).
     schedule_alarm(env, db, alarm, graph.cell()).await?;
-    Ok(Json(InsertedResponse {
+    json_response(&InsertedResponse {
         inserted,
         unpublished_ids,
-    }))
+    })
+}
+
+fn frozen_reason(graph: graph::LoadedGraph<'_>) -> Option<String> {
+    graph.with(|graph| {
+        graph.freeze().map(|record| {
+            format!(
+                "dispatch is frozen: {}",
+                freeze::summarize_trigger(&record.trigger)
+            )
+        })
+    })
+}
+
+/// Explicit unredacted `503 Service Unavailable` response when dispatch is
+/// frozen so `skyzen::error_response` never collapses the reason into
+/// `"Internal server error"`.
+fn frozen_response(graph: graph::LoadedGraph<'_>) -> Option<skyzen::Response> {
+    frozen_reason(graph).map(|reason| crate::errors::dispatch_frozen_response(&reason))
+}
+
+fn json_response(value: &impl Serialize) -> Result<skyzen::Response> {
+    let body = skyzen::Body::from_json(value).map_err(to_error)?;
+    let mut response = skyzen::Response::new(body);
+    response.headers_mut().insert(
+        skyzen::header::CONTENT_TYPE,
+        skyzen::header::HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
 }
 
 /// The trusted submit lane refuses while the freeze is engaged — a
@@ -872,11 +881,7 @@ async fn submit(
 /// submits stay open: a miss costs nothing until it dispatches, and
 /// dropping it would just blind the queue.
 fn refuse_if_frozen(graph: graph::LoadedGraph<'_>) -> Result<()> {
-    if let Some(record) = graph.with(|graph| graph.freeze().cloned()) {
-        let reason = format!(
-            "dispatch is frozen ({})",
-            freeze::summarize_trigger(&record.trigger)
-        );
+    if let Some(reason) = frozen_reason(graph) {
         return Err(Error::msg(reason).set_status(StatusCode::SERVICE_UNAVAILABLE));
     }
     Ok(())
@@ -1231,8 +1236,11 @@ async fn admit_request(
     db: DurableDb,
     alarm: Alarm,
     Json(admission): Json<stow_types::api::RequestAdmission>,
-) -> Result<Json<stow_types::api::CrateRequestStatus>> {
+) -> Result<skyzen::Response> {
     let graph = ensure_graph(&env, &db, &graph).await?;
+    if let Some(response) = frozen_response(graph) {
+        return Ok(response);
+    }
     let settings = scheduler_settings(&env, graph)?;
     // `Date::now()` returns whole milliseconds well below 2^53; the
     // payload's `dispatched_at` wants unix seconds.
@@ -1240,7 +1248,7 @@ async fn admit_request(
     let dispatched_at = (js_sys::Date::now() / 1_000.0) as i64;
     let status = admit_request_pass(graph, &env, &db, &settings, &admission, dispatched_at).await?;
     schedule_alarm(&env, &db, &alarm, graph.cell()).await?;
-    Ok(Json(status))
+    json_response(&status)
 }
 
 /// The admission's work: insert the record (or answer the live one for
@@ -1425,7 +1433,7 @@ pub(super) async fn request_outcome_pass(
     // The enqueue's human-lane rows are eligible at once, so this
     // request fans them out itself; the pass ends before the response
     // (stow#444).
-    let claimed = dispatch_pending(env, db, graph.cell(), COMPLETION_CLAIM_BOUND)
+    let claimed = dispatch_pending(env, db, graph.cell(), COMPLETION_CLAIM_BOUND, false)
         .await
         .map_err(|error| {
             tracing::error!(%error, "scheduler request-outcome dispatch_pending failed");
@@ -2159,9 +2167,9 @@ pub(super) async fn periodic_dispatch_pass(
 
 /// `POST /index/published` — the index-publish path's report that a
 /// run's slices went live, carrying the semantic identities they
-/// serve. Recording them before the dispatch pass lets a dependent the
-/// report just released claim in the same turn (stow#940: one report
-/// per publish run).
+/// serve. Recording them and arming the alarm lets the alarm's full
+/// dispatch pass claim released dependents without fragmenting
+/// `recent_claims` with 4-task inline bursts.
 async fn record_published_index(
     State(graph): State<graph::GraphCell>,
     env: WasmEnv,
@@ -2175,10 +2183,11 @@ async fn record_published_index(
 }
 
 /// The slice report's work, shared with the budget probe's
-/// `index/published (dispatching)` drive: the report's append, then
-/// the inline pass claiming one concurrent round — a publish releases a
-/// dependency layer, which is when slots sit idle (stow#940); the rest
-/// is the alarm's. Returns the claimed task ids.
+/// `index/published (dispatching)` drive: append the slice report, admit
+/// any newly fitting backlog entries, and arm the alarm via
+/// `schedule_alarm` so newly released dependents dispatch in the alarm's
+/// batch pass rather than fragmenting `recent_claims` with 4-task inline
+/// bursts.
 pub(super) async fn published_index_pass(
     graph: &graph::GraphCell,
     env: &WasmEnv,
@@ -2186,28 +2195,23 @@ pub(super) async fn published_index_pass(
     alarm: &Alarm,
     slices: Vec<stow_types::api::PublishedSlice>,
     actor: &str,
-) -> Result<Vec<String>> {
-    binding_settings(env)?;
+) -> Result<()> {
     let graph = ensure_graph(env, db, graph).await?;
+    let settings = scheduler_settings(env, graph)?;
     // The run's slices append in one commit; their flips land on the
     // same turn. A report that does not extend a slice's live
     // generation is refused before anything appends.
     routes::slice_reports(graph, db, slices, Some(actor), now_ms())
         .await
         .map_err(route_error)?;
-    let claimed = dispatch_pending(env, db, graph.cell(), COMPLETION_CLAIM_BOUND)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "scheduler published-index dispatch_pending failed");
-            error
-        })?;
+    admit_backlog(graph, db, &settings).await;
     schedule_alarm(env, db, alarm, graph.cell())
         .await
         .map_err(|error| {
             tracing::error!(%error, "scheduler published-index schedule_alarm failed");
             error
         })?;
-    Ok(claimed)
+    Ok(())
 }
 
 /// The dispatch freeze stops claiming new work as well as the trusted
@@ -2238,7 +2242,7 @@ async fn run_alarm(
         meter
     };
     let result = async {
-        dispatch_pending(&env, &metered, &graph, u32::MAX)
+        dispatch_pending(&env, &metered, &graph, u32::MAX, true)
             .await
             .map_err(|error| {
                 tracing::error!(%error, "scheduler alarm dispatch_pending failed");
@@ -2293,14 +2297,16 @@ pub fn loopback_url(binding: &str, url: &str) -> Result<String> {
 }
 
 /// One dispatch pass claiming at most `bound` tasks: the alarm claims
-/// every free slot (`u32::MAX`); request code claims at most one
-/// concurrent POST round and leaves the rest to the alarm its plan arms
-/// at `now`.
+/// every free slot (`u32::MAX`) and runs any deferred post-wake CI
+/// reconciliation (`allow_post_wake = true`); request code claims at most
+/// one concurrent POST round and leaves post-wake reconciliation and the
+/// remainder to the alarm its plan arms.
 async fn dispatch_pending(
     env: &WasmEnv,
     db: &DurableDb,
     graph: &graph::GraphCell,
     bound: u32,
+    allow_post_wake: bool,
 ) -> Result<Vec<String>> {
     let graph = ensure_graph(env, db, graph).await?;
     let settings = scheduler_settings(env, graph)?;
@@ -2315,12 +2321,20 @@ async fn dispatch_pending(
         // Even while frozen, settle already-dispatched in-flight runs and
         // active human requests so they drain cleanly without waiting out
         // stale_dispatch_minutes; never claim or dispatch any new work.
-        if graph.with(|graph| {
-            (graph.inflight().0 > 0 || graph.has_active_requests())
-                && graph.reconcile_due(now_ms(), &settings)
-        }) {
-            settle_ci_state(graph, env, db, &settings).await?;
-            admit_backlog(graph, db, &settings).await;
+        let has_live = graph.with(|graph| graph.inflight().0 > 0 || graph.has_active_requests());
+        if !has_live {
+            if allow_post_wake {
+                // Frozen with nothing in flight or active: leave
+                // `reconcile_attempted_at = 0` so the first pass after unfreeze
+                // reconciles live occupancy without spending a CI call on wake.
+                let _ = graph.cell().take_reconcile();
+            }
+        } else if !graph.with(|graph| graph.ci_waiting(now_ms())) {
+            let post_wake = allow_post_wake && graph.cell().take_reconcile();
+            if post_wake || graph.with(|graph| graph.reconcile_due(now_ms(), &settings)) {
+                settle_ci_state(graph, env, db, &settings).await?;
+                admit_backlog(graph, db, &settings).await;
+            }
         }
         let recovered = graph.with(|graph| graph.recover_stale_leases(&settings, now_ms()));
         if recovered > 0 {
@@ -2333,7 +2347,24 @@ async fn dispatch_pending(
         }
         return Ok(Vec::new());
     }
-    dispatch_pass(graph.cell(), env, db, &settings, bound, PassReconcile::Due).await
+    let has_active_work = graph.with(|graph| {
+        let has_live = graph.inflight().0 > 0 || graph.has_active_requests();
+        let can_claim = !matches!(settings.dispatch, queue::Dispatch::Paused) && graph.has_ready();
+        has_live || can_claim
+    });
+    if allow_post_wake && !has_active_work {
+        let _ = graph.cell().take_reconcile();
+        return Ok(Vec::new());
+    }
+    let reconcile = if allow_post_wake
+        && !graph.with(|graph| graph.ci_waiting(now_ms()))
+        && graph.cell().take_reconcile()
+    {
+        PassReconcile::PostWake
+    } else {
+        PassReconcile::Due
+    };
+    dispatch_pass(graph.cell(), env, db, &settings, bound, reconcile).await
 }
 
 /// Batch-settle completed `build-crate.yml` runs and reconcile active
@@ -2395,6 +2426,11 @@ async fn settle_ci_state_with(
                     Err(error) => return Err(route_error(error)),
                 }
             }
+            // Stamp completion time AFTER GHCR verification, backlog admission,
+            // and active-request reconciliation so `STOW_BATCH_SETTLE_INTERVAL_SECS`
+            // measures real sleep between passes rather than re-firing immediately
+            // when a pass spans the interval.
+            graph.with(|graph| graph.mark_reconcile_finished(now_ms()));
         }
         Err(error) => {
             dispatch::retain_ci_limit(graph, db, &error, now_ms())
@@ -2467,10 +2503,11 @@ fn credential_source(env: &WasmEnv) -> Result<CredentialSource> {
 
 /// Whether a dispatch pass may run the CI status reconcile.
 pub(super) enum PassReconcile {
+    /// Post-wake alarm reconciliation: always runs `settle_ci_state_with`
+    /// plus stale-lease recovery once after a cold isolate wake.
+    PostWake,
     /// The reconcile rides the pass when due — the alarm's pass and
-    /// the passes of requests that release work (mutations, unfreeze,
-    /// the slice report, the request outcome): CI-job callers, not
-    /// webhooks.
+    /// inline passes that release work.
     Due,
     /// A completion's bounded pass never reconciles: the listing
     /// calls plus a POST round could carry the webhook past GitHub's
@@ -2532,12 +2569,29 @@ pub(super) async fn dispatch_pass(
     };
     // Batch CI settlement (stow#1819): while builds are in flight or human
     // requests are active, reconcile active/completed workflow runs once per
-    // `STOW_BATCH_SETTLE_INTERVAL_SECS` (0 calls when idle).
-    if matches!(reconcile, PassReconcile::Due)
-        && graph.with(|graph| graph.reconcile_due(now_ms(), settings))
-    {
+    // `STOW_BATCH_SETTLE_INTERVAL_SECS` (0 calls when idle). On the first
+    // alarm after a cold wake (`PassReconcile::PostWake`), always reconcile
+    // live occupancy and recover expired leases.
+    let mut reconciled = false;
+    let should_reconcile = match reconcile {
+        PassReconcile::PostWake => true,
+        PassReconcile::Due => graph.with(|graph| graph.reconcile_due(now_ms(), settings)),
+        PassReconcile::Never => false,
+    };
+    if should_reconcile {
         settle_ci_state_with(graph, env, db, settings, &interface).await?;
+        reconciled = true;
+        if matches!(reconcile, PassReconcile::PostWake) {
+            let recovered = graph.with(|graph| graph.recover_stale_leases(settings, now_ms()));
+            if recovered > 0 {
+                tracing::info!(
+                    recovered,
+                    "post-wake stale recovery reclaimed expired in-flight leases"
+                );
+            }
+        }
     }
+    let had_inflight = graph.with(|graph| graph.inflight().0 > 0);
     let now = now_ms();
     // The breaker is evaluated every pass: the outcome ring it reads
     // is window-filtered in memory, so the check costs no row.
@@ -2558,6 +2612,12 @@ pub(super) async fn dispatch_pass(
     dispatch::dispatch_claims(graph, db, &interface, &sink, claims, now_ms, iso_now)
         .await
         .map_err(route_error)?;
+    // Advance the settlement anchor past `dispatch_claims` whenever this pass
+    // just settled or started the first in-flight batch, so a long dispatch
+    // fan-out never causes `schedule_alarm` to re-fire with 0 ms sleep.
+    if reconciled || !had_inflight {
+        graph.with(|graph| graph.mark_reconcile_finished(now_ms()));
+    }
     Ok(task_ids)
 }
 

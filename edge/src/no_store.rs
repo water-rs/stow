@@ -57,7 +57,7 @@ impl<E: Endpoint> Endpoint for NoStoreOnError<E> {
             Ok(response) => response,
             Err(error) => {
                 skyzen::log_endpoint_error(&error, &method, &path);
-                skyzen::error_response(&error)
+                crate::errors::render_endpoint_error(&error)
             }
         };
         deny_error_caching(&mut response);
@@ -217,6 +217,30 @@ mod tests {
                 .headers()
                 .get(skyzen::header::CACHE_CONTROL)
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_frozen_keeps_reason_and_no_store_without_retry_after() {
+        let mut endpoint = NoStoreOnError::new(FailsEndpoint(Some(
+            GetArtifactError::DispatchFrozen("dispatch is frozen: manual freeze by ops".to_owned()),
+        )));
+        let response = endpoint.respond(&mut request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(no_store(&response));
+        assert!(
+            response
+                .headers()
+                .get(skyzen::header::RETRY_AFTER)
+                .is_none()
+        );
+        let body: serde_json::Value = response.into_body().into_json().await.expect("json");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "dispatch is frozen: manual freeze by ops",
+                "code": "dispatch_frozen",
+            })
         );
     }
 }

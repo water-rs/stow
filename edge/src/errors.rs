@@ -393,13 +393,18 @@ pub enum GetArtifactError {
     /// `error` names the stored trigger so the operator sees why.
     #[error("{0}", status = SERVICE_UNAVAILABLE)]
     DispatchFrozen(String),
+    /// The scheduler Durable Object returned a non-freeze 503 (e.g. GitHub API
+    /// rate-limit recovery fence on `/preheat/release` or `/periodic/dispatch`).
+    #[error("scheduler unavailable: {0}", status = SERVICE_UNAVAILABLE)]
+    SchedulerUnavailable(String),
     /// The platform shed the scheduler call — the DO's own `overloaded`
     /// rejection. Transient like the freeze refusal, so it answers the
     /// same 503; the fault recorder marks its envelope with the
     /// `OverloadFault` extension (stow#888). The [`OVERLOADED_PREFIX`]
     /// in its display is the marker that survives the router's
-    /// `Box<dyn HttpError>` erasure — the detail is redacted from the
-    /// 5xx body anyway, so clients never see it.
+    /// `Box<dyn HttpError>` erasure; the outer error renderer turns it
+    /// into an explicit `scheduler_overloaded` JSON response with
+    /// `Retry-After: 5`.
     #[error("overloaded: {0}", status = SERVICE_UNAVAILABLE)]
     SchedulerOverloaded(String),
     #[error("internal server error: {0}")]
@@ -411,6 +416,108 @@ pub enum GetArtifactError {
 /// recorder.
 pub const OVERLOADED_PREFIX: &str = "overloaded:";
 
+/// The [`GetArtifactError::DispatchFrozen`] display prefix — the boundary the
+/// router's `Box<dyn HttpError>` preserves for the outer error renderer so
+/// dispatch-freeze 503s are never redacted to `"Internal server error"`.
+pub const DISPATCH_FROZEN_PREFIX: &str = "dispatch is frozen";
+
+/// Machine-readable `code` field on 503 dispatch-freeze responses.
+pub const DISPATCH_FROZEN_CODE: &str = "dispatch_frozen";
+
+/// Machine-readable `code` field on 503 scheduler-overload responses.
+pub const SCHEDULER_OVERLOADED_CODE: &str = "scheduler_overloaded";
+
+/// `Retry-After` seconds advertised on 503 scheduler-overload responses.
+pub const SCHEDULER_OVERLOADED_RETRY_AFTER_SECS: u64 = 5;
+
+fn format_dispatch_frozen(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        DISPATCH_FROZEN_PREFIX.to_owned()
+    } else if trimmed.starts_with(DISPATCH_FROZEN_PREFIX) {
+        trimmed.to_owned()
+    } else {
+        format!("{DISPATCH_FROZEN_PREFIX}: {trimmed}")
+    }
+}
+
+fn scheduler_error_code(body: &str) -> Option<&str> {
+    #[derive(serde::Deserialize)]
+    struct CodedErrorBody<'a> {
+        code: &'a str,
+    }
+    serde_json::from_str::<CodedErrorBody<'_>>(body)
+        .ok()
+        .map(|parsed| parsed.code)
+}
+
+#[derive(serde::Serialize)]
+struct CodedErrorBody<'a> {
+    error: &'a str,
+    code: &'a str,
+}
+
+/// Build an explicit `503 Service Unavailable` JSON response for a dispatch
+/// freeze (`{"error":"dispatch is frozen: ...","code":"dispatch_frozen"}`,
+/// no `Retry-After`) so `skyzen::error_response` never redacts it.
+#[must_use]
+pub fn dispatch_frozen_response(message: &str) -> skyzen::Response {
+    let formatted = format_dispatch_frozen(message);
+    let payload = serde_json::to_vec(&CodedErrorBody {
+        error: &formatted,
+        code: DISPATCH_FROZEN_CODE,
+    })
+    .expect("dispatch_frozen JSON body serializes");
+    let mut response = skyzen::Response::new(skyzen::Body::from(payload));
+    *response.status_mut() = skyzen::StatusCode::SERVICE_UNAVAILABLE;
+    response.headers_mut().insert(
+        skyzen::header::CONTENT_TYPE,
+        skyzen::header::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// Build an explicit `503 Service Unavailable` JSON response for a platform
+/// Durable Object overload (`{"error":"scheduler overloaded; retry later",
+/// "code":"scheduler_overloaded"}` + `Retry-After: 5`).
+#[must_use]
+pub fn scheduler_overloaded_response() -> skyzen::Response {
+    let payload = serde_json::to_vec(&CodedErrorBody {
+        error: "scheduler overloaded; retry later",
+        code: SCHEDULER_OVERLOADED_CODE,
+    })
+    .expect("scheduler_overloaded JSON body serializes");
+    let mut response = skyzen::Response::new(skyzen::Body::from(payload));
+    *response.status_mut() = skyzen::StatusCode::SERVICE_UNAVAILABLE;
+    response.headers_mut().insert(
+        skyzen::header::CONTENT_TYPE,
+        skyzen::header::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        skyzen::header::RETRY_AFTER,
+        skyzen::header::HeaderValue::from(SCHEDULER_OVERLOADED_RETRY_AFTER_SECS),
+    );
+    response
+}
+
+/// Render an erased endpoint error into an HTTP response, preserving distinct
+/// unredacted 503 JSON bodies for `DispatchFrozen` and `SchedulerOverloaded`
+/// instead of letting `skyzen::error_response` collapse both into
+/// `{"error":"Internal server error"}`.
+#[must_use]
+pub fn render_endpoint_error(error: &dyn skyzen::HttpError) -> skyzen::Response {
+    if error.status() == skyzen::StatusCode::SERVICE_UNAVAILABLE {
+        let message = error.to_string();
+        if message.starts_with(DISPATCH_FROZEN_PREFIX) {
+            return dispatch_frozen_response(&message);
+        }
+        if message.starts_with(OVERLOADED_PREFIX) {
+            return scheduler_overloaded_response();
+        }
+    }
+    skyzen::error_response(error)
+}
+
 impl From<SchedulerClientError> for GetArtifactError {
     fn from(error: SchedulerClientError) -> Self {
         match error {
@@ -421,12 +528,21 @@ impl From<SchedulerClientError> for GetArtifactError {
             SchedulerClientError::Http {
                 status: 429, body, ..
             } => Self::SchedulerBusy(scheduler_error_message(&body).to_owned()),
-            // A 503 is the dispatch freeze's refusal — the trusted
-            // submit and admin enqueue paths answer it verbatim so the
-            // caller sees the freeze reason, not a bare 500.
+            // A 503 carrying `code: "dispatch_frozen"` or `"dispatch is frozen"`
+            // is the dispatch freeze's refusal — propagate its reason so callers
+            // distinguish a freeze from transient overload or CI rate limits.
             SchedulerClientError::Http {
                 status: 503, body, ..
-            } => Self::DispatchFrozen(scheduler_error_message(&body).to_owned()),
+            } => {
+                let message = scheduler_error_message(&body).to_owned();
+                if scheduler_error_code(&body) == Some(DISPATCH_FROZEN_CODE)
+                    || message.starts_with(DISPATCH_FROZEN_PREFIX)
+                {
+                    Self::DispatchFrozen(format_dispatch_frozen(&message))
+                } else {
+                    Self::SchedulerUnavailable(message)
+                }
+            }
             // A 409 is a conflict with the object's live state — the
             // slice-generation conflict and the superseded-attempt
             // refusal — and flattening it to 400 would hide the
@@ -575,5 +691,78 @@ mod tests {
                 "expected BadRequestWithMessage carrying DO error for status {status}, got {error:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_frozen_and_overloaded_render_distinct_unredacted_503s() {
+        let frozen = GetArtifactError::from(SchedulerClientError::Http {
+            url: "https://scheduler.internal/tasks/submit/trusted".to_owned(),
+            status: 503,
+            body:
+                r#"{"error":"dispatch is frozen: cost budget exceeded","code":"dispatch_frozen"}"#
+                    .to_owned(),
+        });
+        assert!(matches!(frozen, GetArtifactError::DispatchFrozen(_)));
+        let response = super::render_endpoint_error(&frozen);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            response
+                .headers()
+                .get(skyzen::header::RETRY_AFTER)
+                .is_none(),
+            "dispatch_frozen must not advertise Retry-After"
+        );
+        let body: serde_json::Value = response.into_body().into_json().await.expect("json");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "dispatch is frozen: cost budget exceeded",
+                "code": "dispatch_frozen",
+            })
+        );
+
+        let overloaded = GetArtifactError::from(SchedulerClientError::Overloaded {
+            url: "https://scheduler.internal/tasks/submit/trusted".to_owned(),
+            status: Some(503),
+            message: "Durable Object is overloaded".to_owned(),
+        });
+        assert!(matches!(
+            overloaded,
+            GetArtifactError::SchedulerOverloaded(_)
+        ));
+        let response = super::render_endpoint_error(&overloaded);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(skyzen::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let body: serde_json::Value = response.into_body().into_json().await.expect("json");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "scheduler overloaded; retry later",
+                "code": "scheduler_overloaded",
+            })
+        );
+
+        let other_503 = GetArtifactError::from(SchedulerClientError::Http {
+            url: "https://scheduler.internal/preheat/release".to_owned(),
+            status: 503,
+            body: r#"{"error":"Internal server error"}"#.to_owned(),
+        });
+        assert!(matches!(
+            other_503,
+            GetArtifactError::SchedulerUnavailable(_)
+        ));
+        let response = super::render_endpoint_error(&other_503);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = response.into_body().into_json().await.expect("json");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "Internal server error" })
+        );
     }
 }
