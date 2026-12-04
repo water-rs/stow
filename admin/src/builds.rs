@@ -548,6 +548,12 @@ fn render_digest_comment(
             omitted,
         }
         .render()
+        .map(|rendered| {
+            rendered
+                .replace("\r\n", "\n")
+                .trim_end_matches('\r')
+                .to_owned()
+        })
         .map_err(|error| stow_error!("render digest: {error}"))
     };
 
