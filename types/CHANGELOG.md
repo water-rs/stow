@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.6](https://github.com/water-rs/stow/compare/types/v0.22.5...types/v0.22.6) - 2026-12-04
+
+### Fixed
+
+- *(ci)* enforce 80% DO duration, 2-release, hourly pace, and 544k memory gates
+
 ## [0.22.5](https://github.com/water-rs/stow/compare/types/v0.22.4...types/v0.22.5) - 2026-12-03
 
 ### Other
