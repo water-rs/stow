@@ -25,3 +25,7 @@
 {% endfor -%}
 {% endfor -%}
 {% endfor %}
+{%- if let Some(omitted) = omitted %}
+
+_… omitted {{ omitted.tasks }} failed task(s) across {{ omitted.crates }} crate(s) to stay within GitHub's 65,536-character comment limit; see the workflow run log for the full list._
+{%- endif %}

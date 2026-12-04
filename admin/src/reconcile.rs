@@ -34,7 +34,8 @@ use stow_types::identity::{TargetTriple, WireRustcVersion};
 use stow_types::index::{ArtifactIndex, ArtifactIndexRow, index_tag};
 use stow_types::records::{BuildRun, missing_records_error, parse_run_title, records_tag};
 use stow_types::registry::cache_repository;
-use stow_types::trusted_builder::{ReleaseTag, TrustedWorkflow};
+use stow_types::transient::Backoff;
+use stow_types::trusted_builder::{INDEX_WORKFLOW_FILE, ReleaseTag, TrustedWorkflow};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use zenwave::{Client, ResponseExt};
@@ -54,6 +55,12 @@ pub const RECONCILE_IN_FLIGHT_MIN_AGE: Duration = Duration::from_secs(120);
 
 /// Maximum rows sampled per verified GHCR index slice in one watchdog cycle.
 pub const PUBLISHED_DRIFT_SLICE_LIMIT: usize = 64;
+
+/// Maximum age of an `in_progress` `index-publish.yml` run considered healthy
+/// when deferring a `+1` GHCR-ahead-of-scheduler generation observation.
+/// Normal publish runs finish in a few minutes; anything older than 45 minutes
+/// is treated as stuck so real drift is never masked.
+pub const ACTIVE_INDEX_PUBLISH_MAX_AGE: Duration = Duration::from_mins(45);
 
 const BUILD_WORKFLOW_PATH: &str = ".github/workflows/build-crate.yml";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -216,6 +223,14 @@ pub trait QueueProbe: Sync {
     ) -> impl Future<Output = stow_types::error::Result<Vec<QueueTask>>> + Send;
 }
 
+/// Checks whether `index-publish.yml` currently has a fresh `in_progress` run.
+pub trait IndexPublishProbe: Sync {
+    fn has_active_index_publish(
+        &self,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<bool, String>> + Send;
+}
+
 /// Pure verification of a pulled records artifact against a Sigstore trust root
 /// and the pinned [`TrustedWorkflow::BUILD`] identity.
 #[must_use]
@@ -345,6 +360,49 @@ impl RunProber for GitHubRunProber {
                 message: String::from_utf8_lossy(&body).trim().to_owned(),
             },
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct ActivePublishRun {
+    status: String,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    run_started_at: Option<OffsetDateTime>,
+}
+
+fn is_fresh_active_publish_run(
+    status: &str,
+    started_at: OffsetDateTime,
+    now: OffsetDateTime,
+    max_age: Duration,
+) -> bool {
+    if status != "in_progress" {
+        return false;
+    }
+    let max_age = time::Duration::try_from(max_age).unwrap_or(time::Duration::MAX);
+    (now - started_at) <= max_age
+}
+
+impl IndexPublishProbe for GitHubRunProber {
+    async fn has_active_index_publish(&self, now: OffsetDateTime) -> Result<bool, String> {
+        let path = format!(
+            "/repos/{}/actions/workflows/{INDEX_WORKFLOW_FILE}/runs?status=in_progress&per_page=5",
+            github::REPO
+        );
+        let page: github::RunsPage<ActivePublishRun> = github::get_at(
+            self.api_base.trim_end_matches('/'),
+            &self.token,
+            &path,
+            Backoff::new(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(page.workflow_runs.iter().any(|run| {
+            let started_at = run.run_started_at.unwrap_or(run.created_at);
+            is_fresh_active_publish_run(&run.status, started_at, now, ACTIVE_INDEX_PUBLISH_MAX_AGE)
+        }))
     }
 }
 
@@ -815,16 +873,55 @@ fn fold_published_probe_results(
     }
 }
 
+async fn should_defer_plus_one_generation(
+    ghcr_gen: i64,
+    scheduler_gen: i64,
+    active_index_publish: &mut Option<bool>,
+    index_publish_probe: &impl IndexPublishProbe,
+    now: OffsetDateTime,
+) -> bool {
+    if scheduler_gen
+        .checked_add(1)
+        .is_none_or(|next| ghcr_gen != next)
+    {
+        return false;
+    }
+    if let Some(active) = *active_index_publish {
+        return active;
+    }
+    let active = match index_publish_probe.has_active_index_publish(now).await {
+        Ok(active) => active,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "active index-publish.yml probe failed; reporting +1 generation drift"
+            );
+            false
+        }
+    };
+    *active_index_publish = Some(active);
+    active
+}
+
 /// Read-only published-state drift report against verified GHCR index slices
 /// using a bounded per-slice cursor (`slice_limit` rows per slice).
 ///
 /// Slice verification and queue probes run concurrently under
 /// [`RECONCILE_CONCURRENCY`] while cursor advances and findings stay in the
-/// input slice order.
+/// input slice order. When GHCR is ahead of the scheduler by exactly `+1`
+/// generation, `index_publish_probe` is checked lazily (at most once per pass)
+/// and that `+1` delta is deferred while a fresh `index-publish.yml` run is
+/// actively `in_progress`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reconciliation takes explicit seams and clock parameters for deterministic tests"
+)]
 pub async fn reconcile_published_drift(
     slices: &[AdminIndexSlice],
     slice_source: &impl IndexSliceSource,
     queue_probe: &impl QueueProbe,
+    index_publish_probe: &impl IndexPublishProbe,
+    now: OffsetDateTime,
     cursor: &mut PublishedDriftCursor,
     slice_limit: usize,
     report: &mut ReconcileReport,
@@ -835,6 +932,7 @@ pub async fn reconcile_published_drift(
         .collect()
         .await;
 
+    let mut active_index_publish: Option<bool> = None;
     let mut pending_probes: Vec<(String, Vec<String>)> = Vec::new();
     for (slice, outcome) in slices.iter().zip(loaded) {
         let slice_key = format!("{}/{}", slice.target, slice.rustc_version);
@@ -872,13 +970,30 @@ pub async fn reconcile_published_drift(
         report.slices_checked += 1;
         let ghcr_gen = index.header.generation;
         if ghcr_gen != slice.generation {
-            report.findings.push(DriftFinding {
-                kind: DriftKind::IndexGenerationDrift,
-                summary: format!(
-                    "{slice_key}: GHCR generation {ghcr_gen} != scheduler generation {}",
-                    slice.generation
-                ),
-            });
+            if should_defer_plus_one_generation(
+                ghcr_gen,
+                slice.generation,
+                &mut active_index_publish,
+                index_publish_probe,
+                now,
+            )
+            .await
+            {
+                tracing::info!(
+                    slice = %slice_key,
+                    ghcr_gen,
+                    scheduler_gen = slice.generation,
+                    "deferring +1 index generation delta while index-publish.yml is in progress"
+                );
+            } else {
+                report.findings.push(DriftFinding {
+                    kind: DriftKind::IndexGenerationDrift,
+                    summary: format!(
+                        "{slice_key}: GHCR generation {ghcr_gen} != scheduler generation {}",
+                        slice.generation
+                    ),
+                });
+            }
         }
 
         let batch = cursor.select_batch(&slice_key, &index.rows, slice_limit);
@@ -943,6 +1058,8 @@ pub async fn run_watchdog_reconcile(
             &status.index_slices,
             &oci,
             &edge_client,
+            &prober,
+            now,
             &mut cursor,
             PUBLISHED_DRIFT_SLICE_LIMIT,
             &mut published_report,
@@ -1919,32 +2036,28 @@ mod tests {
         }];
         let mut cursor = PublishedDriftCursor::default();
 
+        let now = OffsetDateTime::parse("2026-12-03T12:00:00Z", &Rfc3339).expect("now");
+        let publish_probe = StubIndexPublishProbe::idle();
+        let count_kind = |report: &ReconcileReport, kind: DriftKind| {
+            report.findings.iter().filter(|f| f.kind == kind).count()
+        };
+
         // Pass 1: samples rows [0, 1] (limit 2). id0 is Completed -> no queue drift, only gen + staged drift.
         let mut r1 = ReconcileReport::default();
         reconcile_published_drift(
             &slices,
             &slice_source,
             &queue_probe,
+            &publish_probe,
+            now,
             &mut cursor,
             2,
             &mut r1,
         )
         .await;
         assert_eq!(r1.rows_sampled, 2);
-        assert_eq!(
-            r1.findings
-                .iter()
-                .filter(|f| f.kind == DriftKind::IndexGenerationDrift)
-                .count(),
-            2
-        );
-        assert_eq!(
-            r1.findings
-                .iter()
-                .filter(|f| f.kind == DriftKind::PublishedQueueDrift)
-                .count(),
-            0
-        );
+        assert_eq!(count_kind(&r1, DriftKind::IndexGenerationDrift), 2);
+        assert_eq!(count_kind(&r1, DriftKind::PublishedQueueDrift), 0);
 
         // Pass 2: samples rows [2, 3]. id2 is Pending -> PublishedQueueDrift!
         let mut r2 = ReconcileReport::default();
@@ -1952,19 +2065,15 @@ mod tests {
             &slices,
             &slice_source,
             &queue_probe,
+            &publish_probe,
+            now,
             &mut cursor,
             2,
             &mut r2,
         )
         .await;
         assert_eq!(r2.rows_sampled, 2);
-        assert_eq!(
-            r2.findings
-                .iter()
-                .filter(|f| f.kind == DriftKind::PublishedQueueDrift)
-                .count(),
-            1
-        );
+        assert_eq!(count_kind(&r2, DriftKind::PublishedQueueDrift), 1);
 
         // Pass 3: samples row [4] and wraps cursor back to 0. id4 is Failed -> PublishedQueueDrift!
         let mut r3 = ReconcileReport::default();
@@ -1972,19 +2081,15 @@ mod tests {
             &slices,
             &slice_source,
             &queue_probe,
+            &publish_probe,
+            now,
             &mut cursor,
             2,
             &mut r3,
         )
         .await;
         assert_eq!(r3.rows_sampled, 1);
-        assert_eq!(
-            r3.findings
-                .iter()
-                .filter(|f| f.kind == DriftKind::PublishedQueueDrift)
-                .count(),
-            1
-        );
+        assert_eq!(count_kind(&r3, DriftKind::PublishedQueueDrift), 1);
         assert_eq!(cursor.offsets.get(&format!("{TARGET}/{RUSTC}")), Some(&0));
 
         // Verify every probe batch stayed bounded at <= 2 task_ids (never full queue scan).
@@ -2289,11 +2394,15 @@ mod tests {
         };
         let mut cursor = PublishedDriftCursor::default();
         let mut report = ReconcileReport::default();
+        let publish_probe = StubIndexPublishProbe::idle();
+        let now = OffsetDateTime::parse("2026-12-03T12:00:00Z", &Rfc3339).expect("now");
 
         reconcile_published_drift(
             &slices,
             &slice_source,
             &queue_probe,
+            &publish_probe,
+            now,
             &mut cursor,
             4,
             &mut report,
@@ -2370,6 +2479,270 @@ mod tests {
         assert_eq!(
             cached, 3,
             "expected at most 3 sessions across 227 operations"
+        );
+    }
+
+    struct StubIndexPublishProbe {
+        outcome: Result<bool, String>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StubIndexPublishProbe {
+        const fn idle() -> Self {
+            Self {
+                outcome: Ok(false),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        const fn active() -> Self {
+            Self {
+                outcome: Ok(true),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl IndexPublishProbe for StubIndexPublishProbe {
+        fn has_active_index_publish(
+            &self,
+            _now: OffsetDateTime,
+        ) -> impl Future<Output = Result<bool, String>> + Send {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(self.outcome.clone())
+        }
+    }
+
+    /// Regression for stow#1831: `+1` GHCR-ahead-of-scheduler generation is
+    /// deferred while `index-publish.yml` is actively `in_progress`, with at
+    /// most one lazy probe per pass and zero probes on clean passes.
+    #[tokio::test]
+    async fn published_drift_defers_plus_one_during_active_index_publish_and_skips_probe_when_clean()
+     {
+        let now = OffsetDateTime::parse("2026-12-03T12:00:00Z", &Rfc3339).expect("now");
+        let targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"];
+        let mut slice_map = HashMap::new();
+        let mut plus_one_slices = Vec::new();
+        let mut clean_slices = Vec::new();
+        for target in targets {
+            let mut idx = sample_index(11, 1);
+            idx.header.target = target.parse().expect("target");
+            slice_map.insert((target.to_owned(), RUSTC.to_owned()), idx);
+            plus_one_slices.push(AdminIndexSlice {
+                target: target.parse().expect("target"),
+                rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+                generation: 10,
+                staged_generation: None,
+            });
+            clean_slices.push(AdminIndexSlice {
+                target: target.parse().expect("target"),
+                rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+                generation: 11,
+                staged_generation: None,
+            });
+        }
+        let slice_source = ConcurrentSliceSource {
+            slices: slice_map,
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let queue_probe = ConcurrentQueueProbe {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        // Clean run: zero calls to `has_active_index_publish`.
+        let clean_probe = StubIndexPublishProbe::active();
+        let mut cursor = PublishedDriftCursor::default();
+        let mut clean_report = ReconcileReport::default();
+        reconcile_published_drift(
+            &clean_slices,
+            &slice_source,
+            &queue_probe,
+            &clean_probe,
+            now,
+            &mut cursor,
+            4,
+            &mut clean_report,
+        )
+        .await;
+        assert_eq!(clean_probe.calls(), 0);
+        assert_eq!(clean_report.findings, Vec::new());
+
+        // `+1` across two slices while `index-publish.yml` is `in_progress`:
+        // probe runs once lazily and both `+1` findings are deferred.
+        let active_probe = StubIndexPublishProbe::active();
+        let mut active_report = ReconcileReport::default();
+        reconcile_published_drift(
+            &plus_one_slices,
+            &slice_source,
+            &queue_probe,
+            &active_probe,
+            now,
+            &mut cursor,
+            4,
+            &mut active_report,
+        )
+        .await;
+        assert_eq!(active_probe.calls(), 1);
+        assert!(
+            active_report.findings.is_empty(),
+            "expected +1 deferred while publish is active, got {:?}",
+            active_report.findings
+        );
+
+        // `+1` with NO active `index-publish.yml`: reported immediately.
+        let idle_probe = StubIndexPublishProbe::idle();
+        let mut idle_report = ReconcileReport::default();
+        reconcile_published_drift(
+            &plus_one_slices,
+            &slice_source,
+            &queue_probe,
+            &idle_probe,
+            now,
+            &mut cursor,
+            4,
+            &mut idle_report,
+        )
+        .await;
+        assert_eq!(idle_probe.calls(), 1);
+        assert_eq!(
+            idle_report
+                .findings
+                .iter()
+                .filter(|f| f.kind == DriftKind::IndexGenerationDrift)
+                .count(),
+            2
+        );
+    }
+
+    /// Regression for stow#1831: `>= +2` and `<` generation drift are NEVER
+    /// deferred, even while `index-publish.yml` is actively `in_progress`.
+    #[tokio::test]
+    async fn published_drift_reports_plus_two_and_behind_even_when_index_publish_is_active() {
+        let now = OffsetDateTime::parse("2026-12-03T12:00:00Z", &Rfc3339).expect("now");
+        let mut idx_plus_two = sample_index(12, 1);
+        idx_plus_two.header.target = "x86_64-unknown-linux-gnu".parse().expect("target");
+        let mut idx_behind = sample_index(9, 1);
+        idx_behind.header.target = "aarch64-apple-darwin".parse().expect("target");
+
+        let slice_source = ConcurrentSliceSource {
+            slices: HashMap::from([
+                (
+                    ("x86_64-unknown-linux-gnu".to_owned(), RUSTC.to_owned()),
+                    idx_plus_two,
+                ),
+                (
+                    ("aarch64-apple-darwin".to_owned(), RUSTC.to_owned()),
+                    idx_behind,
+                ),
+            ]),
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let queue_probe = ConcurrentQueueProbe {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let slices = vec![
+            AdminIndexSlice {
+                target: "x86_64-unknown-linux-gnu".parse().expect("target"),
+                rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+                generation: 10, // +2
+                staged_generation: None,
+            },
+            AdminIndexSlice {
+                target: "aarch64-apple-darwin".parse().expect("target"),
+                rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
+                generation: 10, // < (GHCR 9 < scheduler 10)
+                staged_generation: None,
+            },
+        ];
+
+        let active_probe = StubIndexPublishProbe::active();
+        let mut cursor = PublishedDriftCursor::default();
+        let mut report = ReconcileReport::default();
+        reconcile_published_drift(
+            &slices,
+            &slice_source,
+            &queue_probe,
+            &active_probe,
+            now,
+            &mut cursor,
+            4,
+            &mut report,
+        )
+        .await;
+
+        assert_eq!(active_probe.calls(), 0);
+        let drift: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.kind == DriftKind::IndexGenerationDrift)
+            .map(|f| f.summary.as_str())
+            .collect();
+        assert_eq!(drift.len(), 2, "{drift:?}");
+        assert!(drift[0].contains("GHCR generation 12 != scheduler generation 10"));
+        assert!(drift[1].contains("GHCR generation 9 != scheduler generation 10"));
+    }
+
+    /// `GitHubRunProber::has_active_index_publish` accepts a fresh `in_progress`
+    /// `index-publish.yml` run and ignores an ancient/stuck one (> 45 min).
+    #[tokio::test]
+    async fn github_run_prober_distinguishes_fresh_and_stuck_index_publish_runs() {
+        let now = OffsetDateTime::parse("2026-12-03T12:00:00Z", &Rfc3339).expect("now");
+        let server = crate::test_server::Loopback::start(vec![
+            crate::test_server::Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"total_count":1,"workflow_runs":[{"status":"in_progress","created_at":"2026-12-03T11:55:00Z","run_started_at":"2026-12-03T11:56:00Z"}]}"#,
+            },
+            crate::test_server::Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"total_count":1,"workflow_runs":[{"status":"in_progress","created_at":"2026-12-03T11:00:00Z","run_started_at":"2026-12-03T11:05:00Z"}]}"#,
+            },
+            crate::test_server::Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"total_count":0,"workflow_runs":[]}"#,
+            },
+        ])
+        .await;
+        let prober = GitHubRunProber::new(server.url.clone(), "test-token".to_owned());
+
+        assert!(
+            prober
+                .has_active_index_publish(now)
+                .await
+                .expect("fresh run check")
+        );
+        assert!(
+            !prober
+                .has_active_index_publish(now)
+                .await
+                .expect("stuck run ignored")
+        );
+        assert!(
+            !prober
+                .has_active_index_publish(now)
+                .await
+                .expect("empty run list")
+        );
+
+        let heads = server.join().await;
+        assert_eq!(heads.len(), 3);
+        assert_eq!(
+            heads[0].head.uri.path(),
+            "/repos/water-rs/stow/actions/workflows/index-publish.yml/runs"
+        );
+        assert_eq!(
+            heads[0].head.uri.query(),
+            Some("status=in_progress&per_page=5")
         );
     }
 }

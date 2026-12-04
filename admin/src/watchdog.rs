@@ -1116,9 +1116,7 @@ impl Watcher<'_> {
         }
         #[allow(clippy::cast_precision_loss)]
         let oldest_pending = status.oldest_pending_seconds.map_or(0.0, |s| s as f64);
-        let latest_build = latest_run(self.gh_token, github::BUILD_WORKFLOW, "")
-            .await?
-            .map(|run| (run.created_at, run.html_url));
+        let latest_build = resolve_latest_build_run(self.gh_token, &status.in_flight).await?;
         let stalled_builds = builds_stalled_reading(
             self.now,
             &BuildQueue {
@@ -1359,7 +1357,10 @@ impl Watcher<'_> {
                 }
             }
             Err(error) => (
-                format!("request failed: {error}"),
+                format!(
+                    "request failed: {}",
+                    github::sanitize_error_snippet(error, github::MAX_ERROR_SNIPPET_BYTES)
+                ),
                 spec.threshold.max(latency_ms),
             ),
         };
@@ -1588,26 +1589,34 @@ fn operations_failed_reading(
     window_hours: f64,
     runs: &[OperationRun<'_>],
 ) -> Reading {
+    const MAX_EVIDENCE_OPERATIONS: usize = 20;
     let cutoff = operations_cutoff(now, previous_watchdog, window_hours);
     let mut failed: Vec<&OperationRun<'_>> = runs
         .iter()
         .filter(|run| is_operations_failure(run.conclusion) && run.concluded >= cutoff)
         .collect();
     failed.sort_by_key(|run| std::cmp::Reverse(run.concluded));
-    let evidence: Vec<String> = failed
+    let mut evidence: Vec<String> = failed
         .iter()
+        .take(MAX_EVIDENCE_OPERATIONS)
         .map(|run| {
             format!(
                 "{} concluded {} {} — {}",
-                run.name,
+                github::sanitize_error_snippet(run.name, github::MAX_ERROR_SNIPPET_BYTES),
                 run.conclusion,
                 format_time(run.concluded),
                 run.url
             )
         })
         .collect();
+    if failed.len() > MAX_EVIDENCE_OPERATIONS {
+        evidence.push(format!(
+            "+{} more failed operation(s)",
+            failed.len() - MAX_EVIDENCE_OPERATIONS
+        ));
+    }
     #[allow(clippy::cast_precision_loss)]
-    let value = evidence.len() as f64;
+    let value = failed.len() as f64;
     Reading {
         signal: signal("operations.failed"),
         sample: 1,
@@ -1700,7 +1709,10 @@ fn reconcile_drift_reading(report: &crate::reconcile::ReconcileReport) -> Readin
         report.rows_sampled
     )];
     for finding in report.findings.iter().take(MAX_EVIDENCE_FINDINGS) {
-        evidence.push(finding.summary.clone());
+        evidence.push(github::sanitize_error_snippet(
+            &finding.summary,
+            github::MAX_ERROR_SNIPPET_BYTES,
+        ));
     }
     if report.findings.len() > MAX_EVIDENCE_FINDINGS {
         evidence.push(format!(
@@ -2398,33 +2410,128 @@ impl github::RunRow for GhRunStamp {
 
 /// The newest run (by creation) of `workflow` under `filters`
 /// (`&status=success`), or `None` when it has none. One REST read.
+/// Page size for [`latest_run`]: querying 10 rows instead of 1 avoids
+/// GitHub's intermittent empty-page race under high write velocity.
+const LATEST_RUN_PAGE_SIZE: u32 = 10;
+
+/// The newest run (by creation) of `workflow` under `filters`
+/// (`&status=success`), or `None` when it has none.
 async fn latest_run(
     gh_token: &str,
     workflow: &str,
     filters: &str,
 ) -> Result<Option<GhRunStamp>, String> {
-    Ok(recent_runs(gh_token, workflow, filters, 1)
-        .await?
-        .into_iter()
-        .next())
+    latest_run_at(github::API_BASE, gh_token, workflow, filters).await
+}
+
+/// [`latest_run`] against an explicit GitHub API base (loopback in tests).
+async fn latest_run_at(
+    api_base: &str,
+    gh_token: &str,
+    workflow: &str,
+    filters: &str,
+) -> Result<Option<GhRunStamp>, String> {
+    Ok(
+        recent_runs_at(api_base, gh_token, workflow, filters, LATEST_RUN_PAGE_SIZE)
+            .await?
+            .into_iter()
+            .next(),
+    )
 }
 
 /// The newest `per_page` runs (by creation) of `workflow` under
-/// `filters`, newest first. One REST read.
+/// `filters`, newest first.
 async fn recent_runs(
     gh_token: &str,
     workflow: &str,
     filters: &str,
     per_page: u32,
 ) -> Result<Vec<GhRunStamp>, String> {
-    let page: github::RunsPage<GhRunStamp> = github::get(
-        gh_token,
-        &format!("actions/workflows/{workflow}/runs?per_page={per_page}{filters}"),
-        Backoff::new(),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(page.workflow_runs)
+    recent_runs_at(github::API_BASE, gh_token, workflow, filters, per_page).await
+}
+
+/// [`recent_runs`] against an explicit GitHub API base. Retries when GitHub
+/// returns an inconsistent page (`total_count > 0` with an empty
+/// `workflow_runs` array) under [`Backoff::new`], surfacing a collector error
+/// if the inconsistency persists rather than returning an empty list.
+async fn recent_runs_at(
+    api_base: &str,
+    gh_token: &str,
+    workflow: &str,
+    filters: &str,
+    per_page: u32,
+) -> Result<Vec<GhRunStamp>, String> {
+    let path = format!(
+        "/repos/{}/actions/workflows/{workflow}/runs?per_page={per_page}{filters}",
+        github::REPO
+    );
+    let mut backoff = Backoff::new();
+    loop {
+        let page: github::RunsPage<GhRunStamp> =
+            github::get_at(api_base, gh_token, &path, Backoff::new())
+                .await
+                .map_err(|error| error.to_string())?;
+        if page.total_count > 0 && page.workflow_runs.is_empty() {
+            let Some(wait) = backoff.next_wait(None) else {
+                return Err(format!(
+                    "GET {api_base}{path}: inconsistent runs listing (total_count={}, workflow_runs empty)",
+                    page.total_count
+                ));
+            };
+            tracing::warn!(
+                workflow,
+                total_count = page.total_count,
+                wait = ?wait,
+                "GitHub returned empty workflow_runs with non-zero total_count; retrying"
+            );
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        return Ok(page.workflow_runs);
+    }
+}
+
+/// Select the newest bound `github_run_id` from the scheduler's `in_flight`
+/// rows (by `claimed_at`, breaking ties by numeric run id).
+fn newest_bound_in_flight_run_id(in_flight: &[stow_types::api::AdminInFlight]) -> Option<u64> {
+    in_flight
+        .iter()
+        .filter_map(|row| {
+            let run_id = row.github_run_id.as_deref()?.parse::<u64>().ok()?;
+            Some((row.claimed_at.as_str(), run_id))
+        })
+        .max()
+        .map(|(_, run_id)| run_id)
+}
+
+/// Resolve the newest `build-crate.yml` run for `pipeline.builds_stalled`.
+/// If the workflow-runs listing still returns `None` while the scheduler has a
+/// bound `in_flight` row, probe that run directly by id so active executions
+/// never read as `"never"`.
+async fn resolve_latest_build_run(
+    gh_token: &str,
+    in_flight: &[stow_types::api::AdminInFlight],
+) -> Result<Option<(OffsetDateTime, String)>, String> {
+    resolve_latest_build_run_at(github::API_BASE, gh_token, in_flight).await
+}
+
+/// [`resolve_latest_build_run`] against an explicit GitHub API base.
+async fn resolve_latest_build_run_at(
+    api_base: &str,
+    gh_token: &str,
+    in_flight: &[stow_types::api::AdminInFlight],
+) -> Result<Option<(OffsetDateTime, String)>, String> {
+    if let Some(run) = latest_run_at(api_base, gh_token, github::BUILD_WORKFLOW, "").await? {
+        return Ok(Some((run.created_at, run.html_url)));
+    }
+    let Some(run_id) = newest_bound_in_flight_run_id(in_flight) else {
+        return Ok(None);
+    };
+    let path = format!("/repos/{}/actions/runs/{run_id}", github::REPO);
+    let run: GhRunStamp = github::get_at(api_base, gh_token, &path, Backoff::new())
+        .await
+        .map_err(|error| format!("probe bound in-flight run {run_id}: {error}"))?;
+    Ok(Some((run.created_at, run.html_url)))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3525,8 +3632,18 @@ async fn watch(edge: &Edge, dry_run: bool, output: Output) -> stow_types::error:
 
         let mut failure_lines: Vec<String> = collect_failures
             .iter()
-            .map(|failure| format!("{}: {}", failure.scope, failure.error))
-            .chain(outcome.failures.iter().cloned())
+            .map(|failure| {
+                format!(
+                    "{}: {}",
+                    failure.scope,
+                    github::sanitize_error_snippet(&failure.error, github::MAX_ERROR_SNIPPET_BYTES)
+                )
+            })
+            .chain(
+                outcome.failures.iter().map(|line| {
+                    github::sanitize_error_snippet(line, github::MAX_ERROR_SNIPPET_BYTES)
+                }),
+            )
             .collect();
         let breaches = decision.tripped.len() + decision.alerting.len();
         let primary = decision
@@ -3568,7 +3685,10 @@ async fn watch(edge: &Edge, dry_run: bool, output: Output) -> stow_types::error:
         if let Some(failure) = &issue_failure {
             // The issue channel failed — the mail still goes, and the
             // failure rides inside it (the cross-channel rule).
-            failure_lines.push(format!("incident issue: {failure}"));
+            failure_lines.push(format!(
+                "incident issue: {}",
+                github::sanitize_error_snippet(failure, github::MAX_ERROR_SNIPPET_BYTES)
+            ));
             outcome.failures.push(failure.clone());
         }
 
@@ -3614,7 +3734,13 @@ async fn watch(edge: &Edge, dry_run: bool, output: Output) -> stow_types::error:
                 // consume the digest cadence.
                 outcome.failures.push(mail_error.clone());
                 if let Some(number) = issue_number {
-                    let note = format!("mail send failed: {mail_error}");
+                    let note = format!(
+                        "mail send failed: {}",
+                        github::sanitize_error_snippet(
+                            &mail_error,
+                            github::MAX_ERROR_SNIPPET_BYTES
+                        )
+                    );
                     let _ = post_comment(&gh_token, number, &note).await;
                 }
             }
@@ -3918,21 +4044,41 @@ async fn upsert_incident(
     title: &str,
     body: &str,
 ) -> Result<(GhIssue, bool), String> {
+    upsert_incident_at(github::API_BASE, gh_token, existing, title, body).await
+}
+
+/// [`upsert_incident`] against an explicit GitHub API base, enforcing
+/// [`github::GITHUB_BODY_MAX_CHARS`] at the tail so the machine-readable
+/// markers on lines 1–3 of `watchdog/incident.md` are always preserved.
+async fn upsert_incident_at(
+    api_base: &str,
+    gh_token: &str,
+    existing: Option<&GhIssue>,
+    title: &str,
+    body: &str,
+) -> Result<(GhIssue, bool), String> {
+    let body = github::truncate_github_body(
+        body,
+        github::GITHUB_BODY_MAX_CHARS,
+        github::GITHUB_BODY_TRUNCATED_SUFFIX,
+    );
     match existing {
-        Some(issue) => github::patch::<GhIssue>(
+        Some(issue) => github::patch_at::<GhIssue>(
+            api_base,
             gh_token,
-            &format!("issues/{}", issue.number),
-            &IssuePatch { title, body },
+            &format!("/repos/{}/issues/{}", github::REPO, issue.number),
+            &IssuePatch { title, body: &body },
         )
         .await
         .map(|updated| (updated, false))
         .map_err(|error| format!("PATCH issue #{}: {error}", issue.number)),
-        None => github::post::<GhIssue>(
+        None => github::post_at::<GhIssue>(
+            api_base,
             gh_token,
-            "issues",
+            &format!("/repos/{}/issues", github::REPO),
             &IssueNew {
                 title,
-                body,
+                body: &body,
                 labels: [INCIDENT_LABEL],
             },
         )
@@ -3973,10 +4119,27 @@ struct IssueComment<'a> {
 }
 
 pub async fn post_comment(gh_token: &str, issue: u64, body: &str) -> Result<(), String> {
-    let _: serde_json::Value = github::post(
+    post_comment_at(github::API_BASE, gh_token, issue, body).await
+}
+
+/// [`post_comment`] against an explicit GitHub API base, enforcing
+/// [`github::GITHUB_BODY_MAX_CHARS`] so no Rust caller can trip HTTP 422.
+async fn post_comment_at(
+    api_base: &str,
+    gh_token: &str,
+    issue: u64,
+    body: &str,
+) -> Result<(), String> {
+    let body = github::truncate_github_body(
+        body,
+        github::GITHUB_BODY_MAX_CHARS,
+        github::GITHUB_BODY_TRUNCATED_SUFFIX,
+    );
+    let _: serde_json::Value = github::post_at(
+        api_base,
         gh_token,
-        &format!("issues/{issue}/comments"),
-        &IssueComment { body },
+        &format!("/repos/{}/issues/{issue}/comments", github::REPO),
+        &IssueComment { body: &body },
     )
     .await
     .map_err(|error| format!("POST comment on #{issue}: {error}"))?;
@@ -5799,6 +5962,322 @@ mod tests {
                 .evidence
                 .iter()
                 .any(|line| line.contains("records verification failed"))
+        );
+    }
+
+    /// `operations.failed` caps evidence at 20 rows + `+N more` while keeping
+    /// the reading value equal to the full failed-operation count.
+    #[test]
+    fn operations_failed_caps_evidence_rows_and_preserves_total_count() {
+        let now = october_29();
+        let names: Vec<String> = (0..35)
+            .map(|i| {
+                format!(
+                    "stow-admin op-{i:02} {}",
+                    "编译失败 ビルド失敗 빌드실패 ".repeat(20)
+                )
+            })
+            .collect();
+        let urls: Vec<String> = (0..35)
+            .map(|i| format!("https://github.com/water-rs/stow/actions/runs/{i}"))
+            .collect();
+        let runs: Vec<OperationRun<'_>> = (0..35)
+            .map(|i| OperationRun {
+                concluded: now - time::Duration::minutes(i64::try_from(i).expect("i")),
+                conclusion: "failure",
+                name: &names[i],
+                url: &urls[i],
+            })
+            .collect();
+        let reading = operations_failed_reading(now, None, 2.0, &runs);
+        #[allow(clippy::float_cmp)]
+        {
+            assert_eq!(reading.value, 35.0);
+        }
+        // 20 rows + "+15 more failed operation(s)"
+        assert_eq!(reading.evidence.len(), 21);
+        assert_eq!(
+            reading.evidence.last().map(String::as_str),
+            Some("+15 more failed operation(s)")
+        );
+        for row in &reading.evidence {
+            assert!(
+                row.len() < 400,
+                "each evidence row must stay bounded: {row}"
+            );
+        }
+    }
+
+    fn oversized_incident_fixture(
+        disabled: &BTreeSet<String>,
+        alerted: &BTreeSet<String>,
+    ) -> String {
+        let now_text = format_time(october_29());
+        let huge_evidence: Vec<String> = (0..60)
+            .map(|i| {
+                format!(
+                    "op-{i}: {}",
+                    "编译失败 ビルド失敗 빌드실패 failure detail ".repeat(40)
+                )
+            })
+            .collect();
+        let ops_reading = Reading {
+            signal: signal("operations.failed"),
+            sample: 1,
+            value: 60.0,
+            threshold: Some(1.0),
+            evidence: huge_evidence,
+        };
+        let breaches = vec![breach_view(&ops_reading)];
+        let huge_failures: Vec<String> = (0..40)
+            .map(|i| format!("collector-{i}: {}", "错误 エラー 오류 timeout ".repeat(120)))
+            .collect();
+        IncidentTemplate {
+            now: &now_text,
+            dry_run: false,
+            breaches: &breaches,
+            actions: &["disabled build-crate.yml".to_owned()],
+            failures: &huge_failures,
+            disabled,
+            alerted,
+        }
+        .render()
+        .expect("render incident")
+    }
+
+    /// Regression for stow#1831: 100 KB of `failure_lines` / `operations.failed`
+    /// evidence / `mail_error` sent through `upsert_incident_at` and
+    /// `post_comment_at` is strictly `<= 65_536` bytes AND preserves the
+    /// `stow-watchdog:disabled` and `stow-watchdog:alerted` markers on lines 1–3.
+    #[tokio::test]
+    async fn oversized_incident_and_comment_bound_payload_and_preserve_markers() {
+        let disabled: BTreeSet<String> = ["build-crate.yml", "preheat-cron.yml"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let alerted: BTreeSet<String> = ["collect:queue", "operations.failed"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let rendered_body = oversized_incident_fixture(&disabled, &alerted);
+        assert!(rendered_body.len() > 100_000, "got {}", rendered_body.len());
+
+        let huge_mail_error = format!(
+            "mail send failed: {}",
+            "邮件发送失败 メール送信失敗 메일전송실패 ".repeat(2_500)
+        );
+        assert!(huge_mail_error.len() > 100_000);
+
+        let issue_resp = r#"{"number":77,"title":"stow incident: operations.failed","html_url":"https://github.com/water-rs/stow/issues/77","body":""}"#;
+        let server = crate::test_server::Loopback::start(vec![
+            crate::test_server::Step::Respond {
+                status: 201,
+                retry_after: None,
+                body: issue_resp,
+            },
+            crate::test_server::Step::Respond {
+                status: 201,
+                retry_after: None,
+                body: r#"{"id":1}"#,
+            },
+        ])
+        .await;
+
+        let (_issue, opened) = upsert_incident_at(
+            &server.url,
+            "test-token",
+            None,
+            "stow incident: operations.failed",
+            &rendered_body,
+        )
+        .await
+        .expect("upsert incident");
+        assert!(opened);
+        post_comment_at(&server.url, "test-token", 77, &huge_mail_error)
+            .await
+            .expect("post comment");
+
+        let captured = server.join().await;
+        assert_eq!(captured.len(), 2);
+
+        let issue_payload: serde_json::Value =
+            serde_json::from_slice(&captured[0].body).expect("issue json");
+        let sent_issue_body = issue_payload["body"].as_str().expect("issue body string");
+        assert!(sent_issue_body.len() <= github::GITHUB_BODY_MAX_CHARS);
+        assert!(sent_issue_body.ends_with(github::GITHUB_BODY_TRUNCATED_SUFFIX));
+        assert_eq!(
+            parse_disabled_marker(77, sent_issue_body).expect("disabled marker parses"),
+            Some(disabled)
+        );
+        assert_eq!(
+            parse_alerted_marker(77, sent_issue_body).expect("alerted marker parses"),
+            Some(alerted)
+        );
+
+        let comment_payload: serde_json::Value =
+            serde_json::from_slice(&captured[1].body).expect("comment json");
+        let sent_comment_body = comment_payload["body"]
+            .as_str()
+            .expect("comment body string");
+        assert!(sent_comment_body.len() <= github::GITHUB_BODY_MAX_CHARS);
+        assert!(sent_comment_body.ends_with(github::GITHUB_BODY_TRUNCATED_SUFFIX));
+    }
+
+    /// Regression for stow#1831: `recent_runs_at` retries when GitHub returns
+    /// `total_count > 0` with an empty `workflow_runs` array, and `latest_run_at`
+    /// requests `per_page=10`.
+    #[tokio::test]
+    async fn recent_runs_retries_inconsistent_empty_page_and_recovers() {
+        let server = crate::test_server::Loopback::start(vec![
+            crate::test_server::Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"total_count":42,"workflow_runs":[]}"#,
+            },
+            crate::test_server::Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"total_count":42,"workflow_runs":[{"id":9001,"html_url":"https://github.com/water-rs/stow/actions/runs/9001","created_at":"2026-12-03T12:00:00Z","updated_at":"2026-12-03T12:05:00Z"}]}"#,
+            },
+        ])
+        .await;
+
+        let latest = latest_run_at(&server.url, "test-token", github::BUILD_WORKFLOW, "")
+            .await
+            .expect("recovers after transient empty page")
+            .expect("run returned");
+        assert_eq!(latest.id, 9001);
+        let heads = server.join().await;
+        assert_eq!(heads.len(), 2);
+        assert!(
+            heads[0]
+                .head
+                .uri
+                .query()
+                .unwrap_or_default()
+                .contains("per_page=10"),
+            "expected per_page=10, got {:?}",
+            heads[0].head.uri
+        );
+    }
+
+    /// Regression for stow#1831: persistent `total_count > 0` with empty
+    /// `workflow_runs` fails as a collector error instead of silently returning
+    /// `Ok(vec![])` (which would become `pipeline.builds_stalled = never`).
+    #[tokio::test]
+    async fn recent_runs_errors_when_inconsistent_empty_page_persists() {
+        let server = crate::test_server::Loopback::start(
+            (0..4)
+                .map(|_| crate::test_server::Step::Respond {
+                    status: 200,
+                    retry_after: None,
+                    body: r#"{"total_count":99,"workflow_runs":[]}"#,
+                })
+                .collect(),
+        )
+        .await;
+
+        let error = recent_runs_at(&server.url, "test-token", github::BUILD_WORKFLOW, "", 10)
+            .await
+            .expect_err("persistent inconsistent empty page must fail");
+        assert!(
+            error.contains("inconsistent runs listing"),
+            "unexpected error: {error}"
+        );
+        let heads = server.join().await;
+        assert_eq!(heads.len(), 4);
+    }
+
+    /// Regression for stow#1831: if the workflow runs listing still returns
+    /// empty while `status.in_flight` holds bound `github_run_id` rows,
+    /// `resolve_latest_build_run_at` probes the newest bound run directly by id
+    /// so `pipeline.builds_stalled` never reports `"never"`.
+    #[tokio::test]
+    async fn resolve_latest_build_run_falls_back_to_newest_bound_in_flight_run() {
+        let now = OffsetDateTime::parse("2026-12-03T12:10:00Z", &Rfc3339).expect("now");
+        let in_flight = vec![
+            stow_types::api::AdminInFlight {
+                task_id: "t-unbound".to_owned(),
+                crate_name: stow_types::identity::CrateName::parse("serde").expect("crate"),
+                version: stow_types::identity::CrateVersion::new(semver::Version::new(1, 0, 0)),
+                target: "x86_64-unknown-linux-gnu".parse().expect("target"),
+                rustc_version: WireRustcVersion::parse("1.99.0").expect("rustc"),
+                status: stow_types::api::QueueTaskStatus::Running,
+                attempt: 1,
+                dispatch_attempts: 1,
+                claimed_at: "2026-12-03T12:09:00Z".to_owned(),
+                github_run_id: None,
+                generation: 1,
+            },
+            stow_types::api::AdminInFlight {
+                task_id: "t-older".to_owned(),
+                crate_name: stow_types::identity::CrateName::parse("serde").expect("crate"),
+                version: stow_types::identity::CrateVersion::new(semver::Version::new(1, 0, 0)),
+                target: "x86_64-unknown-linux-gnu".parse().expect("target"),
+                rustc_version: WireRustcVersion::parse("1.99.0").expect("rustc"),
+                status: stow_types::api::QueueTaskStatus::Running,
+                attempt: 1,
+                dispatch_attempts: 1,
+                claimed_at: "2026-12-03T12:01:00Z".to_owned(),
+                github_run_id: Some("1001".to_owned()),
+                generation: 1,
+            },
+            stow_types::api::AdminInFlight {
+                task_id: "t-newest".to_owned(),
+                crate_name: stow_types::identity::CrateName::parse("tokio").expect("crate"),
+                version: stow_types::identity::CrateVersion::new(semver::Version::new(1, 0, 0)),
+                target: "x86_64-unknown-linux-gnu".parse().expect("target"),
+                rustc_version: WireRustcVersion::parse("1.99.0").expect("rustc"),
+                status: stow_types::api::QueueTaskStatus::Running,
+                attempt: 1,
+                dispatch_attempts: 1,
+                claimed_at: "2026-12-03T12:08:00Z".to_owned(),
+                github_run_id: Some("2002".to_owned()),
+                generation: 2,
+            },
+        ];
+
+        let server = crate::test_server::Loopback::start(vec![
+            crate::test_server::Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"total_count":0,"workflow_runs":[]}"#,
+            },
+            crate::test_server::Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"id":2002,"html_url":"https://github.com/water-rs/stow/actions/runs/2002","created_at":"2026-12-03T12:08:00Z","updated_at":"2026-12-03T12:09:00Z"}"#,
+            },
+        ])
+        .await;
+
+        let latest = resolve_latest_build_run_at(&server.url, "test-token", &in_flight)
+            .await
+            .expect("bound fallback succeeds")
+            .expect("resolved bound run");
+        assert_eq!(
+            latest.1,
+            "https://github.com/water-rs/stow/actions/runs/2002"
+        );
+        let reading = builds_stalled_reading(
+            now,
+            &BuildQueue {
+                ready: 5,
+                in_flight: 3,
+                cap: 20,
+                frozen: false,
+            },
+            Some((latest.0, latest.1.as_str())),
+            2.0,
+        );
+        assert!(reading.value.is_finite());
+        assert_eq!(verdict(&reading), Verdict::Clear);
+
+        let heads = server.join().await;
+        assert_eq!(heads.len(), 2);
+        assert_eq!(
+            heads[1].head.uri.path(),
+            "/repos/water-rs/stow/actions/runs/2002"
         );
     }
 }
