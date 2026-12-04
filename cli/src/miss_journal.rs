@@ -381,7 +381,10 @@ pub fn spawn_drain_unconditional(target_dir: &Path, env: &SessionEnv) {
     if let Some(stderr) = log_file.as_ref().and_then(|file| file.try_clone().ok()) {
         command = command.stderr(stderr);
     }
-    if let Err(error) = command.spawn() {
+    // Untracked detached spawn: the long-lived daemon never waits on the
+    // drain child, so double-forking prevents `<defunct>` zombies from
+    // accumulating across builds (stow#1838).
+    if let Err(error) = command.spawn_untracked() {
         tracing::warn!(error = %error, "could not spawn the miss drain");
         if let Some(file) = log_file.as_mut() {
             let _ = writeln!(file, "stow: could not spawn the miss drain: {error}");
