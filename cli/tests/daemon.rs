@@ -575,3 +575,101 @@ fn a_reexeced_daemon_holds_only_its_own_descriptors() {
     daemon.kill().expect("stop the daemon this test spawned");
     daemon.wait().expect("reap it");
 }
+
+/// Whether `pid` has exited (`kill(pid, 0)` reports `ESRCH`).
+fn process_exited(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only probes whether `pid` exists.
+    unsafe {
+        libc::kill(pid, 0) != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+}
+
+#[test]
+fn a_daemon_exits_cleanly_when_its_run_directory_is_deleted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run_dir = dir.path().join("run");
+    let daemon = PrivateDaemon::in_home(dir.path());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_stow-cli"));
+    command
+        .args(["daemon", "status"])
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("STOW_DAEMON_DIR", &run_dir)
+        .stdin(Stdio::null());
+    assert_eq!(run_status(&mut command), expected_status());
+
+    let [pid] = daemon.wait_serving_pids()[..] else {
+        panic!("one daemon serves: {:?}", daemon.serving_pids());
+    };
+    let pid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+
+    // Delete the entire temporary directory tree (matching an ephemeral HOME
+    // test harness cleaning up with `rm -rf`).
+    drop(dir);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !process_exited(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon {pid} stayed resident after its runtime directory was deleted"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // `PrivateDaemon::drop` finds no log file once `dir` is gone; the daemon
+    // has already exited on its own.
+    drop(daemon);
+}
+
+#[test]
+fn a_daemon_exits_cleanly_when_its_socket_is_unlinked_without_touching_a_replacement() {
+    let fixture = Fixture::new();
+    run_status(&mut fixture.command(&["daemon", "status"]));
+    let [pid] = fixture.serving_pids()[..] else {
+        panic!("one daemon serves: {:?}", fixture.serving_pids());
+    };
+
+    let socket = fixture.run_dir().join("daemon.sock");
+    std::fs::remove_file(&socket).expect("unlink daemon.sock");
+    let replacement = UnixListener::bind(&socket).expect("bind replacement socket");
+    let replacement_ino = std::fs::metadata(&socket)
+        .expect("replacement metadata")
+        .ino();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !process_exited(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon {pid} stayed resident after daemon.sock was replaced"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::fs::metadata(&socket)
+            .expect("replacement socket must remain intact")
+            .ino(),
+        replacement_ino,
+        "exiting daemon removed another socket at daemon.sock"
+    );
+    drop(replacement);
+}
+
+#[test]
+fn a_reexeced_daemon_exits_when_its_run_directory_is_deleted() {
+    let fixture = Fixture::new();
+    run_status(&mut fixture.command(&["daemon", "status"]));
+    let [pid] = fixture.serving_pids()[..] else {
+        panic!("one daemon serves: {:?}", fixture.serving_pids());
+    };
+    retire_and_wait(&fixture);
+
+    std::fs::remove_dir_all(fixture.run_dir()).expect("remove run_dir");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !process_exited(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "re-execed daemon {pid} stayed resident after run_dir was deleted"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
