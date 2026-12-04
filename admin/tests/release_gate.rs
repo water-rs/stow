@@ -489,18 +489,13 @@ fn preheat_cost_settle_projects_and_affected_rules_stay_aligned() {
     let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/preheat-cost.sh");
     let script = std::fs::read_to_string(&script_path).expect("read scripts/preheat-cost.sh");
 
-    // `scripts/preheat-cost.sh` must inherit production's
-    // `STOW_BATCH_SETTLE_INTERVAL_SECS` from `edge/Skyzen.toml` and pass it to
-    // `wrangler dev` rather than silently inheriting the 1 s mock default (stow#1832).
+    // `scripts/preheat-cost.sh` must keep `edge/Skyzen.mock.toml`'s fast 1 s
+    // batch-settlement cadence so mock-compile shards do not stall on 30 s
+    // sleeps per layer/batch (`traffic-cost project` prices production wave
+    // alarms analytically at `DEFAULT_BATCH_SETTLE_INTERVAL_SECS = 30 s`).
     assert!(
-        script.contains(
-            r#"SETTLE_SECS="$(manifest_var Skyzen.toml STOW_BATCH_SETTLE_INTERVAL_SECS)""#
-        ),
-        "scripts/preheat-cost.sh must read STOW_BATCH_SETTLE_INTERVAL_SECS from edge/Skyzen.toml"
-    );
-    assert!(
-        script.contains(r#"--var "STOW_BATCH_SETTLE_INTERVAL_SECS:$SETTLE_SECS""#),
-        "scripts/preheat-cost.sh must pass STOW_BATCH_SETTLE_INTERVAL_SECS to wrangler dev"
+        !script.contains("STOW_BATCH_SETTLE_INTERVAL_SECS:"),
+        "scripts/preheat-cost.sh must not override Skyzen.mock.toml's 1 s settle cadence"
     );
 
     // `preheat-cost` in `release-gate.yml` must resolve at least 1 project so

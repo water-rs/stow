@@ -175,13 +175,11 @@ if [ "$FAMILY" != "all" ]; then
 fi
 MAX_JOBS="${STOW_PREHEAT_COST_MAX_JOBS:-45}"
 MAX_MACOS_JOBS="${STOW_PREHEAT_COST_MAX_MACOS_JOBS:-11}"
-manifest_var() {
-    local value
-    value="$(sed -n "s/^$2 *= *\"\([^\"]*\)\".*/\1/p" "$REPO_ROOT/edge/$1")"
-    [ -n "$value" ] || { echo "[preheat-cost] ERROR: $2 not found in edge/$1" >&2; exit 1; }
-    echo "$value"
-}
-SETTLE_SECS="$(manifest_var Skyzen.toml STOW_BATCH_SETTLE_INTERVAL_SECS)"
+# Keep Skyzen.mock.toml's 1 s batch-settlement cadence so mock-compile layers
+# and narrow macOS pools do not sleep 30 s per batch; `traffic-cost project`
+# derives production wave alarm passes analytically from modeled wave drain
+# seconds / DEFAULT_BATCH_SETTLE_INTERVAL_SECS (30 s) rather than scaling mock
+# alarm ticks.
 PHASE_DEADLINE="${STOW_PREHEAT_COST_DEADLINE:-21600}"
 EDGE_RSS_MB="${STOW_PREHEAT_COST_EDGE_RSS_MB:-1200}"
 # Resubmit passes the run may make before it gives up on the resubmit
@@ -374,7 +372,7 @@ fi
 
 log "work dir: $WORK_DIR"
 log "rustc $RUSTC_VERSION; family $FAMILY; top-binaries limit $LIMIT; projects ${PROJECTS:-all}; targets ${TARGETS:-every CI target}"
-log "dispatch caps: $MAX_JOBS ($MAX_MACOS_JOBS macOS); batch settle interval: ${SETTLE_SECS}s"
+log "dispatch caps: $MAX_JOBS ($MAX_MACOS_JOBS macOS)"
 
 cd "$REPO_ROOT"
 source "$REPO_ROOT/scripts/gate-tools.sh"
@@ -427,7 +425,6 @@ start_edge() {
             --port "$EDGE_PORT" --inspector-port "$INSPECTOR_PORT" --persist-to "$WORK_DIR/edge-state" \
             --var "STOW_MAX_CONCURRENT_JOBS:$MAX_JOBS" \
             --var "STOW_MAX_CONCURRENT_MACOS_JOBS:$MAX_MACOS_JOBS" \
-            --var "STOW_BATCH_SETTLE_INTERVAL_SECS:$SETTLE_SECS" \
             --var "STOW_COST_BUDGET_MULTIPLIER:1.0"
     ) >>"$LOG_DIR/edge.log" 2>&1 &
     EDGE_PID=$!
