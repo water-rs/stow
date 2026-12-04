@@ -27,7 +27,7 @@
 //! [`INSPECT_CONCURRENCY`] at once; delivery is one label read plus at
 //! most two writes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -166,7 +166,7 @@ fn completed_in(
 
 /// One classified task failure — a row of the digest and one JSON
 /// entry.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct FailureEntry {
     class: FailureKind,
     crate_name: String,
@@ -350,7 +350,7 @@ struct CountRow {
 }
 
 /// One crate's failures inside a class.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct CrateGroup {
     crate_name: String,
     version: String,
@@ -358,11 +358,19 @@ struct CrateGroup {
 }
 
 /// One class section of the digest.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct ClassGroup {
     label: &'static str,
     tasks: usize,
     crates: Vec<CrateGroup>,
+}
+
+/// Count of omitted failures and distinct crates when the digest body is
+/// trimmed to stay within [`github::GITHUB_BODY_MAX_CHARS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OmittedSummary {
+    tasks: usize,
+    crates: usize,
 }
 
 /// Count and group the window's failures: per class, per target, then
@@ -428,6 +436,172 @@ struct DigestTemplate<'a> {
     class_counts: &'a [CountRow],
     target_counts: &'a [CountRow],
     groups: &'a [ClassGroup],
+    omitted: Option<OmittedSummary>,
+}
+
+/// Clone `groups` with every failure's `error_line` collapsed to a bounded
+/// single-line UTF-8 snippet so no single entry can dominate the digest budget.
+fn sanitize_groups(groups: &[ClassGroup]) -> Vec<ClassGroup> {
+    groups
+        .iter()
+        .map(|group| ClassGroup {
+            label: group.label,
+            tasks: group.tasks,
+            crates: group
+                .crates
+                .iter()
+                .map(|krate| CrateGroup {
+                    crate_name: krate.crate_name.clone(),
+                    version: krate.version.clone(),
+                    failures: krate
+                        .failures
+                        .iter()
+                        .map(|failure| {
+                            let mut sanitized = failure.clone();
+                            sanitized.error_line = sanitized.error_line.as_deref().map(|line| {
+                                github::sanitize_error_snippet(
+                                    line,
+                                    github::MAX_ERROR_SNIPPET_BYTES,
+                                )
+                            });
+                            sanitized
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Keep the first `keep_tasks` failures across `groups` in order, returning
+/// the trimmed groups and the exact count of omitted tasks and distinct crates.
+fn slice_groups_prefix(
+    groups: &[ClassGroup],
+    keep_tasks: usize,
+) -> (Vec<ClassGroup>, OmittedSummary) {
+    let mut remaining = keep_tasks;
+    let mut kept_groups = Vec::new();
+    let mut omitted_tasks = 0usize;
+    let mut omitted_crates: BTreeSet<(&str, &str)> = BTreeSet::new();
+
+    for group in groups {
+        let mut kept_crates = Vec::new();
+        for krate in &group.crates {
+            let take = remaining.min(krate.failures.len());
+            remaining -= take;
+            if take > 0 {
+                kept_crates.push(CrateGroup {
+                    crate_name: krate.crate_name.clone(),
+                    version: krate.version.clone(),
+                    failures: krate.failures[..take].to_vec(),
+                });
+            }
+            let dropped = krate.failures.len() - take;
+            if dropped > 0 {
+                omitted_tasks += dropped;
+                omitted_crates.insert((krate.crate_name.as_str(), krate.version.as_str()));
+            }
+        }
+        if !kept_crates.is_empty() {
+            kept_groups.push(ClassGroup {
+                label: group.label,
+                tasks: group.tasks,
+                crates: kept_crates,
+            });
+        }
+    }
+
+    (
+        kept_groups,
+        OmittedSummary {
+            tasks: omitted_tasks,
+            crates: omitted_crates.len(),
+        },
+    )
+}
+
+/// Render the digest comment bounded to at most `max_bytes` UTF-8 bytes: the
+/// header and summary tables always stay intact, and failure entries stop
+/// cleanly on a failure/crate boundary with an omission footer when the full
+/// list would exceed `max_bytes`.
+#[allow(clippy::too_many_arguments)]
+fn render_digest_comment(
+    since: &str,
+    until: &str,
+    failed_tasks: usize,
+    failed_runs: usize,
+    class_counts: &[CountRow],
+    target_counts: &[CountRow],
+    groups: &[ClassGroup],
+    max_bytes: usize,
+) -> stow_types::error::Result<String> {
+    let sanitized = sanitize_groups(groups);
+    let render = |subset: &[ClassGroup], omitted: Option<OmittedSummary>| {
+        DigestTemplate {
+            since,
+            until,
+            failed_tasks,
+            failed_runs,
+            class_counts,
+            target_counts,
+            groups: subset,
+            omitted,
+        }
+        .render()
+        .map(|rendered| {
+            rendered
+                .replace("\r\n", "\n")
+                .trim_end_matches('\r')
+                .to_owned()
+        })
+        .map_err(|error| stow_error!("render digest: {error}"))
+    };
+
+    let full = render(&sanitized, None)?;
+    if full.len() <= max_bytes {
+        return Ok(full);
+    }
+
+    let total_tasks: usize = sanitized
+        .iter()
+        .flat_map(|group| &group.crates)
+        .map(|krate| krate.failures.len())
+        .sum();
+    if total_tasks == 0 {
+        return Ok(github::truncate_github_body(
+            &full,
+            max_bytes,
+            github::GITHUB_BODY_TRUNCATED_SUFFIX,
+        ));
+    }
+
+    let render_prefix = |keep: usize| -> stow_types::error::Result<String> {
+        let (subset, omitted) = slice_groups_prefix(&sanitized, keep);
+        render(&subset, Some(omitted))
+    };
+
+    let mut best = render_prefix(0)?;
+    if best.len() > max_bytes {
+        return Ok(github::truncate_github_body(
+            &best,
+            max_bytes,
+            github::GITHUB_BODY_TRUNCATED_SUFFIX,
+        ));
+    }
+
+    let mut lo = 0usize;
+    let mut hi = total_tasks - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate = render_prefix(mid)?;
+        if candidate.len() <= max_bytes {
+            lo = mid;
+            best = candidate;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(best)
 }
 
 /// The body `Daily failed builds` is opened with — fixed text, so it
@@ -534,6 +708,72 @@ struct DigestReport {
     failures: Vec<String>,
 }
 
+/// Render the full untruncated digest for the workflow run log.
+#[allow(clippy::too_many_arguments)]
+fn render_full_digest(
+    since: &str,
+    until: &str,
+    failed_tasks: usize,
+    failed_runs: usize,
+    class_counts: &[CountRow],
+    target_counts: &[CountRow],
+    groups: &[ClassGroup],
+) -> stow_types::error::Result<String> {
+    DigestTemplate {
+        since,
+        until,
+        failed_tasks,
+        failed_runs,
+        class_counts,
+        target_counts,
+        groups,
+        omitted: None,
+    }
+    .render()
+    .map_err(|error| stow_error!("render full digest: {error}"))
+}
+
+async fn deliver_digest(
+    token: &str,
+    since_text: &str,
+    until_text: &str,
+    failed_tasks: usize,
+    comment: &str,
+    actions: &mut Vec<String>,
+    failures: &mut Vec<String>,
+) -> stow_types::error::Result<()> {
+    let open_issue = match find_digest_issue(token).await {
+        Ok(issue) => issue,
+        Err(error) => {
+            failures.push(format!("find digest issue: {error}"));
+            None
+        }
+    };
+    match plan_delivery(failed_tasks, open_issue.as_ref().map(|issue| issue.number)) {
+        Delivery::Comment => {
+            if let Err(error) = post_digest(token, comment, open_issue, actions).await {
+                failures.push(error);
+            }
+        }
+        Delivery::Close(number) => {
+            let closed = ClosedTemplate {
+                since: since_text,
+                until: until_text,
+            }
+            .render()
+            .map_err(|error| stow_error!("render close comment: {error}"))?;
+            match watchdog::close_incident(token, number, &closed).await {
+                Ok(()) => actions.push(format!("digest issue #{number} closed")),
+                Err(error) => failures.push(error),
+            }
+        }
+        Delivery::Nothing => {
+            actions.push("no failures and no open digest issue — nothing sent".to_owned());
+        }
+    }
+    Ok(())
+}
+
 async fn digest(token: &str, args: DigestArgs, output: Output) -> stow_types::error::Result<()> {
     let until = args.until.unwrap_or_else(OffsetDateTime::now_utc);
     let since = args.since.unwrap_or_else(|| until - DEFAULT_WINDOW);
@@ -559,53 +799,42 @@ async fn digest(token: &str, args: DigestArgs, output: Output) -> stow_types::er
             .flatten()
             .collect();
     let (class_counts, target_counts, groups) = group_failures(entries);
-    let comment = DigestTemplate {
-        since: &since_text,
-        until: &until_text,
-        failed_tasks: groups.iter().map(|group| group.tasks).sum(),
-        failed_runs: failed_runs.len(),
-        class_counts: &class_counts,
-        target_counts: &target_counts,
-        groups: &groups,
-    }
-    .render()
-    .map_err(|error| stow_error!("render digest: {error}"))?;
+    let failed_tasks: usize = groups.iter().map(|group| group.tasks).sum();
+    let comment = render_digest_comment(
+        &since_text,
+        &until_text,
+        failed_tasks,
+        failed_runs.len(),
+        &class_counts,
+        &target_counts,
+        &groups,
+        github::GITHUB_BODY_MAX_CHARS,
+    )?;
+    let full_digest = render_full_digest(
+        &since_text,
+        &until_text,
+        failed_tasks,
+        failed_runs.len(),
+        &class_counts,
+        &target_counts,
+        &groups,
+    )?;
 
     let mut actions = Vec::new();
     let mut failures = Vec::new();
     if args.dry_run {
         actions.push("dry run — nothing sent".to_owned());
     } else {
-        let open_issue = match find_digest_issue(token).await {
-            Ok(issue) => issue,
-            Err(error) => {
-                failures.push(format!("find digest issue: {error}"));
-                None
-            }
-        };
-        let failed_tasks = groups.iter().map(|group| group.tasks).sum();
-        match plan_delivery(failed_tasks, open_issue.as_ref().map(|issue| issue.number)) {
-            Delivery::Comment => {
-                if let Err(error) = post_digest(token, &comment, open_issue, &mut actions).await {
-                    failures.push(error);
-                }
-            }
-            Delivery::Close(number) => {
-                let closed = ClosedTemplate {
-                    since: &since_text,
-                    until: &until_text,
-                }
-                .render()
-                .map_err(|error| stow_error!("render close comment: {error}"))?;
-                match watchdog::close_incident(token, number, &closed).await {
-                    Ok(()) => actions.push(format!("digest issue #{number} closed")),
-                    Err(error) => failures.push(error),
-                }
-            }
-            Delivery::Nothing => {
-                actions.push("no failures and no open digest issue — nothing sent".to_owned());
-            }
-        }
+        deliver_digest(
+            token,
+            &since_text,
+            &until_text,
+            failed_tasks,
+            &comment,
+            &mut actions,
+            &mut failures,
+        )
+        .await?;
     }
 
     let report = DigestReport {
@@ -613,7 +842,7 @@ async fn digest(token: &str, args: DigestArgs, output: Output) -> stow_types::er
         since: since_text,
         until: until_text,
         failed_runs: failed_runs.len(),
-        failed_tasks: groups.iter().map(|group| group.tasks).sum(),
+        failed_tasks,
         class_counts,
         target_counts,
         groups,
@@ -624,8 +853,12 @@ async fn digest(token: &str, args: DigestArgs, output: Output) -> stow_types::er
         let mut out = String::new();
         if report.dry_run {
             let _ = writeln!(out, "dry run — nothing sent\n");
+            let _ = write!(out, "{comment}");
+        } else {
+            // Print the full list to the workflow run log so operators can
+            // inspect every failure when the GitHub comment omits the tail.
+            let _ = write!(out, "{full_digest}");
         }
-        let _ = write!(out, "{comment}");
         for action in &report.actions {
             let _ = write!(out, "\n{action}");
         }
@@ -766,16 +999,16 @@ mod tests {
             ),
         ];
         let (class_counts, target_counts, groups) = group_failures(entries);
-        let comment = DigestTemplate {
-            since: "2026-10-15T13:00:00Z",
-            until: "2026-10-16T13:00:00Z",
-            failed_tasks: 3,
-            failed_runs: 2,
-            class_counts: &class_counts,
-            target_counts: &target_counts,
-            groups: &groups,
-        }
-        .render()
+        let comment = render_digest_comment(
+            "2026-10-15T13:00:00Z",
+            "2026-10-16T13:00:00Z",
+            3,
+            2,
+            &class_counts,
+            &target_counts,
+            &groups,
+            github::GITHUB_BODY_MAX_CHARS,
+        )
         .expect("render");
         let verdict = comment.find("verdict").expect("class named");
         let infrastructure = comment.find("infrastructure").expect("class named");
@@ -826,6 +1059,81 @@ mod tests {
         assert_eq!(
             kept.iter().map(|run| run.id).collect::<Vec<_>>(),
             vec![2, 3]
+        );
+    }
+
+    /// Regression for stow#1781 / stow#1831: 3,000+ failures carrying multi-KB
+    /// CJK (Chinese, Japanese, Korean) error lines stay within GitHub's
+    /// 65,536-character comment limit with intact header/tables, valid UTF-8,
+    /// and an exact omission footer on a clean failure/crate boundary.
+    #[test]
+    fn oversized_digest_with_3000_multibyte_cjk_failures_fits_github_limit() {
+        let cjk_error = format!(
+            "error: {}",
+            "编译失败 ビルド失敗 빌드실패 linking failed ".repeat(80)
+        );
+        assert!(cjk_error.len() > 2_048);
+        let targets = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+        ];
+        let mut entries = Vec::with_capacity(3_050);
+        for i in 0..3_050usize {
+            let class = if i < 2_500 {
+                FailureKind::Verdict
+            } else {
+                FailureKind::Infrastructure
+            };
+            let crate_idx = i / 2;
+            let mut item = entry(
+                class,
+                &format!("crate-{crate_idx:04}"),
+                "1.2.3",
+                targets[i % targets.len()],
+            );
+            item.error_line = Some(cjk_error.clone());
+            entries.push(item);
+        }
+        let (class_counts, target_counts, groups) = group_failures(entries);
+        let rendered = render_digest_comment(
+            "2026-12-01T13:00:00Z",
+            "2026-12-02T13:00:00Z",
+            3_050,
+            3_050,
+            &class_counts,
+            &target_counts,
+            &groups,
+            github::GITHUB_BODY_MAX_CHARS,
+        )
+        .expect("bounded digest renders");
+
+        assert!(
+            rendered.len() <= github::GITHUB_BODY_MAX_CHARS,
+            "digest length {} exceeded {}",
+            rendered.len(),
+            github::GITHUB_BODY_MAX_CHARS
+        );
+        assert!(rendered.chars().count() <= github::GITHUB_BODY_MAX_CHARS);
+        assert!(rendered.starts_with("<!-- stow-builds-digest -->"));
+        assert!(
+            rendered
+                .contains("**3050 failed task(s) across 3050 failed `build-crate.yml` run(s)**")
+        );
+        assert!(rendered.contains("| verdict | 2500 |"));
+        assert!(rendered.contains("| infrastructure | 550 |"));
+        assert!(rendered.contains("| `x86_64-unknown-linux-gnu` |"));
+        assert!(rendered.contains("| `aarch64-apple-darwin` |"));
+        assert!(rendered.contains("| `x86_64-pc-windows-msvc` |"));
+        assert!(rendered.contains("## verdict — 2500 task(s)"));
+        assert!(rendered.contains("编译失败 ビルド失敗 빌드실패"));
+        assert!(rendered.contains("_… omitted "));
+        assert!(
+            rendered.ends_with(
+                "to stay within GitHub's 65,536-character comment limit; see the workflow run log for the full list._"
+            ),
+            "unexpected tail: {:?}",
+            &rendered[rendered.len().saturating_sub(200)..]
         );
     }
 }

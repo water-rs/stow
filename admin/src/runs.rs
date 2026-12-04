@@ -260,11 +260,20 @@ pub fn classify_log(log: &str) -> (FailureClass, Option<String>) {
         {
             return (
                 FailureClass::WrapperNeverExecuted,
-                Some(line.trim().to_owned()),
+                Some(github::sanitize_error_snippet(
+                    line,
+                    github::MAX_ERROR_SNIPPET_BYTES,
+                )),
             );
         }
         if let Some(class) = class_of(line) {
-            return (class, Some(line.trim().to_owned()));
+            return (
+                class,
+                Some(github::sanitize_error_snippet(
+                    line,
+                    github::MAX_ERROR_SNIPPET_BYTES,
+                )),
+            );
         }
     }
     // The workflow's banner for the two wrapper steps
@@ -282,11 +291,12 @@ pub fn classify_log(log: &str) -> (FailureClass, Option<String>) {
 }
 
 /// The first line [`is_error_line`] accepts, reduced by
-/// [`log_line_body`] — the digest's per-failure evidence line.
+/// [`log_line_body`] and bounded to [`github::MAX_ERROR_SNIPPET_BYTES`] —
+/// the digest's per-failure evidence line.
 pub fn first_error_line(log: &str) -> Option<String> {
     executed_log_lines(log)
         .find(|line| is_error_line(line))
-        .map(|line| line.trim().to_owned())
+        .map(|line| github::sanitize_error_snippet(&line, github::MAX_ERROR_SNIPPET_BYTES))
 }
 
 /// The job whose log classifies a failed run — the row the
@@ -1010,6 +1020,23 @@ mod tests {
             Some("Error: no signatures found")
         );
         assert_eq!(classify_log(log).0, FailureClass::WrapperNeverExecuted);
+    }
+
+    #[test]
+    fn first_error_line_bounds_oversized_multibyte_dump() {
+        let dump = format!(
+            "2026-12-03T12:00:00.000Z error: {}",
+            "编译错误 ビルドエラー 빌드오류 ".repeat(100)
+        );
+        let line = super::first_error_line(&dump).expect("error line extracted");
+        assert!(
+            line.len() <= crate::github::MAX_ERROR_SNIPPET_BYTES,
+            "expected <= {} bytes, got {}",
+            crate::github::MAX_ERROR_SNIPPET_BYTES,
+            line.len()
+        );
+        assert!(!line.contains('\n'));
+        assert!(line.ends_with('…'));
     }
 
     // ----- Run classification (stow#833) -----

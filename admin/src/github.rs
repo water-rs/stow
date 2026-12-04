@@ -24,6 +24,61 @@ pub const API_BASE: &str = "https://api.github.com";
 pub const API_BASE_ENV: &str = "STOW_GITHUB_API_BASE";
 pub const USER_AGENT: &str = "stow-admin";
 
+/// GitHub's hard maximum length for issue, pull request, and comment bodies
+/// (HTTP 422 `body is too long (maximum is 65536 characters)`). Enforcing the
+/// UTF-8 byte length `<= 65_536` strictly guarantees both Unicode scalar count
+/// and UTF-16 code-unit count stay within the limit.
+pub const GITHUB_BODY_MAX_CHARS: usize = 65_536;
+
+/// Default footer appended when a GitHub issue or comment body is truncated
+/// at the tail to stay within [`GITHUB_BODY_MAX_CHARS`].
+pub const GITHUB_BODY_TRUNCATED_SUFFIX: &str =
+    "\n\n_… truncated to stay within GitHub's 65,536-character limit._";
+
+/// Default byte bound for one-line error snippets embedded in digests,
+/// evidence lists, and incident summaries.
+pub const MAX_ERROR_SNIPPET_BYTES: usize = 240;
+
+/// Largest valid UTF-8 char boundary `<= max_bytes` within `text`.
+fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Truncate `body` so its UTF-8 byte length is at most `max_bytes`, appending
+/// `suffix` when truncation occurs and cutting only on a UTF-8 char boundary.
+#[must_use]
+pub fn truncate_github_body(body: &str, max_bytes: usize, suffix: &str) -> String {
+    if body.len() <= max_bytes {
+        return body.to_owned();
+    }
+    if suffix.len() >= max_bytes {
+        return suffix[..floor_char_boundary(suffix, max_bytes)].to_owned();
+    }
+    let keep = floor_char_boundary(body, max_bytes - suffix.len());
+    let mut out = String::with_capacity(keep + suffix.len());
+    out.push_str(&body[..keep]);
+    out.push_str(suffix);
+    out
+}
+
+/// Collapse an arbitrary error or log snippet to one trimmed line and bound
+/// its UTF-8 byte length to `max_bytes` on a valid char boundary.
+#[must_use]
+pub fn sanitize_error_snippet(raw: &str, max_bytes: usize) -> String {
+    let mut collapsed = String::with_capacity(raw.len().min(max_bytes.saturating_add(16)));
+    for part in raw.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(part);
+    }
+    truncate_github_body(&collapsed, max_bytes, "…")
+}
+
 /// REST base GitHub calls target: [`API_BASE`], unless [`API_BASE_ENV`]
 /// names a loopback fixture.
 ///
@@ -475,10 +530,25 @@ pub async fn post<T: serde::de::DeserializeOwned>(
     path: &str,
     body: &(impl serde::Serialize + Sync),
 ) -> Result<T, WriteFailure> {
+    post_at(API_BASE, token, &format!("/repos/{REPO}/{path}"), body).await
+}
+
+/// `POST` an absolute path under `api_base` (leading `/`) with a JSON body
+/// and decode the JSON response.
+///
+/// # Errors
+/// The typed [`WriteFailure`] — callers that do not branch on the kind
+/// convert it with `?`.
+pub async fn post_at<T: serde::de::DeserializeOwned>(
+    api_base: &str,
+    token: &str,
+    path: &str,
+    body: &(impl serde::Serialize + Sync),
+) -> Result<T, WriteFailure> {
     send_json(
         token,
         zenwave::Method::POST,
-        &format!("{API_BASE}/repos/{REPO}/{path}"),
+        &format!("{api_base}{path}"),
         Some(body),
     )
     .await
@@ -1802,5 +1872,69 @@ mod write_tests {
         write(&server.url).await.expect("204 is a confirmed write");
         let heads = server.join().await;
         assert_eq!(heads.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod body_limit_tests {
+    use super::{
+        GITHUB_BODY_MAX_CHARS, GITHUB_BODY_TRUNCATED_SUFFIX, MAX_ERROR_SNIPPET_BYTES,
+        sanitize_error_snippet, truncate_github_body,
+    };
+
+    #[test]
+    fn truncate_github_body_preserves_short_text_verbatim() {
+        let body = "short body";
+        assert_eq!(
+            truncate_github_body(body, GITHUB_BODY_MAX_CHARS, GITHUB_BODY_TRUNCATED_SUFFIX),
+            body
+        );
+        let exact = "a".repeat(GITHUB_BODY_MAX_CHARS);
+        assert_eq!(
+            truncate_github_body(&exact, GITHUB_BODY_MAX_CHARS, GITHUB_BODY_TRUNCATED_SUFFIX),
+            exact
+        );
+    }
+
+    #[test]
+    fn truncate_github_body_cuts_cleanly_on_multibyte_cjk_char_boundaries() {
+        // CJK fixture covering Chinese, Japanese, and Korean multibyte UTF-8 characters.
+        let cjk = "编译失败 ビルド失敗 빌드실패 ".repeat(4_000);
+        assert!(cjk.len() > GITHUB_BODY_MAX_CHARS);
+        for limit in [
+            GITHUB_BODY_MAX_CHARS,
+            GITHUB_BODY_MAX_CHARS - 1,
+            GITHUB_BODY_MAX_CHARS - 2,
+            256,
+            255,
+            254,
+            10,
+            0,
+        ] {
+            let truncated = truncate_github_body(&cjk, limit, GITHUB_BODY_TRUNCATED_SUFFIX);
+            assert!(
+                truncated.len() <= limit,
+                "len {} exceeded limit {limit}",
+                truncated.len()
+            );
+            assert!(truncated.chars().count() <= limit);
+            if limit > GITHUB_BODY_TRUNCATED_SUFFIX.len() {
+                assert!(truncated.ends_with(GITHUB_BODY_TRUNCATED_SUFFIX));
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_error_snippet_collapses_multiline_and_bounds_utf8() {
+        let multiline = "  error: 编译失败\n\tビルド失敗\r\n   빌드실패  ";
+        assert_eq!(
+            sanitize_error_snippet(multiline, MAX_ERROR_SNIPPET_BYTES),
+            "error: 编译失败 ビルド失敗 빌드실패"
+        );
+        let huge = format!("error: {}", "编译失败/ビルド失敗/빌드실패 ".repeat(40));
+        let bounded = sanitize_error_snippet(&huge, MAX_ERROR_SNIPPET_BYTES);
+        assert!(bounded.len() <= MAX_ERROR_SNIPPET_BYTES);
+        assert!(!bounded.contains('\n'));
+        assert!(bounded.ends_with('…'));
     }
 }
