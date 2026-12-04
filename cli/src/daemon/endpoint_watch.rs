@@ -340,7 +340,7 @@ mod imp {
                         }
                     });
                     match result {
-                        Ok(Ok(0)) | Err(_would_block) => break,
+                        Ok(Ok(0)) | Err(_) => break,
                         Ok(Ok(_)) => {}
                         Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                         Ok(Err(error)) => return Err(error),
