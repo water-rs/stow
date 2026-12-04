@@ -94,7 +94,10 @@ impl<'a> Detached<'a> {
         self
     }
 
-    /// Start the process.
+    /// Start the process, returning a handle for a caller that monitors or
+    /// reaps it (such as daemon startup). A long-lived caller that does not
+    /// wait on the process must call [`Self::spawn_untracked`] instead so
+    /// exited children never remain zombies on Unix.
     ///
     /// # Errors
     ///
@@ -102,21 +105,10 @@ impl<'a> Detached<'a> {
     #[cfg(unix)]
     pub fn spawn(self) -> std::io::Result<Child> {
         use std::os::unix::process::CommandExt as _;
-        use std::process::Stdio;
 
         use super::descriptors;
 
-        let mut command = std::process::Command::new(self.program);
-        command
-            .args(&self.args)
-            .env_clear()
-            .envs(self.env.iter().map(|(key, value)| (key, value)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(self.stderr.map_or_else(Stdio::null, Stdio::from));
-        if let Some(dir) = self.cwd {
-            command.current_dir(dir);
-        }
+        let mut command = self.into_unix_command();
         let inherited = descriptors::open_from(descriptors::FIRST_INHERITED)?;
         // SAFETY: the hook calls only `setsid` and `fcntl`, both
         // async-signal-safe, and reads a list built before the fork.
@@ -133,6 +125,73 @@ impl<'a> Detached<'a> {
         command.spawn()
     }
 
+    /// Start the process with no handle to wait on it.
+    ///
+    /// On Unix the process is double-forked inside `pre_exec` and the
+    /// intermediate child is reaped before this call returns, so the
+    /// grandchild is reparented to init (or the nearest subreaper) and never
+    /// stays as a zombie under a long-lived caller — even if that caller
+    /// later replaces its image with `exec`.
+    ///
+    /// # Errors
+    ///
+    /// The process cannot be started.
+    #[cfg(unix)]
+    pub fn spawn_untracked(self) -> std::io::Result<()> {
+        use std::os::unix::process::CommandExt as _;
+
+        use super::descriptors;
+
+        let mut command = self.into_unix_command();
+        let inherited = descriptors::open_from(descriptors::FIRST_INHERITED)?;
+        // SAFETY: the hook calls only `setsid`, `fcntl`, `fork`, and `_exit`,
+        // all async-signal-safe, and reads a list built before the fork.
+        unsafe {
+            command.pre_exec(move || {
+                // A session of its own: a signal aimed at the starter's
+                // process group never reaches the process.
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                descriptors::mark_close_on_exec(&inherited)?;
+                // Double-fork so the intermediate child exits at once and the
+                // grandchild is adopted by init/subreaper. Rust's internal
+                // CLOEXEC exec-error pipe stays open in the grandchild until
+                // `execve` succeeds or reports its errno, so launch failures
+                // still propagate to the caller.
+                match libc::fork() {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    0 => Ok(()),
+                    _ => libc::_exit(0),
+                }
+            });
+        }
+        let mut intermediate = command.spawn()?;
+        // The intermediate child called `_exit(0)` before the grandchild's
+        // `execve` closed the spawn error pipe, so reaping it never blocks on
+        // the grandchild.
+        let _ = intermediate.wait();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn into_unix_command(self) -> std::process::Command {
+        use std::process::Stdio;
+
+        let mut command = std::process::Command::new(self.program);
+        command
+            .args(&self.args)
+            .env_clear()
+            .envs(self.env.iter().map(|(key, value)| (key, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(self.stderr.map_or_else(Stdio::null, Stdio::from));
+        if let Some(dir) = self.cwd {
+            command.current_dir(dir);
+        }
+        command
+    }
+
     /// Start the process.
     ///
     /// # Errors
@@ -141,6 +200,136 @@ impl<'a> Detached<'a> {
     #[cfg(windows)]
     pub fn spawn(self) -> std::io::Result<Child> {
         windows::spawn(self)
+    }
+
+    /// Start the process with no handle to wait on it.
+    ///
+    /// Dropping the Windows process handle releases the kernel reference
+    /// without leaving a zombie.
+    ///
+    /// # Errors
+    ///
+    /// The process cannot be started.
+    #[cfg(windows)]
+    pub fn spawn_untracked(self) -> std::io::Result<()> {
+        windows::spawn(self).map(drop)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use super::Detached;
+
+    fn wait_for_file(path: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(path)
+                && !contents.is_empty()
+            {
+                return contents;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn spawn_untracked_reaps_intermediate_and_leaves_no_zombie() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("done");
+        Detached::new(Path::new("/bin/sh"))
+            .arg("-c")
+            .arg("printf '%d %d' \"$$\" \"$PPID\" > \"$OUT\"")
+            .env("OUT", &marker)
+            .spawn_untracked()
+            .expect("spawn untracked");
+
+        let contents = wait_for_file(&marker);
+        let mut parts = contents.split_whitespace();
+        let grandchild_pid: i32 = parts.next().expect("pid").parse().expect("parse pid");
+        let parent_pid: i32 = parts.next().expect("ppid").parse().expect("parse ppid");
+        let self_pid = i32::try_from(std::process::id()).expect("pid fits i32");
+        assert_ne!(grandchild_pid, self_pid);
+        assert_ne!(
+            parent_pid, self_pid,
+            "double-forked child must not stay parented to its starter"
+        );
+
+        // Give the grandchild a moment to finish exiting and verify this
+        // process has no unreaped child waiting in its process table.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut status = 0;
+        // SAFETY: `waitpid(-1, ..., WNOHANG)` with a valid out-pointer only
+        // polls children of this process.
+        let waited = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
+        assert!(
+            waited <= 0,
+            "unexpected unreaped child pid {waited} (status {status})"
+        );
+    }
+
+    #[test]
+    fn spawn_untracked_propagates_exec_errors_without_leaving_zombies() {
+        let error = Detached::new(Path::new("/nonexistent/stow-detached-missing-bin"))
+            .spawn_untracked()
+            .expect_err("missing binary must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+        let mut status = 0;
+        // SAFETY: `waitpid(-1, ..., WNOHANG)` with a valid out-pointer only
+        // polls children of this process.
+        let waited = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
+        assert!(
+            waited <= 0,
+            "unexpected unreaped child pid {waited} after failed spawn"
+        );
+    }
+
+    #[test]
+    fn spawn_untracked_closes_inherited_descriptors_and_detaches_session() {
+        let (mut reader, writer) = std::io::pipe().expect("pipe");
+        // Mark the write end inheritable to verify `spawn_untracked` marks it
+        // close-on-exec in the grandchild.
+        // SAFETY: `fcntl` on a descriptor this test owns.
+        assert_ne!(
+            unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, 0) },
+            -1
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("sid");
+        Detached::new(Path::new("/bin/sh"))
+            .arg("-c")
+            .arg("sleep 0.2; printf 'ok' > \"$OUT\"")
+            .env("OUT", &marker)
+            .spawn_untracked()
+            .expect("spawn untracked");
+        drop(writer);
+
+        // If the grandchild inherited the write end, this read would block for
+        // 200ms (or EAGAIN under O_NONBLOCK).
+        // SAFETY: `fcntl` on a descriptor this test owns.
+        unsafe {
+            let flags = libc::fcntl(reader.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            reader.read(&mut buf).expect("pipe must be closed at EOF"),
+            0,
+            "the untracked grandchild inherited a descriptor"
+        );
+
+        assert_eq!(wait_for_file(&marker), "ok");
     }
 }
 

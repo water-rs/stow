@@ -1114,3 +1114,78 @@ fn a_socket_this_process_may_not_open_fails_the_build_naming_it() {
         "the failure does not name the daemon's endpoint:\n{stderr}"
     );
 }
+
+/// A concluded plain `cargo` session that spawns a detached `__drain-misses`
+/// child inside the daemon must leave zero `<defunct>` zombie children under
+/// the daemon process (stow#1838).
+#[cfg(unix)]
+#[test]
+fn a_concluded_session_drain_leaves_no_zombie_child_under_the_daemon() {
+    let dir = support::tempdir().expect("temp dir");
+    let cache = support::tempdir().expect("cache dir");
+    let cargo_home = support::tempdir().expect("cargo home");
+    let tools = support::tempdir().expect("tools dir");
+    write_crate(dir.path());
+    let home = dir.path().join("stow-home");
+    let target = dir.path().join("target");
+    let shim = install_shims(tools.path());
+    let daemon = PrivateDaemon::in_home(&home);
+
+    // Default config reaches the network (`denied_registry()`), so a fresh
+    // cache has a usage report due today and `Session::conclude` spawns
+    // `__drain-misses` unconditionally inside the daemon.
+    let output = support::output_after_session(
+        &mut cargo_build_command(
+            dir.path(),
+            cargo_home.path(),
+            Some(&shim),
+            cache.path(),
+            &target,
+        ),
+        &home,
+    );
+    assert!(
+        output.status.success(),
+        "cargo build failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let drain_log = target.join("stow-drain.log");
+    let deadline = Instant::now() + END_LIMIT;
+    while !drain_log.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the daemon never spawned the miss drain (missing {}):\n{}",
+            drain_log.display(),
+            daemon.log_lines("").join("\n")
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let [daemon_pid] = daemon.wait_serving_pids()[..] else {
+        panic!("expected one serving daemon: {:?}", daemon.serving_pids());
+    };
+    // Allow the short-lived `__drain-misses` process time to exit, then verify
+    // the daemon has zero children (and in particular zero zombies).
+    std::thread::sleep(Duration::from_millis(300));
+    let ps = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,stat=,comm="])
+        .output()
+        .expect("run ps");
+    assert!(ps.status.success(), "ps failed: {ps:?}");
+    let children: Vec<&str> = std::str::from_utf8(&ps.stdout)
+        .expect("utf-8 ps output")
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .and_then(|ppid| ppid.parse::<u32>().ok())
+                == Some(daemon_pid)
+        })
+        .collect();
+    assert!(
+        children.is_empty(),
+        "daemon {daemon_pid} has unreaped child processes:\n{}",
+        children.join("\n")
+    );
+}
