@@ -33,6 +33,8 @@ pub mod client;
 #[cfg(unix)]
 mod descriptors;
 pub mod detached;
+#[cfg(unix)]
+mod endpoint_watch;
 pub mod events;
 #[cfg(target_os = "macos")]
 pub mod launch_agent;

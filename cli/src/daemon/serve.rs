@@ -186,6 +186,61 @@ pub async fn run(
     outcome
 }
 
+#[cfg(unix)]
+struct WatchedEndpoint {
+    path: PathBuf,
+    identity: Option<super::endpoint_watch::SocketIdentity>,
+    watch: super::endpoint_watch::EndpointWatch,
+}
+
+#[cfg(unix)]
+async fn watch_endpoint(run_dir: &RunDir, endpoint: PathBuf) -> Result<WatchedEndpoint> {
+    let identity = blocking({
+        let endpoint = endpoint.clone();
+        move || {
+            super::endpoint_watch::SocketIdentity::of(&endpoint)
+                .wrap_err_with(|| format!("inspect the daemon endpoint {}", endpoint.display()))
+        }
+    })
+    .await?;
+    let watch = match identity {
+        Some(identity) => {
+            super::endpoint_watch::EndpointWatch::arm(run_dir.path(), endpoint.clone(), identity)
+                .wrap_err_with(|| format!("watch the daemon endpoint {}", endpoint.display()))?
+        }
+        None => super::endpoint_watch::EndpointWatch::already_gone(endpoint.clone()),
+    };
+    Ok(WatchedEndpoint {
+        path: endpoint,
+        identity,
+        watch,
+    })
+}
+
+#[cfg(unix)]
+async fn serve_unix(
+    listener: tokio::net::UnixListener,
+    endpoint: WatchedEndpoint,
+    daemon: Daemon<OsProcesses>,
+    run_dir: &RunDir,
+    lock: FileLock,
+    log: &LogWriter,
+) -> Result<()> {
+    let table = daemon.table.clone();
+    let retired = accept_loop(&listener, endpoint.watch, daemon).await?;
+    table.checkpoint_and_close().await;
+    finish_unix_retirement(
+        retired,
+        run_dir,
+        endpoint.path,
+        endpoint.identity,
+        lock,
+        listener,
+        log,
+    )
+    .await
+}
+
 /// The daemon's life after its log is installed.
 async fn serve(
     ready: Option<PathBuf>,
@@ -240,6 +295,8 @@ async fn serve(
         inherited.as_ref().map(|inherited| inherited.listener),
     )
     .await?;
+    #[cfg(unix)]
+    let watched = watch_endpoint(&run_dir, endpoint.clone()).await?;
     let settings = blocking(Settings::from_env).await?;
     let daemon = Daemon {
         sessions,
@@ -261,15 +318,13 @@ async fn serve(
         "stow daemon serving"
     );
     notify_ready(ready, &run_dir, Notification::Ready).await?;
-    let table = daemon.table.clone();
     #[cfg(unix)]
     {
-        let retired = accept_loop(&listener, daemon).await?;
-        table.checkpoint_and_close().await;
-        finish_unix_retirement(retired, &run_dir, endpoint, lock, listener, log).await
+        serve_unix(listener, watched, daemon, &run_dir, lock, log).await
     }
     #[cfg(windows)]
     {
+        let table = daemon.table.clone();
         let retired = accept_loop(listener, daemon).await?;
         table.checkpoint_and_close().await;
         drop(lock);
@@ -294,6 +349,7 @@ async fn finish_unix_retirement(
     retired: super::retire::Pending,
     run_dir: &RunDir,
     endpoint: PathBuf,
+    socket_identity: Option<super::endpoint_watch::SocketIdentity>,
     lock: FileLock,
     listener: tokio::net::UnixListener,
     log: &LogWriter,
@@ -303,10 +359,18 @@ async fn finish_unix_retirement(
             replace_image(successor, run_dir, &lock, &listener, log).await
         }
         super::retire::RetirementTarget::Exit => {
-            blocking(move || match std::fs::remove_file(&endpoint) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error).wrap_err_with(|| format!("remove {}", endpoint.display())),
+            blocking(move || {
+                if socket_identity.is_some_and(|identity| identity.matches(&endpoint)) {
+                    match std::fs::remove_file(&endpoint) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => {
+                            Err(error).wrap_err_with(|| format!("remove {}", endpoint.display()))
+                        }
+                    }
+                } else {
+                    Ok(())
+                }
             })
             .await?;
             tracing::info!("drained; state databases checkpointed and daemon exiting");
@@ -749,12 +813,19 @@ fn is_transient_accept_error(error: &std::io::Error) -> bool {
 /// A connection holds the daemon busy from the moment it is accepted, so a
 /// drain that ends never leaves one accepted and unanswered.
 #[cfg(unix)]
-async fn accept_loop(listener: &Listener, daemon: Daemon<OsProcesses>) -> Result<Pending> {
+async fn accept_loop(
+    listener: &Listener,
+    endpoint_watch: super::endpoint_watch::EndpointWatch,
+    daemon: Daemon<OsProcesses>,
+) -> Result<Pending> {
     let mut connections = JoinSet::new();
     let drained = daemon
         .retirement
         .drained(&daemon.busy, daemon.settings.answer);
     tokio::pin!(drained);
+    let endpoint_gone = endpoint_watch.gone();
+    tokio::pin!(endpoint_gone);
+    let mut watch_active = true;
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -775,6 +846,23 @@ async fn accept_loop(listener: &Listener, daemon: Daemon<OsProcesses>) -> Result
                     }
                     Err(error) => {
                         return Err(error).wrap_err("accept a daemon connection");
+                    }
+                }
+            }
+            gone = &mut endpoint_gone, if watch_active => {
+                watch_active = false;
+                match gone {
+                    Ok(()) => {
+                        tracing::info!(
+                            "daemon endpoint or runtime directory was removed; draining to exit"
+                        );
+                        daemon.retirement.stop();
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "watching the daemon endpoint failed; stopping endpoint watch"
+                        );
                     }
                 }
             }
