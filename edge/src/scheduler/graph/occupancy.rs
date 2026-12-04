@@ -265,35 +265,29 @@ impl Room {
 /// queue sized from the counts a snapshot head records, the interned
 /// text and the ready entries. It tracks the occupancy line to within
 /// a percent at the density production wakes at (the test pins it).
+///
+/// Delegates to [`stow_types::do_budgets::ResidentCounts`] so the edge
+/// and the release gate evaluate the exact same formula.
 pub(in crate::scheduler) fn resident_bytes(counts: &ResidentCounts) -> usize {
-    let ResidentCounts {
-        nodes,
-        states,
-        edges,
-        strings,
-        text,
-        ready,
-        staged_masks,
-    } = *counts;
-    // An arena allocates whole fragments of 1024 records.
-    let arena = |records: usize, record: usize| records.div_ceil(1024) * 1024 * record;
-    // An index holds its ids at seven eighths full, sized exactly.
-    let table = |entries: usize| (entries * 8).div_ceil(7).max(8) * size_of::<u32>();
-    arena(nodes, size_of::<Node>())
-        + arena(states, size_of::<State>())
-        + states.div_ceil(8)
-        // The text grows by doubling, the offsets are sized by the head.
-        + text.next_power_of_two()
-        + strings * size_of::<u32>()
-        + table(strings)
-        + 2 * table(nodes)
-        + arena(edges, size_of::<u32>())
-        + arena(edges, size_of::<u8>())
-        + arena(edges, size_of::<u32>())
-        + arena(nodes + 1, size_of::<u32>())
-        + nodes.div_ceil(8)
-        + btree_bytes(ready, size_of::<(i64, u32)>())
-        + map_bytes::<super::IdKey, u8>(staged_masks)
+    const {
+        assert!(size_of::<Node>() == stow_types::do_budgets::GRAPH_NODE_BYTES);
+        assert!(size_of::<State>() == stow_types::do_budgets::GRAPH_STATE_BYTES);
+        assert!(size_of::<(i64, u32)>() == stow_types::do_budgets::GRAPH_READY_ENTRY_BYTES);
+        assert!(
+            size_of::<super::IdKey>() + size_of::<u8>()
+                == stow_types::do_budgets::GRAPH_STAGED_MASK_ENTRY_BYTES
+        );
+    }
+    let shared = stow_types::do_budgets::ResidentCounts {
+        nodes: counts.nodes as u64,
+        states: counts.states as u64,
+        edges: counts.edges as u64,
+        strings: counts.strings as u64,
+        text: counts.text as u64,
+        ready: counts.ready as u64,
+        staged_masks: counts.staged_masks as u64,
+    };
+    usize::try_from(shared.resident_bytes_target()).expect("resident bytes fit usize")
 }
 
 /// Heap bytes by structure. [`Self::accounted`] is their sum.
@@ -578,6 +572,7 @@ impl Graph {
             side_table_bytes = held.side_tables,
             staged_slice_bytes = held.staged_slices,
             accounted_storage_bytes = held.accounted(),
+            resident_bytes = self.resident_bytes(),
             wasm_linear_bytes = super::super::memory::linear_bytes(),
             "budget graph occupancy"
         );
@@ -586,7 +581,12 @@ impl Graph {
 
 #[cfg(test)]
 mod tests {
-    use super::btree_bytes;
+    use stow_types::do_budgets::{
+        DEFAULT_NORMAL_MEMORY_LINE, DEFAULT_SMALL_MEMORY_LINE, GRAPH_NODE_BYTES, GRAPH_STATE_BYTES,
+        ISOLATE_MEMORY_BYTES, MEMORY_ALERT_LINE,
+    };
+
+    use super::{Node, ResidentCounts, State, btree_bytes, resident_bytes};
 
     #[test]
     fn btree_estimate_grows_with_entries_and_vanishes_when_empty() {
@@ -594,5 +594,81 @@ mod tests {
         assert!(btree_bytes(7, 16) > 7 * 16, "nodes carry spare slots");
         assert!(btree_bytes(7_000, 16) > 7_000 * 16 * 3 / 2);
         assert!(btree_bytes(7_000, 16) > btree_bytes(6_000, 16));
+    }
+
+    /// Pin record layouts and assert a 544k-node production wave fits within
+    /// the hard 85 MB wake ceiling (`DEFAULT_SMALL_MEMORY_LINE`) on every merge.
+    #[test]
+    fn production_wave_544k_nodes_stays_within_memory_bounds() {
+        assert_eq!(size_of::<Node>(), 48);
+        assert_eq!(size_of::<State>(), 24);
+        assert_eq!(size_of::<Node>(), GRAPH_NODE_BYTES);
+        assert_eq!(size_of::<State>(), GRAPH_STATE_BYTES);
+        assert_eq!(
+            crate::scheduler::queue::DEFAULT_MEMORY_LINE,
+            DEFAULT_NORMAL_MEMORY_LINE
+        );
+        assert_eq!(
+            crate::scheduler::queue::DEFAULT_SMALL_MEMORY_LINE,
+            DEFAULT_SMALL_MEMORY_LINE
+        );
+        assert_eq!(MEMORY_ALERT_LINE, 68_000_000);
+        assert_eq!(ISOLATE_MEMORY_BYTES, 128_000_000);
+
+        // Marginal cost per 1024-node arena chunk (1 node + 1 state + 2 id tables
+        // + edge-offset slot + 2 bitset bits) and per 1024-edge chunk (4 + 1 + 4 B).
+        let base = resident_bytes(&ResidentCounts {
+            nodes: 1024,
+            states: 1024,
+            edges: 0,
+            strings: 1024,
+            text: 16_384,
+            ready: 0,
+            staged_masks: 0,
+        });
+        let plus_chunk_edges = resident_bytes(&ResidentCounts {
+            nodes: 1024,
+            states: 1024,
+            edges: 1024,
+            strings: 1024,
+            text: 16_384,
+            ready: 0,
+            staged_masks: 0,
+        });
+        assert_eq!(
+            plus_chunk_edges - base,
+            1024 * 9,
+            "each dependency edge arena chunk costs 9 bytes/edge (u32 + u8 + u32)"
+        );
+
+        // Realistic 544k-node production wave (~4.15 edges/node, ~21.4% leaves).
+        let counts = ResidentCounts {
+            nodes: 544_000,
+            states: 544_000,
+            edges: 2_257_600,
+            strings: 30_000,
+            text: 600_000,
+            ready: 116_416,
+            staged_masks: 0,
+        };
+        let host_bytes = u64::try_from(resident_bytes(&counts)).expect("fits u64");
+        let wasm_bytes = stow_types::do_budgets::ResidentCounts {
+            nodes: counts.nodes as u64,
+            states: counts.states as u64,
+            edges: counts.edges as u64,
+            strings: counts.strings as u64,
+            text: counts.text as u64,
+            ready: counts.ready as u64,
+            staged_masks: counts.staged_masks as u64,
+        }
+        .resident_bytes_wasm32();
+        assert!(
+            wasm_bytes <= DEFAULT_NORMAL_MEMORY_LINE,
+            "544k wave wasm32 resident bytes {wasm_bytes} exceeded 75 MB normal line"
+        );
+        assert!(
+            host_bytes <= DEFAULT_SMALL_MEMORY_LINE,
+            "544k wave host resident bytes {host_bytes} exceeded 85 MB small line"
+        );
     }
 }

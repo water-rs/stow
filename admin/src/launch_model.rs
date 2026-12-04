@@ -331,6 +331,19 @@ const INDEX_PUBLISHES_PER_DAY: f64 = 24.0 * 6.0;
 /// `EnterpriseOccupancySnapshot` to `POST /api/v1/admin/enterprise/occupancy`.
 const ENTERPRISE_OCCUPANCY_POLLS_PER_DAY: f64 = 48.0;
 
+/// Periodic watchdog runs per day (`watchdog.yml`, `*/15 * * * *` = 96/day).
+const WATCHDOG_RUNS_PER_DAY: f64 = 24.0 * 4.0;
+
+/// Periodic hourly demand-feed runs per day (`demand-feed.yml`, `5 * * * *` = 24/day).
+const DEMAND_FEED_RUNS_PER_DAY: f64 = 24.0;
+
+/// Remaining daily and weekly periodic workflow dispatches per day:
+/// `build-failure-digest.yml` (1/day), `release-gate.yml` (1/day),
+/// `preheat-projects.yml` (1/7 day), and `preheat-missed.yml` (1/7 day).
+///
+/// `preheat-cron.yml` (1/day) is priced separately in `PreheatMonthly`.
+const PERIODIC_MAINTENANCE_DISPATCHES_PER_DAY: f64 = 1.0 + 1.0 + (2.0 / 7.0);
+
 /// Expected scheduler Durable Object wakes per day from isolate evictions
 /// and deploys (stow#936): one per hour (720 wakes/month) bounds cold-wake
 /// snapshot + log-tail replay reads and wall time.
@@ -617,6 +630,11 @@ pub fn derive_model(snapshot: &WindowSnapshot) -> stow_types::error::Result<Laun
             index_publishes_per_day: round4(per_day(index_publishes).max(INDEX_PUBLISHES_PER_DAY)),
             health_probes_per_day: HEALTH_PROBES_PER_DAY,
             enterprise_occupancy_polls_per_day: ENTERPRISE_OCCUPANCY_POLLS_PER_DAY,
+            watchdog_runs_per_day: WATCHDOG_RUNS_PER_DAY,
+            demand_feed_runs_per_day: DEMAND_FEED_RUNS_PER_DAY,
+            periodic_maintenance_dispatches_per_day: round4(
+                PERIODIC_MAINTENANCE_DISPATCHES_PER_DAY,
+            ),
             scheduler_wakes_per_day: SCHEDULER_WAKES_PER_DAY,
         },
         ratios: LaunchRatios {
@@ -673,6 +691,12 @@ fn render_model(model: &LaunchModel) -> String {
         (
             "enterprise occupancy poll",
             EventKind::EnterpriseOccupancyPoll,
+        ),
+        ("watchdog run", EventKind::WatchdogRun),
+        ("demand feed run", EventKind::DemandFeedRun),
+        (
+            "periodic maintenance dispatch",
+            EventKind::PeriodicMaintenanceDispatch,
         ),
         ("alarm pass", EventKind::AlarmPass),
         ("scheduler wake", EventKind::SchedulerWake),
@@ -848,45 +872,114 @@ Version 0.3  (2012-07-12)
         assert!(derive_model(&snapshot).is_err());
     }
 
-    /// Periodic cadences in `launch-model.toml` must stay aligned with the
-    /// cron expressions `edge/Skyzen.toml` declares in `STOW_PERIODIC_WORKFLOWS`
-    /// so manifest cadence changes cannot silently understate monthly cost (stow#1820).
+    fn cron_daily_cadence(cron: &str) -> f64 {
+        let fields: Vec<&str> = cron.split_whitespace().collect();
+        assert_eq!(fields.len(), 5, "expected 5-field cron expression: {cron}");
+        let parse_u32 = |field: &str, what: &str| -> u32 {
+            field
+                .parse()
+                .unwrap_or_else(|_| panic!("bad {what} in cron: {cron}"))
+        };
+        match fields.as_slice() {
+            [min, "*", "*", "*", "*"] => min.strip_prefix("*/").map_or_else(
+                || {
+                    let _ = parse_u32(min, "fixed minute");
+                    24.0
+                },
+                |step| 1440.0 / f64::from(parse_u32(step, "minute step")),
+            ),
+            [min, hour, "*", "*", "*"] => {
+                let _ = (parse_u32(min, "minute"), parse_u32(hour, "hour"));
+                1.0
+            }
+            [min, hour, "*", "*", dow] => {
+                let _ = (
+                    parse_u32(min, "minute"),
+                    parse_u32(hour, "hour"),
+                    parse_u32(dow, "day-of-week"),
+                );
+                1.0 / 7.0
+            }
+            _ => panic!("unsupported cron cadence shape in STOW_PERIODIC_WORKFLOWS: {cron}"),
+        }
+    }
+
+    /// Periodic cadences in `launch-model.toml` must stay aligned with EVERY
+    /// workflow `edge/Skyzen.toml` declares in `STOW_PERIODIC_WORKFLOWS`, and
+    /// `STOW_BATCH_SETTLE_INTERVAL_SECS` must match the compiled default, so
+    /// manifest changes cannot silently understate monthly cost (stow#1820, stow#1832).
     #[test]
     fn periodic_cadences_match_skyzen_manifest() {
         let manifest_text =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../edge/Skyzen.toml"))
                 .expect("read edge/Skyzen.toml");
         let manifest: toml::Value = toml::from_str(&manifest_text).expect("parse edge/Skyzen.toml");
-        let raw_schedule = manifest
+        let vars = manifest
             .get("cloudflare")
             .and_then(|cf| cf.get("vars"))
-            .and_then(|vars| vars.get("STOW_PERIODIC_WORKFLOWS"))
+            .expect("cloudflare.vars in edge/Skyzen.toml");
+
+        let settle_secs: u32 = vars
+            .get("STOW_BATCH_SETTLE_INTERVAL_SECS")
+            .and_then(toml::Value::as_str)
+            .expect("STOW_BATCH_SETTLE_INTERVAL_SECS in edge/Skyzen.toml")
+            .parse()
+            .expect("parse STOW_BATCH_SETTLE_INTERVAL_SECS");
+        assert_eq!(
+            settle_secs,
+            stow_types::api::DEFAULT_BATCH_SETTLE_INTERVAL_SECS,
+            "edge/Skyzen.toml STOW_BATCH_SETTLE_INTERVAL_SECS drifted from DEFAULT_BATCH_SETTLE_INTERVAL_SECS"
+        );
+
+        let raw_schedule = vars
+            .get("STOW_PERIODIC_WORKFLOWS")
             .and_then(toml::Value::as_str)
             .expect("STOW_PERIODIC_WORKFLOWS in edge/Skyzen.toml");
         let schedule: BTreeMap<String, Vec<String>> =
             serde_json::from_str(raw_schedule).expect("parse STOW_PERIODIC_WORKFLOWS JSON");
 
-        let daily_cadence_for = |workflow: &str| -> f64 {
-            let (cron, _) = schedule
-                .iter()
-                .find(|(_, workflows)| workflows.iter().any(|w| w == workflow))
-                .unwrap_or_else(|| panic!("{workflow} missing from STOW_PERIODIC_WORKFLOWS"));
-            let step: u32 = cron
-                .strip_prefix("*/")
-                .and_then(|rest| rest.strip_suffix(" * * * *"))
-                .and_then(|mins| mins.parse().ok())
-                .unwrap_or_else(|| panic!("unexpected cron cadence for {workflow}: {cron}"));
-            1440.0 / f64::from(step)
+        let mut per_workflow = BTreeMap::<String, f64>::new();
+        for (cron, workflows) in &schedule {
+            let rate = cron_daily_cadence(cron);
+            for workflow in workflows {
+                *per_workflow.entry(workflow.clone()).or_default() += rate;
+            }
+        }
+
+        let take = |map: &mut BTreeMap<String, f64>, workflow: &str| -> f64 {
+            map.remove(workflow)
+                .unwrap_or_else(|| panic!("{workflow} missing from STOW_PERIODIC_WORKFLOWS"))
         };
 
         assert!(
-            (INDEX_PUBLISHES_PER_DAY - daily_cadence_for("index-publish-cron.yml")).abs()
-                < f64::EPSILON
+            (INDEX_PUBLISHES_PER_DAY - take(&mut per_workflow, "index-publish-cron.yml")).abs()
+                < 1e-9
         );
         assert!(
-            (ENTERPRISE_OCCUPANCY_POLLS_PER_DAY - daily_cadence_for("enterprise-occupancy.yml"))
-                .abs()
-                < f64::EPSILON
+            (ENTERPRISE_OCCUPANCY_POLLS_PER_DAY
+                - take(&mut per_workflow, "enterprise-occupancy.yml"))
+            .abs()
+                < 1e-9
+        );
+        assert!((WATCHDOG_RUNS_PER_DAY - take(&mut per_workflow, "watchdog.yml")).abs() < 1e-9);
+        assert!(
+            (DEMAND_FEED_RUNS_PER_DAY - take(&mut per_workflow, "demand-feed.yml")).abs() < 1e-9
+        );
+        // `preheat-cron.yml` is priced as `resubmit_trigger_*` in `PreheatMonthly` (1/day).
+        assert!((1.0 - take(&mut per_workflow, "preheat-cron.yml")).abs() < 1e-9);
+
+        // Remaining daily & weekly maintenance workflows are priced together.
+        let maintenance_expected = take(&mut per_workflow, "build-failure-digest.yml")
+            + take(&mut per_workflow, "release-gate.yml")
+            + take(&mut per_workflow, "preheat-projects.yml")
+            + take(&mut per_workflow, "preheat-missed.yml");
+        assert!(
+            (PERIODIC_MAINTENANCE_DISPATCHES_PER_DAY - maintenance_expected).abs() < 1e-9,
+            "{PERIODIC_MAINTENANCE_DISPATCHES_PER_DAY} != {maintenance_expected}"
+        );
+        assert!(
+            per_workflow.is_empty(),
+            "unpriced periodic workflow(s) in edge/Skyzen.toml STOW_PERIODIC_WORKFLOWS: {per_workflow:?}"
         );
     }
 }

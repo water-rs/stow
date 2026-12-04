@@ -43,7 +43,10 @@ globs = [
     "launch-model.toml",
     "preheat/**",
     "scripts/deploy-do-workload.sh",
+    "scripts/preheat-cost.sh",
+    "scripts/production-wave.sh",
     "scripts/signing-ld.sh",
+    "scripts/traffic-cost.sh",
 ]
 mark-changed = ["stow-admin"]
 

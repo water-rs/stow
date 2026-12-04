@@ -532,7 +532,7 @@ run_population() {
         >"$REPORT_DIR/restart-memory.json" 2>"$LOG_DIR/restart-memory.log" \
         || { cat "$LOG_DIR/restart-memory.log" >&2; \
              die "restart memory over its bounds — see $REPORT_DIR/restart-memory.json"; }
-    jq -r '"restart memory: JS heap in use peak \(.run_heap_peak_mib) MiB (empty scheduler \(.empty_heap_peak_mib) MiB, bound +\(.heap_bound_mib) MiB); wasm linear \(.wake.wasm_linear_bytes) B vs accounted \(.wake.accounted_storage_bytes) B (bound +\(.linear_bound_bytes) B)"' \
+    jq -r '"restart memory: JS heap in use peak \(.run_heap_peak_mib) MiB (empty scheduler \(.empty_heap_peak_mib) MiB, bound +\(.heap_bound_mib) MiB); wasm linear \(.wake.wasm_linear_bytes) B vs accounted \(.wake.accounted_storage_bytes) B (bound +\(.linear_bound_bytes) B); resident \(.wake.resident_bytes) B (bound \(.resident_bound_bytes) B); isolate limit \(.isolate_bound_bytes) B"' \
         "$REPORT_DIR/restart-memory.json"
 }
 

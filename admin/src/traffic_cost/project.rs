@@ -49,9 +49,11 @@ use crate::preheat_cost::report::ProductionWave;
 use clap::Args;
 use stow_types::api::SchedulerBudgetReport;
 use stow_types::do_budgets::{
-    ALLOWANCE_FRACTION, CloudflareAllowances, DO_BILLED_GB, DO_DURATION_ALLOWANCE_FRACTION,
-    DO_DURATION_CEILING_GB_S_MONTHLY, DO_OBJECTS, DO_REQUEST_ALLOWANCE_FRACTION,
-    LONGEST_MONTH_SECONDS, SNAPSHOT_EVENT_THRESHOLD,
+    ALLOWANCE_FRACTION, CloudflareAllowances, DEFAULT_NORMAL_MEMORY_LINE,
+    DEFAULT_SMALL_MEMORY_LINE, DO_BILLED_GB, DO_DURATION_CEILING_GB_S_MONTHLY,
+    DO_IDLE_HIBERNATION_SECS, DO_OBJECTS, DO_REQUEST_ALLOWANCE_FRACTION, HOURS_IN_LONGEST_MONTH,
+    MEMORY_ALERT_LINE, SNAPSHOT_EVENT_THRESHOLD, WATCHDOG_HOURLY_BURST_PACE_MULTIPLIER,
+    WATCHDOG_HOURLY_STEADY_PACE_MULTIPLIER,
 };
 use stow_types::forwards;
 use stow_types::launch_model::{EventKind, LaunchModel};
@@ -308,14 +310,17 @@ const EVENT_COSTS: &[EventCost] = &[
     EventCost {
         kind: EventKind::IndexPublish,
         route: "POST /api/v1/admin/index/published",
-        // One report per publish run (stow#940, stow#1819):
-        // `api::record_published_index` makes one scheduler call, which
-        // applies the run's slices and dispatches what they release
-        // inline. Zero `workflow_run` webhook deliveries.
-        forwards: &[call("POST /index/published (full)", 1)],
+        // Every 10 minutes (144/day), the Cron Trigger dispatches
+        // `index-publish-cron.yml` (`POST /periodic/dispatch`, 1 DO req)
+        // and the publish run reports its slices in one scheduler call
+        // (`POST /index/published (full)`, 1 DO req; stow#940, stow#1819, stow#1832).
+        forwards: &[
+            call("POST /periodic/dispatch", 1),
+            call("POST /index/published (full)", 1),
+        ],
         claims: 0.0,
-        worker_requests: 1.0,
-        cpu: CpuPricing::Lanes(&[("index-report", 1.0)]),
+        worker_requests: 2.0,
+        cpu: CpuPricing::Lanes(&[("preheat-scheduled", 1.0), ("index-report", 1.0)]),
         subrequests: 2.0,
         r2_ops: 0.0,
     },
@@ -347,6 +352,66 @@ const EVENT_COSTS: &[EventCost] = &[
         claims: 0.0,
         worker_requests: 2.0,
         cpu: CpuPricing::Lanes(&[("preheat-scheduled", 1.0), ("admin-status", 1.0)]),
+        subrequests: 1.0,
+        r2_ops: 0.0,
+    },
+    EventCost {
+        kind: EventKind::WatchdogRun,
+        route: "watchdog.yml (periodic dispatch + status/health)",
+        // Every 15 minutes (96/day), the Cron Trigger dispatches `watchdog.yml`
+        // (`POST /periodic/dispatch`) and the run probes `/admin/status`,
+        // `/status`, and `/health` (stow#1832).
+        forwards: &[
+            call("POST /periodic/dispatch", 1),
+            call("GET /admin/status", 1),
+            call("GET /status", 1),
+            call("GET /health", 1),
+        ],
+        claims: 0.0,
+        worker_requests: 4.0,
+        cpu: CpuPricing::Lanes(&[
+            ("preheat-scheduled", 1.0),
+            ("admin-status", 1.0),
+            ("status-read", 1.0),
+            ("health-probe", 1.0),
+        ]),
+        subrequests: 1.0,
+        r2_ops: 0.0,
+    },
+    EventCost {
+        kind: EventKind::DemandFeedRun,
+        route: "demand-feed.yml (periodic dispatch + hourly feed)",
+        // Every hour (24/day), the Cron Trigger dispatches `demand-feed.yml`
+        // (`POST /periodic/dispatch`) and the job runs one durable demand-feed
+        // cycle: status resume, begin, page append, complete, page apply,
+        // terminal deliver, and cleanup (stow#1832).
+        forwards: &[
+            call("POST /periodic/dispatch", 1),
+            call("GET /scheduler/demand-feed/status", 1),
+            call("POST /scheduler/demand-feed/begin (fresh)", 1),
+            call("POST /scheduler/demand-feed/page (append)", 1),
+            call("POST /scheduler/demand-feed/complete (nonempty)", 1),
+            call("POST /scheduler/demand-feed/deliver (page apply)", 1),
+            call("POST /scheduler/demand-feed/deliver (terminal)", 1),
+            call("POST /scheduler/demand-feed/cleanup (full chunk)", 1),
+        ],
+        claims: 0.0,
+        worker_requests: 8.0,
+        cpu: CpuPricing::Lanes(&[("preheat-scheduled", 1.0), ("admin-status", 7.0)]),
+        subrequests: 1.0,
+        r2_ops: 0.0,
+    },
+    EventCost {
+        kind: EventKind::PeriodicMaintenanceDispatch,
+        route: "periodic maintenance workflows (daily/weekly)",
+        // Remaining daily/weekly workflows in `STOW_PERIODIC_WORKFLOWS`
+        // (`build-failure-digest.yml`, `release-gate.yml`,
+        // `preheat-projects.yml`, `preheat-missed.yml`): each fires one Cron
+        // Trigger dispatch through `POST /periodic/dispatch` (stow#1832).
+        forwards: &[call("POST /periodic/dispatch", 1)],
+        claims: 0.0,
+        worker_requests: 1.0,
+        cpu: CpuPricing::Lanes(&[("preheat-scheduled", 1.0)]),
         subrequests: 1.0,
         r2_ops: 0.0,
     },
@@ -588,11 +653,12 @@ pub struct UsageLine {
 }
 
 impl UsageLine {
-    /// The monthly budget for this product and dimension.
+    /// The monthly budget for this product and dimension: 90% for Durable
+    /// Object requests and 80% (`ALLOWANCE_FRACTION`) for every other metered
+    /// dimension, including Durable Object duration.
     fn bound(&self) -> f64 {
         let fraction = match (self.product, self.dimension) {
             ("durable_objects", "requests") => DO_REQUEST_ALLOWANCE_FRACTION,
-            ("durable_objects", "duration_gb_s") => DO_DURATION_ALLOWANCE_FRACTION,
             _ => ALLOWANCE_FRACTION,
         };
         self.allowance * fraction
@@ -601,6 +667,81 @@ impl UsageLine {
     /// Traffic plus preheat usage.
     pub fn total(&self) -> f64 {
         self.traffic + self.preheat
+    }
+}
+
+/// One Cloudflare dimension's projected hourly pace against the watchdog's
+/// `cf.*.hourly` alert thresholds (200% steady peak, 300% wave burst).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HourlyPaceLine {
+    /// Watchdog signal id (`cf.*.hourly`).
+    pub signal: &'static str,
+    /// Cloudflare product (`workers` or `durable_objects`).
+    pub product: &'static str,
+    /// Metered dimension (`requests`, `cpu_ms`, `rows_read`, `rows_written`,
+    /// `duration_gb_s`).
+    pub dimension: &'static str,
+    /// Steady peak-hour traffic rate (install-scaled traffic × peak factor +
+    /// fixed crons at 1×).
+    pub steady_peak_hourly: f64,
+    /// Peak-hour traffic plus one active preheat wave hour.
+    pub wave_burst_hourly: f64,
+    /// 100% hourly pace (`allowance / 744h`).
+    pub hourly_pace: f64,
+    /// 200% steady-peak watchdog threshold.
+    pub steady_bound: f64,
+    /// 300% wave-burst watchdog threshold.
+    pub burst_bound: f64,
+}
+
+impl HourlyPaceLine {
+    /// Whether steady peak exceeds the 200% watchdog threshold.
+    #[must_use]
+    pub fn steady_over(&self) -> bool {
+        self.steady_peak_hourly > self.steady_bound
+    }
+
+    /// Whether wave-drain burst exceeds the 300% watchdog threshold.
+    #[must_use]
+    pub fn burst_over(&self) -> bool {
+        self.wave_burst_hourly > self.burst_bound
+    }
+}
+
+/// Scheduler resident-memory check for the deduplicated `ProductionWave`
+/// against the 68 MB alert line, 75 MB normal/backlog line, and 85 MB hard
+/// wake ceiling.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct WaveMemoryCheck {
+    /// Exact wasm32 resident-graph bytes of the full `ProductionWave`.
+    pub wave_resident_bytes: u64,
+    /// Watchdog `scheduler.memory` alert threshold (`MEMORY_ALERT_LINE`, 68 MB).
+    pub alert_line_bytes: u64,
+    /// Normal submission line where SQLite backlog takes over (`DEFAULT_NORMAL_MEMORY_LINE`, 75 MB).
+    pub normal_line_bytes: u64,
+    /// Hard wake ceiling and release-gate bound (`DEFAULT_SMALL_MEMORY_LINE`, 85 MB).
+    pub small_line_bytes: u64,
+    /// Whether the full wave exceeds `normal_line_bytes` (so backlog absorbs the excess).
+    pub backlog_expected: bool,
+}
+
+impl WaveMemoryCheck {
+    /// Construct the wave-memory verdict from `preheat.wave_resident_bytes`.
+    #[must_use]
+    pub const fn of(wave_resident_bytes: u64) -> Self {
+        Self {
+            wave_resident_bytes,
+            alert_line_bytes: MEMORY_ALERT_LINE,
+            normal_line_bytes: DEFAULT_NORMAL_MEMORY_LINE,
+            small_line_bytes: DEFAULT_SMALL_MEMORY_LINE,
+            backlog_expected: wave_resident_bytes > DEFAULT_NORMAL_MEMORY_LINE,
+        }
+    }
+
+    /// `true` when the wave exceeds the hard 85 MB wake ceiling.
+    #[must_use]
+    pub const fn over_hard_ceiling(&self) -> bool {
+        self.wave_resident_bytes > self.small_line_bytes
     }
 }
 
@@ -663,12 +804,14 @@ pub struct RouteCpu {
     pub share_at_budget: f64,
 }
 
-/// One report's projection: every usage line, the top-N routes and any
-/// breaches.
+/// One report's projection: every usage line, the top-N routes, watchdog
+/// hourly pace checks, and any breaches.
 #[derive(Debug, serde::Serialize)]
 pub struct GateEvaluation {
     /// Per-product projected usage lines.
     pub usage: Vec<UsageLine>,
+    /// Watchdog hourly-pace projections (`cf.*.hourly`, 200% steady / 300% burst).
+    pub hourly_pace: Vec<HourlyPaceLine>,
     /// Heaviest routes by allowance share.
     pub top_routes: Vec<RouteShare>,
     /// Diagnostic-only dimensions (subrequests, R2 ops).
@@ -699,6 +842,10 @@ struct Projection {
     do_rows_read: f64,
     /// Projected monthly DO rows written.
     do_rows_written: f64,
+    /// Sum of `events × (do_requests × DO_IDLE_HIBERNATION_SECS + wall_s)`
+    /// over traffic events — the `λ τ` numerator for Poisson busy-period
+    /// DO duration occupancy outside preheat waves.
+    do_residency_demand_secs: f64,
     /// Projected monthly rows appended by traffic events (excluding cold
     /// wakes) — drives the incremental snapshot cadence (stow#936).
     traffic_appended_rows: f64,
@@ -712,6 +859,37 @@ struct Projection {
     cpu_routes: Vec<RouteCpu>,
     /// Projected monthly Worker CPU milliseconds at budget.
     worker_cpu_ms_at_budget: f64,
+    /// Steady peak-hour rates (for `cf.*.hourly` watchdog pace checks).
+    peak_hourly_worker_requests: f64,
+    peak_hourly_worker_cpu_ms: f64,
+    peak_hourly_do_requests: f64,
+    peak_hourly_do_rows_read: f64,
+    peak_hourly_do_rows_written: f64,
+    peak_hourly_appended_rows: f64,
+    peak_hourly_do_residency_secs: f64,
+}
+
+impl Projection {
+    /// Poisson M/D/∞ busy-period occupancy fraction `1 - exp(-λ τ)` over
+    /// `window_secs`, where `demand_secs = Σ arrivals × residency_per_arrival`.
+    fn poisson_occupancy(demand_secs: f64, window_secs: f64) -> f64 {
+        if window_secs <= 0.0 || demand_secs <= 0.0 {
+            return 0.0;
+        }
+        1.0 - (-(demand_secs / window_secs)).exp()
+    }
+
+    /// Fraction of non-preheat seconds the scheduler Durable Object is billed
+    /// active under background traffic.
+    fn do_traffic_occupancy(&self, month_secs: f64) -> f64 {
+        Self::poisson_occupancy(self.do_residency_demand_secs, month_secs)
+    }
+
+    /// Fraction of a steady peak hour the scheduler Durable Object is billed
+    /// active under peak user traffic + fixed crons.
+    fn peak_hour_do_occupancy(&self) -> f64 {
+        Self::poisson_occupancy(self.peak_hourly_do_residency_secs, 3600.0)
+    }
 }
 
 /// Fold the event kind's Worker CPU price into the projection and
@@ -774,9 +952,40 @@ fn fold_kind(
     let kind = drives.event(cost)?;
     projection.do_rows_read = monthly.mul_add(kind.rows_read, projection.do_rows_read);
     projection.do_rows_written = monthly.mul_add(kind.rows_written, projection.do_rows_written);
+    // Each billed DO invocation holds the object active for its handler wall
+    // time plus Cloudflare's ~10 s idle hibernation tail; piggybacked events
+    // (Build, SchedulerWake, MissNode) contribute only their measured wall.
+    let residency_secs_per_event = cost
+        .do_requests()
+        .mul_add(DO_IDLE_HIBERNATION_SECS, kind.wall_ms / 1000.0);
+    projection.do_residency_demand_secs = monthly.mul_add(
+        residency_secs_per_event,
+        projection.do_residency_demand_secs,
+    );
     if cost.kind != EventKind::SchedulerWake {
         projection.traffic_appended_rows =
             monthly.mul_add(kind.rows_written, projection.traffic_appended_rows);
+    }
+
+    // Steady peak-hour rates for watchdog `cf.*.hourly` pace checks.
+    let peak_hourly = model.steady_peak_hourly_events(cost.kind);
+    projection.peak_hourly_worker_requests =
+        peak_hourly.mul_add(cost.worker_requests, projection.peak_hourly_worker_requests);
+    projection.peak_hourly_worker_cpu_ms =
+        peak_hourly.mul_add(kind_cpu_ms, projection.peak_hourly_worker_cpu_ms);
+    projection.peak_hourly_do_requests =
+        peak_hourly.mul_add(cost.do_requests(), projection.peak_hourly_do_requests);
+    projection.peak_hourly_do_rows_read =
+        peak_hourly.mul_add(kind.rows_read, projection.peak_hourly_do_rows_read);
+    projection.peak_hourly_do_rows_written =
+        peak_hourly.mul_add(kind.rows_written, projection.peak_hourly_do_rows_written);
+    projection.peak_hourly_do_residency_secs = peak_hourly.mul_add(
+        residency_secs_per_event,
+        projection.peak_hourly_do_residency_secs,
+    );
+    if cost.kind != EventKind::SchedulerWake {
+        projection.peak_hourly_appended_rows =
+            peak_hourly.mul_add(kind.rows_written, projection.peak_hourly_appended_rows);
     }
     // The route's heaviest dimension decides its allowance share — the
     // number the top-N table ranks.
@@ -830,6 +1039,12 @@ fn fold_traffic_snapshots(
     let snap = drives.snapshot_overhead(projection.traffic_appended_rows);
     projection.do_rows_read += snap.rows_read;
     projection.do_rows_written += snap.rows_written;
+    projection.do_residency_demand_secs += snap.wall_ms / 1000.0;
+
+    let peak_snap = drives.snapshot_overhead(projection.peak_hourly_appended_rows);
+    projection.peak_hourly_do_rows_read += peak_snap.rows_read;
+    projection.peak_hourly_do_rows_written += peak_snap.rows_written;
+    projection.peak_hourly_do_residency_secs += peak_snap.wall_ms / 1000.0;
     let shares = [
         (
             "do_rows_read",
@@ -856,8 +1071,11 @@ fn fold_traffic_snapshots(
 /// quantity or a structural count — each with the preheat share the
 /// Preheat cost report measures for it (plus the incremental snapshot
 /// overhead preheat's appended rows trigger, stow#936). Durable Object
-/// duration is not measured: its row is the month's billing ceiling.
+/// duration combines preheat wave active drain with non-preheat Poisson
+/// traffic occupancy without double-counting overlap, capped at the
+/// physical 31-day single-object ceiling and gated at 80% (320,000 GB-s).
 fn usage_lines(
+    model: &LaunchModel,
     projection: &Projection,
     preheat: &PreheatMonthly,
     drives: &Drives,
@@ -867,6 +1085,18 @@ fn usage_lines(
         .monthly("durable_objects", "rows_written")
         .expect("the Preheat cost report measures every gated dimension");
     let preheat_snap = drives.snapshot_overhead(preheat_rows_written_base);
+
+    let month_secs = f64::from(model.scale.days_per_month) * 86_400.0;
+    let ceiling_secs = DO_DURATION_CEILING_GB_S_MONTHLY / (DO_OBJECTS * DO_BILLED_GB);
+    let preheat_active_secs = preheat.monthly_active_secs().min(month_secs);
+    let non_preheat_secs = (month_secs - preheat_active_secs).max(0.0);
+    let traffic_active_secs = non_preheat_secs * projection.do_traffic_occupancy(month_secs);
+    let total_active_secs = (preheat_active_secs + traffic_active_secs).min(ceiling_secs);
+    let capped_preheat_secs = preheat_active_secs.min(total_active_secs);
+    let capped_traffic_secs = (total_active_secs - capped_preheat_secs).max(0.0);
+    let preheat_duration_gb_s = DO_OBJECTS * DO_BILLED_GB * capped_preheat_secs;
+    let traffic_duration_gb_s = DO_OBJECTS * DO_BILLED_GB * capped_traffic_secs;
+
     let line =
         |product: &'static str, dimension: &'static str, traffic: f64, allowance: f64| UsageLine {
             product,
@@ -916,10 +1146,112 @@ fn usage_lines(
         UsageLine {
             product: "durable_objects",
             dimension: "duration_gb_s",
-            traffic: DO_DURATION_CEILING_GB_S_MONTHLY,
-            preheat: 0.0,
+            traffic: traffic_duration_gb_s,
+            preheat: preheat_duration_gb_s,
             allowance: allowances.do_duration_gb_s_monthly,
         },
+    ]
+}
+
+/// Watchdog hourly pace lines (`cf.*.hourly`): steady peak traffic vs 200% of
+/// `allowance / 744h` and wave-drain burst (peak traffic + one active wave
+/// hour) vs 300% of `allowance / 744h`.
+fn hourly_pace_lines(
+    projection: &Projection,
+    preheat: &PreheatMonthly,
+    drives: &Drives,
+    allowances: &CloudflareAllowances,
+) -> Vec<HourlyPaceLine> {
+    let wave_snap = drives.snapshot_overhead(preheat.single_wave_rows_written());
+    let single_object_hour_gb_s = 3600.0 * DO_OBJECTS * DO_BILLED_GB;
+    let steady_duration_gb_s = projection.peak_hour_do_occupancy() * single_object_hour_gb_s;
+    let wave_duration_gb_s = preheat
+        .wave_hourly("durable_objects", "duration_gb_s", 0.0, 0.0)
+        .unwrap_or(0.0);
+    // One Durable Object cannot bill more than 3,600 s × 0.128 GB = 460.8 GB-s
+    // in any single hour, even during an overlapping peak traffic + wave hour.
+    let burst_duration_gb_s =
+        (steady_duration_gb_s + wave_duration_gb_s).min(single_object_hour_gb_s);
+
+    let make = |signal: &'static str,
+                product: &'static str,
+                dimension: &'static str,
+                steady_peak_hourly: f64,
+                wave_burst_hourly: f64,
+                allowance: f64| {
+        let hourly_pace = allowance / HOURS_IN_LONGEST_MONTH;
+        HourlyPaceLine {
+            signal,
+            product,
+            dimension,
+            steady_peak_hourly,
+            wave_burst_hourly,
+            hourly_pace,
+            steady_bound: hourly_pace * WATCHDOG_HOURLY_STEADY_PACE_MULTIPLIER,
+            burst_bound: hourly_pace * WATCHDOG_HOURLY_BURST_PACE_MULTIPLIER,
+        }
+    };
+
+    let wave = |product: &str, dimension: &str| {
+        preheat
+            .wave_hourly(
+                product,
+                dimension,
+                wave_snap.rows_read,
+                wave_snap.rows_written,
+            )
+            .unwrap_or(0.0)
+    };
+
+    vec![
+        make(
+            "cf.worker.requests.hourly",
+            "workers",
+            "requests",
+            projection.peak_hourly_worker_requests,
+            projection.peak_hourly_worker_requests + wave("workers", "requests"),
+            allowances.worker_requests_monthly,
+        ),
+        make(
+            "cf.worker.cpu_ms.hourly",
+            "workers",
+            "cpu_ms",
+            projection.peak_hourly_worker_cpu_ms,
+            projection.peak_hourly_worker_cpu_ms + wave("workers", "cpu_ms"),
+            allowances.worker_cpu_ms_monthly,
+        ),
+        make(
+            "cf.do.requests.hourly",
+            "durable_objects",
+            "requests",
+            projection.peak_hourly_do_requests,
+            projection.peak_hourly_do_requests + wave("durable_objects", "requests"),
+            allowances.do_requests_monthly,
+        ),
+        make(
+            "cf.do.rows_read.hourly",
+            "durable_objects",
+            "rows_read",
+            projection.peak_hourly_do_rows_read,
+            projection.peak_hourly_do_rows_read + wave("durable_objects", "rows_read"),
+            allowances.do_rows_read_monthly,
+        ),
+        make(
+            "cf.do.rows_written.hourly",
+            "durable_objects",
+            "rows_written",
+            projection.peak_hourly_do_rows_written,
+            projection.peak_hourly_do_rows_written + wave("durable_objects", "rows_written"),
+            allowances.do_rows_written_monthly,
+        ),
+        make(
+            "cf.do.duration_gb_s.hourly",
+            "durable_objects",
+            "duration_gb_s",
+            steady_duration_gb_s,
+            burst_duration_gb_s,
+            allowances.do_duration_gb_s_monthly,
+        ),
     ]
 }
 
@@ -996,7 +1328,8 @@ fn evaluate_with(
     }
     fold_traffic_snapshots(&drives, allowances, &mut projection);
 
-    let usage = usage_lines(&projection, preheat, &drives, allowances);
+    let usage = usage_lines(model, &projection, preheat, &drives, allowances);
+    let hourly_pace = hourly_pace_lines(&projection, preheat, &drives, allowances);
     let diagnostics = diagnostic_lines(&projection);
 
     let mut top_routes = projection.per_route;
@@ -1034,6 +1367,7 @@ fn evaluate_with(
     }
     Ok(GateEvaluation {
         usage,
+        hourly_pace,
         top_routes,
         diagnostics,
         cpu_routes: projection.cpu_routes,
@@ -1043,16 +1377,25 @@ fn evaluate_with(
     })
 }
 
-/// The whole projection: the preheat share and the monthly evaluation
-/// of the clean and the post-load report.
+/// The whole projection: the preheat share, scheduler wave memory verdict,
+/// average-month evaluation (clean & post-load), and worst-case 2-release
+/// 31-day month evaluation (clean & post-load).
 #[derive(Debug, serde::Serialize)]
 pub struct ProjectionReport {
-    /// What preheat adds to a month, per node and in total.
+    /// What preheat adds to an average month, per node and in total.
     pub preheat: PreheatMonthly,
-    /// The projection from the small report — the clean fixture.
+    /// What preheat adds to a worst-case 2-release (31-day) month.
+    pub preheat_two_release: PreheatMonthly,
+    /// Deduplicated `ProductionWave` scheduler resident-memory verdict.
+    pub wave_memory: WaveMemoryCheck,
+    /// The average-month projection from the small report — the clean fixture.
     pub projection: GateEvaluation,
-    /// The projection from the post-load report.
+    /// The average-month projection from the post-load report.
     pub projection_after_load: GateEvaluation,
+    /// The worst-case 2-release (31-day) month projection — clean fixture.
+    pub projection_two_release: GateEvaluation,
+    /// The worst-case 2-release (31-day) month projection — post-load fixture.
+    pub projection_two_release_after_load: GateEvaluation,
 }
 
 impl ProjectionReport {
@@ -1062,6 +1405,11 @@ impl ProjectionReport {
         for (label, evaluation) in [
             ("clean", &self.projection),
             ("post-load", &self.projection_after_load),
+            ("2-release clean", &self.projection_two_release),
+            (
+                "2-release post-load",
+                &self.projection_two_release_after_load,
+            ),
         ] {
             failures.extend(evaluation.breaches.iter().map(|breach| {
                 format!(
@@ -1077,11 +1425,48 @@ impl ProjectionReport {
                 )
             }));
         }
+        for (label, evaluation) in [
+            ("clean", &self.projection),
+            ("post-load", &self.projection_after_load),
+        ] {
+            for line in &evaluation.hourly_pace {
+                if line.steady_over() {
+                    failures.push(format!(
+                        "{label} hourly pace: {} steady peak {:.3e}/h over 200% bound {:.3e}/h \
+                         ({:.0}% of {:.3e}/h pace)",
+                        line.signal,
+                        line.steady_peak_hourly,
+                        line.steady_bound,
+                        100.0 * line.steady_peak_hourly / line.hourly_pace,
+                        line.hourly_pace
+                    ));
+                }
+                if line.burst_over() {
+                    failures.push(format!(
+                        "{label} hourly pace: {} wave burst {:.3e}/h over 300% bound {:.3e}/h \
+                         ({:.0}% of {:.3e}/h pace)",
+                        line.signal,
+                        line.wave_burst_hourly,
+                        line.burst_bound,
+                        100.0 * line.wave_burst_hourly / line.hourly_pace,
+                        line.hourly_pace
+                    ));
+                }
+            }
+        }
+        if self.wave_memory.over_hard_ceiling() {
+            failures.push(format!(
+                "production wave resident memory: {} B exceeds hard wake ceiling {} B \
+                 (`DEFAULT_SMALL_MEMORY_LINE`)",
+                self.wave_memory.wave_resident_bytes, self.wave_memory.small_line_bytes
+            ));
+        }
         failures
     }
 }
 
-/// Project both budget reports with the preheat share against `allowances`.
+/// Project both budget reports with the preheat share against `allowances`,
+/// evaluating both the average month and a worst-case 2-release 31-day month.
 fn project_with(
     model: &LaunchModel,
     small: &SchedulerBudgetReport,
@@ -1092,10 +1477,29 @@ fn project_with(
     allowances: &CloudflareAllowances,
 ) -> Result<ProjectionReport, String> {
     let preheat = PreheatMonthly::new(model, preheat_report, production, cpu)?;
+    let worst_model = model.worst_case_two_release_month();
+    let preheat_two_release = PreheatMonthly::new(&worst_model, preheat_report, production, cpu)?;
+    let wave_memory = WaveMemoryCheck::of(preheat.wave_resident_bytes);
     Ok(ProjectionReport {
         projection: evaluate_with(model, small, cpu, &preheat, allowances)?,
         projection_after_load: evaluate_with(model, after, cpu, &preheat, allowances)?,
+        projection_two_release: evaluate_with(
+            &worst_model,
+            small,
+            cpu,
+            &preheat_two_release,
+            allowances,
+        )?,
+        projection_two_release_after_load: evaluate_with(
+            &worst_model,
+            after,
+            cpu,
+            &preheat_two_release,
+            allowances,
+        )?,
+        wave_memory,
         preheat,
+        preheat_two_release,
     })
 }
 
@@ -1146,15 +1550,63 @@ fn render_preheat(preheat: &PreheatMonthly) -> String {
     );
     let _ = writeln!(
         out,
-        "fixed DO requests: {:.0}/wave, {:.0}/daily resubmit (scheduler dispatch)",
-        preheat.wave_trigger_do_requests, preheat.resubmit_trigger_do_requests,
+        "fixed DO requests: {:.0}/wave, {:.0}/daily resubmit (scheduler dispatch); \
+         modeled wave drain: {:.1} h ({:.0} alarm passes/wave at 30 s settle)",
+        preheat.wave_trigger_do_requests,
+        preheat.resubmit_trigger_do_requests,
+        preheat.single_wave_drain_secs / 3600.0,
+        preheat.single_wave_alarm_requests,
     );
     out
 }
 
-/// The per-product table: traffic, preheat and total beside the bound,
-/// and a note that the run-time watchdog holds the 80% line on the
-/// Durable Object duration ceiling.
+/// Human rendering of the deduplicated production-wave memory check.
+fn render_wave_memory(mem: &WaveMemoryCheck) -> String {
+    let status = if mem.over_hard_ceiling() {
+        "OVER hard wake ceiling"
+    } else if mem.backlog_expected {
+        "backlog absorbs excess above 75 MB normal line"
+    } else if mem.wave_resident_bytes > mem.alert_line_bytes {
+        "above 68 MB watchdog alert line, within 75 MB normal line"
+    } else {
+        "within 68 MB watchdog alert line"
+    };
+    format!(
+        "production wave memory (wasm32): {} B (alert {} B / normal-backlog {} B / hard wake {} B) — {status}\n",
+        mem.wave_resident_bytes, mem.alert_line_bytes, mem.normal_line_bytes, mem.small_line_bytes
+    )
+}
+
+/// Human rendering of the watchdog hourly-pace table.
+fn render_hourly_pace(hourly: &[HourlyPaceLine]) -> String {
+    let mut table = Table::new(&[
+        "watchdog signal",
+        "steady peak/h",
+        "200% bound",
+        "wave burst/h",
+        "300% bound",
+        "",
+    ]);
+    for line in hourly {
+        let status = match (line.steady_over(), line.burst_over()) {
+            (true, true) => "OVER STEADY+BURST",
+            (true, false) => "OVER STEADY",
+            (false, true) => "OVER BURST",
+            (false, false) => "",
+        };
+        table.push([
+            line.signal.to_owned(),
+            format!("{:.3e}", line.steady_peak_hourly),
+            format!("{:.3e}", line.steady_bound),
+            format!("{:.3e}", line.wave_burst_hourly),
+            format!("{:.3e}", line.burst_bound),
+            status.to_owned(),
+        ]);
+    }
+    table.render()
+}
+
+/// The per-product table: traffic, preheat and total beside the bound.
 fn render_usage(usage: &[UsageLine]) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1191,9 +1643,9 @@ fn render_usage(usage: &[UsageLine]) -> String {
     {
         let _ = writeln!(
             out,
-            "durable_objects duration_gb_s is the month's billing ceiling ({DO_OBJECTS} object × \
-             {DO_BILLED_GB} GB × {LONGEST_MONTH_SECONDS} s); the {:.0}% line ({:.0} GB-s) is held \
-             at run time by the watchdog signal `cf.do.duration_gb_s`",
+            "durable_objects duration_gb_s models preheat wave drain + non-preheat Poisson traffic \
+             residency (physical 31d ceiling {DO_DURATION_CEILING_GB_S_MONTHLY:.1} GB-s), gated at \
+             {:.0}% ({:.0} GB-s)",
             100.0 * ALLOWANCE_FRACTION,
             line.allowance * ALLOWANCE_FRACTION
         );
@@ -1209,6 +1661,7 @@ fn render_evaluation(title: &str, evaluation: &GateEvaluation) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{title}");
     let _ = write!(out, "{}", render_usage(&evaluation.usage));
+    let _ = writeln!(out, "\n{}", render_hourly_pace(&evaluation.hourly_pace));
     let mut top = Table::new(&[
         "top routes (share of allowance)",
         "events/mo",
@@ -1268,6 +1721,7 @@ fn render_projection(report: &ProjectionReport) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     let _ = writeln!(out, "{}", render_preheat(&report.preheat));
+    let _ = writeln!(out, "{}", render_wave_memory(&report.wave_memory));
     let _ = writeln!(
         out,
         "{}",
@@ -1279,6 +1733,22 @@ fn render_projection(report: &ProjectionReport) -> String {
         render_evaluation(
             "projection — after the peak drive:",
             &report.projection_after_load
+        )
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        render_evaluation(
+            "projection — worst-case 2-release (31d) month, clean fixture:",
+            &report.projection_two_release
+        )
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        render_evaluation(
+            "projection — worst-case 2-release (31d) month, after the peak drive:",
+            &report.projection_two_release_after_load
         )
     );
     let failures = report.failures();
@@ -1333,9 +1803,9 @@ pub async fn run(args: &ProjectArgs, output: Output) -> stow_types::error::Resul
 mod tests {
     use clap::Parser as _;
     use stow_types::do_budgets::{
-        CloudflareAllowances, DO_DURATION_CEILING_GB_S_MONTHLY, DO_DURATION_GB_S_MONTHLY,
-        STOW_CF_DO_REQUESTS_MONTHLY_ENV, STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV,
-        STOW_CF_WORKER_CPU_MS_MONTHLY_ENV, WORKER_CPU_BUDGETS, WORKER_CPU_MS_MONTHLY,
+        CloudflareAllowances, DO_DURATION_CEILING_GB_S_MONTHLY, STOW_CF_DO_REQUESTS_MONTHLY_ENV,
+        STOW_CF_DO_ROWS_WRITTEN_MONTHLY_ENV, STOW_CF_WORKER_CPU_MS_MONTHLY_ENV, WORKER_CPU_BUDGETS,
+        WORKER_CPU_MS_MONTHLY,
     };
 
     use super::{ProjectArgs, evaluate_with};
@@ -1394,6 +1864,9 @@ mod tests {
             resubmit_trigger_cpu: super::super::preheat::CpuCost::default(),
             measured_nodes: 10,
             production_nodes: 10,
+            wave_resident_bytes: 0,
+            single_wave_drain_secs: 0.0,
+            single_wave_alarm_requests: 0.0,
             releases_per_month: 1.0,
             resubmits_per_month: 1.0,
             daily_churn_rate: 0.0,
@@ -1424,11 +1897,13 @@ mod tests {
     }
 
     #[test]
-    fn only_durable_object_requests_and_duration_leave_the_eighty_percent_budget() {
+    fn only_durable_object_requests_leaves_the_eighty_percent_budget() {
         // Each row's bound as a percentage: its usage against an
-        // allowance of 100.
+        // allowance of 100. Durable Object duration now binds at 80%
+        // (`ALLOWANCE_FRACTION`), matching `watchdog.rs` and `AGENTS.md`.
         for (product, dimension, limit) in [
             ("durable_objects", "requests", 90.0),
+            ("durable_objects", "duration_gb_s", 80.0),
             ("workers", "requests", 80.0),
             ("workers", "cpu_ms", 80.0),
             ("durable_objects", "rows_read", 80.0),
@@ -1450,39 +1925,69 @@ mod tests {
         }
     }
 
-    /// Durable Object duration is the month's billing ceiling, judged
-    /// against the whole allowance, and the report names the watchdog
-    /// that holds the 80% line.
+    /// Durable Object duration models preheat wave drain + non-preheat Poisson
+    /// traffic residency, bounded at 80% (`320,000 GB-s`) of the 400k GB-s
+    /// allowance (never bypassed at 100%).
     #[test]
-    fn duration_row_is_the_ceiling_against_the_full_allowance() {
+    fn duration_models_preheat_drain_and_traffic_residency_against_eighty_percent_bound() {
         let small = fixture_report(100_000, |_| 0.5);
         let after = fixture_report(100_000, |_| 0.5);
-        let report =
-            project_with(&small, &after, &no_preheat(), &fixture_cpu(|_| 0.5)).expect("project");
-        for evaluation in [&report.projection, &report.projection_after_load] {
+        let cpu = fixture_cpu(|_| 0.5);
+        let report = project_with(&small, &after, &no_preheat(), &cpu).expect("project");
+        for evaluation in [
+            &report.projection,
+            &report.projection_after_load,
+            &report.projection_two_release,
+            &report.projection_two_release_after_load,
+        ] {
             let line = usage(evaluation, "durable_objects", "duration_gb_s");
-            // 1 object × 0.128 GB billed × 2,678,400 s in a 31-day month.
-            assert!((line.total() - 342_835.2).abs() < 1e-6);
-            assert!((line.total() - DO_DURATION_CEILING_GB_S_MONTHLY).abs() < f64::EPSILON);
-            assert!((line.bound() - DO_DURATION_GB_S_MONTHLY).abs() < f64::EPSILON);
-            assert!(line.total() < line.bound());
+            assert!(line.total() > 0.0, "modeled duration must be nonzero");
+            assert!(line.total() <= DO_DURATION_CEILING_GB_S_MONTHLY);
+            assert!(
+                (line.bound() - 320_000.0).abs() < 1e-6,
+                "duration bound must be 80% of 400k = 320,000 GB-s, got {}",
+                line.bound()
+            );
+            assert!(
+                line.total() < line.bound(),
+                "healthy traffic duration {:.1} GB-s must sit under 80% ({:.1} GB-s)",
+                line.total(),
+                line.bound()
+            );
             assert!(evaluation.breaches.is_empty(), "{:?}", evaluation.breaches);
         }
         let rendered = super::render_projection(&report);
         assert!(rendered.contains("monthly projection: PASS"), "{rendered}");
         assert!(
-            rendered.contains("held at run time by the watchdog signal `cf.do.duration_gb_s`"),
+            rendered.contains("gated at 80% (320000 GB-s)"),
             "{rendered}"
         );
-        assert!(
-            rendered.contains("(1 object × 0.128 GB × 2678400 s)"),
-            "{rendered}"
-        );
-        // 80% of the 400,000 GB-s allowance: the watchdog's threshold.
-        assert!(
-            rendered.contains("the 80% line (320000 GB-s)"),
-            "{rendered}"
-        );
+
+        // Excessive residency (e.g. a regression keeping the DO awake almost
+        // continuously across the month) breaches 320,000 GB-s and fails.
+        let mut heavy_traffic = model();
+        heavy_traffic.rates.health_probes_per_day = 86_400.0; // 1 probe/s -> ~100% occupancy
+        let heavy_eval = evaluate(&heavy_traffic, &small, &cpu, &no_preheat()).expect("evaluate");
+        let dur_breach = heavy_eval
+            .breaches
+            .iter()
+            .find(|b| b.product == "durable_objects" && b.dimension == "duration_gb_s")
+            .expect("excessive traffic residency must breach 80% DO duration bound");
+        assert!(dur_breach.projected > 320_000.0);
+        assert!(dur_breach.projected <= DO_DURATION_CEILING_GB_S_MONTHLY);
+
+        // Excessive preheat wave drain (e.g. 29 days of continuous drain in a 30d month)
+        // also breaches 320,000 GB-s and fails.
+        let mut slow_wave = no_preheat();
+        slow_wave.single_wave_drain_secs = 29.0 * 86_400.0;
+        let drain_eval = evaluate(&model(), &small, &cpu, &slow_wave).expect("evaluate");
+        let drain_breach = drain_eval
+            .breaches
+            .iter()
+            .find(|b| b.product == "durable_objects" && b.dimension == "duration_gb_s")
+            .expect("excessive wave drain must breach 80% DO duration bound");
+        assert!(drain_breach.projected > 320_000.0);
+        assert_eq!(drain_breach.top_route, super::PREHEAT_ROUTE);
     }
 
     #[test]
@@ -1511,10 +2016,22 @@ mod tests {
         preheat: &PreheatMonthly,
         cpu: &crate::traffic_cost::cpu::WorkerCpuReport,
     ) -> Result<super::ProjectionReport, String> {
+        let avg_model = model();
+        let worst_model = avg_model.worst_case_two_release_month();
+        let preheat_two_release = preheat.for_two_release_month();
         Ok(super::ProjectionReport {
-            projection: evaluate(&model(), small, cpu, preheat)?,
-            projection_after_load: evaluate(&model(), after, cpu, preheat)?,
+            projection: evaluate(&avg_model, small, cpu, preheat)?,
+            projection_after_load: evaluate(&avg_model, after, cpu, preheat)?,
+            projection_two_release: evaluate(&worst_model, small, cpu, &preheat_two_release)?,
+            projection_two_release_after_load: evaluate(
+                &worst_model,
+                after,
+                cpu,
+                &preheat_two_release,
+            )?,
+            wave_memory: super::WaveMemoryCheck::of(preheat.wave_resident_bytes),
             preheat: *preheat,
+            preheat_two_release,
         })
     }
 
@@ -1633,8 +2150,13 @@ mod tests {
         let threshold =
             f64::from(u32::try_from(super::SNAPSHOT_EVENT_THRESHOLD).expect("threshold fits u32"));
         let snap_mult = 2.0 + snap_w / threshold;
-        let fits = rows_written_per_node(headroom * 0.4 / (10.0 * snap_mult));
-        let report = project_with(&small, &after, &preheat_of(fits, fits), &cpu).expect("project");
+        // Spread the synthetic wave over a 75 h drain and size writes so both
+        // average (1 wave + 1 resubmit) and 2-release (2 waves + 31 resubmits)
+        // plus the 300% hourly burst bound pass cleanly.
+        let fits_wave = rows_written_per_node(headroom * 0.1 / (10.0 * snap_mult));
+        let mut fits_preheat = preheat_of(fits_wave, PerNode::default());
+        fits_preheat.single_wave_drain_secs = 75.0 * 3600.0;
+        let report = project_with(&small, &after, &fits_preheat, &cpu).expect("project");
         assert!(report.projection.breaches.is_empty());
         assert!(report.projection_after_load.breaches.is_empty());
         assert!(report.failures().is_empty(), "{:?}", report.failures());
@@ -1645,13 +2167,13 @@ mod tests {
         let report =
             project_with(&small, &after, &preheat_of(overflows, overflows), &cpu).expect("project");
         let failures = report.failures();
-        assert_eq!(
+        assert!(
             failures
                 .iter()
                 .filter(|failure| failure.contains("over bound"))
-                .count(),
-            2,
-            "clean and post-load: {failures:?}"
+                .count()
+                >= 2,
+            "clean and post-load must fail: {failures:?}"
         );
         let breach = &report.projection.breaches[0];
         assert_eq!(breach.product, "durable_objects");
@@ -1896,9 +2418,12 @@ mod tests {
             (EventKind::EnqueueRedemption, 1.0, 1.0),
             (EventKind::RequestStatusRead, 1.0, 1.0),
             (EventKind::AdminOperation, 1.0, 1.0),
-            (EventKind::IndexPublish, 1.0, 1.0),
+            (EventKind::IndexPublish, 2.0, 2.0),
             (EventKind::HealthProbe, 1.0, 1.0),
             (EventKind::EnterpriseOccupancyPoll, 2.0, 2.0),
+            (EventKind::WatchdogRun, 4.0, 4.0),
+            (EventKind::DemandFeedRun, 8.0, 8.0),
+            (EventKind::PeriodicMaintenanceDispatch, 1.0, 1.0),
             (EventKind::AlarmPass, 1.0, 0.0),
             (EventKind::SchedulerWake, 0.0, 0.0),
             (EventKind::Admission, 0.0, 1.0),
@@ -1964,10 +2489,9 @@ mod tests {
         "alarm pass (lost-delivery reconcile)",
     ];
 
-    /// Operator / admin CLI / scheduled demand-feed drives covered by the
+    /// Operator / admin CLI / alternate demand-feed drives covered by the
     /// `AdminOperation` cadence or infrequent operator actions.
     const ADMIN_AND_OPERATOR_DRIVES: &[&str] = &[
-        "GET /status",
         "GET /tasks",
         "GET /tasks?status=failed",
         "GET /tasks?status=pending",
@@ -1997,17 +2521,10 @@ mod tests {
         "POST /cost-budget",
         "GET /memory-line",
         "POST /memory-line",
-        "GET /scheduler/demand-feed/status",
-        "POST /scheduler/demand-feed/begin (fresh)",
         "POST /scheduler/demand-feed/begin (rotation)",
-        "POST /scheduler/demand-feed/page (append)",
         "POST /scheduler/demand-feed/page (replay)",
-        "POST /scheduler/demand-feed/complete (nonempty)",
         "POST /scheduler/demand-feed/complete (empty)",
-        "POST /scheduler/demand-feed/deliver (page apply)",
-        "POST /scheduler/demand-feed/deliver (terminal)",
         "POST /scheduler/demand-feed/deliver (replay)",
-        "POST /scheduler/demand-feed/cleanup (full chunk)",
         "POST /scheduler/demand-feed/cleanup (none obsolete)",
     ];
 
@@ -2323,5 +2840,224 @@ mod tests {
             "lowered Worker CPU allowance must breach cpu_ms_at_budget"
         );
         assert!((failed.worker_cpu_ms_allowance - 100.0).abs() < f64::EPSILON);
+    }
+
+    /// A realistic 544k-node production wave (~4.15 edges/node, ~21.4% leaves,
+    /// ~1/3 macOS) passes all gates: average month, 2-release 31-day worst-case
+    /// month, DO duration (< 80%), watchdog hourly pace (200% steady / 300%
+    /// burst), and wave memory (<= 85 MB).
+    #[test]
+    fn realistic_544k_production_wave_passes_all_gates() {
+        use std::collections::BTreeMap;
+
+        use crate::preheat_cost::report::{EventKind as PreheatEvent, KindCost, ProductionWave};
+
+        let small = fixture_report(100_000, |_| 0.5);
+        let after = fixture_report(100_000, |_| 0.5);
+        let cpu = fixture_cpu(|_| 0.5);
+
+        // Reduced measured wave of 3,500 nodes: ~4 submit batches, ~20 slice
+        // reports, ~400 alarm ticks, ~4 rows_written/node, ~20 rows_read/node.
+        let mut measured = crate::traffic_cost::preheat::test_report(3_500);
+        measured.report.wave.kinds = vec![
+            KindCost {
+                kind: PreheatEvent::Submit,
+                events: 4,
+                rows_read: 14_000,
+                rows_written: 7_000,
+            },
+            KindCost {
+                kind: PreheatEvent::Dispatch,
+                events: 400,
+                rows_read: 50_000,
+                rows_written: 7_000,
+            },
+            KindCost {
+                kind: PreheatEvent::SliceReport,
+                events: 20,
+                rows_read: 6_000,
+                rows_written: 200,
+            },
+        ];
+        measured.report.wave.rows_read = 70_000;
+        measured.report.wave.rows_written = 14_200;
+        measured.report.resubmit.kinds = vec![KindCost {
+            kind: PreheatEvent::Submit,
+            events: 4,
+            rows_read: 7_000,
+            rows_written: 0,
+        }];
+        measured.report.resubmit.rows_read = 7_000;
+        measured.report.resubmit.rows_written = 0;
+        measured.report.resubmit.tasks = 0;
+
+        let production = ProductionWave {
+            nodes: 544_000,
+            edges: 2_257_600,
+            distinct_strings: 30_000,
+            intern_text_bytes: 600_000,
+            ready_nodes: 116_416,
+            nodes_per_target: BTreeMap::from([
+                ("x86_64-unknown-linux-gnu".to_owned(), 181_334),
+                ("aarch64-unknown-linux-gnu".to_owned(), 60_444),
+                ("x86_64-pc-windows-msvc".to_owned(), 120_889),
+                ("aarch64-apple-darwin".to_owned(), 181_333),
+            ]),
+            lanes: Vec::new(),
+        };
+
+        let report =
+            project(&model(), &small, &after, &cpu, &measured, &production).expect("project");
+        let rendered = super::render_projection(&report);
+        assert!(report.failures().is_empty(), "{rendered}");
+        assert!(rendered.contains("monthly projection: PASS"), "{rendered}");
+        assert!(
+            report.wave_memory.wave_resident_bytes <= super::DEFAULT_NORMAL_MEMORY_LINE,
+            "544k wave resident bytes {} should sit under 75 MB",
+            report.wave_memory.wave_resident_bytes
+        );
+        // Both average and 2-release duration sit below the 80% (320k GB-s) bound.
+        let avg_dur = usage(&report.projection, "durable_objects", "duration_gb_s");
+        let worst_dur = usage(
+            &report.projection_two_release,
+            "durable_objects",
+            "duration_gb_s",
+        );
+        assert!(avg_dur.total() < 320_000.0);
+        assert!(worst_dur.total() < 320_000.0);
+        assert!(worst_dur.total() > avg_dur.total());
+    }
+
+    /// A wave that passes an average 1.15-release (30-day) month but breaches
+    /// a 2-release (31-day) month fails `project_with`.
+    #[test]
+    fn two_release_worst_case_month_fails_when_average_month_passes() {
+        use std::collections::BTreeMap;
+
+        use crate::preheat_cost::report::{EventKind as PreheatEvent, KindCost, ProductionWave};
+
+        let small = fixture_report(100_000, |_| 0.5);
+        let after = fixture_report(100_000, |_| 0.5);
+        let cpu = fixture_cpu(|_| 0.5);
+
+        // Choose wave rows_written so ~1.27 wave-equivalents fits under 80% of
+        // 50M rows_written (40M), while ~2.124 wave-equivalents breaches 40M.
+        let mut measured = crate::traffic_cost::preheat::test_report(100);
+        measured.report.wave.kinds = vec![KindCost {
+            kind: PreheatEvent::Submit,
+            events: 1,
+            rows_read: 100,
+            rows_written: 1_200,
+        }];
+        measured.report.wave.rows_read = 100;
+        measured.report.wave.rows_written = 1_200; // 12 rows/node -> ~24.3 rows/node w/ snap
+        measured.report.resubmit.kinds = vec![KindCost {
+            kind: PreheatEvent::Submit,
+            events: 1,
+            rows_read: 100,
+            rows_written: 0,
+        }];
+        measured.report.resubmit.rows_read = 100;
+        measured.report.resubmit.rows_written = 0;
+
+        let production = ProductionWave {
+            nodes: 1_000_000,
+            edges: 0,
+            distinct_strings: 0,
+            intern_text_bytes: 0,
+            ready_nodes: 0,
+            nodes_per_target: BTreeMap::from([("aarch64-apple-darwin".to_owned(), 333_000)]),
+            lanes: Vec::new(),
+        };
+        // Keep wave_resident_bytes under 85 MB so only the 2-release quota fails.
+        let mut prod = production;
+        prod.nodes = 500_000;
+        prod.nodes_per_target
+            .insert("aarch64-apple-darwin".to_owned(), 200_000);
+        measured.report.wave.rows_written = 2_400; // 24 rows/node × 500k = 12M base -> ~24.3M w/ snap
+
+        let report = project(&model(), &small, &after, &cpu, &measured, &prod).expect("project");
+        assert!(
+            report.projection.breaches.is_empty(),
+            "average 1.15-release month should pass: {:?}",
+            report.projection.breaches
+        );
+        assert!(
+            report
+                .projection_two_release
+                .breaches
+                .iter()
+                .any(|b| b.product == "durable_objects" && b.dimension == "rows_written"),
+            "2-release month must breach DO rows_written"
+        );
+        assert!(
+            report
+                .failures()
+                .iter()
+                .any(|f| f.contains("2-release clean projection")),
+            "failures must report 2-release breach: {:?}",
+            report.failures()
+        );
+    }
+
+    /// Watchdog `cf.*.hourly` gate catches both >200% steady-peak traffic and
+    /// >300% preheat wave-drain burst.
+    #[test]
+    fn watchdog_hourly_pace_catches_steady_peak_and_wave_burst_breaches() {
+        let small = fixture_report(100_000, |_| 0.5);
+        let after = fixture_report(100_000, |_| 0.5);
+        let cpu = fixture_cpu(|_| 0.5);
+
+        // Steady peak: triple `enqueue_redemption` so peak-hour DO requests
+        // exceed 200% of `1M / 744h = 2,688.2/h`.
+        let mut spiky = model();
+        spiky.rates.enqueue_redemption = 0.5; // 5,000/day -> 2,083/h enqueue + 2,083/h alarm > 2,688/h
+        let spiky_eval = evaluate(&spiky, &small, &cpu, &no_preheat()).expect("evaluate");
+        let do_req_hourly = spiky_eval
+            .hourly_pace
+            .iter()
+            .find(|line| line.signal == "cf.do.requests.hourly")
+            .expect("cf.do.requests.hourly");
+        assert!(
+            do_req_hourly.steady_over(),
+            "expected steady peak breach: {do_req_hourly:?}"
+        );
+
+        // Wave burst: heavy per-node rows_written over a 10h wave pushes
+        // `cf.do.rows_written.hourly` past 300% (`201,613/h`).
+        let mut bursty = no_preheat();
+        bursty.production_nodes = 100_000;
+        bursty.single_wave_drain_secs = 10.0 * 3600.0;
+        bursty.wave.rows_written = 20.0; // 2M base (~4M w/ snap) / 10h = 400k/h > 201k/h
+        let report = project_with(&small, &after, &bursty, &cpu).expect("project");
+        assert!(
+            report
+                .failures()
+                .iter()
+                .any(|f| f.contains("cf.do.rows_written.hourly") && f.contains("wave burst")),
+            "failures must report wave burst breach: {:?}",
+            report.failures()
+        );
+    }
+
+    /// Production wave resident memory exceeding 85 MB (`DEFAULT_SMALL_MEMORY_LINE`)
+    /// fails the release gate projection.
+    #[test]
+    fn wave_memory_gate_fails_past_small_memory_line() {
+        let small = fixture_report(100_000, |_| 0.5);
+        let after = fixture_report(100_000, |_| 0.5);
+        let cpu = fixture_cpu(|_| 0.5);
+
+        let mut oversized = no_preheat();
+        oversized.wave_resident_bytes = super::DEFAULT_SMALL_MEMORY_LINE + 1;
+        let report = project_with(&small, &after, &oversized, &cpu).expect("project");
+        assert!(
+            report
+                .failures()
+                .iter()
+                .any(|f| f.contains("DEFAULT_SMALL_MEMORY_LINE")),
+            "oversized wave must fail gate: {:?}",
+            report.failures()
+        );
     }
 }

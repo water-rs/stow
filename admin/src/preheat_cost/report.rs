@@ -165,13 +165,22 @@ pub struct ResubmitPass {
     pub inserted: BTreeMap<String, String>,
 }
 
-/// One task a production lane planned, reduced to what the count needs.
+/// One task a production lane planned, reduced to what the count and
+/// scheduler memory projection need.
 #[derive(Debug, Clone)]
 pub struct ProductionTask {
     /// The scheduler's task identity (`task_id` of the enqueue request).
     pub task_id: String,
     /// The target the task mints on.
     pub target: String,
+    /// Direct dependency edge count (`SubmissionNode::deps.len()`).
+    pub edges: u64,
+    /// Crate name interned by the scheduler graph.
+    pub crate_name: String,
+    /// Crate version string interned by the scheduler graph.
+    pub version: String,
+    /// Canonical features JSON string interned by the scheduler graph.
+    pub features_json: String,
 }
 
 /// One production preheat lane's plan-only output.
@@ -194,7 +203,7 @@ pub struct ProductionLaneCount {
     pub new_nodes: u64,
 }
 
-/// The production wave's size.
+/// The production wave's size and scheduler memory shape.
 ///
 /// The distinct task identities the production preheat lanes would
 /// submit — the scheduler deduplicates on `task_id`, so a node two lanes
@@ -203,6 +212,15 @@ pub struct ProductionLaneCount {
 pub struct ProductionWave {
     /// Distinct nodes across every lane.
     pub nodes: u64,
+    /// Direct dependency edges summed across deduplicated nodes.
+    pub edges: u64,
+    /// Distinct interned strings (`crate_name`, `version`, `features_json`)
+    /// across deduplicated nodes.
+    pub distinct_strings: u64,
+    /// Total UTF-8 bytes of `distinct_strings`.
+    pub intern_text_bytes: u64,
+    /// Deduplicated nodes with zero dependencies (immediately ready on submit).
+    pub ready_nodes: u64,
     /// Nodes per target triple.
     pub nodes_per_target: BTreeMap<String, u64>,
     /// Each lane's planned and first-seen counts, in lane order.
@@ -210,6 +228,27 @@ pub struct ProductionWave {
 }
 
 impl ProductionWave {
+    /// The [`stow_types::do_budgets::ResidentCounts`] representing this full
+    /// wave if admitted unbacklogged into an empty scheduler graph.
+    #[must_use]
+    pub const fn resident_counts(&self) -> stow_types::do_budgets::ResidentCounts {
+        stow_types::do_budgets::ResidentCounts {
+            nodes: self.nodes,
+            states: self.nodes,
+            edges: self.edges,
+            strings: self.distinct_strings,
+            text: self.intern_text_bytes,
+            ready: self.ready_nodes,
+            staged_masks: 0,
+        }
+    }
+
+    /// Exact wasm32 resident-graph bytes for this wave if admitted whole.
+    #[must_use]
+    pub const fn resident_bytes(&self) -> u64 {
+        self.resident_counts().resident_bytes_wasm32()
+    }
+
     /// Every production lane must have planned something: a lane that
     /// resolved nothing would undercount the production wave the monthly
     /// projection scales to.
@@ -237,12 +276,17 @@ impl ProductionWave {
     }
 }
 
-/// Count the distinct nodes across the production lanes, dedup'd by
-/// task id exactly as the scheduler's queue would.
+/// Count the distinct nodes, edges, interned strings, and initially ready
+/// nodes across the production lanes, dedup'd by task id exactly as the
+/// scheduler's queue would.
 #[must_use]
 pub fn count_production(lanes: &[ProductionLane]) -> ProductionWave {
     let mut seen = BTreeSet::<&str>::new();
+    let mut seen_strings = BTreeSet::<&str>::new();
     let mut nodes_per_target = BTreeMap::<String, u64>::new();
+    let mut edges = 0_u64;
+    let mut intern_text_bytes = 0_u64;
+    let mut ready_nodes = 0_u64;
     let counts = lanes
         .iter()
         .map(|lane| {
@@ -250,6 +294,19 @@ pub fn count_production(lanes: &[ProductionLane]) -> ProductionWave {
             for task in &lane.tasks {
                 if seen.insert(task.task_id.as_str()) {
                     new_nodes += 1;
+                    edges += task.edges;
+                    if task.edges == 0 {
+                        ready_nodes += 1;
+                    }
+                    for text in [
+                        task.crate_name.as_str(),
+                        task.version.as_str(),
+                        task.features_json.as_str(),
+                    ] {
+                        if !text.is_empty() && seen_strings.insert(text) {
+                            intern_text_bytes += text.len() as u64;
+                        }
+                    }
                     *nodes_per_target.entry(task.target.clone()).or_default() += 1;
                 }
             }
@@ -262,6 +319,10 @@ pub fn count_production(lanes: &[ProductionLane]) -> ProductionWave {
         .collect();
     ProductionWave {
         nodes: seen.len() as u64,
+        edges,
+        distinct_strings: seen_strings.len() as u64,
+        intern_text_bytes,
+        ready_nodes,
         nodes_per_target,
         lanes: counts,
     }
@@ -354,12 +415,16 @@ pub struct PhaseCost {
 }
 
 impl PhaseCost {
-    /// Scheduler calls the phase was billed: every counted operation's
-    /// events, the four kinds and the rest alike. Observers are already
-    /// out of both.
+    /// Node-scaled scheduler calls (`Submit` + `SliceReport`), excluding
+    /// wall-clock `Dispatch` (alarm) ticks which scale with wave drain time
+    /// divided by `DEFAULT_BATCH_SETTLE_INTERVAL_SECS` rather than node count.
     #[must_use]
-    pub fn requests(&self) -> u64 {
-        self.kinds.iter().map(|kind| kind.events).sum::<u64>()
+    pub fn non_alarm_requests(&self) -> u64 {
+        self.kinds
+            .iter()
+            .filter(|kind| matches!(kind.kind, EventKind::Submit | EventKind::SliceReport))
+            .map(|kind| kind.events)
+            .sum::<u64>()
             + self.other_ops.iter().map(|op| op.events).sum::<u64>()
     }
 }
@@ -930,9 +995,18 @@ fn submit_growth_check(lanes: &[LaneCost]) -> Check {
         .filter(|lane| lane.phase == "wave" && lane.inserted > 0 && lane.submit.events > 0)
         .collect();
     let name = "Submit per-inserted-unit cost flat across lanes";
-    let (Some(first), Some(last)) = (measured.first(), measured.last()) else {
-        return check(name, false, "no wave lane inserted a task");
-    };
+    if measured.len() < 2 {
+        return check(
+            name,
+            false,
+            format!(
+                "Submit events with inserts landed in {} wave lane(s); flatness needs two",
+                measured.len()
+            ),
+        );
+    }
+    let first = measured[0];
+    let last = measured[measured.len() - 1];
     let units = |lane: &LaneCost| (lane.inserted + lane.inserted_edges) as f64;
     let per_unit = |lane: &LaneCost| {
         (
@@ -1566,6 +1640,10 @@ mod tests {
                 .map(|(task_id, target)| ProductionTask {
                     task_id: (*task_id).to_owned(),
                     target: (*target).to_owned(),
+                    edges: 0,
+                    crate_name: (*task_id).to_owned(),
+                    version: "1.0.0".to_owned(),
+                    features_json: "[]".to_owned(),
                 })
                 .collect(),
         }
@@ -1911,10 +1989,81 @@ mod tests {
         let wave = count_production(&[
             // `a` twice inside the lane: two targets' resolves of the
             // same shared node land on one task id.
-            production_lane("top-binaries", &[("a", "t1"), ("b", "t1"), ("a", "t1")]),
-            production_lane("projects", &[("a", "t1"), ("b", "t1"), ("c", "t2")]),
+            ProductionLane {
+                lane: "top-binaries".to_owned(),
+                tasks: vec![
+                    ProductionTask {
+                        task_id: "a".to_owned(),
+                        target: "t1".to_owned(),
+                        edges: 0,
+                        crate_name: "serde".to_owned(),
+                        version: "1.0.219".to_owned(),
+                        features_json: "[]".to_owned(),
+                    },
+                    ProductionTask {
+                        task_id: "b".to_owned(),
+                        target: "t1".to_owned(),
+                        edges: 2,
+                        crate_name: "tokio".to_owned(),
+                        version: "1.44.0".to_owned(),
+                        features_json: r#"["rt"]"#.to_owned(),
+                    },
+                    ProductionTask {
+                        task_id: "a".to_owned(),
+                        target: "t1".to_owned(),
+                        edges: 99,
+                        crate_name: "dup".to_owned(),
+                        version: "9.9.9".to_owned(),
+                        features_json: r#"["ignored"]"#.to_owned(),
+                    },
+                ],
+            },
+            ProductionLane {
+                lane: "projects".to_owned(),
+                tasks: vec![
+                    ProductionTask {
+                        task_id: "a".to_owned(),
+                        target: "t1".to_owned(),
+                        edges: 0,
+                        crate_name: "serde".to_owned(),
+                        version: "1.0.219".to_owned(),
+                        features_json: "[]".to_owned(),
+                    },
+                    ProductionTask {
+                        task_id: "b".to_owned(),
+                        target: "t1".to_owned(),
+                        edges: 2,
+                        crate_name: "tokio".to_owned(),
+                        version: "1.44.0".to_owned(),
+                        features_json: r#"["rt"]"#.to_owned(),
+                    },
+                    ProductionTask {
+                        task_id: "c".to_owned(),
+                        target: "t2".to_owned(),
+                        edges: 1,
+                        crate_name: "serde".to_owned(),
+                        version: "1.0.219".to_owned(),
+                        features_json: r#"["std"]"#.to_owned(),
+                    },
+                ],
+            },
         ]);
         assert_eq!(wave.nodes, 3);
+        assert_eq!(wave.edges, 3);
+        assert_eq!(wave.ready_nodes, 1);
+        // Distinct strings: "serde", "1.0.219", "[]", "tokio", "1.44.0", "[\"rt\"]", "[\"std\"]".
+        assert_eq!(wave.distinct_strings, 7);
+        assert_eq!(
+            wave.intern_text_bytes,
+            ("serde".len()
+                + "1.0.219".len()
+                + "[]".len()
+                + "tokio".len()
+                + "1.44.0".len()
+                + r#"["rt"]"#.len()
+                + r#"["std"]"#.len()) as u64
+        );
+        assert!(wave.resident_bytes() > 0);
         assert_eq!(wave.nodes_per_target["t1"], 2);
         assert_eq!(wave.nodes_per_target["t2"], 1);
         let counts: Vec<(&str, u64, u64)> = wave
@@ -1923,6 +2072,24 @@ mod tests {
             .map(|lane| (lane.lane.as_str(), lane.planned, lane.new_nodes))
             .collect();
         assert_eq!(counts, [("top-binaries", 3, 2), ("projects", 3, 1)]);
+    }
+
+    #[test]
+    fn submit_growth_check_requires_at_least_two_inserting_wave_lanes() {
+        let mut observed = chain(0);
+        // Drop the second wave lane — e.g. `STOW_PREHEAT_COST_PROJECTS=0`.
+        observed.wave.lanes.truncate(1);
+        let report = analyse(&observed).expect("analyse");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "Submit per-inserted-unit cost flat across lanes")
+            .expect("submit growth check");
+        assert!(
+            !check.passed,
+            "single lane must not pass flatness: {check:?}"
+        );
+        assert!(check.detail.contains("1 wave lane(s)"), "{}", check.detail);
     }
 
     #[test]
@@ -1939,10 +2106,15 @@ mod tests {
     }
 
     #[test]
-    fn a_phase_bills_every_counted_operation_as_a_request() {
+    fn a_phase_separates_non_alarm_requests_from_dispatch_ticks() {
         let report = analyse(&chain(0)).expect("analyse");
-        // Three kinds at 30 events each over the three layers.
-        assert_eq!(report.wave.requests(), 3 * 30);
+        // Three kinds at 30 events each over the three layers: Submit + SliceReport = 60,
+        // Dispatch = 30 (excluded from node-linear non_alarm_requests).
+        assert_eq!(report.wave.non_alarm_requests(), 2 * 30);
+        assert_eq!(
+            report.wave.kinds.iter().map(|k| k.events).sum::<u64>(),
+            3 * 30
+        );
     }
 
     #[test]

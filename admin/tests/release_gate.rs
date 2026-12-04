@@ -484,6 +484,83 @@ fn release_gate_parallelizes_cost_legs_without_dropping_coverage() {
 }
 
 #[test]
+fn preheat_cost_settle_projects_and_affected_rules_stay_aligned() {
+    let wf = load_yaml(".github/workflows/release-gate.yml");
+    let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/preheat-cost.sh");
+    let script = std::fs::read_to_string(&script_path).expect("read scripts/preheat-cost.sh");
+
+    // `scripts/preheat-cost.sh` must inherit production's
+    // `STOW_BATCH_SETTLE_INTERVAL_SECS` from `edge/Skyzen.toml` and pass it to
+    // `wrangler dev` rather than silently inheriting the 1 s mock default (stow#1832).
+    assert!(
+        script.contains(
+            r#"SETTLE_SECS="$(manifest_var Skyzen.toml STOW_BATCH_SETTLE_INTERVAL_SECS)""#
+        ),
+        "scripts/preheat-cost.sh must read STOW_BATCH_SETTLE_INTERVAL_SECS from edge/Skyzen.toml"
+    );
+    assert!(
+        script.contains(r#"--var "STOW_BATCH_SETTLE_INTERVAL_SECS:$SETTLE_SECS""#),
+        "scripts/preheat-cost.sh must pass STOW_BATCH_SETTLE_INTERVAL_SECS to wrangler dev"
+    );
+
+    // `preheat-cost` in `release-gate.yml` must resolve at least 1 project so
+    // `submit_growth_check` compares two distinct inserting wave lanes instead
+    // of comparing `top-binaries` against itself (stow#1832).
+    let preheat_step = steps_of(&wf, "jobs.preheat-cost.steps")
+        .iter()
+        .find(|step| {
+            field(step, "run")
+                .map(scalar)
+                .is_some_and(|run| run.contains("scripts/preheat-cost.sh"))
+        })
+        .expect("preheat-cost script step");
+    let projects_limit: u32 = at(preheat_step, "env.STOW_PREHEAT_COST_PROJECTS")
+        .map(scalar)
+        .expect("STOW_PREHEAT_COST_PROJECTS env")
+        .parse()
+        .expect("numeric STOW_PREHEAT_COST_PROJECTS");
+    assert!(
+        projects_limit >= 1,
+        "STOW_PREHEAT_COST_PROJECTS must be >= 1 so submit_growth_check compares two wave lanes, got {projects_limit}"
+    );
+
+    // Edits to any gate script must run `stow-admin` tests via affected-rules.toml.
+    let rules_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/affected-rules.toml");
+    let rules_text =
+        std::fs::read_to_string(&rules_path).expect("read .github/affected-rules.toml");
+    let rules: toml::Value = toml::from_str(&rules_text).expect("parse affected-rules.toml");
+    let admin_globs: BTreeSet<String> = rules
+        .get("path-rule")
+        .and_then(toml::Value::as_array)
+        .expect("path-rule array")
+        .iter()
+        .filter(|rule| {
+            rule.get("mark-changed")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|crates| crates.iter().any(|c| c.as_str() == Some("stow-admin")))
+        })
+        .flat_map(|rule| {
+            rule.get("globs")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    for script_glob in [
+        "scripts/preheat-cost.sh",
+        "scripts/traffic-cost.sh",
+        "scripts/production-wave.sh",
+    ] {
+        assert!(
+            admin_globs.contains(script_glob),
+            ".github/affected-rules.toml must map {script_glob} to stow-admin"
+        );
+    }
+}
+
+#[test]
 fn release_gate_projects_monthly_cloudflare_quotas() {
     let wf = load_yaml(".github/workflows/release-gate.yml");
 
