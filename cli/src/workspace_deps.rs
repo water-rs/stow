@@ -393,7 +393,7 @@ async fn unit_graph_command(
     if !arg_spelled(&translated, "--offline") {
         unit_graph.arg("--offline");
     }
-    if !arg_spelled(&translated, "--manifest-path") {
+    if !arg_spelled(&translated, "--manifest-path") && !short_arg_spelled(&translated, b"-m") {
         unit_graph.arg("--manifest-path").arg(manifest_path);
     }
     unit_graph.args(&translated);
@@ -676,75 +676,143 @@ fn unit_graph_subcommand(action: &str) -> stow_types::error::Result<&'static str
     })
 }
 
+/// Cargo options that consume the following argument as their value when
+/// spelled without an attached `=` or short-flag operand.
+///
+/// Shared by [`unit_graph_args`] and
+/// [`crate::lockfile_graph_cache::normalized_args`] so every option walker
+/// agrees on which tokens are option operands rather than positional filters
+/// or tool-specific flags (stow#1846).
+pub const CARGO_VALUED_OPTIONS: &[&[u8]] = &[
+    b"-p",
+    b"--package",
+    b"--exclude",
+    b"--bin",
+    b"--example",
+    b"--test",
+    b"--bench",
+    b"-F",
+    b"--features",
+    b"--target",
+    b"--profile",
+    b"-m",
+    b"--manifest-path",
+    b"--lockfile-path",
+    b"--config",
+    b"-C",
+    b"-Z",
+    b"--jobs",
+    b"-j",
+    b"--message-format",
+    b"--color",
+    b"--registry",
+    b"--index",
+    b"--artifact-dir",
+    b"--out-dir",
+    b"--target-dir",
+    b"--output-format",
+];
+
+/// Two-byte short Cargo flags whose value may be attached directly without a
+/// space or `=` (e.g. `-pfoo`, `-Fci`, `-j4`, `-Zfoo`, `-Cdir`, `-mCargo.toml`).
+const CARGO_SHORT_VALUED_PREFIXES: &[&[u8]] = &[b"-p", b"-F", b"-m", b"-C", b"-Z", b"-j"];
+
 /// The arguments the `cargo <subcommand> --unit-graph` re-run takes for
 /// a wrapped action (stow#1456). `check`/`build`/`test`/`predict`
 /// forward the user's own arguments verbatim; `clippy` drops the
 /// clippy-driver tail and the options only cargo-clippy knows;
 /// `nextest` drops its own subcommand word and keeps only the
 /// cargo-selection flags `cargo nextest` forwards to the build it
-/// runs. The lockfile-graph cache key normalizes through the same
-/// function so a key names exactly what the re-run reads.
+/// runs; `bench` drops the libtest `--` tail and bare positional
+/// benchmark-name filters while keeping every Cargo flag and its
+/// operand (stow#1846). The lockfile-graph cache key normalizes
+/// through the same function so a key names exactly what the re-run
+/// reads.
 pub fn unit_graph_args(action: &str, cargo_args: &[OsString]) -> Vec<OsString> {
     match action {
         "clippy" => clippy_unit_graph_args(cargo_args),
         "nextest" => nextest_unit_graph_args(cargo_args),
-        // A `--` tail is program argv (`run`) or libtest filters
-        // (`bench`), never cargo's; a positional is `bench`'s optional
-        // filter. Neither shapes the graph, so both stay out of the
-        // re-run — `run`/`doc` spell no positionals at all.
-        "run" | "doc" | "bench" => cargo_args
+        "bench" => bench_unit_graph_args(cargo_args),
+        // A `--` tail is program argv (`run`), never cargo's; neither
+        // `run` nor `doc` takes positional filters.
+        "run" | "doc" => cargo_args
             .iter()
             .take_while(|arg| arg.as_encoded_bytes() != b"--")
-            .filter(|arg| action != "bench" || arg.as_encoded_bytes().starts_with(b"-"))
             .cloned()
             .collect(),
         _ => cargo_args.to_vec(),
     }
 }
 
+/// `cargo bench` takes an optional positional benchmark-name filter and a
+/// `--` tail of libtest arguments; neither shapes the unit graph. Drop only
+/// true bare positional tokens before `--` while preserving every Cargo
+/// flag and the separate value token following any value-taking option
+/// (stow#1846).
+fn bench_unit_graph_args(cargo_args: &[OsString]) -> Vec<OsString> {
+    let mut kept = Vec::with_capacity(cargo_args.len());
+    let mut args = cargo_args
+        .iter()
+        .take_while(|arg| arg.as_encoded_bytes() != b"--");
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_encoded_bytes();
+        if !bytes.starts_with(b"-") {
+            continue;
+        }
+        kept.push(arg.clone());
+        if CARGO_VALUED_OPTIONS.contains(&bytes)
+            && let Some(value) = args.next()
+        {
+            kept.push(value.clone());
+        }
+    }
+    kept
+}
+
 /// Options `cargo clippy` parses itself rather than forwarding to
 /// `cargo check`; `cargo check` would reject them. Everything after
 /// `--` is clippy-driver input and stops the copy.
-const CLIPPY_ONLY_FLAGS: &[&str] = &[
-    "--no-deps",
-    "--fix",
-    "--allow-dirty",
-    "--allow-no-vcs",
-    "--allow-staged",
-    "--broken-code",
-    "--ignore-interpolated",
+const CLIPPY_ONLY_FLAGS: &[&[u8]] = &[
+    b"--no-deps",
+    b"--fix",
+    b"--allow-dirty",
+    b"--allow-no-vcs",
+    b"--allow-staged",
+    b"--broken-code",
+    b"--ignore-interpolated",
 ];
 
 /// Clippy's own options that take a value, in either spelling.
-const CLIPPY_ONLY_VALUED: &[&str] = &["--explain", "--edition"];
+const CLIPPY_ONLY_VALUED: &[&[u8]] = &[b"--explain", b"--edition"];
 
 fn clippy_unit_graph_args(cargo_args: &[OsString]) -> Vec<OsString> {
     let mut kept = Vec::with_capacity(cargo_args.len());
-    let mut args = cargo_args.iter();
+    let mut args = cargo_args
+        .iter()
+        .take_while(|arg| arg.as_encoded_bytes() != b"--");
     'args: while let Some(arg) = args.next() {
-        if arg == "--" {
-            break;
-        }
-        let Some(text) = arg.to_str() else {
-            kept.push(arg.clone());
-            continue;
-        };
-        if CLIPPY_ONLY_FLAGS.contains(&text) {
+        let bytes = arg.as_encoded_bytes();
+        if CLIPPY_ONLY_FLAGS.contains(&bytes) {
             continue;
         }
         for flag in CLIPPY_ONLY_VALUED {
-            if text == *flag {
+            if bytes == *flag {
                 args.next();
                 continue 'args;
             }
-            if text
+            if bytes
                 .strip_prefix(*flag)
-                .is_some_and(|rest| rest.starts_with('='))
+                .is_some_and(|rest| rest.starts_with(b"="))
             {
                 continue 'args;
             }
         }
         kept.push(arg.clone());
+        if CARGO_VALUED_OPTIONS.contains(&bytes)
+            && let Some(value) = args.next()
+        {
+            kept.push(value.clone());
+        }
     }
     kept
 }
@@ -754,65 +822,50 @@ fn clippy_unit_graph_args(cargo_args: &[OsString]) -> Vec<OsString> {
 /// positional names the nextest subcommand or a test-name filter,
 /// which the graph does not read, and an unlisted flag is nextest's
 /// own, which `cargo test` would reject (stow#1456).
-const NEXTEST_CARGO_FLAGS: &[&str] = &[
-    "--lib",
-    "--bins",
-    "--examples",
-    "--tests",
-    "--benches",
-    "--all-targets",
-    "--workspace",
-    "--all-features",
-    "--no-default-features",
-    "--release",
-    "--ignore-rust-version",
-    "--locked",
-    "--offline",
-    "--frozen",
-];
-
-/// Selection flags that take a value, in the `--flag value` and
-/// `--flag=value` spellings; `-p` and `-F` also join `-pfoo`.
-const NEXTEST_CARGO_VALUED: &[&str] = &[
-    "-p",
-    "--package",
-    "--exclude",
-    "--bin",
-    "--example",
-    "--test",
-    "--bench",
-    "-F",
-    "--features",
-    "--profile",
-    "--target",
-    "--manifest-path",
-    "--config",
+const NEXTEST_CARGO_FLAGS: &[&[u8]] = &[
+    b"--lib",
+    b"--bins",
+    b"--examples",
+    b"--tests",
+    b"--benches",
+    b"--all-targets",
+    b"--workspace",
+    b"--all",
+    b"--all-features",
+    b"--no-default-features",
+    b"-r",
+    b"--release",
+    b"--ignore-rust-version",
+    b"--locked",
+    b"--offline",
+    b"--frozen",
 ];
 
 fn nextest_unit_graph_args(cargo_args: &[OsString]) -> Vec<OsString> {
     let mut kept = Vec::new();
-    let mut args = cargo_args.iter();
+    let mut args = cargo_args
+        .iter()
+        .take_while(|arg| arg.as_encoded_bytes() != b"--");
     while let Some(arg) = args.next() {
-        if arg == "--" {
-            break;
-        }
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if !text.starts_with('-') {
+        let bytes = arg.as_encoded_bytes();
+        if !bytes.starts_with(b"-") {
             continue;
         }
-        let name = text.split('=').next().unwrap_or(text);
-        if NEXTEST_CARGO_FLAGS.contains(&name) {
+        if NEXTEST_CARGO_FLAGS.contains(&bytes) {
             kept.push(arg.clone());
             continue;
         }
-        if NEXTEST_CARGO_VALUED.contains(&name)
-            || (name.len() > 2 && ["-p", "-F"].contains(&&name[..2]))
-        {
+        let eq = bytes.iter().position(|&b| b == b'=');
+        let name = eq.map_or(bytes, |pos| &bytes[..pos]);
+        let is_exact_valued = CARGO_VALUED_OPTIONS.contains(&name);
+        let is_attached_short = bytes.len() > 2
+            && CARGO_SHORT_VALUED_PREFIXES
+                .iter()
+                .any(|prefix| bytes.starts_with(prefix));
+        if is_exact_valued || is_attached_short {
             kept.push(arg.clone());
-            if NEXTEST_CARGO_VALUED.contains(&name)
-                && !text.contains('=')
+            if is_exact_valued
+                && eq.is_none()
                 && let Some(value) = args.next()
             {
                 kept.push(value.clone());
@@ -1054,14 +1107,45 @@ fn is_build_dep_edge(dependency: &UnitDependency<'_>) -> bool {
         .any(|entry| entry.kind == Some("build"))
 }
 
-/// `flag` or `flag=…` appears in `args`.
+/// `flag` or `flag=…` appears as a cargo option (before `--` and outside
+/// another option's operand) in `args`.
 fn arg_spelled(args: &[OsString], flag: &str) -> bool {
-    args.iter().any(|arg| {
-        arg.as_os_str() == flag
-            || arg
-                .to_str()
-                .is_some_and(|a| a.starts_with(&format!("{flag}=")))
-    })
+    let flag = flag.as_bytes();
+    let mut iter = args
+        .iter()
+        .take_while(|arg| arg.as_encoded_bytes() != b"--");
+    while let Some(arg) = iter.next() {
+        let bytes = arg.as_encoded_bytes();
+        if bytes == flag
+            || bytes
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with(b"="))
+        {
+            return true;
+        }
+        if CARGO_VALUED_OPTIONS.contains(&bytes) {
+            iter.next();
+        }
+    }
+    false
+}
+
+/// Short valued option `flag` (e.g. `b"-m"`) appears as `-m <val>`, `-m=<val>`,
+/// or `-m<val>` before `--` and outside another option's operand.
+fn short_arg_spelled(args: &[OsString], flag: &[u8]) -> bool {
+    let mut iter = args
+        .iter()
+        .take_while(|arg| arg.as_encoded_bytes() != b"--");
+    while let Some(arg) = iter.next() {
+        let bytes = arg.as_encoded_bytes();
+        if bytes == flag || (bytes.len() > flag.len() && bytes.starts_with(flag)) {
+            return true;
+        }
+        if CARGO_VALUED_OPTIONS.contains(&bytes) {
+            iter.next();
+        }
+    }
+    false
 }
 
 /// The source `Cargo.lock` records for crates.io packages — the
@@ -4106,6 +4190,123 @@ mod unit_graph_tests {
             unit_graph_args("doc", &args(&["--no-deps", "--open"])),
             args(&["--no-deps", "--open"])
         );
+        assert_eq!(
+            unit_graph_args("doc", &args(&["--features", "foo"])),
+            args(&["--features", "foo"])
+        );
+        assert_eq!(
+            unit_graph_args(
+                "run",
+                &args(&["--features", "ci", "--bin", "app", "--", "arg1"])
+            ),
+            args(&["--features", "ci", "--bin", "app"])
+        );
+    }
+
+    /// `cargo bench` strips only bare positional benchmark-name filters and
+    /// `--` libtest args; every valued Cargo option retains its separate
+    /// operand and attached short/long forms stay intact (stow#1846).
+    #[test]
+    fn bench_args_preserve_valued_options_and_drop_positional_filters() {
+        let args = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            unit_graph_args("bench", &args(&["--features", "ci"])),
+            args(&["--features", "ci"])
+        );
+        assert_eq!(
+            unit_graph_args(
+                "bench",
+                &args(&[
+                    "-F",
+                    "ci",
+                    "--bench",
+                    "throughput",
+                    "filter_name",
+                    "--",
+                    "--nocapture",
+                ])
+            ),
+            args(&["-F", "ci", "--bench", "throughput"])
+        );
+        assert_eq!(
+            unit_graph_args("bench", &args(&["--target-dir", "t2", "filter_name"])),
+            args(&["--target-dir", "t2"])
+        );
+        assert_eq!(
+            unit_graph_args(
+                "bench",
+                &args(&[
+                    "--features=ci",
+                    "-Fci",
+                    "-pfoo",
+                    "-j4",
+                    "-Zunstable-options",
+                    "-Cdir",
+                    "filter_name",
+                ])
+            ),
+            args(&[
+                "--features=ci",
+                "-Fci",
+                "-pfoo",
+                "-j4",
+                "-Zunstable-options",
+                "-Cdir",
+            ])
+        );
+        assert_eq!(
+            unit_graph_args("bench", &args(&["--bench", "--", "--nocapture"])),
+            args(&["--bench"])
+        );
+    }
+
+    /// Live `cargo bench --unit-graph` resolves cleanly with valued selectors
+    /// (`--features`, `-F`, `--bench`) alongside a positional filter and `--`
+    /// tail — previously `bench` stripped separate option values so Cargo
+    /// rejected `--features` with a missing operand (stow#1846).
+    #[test]
+    fn bench_unit_graph_resolves_features_and_bench_selector_live() {
+        let root = fixture();
+        write(root.path(), "benches/throughput.rs", "fn main() {}\n");
+
+        let baseline = resolve(root.path(), "bench", &["filter_name"]);
+        assert!(
+            baseline
+                .entries
+                .iter()
+                .all(|entry| entry.crate_name.as_str() != "opt-dep"),
+            "opt-dep is optional and absent without --features"
+        );
+
+        let with_long_features = resolve(
+            root.path(),
+            "bench",
+            &[
+                "--features",
+                "opt-dep",
+                "--bench",
+                "throughput",
+                "filter_name",
+                "--",
+                "--nocapture",
+            ],
+        );
+        assert!(
+            with_long_features
+                .entries
+                .iter()
+                .any(|entry| entry.crate_name.as_str() == "opt-dep"),
+            "bench --features opt-dep must pass its operand to cargo --unit-graph"
+        );
+
+        let with_short_features = resolve(root.path(), "bench", &["-F", "opt-dep", "filter_name"]);
+        assert!(
+            with_short_features
+                .entries
+                .iter()
+                .any(|entry| entry.crate_name.as_str() == "opt-dep"),
+            "bench -F opt-dep must pass its operand to cargo --unit-graph"
+        );
     }
 
     /// `cargo clippy` keeps its own options and everything after `--` to
@@ -4134,6 +4335,55 @@ mod unit_graph_tests {
         assert_eq!(
             unit_graph_args("clippy", &args(&["--all-targets", "--explain=pedantic"])),
             args(&["--all-targets"])
+        );
+        // Operands of Cargo valued options are consumed unconditionally rather
+        // than tested against clippy-only flags (stow#1846).
+        assert_eq!(
+            unit_graph_args(
+                "clippy",
+                &args(&[
+                    "--bin",
+                    "--no-deps",
+                    "--features",
+                    "--fix",
+                    "-F",
+                    "--explain",
+                    "-p",
+                    "--edition",
+                    "--config",
+                    "--allow-dirty",
+                    "-Z",
+                    "unstable-options",
+                    "--test",
+                    "merkle",
+                    "--target-dir",
+                    "t2",
+                    "--no-deps",
+                ])
+            ),
+            args(&[
+                "--bin",
+                "--no-deps",
+                "--features",
+                "--fix",
+                "-F",
+                "--explain",
+                "-p",
+                "--edition",
+                "--config",
+                "--allow-dirty",
+                "-Z",
+                "unstable-options",
+                "--test",
+                "merkle",
+                "--target-dir",
+                "t2",
+            ])
+        );
+        // A clippy-only valued flag right before `--` must not swallow `--`.
+        assert_eq!(
+            unit_graph_args("clippy", &args(&["--explain", "--", "-D", "warnings"])),
+            args(&[])
         );
     }
 
@@ -4178,6 +4428,147 @@ mod unit_graph_tests {
             unit_graph_args("nextest", &args(&["run", "-pfoo"])),
             args(&["-pfoo"])
         );
+    }
+
+    /// `nextest` forwards the complete set of Cargo valued options and attached
+    /// short flags (`-pfoo`, `-Fci`, `-j4`, `-Zfoo`, `-Cother`) while dropping
+    /// subcommands (`run`/`archive`), positional filters and nextest-only flags
+    /// (stow#1846).
+    #[test]
+    fn nextest_args_preserve_complete_valued_and_attached_options() {
+        let args = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            unit_graph_args(
+                "nextest",
+                &args(&[
+                    "run",
+                    "-F",
+                    "ci",
+                    "--test",
+                    "merkle",
+                    "-Z",
+                    "unstable-options",
+                    "-j",
+                    "4",
+                    "--jobs",
+                    "8",
+                    "--color",
+                    "always",
+                    "--message-format",
+                    "json",
+                    "--target-dir",
+                    "t2",
+                    "--lockfile-path",
+                    "alt.lock",
+                    "-C",
+                    "subdir",
+                    "-Fci",
+                    "-j4",
+                    "-Zfoo",
+                    "-Cother",
+                    "--target-dir=t3",
+                    "filter_name",
+                ])
+            ),
+            args(&[
+                "-F",
+                "ci",
+                "--test",
+                "merkle",
+                "-Z",
+                "unstable-options",
+                "-j",
+                "4",
+                "--jobs",
+                "8",
+                "--color",
+                "always",
+                "--message-format",
+                "json",
+                "--target-dir",
+                "t2",
+                "--lockfile-path",
+                "alt.lock",
+                "-C",
+                "subdir",
+                "-Fci",
+                "-j4",
+                "-Zfoo",
+                "-Cother",
+                "--target-dir=t3",
+            ])
+        );
+        assert_eq!(
+            unit_graph_args(
+                "nextest",
+                &args(&[
+                    "archive",
+                    "--archive-file",
+                    "out.tar.zst",
+                    "--workspace",
+                    "-F",
+                    "ci",
+                ])
+            ),
+            args(&["--workspace", "-F", "ci"])
+        );
+    }
+
+    /// Non-UTF8 `OsString` operands survive `unit_graph_args` and `arg_spelled`
+    /// without being dropped or misclassified (stow#1846).
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_cargo_option_values_are_preserved() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let raw_path = OsString::from_vec(b"/tmp/\xff/Cargo.toml".to_vec());
+        let attached_manifest =
+            OsString::from_vec(b"--manifest-path=/tmp/\xff/Cargo.toml".to_vec());
+        let attached_short = OsString::from_vec(b"-C/tmp/\xff".to_vec());
+
+        assert_eq!(
+            unit_graph_args(
+                "bench",
+                &[
+                    OsString::from("--manifest-path"),
+                    raw_path.clone(),
+                    OsString::from("bench_filter"),
+                ]
+            ),
+            vec![OsString::from("--manifest-path"), raw_path.clone()]
+        );
+        assert_eq!(
+            unit_graph_args(
+                "clippy",
+                &[
+                    OsString::from("--manifest-path"),
+                    raw_path.clone(),
+                    OsString::from("--no-deps"),
+                ]
+            ),
+            vec![OsString::from("--manifest-path"), raw_path.clone()]
+        );
+        assert_eq!(
+            unit_graph_args(
+                "nextest",
+                &[
+                    OsString::from("run"),
+                    attached_manifest.clone(),
+                    attached_short.clone(),
+                    OsString::from("test_filter"),
+                ]
+            ),
+            vec![attached_manifest.clone(), attached_short]
+        );
+        assert!(super::arg_spelled(&[attached_manifest], "--manifest-path"));
+        assert!(!super::arg_spelled(
+            &[OsString::from("--"), OsString::from("--offline")],
+            "--offline"
+        ));
+        assert!(super::short_arg_spelled(
+            &[OsString::from("-m"), raw_path],
+            b"-m"
+        ));
     }
 
     /// Direct registry dependencies are the roots' lib deps in the same

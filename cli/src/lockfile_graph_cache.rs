@@ -33,35 +33,16 @@ use crate::workspace_deps::ExpandedDependencyGraph;
 /// fingerprint key (lock changes always miss).
 const CACHE_TTL: Duration = Duration::from_hours(24);
 
-/// Cargo flags that consume the following argument as a value, for the
-/// normalization below — a bare positional on `test`/`bench` is the
-/// libtest name filter and cannot change the unit graph (stow#551).
-const VALUE_FLAGS: &[&[u8]] = &[
-    b"--target",
-    b"--manifest-path",
-    b"--package",
-    b"-p",
-    b"--exclude",
-    b"--features",
-    b"--config",
-    b"-Z",
-    b"--jobs",
-    b"-j",
-    b"--profile",
-    b"--message-format",
-    b"--color",
-    b"--registry",
-    b"--index",
-];
-
 /// The forwarded args as cargo's unit-graph answer sees them:
 /// [`crate::workspace_deps::unit_graph_args`] first rewrites each
 /// wrapped action's argument surface into what its `cargo <subcommand>
-/// --unit-graph` re-run reads — clippy's own options and `nextest`'s
-/// subcommand word and run options leave it (stow#1456). Everything
-/// after `--` then selects libtest cases, and for `test`/`bench` a
-/// bare positional is the test-name filter — neither changes the
-/// graph, so neither may split the key.
+/// --unit-graph` re-run reads — clippy's own options, `nextest`'s
+/// subcommand word and run options, and `bench`'s bare positional
+/// filters leave it (stow#1456, stow#1846). Everything after `--` then
+/// selects libtest cases, and for `test`/`bench` any remaining bare
+/// positional is a test-name filter — neither changes the graph, so
+/// neither may split the key, while every valued Cargo option in
+/// [`crate::workspace_deps::CARGO_VALUED_OPTIONS`] retains its operand.
 pub fn normalized_args(action: &str, cargo_args: &[OsString]) -> Vec<Vec<u8>> {
     let translated = crate::workspace_deps::unit_graph_args(action, cargo_args);
     let args = translated
@@ -88,7 +69,7 @@ pub fn normalized_args(action: &str, cargo_args: &[OsString]) -> Vec<Vec<u8>> {
             continue;
         }
         normalized.push(arg.to_vec());
-        if VALUE_FLAGS.contains(&arg) && index < args.len() {
+        if crate::workspace_deps::CARGO_VALUED_OPTIONS.contains(&arg) && index < args.len() {
             normalized.push(args[index].clone());
             index += 1;
         }
@@ -99,13 +80,15 @@ pub fn normalized_args(action: &str, cargo_args: &[OsString]) -> Vec<Vec<u8>> {
 /// Fingerprint key for one wrapped cargo invocation — every input the
 /// `--unit-graph` re-run reads is hashed (stow#551).
 ///
-/// v7: the canonical manifest path and invocation directory — sibling
-/// members select different graphs (`stow build` in `a/` is not `b/`);
-/// the resolved target and whether cargo was given one; normalized
-/// args; the config documents as cargo reads them (files and `--config`
-/// values alike); and `CARGO_UNSTABLE_*` alongside the other env inputs.
-/// Member manifests leave the key — the entry's recorded local-manifest
-/// hashes verify them on load.
+/// v10: hashes the canonical manifest path and invocation directory —
+/// sibling members select different graphs (`stow build` in `a/` is not
+/// `b/`); the resolved target and whether cargo was given one;
+/// normalized args with full Cargo valued-option operand preservation
+/// (`-F`, `--test`, `--bin`, `--example`, `--bench`, etc., stow#1846);
+/// the config documents as cargo reads them (files and `--config`
+/// values alike); and `CARGO_UNSTABLE_*` alongside the other env
+/// inputs. Member manifests leave the key — the entry's recorded
+/// local-manifest hashes verify them on load.
 pub fn cache_key(
     project: &crate::cargo_cmd::ProjectFacts,
     env: &SessionEnv,
@@ -149,7 +132,7 @@ pub struct KeyInputs<'a> {
 /// the build and the drain's memo check call.
 pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     let mut hasher = Hasher::new();
-    hasher.update(b"stow-lockfile-graph-cache-v9");
+    hasher.update(b"stow-lockfile-graph-cache-v10");
     hasher.update(project.action.as_bytes());
     hasher.update(&[0]);
     for arg in normalized_args(project.action, project.cargo_args) {
@@ -511,8 +494,156 @@ mod tests {
         assert_ne!(key(&["-p", "a"]), key(&["-p", "b"]));
     }
 
+    /// Every valued Cargo selector and option keeps its operand on `test` and
+    /// `bench` while bare positional filters and `--target-dir` still drop out
+    /// (stow#1846).
+    #[test]
+    fn valued_cargo_selectors_keep_operands_in_normalized_args() {
+        let norm = |action: &str, args: &[&str]| {
+            normalized_args(action, &args.iter().map(OsString::from).collect::<Vec<_>>())
+                .iter()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // `-F` and target selectors separate distinct cache keys on `test`.
+        assert_eq!(
+            norm("test", &["-F", "stow-types/ci"]),
+            vec!["-F", "stow-types/ci"]
+        );
+        assert_ne!(
+            norm("test", &["-F", "stow-types/ci"]),
+            norm("test", &["-F", "serde/derive"])
+        );
+        assert_eq!(
+            norm("test", &["--test", "merkle"]),
+            vec!["--test", "merkle"]
+        );
+        assert_ne!(
+            norm("test", &["--test", "merkle"]),
+            norm("test", &["--test", "golden_wire"])
+        );
+        for (flag, a, b) in [
+            ("--bin", "app-a", "app-b"),
+            ("--example", "ex-a", "ex-b"),
+            ("--bench", "bench-a", "bench-b"),
+            ("-p", "pkg-a", "pkg-b"),
+            ("--features", "feat-a", "feat-b"),
+            ("--lockfile-path", "a.lock", "b.lock"),
+            ("-C", "dir-a", "dir-b"),
+            ("--artifact-dir", "out-a", "out-b"),
+            ("--out-dir", "out-a", "out-b"),
+            ("-m", "a/Cargo.toml", "b/Cargo.toml"),
+        ] {
+            assert_eq!(norm("test", &[flag, a]), vec![flag, a]);
+            assert_ne!(norm("test", &[flag, a]), norm("test", &[flag, b]));
+        }
+
+        // Bare positional test filters still strip around valued selectors.
+        assert_eq!(
+            norm("test", &["--test", "merkle", "my_case_filter"]),
+            vec!["--test", "merkle"]
+        );
+        assert_eq!(
+            norm(
+                "test",
+                &[
+                    "leading_filter",
+                    "-F",
+                    "stow-types/ci",
+                    "--test",
+                    "merkle",
+                    "trailing_filter",
+                    "--",
+                    "--nocapture",
+                ]
+            ),
+            vec!["-F", "stow-types/ci", "--test", "merkle"]
+        );
+
+        // `bench` preserves selector operands while still stripping `--target-dir`
+        // and bare positional benchmark filters.
+        assert_eq!(
+            norm(
+                "bench",
+                &["--target-dir", "t2", "--features", "ci", "filter_name"]
+            ),
+            vec!["--features", "ci"]
+        );
+        assert_eq!(
+            norm(
+                "bench",
+                &[
+                    "--target-dir=t2",
+                    "-F",
+                    "stow-types/ci",
+                    "--bench",
+                    "throughput",
+                    "filter_name",
+                    "--",
+                    "--nocapture",
+                ]
+            ),
+            vec!["-F", "stow-types/ci", "--bench", "throughput"]
+        );
+        assert_ne!(
+            norm("bench", &["-F", "stow-types/ci"]),
+            norm("bench", &["-F", "serde/derive"])
+        );
+
+        // `nextest` drops `--target-dir` in normalization even though
+        // `unit_graph_args` keeps it for Cargo.
+        assert_eq!(
+            norm(
+                "nextest",
+                &["run", "--target-dir", "t2", "-F", "ci", "filt"]
+            ),
+            vec!["-F", "ci"]
+        );
+        assert_eq!(
+            norm("nextest", &["run", "--target-dir=t2", "-F", "ci", "filt"]),
+            vec!["-F", "ci"]
+        );
+    }
+
+    /// Non-UTF8 `OsString` operands stay intact in `normalized_args` while
+    /// positional filters and `--target-dir` still strip (stow#1846).
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_operands_normalize_without_dropping_values() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let raw_path = b"/tmp/\xff/Cargo.toml".to_vec();
+        let raw_target = b"/tmp/\xfe/target".to_vec();
+
+        assert_eq!(
+            normalized_args(
+                "test",
+                &[
+                    OsString::from("--manifest-path"),
+                    OsString::from_vec(raw_path.clone()),
+                    OsString::from("my_filter"),
+                ]
+            ),
+            vec![b"--manifest-path".to_vec(), raw_path]
+        );
+        assert_eq!(
+            normalized_args(
+                "bench",
+                &[
+                    OsString::from("--target-dir"),
+                    OsString::from_vec(raw_target),
+                    OsString::from("-F"),
+                    OsString::from("ci"),
+                    OsString::from("bench_filter"),
+                ]
+            ),
+            vec![b"-F".to_vec(), b"ci".to_vec()]
+        );
+    }
+
     /// Timing harness (not a test): `cargo test -p stow-cli --profile
-    /// dist zed_cache -- --ignored --nocapture` measures the v7 key
+    /// dist zed_cache -- --ignored --nocapture` measures the key
     /// computation and the cache-hit validation (JSON decode +
     /// local-manifest hashing) over zed's ~250-member workspace
     /// (stow#551).
