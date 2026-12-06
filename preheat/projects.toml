@@ -304,9 +304,6 @@ repo = "https://github.com/clockworklabs/SpacetimeDB"
 repo = "https://github.com/actix/actix-web"
 
 [[project]]
-repo = "https://github.com/zama-ai/fhevm"
-
-[[project]]
 repo = "https://github.com/ogham/exa"
 
 [[project]]
@@ -689,4 +686,43 @@ repo = "https://github.com/storytold/lightcraft"
 
 [[project]]
 repo = "https://github.com/May-Agent/may"
+
+[[project]]
+repo = "https://github.com/LadybirdBrowser/ladybird"
+
+[[project]]
+repo = "https://github.com/storytold/craft-anything"
+
+[[project]]
+repo = "https://github.com/parcel-bundler/parcel"
+
+[[project]]
+repo = "https://github.com/vercel-labs/agent-desktop"
+
+[[project]]
+repo = "https://github.com/jub0t/Concat"
+
+[[project]]
+repo = "https://github.com/meta/flow"
+
+[[project]]
+repo = "https://github.com/ai-openshell/openshell"
+
+[[project]]
+repo = "https://github.com/anefzaoui/misterdownloadmanager"
+
+[[project]]
+repo = "https://github.com/tangency-labs/solidcraft"
+
+[[project]]
+repo = "https://github.com/mountain-loop/yaak"
+
+[[project]]
+repo = "https://github.com/meta/relay"
+
+[[project]]
+repo = "https://github.com/akitaonrails/ai-memory"
+
+[[project]]
+repo = "https://github.com/libracoder/kiri"
 
