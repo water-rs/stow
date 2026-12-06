@@ -282,8 +282,17 @@ mod imp {
 
     use super::{SocketIdentity, is_missing};
 
-    const WATCH_MASK: u32 =
-        libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+    /// Watch the runtime directory for unlinks (`IN_DELETE`), renames out
+    /// (`IN_MOVED_FROM`), replacements moved in from another directory via
+    /// `rename(2)` (`IN_MOVED_TO`, which Linux `fsnotify_move` emits on the
+    /// destination directory without `IN_DELETE` or `IN_MOVED_FROM`), and
+    /// removal or renaming of the directory itself (`IN_DELETE_SELF` /
+    /// `IN_MOVE_SELF`).
+    const WATCH_MASK: u32 = libc::IN_DELETE
+        | libc::IN_MOVED_FROM
+        | libc::IN_MOVED_TO
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
 
     #[derive(Debug)]
     pub(super) struct Watch {
@@ -477,10 +486,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn atomically_renaming_a_socket_from_another_directory_over_endpoint_triggers_the_watch()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir(&run_dir).expect("run dir");
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir(&other_dir).expect("other dir");
+        let endpoint = run_dir.join("daemon.sock");
+        let _listener = UnixListener::bind(&endpoint).expect("bind");
+        let identity = SocketIdentity::of(&endpoint)
+            .expect("inspect")
+            .expect("socket exists");
+        let watch = EndpointWatch::arm(&run_dir, endpoint.clone(), identity).expect("arm");
+
+        let replacement_path = other_dir.join("replacement.sock");
+        let _replacement = UnixListener::bind(&replacement_path).expect("bind replacement");
+        std::fs::rename(&replacement_path, &endpoint).expect("atomic rename over endpoint");
+        assert!(
+            !identity.matches(&endpoint),
+            "replacement socket has a new identity"
+        );
+        tokio::time::timeout(BOUND, watch.gone())
+            .await
+            .expect("watch resolved promptly")
+            .expect("watch succeeded");
+    }
+
+    #[tokio::test]
     async fn unrelated_run_directory_churn_does_not_trigger_the_watch() {
         let dir = tempfile::tempdir().expect("tempdir");
         let run_dir = dir.path().join("run");
         std::fs::create_dir(&run_dir).expect("run dir");
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir(&other_dir).expect("other dir");
         let endpoint = run_dir.join("daemon.sock");
         let _listener = UnixListener::bind(&endpoint).expect("bind");
         let identity = SocketIdentity::of(&endpoint)
@@ -491,6 +530,11 @@ mod tests {
         let scratch = run_dir.join("ready.sock");
         std::fs::write(&scratch, b"x").expect("write");
         std::fs::remove_file(&scratch).expect("remove");
+
+        let other_file = other_dir.join("other-ready.sock");
+        std::fs::write(&other_file, b"y").expect("write other");
+        std::fs::rename(&other_file, run_dir.join("other-ready.sock"))
+            .expect("rename into run dir");
 
         let pending = tokio::time::timeout(Duration::from_millis(150), watch.gone()).await;
         assert!(pending.is_err(), "unrelated churn must not fire the watch");
