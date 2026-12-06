@@ -1068,3 +1068,242 @@ fn distributed_cli_builds_static_musl() {
     assert!(verify_run.contains("readelf -l"), "{verify_run}");
     assert!(verify_run.contains("readelf -d"), "{verify_run}");
 }
+
+#[test]
+fn workflows_ban_magic_nix_cache_and_keep_build_crate_free_of_actions_cache() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+
+    // Walk every `.yml` / `.yaml` under `.github/workflows` and `.github/actions`:
+    // `DeterminateSystems/magic-nix-cache-action` is banned repository-wide
+    // because without FlakeHub it issues per-store-path Actions Cache requests
+    // and re-uploads duplicate `.nar.zstd-*` entries on HTTP 429 (stow#1854).
+    let mut stack = vec![
+        repo_root.join(".github/workflows"),
+        repo_root.join(".github/actions"),
+    ];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("read_dir {}: {error}", dir.display()))
+        {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("yml" | "yaml")
+            ) {
+                continue;
+            }
+            visited += 1;
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            assert!(
+                !text.contains("magic-nix-cache"),
+                "{} must not use magic-nix-cache-action",
+                path.display()
+            );
+        }
+    }
+    assert!(visited > 0, "expected workflow/action YAML files");
+
+    // `build-crate.yml` and `.github/actions/build-environment/action.yml` must
+    // declare zero `actions/cache` steps so high-concurrency crate builds never
+    // consume or contend on the repository's Actions Cache quota.
+    let build_env = load_yaml(".github/actions/build-environment/action.yml");
+    for step in steps_of(&build_env, "runs.steps") {
+        let uses = field(step, "uses").map_or_default(scalar);
+        assert!(
+            !uses.starts_with("actions/cache"),
+            "build-environment must not touch actions/cache: {uses}"
+        );
+        assert!(
+            !uses.contains("nix-installer-action"),
+            "build-environment must pull the pre-built GHCR Linux environment rather than installing Nix per task: {uses}"
+        );
+    }
+    let build_crate = load_yaml(".github/workflows/build-crate.yml");
+    for (job_name, job) in field(&build_crate, "jobs")
+        .and_then(Value::as_mapping)
+        .expect("build-crate jobs")
+    {
+        let job_name = scalar(job_name);
+        for step in at(job, "steps")
+            .and_then(Value::as_sequence)
+            .expect("job steps")
+        {
+            let uses = field(step, "uses").map_or_default(scalar);
+            assert!(
+                !uses.starts_with("actions/cache"),
+                "build-crate job {job_name} must not touch actions/cache: {uses}"
+            );
+        }
+    }
+}
+
+#[test]
+fn toolchain_publish_linux_build_env_and_affected_rules_stay_aligned() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+
+    // `toolchain-publish.yml` publishes signed `linux-build-env` bundles for
+    // both Linux architectures and gates `deploy` on both `toolchain` and
+    // `linux-build-env`.
+    let tp = load_yaml(".github/workflows/toolchain-publish.yml");
+    let deploy_needs: BTreeSet<String> = string_list(at(&tp, "jobs.deploy.needs"))
+        .into_iter()
+        .collect();
+    assert_eq!(
+        deploy_needs,
+        BTreeSet::from(["toolchain".to_owned(), "linux-build-env".to_owned()])
+    );
+    let env_matrix = at(&tp, "jobs.linux-build-env.strategy.matrix.include")
+        .and_then(Value::as_sequence)
+        .expect("linux-build-env matrix include");
+    let keys: BTreeSet<String> = env_matrix
+        .iter()
+        .map(|item| field(item, "key").map(scalar).expect("matrix key"))
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from(["linux-x64".to_owned(), "linux-arm64".to_owned()])
+    );
+    assert_eq!(
+        at(&tp, "jobs.linux-build-env.permissions.packages")
+            .map(scalar)
+            .as_deref(),
+        Some("write")
+    );
+    assert_eq!(
+        at(&tp, "jobs.linux-build-env.permissions.id-token")
+            .map(scalar)
+            .as_deref(),
+        Some("write")
+    );
+    let env_publish = steps_of(&tp, "jobs.linux-build-env.steps")
+        .iter()
+        .find(|step| {
+            field(step, "name").map(scalar).as_deref()
+                == Some("Publish the Linux builder environment")
+        })
+        .and_then(|step| field(step, "run").map(scalar))
+        .expect("Publish the Linux builder environment step");
+    assert!(
+        env_publish.contains("${GITHUB_SHA}-linux-env-${PLATFORM_KEY}"),
+        "{env_publish}"
+    );
+    assert!(env_publish.contains("cosign sign --yes"), "{env_publish}");
+
+    // `.github/affected-rules.toml` routes edits to these actions into `stow-admin`.
+    let rules_path = repo_root.join(".github/affected-rules.toml");
+    let rules: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&rules_path).expect("read affected-rules.toml"))
+            .expect("parse affected-rules.toml");
+    let admin_globs: BTreeSet<String> = rules
+        .get("path-rule")
+        .and_then(toml::Value::as_array)
+        .expect("path-rule array")
+        .iter()
+        .filter(|rule| {
+            rule.get("mark-changed")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|crates| crates.iter().any(|c| c.as_str() == Some("stow-admin")))
+        })
+        .flat_map(|rule| {
+            rule.get("globs")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    for glob in [
+        ".github/actions/build-environment/**",
+        ".github/actions/nix-linux-toolchain/**",
+        ".github/actions/stow-toolchain/**",
+    ] {
+        assert!(
+            admin_globs.contains(glob),
+            "affected-rules.toml must route {glob} to stow-admin"
+        );
+    }
+}
+
+#[test]
+fn action_smoke_gates_all_legs_and_scopes_to_action_paths() {
+    let wf = load_yaml(".github/workflows/action-smoke.yml");
+    for trigger in ["push", "pull_request", "merge_group", "workflow_dispatch"] {
+        assert!(
+            at(&wf, &format!("on.{trigger}")).is_some(),
+            "action-smoke.yml must keep trigger {trigger}"
+        );
+    }
+
+    // `gate` (`Action smoke gate`) must cover every other job in `action-smoke.yml`.
+    assert_eq!(
+        at(&wf, "jobs.gate.name").map(scalar).as_deref(),
+        Some("Action smoke gate")
+    );
+    assert_eq!(
+        at(&wf, "jobs.gate.if").map(scalar).as_deref(),
+        Some("always()")
+    );
+    let declared: BTreeSet<String> = field(&wf, "jobs")
+        .and_then(Value::as_mapping)
+        .expect("jobs mapping")
+        .keys()
+        .map(scalar)
+        .filter(|name| name != "gate")
+        .collect();
+    let needed: BTreeSet<String> = string_list(at(&wf, "jobs.gate.needs"))
+        .into_iter()
+        .collect();
+    assert_eq!(
+        needed, declared,
+        "Action smoke gate must cover every other job in action-smoke.yml"
+    );
+    let gate_verdict = steps_of(&wf, "jobs.gate.steps")
+        .iter()
+        .filter_map(|step| field(step, "run").map(scalar))
+        .find(|run| run.contains("jq -e"))
+        .expect("gate verdict step");
+    assert!(
+        gate_verdict.contains(r#"all(. == "success" or . == "skipped")"#),
+        "{gate_verdict}"
+    );
+
+    // Path filter must match only action-related paths rather than `**`.
+    let filter_run = steps_of(&wf, "jobs.changes.steps")
+        .iter()
+        .find(|step| field(step, "id").map(scalar).as_deref() == Some("filter"))
+        .and_then(|step| field(step, "run").map(scalar))
+        .expect("changes filter step");
+    for needle in [
+        "action.yml",
+        "local/*",
+        ".github/action-scripts/*",
+        ".github/actions/stow-drain/*",
+        ".github/workflows/action-smoke.yml",
+    ] {
+        assert!(
+            filter_run.contains(needle),
+            "changes filter missing {needle}: {filter_run}"
+        );
+    }
+
+    // `smoke` skips cache saving on `windows-11-arm`, which `smoke-warm` never restores.
+    for step_id in ["stow-remote", "stow-local"] {
+        let step = steps_of(&wf, "jobs.smoke.steps")
+            .iter()
+            .find(|step| field(step, "id").map(scalar).as_deref() == Some(step_id))
+            .unwrap_or_else(|| panic!("smoke step {step_id}"));
+        assert_eq!(
+            at(step, "with.save-if").map(scalar).as_deref(),
+            Some("${{ matrix.os != 'windows-11-arm' && 'true' || 'false' }}"),
+            "smoke {step_id} must skip saving unused windows-11-arm caches"
+        );
+    }
+}
