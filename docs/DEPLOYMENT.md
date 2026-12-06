@@ -426,7 +426,9 @@ candidate values and exiting non-zero on a breach — which runs
 `.github/actions/stow-toolchain` pulls
 `ghcr.io/water-rs/stow-toolchain:<sha>-<platform>` and verifies the
 cosign signature against the commit's own workflow sha, so nothing
-compiles it at deploy time.
+compiles it at deploy time (`toolchain-publish.yml` likewise publishes
+`<sha>-linux-env-{linux-x64,linux-arm64}` under the same identity for
+`build-crate.yml`'s Linux builder environment).
 
 Required GitHub Actions secrets:
 
@@ -1131,7 +1133,7 @@ tag. Operator setup (once per repository), under Settings:
   created as before, with this deployment rule.
 - **The `main` ruleset** (`main` is the default and only long-lived branch)
   requires signed commits, merge-queue merges, and the checks `CI gate` and
-  `installable release`, and forbids deletion and force-pushes. `Release gate`
+  `Action smoke gate`, and forbids deletion and force-pushes. `Release gate`
   and `toolchain gate` are not required: certification is the dispatched
   `release-gate.yml`, and the toolchain is published by the tag's
   `toolchain-publish.yml`, so a merge to `main` waits for neither.

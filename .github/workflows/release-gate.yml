@@ -196,16 +196,13 @@ jobs:
       - uses: ./.github/actions/link-with-mold
       - uses: ./.github/actions/install-skyzen-cli
       # Provision the locked native GCC 12 + mold toolchain via Nix
-      # (stow#1756) so mock-e2e exercises the same sysroot wrappers as
-      # build-crate.yml without live apt-get calls.
-      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
-      - name: Provision Linux toolchain via Nix
-        run: |
-          set -euo pipefail
-          nix build --out-link "$HOME/.nix-stow-toolchain" .#linux-x86_64-toolchain
-          tc_dir="$(readlink -f "$HOME/.nix-stow-toolchain")"
-          echo "$tc_dir/bin" >> "$GITHUB_PATH"
+      # (stow#1756, stow#1854) so mock-e2e exercises the same sysroot wrappers
+      # as build-crate.yml without live apt-get calls or per-store-path cache
+      # traffic.
+      - uses: ./.github/actions/nix-linux-toolchain
+        with:
+          attrs: linux-x86_64-toolchain
+          active-attr: linux-x86_64-toolchain
       # The mock's dispatched builds link the buster glibc-2.28 sysroot
       # the way production builds do (stow#336) — same manifest hash key
       # as the build-crate job's cache; the extracted tree is large

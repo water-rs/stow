@@ -44,50 +44,120 @@ runs:
       with:
         toolchain: ${{ fromJSON(inputs.task).rustc_version }}
         targets: ${{ fromJSON(inputs.task).target }}
+    # toolchain-publish.yml publishes stow-build and stow-cli (and on
+    # Linux stow-admin) once per release-tag commit per host platform; this
+    # job pulls that artifact — digest-pinned, cosign-verified against the
+    # release-tag identity and this commit — instead of compiling
+    # (stow#431). This step also installs `oras` and `cosign` on PATH,
+    # which the Linux builder-environment pull below reuses.
+    - uses: ./.github/actions/stow-toolchain
+      with:
+        binaries: stow-build stow-cli
+        github-token: ${{ inputs.github-token }}
     # The sandboxed phases inherit these CARGO_TARGET_*/CC_*/AR_* variables
     # through stow-build's toolchain passthrough; a variable that is not set
     # for the task's target is simply absent there too.
     #
     # The linker a unit's artifacts pass through is part of its compile
     # key, so it is a choice this job makes, not an observation of the
-    # runner image. GNU/Linux units link with mold — installed below and
-    # selected for host and target units alike by the capture wrapper,
-    # whose argv append is what lands the choice in the key — Android
-    # through the NDK clang pinned here, Apple targets through Xcode's
-    # `cc`, Windows through the MSVC toolchain lookup, and wasm32 through
-    # the rust-lld the toolchain itself ships.
-    # Locked Linux host and cross toolchains (GCC 12, binutils, mold) from
-    # flake.nix / flake.lock (stow#1756) — zero live apt-get calls.
-    - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-      if: runner.os == 'Linux' && env.STOW_NIX_INSTALLED != '1'
-    - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
-      if: runner.os == 'Linux' && env.STOW_NIX_INSTALLED != '1'
-    - name: Provision Linux toolchain via Nix
+    # runner image. GNU/Linux units link with mold — selected for host and
+    # target units alike by the capture wrapper, whose argv append is what
+    # lands the choice in the key — Android through the NDK clang pinned
+    # below, Apple targets through Xcode's `cc`, Windows through the MSVC
+    # toolchain lookup, and wasm32 through the rust-lld the toolchain itself
+    # ships.
+    #
+    # On Linux, toolchain-publish.yml publishes the locked Nix toolchain
+    # closures (GCC 12, binutils, mold from flake.nix / flake.lock) together
+    # with the sha256-pinned glibc-2.28 sysroot and system-libs deb sets to
+    # GHCR (`<sha>-linux-env-{linux-x64,linux-arm64}`), cosign-signed under
+    # the release-tag identity (stow#336, stow#850, stow#1756, stow#1854) —
+    # zero live apt-get calls and zero GitHub Actions Cache requests.
+    - name: Provision signed Linux builder environment
       if: runner.os == 'Linux'
       shell: bash
       env:
         TASK_TARGET: ${{ fromJSON(inputs.task).target }}
+        GHCR_TOKEN: ${{ inputs.github-token }}
+        TOOLCHAIN_SHA: ${{ github.sha }}
+        MSYS_NO_PATHCONV: "1"
       run: |
         set -euo pipefail
-        echo "STOW_NIX_INSTALLED=1" >> "$GITHUB_ENV"
+        case "${RUNNER_OS}/${RUNNER_ARCH}" in
+          Linux/X64) key=linux-x64 ;;
+          Linux/ARM64) key=linux-arm64 ;;
+          *)
+            echo "::error::no Linux builder environment is published for ${RUNNER_OS}/${RUNNER_ARCH}"
+            exit 1
+            ;;
+        esac
+        repo="ghcr.io/water-rs/stow-toolchain"
+        ref="${repo}:${TOOLCHAIN_SHA}-linux-env-${key}"
+        with_ghcr_retry() {
+          local extra_pattern="${1:-}"
+          shift
+          local pattern='toomanyrequests|429|502|503|504|i/o timeout|connection reset'
+          if [ -n "$extra_pattern" ]; then
+            pattern="${pattern}|${extra_pattern}"
+          fi
+          local attempt=1 delay=1 err_file
+          err_file="$(mktemp)"
+          while true; do
+            if "$@" 2>"$err_file"; then
+              cat "$err_file" >&2
+              rm -f "$err_file"
+              return 0
+            fi
+            cat "$err_file" >&2
+            if [ "$attempt" -ge 7 ] || ! grep -Eiq "$pattern" "$err_file"; then
+              rm -f "$err_file"
+              return 1
+            fi
+            sleep "$((delay + RANDOM % 2))"
+            attempt=$((attempt + 1))
+            delay=$((delay * 2))
+          done
+        }
+        echo "$GHCR_TOKEN" | oras login ghcr.io \
+          --username "$GITHUB_ACTOR" --password-stdin
+        digest="$(with_ghcr_retry '' oras manifest fetch --descriptor "$ref" | jq -r .digest)"
+        with_ghcr_retry 'no signatures found' cosign verify "${repo}@${digest}" \
+          --certificate-identity-regexp '^https://github\.com/water-rs/stow/\.github/workflows/toolchain-publish\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+          --certificate-github-workflow-sha "$TOOLCHAIN_SHA" \
+          --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+        bundle="$RUNNER_TEMP/stow-linux-build-env"
+        rm -rf "$bundle"
+        with_ghcr_retry '' oras pull "${repo}@${digest}" --output "$bundle"
+        tar -xf "$bundle/stow-linux-build-env.tar" -C "$bundle"
+
+        if [ "${STOW_NIX_INSTALLED:-0}" != "1" ]; then
+          sudo mkdir -p /nix/store
+          sudo tar --zstd -xf "$bundle/nix-toolchain/store.tar.zst" -C /
+          echo "STOW_NIX_INSTALLED=1" >> "$GITHUB_ENV"
+        fi
         case "$TASK_TARGET" in
           x86_64-unknown-linux-gnu)  attr="linux-x86_64-toolchain" ;;
           aarch64-unknown-linux-gnu) attr="linux-aarch64-toolchain" ;;
           *)                         attr="linux-host-toolchain" ;;
         esac
-        nix build --out-link "$HOME/.nix-stow-toolchain" ".#${attr}"
-        tc_dir="$(readlink -f "$HOME/.nix-stow-toolchain")"
+        root_file="$bundle/nix-toolchain/roots/${attr}"
+        [ -f "$root_file" ] || { echo "::error::missing Nix toolchain root for ${attr}"; exit 1; }
+        tc_dir="$(cat "$root_file")"
+        [ -d "$tc_dir/bin" ] || { echo "::error::missing Nix toolchain bin dir ${tc_dir}/bin"; exit 1; }
+        ln -sfn "$tc_dir" "$HOME/.nix-stow-toolchain"
         echo "$tc_dir/bin" >> "$GITHUB_PATH"
-    # The debs ci/system-libs/install.sh verifies and extracts —
-    # one cache entry per lock version, restored like the glibc
-    # sysroot's, and re-verified against the lock's sha256 on every
-    # hit (stow#850, stow#1756).
-    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: fromJSON(inputs.task).target == 'x86_64-unknown-linux-gnu' || fromJSON(inputs.task).target == 'aarch64-unknown-linux-gnu'
-      id: system-debs
-      with:
-        path: ~/stow-system-debs
-        key: system-debs-${{ fromJSON(inputs.task).target }}-${{ hashFiles('ci/system-libs/lock.txt') }}
+        export PATH="$tc_dir/bin:$PATH"
+
+        case "$TASK_TARGET" in
+          x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
+            ci/system-libs/install.sh "$TASK_TARGET" \
+              "$bundle/system-debs" "$HOME/stow-system-libs"
+            ;;
+        esac
+        ci/glibc-sysroot/install.sh "$HOME/stow-glibc-2.28" "$bundle/glibc-sysroot-debs"
+        ci/glibc-sysroot/wrappers.sh "$HOME/stow-glibc-2.28" "$HOME/stow-system-libs"
+        rm -rf "$bundle"
+
     - name: Configure the cross toolchain
       shell: bash
       env:
@@ -112,15 +182,6 @@ runs:
               echo "AR_${cc_key}=$ndk_bin/llvm-ar"
             } >> "$GITHUB_ENV"
             ;;
-          x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
-            # System libraries come from the sha256 lock (stow#850,
-            # stow#1756): extracted into ~/stow-system-libs without
-            # dpkg or live apt-get. Both x86_64 and aarch64 build
-            # natively on their own Linux runner, so neither sets
-            # cross-compiler variables.
-            ci/system-libs/install.sh "$TASK_TARGET" \
-              "$HOME/stow-system-debs" "$HOME/stow-system-libs"
-            ;;
           aarch64-apple-ios)
             echo "SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
             ;;
@@ -128,40 +189,3 @@ runs:
             echo "SDKROOT=$(xcrun --sdk iphonesimulator --show-sdk-path)" >> "$GITHUB_ENV"
             ;;
         esac
-    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: (fromJSON(inputs.task).target == 'x86_64-unknown-linux-gnu' || fromJSON(inputs.task).target == 'aarch64-unknown-linux-gnu') && steps.system-debs.outputs.cache-hit != 'true'
-      with:
-        path: ~/stow-system-debs
-        key: ${{ steps.system-debs.outputs.cache-primary-key }}
-    # The sysroot setup — install, compiler wrappers, untrusted-build
-    # env — lives in ci/glibc-sysroot/*.sh so the mock end-to-end runs
-    # build the way this job builds (stow#336).
-    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: runner.os == 'Linux'
-      id: glibc-sysroot
-      with:
-        path: ~/stow-glibc-2.28
-        key: glibc-sysroot-${{ hashFiles('ci/glibc-sysroot-debs.txt') }}
-    - name: Install the glibc-2.28 sysroot
-      if: runner.os == 'Linux' && steps.glibc-sysroot.outputs.cache-hit != 'true'
-      shell: bash
-      run: ci/glibc-sysroot/install.sh "$HOME/stow-glibc-2.28"
-    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: runner.os == 'Linux' && steps.glibc-sysroot.outputs.cache-hit != 'true'
-      with:
-        path: ~/stow-glibc-2.28
-        key: ${{ steps.glibc-sysroot.outputs.cache-primary-key }}
-    - name: Write the sysroot compiler wrappers
-      if: runner.os == 'Linux'
-      shell: bash
-      run: ci/glibc-sysroot/wrappers.sh "$HOME/stow-glibc-2.28" "$HOME/stow-system-libs"
-    # toolchain-publish.yml publishes stow-build and stow-cli (and on
-    # Linux stow-admin) once per release-tag commit per host platform; this
-    # job pulls that artifact — digest-pinned, cosign-verified against the
-    # release-tag identity and this commit — instead of compiling
-    # (stow#431). An absent artifact fails the step; there is no
-    # source-build fallback.
-    - uses: ./.github/actions/stow-toolchain
-      with:
-        binaries: stow-build stow-cli
-        github-token: ${{ inputs.github-token }}
