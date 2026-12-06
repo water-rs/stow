@@ -72,10 +72,11 @@ async fn submit_claim<T: CiTransport>(
 /// once. When it is not `active` no further request is admitted, every
 /// refused claim returns to pending through one `ClaimsRefused` row (as a
 /// rate-limited one does), and after the claims settle the dispatch freeze
-/// engages naming the workflow and its state. A refusal while the workflow is
-/// `active` stays a failed POST: its claim re-queues under the dispatch
-/// backoff. The freeze's transition sends the one alert and gates every later
-/// pass until an operator lifts it.
+/// engages naming the workflow and its state. A rate-limited workflow-state
+/// read engages the same `CiRateLimited` recovery fence so no further claim
+/// is admitted. A refusal while the workflow is `active` stays a failed POST:
+/// its claim re-queues under the dispatch backoff. The freeze's transition
+/// sends the one alert and gates every later pass until an operator lifts it.
 ///
 /// # Errors
 /// Returns a payload invariant or storage error; accepted unbound runs remain
@@ -109,6 +110,7 @@ pub async fn dispatch_claims<T: CiTransport, S: AlertSink + Sync>(
                     Ok(state) if state != WORKFLOW_ACTIVE => inactive = Some(state),
                     Ok(_) => {}
                     Err(error) => {
+                        retain_ci_limit(graph, db, &error, now()).await?;
                         tracing::warn!(%error, "could not read the dispatching workflow's state");
                     }
                 }
@@ -600,5 +602,168 @@ mod tests {
     #[tokio::test]
     async fn secondary_limit_stops_admission_and_survives_replay() {
         verify_limit(false).await;
+    }
+
+    /// Returns `422` on the first `workflow_dispatch` POST, succeeds on the
+    /// remaining in-flight POSTs, and answers the workflow-state GET with a
+    /// `429` + `Retry-After: 60`.
+    struct RateLimitedStateRead {
+        posts: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl CiTransport for RateLimitedStateRead {
+        fn send(
+            &self,
+            request: CiRequest,
+        ) -> impl std::future::Future<Output = Result<CiResponse, DispatchError>> + Send {
+            let response = if request.method == "POST" {
+                let order = self.posts.fetch_add(1, Ordering::SeqCst);
+                if order == 0 {
+                    CiResponse {
+                        status: 422,
+                        headers: Vec::new(),
+                        body: br#"{"message":"Unprocessable"}"#.to_vec(),
+                    }
+                } else {
+                    assert!(
+                        order < crate::fetch_guard::MAX_OUTBOUND_INFLIGHT,
+                        "claim beyond initial inflight window was admitted after rate-limited workflow-state probe"
+                    );
+                    CiResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "workflow_run_id": 910_000 + order,
+                            "run_url": "https://api.github.com/run",
+                            "html_url": "https://github.com/run",
+                        }))
+                        .expect("response"),
+                    }
+                }
+            } else {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    request
+                        .url
+                        .ends_with("/repos/water-rs/stow/actions/workflows/build-crate.yml"),
+                    "{}",
+                    request.url
+                );
+                CiResponse {
+                    status: 429,
+                    headers: vec![("retry-after".into(), "60".into())],
+                    body: br#"{"message":"rate limit exceeded"}"#.to_vec(),
+                }
+            };
+            std::future::ready(Ok(response))
+        }
+    }
+
+    /// A `429` with `Retry-After` on the workflow-state probe engages the
+    /// `CiRateLimited` recovery fence immediately, preventing any claim
+    /// beyond the initial inflight window from being posted and returning
+    /// those unstarted claims via `ClaimsRefused` without burning attempts.
+    #[tokio::test]
+    async fn rate_limited_workflow_state_probe_engages_recovery_fence_and_refuses_unstarted_claims()
+    {
+        let db = test_db::memory_db().await.expect("db");
+        let owner = graph::GraphCell::default();
+        let settings = fixture::claim_settings(500, 50);
+        fixture::seed(&db, &owner, fixture::GATE, &settings, HOST_NOW_MS)
+            .await
+            .expect("seed");
+        let graph = owner.loaded().expect("loaded");
+        let claims = routes::claim_pass(graph, &db, &settings, HOST_NOW_MS, 6)
+            .await
+            .expect("claims");
+        assert_eq!(claims.len(), 6);
+        let ids: Vec<_> = claims.iter().map(|claim| claim.task_id.clone()).collect();
+        let (posts, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let backend = CiInterface::github(
+            "water-rs/stow",
+            "token",
+            RateLimitedStateRead {
+                posts: Arc::clone(&posts),
+                reads: Arc::clone(&reads),
+            },
+        );
+        let mailbox = Mailbox::default();
+        dispatch_claims(graph, &db, &backend, &mailbox, claims, || HOST_NOW_MS, iso)
+            .await
+            .expect("dispatch");
+
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            crate::fetch_guard::MAX_OUTBOUND_INFLIGHT,
+            "claims beyond initial inflight window must not be posted"
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "workflow state is read once"
+        );
+        assert!(mailbox.0.lock().expect("mailbox").is_empty());
+
+        let until = HOST_NOW_MS + 60_000;
+        assert!(graph.with(|graph| graph.ci_waiting(HOST_NOW_MS)));
+        assert!(graph.with(|graph| graph.ci_waiting(until - 1)));
+        assert!(!graph.with(|graph| graph.ci_waiting(until)));
+        assert!(graph.with(|graph| graph.freeze().is_none()));
+
+        let recovered_owner = graph::GraphCell::default();
+        let recovered = routes::wake_graph(&db, &recovered_owner, u64::MAX, HOST_NOW_MS)
+            .await
+            .expect("replay");
+        for held in [graph, recovered] {
+            assert!(held.with(|graph| graph.ci_waiting(HOST_NOW_MS)));
+            assert!(held.with(|graph| graph.ci_waiting(until - 1)));
+            assert!(!held.with(|graph| graph.ci_waiting(until)));
+            assert!(
+                held.with(|graph| graph.claim_nodes(&settings, until - 1, 6))
+                    .expect("blocked claim")
+                    .is_empty(),
+                "no claims admitted before recovery deadline"
+            );
+            let unstarted = routes::list_tasks(
+                held,
+                &db,
+                &stow_types::api::QueueSelector {
+                    task_ids: ids[crate::fetch_guard::MAX_OUTBOUND_INFLIGHT..].to_vec(),
+                    ..Default::default()
+                },
+                HOST_NOW_MS,
+            )
+            .await
+            .expect("unstarted rows");
+            assert_eq!(unstarted.len(), 2);
+            assert!(
+                unstarted.iter().all(|row| {
+                    row.status == stow_types::api::QueueTaskStatus::Pending
+                        && row.dispatch_attempts == 0
+                        && row.github_run_id.is_none()
+                }),
+                "unstarted claims must return to pending via ClaimsRefused without burning attempts: {unstarted:?}"
+            );
+            let initial = routes::list_tasks(
+                held,
+                &db,
+                &stow_types::api::QueueSelector {
+                    task_ids: ids[..crate::fetch_guard::MAX_OUTBOUND_INFLIGHT].to_vec(),
+                    ..Default::default()
+                },
+                HOST_NOW_MS,
+            )
+            .await
+            .expect("initial rows");
+            assert_eq!(
+                initial
+                    .iter()
+                    .filter(|row| row.github_run_id.is_some())
+                    .count(),
+                3,
+                "successful in-flight responses remain bound"
+            );
+        }
     }
 }
