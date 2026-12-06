@@ -168,12 +168,92 @@ jobs:
           with_ghcr_retry cosign sign --yes "ghcr.io/water-rs/stow-toolchain@${digest}"
           echo "published ${ref} digest ${digest}"
 
-  # Deploys the edge from this release once every platform's toolchain is
-  # published; the dispatched run's ref is the tag, so its jobs pull the
-  # toolchain this workflow just signed.
+  # Publishes the locked Linux builder environment (Nix GCC 12 + binutils + mold
+  # closures plus sha256-verified glibc-2.28 sysroot and system-libs deb sets)
+  # once per release tag to GHCR (`<sha>-linux-env-{linux-x64,linux-arm64}`),
+  # signed under the same release-tag identity so `build-crate.yml` makes zero
+  # GitHub Actions Cache calls regardless of runner concurrency (stow#1854).
+  linux-build-env:
+    name: publish linux build environment (${{ matrix.key }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-26.04, key: linux-x64, gnu_target: x86_64-unknown-linux-gnu, nix_attrs: "linux-host-toolchain linux-x86_64-toolchain" }
+          - { os: ubuntu-26.04-arm, key: linux-arm64, gnu_target: aarch64-unknown-linux-gnu, nix_attrs: "linux-host-toolchain linux-aarch64-toolchain" }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write # push ghcr.io/water-rs/stow-toolchain
+      id-token: write # cosign keyless
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix-linux-toolchain
+        with:
+          attrs: ${{ matrix.nix_attrs }}
+      - name: Stage and verify Linux builder environment
+        shell: bash
+        env:
+          GNU_TARGET: ${{ matrix.gnu_target }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stow-linux-build-env-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/nix-toolchain" "$stage/glibc-sysroot-debs" "$stage/system-debs"
+          cp -R "$HOME/.cache/stow-nix-toolchain/." "$stage/nix-toolchain/"
+          ci/glibc-sysroot/install.sh "$RUNNER_TEMP/verify-glibc-sysroot" "$stage/glibc-sysroot-debs"
+          ci/system-libs/install.sh "$GNU_TARGET" "$stage/system-debs" "$RUNNER_TEMP/verify-system-libs"
+          rm -rf "$RUNNER_TEMP/verify-glibc-sysroot" "$RUNNER_TEMP/verify-system-libs"
+          # Both store.tar.zst and the .deb payloads are already compressed.
+          tar -C "$stage" -cf "$RUNNER_TEMP/stow-linux-build-env.tar" \
+            nix-toolchain glibc-sysroot-debs system-debs
+          rm -rf "$stage"
+      - uses: oras-project/setup-oras@1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d # v2.0.1
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Publish the Linux builder environment
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLATFORM_KEY: ${{ matrix.key }}
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/water-rs/stow-toolchain:${GITHUB_SHA}-linux-env-${PLATFORM_KEY}"
+          with_ghcr_retry() {
+            local attempt=1 delay=1 err_file
+            err_file="$(mktemp)"
+            while true; do
+              if "$@" 2>"$err_file"; then
+                cat "$err_file" >&2
+                rm -f "$err_file"
+                return 0
+              fi
+              cat "$err_file" >&2
+              if [ "$attempt" -ge 7 ] || ! grep -Eiq 'toomanyrequests|429|502|503|504|i/o timeout|connection reset' "$err_file"; then
+                rm -f "$err_file"
+                return 1
+              fi
+              sleep "$((delay + RANDOM % 2))"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+          echo "$GHCR_TOKEN" | oras login ghcr.io \
+            --username "$GITHUB_ACTOR" --password-stdin
+          (cd "$RUNNER_TEMP" && with_ghcr_retry oras push "$ref" \
+            "stow-linux-build-env.tar:application/vnd.oci.image.layer.v1.tar")
+          digest="$(with_ghcr_retry oras manifest fetch --descriptor "$ref" | jq -r .digest)"
+          with_ghcr_retry cosign sign --yes "ghcr.io/water-rs/stow-toolchain@${digest}"
+          echo "published ${ref} digest ${digest}"
+
+  # Deploys the edge from this release once every platform's toolchain and Linux
+  # builder environment are published; the dispatched run's ref is the tag, so
+  # its jobs pull the artifacts this workflow just signed.
   deploy:
     name: deploy the edge
-    needs: toolchain
+    needs: [toolchain, linux-build-env]
     runs-on: ubuntu-latest
     permissions:
       actions: write # dispatch deploy-edge.yml
