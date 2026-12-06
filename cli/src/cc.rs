@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -324,40 +324,129 @@ pub struct ParsedCcInvocation {
 }
 
 /// Ambient environment variables that can affect `compiler --version` output
-/// or compiler driver selection (e.g. macOS `xcrun` shims, GCC driver prefix).
+/// or compiler driver selection (e.g. macOS `xcrun` shims, Clang driver
+/// overrides, MSVC `CL`/`_CL_`, GCC driver prefix).
 const FINGERPRINT_ENV_VARS: &[&str] = &[
     "APPLE_SDK_PLATFORM",
     "APPLE_SDK_VERSION_OVERRIDE",
+    "CCC_OVERRIDE_OPTIONS",
+    "CL",
     "COMPILER_PATH",
     "DEVELOPER_DIR",
     "GCC_EXEC_PREFIX",
     "SDKROOT",
     "TOOLCHAINS",
+    "_CL_",
 ];
 
-/// Additional ambient environment variables that affect C/C++ preprocessing
-/// (include search paths, deployment targets, source date epoch).
-const DIRECT_ENV_VARS: &[&str] = &[
-    "CPATH",
-    "CPLUS_INCLUDE_PATH",
-    "C_INCLUDE_PATH",
-    "INCLUDE",
+/// Ambient environment variables that can alter object code generation beyond
+/// `cc -E` output and `cc --version` stdout (deployment targets, SDK/driver
+/// selection, driver option overrides, reproducible-build epoch).
+const CODEGEN_ENV_VARS: &[&str] = &[
+    "APPLE_SDK_PLATFORM",
+    "APPLE_SDK_VERSION_OVERRIDE",
+    "CCC_OVERRIDE_OPTIONS",
+    "CL",
+    "COMPILER_PATH",
+    "DEVELOPER_DIR",
+    "DRIVERKIT_DEPLOYMENT_TARGET",
+    "GCC_EXEC_PREFIX",
     "IPHONEOS_DEPLOYMENT_TARGET",
     "MACOSX_DEPLOYMENT_TARGET",
-    "OBJCPLUS_INCLUDE_PATH",
-    "OBJC_INCLUDE_PATH",
+    "SDKROOT",
     "SOURCE_DATE_EPOCH",
+    "TOOLCHAINS",
     "TVOS_DEPLOYMENT_TARGET",
     "WATCHOS_DEPLOYMENT_TARGET",
     "XROS_DEPLOYMENT_TARGET",
+    "_CL_",
 ];
+
+/// Pure preprocessor include-search environment variables. These enter the
+/// direct-mode key and header-search chain but stay out of `cache_key` so
+/// ephemeral per-worktree include directories do not bust preprocessed hits
+/// (stow#1739).
+const PREPROCESS_INCLUDE_ENV_VARS: &[&str] = &[
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "OBJCPLUS_INCLUDE_PATH",
+    "INCLUDE",
+];
+
+fn env_name_matches(key: &OsStr, expected: &str) -> bool {
+    #[cfg(windows)]
+    {
+        key.to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+    }
+    #[cfg(not(windows))]
+    {
+        key == expected
+    }
+}
+
+fn canonical_env_key(key: &OsStr) -> OsString {
+    #[cfg(windows)]
+    {
+        if let Some(name) = key.to_str() {
+            return OsString::from(name.to_ascii_uppercase());
+        }
+    }
+    key.to_os_string()
+}
+
+fn is_fingerprint_env_var(key: &OsStr) -> bool {
+    FINGERPRINT_ENV_VARS
+        .iter()
+        .any(|&name| env_name_matches(key, name))
+}
+
+fn is_codegen_env_var(key: &OsStr) -> bool {
+    CODEGEN_ENV_VARS
+        .iter()
+        .any(|&name| env_name_matches(key, name))
+}
+
+fn is_excluded_compiler_env_var(key: &OsStr) -> bool {
+    const TOOLCHAIN_SEARCH_VARS: &[&str] = &["PATH", "LIB", "LIBPATH"];
+    PREPROCESS_INCLUDE_ENV_VARS
+        .iter()
+        .chain(TOOLCHAIN_SEARCH_VARS.iter())
+        .any(|&name| env_name_matches(key, name))
+}
+
+/// Merge ambient codegen-affecting environment variables with explicit
+/// `compiler_env` overrides, excluding toolchain and include search path
+/// variables (`PATH`, `LIB`, `LIBPATH`, and [`PREPROCESS_INCLUDE_ENV_VARS`]).
+fn effective_codegen_env(
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+) -> BTreeMap<OsString, OsString> {
+    let mut merged = BTreeMap::new();
+    for (key, value) in ambient_env {
+        if is_codegen_env_var(key) {
+            merged.insert(canonical_env_key(key), value.clone());
+        }
+    }
+    for (key, value) in compiler_env {
+        if !is_excluded_compiler_env_var(key) {
+            merged.insert(canonical_env_key(key), value.clone());
+        }
+    }
+    merged
+}
 
 /// Collect all currently-set compiler-affecting ambient environment variables
 /// in sorted order, for forwarding from the thin wrapper to the daemon.
 #[must_use]
 pub fn collect_compiler_ambient_env() -> Vec<(OsString, OsString)> {
     let mut pairs = Vec::new();
-    for &name in FINGERPRINT_ENV_VARS.iter().chain(DIRECT_ENV_VARS.iter()) {
+    for &name in CODEGEN_ENV_VARS
+        .iter()
+        .chain(PREPROCESS_INCLUDE_ENV_VARS.iter())
+    {
         if let Some(value) = std::env::var_os(name) {
             pairs.push((OsString::from(name), value));
         }
@@ -374,7 +463,7 @@ pub fn collect_compiler_ambient_env() -> Vec<(OsString, OsString)> {
 const FILE_MEMO_MIN_AGE: Duration = Duration::from_secs(2);
 const MAX_CACHED_FINGERPRINTS: usize = 256;
 const MAX_CACHED_FILE_HASHES: usize = 16_384;
-const DIRECT_MANIFEST_SCHEMA_VERSION: u32 = 1;
+const DIRECT_MANIFEST_SCHEMA_VERSION: u32 = 2;
 const MAX_DIRECT_MANIFEST_ENTRIES: usize = 16;
 const MAX_DIRECT_DEPFILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIRECT_MANIFEST_FILES: usize = 8_192;
@@ -554,17 +643,7 @@ pub fn resolve_compiler_fingerprint_key(
     let effective_path = compiler_env
         .iter()
         .rev()
-        .find(|(name, _)| {
-            #[cfg(windows)]
-            {
-                name.to_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("PATH"))
-            }
-            #[cfg(not(windows))]
-            {
-                name == "PATH"
-            }
-        })
+        .find(|(name, _)| env_name_matches(name, "PATH"))
         .map(|(_, value)| value.as_os_str())
         .or(path_env);
 
@@ -591,10 +670,7 @@ pub fn resolve_compiler_fingerprint_key(
     }
     let mut ambient: Vec<(&OsStr, &OsStr)> = ambient_env
         .iter()
-        .filter(|(k, _)| {
-            k.to_str()
-                .is_some_and(|name| FINGERPRINT_ENV_VARS.contains(&name))
-        })
+        .filter(|(k, _)| is_fingerprint_env_var(k))
         .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
         .collect();
     ambient.sort();
@@ -805,6 +881,11 @@ struct ManifestInclude {
 struct DirectManifestEntry {
     cache_key: String,
     includes: Vec<ManifestInclude>,
+    /// Candidate header paths searched before the resolved include (or probed
+    /// by `__has_include` / `#include_next`) that did not exist when this entry
+    /// was recorded; normalized with `<STOW_OUT_DIR>` like `includes`. Creating
+    /// any of these paths invalidates the direct hit.
+    absent_includes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requires_exact_out_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1115,6 +1196,21 @@ fn try_direct_lookup_blocking(
             }
         }
         if all_headers_match {
+            for absent in &entry.absent_includes {
+                let Some(resolved) = expand_manifest_include_path(absent, out_dir_str) else {
+                    all_headers_match = false;
+                    break;
+                };
+                match std::fs::symlink_metadata(&resolved) {
+                    Err(error) if is_absent_path_error(&error) => {}
+                    Ok(_) | Err(_) => {
+                        all_headers_match = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if all_headers_match {
             return Some(DirectMatch {
                 cache_key: entry.cache_key,
                 depfile: depfile_payload,
@@ -1126,7 +1222,9 @@ fn try_direct_lookup_blocking(
 
 /// Record a direct-mode manifest entry under `local/cc/manifests/<direct_key>.json`
 /// via atomic temp-file + rename. Skips recording cleanly if any source/header
-/// uses `__DATE__`/`__TIME__`/`__TIMESTAMP__`, cannot be hashed, or is non-UTF-8.
+/// uses `__DATE__`/`__TIME__`/`__TIMESTAMP__`, uses a computed/macro `#include`
+/// or `__has_include`, uses `-I-` or an `.hmap` headermap, cannot be hashed,
+/// or is non-UTF-8.
 pub async fn record_direct_manifest(
     config: &StowConfig,
     cc_cache: &CcDaemonCache,
@@ -1136,6 +1234,832 @@ pub async fn record_direct_manifest(
     let cc_cache = cc_cache.clone();
     smol::unblock(move || record_direct_manifest_blocking(&manifests_dir, &cc_cache, &pending))
         .await
+}
+
+fn is_absent_path_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ENOTDIR)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn read_regular_file_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut file = open_regular_for_hash(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn is_headermap_path(path: &Path) -> bool {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("hmap"))
+    {
+        return true;
+    }
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+const fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+const fn is_ident_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+const fn is_hspace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
+}
+
+const fn skip_hspace(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && is_hspace(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Translation phase 2: splice backslash-newline (`\\\n` and `\\\r\n`) line
+/// continuations before comment removal and directive scanning.
+fn splice_line_continuations(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn preceding_ident(bytes: &[u8], pos: usize) -> &[u8] {
+    let mut start = pos;
+    while start > 0 && is_ident_continue(bytes[start - 1]) {
+        start -= 1;
+    }
+    &bytes[start..pos]
+}
+
+fn is_char_literal_start(bytes: &[u8], quote_pos: usize) -> bool {
+    matches!(
+        preceding_ident(bytes, quote_pos),
+        b"" | b"L" | b"u" | b"U" | b"u8"
+    )
+}
+
+const fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+            i += 2;
+        } else if bytes[i] == quote {
+            return i + 1;
+        } else if bytes[i] == b'\n' {
+            return i;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// If `bytes[r_pos..]` begins a C++ raw string literal (`R"delim(...)delim"`),
+/// return the byte index immediately past the closing quote.
+fn try_skip_raw_string_literal(bytes: &[u8], r_pos: usize) -> Option<usize> {
+    if bytes.get(r_pos) != Some(&b'R') || bytes.get(r_pos + 1) != Some(&b'"') {
+        return None;
+    }
+    if !matches!(
+        preceding_ident(bytes, r_pos),
+        b"" | b"L" | b"u" | b"U" | b"u8"
+    ) {
+        return None;
+    }
+    let delim_start = r_pos + 2;
+    let max_end = (delim_start + 16).min(bytes.len());
+    let mut open_paren = None;
+    for (idx, &byte) in bytes[delim_start..max_end].iter().enumerate() {
+        if byte == b'(' {
+            open_paren = Some(delim_start + idx);
+            break;
+        }
+        if is_hspace(byte) || matches!(byte, b')' | b'\\' | b'\n') {
+            return None;
+        }
+    }
+    let open_paren = open_paren?;
+    let delim = &bytes[delim_start..open_paren];
+    let mut j = open_paren + 1;
+    while j < bytes.len() {
+        if bytes[j] == b')'
+            && bytes[j + 1..].starts_with(delim)
+            && bytes.get(j + 1 + delim.len()) == Some(&b'"')
+        {
+            return Some(j + 2 + delim.len());
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Strip `//` and `/* ... */` comments (preserving newlines outside block
+/// comments, string/char literals, and collapsing C++ raw string bodies to
+/// `""` so embedded `#include` lines inside raw strings are never scanned as
+/// directives).
+fn strip_comments_and_continuations(bytes: &[u8]) -> Vec<u8> {
+    let spliced = splice_line_continuations(bytes);
+    let mut out = Vec::with_capacity(spliced.len());
+    let mut i = 0;
+    while i < spliced.len() {
+        match spliced[i] {
+            b'/' if spliced.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < spliced.len() && spliced[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if spliced.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < spliced.len() && !(spliced[i] == b'*' && spliced[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(spliced.len());
+                out.push(b' ');
+            }
+            b'R' if spliced.get(i + 1) == Some(&b'"') => {
+                if let Some(end) = try_skip_raw_string_literal(&spliced, i) {
+                    out.extend_from_slice(b"\"\"");
+                    i = end;
+                } else {
+                    out.push(b'R');
+                    i += 1;
+                }
+            }
+            b'"' => {
+                let end = skip_quoted_literal(&spliced, i, b'"');
+                out.extend_from_slice(&spliced[i..end]);
+                i = end;
+            }
+            b'\'' if is_char_literal_start(&spliced, i) => {
+                let end = skip_quoted_literal(&spliced, i, b'\'');
+                out.extend_from_slice(&spliced[i..end]);
+                i = end;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncludeStyle {
+    /// `"header.h"` — searches includer dir, `-iquote`, then angled chain.
+    Quoted,
+    /// `<header.h>` — searches angled chain only.
+    Angled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncludeDirectiveKind {
+    /// `#include`, `#import`, or `__has_include`.
+    Normal,
+    /// `#include_next` or `__has_include_next`.
+    Next,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScannedInclude {
+    kind: IncludeDirectiveKind,
+    style: IncludeStyle,
+    probe_only: bool,
+    path: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ScanFileIncludes {
+    Static(Vec<ScannedInclude>),
+    /// Found a computed/macro include (`#include MACRO` or `__has_include(MACRO)`)
+    /// or malformed include operand; direct-mode recording must bail out safely.
+    Computed,
+}
+
+fn parse_header_name(slice: &[u8]) -> Option<(IncludeStyle, String, usize)> {
+    let (style, closing) = match *slice.first()? {
+        b'"' => (IncludeStyle::Quoted, b'"'),
+        b'<' => (IncludeStyle::Angled, b'>'),
+        _ => return None,
+    };
+    let end_rel = slice[1..].iter().position(|&byte| byte == closing)?;
+    if end_rel == 0 {
+        return None;
+    }
+    let path = std::str::from_utf8(&slice[1..=end_rel]).ok()?.to_owned();
+    Some((style, path, end_rel + 2))
+}
+
+fn scan_has_include_expr(slice: &[u8], out: &mut Vec<ScannedInclude>) -> bool {
+    let mut i = 0;
+    while i < slice.len() {
+        if slice[i] == b'"' {
+            i = skip_quoted_literal(slice, i, b'"');
+            continue;
+        }
+        if slice[i] == b'\'' && is_char_literal_start(slice, i) {
+            i = skip_quoted_literal(slice, i, b'\'');
+            continue;
+        }
+        if is_ident_start(slice[i]) {
+            let start = i;
+            i += 1;
+            while i < slice.len() && is_ident_continue(slice[i]) {
+                i += 1;
+            }
+            let kind = match &slice[start..i] {
+                b"__has_include" => Some(IncludeDirectiveKind::Normal),
+                b"__has_include_next" => Some(IncludeDirectiveKind::Next),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let mut j = skip_hspace(slice, i);
+                if slice.get(j) == Some(&b'(') {
+                    j = skip_hspace(slice, j + 1);
+                    let Some((style, path, consumed)) = parse_header_name(&slice[j..]) else {
+                        return false;
+                    };
+                    j = skip_hspace(slice, j + consumed);
+                    if slice.get(j) != Some(&b')') {
+                        return false;
+                    }
+                    out.push(ScannedInclude {
+                        kind,
+                        style,
+                        probe_only: true,
+                        path,
+                    });
+                    i = j + 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn scan_directive_line(line: &[u8], out: &mut Vec<ScannedInclude>) -> bool {
+    let mut i = skip_hspace(line, 0);
+    if line.get(i) == Some(&b'#') {
+        i += 1;
+    } else if line[i..].starts_with(b"%:") {
+        i += 2;
+    } else {
+        return true;
+    }
+    i = skip_hspace(line, i);
+    let name_start = i;
+    while i < line.len() && is_ident_continue(line[i]) {
+        i += 1;
+    }
+    if i == name_start {
+        return true;
+    }
+    match &line[name_start..i] {
+        b"include" | b"import" | b"include_next" => {
+            let kind = if &line[name_start..i] == b"include_next" {
+                IncludeDirectiveKind::Next
+            } else {
+                IncludeDirectiveKind::Normal
+            };
+            let pos = skip_hspace(line, i);
+            let Some((style, path, _)) = parse_header_name(&line[pos..]) else {
+                return false;
+            };
+            out.push(ScannedInclude {
+                kind,
+                style,
+                probe_only: false,
+                path,
+            });
+            true
+        }
+        b"if" | b"elif" => scan_has_include_expr(&line[i..], out),
+        b"define" => {
+            let mut pos = skip_hspace(line, i);
+            while pos < line.len() && is_ident_continue(line[pos]) {
+                pos += 1;
+            }
+            // Skip a function-like macro parameter list so fallback definitions
+            // like `#define __has_include(x) 0` (used by macOS SDK headers) are
+            // not misread as computed `__has_include(x)` invocations.
+            if line.get(pos) == Some(&b'(') {
+                pos += 1;
+                while pos < line.len() && line[pos] != b')' {
+                    pos += 1;
+                }
+                if pos < line.len() {
+                    pos += 1;
+                }
+            }
+            scan_has_include_expr(&line[pos..], out)
+        }
+        _ => true,
+    }
+}
+
+/// Scan raw C/C++ source or header bytes for `#include`, `#include_next`,
+/// `__has_include`, and `__has_include_next` references, stripping comments
+/// and splicing line continuations first.
+fn scan_file_includes(bytes: &[u8]) -> ScanFileIncludes {
+    let stripped = strip_comments_and_continuations(bytes);
+    let mut includes = Vec::new();
+    for line in stripped.split(|&byte| byte == b'\n') {
+        if !scan_directive_line(line, &mut includes) {
+            return ScanFileIncludes::Computed;
+        }
+    }
+    ScanFileIncludes::Static(includes)
+}
+
+#[derive(Debug, Clone)]
+enum SearchEntry {
+    Dir(PathBuf),
+    Framework(PathBuf),
+}
+
+fn is_tunneled_search_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-I-"
+            | "-isystem"
+            | "-iquote"
+            | "-idirafter"
+            | "-iprefix"
+            | "-iwithprefix"
+            | "-iwithprefixbefore"
+            | "-include"
+            | "-imacros"
+            | "-F"
+            | "-iframework"
+            | "-headermap"
+    ) || flag.starts_with("-I")
+        || flag.starts_with("-F")
+        || flag.starts_with("-isystem")
+        || flag.starts_with("-iquote")
+        || flag.starts_with("-idirafter")
+        || flag.starts_with("-include")
+}
+
+fn has_tunneled_search_flags(compile_hash_args: &[OsString]) -> bool {
+    let mut iter = compile_hash_args.iter();
+    while let Some(arg) = iter.next() {
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text == "-Xpreprocessor" {
+            if let Some(next) = iter.next().and_then(|value| value.to_str())
+                && is_tunneled_search_flag(next)
+            {
+                return true;
+            }
+        } else if let Some(rest) = text.strip_prefix("-Wp,")
+            && rest.split(',').any(is_tunneled_search_flag)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_framework_include(header: &str) -> Option<(&str, &str)> {
+    let (framework, rest) = header.split_once('/')?;
+    if framework.is_empty()
+        || rest.is_empty()
+        || framework == "."
+        || framework == ".."
+        || framework.contains('\\')
+    {
+        return None;
+    }
+    Some((framework, rest))
+}
+
+fn framework_header_path(dir: &Path, framework: &str, subdir: &str, rest: &str) -> PathBuf {
+    let mut path = dir.to_path_buf();
+    path.push(format!("{framework}.framework"));
+    path.push(subdir);
+    clean_join(&path, Path::new(rest))
+}
+
+struct IncludedFileIndex {
+    paths: HashSet<PathBuf>,
+    #[cfg(unix)]
+    inodes: HashSet<(u64, u64)>,
+}
+
+impl IncludedFileIndex {
+    fn new() -> Self {
+        Self {
+            paths: HashSet::new(),
+            #[cfg(unix)]
+            inodes: HashSet::new(),
+        }
+    }
+
+    fn insert(&mut self, abs: &Path) {
+        self.paths.insert(abs.to_path_buf());
+        if let Ok(canonical) = std::fs::canonicalize(abs) {
+            self.paths.insert(canonical);
+        }
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(abs) {
+            use std::os::unix::fs::MetadataExt as _;
+            self.inodes.insert((meta.dev(), meta.ino()));
+        }
+    }
+
+    fn matches_existing(&self, candidate: &Path, meta: &std::fs::Metadata) -> bool {
+        if self.paths.contains(candidate) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if self.inodes.contains(&(meta.dev(), meta.ino())) {
+                return true;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        std::fs::canonicalize(candidate).is_ok_and(|canonical| self.paths.contains(&canonical))
+    }
+}
+
+enum CandidateStep {
+    MatchedIncluded,
+    Continue,
+    FailSafe,
+}
+
+fn check_search_candidate(
+    candidate: &Path,
+    probe_only: bool,
+    included: &IncludedFileIndex,
+    out_dir_prefixes: &[String],
+    absent_out: &mut BTreeSet<String>,
+) -> CandidateStep {
+    if included.paths.contains(candidate) {
+        return CandidateStep::MatchedIncluded;
+    }
+    match std::fs::symlink_metadata(candidate) {
+        Err(error) if is_absent_path_error(&error) => {
+            let Some(cand_str) = candidate.to_str() else {
+                return CandidateStep::FailSafe;
+            };
+            let normalized = normalize_out_dir_path(cand_str, out_dir_prefixes);
+            absent_out.insert(normalized.into_owned());
+            CandidateStep::Continue
+        }
+        Ok(_) => std::fs::metadata(candidate).map_or(
+            // Broken symlink or unreadable target: `symlink_metadata` is Ok so
+            // recording it as absent would fail every lookup, while ignoring it
+            // could miss a newly appearing target. Fail safe to `-E`.
+            CandidateStep::FailSafe,
+            |meta| {
+                if included.matches_existing(candidate, &meta) {
+                    CandidateStep::MatchedIncluded
+                } else if probe_only && meta.is_file() {
+                    // `__has_include` resolved to an existing regular file that
+                    // was never `#include`d into `entry.includes`; deleting it
+                    // later would flip the probe without touching `includes`.
+                    CandidateStep::FailSafe
+                } else {
+                    CandidateStep::Continue
+                }
+            },
+        ),
+        Err(_) => CandidateStep::FailSafe,
+    }
+}
+
+/// Ordered header search chain extracted from compiler flags, environment
+/// include paths, and working directory for direct-mode shadowing checks.
+#[derive(Debug)]
+struct HeaderSearchChain {
+    iquote_dirs: Vec<PathBuf>,
+    user_angled: Vec<SearchEntry>,
+    withprefixbefore_dirs: Vec<PathBuf>,
+    env_dirs: Vec<PathBuf>,
+    system_angled: Vec<SearchEntry>,
+    withprefix_dirs: Vec<PathBuf>,
+    dirafter_dirs: Vec<PathBuf>,
+    cmd_includes: Vec<String>,
+}
+
+impl HeaderSearchChain {
+    fn from_invocation(
+        parsed: &ParsedCcInvocation,
+        compiler_env: &[(OsString, OsString)],
+        ambient_env: &[(OsString, OsString)],
+        cwd: &Path,
+    ) -> Option<Self> {
+        if has_tunneled_search_flags(&parsed.compile_hash_args) {
+            return None;
+        }
+        let mut chain = Self {
+            iquote_dirs: Vec::new(),
+            user_angled: Vec::new(),
+            withprefixbefore_dirs: Vec::new(),
+            env_dirs: Vec::new(),
+            system_angled: Vec::new(),
+            withprefix_dirs: Vec::new(),
+            dirafter_dirs: Vec::new(),
+            cmd_includes: Vec::new(),
+        };
+        let mut iprefix = OsString::new();
+        for arg in &parsed.direct_preprocess_args {
+            chain.push_preprocess_arg(arg, cwd, &mut iprefix)?;
+        }
+        chain.push_env_include_dirs(compiler_env, ambient_env, cwd)?;
+        Some(chain)
+    }
+
+    fn push_preprocess_arg(
+        &mut self,
+        arg: &DirectPreprocessArg,
+        cwd: &Path,
+        iprefix: &mut OsString,
+    ) -> Option<()> {
+        let checked_dir = |raw: &OsStr| -> Option<PathBuf> {
+            let dir = clean_join(cwd, Path::new(raw));
+            (!is_headermap_path(&dir)).then_some(dir)
+        };
+        match arg.flag.as_str() {
+            "-I" => {
+                if arg.value == "-" {
+                    return None;
+                }
+                self.user_angled
+                    .push(SearchEntry::Dir(checked_dir(&arg.value)?));
+            }
+            "-iquote" => self.iquote_dirs.push(checked_dir(&arg.value)?),
+            "-isystem" => self
+                .system_angled
+                .push(SearchEntry::Dir(checked_dir(&arg.value)?)),
+            "-idirafter" => self.dirafter_dirs.push(checked_dir(&arg.value)?),
+            "-iprefix" => iprefix.clone_from(&arg.value),
+            "-iwithprefixbefore" => {
+                let mut combined = iprefix.clone();
+                combined.push(&arg.value);
+                self.withprefixbefore_dirs.push(checked_dir(&combined)?);
+            }
+            "-iwithprefix" => {
+                let mut combined = iprefix.clone();
+                combined.push(&arg.value);
+                self.withprefix_dirs.push(checked_dir(&combined)?);
+            }
+            "-F" => self
+                .user_angled
+                .push(SearchEntry::Framework(checked_dir(&arg.value)?)),
+            "-iframework" => self
+                .system_angled
+                .push(SearchEntry::Framework(checked_dir(&arg.value)?)),
+            "-include" => self.cmd_includes.push(arg.value.to_str()?.to_owned()),
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn push_env_include_dirs(
+        &mut self,
+        compiler_env: &[(OsString, OsString)],
+        ambient_env: &[(OsString, OsString)],
+        cwd: &Path,
+    ) -> Option<()> {
+        for &name in PREPROCESS_INCLUDE_ENV_VARS {
+            let effective = compiler_env
+                .iter()
+                .rev()
+                .find(|(k, _)| env_name_matches(k, name))
+                .or_else(|| {
+                    ambient_env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| env_name_matches(k, name))
+                })
+                .map(|(_, v)| v.as_os_str());
+            let Some(value) = effective else {
+                continue;
+            };
+            if value.is_empty() {
+                continue;
+            }
+            for entry in std::env::split_paths(value) {
+                #[cfg(windows)]
+                if entry.as_os_str().is_empty() {
+                    continue;
+                }
+                let dir = clean_join(cwd, &entry);
+                if is_headermap_path(&dir) {
+                    return None;
+                }
+                self.env_dirs.push(dir);
+            }
+        }
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_absent_for_include(
+        &self,
+        header: &str,
+        kind: IncludeDirectiveKind,
+        style: IncludeStyle,
+        probe_only: bool,
+        includer_dirs: &[&Path],
+        included: &IncludedFileIndex,
+        out_dir_prefixes: &[String],
+        absent_out: &mut BTreeSet<String>,
+    ) -> bool {
+        let header_path = Path::new(header);
+        if header_path.is_absolute() {
+            let cleaned = clean_join(Path::new(""), header_path);
+            return !matches!(
+                check_search_candidate(
+                    &cleaned,
+                    probe_only,
+                    included,
+                    out_dir_prefixes,
+                    absent_out
+                ),
+                CandidateStep::FailSafe
+            );
+        }
+
+        let mut visit = |candidate: &Path| -> Option<bool> {
+            match check_search_candidate(
+                candidate,
+                probe_only,
+                included,
+                out_dir_prefixes,
+                absent_out,
+            ) {
+                CandidateStep::MatchedIncluded => {
+                    if kind == IncludeDirectiveKind::Normal {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                }
+                CandidateStep::Continue => None,
+                CandidateStep::FailSafe => Some(false),
+            }
+        };
+
+        if style == IncludeStyle::Quoted {
+            for &dir in includer_dirs {
+                let candidate = clean_join(dir, header_path);
+                if let Some(done) = visit(&candidate) {
+                    return done;
+                }
+            }
+            for dir in &self.iquote_dirs {
+                let candidate = clean_join(dir, header_path);
+                if let Some(done) = visit(&candidate) {
+                    return done;
+                }
+            }
+        }
+
+        let fw_parts = split_framework_include(header);
+        for entry in &self.user_angled {
+            if let Some(done) = visit_search_entry(entry, header_path, fw_parts, &mut visit) {
+                return done;
+            }
+        }
+        for dir in self
+            .withprefixbefore_dirs
+            .iter()
+            .chain(self.env_dirs.iter())
+        {
+            let candidate = clean_join(dir, header_path);
+            if let Some(done) = visit(&candidate) {
+                return done;
+            }
+        }
+        for entry in &self.system_angled {
+            if let Some(done) = visit_search_entry(entry, header_path, fw_parts, &mut visit) {
+                return done;
+            }
+        }
+        for dir in self.withprefix_dirs.iter().chain(self.dirafter_dirs.iter()) {
+            let candidate = clean_join(dir, header_path);
+            if let Some(done) = visit(&candidate) {
+                return done;
+            }
+        }
+        true
+    }
+}
+
+fn visit_search_entry(
+    entry: &SearchEntry,
+    header_path: &Path,
+    fw_parts: Option<(&str, &str)>,
+    visit: &mut impl FnMut(&Path) -> Option<bool>,
+) -> Option<bool> {
+    match entry {
+        SearchEntry::Dir(dir) => visit(&clean_join(dir, header_path)),
+        SearchEntry::Framework(dir) => {
+            let (fw, rest) = fw_parts?;
+            let headers = framework_header_path(dir, fw, "Headers", rest);
+            if let Some(done) = visit(&headers) {
+                return Some(done);
+            }
+            let private = framework_header_path(dir, fw, "PrivateHeaders", rest);
+            visit(&private)
+        }
+    }
+}
+
+fn collect_absent_includes(
+    chain: &HeaderSearchChain,
+    pending: &PendingDirectManifest,
+    source_abs: &Path,
+    included_abs_paths: &[PathBuf],
+    included_index: &IncludedFileIndex,
+) -> Option<Vec<String>> {
+    let mut absent_set = BTreeSet::new();
+    let mut cmd_includer_dirs: Vec<&Path> = vec![pending.cwd.as_path()];
+    if let Some(source_parent) = source_abs.parent()
+        && source_parent != pending.cwd.as_path()
+    {
+        cmd_includer_dirs.push(source_parent);
+    }
+    for cmd_inc in &chain.cmd_includes {
+        if !chain.collect_absent_for_include(
+            cmd_inc,
+            IncludeDirectiveKind::Normal,
+            IncludeStyle::Quoted,
+            false,
+            &cmd_includer_dirs,
+            included_index,
+            &pending.out_dir_prefixes,
+            &mut absent_set,
+        ) {
+            return None;
+        }
+    }
+
+    for file_abs in
+        std::iter::once(source_abs).chain(included_abs_paths.iter().map(PathBuf::as_path))
+    {
+        let bytes = read_regular_file_bytes(file_abs)?;
+        let ScanFileIncludes::Static(directives) = scan_file_includes(&bytes) else {
+            return None;
+        };
+        let includer_dirs: Vec<&Path> = file_abs.parent().into_iter().collect();
+        for directive in directives {
+            if !chain.collect_absent_for_include(
+                &directive.path,
+                directive.kind,
+                directive.style,
+                directive.probe_only,
+                &includer_dirs,
+                included_index,
+                &pending.out_dir_prefixes,
+                &mut absent_set,
+            ) {
+                return None;
+            }
+        }
+    }
+    Some(absent_set.into_iter().collect())
 }
 
 fn build_direct_manifest_entry(
@@ -1166,8 +2090,19 @@ fn build_direct_manifest_entry(
         (Some(_), _) => return None,
     };
 
+    let chain = HeaderSearchChain::from_invocation(
+        &pending.parsed,
+        &pending.compiler_env,
+        &pending.ambient_env,
+        &pending.cwd,
+    )?;
+
     let mut seen_paths = BTreeSet::new();
     let mut includes = Vec::new();
+    let mut included_abs_paths = Vec::new();
+    let mut included_index = IncludedFileIndex::new();
+    included_index.insert(source_abs);
+
     for raw_path in &pending.included_paths {
         let abs = clean_join(&pending.cwd, raw_path);
         if abs == source_abs || !seen_paths.insert(abs.clone()) {
@@ -1184,11 +2119,22 @@ fn build_direct_manifest_entry(
             size: hashed.size,
             sha256: hex::encode(hashed.sha256),
         });
+        included_index.insert(&abs);
+        included_abs_paths.push(abs);
     }
+
+    let absent_includes = collect_absent_includes(
+        &chain,
+        pending,
+        source_abs,
+        &included_abs_paths,
+        &included_index,
+    )?;
 
     Some(DirectManifestEntry {
         cache_key: pending.cache_key.clone(),
         includes,
+        absent_includes,
         requires_exact_out_dir: if pending.embeds_out_dir {
             out_dir_str
         } else {
@@ -1242,6 +2188,7 @@ fn record_direct_manifest_blocking(
 
     entries.retain(|existing| {
         !(existing.includes == new_entry.includes
+            && existing.absent_includes == new_entry.absent_includes
             && existing.requires_exact_out_dir == new_entry.requires_exact_out_dir
             && match (&existing.depfile, &new_entry.depfile) {
                 (None, None) => true,
@@ -1367,6 +2314,7 @@ pub struct PreprocessedForDaemon {
 /// compile on a fresh daemon pays only the slower of the two.
 pub async fn preprocess_for_daemon(
     compiler: &ResolvedCompiler,
+    ambient_env: &[(OsString, OsString)],
     compiler_args: &[OsString],
     working_dir: &Path,
     out_dir: Option<&OsStr>,
@@ -1401,6 +2349,8 @@ pub async fn preprocess_for_daemon(
     let out_dir_prefixes = out_dir_prefixes_from(out_dir);
     let cache_key = cache_key(
         &fingerprint,
+        &compiler.env,
+        ambient_env,
         &parsed,
         working_dir,
         &preprocessed,
@@ -1474,8 +2424,11 @@ pub async fn plan_compile(
     let preprocessed = preprocess_source(compiler, &parsed).await?;
     let working_dir = std::env::current_dir().wrap_err("read the compiler working directory")?;
     let out_dir_prefixes = out_dir_prefixes_from(std::env::var_os("OUT_DIR").as_deref());
+    let ambient_env = collect_compiler_ambient_env();
     let cache_key = cache_key(
         &compiler_fingerprint,
+        &compiler.env,
+        &ambient_env,
         &parsed,
         &working_dir,
         &preprocessed,
@@ -2531,25 +3484,45 @@ fn hash_preprocessed_normalized(hasher: &mut Sha256, preprocessed: &[u8], prefix
     }
 }
 
-/// The key covers everything that shapes the object. `preprocessed` keeps
-/// its line markers (`# <line> "<file>"`): they carry the source and header
-/// paths and the line numbers `__builtin_LINE()`, `__builtin_FILE()` and
-/// the `.file` / debug line tables are compiled from, none of which survive
-/// `-P`. Ephemeral Cargo `OUT_DIR` prefixes inside `compile_hash_args`,
-/// `working_dir`, and preprocessor line markers normalize to
-/// [`STOW_OUT_DIR_PLACEHOLDER`] so identical C compiles share objects across
-/// target directories and worktrees (stow#1739). The working directory enters
-/// only when the object records it.
+/// The key covers everything that shapes the object: compiler fingerprint,
+/// effective codegen-affecting environment (deployment targets, SDK/driver
+/// overrides, `SOURCE_DATE_EPOCH`, etc., excluding pure include/toolchain
+/// search paths), compile flags, optional working directory, and preprocessed
+/// source. `preprocessed` keeps its line markers (`# <line> "<file>"`): they
+/// carry the source and header paths and the line numbers `__builtin_LINE()`,
+/// `__builtin_FILE()` and the `.file` / debug line tables are compiled from,
+/// none of which survive `-P`. Ephemeral Cargo `OUT_DIR` prefixes inside
+/// codegen env values, `compile_hash_args`, `working_dir`, and preprocessor
+/// line markers normalize to [`STOW_OUT_DIR_PLACEHOLDER`] so identical C
+/// compiles share objects across target directories and worktrees (stow#1739).
+/// The working directory enters only when the object records it.
 fn cache_key(
     compiler_fingerprint: &[u8],
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
     parsed: &ParsedCcInvocation,
     working_dir: &Path,
     preprocessed: &[u8],
     out_dir_prefixes: &[String],
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"stow-cc-v3");
-    hasher.update(compiler_fingerprint);
+    hasher.update(b"stow-cc-v4");
+    hash_bytes(&mut hasher, compiler_fingerprint);
+
+    hasher.update(b"codegen-env");
+    let codegen_env = effective_codegen_env(compiler_env, ambient_env);
+    hasher.update((codegen_env.len() as u64).to_le_bytes());
+    for (key, value) in codegen_env {
+        hash_os(&mut hasher, &key);
+        if let Some(text) = value.to_str() {
+            let normalized = normalize_out_dir_arg(text, out_dir_prefixes);
+            hash_str(&mut hasher, &normalized);
+        } else {
+            hash_os(&mut hasher, &value);
+        }
+    }
+
+    hasher.update(b"compile-args");
     for arg in &parsed.compile_hash_args {
         let encoded = arg.to_string_lossy();
         let normalized = normalize_out_dir_arg(&encoded, out_dir_prefixes);
@@ -2561,6 +3534,7 @@ fn cache_key(
         let normalized = normalize_out_dir_path(&encoded, out_dir_prefixes);
         hash_str(&mut hasher, &normalized);
     }
+    hasher.update(b"preprocessed");
     hash_preprocessed_normalized(&mut hasher, preprocessed, out_dir_prefixes);
     hex::encode(hasher.finalize())
 }
@@ -3329,7 +4303,15 @@ mod tests {
             let parsed = ParsedCcInvocation::parse(&args(&all))
                 .expect("parse")
                 .expect("cacheable");
-            super::cache_key(b"cc 1", &parsed, std::path::Path::new(dir), b"int x;", &[])
+            super::cache_key(
+                b"cc 1",
+                &[],
+                &[],
+                &parsed,
+                std::path::Path::new(dir),
+                b"int x;",
+                &[],
+            )
         };
         assert_ne!(key(&["-g"], "/one"), key(&["-g"], "/two"));
         assert_ne!(
@@ -3416,7 +4398,15 @@ mod tests {
                  #line 12 \"{out_dir}/gen/foo.c\"\n\
                  {body}\n"
             );
-            super::cache_key(b"cc 1", &parsed, &cwd, preprocessed.as_bytes(), &prefixes)
+            super::cache_key(
+                b"cc 1",
+                &[],
+                &[],
+                &parsed,
+                &cwd,
+                preprocessed.as_bytes(),
+                &prefixes,
+            )
         };
 
         // Identical C code with different OUT_DIRs in -I, cwd, -fdebug-prefix-map,
@@ -3494,6 +4484,8 @@ mod tests {
             let prefixes = super::out_dir_prefixes_from(Some(root.as_os_str()));
             keys.push(super::cache_key(
                 &fingerprint,
+                &cc.env,
+                &[],
                 &parsed,
                 &work,
                 &preprocessed,
@@ -3901,16 +4893,27 @@ mod tests {
         }
 
         fn plan(&self, compile_args: &[OsString]) -> super::DaemonCcPlan {
+            self.plan_with_env(compile_args, Vec::new(), Vec::new(), self.dir.clone(), None)
+        }
+
+        fn plan_with_env(
+            &self,
+            compile_args: &[OsString],
+            compiler_env: Vec<(OsString, OsString)>,
+            ambient_env: Vec<(OsString, OsString)>,
+            cwd: PathBuf,
+            out_dir: Option<OsString>,
+        ) -> super::DaemonCcPlan {
             super::plan_cc_in_daemon_blocking(
                 &self.config,
                 &self.cc_cache,
                 self.fake_cc.as_os_str(),
-                Vec::new(),
-                Vec::new(),
+                compiler_env,
+                ambient_env,
                 None,
                 compile_args,
-                self.dir.clone(),
-                None,
+                cwd,
+                out_dir,
             )
         }
 
@@ -3919,16 +4922,45 @@ mod tests {
             compile_args: &[OsString],
             object: &std::path::Path,
         ) -> String {
-            let super::DaemonCcPlan::NeedPreprocess { flight } = self.plan(compile_args) else {
+            self.compile_and_store_miss_with_env(
+                compile_args,
+                object,
+                Vec::new(),
+                Vec::new(),
+                self.dir.clone(),
+                None,
+            )
+            .await
+        }
+
+        async fn compile_and_store_miss_with_env(
+            &self,
+            compile_args: &[OsString],
+            object: &std::path::Path,
+            compiler_env: Vec<(OsString, OsString)>,
+            ambient_env: Vec<(OsString, OsString)>,
+            cwd: PathBuf,
+            out_dir: Option<OsString>,
+        ) -> String {
+            let super::DaemonCcPlan::NeedPreprocess { flight } = self.plan_with_env(
+                compile_args,
+                compiler_env.clone(),
+                ambient_env.clone(),
+                cwd.clone(),
+                out_dir.clone(),
+            ) else {
                 panic!("expected NeedPreprocess on miss");
             };
-            let resolved_cc =
-                super::ResolvedCompiler::explicit(self.fake_cc.clone().into_os_string());
+            let resolved_cc = super::ResolvedCompiler {
+                program: self.fake_cc.clone().into_os_string(),
+                env: compiler_env.clone(),
+            };
             let prep = super::preprocess_for_daemon(
                 &resolved_cc,
+                &ambient_env,
                 compile_args,
-                &self.dir,
-                None,
+                &cwd,
+                out_dir.as_deref(),
                 flight.compiler_fingerprint.clone(),
             )
             .await
@@ -3945,7 +4977,9 @@ mod tests {
             };
             let status = async_process::Command::new(&self.fake_cc)
                 .args(compile_args)
-                .current_dir(&self.dir)
+                .envs(ambient_env.iter().cloned())
+                .envs(compiler_env.iter().cloned())
+                .current_dir(&cwd)
                 .status()
                 .await
                 .expect("compile");
@@ -3953,18 +4987,19 @@ mod tests {
             let cache_path = super::cached_object_path(&self.config, &prep.cache_key);
             store(&self.config, &cache_path, object).await;
             let direct = prep.direct.expect("direct preprocess data");
+            let out_dir_prefixes = super::out_dir_prefixes_from(out_dir.as_deref());
             super::record_direct_manifest(
                 &self.config,
                 &self.cc_cache,
                 super::PendingDirectManifest {
                     cache_key: prep.cache_key.clone(),
                     compiler_fingerprint: fp,
-                    compiler_env: Vec::new(),
-                    ambient_env: Vec::new(),
+                    compiler_env,
+                    ambient_env,
                     parsed: flight.parsed,
-                    cwd: self.dir.clone(),
-                    out_dir: None,
-                    out_dir_prefixes: Vec::new(),
+                    cwd,
+                    out_dir,
+                    out_dir_prefixes,
                     included_paths: direct.included_paths().expect("decode paths"),
                     embeds_out_dir: direct.embeds_out_dir,
                     depfile_bytes: direct.depfile_bytes,
@@ -4055,6 +5090,7 @@ mod tests {
         let resolved_cc = super::ResolvedCompiler::explicit(fx.fake_cc.clone().into_os_string());
         let prep = super::preprocess_for_daemon(
             &resolved_cc,
+            &[],
             &compile_args,
             &fx.dir,
             None,
@@ -4105,6 +5141,540 @@ mod tests {
                     if flight.compiler_fingerprint.is_some()
             ),
             "__TIME__ in included header must skip direct-mode caching while keeping cached fingerprint"
+        );
+    }
+
+    #[test]
+    fn cache_key_hashes_codegen_env_and_ignores_preprocess_include_env() {
+        let parsed = ParsedCcInvocation::parse(&args(&["-O2", "-c", "src/a.c", "-o", "a.o"]))
+            .expect("parse")
+            .expect("cacheable");
+        let key_with = |compiler_env: &[(&str, &str)], ambient_env: &[(&str, &str)]| {
+            let ce: Vec<_> = compiler_env
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect();
+            let ae: Vec<_> = ambient_env
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect();
+            super::cache_key(
+                b"clang 16",
+                &ce,
+                &ae,
+                &parsed,
+                std::path::Path::new("/work"),
+                b"int f(void) { return 1; }\n",
+                &[],
+            )
+        };
+
+        let base = key_with(&[], &[]);
+        // Codegen-affecting env vars must distinguish cache keys.
+        assert_ne!(
+            key_with(&[], &[("MACOSX_DEPLOYMENT_TARGET", "13.0")]),
+            key_with(&[], &[("MACOSX_DEPLOYMENT_TARGET", "14.0")])
+        );
+        for (name, v1, v2) in [
+            ("CCC_OVERRIDE_OPTIONS", "+-O2", "+-O3"),
+            ("SOURCE_DATE_EPOCH", "1000", "2000"),
+            ("DRIVERKIT_DEPLOYMENT_TARGET", "22.0", "23.0"),
+            ("CL", "/O1", "/O2"),
+            ("_CL_", "/Gy", "/Gy-"),
+            ("SDKROOT", "/sdk/13", "/sdk/14"),
+        ] {
+            assert_ne!(
+                key_with(&[], &[(name, v1)]),
+                key_with(&[], &[(name, v2)]),
+                "{name} must distinguish cache keys"
+            );
+        }
+
+        // Explicit `compiler_env` overrides ambient env cleanly.
+        assert_eq!(
+            key_with(
+                &[("MACOSX_DEPLOYMENT_TARGET", "14.0")],
+                &[("MACOSX_DEPLOYMENT_TARGET", "13.0")]
+            ),
+            key_with(&[], &[("MACOSX_DEPLOYMENT_TARGET", "14.0")])
+        );
+
+        // Pure include-search / toolchain-search env vars stay out of `cache_key`.
+        assert_eq!(
+            base,
+            key_with(
+                &[
+                    ("PATH", "/custom/bin"),
+                    ("INCLUDE", "/worktree-a/inc"),
+                    ("LIB", "/worktree-a/lib"),
+                ],
+                &[
+                    ("CPATH", "/worktree-a/cpath"),
+                    ("C_INCLUDE_PATH", "/worktree-a/c"),
+                    ("CPLUS_INCLUDE_PATH", "/worktree-a/cxx"),
+                    ("OBJC_INCLUDE_PATH", "/worktree-a/objc"),
+                    ("OBJCPLUS_INCLUDE_PATH", "/worktree-a/objcxx"),
+                    ("INCLUDE", "/worktree-a/include"),
+                ]
+            ),
+            "include/toolchain search env vars must not bust preprocessed cache keys"
+        );
+    }
+
+    /// On macOS, `MACOSX_DEPLOYMENT_TARGET=13.0` vs `14.0` yields identical
+    /// `clang --version` and `clang -E` bytes while `otool -l` stamps distinct
+    /// `minos` values in the `.o`. `cache_key` must keep them separate.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macosx_deployment_target_produces_distinct_keys_and_minos() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let src = fx.dir.join("target_ver.c");
+        std::fs::write(&src, "int target_ver(void) { return 42; }\n").expect("write source");
+
+        let build_for = |target: &str| {
+            let obj = fx.dir.join(format!("target_ver_{target}.o"));
+            let compile_args = vec![
+                OsString::from("-O2"),
+                OsString::from("-c"),
+                src.clone().into_os_string(),
+                OsString::from("-o"),
+                obj.clone().into_os_string(),
+            ];
+            let env = vec![(
+                OsString::from("MACOSX_DEPLOYMENT_TARGET"),
+                OsString::from(target),
+            )];
+            (obj, compile_args, env)
+        };
+
+        let (obj_13, args_13, env_13) = build_for("13.0");
+        let (obj_14, args_14, env_14) = build_for("14.0");
+
+        let key_13 = fx
+            .compile_and_store_miss_with_env(
+                &args_13,
+                &obj_13,
+                env_13,
+                Vec::new(),
+                fx.dir.clone(),
+                None,
+            )
+            .await;
+        let key_14 = fx
+            .compile_and_store_miss_with_env(
+                &args_14,
+                &obj_14,
+                env_14,
+                Vec::new(),
+                fx.dir.clone(),
+                None,
+            )
+            .await;
+        assert_ne!(
+            key_13, key_14,
+            "distinct MACOSX_DEPLOYMENT_TARGET values must produce distinct cache keys"
+        );
+
+        let otool_13 = async_process::Command::new("otool")
+            .args(["-l"])
+            .arg(&obj_13)
+            .output()
+            .await
+            .expect("run otool -l on 13.0 object");
+        let otool_14 = async_process::Command::new("otool")
+            .args(["-l"])
+            .arg(&obj_14)
+            .output()
+            .await
+            .expect("run otool -l on 14.0 object");
+        assert!(otool_13.status.success() && otool_14.status.success());
+        let text_13 = String::from_utf8_lossy(&otool_13.stdout);
+        let text_14 = String::from_utf8_lossy(&otool_14.stdout);
+        assert!(
+            text_13.contains("minos 13.0"),
+            "expected minos 13.0 in otool -l output:\n{text_13}"
+        );
+        assert!(
+            text_14.contains("minos 14.0"),
+            "expected minos 14.0 in otool -l output:\n{text_14}"
+        );
+    }
+
+    /// With `-Iearly -Ilate`, adding `early/value.h` shadows `late/value.h`
+    /// without modifying the source or `late/value.h`; direct mode must
+    /// invalidate and recompile with the new header.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_mode_invalidates_when_earlier_search_dir_shadows_header() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let early = fx.dir.join("early");
+        let late = fx.dir.join("late");
+        let src_dir = fx.dir.join("src");
+        let build = fx.dir.join("build");
+        std::fs::create_dir_all(&early).expect("mkdir early");
+        std::fs::create_dir_all(&late).expect("mkdir late");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::create_dir_all(&build).expect("mkdir build");
+
+        std::fs::write(late.join("value.h"), "#define VALUE 1\n").expect("write late/value.h");
+        let src = src_dir.join("demo.c");
+        std::fs::write(
+            &src,
+            "#include \"value.h\"\nint demo(void) { return VALUE; }\n",
+        )
+        .expect("write demo.c");
+        let obj = build.join("demo.o");
+        let compile_args = vec![
+            OsString::from("-O2"),
+            OsString::from("-I"),
+            early.clone().into_os_string(),
+            OsString::from("-I"),
+            late.into_os_string(),
+            OsString::from("-c"),
+            src.into_os_string(),
+            OsString::from("-o"),
+            obj.clone().into_os_string(),
+        ];
+
+        let key_late = fx.compile_and_store_miss(&compile_args, &obj).await;
+        assert!(
+            matches!(
+                fx.plan(&compile_args),
+                super::DaemonCcPlan::DirectCandidate { .. }
+            ),
+            "unchanged search dirs must hit direct mode"
+        );
+
+        // Creating `early/value.h` shadows `late/value.h` -> must invalidate!
+        std::fs::write(early.join("value.h"), "#define VALUE 2\n").expect("write early/value.h");
+        let super::DaemonCcPlan::NeedPreprocess { .. } = fx.plan(&compile_args) else {
+            panic!("adding early/value.h must invalidate direct hit");
+        };
+        let key_early = fx.compile_and_store_miss(&compile_args, &obj).await;
+        assert_ne!(
+            key_late, key_early,
+            "shadowing header in early/ must produce a new cache key"
+        );
+    }
+
+    /// Adding a header in the includer's own directory shadows `-Ilate` for
+    /// `#include "value.h"` and invalidates direct mode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_mode_invalidates_when_includer_dir_shadows_quoted_include() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let late = fx.dir.join("late");
+        let src_dir = fx.dir.join("src");
+        let build = fx.dir.join("build");
+        std::fs::create_dir_all(&late).expect("mkdir late");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::create_dir_all(&build).expect("mkdir build");
+
+        std::fs::write(late.join("value.h"), "#define VALUE 1\n").expect("write late/value.h");
+        let src = src_dir.join("demo.c");
+        std::fs::write(
+            &src,
+            "#include \"value.h\"\nint demo(void) { return VALUE; }\n",
+        )
+        .expect("write demo.c");
+        let obj = build.join("demo.o");
+        let compile_args = vec![
+            OsString::from("-O2"),
+            OsString::from("-I"),
+            late.into_os_string(),
+            OsString::from("-c"),
+            src.into_os_string(),
+            OsString::from("-o"),
+            obj.clone().into_os_string(),
+        ];
+
+        let key_late = fx.compile_and_store_miss(&compile_args, &obj).await;
+        assert!(matches!(
+            fx.plan(&compile_args),
+            super::DaemonCcPlan::DirectCandidate { .. }
+        ));
+
+        std::fs::write(src_dir.join("value.h"), "#define VALUE 9\n").expect("write src/value.h");
+        let super::DaemonCcPlan::NeedPreprocess { .. } = fx.plan(&compile_args) else {
+            panic!("adding value.h beside source must invalidate direct hit");
+        };
+        let key_local = fx.compile_and_store_miss(&compile_args, &obj).await;
+        assert_ne!(key_late, key_local);
+    }
+
+    /// `#if __has_include("opt.h")` invalidates a direct hit as soon as
+    /// `early/opt.h` is created on disk.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_mode_invalidates_when_has_include_header_appears() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let early = fx.dir.join("early");
+        let build = fx.dir.join("build");
+        std::fs::create_dir_all(&early).expect("mkdir early");
+        std::fs::create_dir_all(&build).expect("mkdir build");
+
+        let src = fx.dir.join("opt.c");
+        std::fs::write(
+            &src,
+            concat!(
+                "#if defined(__has_include)\n",
+                "#if __has_include(\"opt.h\")\n",
+                "#include \"opt.h\"\n",
+                "#else\n",
+                "#define OPT_VAL 1\n",
+                "#endif\n",
+                "#endif\n",
+                "int opt_val(void) { return OPT_VAL; }\n",
+            ),
+        )
+        .expect("write opt.c");
+        let obj = build.join("opt.o");
+        let compile_args = vec![
+            OsString::from("-O2"),
+            OsString::from("-I"),
+            early.clone().into_os_string(),
+            OsString::from("-c"),
+            src.into_os_string(),
+            OsString::from("-o"),
+            obj.clone().into_os_string(),
+        ];
+
+        let key_before = fx.compile_and_store_miss(&compile_args, &obj).await;
+        assert!(matches!(
+            fx.plan(&compile_args),
+            super::DaemonCcPlan::DirectCandidate { .. }
+        ));
+
+        std::fs::write(early.join("opt.h"), "#define OPT_VAL 2\n").expect("write early/opt.h");
+        let super::DaemonCcPlan::NeedPreprocess { .. } = fx.plan(&compile_args) else {
+            panic!("creating early/opt.h must invalidate __has_include direct hit");
+        };
+        let key_after = fx.compile_and_store_miss(&compile_args, &obj).await;
+        assert_ne!(key_before, key_after);
+
+        // Also cover probe-only `__has_include` (where the `#if` body does NOT
+        // `#include "probe.h"`): deleting `probe.h` must not hit stale direct cache.
+        let probe_src = fx.dir.join("probe_only.c");
+        std::fs::write(early.join("probe.h"), "/* present */\n").expect("write early/probe.h");
+        std::fs::write(
+            &probe_src,
+            concat!(
+                "#if defined(__has_include)\n",
+                "#if __has_include(\"probe.h\")\n",
+                "#define PROBE_VAL 2\n",
+                "#else\n",
+                "#define PROBE_VAL 1\n",
+                "#endif\n",
+                "#endif\n",
+                "int probe_val(void) { return PROBE_VAL; }\n",
+            ),
+        )
+        .expect("write probe_only.c");
+        let probe_obj = build.join("probe_only.o");
+        let probe_args = vec![
+            OsString::from("-O2"),
+            OsString::from("-I"),
+            early.clone().into_os_string(),
+            OsString::from("-c"),
+            probe_src.into_os_string(),
+            OsString::from("-o"),
+            probe_obj.clone().into_os_string(),
+        ];
+        let key_present = fx.compile_and_store_miss(&probe_args, &probe_obj).await;
+        std::fs::remove_file(early.join("probe.h")).expect("remove early/probe.h");
+        let super::DaemonCcPlan::NeedPreprocess { .. } = fx.plan(&probe_args) else {
+            panic!("deleting probe-only __has_include target must not serve stale direct hit");
+        };
+        let key_deleted = fx.compile_and_store_miss(&probe_args, &probe_obj).await;
+        assert_ne!(key_present, key_deleted);
+    }
+
+    /// Cross-`OUT_DIR` direct hit portability (`stow#1739`): when `-I <OUT_DIR>/early`
+    /// and `-I <OUT_DIR>/late` are in the search chain, `absent_includes` stores
+    /// `<STOW_OUT_DIR>/early/value.h`, allowing a second `OUT_DIR` to get a direct
+    /// hit AND invalidating if `early/value.h` is created in that second `OUT_DIR`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_mode_absent_includes_stay_portable_across_out_dirs() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let out_a = fx.dir.join("target-a/out");
+        let out_b = fx.dir.join("target-b/out");
+        for out in [&out_a, &out_b] {
+            std::fs::create_dir_all(out.join("early")).expect("mkdir early");
+            std::fs::create_dir_all(out.join("late")).expect("mkdir late");
+            std::fs::create_dir_all(out.join("work")).expect("mkdir work");
+            std::fs::write(out.join("late/value.h"), "#define VALUE 7\n").expect("write value.h");
+            std::fs::write(
+                out.join("work/demo.c"),
+                "#include \"value.h\"\nint demo(void) { return VALUE; }\n",
+            )
+            .expect("write demo.c");
+        }
+
+        let make_args = |out: &std::path::Path| {
+            vec![
+                OsString::from("-O2"),
+                OsString::from("-I"),
+                out.join("early").into_os_string(),
+                OsString::from("-I"),
+                out.join("late").into_os_string(),
+                OsString::from("-c"),
+                out.join("work/demo.c").into_os_string(),
+                OsString::from("-o"),
+                out.join("demo.o").into_os_string(),
+            ]
+        };
+
+        let args_a = make_args(&out_a);
+        let key_a = fx
+            .compile_and_store_miss_with_env(
+                &args_a,
+                &out_a.join("demo.o"),
+                Vec::new(),
+                Vec::new(),
+                out_a.join("work"),
+                Some(out_a.clone().into_os_string()),
+            )
+            .await;
+
+        let args_b = make_args(&out_b);
+        let super::DaemonCcPlan::DirectCandidate { matched, .. } = fx.plan_with_env(
+            &args_b,
+            Vec::new(),
+            Vec::new(),
+            out_b.join("work"),
+            Some(out_b.clone().into_os_string()),
+        ) else {
+            panic!("distinct OUT_DIR with identical headers must hit direct mode");
+        };
+        assert_eq!(matched.cache_key, key_a);
+
+        // Creating `early/value.h` under `out_b` must invalidate `out_b`'s direct hit.
+        std::fs::write(out_b.join("early/value.h"), "#define VALUE 99\n")
+            .expect("write out_b/early/value.h");
+        assert!(
+            matches!(
+                fx.plan_with_env(
+                    &args_b,
+                    Vec::new(),
+                    Vec::new(),
+                    out_b.join("work"),
+                    Some(out_b.clone().into_os_string()),
+                ),
+                super::DaemonCcPlan::NeedPreprocess { .. }
+            ),
+            "creating shadowing header under second OUT_DIR must invalidate direct hit"
+        );
+    }
+
+    #[test]
+    fn include_scanner_handles_comments_continuations_and_macro_includes() {
+        let normal = concat!(
+            "/* #include MACRO_IN_COMMENT */\n",
+            "// #include ALSO_IN_COMMENT\n",
+            "#ifndef __has_include\n",
+            "#define __has_include(x) 0\n",
+            "#endif\n",
+            "const char *raw = R\"(\n",
+            "#include RAW_STRING_FAKE\n",
+            ")\";\n",
+            "#\\\n",
+            "include /* mid */ \"local.h\"\n",
+            "#include_next <sys/types.h>\n",
+            "#if defined(__has_include) && __has_include( \\\n",
+            "    <opt/feat.h>)\n",
+            "#elif __has_include_next(\"next.h\")\n",
+            "#endif\n",
+        );
+        assert_eq!(
+            super::scan_file_includes(normal.as_bytes()),
+            super::ScanFileIncludes::Static(vec![
+                super::ScannedInclude {
+                    kind: super::IncludeDirectiveKind::Normal,
+                    style: super::IncludeStyle::Quoted,
+                    probe_only: false,
+                    path: "local.h".to_owned(),
+                },
+                super::ScannedInclude {
+                    kind: super::IncludeDirectiveKind::Next,
+                    style: super::IncludeStyle::Angled,
+                    probe_only: false,
+                    path: "sys/types.h".to_owned(),
+                },
+                super::ScannedInclude {
+                    kind: super::IncludeDirectiveKind::Normal,
+                    style: super::IncludeStyle::Angled,
+                    probe_only: true,
+                    path: "opt/feat.h".to_owned(),
+                },
+                super::ScannedInclude {
+                    kind: super::IncludeDirectiveKind::Next,
+                    style: super::IncludeStyle::Quoted,
+                    probe_only: true,
+                    path: "next.h".to_owned(),
+                },
+            ])
+        );
+
+        // Computed/macro includes fail safe.
+        assert_eq!(
+            super::scan_file_includes(b"#include MY_HEADER\n"),
+            super::ScanFileIncludes::Computed
+        );
+        assert_eq!(
+            super::scan_file_includes(b"#if __has_include(MY_HEADER)\n#endif\n"),
+            super::ScanFileIncludes::Computed
+        );
+        assert_eq!(
+            super::scan_file_includes(b"#define CHECK(x) __has_include(x)\n"),
+            super::ScanFileIncludes::Computed
+        );
+    }
+
+    #[test]
+    fn header_search_chain_rejects_split_search_and_headermaps() {
+        let parse = |extra: &[&str]| {
+            let mut argv = extra.to_vec();
+            argv.extend(["-c", "a.c", "-o", "a.o"]);
+            ParsedCcInvocation::parse(&args(&argv))
+                .expect("parse")
+                .expect("cacheable")
+        };
+        let cwd = std::path::Path::new("/work");
+
+        assert!(
+            super::HeaderSearchChain::from_invocation(&parse(&["-I-"]), &[], &[], cwd).is_none(),
+            "-I- must skip direct manifest recording"
+        );
+        assert!(
+            super::HeaderSearchChain::from_invocation(
+                &parse(&["-I", "/work/headers.hmap"]),
+                &[],
+                &[],
+                cwd
+            )
+            .is_none(),
+            ".hmap headermap must skip direct manifest recording"
+        );
+        assert!(
+            super::HeaderSearchChain::from_invocation(
+                &parse(&["-iquote", "/work/Project.HMAP"]),
+                &[],
+                &[],
+                cwd
+            )
+            .is_none(),
+            "case-insensitive .hmap headermap must skip direct manifest recording"
         );
     }
 }
