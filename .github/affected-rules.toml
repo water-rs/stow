@@ -40,6 +40,9 @@ mark-changed = ["stow-edge", "stow-admin"]
 [[path-rule]]
 globs = [
     ".github/workflows/**",
+    ".github/actions/build-environment/**",
+    ".github/actions/nix-linux-toolchain/**",
+    ".github/actions/stow-toolchain/**",
     "launch-model.toml",
     "preheat/**",
     "scripts/deploy-do-workload.sh",
@@ -68,9 +71,7 @@ globs = [
     ".github/dependabot.yml",
     ".github/actionlint.yaml",
     ".github/action-scripts/**",
-    ".github/actions/build-environment/**",
     ".github/actions/gate-tools/**",
-    ".github/actions/stow-toolchain/**",
     "action.yml",
     "flake.nix",
     "flake.lock",

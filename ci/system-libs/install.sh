@@ -14,8 +14,9 @@
 # libs-arm64; the x86_64 leg extracts libs-amd64. Native compilers and
 # mold come from Nix (`flake.nix`, stow#1756).
 #
-# Integrity is the git commit's: <debs-dir> is an actions/cache entry
-# keyed on the lock hash, and a poisoned or truncated deb fails
+# Integrity is the git commit's: <debs-dir> is populated once by
+# toolchain-publish.yml into the signed GHCR Linux builder environment
+# (or downloaded on demand), and a poisoned or truncated deb fails
 # `sha256sum -c` before anything extracts. Needs curl, sha256sum and
 # dpkg-deb.
 # curl retries transient HTTP failures and refused connections for at
