@@ -56,10 +56,10 @@ use crate::toolchain::BuildToolchain;
 
 /// Current on-disk format version for build-script execution cache manifests.
 /// Entries carrying any other version are rejected immediately.
-const BUILD_SCRIPT_CACHE_FORMAT_VERSION: u32 = 1;
+const BUILD_SCRIPT_CACHE_FORMAT_VERSION: u32 = 2;
 
 /// Domain tag mixed into every build-script execution cache key.
-const CACHE_KEY_DOMAIN: &[u8] = b"stow-build-script-exec-v1\0";
+const CACHE_KEY_DOMAIN: &[u8] = b"stow-build-script-exec-v2\0";
 
 /// Sentinel replacing literal `OUT_DIR` occurrences inside stored stdout bytes.
 const OUT_DIR_SENTINEL: &[u8] = b"__STOW_BS_OUT_DIR__";
@@ -77,6 +77,12 @@ const SETTLED_MTIME_MARGIN: std::time::Duration = std::time::Duration::from_secs
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct StatKey {
     path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_nanos: i128,
     len: u64,
     mtime_nanos: u128,
 }
@@ -88,10 +94,27 @@ impl StatKey {
             .ok()
             .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
-        Self {
-            path,
-            len: meta.len(),
-            mtime_nanos,
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let ctime_nanos =
+                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+            Self {
+                path,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_nanos,
+                len: meta.len(),
+                mtime_nanos,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                path,
+                len: meta.len(),
+                mtime_nanos,
+            }
         }
     }
 }
@@ -172,7 +195,7 @@ impl BuildScriptDaemonCache {
     }
 
     /// Return cached `rustc -vV` stdout for `rustc`, running it at most once
-    /// per `(path, len, mtime)`.
+    /// per `StatKey`.
     fn rustc_verbose_version(&self, rustc: &Path, fallback_release: &str, host: &str) -> Vec<u8> {
         let stat_key = fs::metadata(rustc)
             .ok()
@@ -234,9 +257,33 @@ pub struct PendingBuildScript {
     invocation_env: Vec<(OsString, OsString)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum RecordedExternalPath {
+    Absolute(PathBuf),
+    ManifestRelative(PathBuf),
+}
+
+impl RecordedExternalPath {
+    fn from_raw(raw: &str) -> Self {
+        let candidate = Path::new(raw);
+        if candidate.is_absolute() {
+            Self::Absolute(normalize_lexical(candidate))
+        } else {
+            Self::ManifestRelative(normalize_lexical(candidate))
+        }
+    }
+
+    fn resolve(&self, manifest_dir: &Path) -> PathBuf {
+        match self {
+            Self::Absolute(path) => path.clone(),
+            Self::ManifestRelative(rel) => normalize_lexical(&manifest_dir.join(rel)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RecordedExternalFile {
-    path: PathBuf,
+    path: RecordedExternalPath,
     sha256: String,
 }
 
@@ -408,6 +455,7 @@ pub fn plan_build_script_blocking(
             &slot_dir,
             bs_cache,
             &real_binary_sha256,
+            &eligible.manifest_dir,
             &eligible.out_dir,
             &out_dir_str,
             &invocation_env,
@@ -571,6 +619,7 @@ fn try_materialize_hit(
     slot_dir: &Path,
     bs_cache: &BuildScriptDaemonCache,
     expected_binary_sha256: &str,
+    current_manifest_dir: &Path,
     current_out_dir: &Path,
     current_out_dir_str: &str,
     invocation_env: &[(OsString, OsString)],
@@ -604,12 +653,27 @@ fn try_materialize_hit(
             return Ok(None);
         }
     }
-    for recorded in &manifest.external_rerun_files {
-        let Ok(actual) = bs_cache.sha256_file(&recorded.path) else {
-            return Ok(None);
-        };
-        if actual != recorded.sha256 {
-            return Ok(None);
+    if !manifest.external_rerun_files.is_empty() {
+        let normalized_manifest = normalize_lexical(current_manifest_dir);
+        let normalized_out = normalize_lexical(current_out_dir);
+        let canonical_out = resolve_lenient(current_out_dir);
+        for recorded in &manifest.external_rerun_files {
+            let declared = recorded.path.resolve(&normalized_manifest);
+            if declared.starts_with(&normalized_out) || declared.starts_with(&canonical_out) {
+                return Ok(None);
+            }
+            let Ok(canonical) = fs::canonicalize(&declared) else {
+                return Ok(None);
+            };
+            if canonical.starts_with(&normalized_out) || canonical.starts_with(&canonical_out) {
+                return Ok(None);
+            }
+            let Ok(actual) = bs_cache.sha256_file(&canonical) else {
+                return Ok(None);
+            };
+            if actual != recorded.sha256 {
+                return Ok(None);
+            }
         }
     }
 
@@ -947,31 +1011,47 @@ fn collect_external_rerun_files(
     manifest_dir: &Path,
     out_dir: &Path,
 ) -> stow_types::error::Result<Vec<RecordedExternalFile>> {
-    let canonical_manifest =
-        fs::canonicalize(manifest_dir).unwrap_or_else(|_| manifest_dir.to_path_buf());
-    let canonical_out = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    let normalized_manifest = normalize_lexical(manifest_dir);
+    let normalized_out = normalize_lexical(out_dir);
+    let canonical_manifest = resolve_lenient(manifest_dir);
+    let canonical_out = resolve_lenient(out_dir);
     let mut seen = BTreeMap::new();
 
     for raw in raw_paths {
         if raw.is_empty() {
             continue;
         }
-        let candidate = Path::new(raw);
-        let resolved = if candidate.is_absolute() {
-            normalize_lexical(candidate)
-        } else {
-            normalize_lexical(&manifest_dir.join(candidate))
-        };
-        if resolved.starts_with(manifest_dir) || resolved.starts_with(out_dir) {
+        let recorded_path = RecordedExternalPath::from_raw(raw);
+        let declared = recorded_path.resolve(&normalized_manifest);
+        if declared.starts_with(&normalized_out) || declared.starts_with(&canonical_out) {
             continue;
         }
-        let canonical = fs::canonicalize(&resolved).map_err(|error| {
-            stow_types::stow_error!(
-                "external rerun-if-changed path {} is unreadable or missing: {error}",
-                resolved.display()
-            )
-        })?;
-        if canonical.starts_with(&canonical_manifest) || canonical.starts_with(&canonical_out) {
+        let manifest_base = if declared.starts_with(&normalized_manifest) {
+            Some(normalized_manifest.as_path())
+        } else if declared.starts_with(&canonical_manifest) {
+            Some(canonical_manifest.as_path())
+        } else {
+            None
+        };
+        let canonical = match fs::canonicalize(&declared) {
+            Ok(path) => path,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && manifest_base.is_some_and(|base| !has_symlink_under(base, &declared))
+                    && resolve_lenient(&declared).starts_with(&canonical_manifest) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(stow_types::stow_error!(
+                    "external rerun-if-changed path {} is unreadable or missing: {error}",
+                    declared.display()
+                ));
+            }
+        };
+        if (manifest_base.is_some() && canonical.starts_with(&canonical_manifest))
+            || canonical.starts_with(&canonical_out)
+        {
             continue;
         }
         let meta = fs::metadata(&canonical).wrap_err_with(|| {
@@ -992,13 +1072,29 @@ fn collect_external_rerun_files(
                 canonical.display()
             )
         })?;
-        seen.insert(canonical, digest);
+        seen.insert(recorded_path, digest);
     }
 
     Ok(seen
         .into_iter()
         .map(|(path, sha256)| RecordedExternalFile { path, sha256 })
         .collect())
+}
+
+fn has_symlink_under(base: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(base) else {
+        return false;
+    };
+    let mut cursor = base.to_path_buf();
+    for comp in rel.components() {
+        cursor.push(comp);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    false
 }
 
 fn collect_rerun_env_vars(
@@ -1280,9 +1376,15 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    out.push(Component::ParentDir);
+                }
+            },
             other => out.push(other.as_os_str()),
         }
     }
@@ -1956,6 +2058,334 @@ mod tests {
         assert_ne!(
             key_2, key_corp,
             "non-loopback corporate proxy must remain part of the key"
+        );
+    }
+
+    #[cfg(unix)]
+    fn set_file_mtime(path: &std::path::Path, mtime: std::time::SystemTime) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open file to set mtime");
+        file.set_modified(mtime).expect("set_modified");
+    }
+
+    #[cfg(unix)]
+    fn retarget_symlink(target: &std::path::Path, link: &std::path::Path) {
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(target, link).expect("create symlink");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rerun_if_changed_symlink_retarget_invalidates_and_re_caches() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let manifest_dir = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let out_dir = target_dir.join("build/demo/out");
+        let real_exe = target_dir.join("build/demo/build_script_build.stow-real");
+        let ext_dir = tmp.path().join("external");
+        let v1 = ext_dir.join("v1.h");
+        let v2 = ext_dir.join("v2.h");
+        let current = ext_dir.join("current.h");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        std::fs::create_dir_all(&out_dir).expect("out dir");
+        std::fs::create_dir_all(&ext_dir).expect("ext dir");
+        std::fs::write(&real_exe, b"binary-v1").expect("real exe");
+        std::fs::write(&v1, b"#define VERSION 1\n").expect("write v1");
+        std::fs::write(&v2, b"#define VERSION 2\n").expect("write v2");
+        retarget_symlink(&v1, &current);
+
+        let config = test_config(&cache_dir, true);
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = test_toolchain(tmp.path());
+        let sources = registry_sources();
+        let roots = OutputRoots::new(target_dir, None);
+        let env = base_env(&manifest_dir, &out_dir);
+        let stdout = format!("cargo:rerun-if-changed={}\n", current.display());
+
+        let plan = || {
+            plan_build_script_blocking(
+                &config,
+                &bs_cache,
+                &cc_cache,
+                &toolchain,
+                &sources,
+                &roots,
+                &real_exe,
+                &[],
+                env.clone(),
+                tmp.path(),
+            )
+        };
+
+        let BuildScriptPlanDecision::Run(pending1) = plan() else {
+            panic!("first run must miss");
+        };
+        std::fs::write(out_dir.join("ver.rs"), b"pub const VER: u32 = 1;").expect("write v1 out");
+        record_build_script_blocking(&config, &bs_cache, &pending1, true, stdout.as_bytes());
+
+        std::fs::remove_dir_all(&out_dir).expect("clean out");
+        std::fs::create_dir_all(&out_dir).expect("recreate out");
+        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+        assert_eq!(
+            std::fs::read(out_dir.join("ver.rs")).expect("read v1 out"),
+            b"pub const VER: u32 = 1;"
+        );
+
+        // Retarget symlink from v1.h to v2.h while v1.h stays untouched on disk.
+        retarget_symlink(&v2, &current);
+        assert_eq!(
+            std::fs::read(&v1).expect("v1 still untouched"),
+            b"#define VERSION 1\n"
+        );
+        let BuildScriptPlanDecision::Run(pending2) = plan() else {
+            panic!("retargeted rerun-if-changed symlink must invalidate cache");
+        };
+        std::fs::write(out_dir.join("ver.rs"), b"pub const VER: u32 = 2;").expect("write v2 out");
+        record_build_script_blocking(&config, &bs_cache, &pending2, true, stdout.as_bytes());
+
+        std::fs::remove_dir_all(&out_dir).expect("clean out");
+        std::fs::create_dir_all(&out_dir).expect("recreate out");
+        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+        assert_eq!(
+            std::fs::read(out_dir.join("ver.rs")).expect("read v2 out"),
+            b"pub const VER: u32 = 2;"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rerun_if_changed_same_len_and_settled_mtime_invalidates_on_retarget_and_replace() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let manifest_dir = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let out_dir = target_dir.join("build/demo/out");
+        let real_exe = target_dir.join("build/demo/build_script_build.stow-real");
+        let ext_dir = tmp.path().join("external");
+        let v1 = ext_dir.join("v1.h");
+        let v2 = ext_dir.join("v2.h");
+        let current = ext_dir.join("current.h");
+        let direct = ext_dir.join("direct.h");
+        let direct_tmp = ext_dir.join("direct.h.tmp");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        std::fs::create_dir_all(&out_dir).expect("out dir");
+        std::fs::create_dir_all(&ext_dir).expect("ext dir");
+        std::fs::write(&real_exe, b"binary-v1").expect("real exe");
+
+        let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        let bytes_v1 = b"#define VAL 1111\n";
+        let bytes_v2 = b"#define VAL 2222\n";
+        assert_eq!(bytes_v1.len(), bytes_v2.len());
+        std::fs::write(&v1, bytes_v1).expect("write v1");
+        std::fs::write(&v2, bytes_v2).expect("write v2");
+        set_file_mtime(&v1, settled);
+        set_file_mtime(&v2, settled);
+        retarget_symlink(&v1, &current);
+
+        std::fs::write(&direct, bytes_v1).expect("write direct v1");
+        set_file_mtime(&direct, settled);
+
+        let config = test_config(&cache_dir, true);
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = test_toolchain(tmp.path());
+        let sources = registry_sources();
+        let roots = OutputRoots::new(target_dir, None);
+        let env = base_env(&manifest_dir, &out_dir);
+        let stdout = format!(
+            "cargo:rerun-if-changed={}\ncargo:rerun-if-changed={}\n",
+            current.display(),
+            direct.display()
+        );
+
+        let plan = || {
+            plan_build_script_blocking(
+                &config,
+                &bs_cache,
+                &cc_cache,
+                &toolchain,
+                &sources,
+                &roots,
+                &real_exe,
+                &[],
+                env.clone(),
+                tmp.path(),
+            )
+        };
+
+        // First run caches settled files into bs_cache.file_hashes.
+        let BuildScriptPlanDecision::Run(pending1) = plan() else {
+            panic!("first run must miss");
+        };
+        record_build_script_blocking(&config, &bs_cache, &pending1, true, stdout.as_bytes());
+        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+
+        // Retarget symlink to v2.h with identical length and identical settled mtime.
+        retarget_symlink(&v2, &current);
+        let BuildScriptPlanDecision::Run(pending2) = plan() else {
+            panic!("symlink retarget with identical len and settled mtime must miss");
+        };
+        record_build_script_blocking(&config, &bs_cache, &pending2, true, stdout.as_bytes());
+        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+
+        // Atomically replace direct.h with a new inode carrying identical length and settled mtime.
+        std::fs::write(&direct_tmp, bytes_v2).expect("write direct tmp");
+        set_file_mtime(&direct_tmp, settled);
+        std::fs::rename(&direct_tmp, &direct).expect("replace direct.h");
+        assert!(
+            matches!(plan(), BuildScriptPlanDecision::Run(_)),
+            "file replacement with identical path, len, and settled mtime must invalidate StatKey memo"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_rerun_if_changed_symlink_retarget_invalidates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let registry_root = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd");
+        let manifest_dir = registry_root.join("demo-sys-1.2.3");
+        let ext_dir = registry_root.join("external");
+        let out_dir = target_dir.join("build/demo/out");
+        let real_exe = target_dir.join("build/demo/build_script_build.stow-real");
+        let v1 = ext_dir.join("v1.h");
+        let v2 = ext_dir.join("v2.h");
+        let current = ext_dir.join("current.h");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        std::fs::create_dir_all(&ext_dir).expect("ext dir");
+        std::fs::create_dir_all(&out_dir).expect("out dir");
+        std::fs::write(&real_exe, b"binary-v1").expect("real exe");
+        std::fs::write(&v1, b"#define REL 1\n").expect("write v1");
+        std::fs::write(&v2, b"#define REL 2\n").expect("write v2");
+        retarget_symlink(&v1, &current);
+
+        let config = test_config(&cache_dir, true);
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = test_toolchain(tmp.path());
+        let sources = registry_sources();
+        let roots = OutputRoots::new(target_dir, None);
+        let env = base_env(&manifest_dir, &out_dir);
+        let stdout = b"cargo:rerun-if-changed=../external/current.h\n";
+
+        let plan = || {
+            plan_build_script_blocking(
+                &config,
+                &bs_cache,
+                &cc_cache,
+                &toolchain,
+                &sources,
+                &roots,
+                &real_exe,
+                &[],
+                env.clone(),
+                tmp.path(),
+            )
+        };
+
+        let BuildScriptPlanDecision::Run(pending1) = plan() else {
+            panic!("first run must miss");
+        };
+        std::fs::write(out_dir.join("rel.rs"), b"pub const REL: u32 = 1;").expect("write rel v1");
+        record_build_script_blocking(&config, &bs_cache, &pending1, true, stdout);
+        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+
+        retarget_symlink(&v2, &current);
+        let BuildScriptPlanDecision::Run(pending2) = plan() else {
+            panic!("retargeted relative rerun-if-changed symlink must miss");
+        };
+        std::fs::write(out_dir.join("rel.rs"), b"pub const REL: u32 = 2;").expect("write rel v2");
+        record_build_script_blocking(&config, &bs_cache, &pending2, true, stdout);
+
+        std::fs::remove_dir_all(&out_dir).expect("clean out");
+        std::fs::create_dir_all(&out_dir).expect("recreate out");
+        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+        assert_eq!(
+            std::fs::read(out_dir.join("rel.rs")).expect("read rel v2"),
+            b"pub const REL: u32 = 2;"
+        );
+    }
+
+    #[test]
+    fn unsupported_manifest_format_version_is_rejected() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let manifest_dir = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let out_dir = target_dir.join("build/demo/out");
+        let real_exe = target_dir.join("build/demo/build_script_build.stow-real");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        std::fs::create_dir_all(&out_dir).expect("out dir");
+        std::fs::write(&real_exe, b"binary-v1").expect("real exe");
+
+        let config = test_config(&cache_dir, true);
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = test_toolchain(tmp.path());
+        let sources = registry_sources();
+        let roots = OutputRoots::new(target_dir, None);
+        let env = base_env(&manifest_dir, &out_dir);
+
+        let BuildScriptPlanDecision::Run(pending) = plan_build_script_blocking(
+            &config,
+            &bs_cache,
+            &cc_cache,
+            &toolchain,
+            &sources,
+            &roots,
+            &real_exe,
+            &[],
+            env.clone(),
+            tmp.path(),
+        ) else {
+            panic!("first run must miss");
+        };
+        record_build_script_blocking(&config, &bs_cache, &pending, true, b"cargo:rustc-cfg=ok\n");
+
+        let manifest_path = super::build_scripts_cache_dir(&config)
+            .join(&pending.cache_key)
+            .join(super::PORTABLE_SLOT_NAME)
+            .join(super::MANIFEST_FILE_NAME);
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("read manifest"))
+                .expect("parse manifest");
+        raw["format_version"] = serde_json::json!(1);
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec(&raw).expect("serialize v1 manifest"),
+        )
+        .expect("write v1 manifest");
+
+        assert!(
+            matches!(
+                plan_build_script_blocking(
+                    &config,
+                    &bs_cache,
+                    &cc_cache,
+                    &toolchain,
+                    &sources,
+                    &roots,
+                    &real_exe,
+                    &[],
+                    env,
+                    tmp.path(),
+                ),
+                BuildScriptPlanDecision::Run(_)
+            ),
+            "format_version=1 manifest must be rejected with no fallback"
         );
     }
 }
