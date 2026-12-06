@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the glibc-2.28 sysroot into <sysroot-dir>/<arch>.
 #
-# Usage: ci/glibc-sysroot/install.sh <sysroot-dir>
+# Usage: ci/glibc-sysroot/install.sh <sysroot-dir> [<debs-dir>]
 #
 # stow#336: rustc dlopen's proc-macros and linked dylibs on the
 # *user's* machine, so every ELF the cache serves must load on the
@@ -17,9 +17,10 @@
 # sscanf/strtol to `__isoc23_*` symbols 2.28 cannot serve.
 #
 # The deb manifest is ci/glibc-sysroot-debs.txt, read relative
-# to this script's repository; debs come from archive.debian.org,
-# buster's canonical mirror, and the extracted tree caches keyed
-# by the manifest hash so each runner image downloads it once.
+# to this script's repository; debs come from archive.debian.org
+# (or a caller-supplied <debs-dir> unpacked from the signed GHCR
+# Linux builder environment) and are always sha256-verified before
+# extraction.
 #
 # The install is atomic: debs extract into a sibling temp dir and
 # `mv` lands the tree only once every arch is extracted and every
@@ -31,21 +32,31 @@
 # errors and the following checksum verification fail immediately.
 set -euo pipefail
 
-sysroot="${1:?usage: install.sh <sysroot-dir>}"
+sysroot="${1:?usage: install.sh <sysroot-dir> [<debs-dir>]}"
+debs_arg="${2:-}"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 manifest="$repo_root/ci/glibc-sysroot-debs.txt"
 
-debs="$(mktemp -d)"
+if [ -n "$debs_arg" ]; then
+    mkdir -p "$debs_arg"
+    debs="$(cd "$debs_arg" && pwd)"
+    cleanup_debs=""
+else
+    debs="$(mktemp -d)"
+    cleanup_debs="$debs"
+fi
 staging="${sysroot}.tmp.$$"
-trap 'rm -rf "$debs" "$staging"' EXIT
+trap 'rm -rf ${cleanup_debs:+"$cleanup_debs"} ${staging:+"$staging"}' EXIT
 
 mkdir -p "$staging"
 cd "$debs"
 # sha256, local filename, URL — one line per deb.
 while read -r sha file url; do
     case "$sha" in ''|\#*) continue;; esac
-    curl -fsSL --connect-timeout 15 --max-time 60 \
-        --retry 10 --retry-connrefused --retry-max-time 300 -o "$file" "$url"
+    if [ ! -f "$file" ]; then
+        curl -fsSL --connect-timeout 15 --max-time 60 \
+            --retry 10 --retry-connrefused --retry-max-time 300 -o "$file" "$url"
+    fi
     echo "$sha  $file" | sha256sum -c --quiet
 done < "$manifest"
 for arch in x86_64 aarch64; do
