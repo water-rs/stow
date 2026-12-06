@@ -3840,6 +3840,7 @@ fn run_build_script_capturing_stdout(
 fn run_cc_preprocessed_step(
     connection: &mut daemon::client::WrapperConnection,
     compiler: &cc::ResolvedCompiler,
+    ambient_env: &[(OsString, OsString)],
     compiler_args: &[OsString],
     cwd: &Path,
     out_dir: Option<&std::ffi::OsStr>,
@@ -3847,6 +3848,7 @@ fn run_cc_preprocessed_step(
 ) -> stow_types::error::Result<std::process::ExitStatus> {
     let prepared = match futures_lite::future::block_on(cc::preprocess_for_daemon(
         compiler,
+        ambient_env,
         compiler_args,
         cwd,
         out_dir,
@@ -3966,6 +3968,7 @@ fn run_cc_session(
         } => run_cc_preprocessed_step(
             &mut connection,
             compiler,
+            &ambient_env,
             compiler_args,
             &cwd,
             out_dir.as_deref(),
@@ -6644,25 +6647,29 @@ fn hash_path_source_blocking(inputs: &PathSourceInputs) -> std::io::Result<(Stri
             if let Ok(output_text) = std::fs::read_to_string(&output_file) {
                 for raw in parse_rerun_if_changed_paths(&output_text) {
                     let candidate = Path::new(&raw);
-                    let resolved = if candidate.is_relative() {
+                    let declared = if candidate.is_relative() {
                         inputs.manifest_dir.join(candidate)
                     } else {
                         candidate.to_path_buf()
                     };
-                    let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-                    if resolved.starts_with(&inputs.manifest_dir) || resolved.starts_with(out_dir) {
+                    let canonical =
+                        std::fs::canonicalize(&declared).unwrap_or_else(|_| declared.clone());
+                    if canonical.starts_with(&inputs.manifest_dir) || canonical.starts_with(out_dir)
+                    {
                         continue;
                     }
                     hasher.update(b"rerun-if-changed\0");
                     hasher.update(raw.as_bytes());
                     hasher.update(b"\0");
-                    if resolved.is_file() {
+                    if canonical.is_file() {
                         hasher.update(b"file\0");
-                        hash_file_into(&mut hasher, &resolved)?;
-                        tracked_files.push(resolved);
-                    } else if resolved.is_dir() {
+                        hash_file_into(&mut hasher, &canonical)?;
+                        // Record the declared lexical path in `.d` dep-info so
+                        // Cargo invalidates when a tracked symlink is retargeted.
+                        tracked_files.push(declared);
+                    } else if canonical.is_dir() {
                         hasher.update(b"dir\0");
-                        for (rel, path) in collect_sorted_tree_files(&resolved, &[], false)? {
+                        for (rel, path) in collect_sorted_tree_files(&declared, &[], false)? {
                             hasher.update(rel.as_bytes());
                             hasher.update(b"\0");
                             hash_file_into(&mut hasher, &path)?;
@@ -10571,5 +10578,81 @@ mod tests {
             warm_out.join("libdemo-fedcba9876543210.rlib").exists(),
             "served rlib must be materialized in warm target dir"
         );
+    }
+
+    /// `hash_path_source_blocking` checks canonical containment against
+    /// `manifest_dir`/`out_dir` and hashes the target contents, but pushes the
+    /// declared lexical path into `tracked_files` so `.d` dep-info watches the
+    /// symlink itself rather than only its previous target.
+    #[cfg(unix)]
+    #[test]
+    fn hash_path_source_tracks_lexical_symlink_for_rerun_if_changed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        let manifest_dir = root.join("pkg");
+        let src_dir = manifest_dir.join("src");
+        let build_out = root.join("target/debug/build/pkg-1234/out");
+        let external = root.join("external");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::create_dir_all(&build_out).expect("mkdir build out");
+        std::fs::create_dir_all(&external).expect("mkdir external");
+
+        let input_path = src_dir.join("lib.rs");
+        std::fs::write(&input_path, "pub fn x() {}\n").expect("write lib.rs");
+
+        // External target + symlink outside manifest_dir.
+        let ext_target = external.join("target_v1.txt");
+        std::fs::write(&ext_target, "v1").expect("write ext_target");
+        let ext_link = external.join("link.txt");
+        std::os::unix::fs::symlink(&ext_target, &ext_link).expect("symlink ext_link");
+
+        // External symlink pointing INSIDE manifest_dir: must still be skipped
+        // by canonical containment.
+        let inside_file = manifest_dir.join("inside.txt");
+        std::fs::write(&inside_file, "inside").expect("write inside.txt");
+        let inside_link = external.join("to_inside.txt");
+        std::os::unix::fs::symlink(&inside_file, &inside_link).expect("symlink inside_link");
+
+        let output_file = build_out.parent().expect("parent").join("output");
+        std::fs::write(
+            &output_file,
+            format!(
+                "cargo::rerun-if-changed={}\ncargo::rerun-if-changed={}\n",
+                ext_link.display(),
+                inside_link.display(),
+            ),
+        )
+        .expect("write build script output");
+
+        let inputs = super::PathSourceInputs {
+            manifest_dir,
+            input_path,
+            build_script_out_dir: Some(build_out),
+            skip_dirs: Vec::new(),
+        };
+        let (digest_v1, tracked) = super::hash_path_source_blocking(&inputs).expect("hash");
+
+        assert!(
+            tracked.contains(&ext_link),
+            "tracked_files must contain declared symlink {}: {tracked:?}",
+            ext_link.display()
+        );
+        assert!(
+            !tracked.contains(&ext_target),
+            "tracked_files must record lexical symlink, not canonical target {}: {tracked:?}",
+            ext_target.display()
+        );
+        assert!(
+            !tracked.contains(&inside_link),
+            "symlink whose canonical target is inside manifest_dir must stay skipped: {tracked:?}"
+        );
+
+        // Retargeting the symlink changes the digest.
+        let ext_target_v2 = external.join("target_v2.txt");
+        std::fs::write(&ext_target_v2, "v2").expect("write ext_target_v2");
+        std::fs::remove_file(&ext_link).expect("remove old symlink");
+        std::os::unix::fs::symlink(&ext_target_v2, &ext_link).expect("retarget symlink");
+        let (digest_v2, _) = super::hash_path_source_blocking(&inputs).expect("rehash");
+        assert_ne!(digest_v1, digest_v2);
     }
 }
