@@ -483,16 +483,30 @@ async fn mount_default_fuse<P: Processes>(daemon: &Daemon<P>) {
         Ok((config, uses_build_dir))
     })
     .await
-        && default_config.fuse
         && uses_build_dir
     {
-        let handles = daemon
-            .table
-            .handles_for(default_config.cache_dir.clone())
+        if default_config.fuse {
+            let handles = daemon
+                .table
+                .handles_for(default_config.cache_dir.clone())
+                .await;
+            handles
+                .ensure_fuse_mounted(&default_config.cache_dir, true)
+                .await;
+        } else {
+            let cache_dir = default_config.cache_dir;
+            let _ = blocking(move || {
+                if let Err(error) = crate::fuse_cow::recover_stale_mount(&cache_dir) {
+                    tracing::warn!(
+                        %error,
+                        cache_dir = %cache_dir.display(),
+                        "failed to clear stale FUSE mount on daemon startup"
+                    );
+                }
+                Ok(())
+            })
             .await;
-        handles
-            .ensure_fuse_mounted(&default_config.cache_dir, true)
-            .await;
+        }
     }
 }
 

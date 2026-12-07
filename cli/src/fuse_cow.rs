@@ -41,9 +41,14 @@ use std::sync::Arc;
 /// zero-byte copy-on-write stubs, and `.stow-cow-blobs/`.
 pub const BUILD_DIR_BACKING: &str = "build-dir-backing";
 
+/// Prefix for internal directories inside `build-dir-backing/` (`.stow-cow-blobs`,
+/// `.stow-cow-unlinked`) that build-directory sweeps must never treat as workspaces.
+pub const COW_INTERNAL_PREFIX: &str = ".stow-cow-";
+
 #[cfg(target_os = "linux")]
 pub use linux::{
-    FuseMount, ensure_mounted, gc_unreferenced_blobs, is_fuse_mount, try_virtual_clone,
+    FuseMount, ensure_mounted, gc_unreferenced_blobs, is_fuse_mount, recover_stale_mount,
+    try_virtual_clone,
 };
 
 /// Handle to an active FUSE mount for one cache directory. Dropping it
@@ -65,6 +70,19 @@ pub const fn ensure_mounted(_cache_dir: &Path, _enabled: bool) -> Option<Arc<Fus
 #[must_use]
 pub const fn is_fuse_mount(_path: &Path) -> bool {
     false
+}
+
+/// Unmount a stale (`ENOTCONN`) Linux FUSE mount at `<cache_dir>/build-dir/`
+/// left behind after an abrupt daemon exit. Returns `Ok(true)` if a stale
+/// mount was unmounted, or `Ok(false)` otherwise. Inert on non-Linux platforms.
+///
+/// # Errors
+///
+/// Never fails on non-Linux platforms.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+pub const fn recover_stale_mount(_cache_dir: &Path) -> io::Result<bool> {
+    Ok(false)
 }
 
 /// Create a virtual copy-on-write clone of `source` at `staged` if `staged`
@@ -260,19 +278,13 @@ mod linux {
         let mountpoint = cache_dir.join(BUILD_DIR_PARENT);
         let backing_dir = cache_dir.join(BUILD_DIR_BACKING);
 
-        if is_stale_fuse_mount(&mountpoint) {
+        if let Err(error) = recover_stale_mount(cache_dir) {
             tracing::warn!(
+                %error,
                 mountpoint = %mountpoint.display(),
-                "detected stale FUSE mount (ENOTCONN); unmounting before remount"
+                "failed to clear stale FUSE mount; falling back to byte copies"
             );
-            if let Err(error) = lazy_unmount(&mountpoint) {
-                tracing::warn!(
-                    %error,
-                    mountpoint = %mountpoint.display(),
-                    "failed to clear stale FUSE mount; falling back to byte copies"
-                );
-                return None;
-            }
+            return None;
         }
 
         if is_fuse_mount(&mountpoint) {
@@ -430,31 +442,84 @@ mod linux {
         })
     }
 
-    /// Whether `path` currently resides on a FUSE filesystem.
-    #[must_use]
-    pub fn is_fuse_mount(path: &Path) -> bool {
-        statfs_type(path) == Some(FUSE_SUPER_MAGIC)
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FuseMountState {
+        Absent,
+        Active,
+        Stale,
     }
 
-    fn is_stale_fuse_mount(path: &Path) -> bool {
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => false,
-            Err(error) => error.raw_os_error() == Some(libc::ENOTCONN),
+    /// Probe whether `path` is an active FUSE mount, a disconnected (`ENOTCONN`)
+    /// FUSE mount, or not a FUSE mount.
+    ///
+    /// Checking `statfs` alongside `symlink_metadata` is essential because
+    /// [`ATTR_TTL`] caches the root inode's attributes in the kernel VFS for
+    /// 300 seconds: right after a daemon crash (`SIGKILL`), `lstat` still
+    /// succeeds from the attribute cache while `statfs` issues `FUSE_STATFS`
+    /// and immediately surfaces `ENOTCONN` (stow#1856).
+    fn probe_mount(path: &Path) -> FuseMountState {
+        if let Err(error) = std::fs::symlink_metadata(path) {
+            return if error.raw_os_error() == Some(libc::ENOTCONN) {
+                FuseMountState::Stale
+            } else {
+                FuseMountState::Absent
+            };
+        }
+        match statfs_type_result(path) {
+            Ok(FUSE_SUPER_MAGIC) => FuseMountState::Active,
+            Err(libc::ENOTCONN) => FuseMountState::Stale,
+            Ok(_) | Err(_) => FuseMountState::Absent,
         }
     }
 
+    /// Whether `path` currently resides on an active FUSE filesystem.
+    #[must_use]
+    pub fn is_fuse_mount(path: &Path) -> bool {
+        probe_mount(path) == FuseMountState::Active
+    }
+
+    fn is_stale_fuse_mount(path: &Path) -> bool {
+        probe_mount(path) == FuseMountState::Stale
+    }
+
+    /// Unmount a stale (`ENOTCONN`) FUSE mount at `<cache_dir>/build-dir/`
+    /// left behind after an abrupt daemon exit. Returns `Ok(true)` when a
+    /// stale mount was detected and unmounted, or `Ok(false)` when no stale
+    /// mount is present.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unmount error if `fusermount3 -uz` / `fusermount -uz`
+    /// cannot clear the stale mountpoint.
+    pub fn recover_stale_mount(cache_dir: &Path) -> io::Result<bool> {
+        let mountpoint = cache_dir.join(BUILD_DIR_PARENT);
+        if !is_stale_fuse_mount(&mountpoint) {
+            return Ok(false);
+        }
+        tracing::warn!(
+            mountpoint = %mountpoint.display(),
+            "detected stale FUSE mount (ENOTCONN); unmounting"
+        );
+        lazy_unmount(&mountpoint)?;
+        Ok(true)
+    }
+
     fn statfs_type(path: &Path) -> Option<libc::c_long> {
-        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        statfs_type_result(path).ok()
+    }
+
+    fn statfs_type_result(path: &Path) -> Result<libc::c_long, i32> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
         let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
         // SAFETY: `c_path` is NUL-terminated and `stat` is a writable `statfs`.
         let rc = unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) };
         if rc != 0 {
-            return None;
+            return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
         }
         // SAFETY: `statfs` succeeded and initialized the struct.
         // `f_type` is `c_long` on glibc and `c_ulong` on musl.
         #[allow(clippy::cast_possible_wrap, clippy::unnecessary_cast)]
-        Some(unsafe { stat.assume_init() }.f_type as libc::c_long)
+        Ok(unsafe { stat.assume_init() }.f_type as libc::c_long)
     }
 
     fn lazy_unmount(mountpoint: &Path) -> io::Result<()> {
