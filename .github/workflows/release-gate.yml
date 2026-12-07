@@ -1,24 +1,15 @@
 name: Release gate
 
-# The full Nightly certification every release must pass: the full `test.yml`
-# workspace suite (nextest across platforms, lint, edge-idle), the mock
-# end-to-end, the traffic-cost and preheat-cost tests, and the release flow.
-# Passing every leg certifies a commit, and a certified commit gets its
-# release PR: release-plz's version bump and changelog on top of exactly that
-# commit. A run certifies `inputs.sha`, or the head of the ref it was
-# dispatched on, in one of two ways —
-# nightly (03:00 ET): the edge Cron Trigger dispatches this workflow on its
-# own release tag (`STOW_PERIODIC_WORKFLOWS`, stow#1121); that run only
-# runs `trampoline`, which dispatches the certification on `main` with
-# `nightly=true` (its `test` call also refreshes the rust caches saved from
-# `main`'s ref);
-# by name: an operator dispatches it on `main` with `sha` set to the commit
-# to release, or without it for `main`'s head, for a release during the day.
-# Every certification runs the full Nightly matrix with no skipped legs.
-# A failed nightly files or updates the `nightly` issue and opens nothing.
+# On-demand release certification: runs only the legs affected by what changed
+# since the last certified commit (or scoped to `component=cli` for standalone
+# `stow-cli` releases without running scheduler/edge cost legs), with `full`
+# available to force every leg unconditionally. Passing every required leg
+# certifies the commit (`Certified` or `Certified (cli)`) and opens its
+# release-plz PR.
 #
-# `release-plz.yml` releases a release PR's head commit only when its
-# parent carries the `Certified` commit status this workflow sets.
+# `release-plz.yml` releases a release PR's head commit only when its parent
+# carries the matching certification status (`Certified`, or `Certified (cli)`
+# when the PR bumps `stow-cli` alone).
 on:
   workflow_dispatch:
     inputs:
@@ -27,6 +18,15 @@ on:
         required: false
         default: ""
         type: string
+      component:
+        description: "Certification scope: all (on-demand diff), cli (stow-cli only), or full (every leg)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - cli
+          - full
       nightly:
         description: "Report the result on the `nightly` issue (set by the nightly trampoline)"
         required: false
@@ -48,10 +48,10 @@ on:
         default: ""
         type: string
 
-# One certification per commit; runs are records and never cancel one
-# another.
+# One certification per (component, commit); runs are records and never cancel
+# one another.
 concurrency:
-  group: release-gate-${{ inputs.sha || github.sha }}
+  group: release-gate-${{ inputs.component || 'all' }}-${{ inputs.sha || github.sha }}
   cancel-in-progress: false
 
 env:
@@ -115,30 +115,134 @@ jobs:
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-  # Every certified commit must pass the full workspace test, lint and
-  # edge-idle suite on the exact target commit.
-  test:
+  # Determines which certification legs must run for the target commit under
+  # on-demand triggering (`component=all` diffs against the latest certified
+  # commit on `origin/main`; `component=cli` certifies `stow-cli` alone without
+  # scheduler/preheat cost legs; `component=full` runs every leg).
+  scope:
     needs: resolve
     if: github.ref_type != 'tag'
+    name: Affected certification scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: read
+    outputs:
+      base: ${{ steps.compute.outputs.base }}
+      run-test: ${{ steps.compute.outputs.run-test }}
+      test-full: ${{ steps.compute.outputs.test-full }}
+      test-packages: ${{ steps.compute.outputs.test-packages }}
+      run-mock-e2e: ${{ steps.compute.outputs.run-mock-e2e }}
+      run-traffic-cost: ${{ steps.compute.outputs.run-traffic-cost }}
+      run-preheat-cost: ${{ steps.compute.outputs.run-preheat-cost }}
+      run-production-wave: ${{ steps.compute.outputs.run-production-wave }}
+      run-projection: ${{ steps.compute.outputs.run-projection }}
+      run-release-flow: ${{ steps.compute.outputs.run-release-flow }}
+      run-tools: ${{ steps.compute.outputs.run-tools }}
+      tools-variants: ${{ steps.compute.outputs.tools-variants }}
+      status-context: ${{ steps.compute.outputs.status-context }}
+      release-plz-args: ${{ steps.compute.outputs.release-plz-args }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find latest certified base commit
+        id: base
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ needs.resolve.outputs.sha }}
+          COMPONENT: ${{ inputs.component || 'all' }}
+        run: |
+          set -euo pipefail
+          base=""
+          if [ "$COMPONENT" != "full" ]; then
+            while IFS= read -r sha; do
+              ok="$(gh api "repos/$GH_REPO/commits/$sha/statuses?per_page=100" \
+                --jq '[.[] | select(.state == "success" and .creator.login == "github-actions[bot]" and (.context == "Certified" or ($ENV.COMPONENT == "cli" and .context == "Certified (cli)")))] | length')"
+              if [ "$ok" -gt 0 ]; then
+                base="$sha"
+                break
+              fi
+            done < <(git rev-list --first-parent -n 50 "${TARGET_SHA}^" 2>/dev/null || true)
+            if [ -z "$base" ] && [ "$COMPONENT" = "cli" ]; then
+              cli_tag="$(git tag --merged "$TARGET_SHA" --list 'stow-cli/v*' --sort=-version:refname | head -n 1 || true)"
+              if [ -n "$cli_tag" ]; then
+                base="$(git rev-parse "${cli_tag}^{commit}")"
+              fi
+            fi
+          fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+          changed_file="$RUNNER_TEMP/changed-files.txt"
+          if [ -n "$base" ]; then
+            git diff --name-only "$base" "$TARGET_SHA" > "$changed_file"
+          else
+            : > "$changed_file"
+          fi
+          echo "changed_file=$changed_file" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        if: (inputs.component || 'all') == 'all' && steps.base.outputs.sha != ''
+        with:
+          toolchain: stable
+      - name: Select affected packages
+        id: affected
+        if: (inputs.component || 'all') == 'all' && steps.base.outputs.sha != ''
+        uses: lexoliu/affected-crates@1a475cb34d6a6f29fb98d65fd4f88471e8749d31 # v0.0.1
+        with:
+          version: v0.0.1
+          base: ${{ steps.base.outputs.sha }}
+          rules: .github/affected-rules.toml
+          locked: "true"
+      - name: Compute certification leg scope
+        id: compute
+        env:
+          COMPONENT: ${{ inputs.component || 'all' }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          REPORT_JSON: ${{ steps.affected.outputs.report }}
+          CHANGED_FILE: ${{ steps.base.outputs.changed_file }}
+        run: |
+          set -euo pipefail
+          report_file="$RUNNER_TEMP/affected-report.json"
+          if [ -n "$REPORT_JSON" ]; then
+            printf '%s\n' "$REPORT_JSON" > "$report_file"
+          else
+            : > "$report_file"
+          fi
+          python3 .github/scripts/release-gate-scope.py \
+            --component "$COMPONENT" \
+            --base "$BASE_SHA" \
+            --report-file "$report_file" \
+            --changed-files-file "$CHANGED_FILE"
+
+  # Runs `test.yml` scoped to affected packages (or `stow-cli` for `component=cli`,
+  # or full workspace when `test-full=true`).
+  test:
+    needs: [resolve, scope]
+    if: github.ref_type != 'tag' && needs.scope.outputs.run-test == 'true'
     name: Test suite
     uses: ./.github/workflows/test.yml
     permissions:
       contents: read
     with:
       ref: ${{ needs.resolve.outputs.sha }}
-      full: true
+      base: ${{ needs.scope.outputs.base }}
+      packages: ${{ needs.scope.outputs.test-packages }}
+      full: ${{ needs.scope.outputs.test-full == 'true' }}
 
-  # Build every gate tool variant once for this certification run.
+  # Build only the gate tool variants required by the selected certification legs.
   tools:
-    needs: resolve
-    if: github.ref_type != 'tag'
+    needs: [resolve, scope]
+    if: github.ref_type != 'tag' && needs.scope.outputs.run-tools == 'true'
     name: Gate tools (${{ matrix.variant }})
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        variant: [production, preheat, mock]
+        variant: ${{ fromJson(needs.scope.outputs.tools-variants) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -171,8 +275,8 @@ jobs:
           if-no-files-found: error
 
   mock-e2e:
-    needs: [resolve, tools]
-    if: github.ref_type != 'tag'
+    needs: [resolve, scope, tools]
+    if: github.ref_type != 'tag' && needs.scope.outputs.run-mock-e2e == 'true'
     name: Mock end-to-end
     runs-on: ubuntu-26.04
     permissions:
@@ -243,8 +347,8 @@ jobs:
   # the `small`, `large` and `after` budget reports. Coverage and every
   # budget stay identical to a serial `scripts/traffic-cost.sh` run.
   traffic-cost:
-    needs: [resolve, tools]
-    if: github.ref_type != 'tag'
+    needs: [resolve, scope, tools]
+    if: github.ref_type != 'tag' && needs.scope.outputs.run-traffic-cost == 'true'
     name: Traffic cost (${{ matrix.phase }})
     runs-on: ubuntu-26.04
     timeout-minutes: 60
@@ -302,8 +406,8 @@ jobs:
   # bulk-row growth (`small` → `large`), and peak serialized DO wall
   # (`small` and `after`) over the parallel `traffic-cost` legs' reports.
   traffic-cost-verdict:
-    needs: [resolve, tools, traffic-cost]
-    if: github.ref_type != 'tag'
+    needs: [resolve, scope, tools, traffic-cost]
+    if: github.ref_type != 'tag' && needs.scope.outputs.run-traffic-cost == 'true'
     name: Traffic cost verdict
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -338,8 +442,8 @@ jobs:
   # their dependency graphs share no nodes and every `CI_TARGET_TRIPLES`
   # entry still runs through the full wave + resubmit + report checks.
   preheat-cost:
-    needs: [resolve, tools]
-    if: github.ref_type != 'tag'
+    needs: [resolve, scope, tools]
+    if: github.ref_type != 'tag' && needs.scope.outputs.run-preheat-cost == 'true'
     name: Preheat cost (${{ matrix.family }})
     runs-on: ubuntu-26.04
     timeout-minutes: 40
@@ -402,8 +506,8 @@ jobs:
   # `preheat/projects.toml` so every project resolves concurrently and the
   # projection merges and deduplicates all 5 lanes identically.
   production-wave:
-    needs: [resolve, tools]
-    if: github.ref_type != 'tag'
+    needs: [resolve, scope, tools]
+    if: github.ref_type != 'tag' && needs.scope.outputs.run-production-wave == 'true'
     name: Production wave (${{ matrix.shard }})
     runs-on: ubuntu-26.04
     timeout-minutes: 55
@@ -458,8 +562,8 @@ jobs:
   # to release-plz, to a script or to the mock that breaks the flow fails
   # the certification rather than the release it would have gated.
   release-flow:
-    needs: [resolve, tools]
-    if: github.ref_type != 'tag'
+    needs: [resolve, scope, tools]
+    if: github.ref_type != 'tag' && needs.scope.outputs.run-release-flow == 'true'
     name: Release flow
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -494,11 +598,12 @@ jobs:
   projection:
     needs:
       - resolve
+      - scope
       - tools
       - traffic-cost
       - preheat-cost
       - production-wave
-    if: github.ref_type != 'tag'
+    if: github.ref_type != 'tag' && needs.scope.outputs.run-projection == 'true'
     name: Monthly projection
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -573,11 +678,12 @@ jobs:
 
   # One verdict for the certification, built like test.yml's `CI gate`: it
   # needs every leg, `if: always()` runs it past a failed or cancelled need,
-  # and the verdict requires every leg to succeed — no skipped leg can earn
-  # `Certified`. `release-pr` and the nightly report read it.
+  # requires `resolve` and `scope` to succeed, and requires every selected leg
+  # to succeed (skipped legs are only those `scope` excluded as unaffected).
   gate:
     needs:
       - resolve
+      - scope
       - test
       - tools
       - mock-e2e
@@ -608,22 +714,20 @@ jobs:
             echo "Release gate needs: must name every other job in release-gate.yml" >&2
             exit 1
           fi
-      - name: Every leg succeeded
+      - name: Every selected leg succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$NEEDS" | jq -e '[.[].result] | all(. == "success")' > /dev/null
+          echo "$NEEDS" | jq -e '.resolve.result == "success" and .scope.result == "success" and ([.[].result] | all(. == "success" or . == "skipped"))' > /dev/null
 
   # A passed gate certifies the commit: release-plz opens the release PR from
-  # it and the `Certified` status is set on it. The release PR's head is the
-  # certified commit plus the version bump, and `release-plz.yml` releases
-  # that head only. The release PR App's token opens the PR so its own
-  # checks run; the status is written with the run's GITHUB_TOKEN, the one
-  # identity the release job accepts it from.
+  # it and the certification status (`Certified` or `Certified (cli)`) is set
+  # on it. The release PR's head is the certified commit plus the version bump,
+  # and `release-plz.yml` releases that head only.
   release-pr:
-    needs: [resolve, gate]
-    if: always() && needs.resolve.result == 'success' && needs.gate.result == 'success'
+    needs: [resolve, scope, gate]
+    if: always() && needs.resolve.result == 'success' && needs.scope.result == 'success' && needs.gate.result == 'success'
     name: Release PR
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -651,6 +755,8 @@ jobs:
           CERTIFIED_SHA: ${{ needs.resolve.outputs.sha }}
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           STATUS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STATUS_CONTEXT: ${{ needs.scope.outputs.status-context }}
+          RELEASE_PLZ_ARGS: ${{ needs.scope.outputs.release-plz-args }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: scripts/release-pr.sh "$CERTIFIED_SHA"
 
@@ -663,6 +769,7 @@ jobs:
   nightly-report:
     needs:
       - resolve
+      - scope
       - test
       - tools
       - mock-e2e

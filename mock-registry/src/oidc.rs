@@ -39,6 +39,21 @@ const SHA256_DIGEST_INFO_PREFIX: [u8; 19] = [
     0x00, 0x04, 0x20,
 ];
 
+/// The release tag ref of `stow-edge`'s own `edge/Cargo.toml` version — the
+/// exact ref the edge under test admits.
+fn default_edge_release_ref() -> String {
+    let manifest = include_str!("../../edge/Cargo.toml");
+    let version = manifest
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("version = \"")
+                .and_then(|rest| rest.strip_suffix('"'))
+        })
+        .expect("edge/Cargo.toml declares package version");
+    stow_types::trusted_builder::ReleaseTag::for_crate_version(version).git_ref()
+}
+
 /// `stow-mock-registry oidc-token` — one workflow run's identity.
 #[derive(Debug, Clone, Args)]
 pub struct OidcTokenArgs {
@@ -47,8 +62,8 @@ pub struct OidcTokenArgs {
     #[arg(long)]
     workflow: String,
     /// The ref the run executes at; its workflow is read at the same ref.
-    /// Defaults to this build's release tag, the ref the edge admits.
-    #[arg(long = "ref", default_value_t = format!("refs/tags/{}", stow_types::trusted_builder::RELEASE_TAG))]
+    /// Defaults to `stow-edge`'s release tag, the ref the edge admits.
+    #[arg(long = "ref", default_value_t = default_edge_release_ref())]
     git_ref: String,
     /// The login that triggered the run.
     #[arg(long, default_value = "stow-mock-operator")]

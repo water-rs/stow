@@ -151,41 +151,34 @@ fn test_workflow_supports_workflow_call() {
         );
     }
 
-    assert_eq!(
-        at(&wf, "on.workflow_call.inputs.ref.type")
-            .map(scalar)
-            .as_deref(),
-        Some("string")
-    );
-    assert_eq!(
-        at(&wf, "on.workflow_call.inputs.ref.default")
-            .map(scalar)
-            .as_deref(),
-        Some("")
-    );
-    assert_eq!(
-        at(&wf, "on.workflow_call.inputs.full.type")
-            .map(scalar)
-            .as_deref(),
-        Some("boolean")
-    );
-    assert_eq!(
-        at(&wf, "on.workflow_call.inputs.full.default")
-            .map(scalar)
-            .as_deref(),
-        Some("false")
-    );
+    for (input, expected_type, expected_default) in [
+        ("ref", "string", ""),
+        ("base", "string", ""),
+        ("packages", "string", ""),
+        ("full", "boolean", "false"),
+    ] {
+        assert_eq!(
+            at(&wf, &format!("on.workflow_call.inputs.{input}.type"))
+                .map(scalar)
+                .as_deref(),
+            Some(expected_type)
+        );
+        assert_eq!(
+            at(&wf, &format!("on.workflow_call.inputs.{input}.default"))
+                .map(scalar)
+                .as_deref(),
+            Some(expected_default)
+        );
+    }
 
-    // Full workflow calls skip merge_group diffing.
+    // Full workflow calls skip merge_group/affected-crates diffing; scoped
+    // workflow calls run `scope` against `inputs.base` or `inputs.packages`.
     let scope_if = at(&wf, "jobs.scope.if").map(scalar).expect("scope job if");
     assert!(
         scope_if.contains("github.event_name != 'pull_request'"),
         "{scope_if}"
     );
-    assert!(
-        scope_if.contains("!(github.event_name == 'workflow_call' && inputs.full)"),
-        "{scope_if}"
-    );
+    assert!(scope_if.contains("inputs.full"), "{scope_if}");
     let bump_step = steps_of(&wf, "jobs.scope.steps")
         .iter()
         .find(|step| field(step, "id").map(scalar).as_deref() == Some("bump"))
@@ -195,8 +188,9 @@ fn test_workflow_supports_workflow_call() {
         Some("github.event_name == 'merge_group'")
     );
 
-    // Every execution leg runs on workflow_call even when `scope` was skipped,
-    // checks out `inputs.ref || github.sha`, and stays gated on `!failure() && !cancelled()`.
+    // Every execution leg honors `scope` outputs on scoped `workflow_call`,
+    // runs unconditionally on `workflow_call` with `full: true`, checks out
+    // `inputs.ref || github.sha`, and stays gated on `!failure() && !cancelled()`.
     for job in ["test", "lint", "edge-idle"] {
         let cond =
             at(&wf, &format!("jobs.{job}.if")).map_or_else(|| panic!("jobs.{job}.if"), scalar);
@@ -205,8 +199,8 @@ fn test_workflow_supports_workflow_call() {
             "{job} must tolerate a skipped scope job without running after failure: {cond}"
         );
         assert!(
-            cond.contains("github.event_name == 'workflow_call'"),
-            "{job} must run on workflow_call: {cond}"
+            cond.contains("github.event_name == 'workflow_call' && (inputs.full"),
+            "{job} must scope workflow_call unless full is true: {cond}"
         );
         assert!(
             cond.contains("github.event_name == 'workflow_dispatch'"),
@@ -272,10 +266,32 @@ fn release_gate_trampoline_and_target_resolution() {
         "trampoline should not dispatch a duplicate test.yml run: {trampoline_run}"
     );
 
-    // No partial tag-diff scope job may skip certification legs.
-    assert!(
-        at(&wf, "jobs.scope").is_none(),
-        "release-gate.yml must not skip certification legs via a scope job"
+    // `component` selects on-demand scope (`all`), standalone CLI (`cli`), or
+    // unconditional certification (`full`).
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.component.default")
+            .map(scalar)
+            .as_deref(),
+        Some("all")
+    );
+    let components: BTreeSet<String> =
+        string_list(at(&wf, "on.workflow_dispatch.inputs.component.options"))
+            .into_iter()
+            .collect();
+    assert_eq!(
+        components,
+        BTreeSet::from(["all".to_owned(), "cli".to_owned(), "full".to_owned()])
+    );
+
+    // `scope` computes which legs are affected by changes since the last
+    // certified commit (or targeted `component`).
+    assert_eq!(
+        at(&wf, "jobs.scope.if").map(scalar).as_deref(),
+        Some("github.ref_type != 'tag'")
+    );
+    assert_eq!(
+        string_list(at(&wf, "jobs.scope.needs")),
+        vec!["resolve".to_owned()]
     );
 
     // `resolve` pins the exact commit and verifies an explicit `inputs.sha` is
@@ -297,67 +313,74 @@ fn release_gate_trampoline_and_target_resolution() {
 }
 
 #[test]
-fn release_gate_requires_full_nightly_certification() {
+fn release_gate_uses_on_demand_certification_scope() {
     let wf = load_yaml(".github/workflows/release-gate.yml");
 
-    // `test` calls `test.yml` with `full: true` and the exact target SHA.
+    // `test` calls `test.yml` scoped by `needs.scope.outputs.*` on the exact target SHA.
     assert_eq!(
         at(&wf, "jobs.test.uses").map(scalar).as_deref(),
         Some("./.github/workflows/test.yml")
     );
     assert_eq!(
         at(&wf, "jobs.test.if").map(scalar).as_deref(),
-        Some("github.ref_type != 'tag'")
+        Some("github.ref_type != 'tag' && needs.scope.outputs.run-test == 'true'")
     );
     assert_eq!(
         string_list(at(&wf, "jobs.test.needs")),
-        vec!["resolve".to_owned()]
+        vec!["resolve".to_owned(), "scope".to_owned()]
     );
     assert_eq!(
         at(&wf, "jobs.test.with.full").map(scalar).as_deref(),
-        Some("true")
+        Some("${{ needs.scope.outputs.test-full == 'true' }}")
     );
     assert_eq!(
         at(&wf, "jobs.test.with.ref").map(scalar).as_deref(),
         Some("${{ needs.resolve.outputs.sha }}")
     );
+    assert_eq!(
+        at(&wf, "jobs.test.with.base").map(scalar).as_deref(),
+        Some("${{ needs.scope.outputs.base }}")
+    );
+    assert_eq!(
+        at(&wf, "jobs.test.with.packages").map(scalar).as_deref(),
+        Some("${{ needs.scope.outputs.test-packages }}")
+    );
 
-    // `tools` unconditionally builds all three variants for the target SHA.
+    // `tools` builds only the variants required by the selected legs.
     assert_eq!(
         at(&wf, "jobs.tools.if").map(scalar).as_deref(),
-        Some("github.ref_type != 'tag'")
+        Some("github.ref_type != 'tag' && needs.scope.outputs.run-tools == 'true'")
     );
-    let variants: BTreeSet<String> = string_list(at(&wf, "jobs.tools.strategy.matrix.variant"))
-        .into_iter()
-        .collect();
     assert_eq!(
-        variants,
-        BTreeSet::from([
-            "mock".to_owned(),
-            "preheat".to_owned(),
-            "production".to_owned(),
-        ])
+        at(&wf, "jobs.tools.strategy.matrix.variant")
+            .map(scalar)
+            .as_deref(),
+        Some("${{ fromJson(needs.scope.outputs.tools-variants) }}")
     );
 
-    // Every heavy certification leg runs unconditionally on the resolved SHA.
-    for job in [
-        "mock-e2e",
-        "traffic-cost",
-        "preheat-cost",
-        "production-wave",
-        "release-flow",
+    // Every heavy certification leg is gated by its corresponding scope output
+    // and checks out the resolved SHA.
+    for (job, output_key) in [
+        ("mock-e2e", "run-mock-e2e"),
+        ("traffic-cost", "run-traffic-cost"),
+        ("preheat-cost", "run-preheat-cost"),
+        ("production-wave", "run-production-wave"),
+        ("release-flow", "run-release-flow"),
     ] {
         assert_eq!(
             at(&wf, &format!("jobs.{job}.if")).map(scalar).as_deref(),
-            Some("github.ref_type != 'tag'"),
-            "{job} must run unconditionally on every certification"
+            Some(
+                format!("github.ref_type != 'tag' && needs.scope.outputs.{output_key} == 'true'")
+                    .as_str()
+            ),
+            "{job} must be gated by needs.scope.outputs.{output_key}"
         );
         let needs: BTreeSet<String> = string_list(at(&wf, &format!("jobs.{job}.needs")))
             .into_iter()
             .collect();
         assert_eq!(
             needs,
-            BTreeSet::from(["resolve".to_owned(), "tools".to_owned()]),
+            BTreeSet::from(["resolve".to_owned(), "scope".to_owned(), "tools".to_owned()]),
             "{job} needs"
         );
         let checkout = steps_of(&wf, &format!("jobs.{job}.steps"))
@@ -374,6 +397,101 @@ fn release_gate_requires_full_nightly_certification() {
             "{job} must check out the resolved SHA"
         );
     }
+}
+
+#[test]
+fn release_gate_scope_script_behavior() {
+    // Exercise `.github/scripts/release-gate-scope.py` across CLI-only, edge,
+    // docs-only, and full certification cases.
+    let run_scope = |component: &str, base: &str, report: Option<&str>, changed: &[&str]| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report_path = dir.path().join("report.json");
+        let changed_path = dir.path().join("changed.txt");
+        if let Some(json) = report {
+            std::fs::write(&report_path, json).expect("write report");
+        }
+        std::fs::write(&changed_path, changed.join("\n")).expect("write changed");
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/scripts/release-gate-scope.py");
+        let mut cmd = std::process::Command::new("python3");
+        cmd.arg(&script)
+            .args(["--component", component, "--base", base])
+            .arg("--changed-files-file")
+            .arg(&changed_path);
+        if report.is_some() {
+            cmd.arg("--report-file").arg(&report_path);
+        }
+        let output = cmd.output().expect("run release-gate-scope.py");
+        assert!(
+            output.status.success(),
+            "release-gate-scope.py failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("utf8 stdout")
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect::<std::collections::BTreeMap<String, String>>()
+    };
+
+    // Standalone CLI certification skips all scheduler/preheat/wave cost legs.
+    let cli = run_scope("cli", "deadbeef", None, &["cli/src/lib.rs"]);
+    assert_eq!(cli["run-test"], "true");
+    assert_eq!(cli["test-packages"], "stow-cli");
+    assert_eq!(cli["run-mock-e2e"], "true");
+    assert_eq!(cli["run-traffic-cost"], "false");
+    assert_eq!(cli["run-preheat-cost"], "false");
+    assert_eq!(cli["run-production-wave"], "false");
+    assert_eq!(cli["run-projection"], "false");
+    assert_eq!(cli["run-release-flow"], "false");
+    assert_eq!(cli["tools-variants"], r#"["mock"]"#);
+    assert_eq!(cli["status-context"], "Certified (cli)");
+    assert_eq!(cli["release-plz-args"], "--package stow-cli");
+
+    // `all` with a CLI-only diff skips all cost legs too.
+    let cli_all = run_scope(
+        "all",
+        "deadbeef",
+        Some(r#"{"workspace": false, "affected": ["stow-cli", "stow-build"]}"#),
+        &["cli/src/lib.rs"],
+    );
+    assert_eq!(cli_all["run-test"], "true");
+    assert_eq!(cli_all["run-mock-e2e"], "true");
+    assert_eq!(cli_all["run-traffic-cost"], "false");
+    assert_eq!(cli_all["run-preheat-cost"], "false");
+    assert_eq!(cli_all["run-production-wave"], "false");
+    assert_eq!(cli_all["run-projection"], "false");
+    assert_eq!(cli_all["tools-variants"], r#"["mock"]"#);
+
+    // `all` with an edge diff runs the full cost + projection group.
+    let edge_all = run_scope(
+        "all",
+        "deadbeef",
+        Some(r#"{"workspace": false, "affected": ["stow-edge"]}"#),
+        &["edge/src/scheduler/object.rs"],
+    );
+    assert_eq!(edge_all["run-traffic-cost"], "true");
+    assert_eq!(edge_all["run-preheat-cost"], "true");
+    assert_eq!(edge_all["run-production-wave"], "true");
+    assert_eq!(edge_all["run-projection"], "true");
+    assert_eq!(
+        edge_all["tools-variants"],
+        r#"["production", "preheat", "mock"]"#
+    );
+
+    // `all` with a docs-only diff skips every heavy leg and tool build.
+    let docs_all = run_scope(
+        "all",
+        "deadbeef",
+        Some(r#"{"workspace": false, "affected": []}"#),
+        &["docs/DEPLOYMENT.md"],
+    );
+    assert_eq!(docs_all["run-test"], "false");
+    assert_eq!(docs_all["run-mock-e2e"], "false");
+    assert_eq!(docs_all["run-traffic-cost"], "false");
+    assert_eq!(docs_all["run-tools"], "false");
+    assert_eq!(docs_all["tools-variants"], "[]");
 }
 
 #[test]
@@ -405,7 +523,7 @@ fn release_gate_parallelizes_cost_legs_without_dropping_coverage() {
         at(&wf, "jobs.traffic-cost-verdict.if")
             .map(scalar)
             .as_deref(),
-        Some("github.ref_type != 'tag'")
+        Some("github.ref_type != 'tag' && needs.scope.outputs.run-traffic-cost == 'true'")
     );
     let verdict_needs: BTreeSet<String> = string_list(at(&wf, "jobs.traffic-cost-verdict.needs"))
         .into_iter()
@@ -414,6 +532,7 @@ fn release_gate_parallelizes_cost_legs_without_dropping_coverage() {
         verdict_needs,
         BTreeSet::from([
             "resolve".to_owned(),
+            "scope".to_owned(),
             "tools".to_owned(),
             "traffic-cost".to_owned(),
         ])
@@ -587,7 +706,7 @@ fn release_gate_projects_monthly_cloudflare_quotas() {
     // production-wave artifacts (stow#1820).
     assert_eq!(
         at(&wf, "jobs.projection.if").map(scalar).as_deref(),
-        Some("github.ref_type != 'tag'")
+        Some("github.ref_type != 'tag' && needs.scope.outputs.run-projection == 'true'")
     );
     let projection_needs: BTreeSet<String> = string_list(at(&wf, "jobs.projection.needs"))
         .into_iter()
@@ -596,6 +715,7 @@ fn release_gate_projects_monthly_cloudflare_quotas() {
         projection_needs,
         BTreeSet::from([
             "resolve".to_owned(),
+            "scope".to_owned(),
             "tools".to_owned(),
             "traffic-cost".to_owned(),
             "preheat-cost".to_owned(),
@@ -630,11 +750,12 @@ fn release_gate_projects_monthly_cloudflare_quotas() {
 fn release_gate_verdict_and_release_pr() {
     let wf = load_yaml(".github/workflows/release-gate.yml");
 
-    // `gate` covers every certification job — including `test` and
-    // `traffic-cost-verdict` — and requires every single leg to succeed (no
-    // skipped leg may certify a commit).
+    // `gate` covers every certification job — including `scope`, `test`, and
+    // `traffic-cost-verdict` — requires `resolve` and `scope` to succeed, and
+    // accepts `skipped` only for scope-excluded legs.
     let expected_gate_needs = BTreeSet::from([
         "resolve".to_owned(),
+        "scope".to_owned(),
         "test".to_owned(),
         "tools".to_owned(),
         "mock-e2e".to_owned(),
@@ -668,11 +789,13 @@ fn release_gate_verdict_and_release_pr() {
         .find(|run| run.contains("jq -e"))
         .expect("gate verdict step");
     assert!(
-        gate_verdict.contains(r#"all(. == "success")"#) && !gate_verdict.contains("skipped"),
-        "release-gate verdict must require every leg to succeed without skips: {gate_verdict}"
+        gate_verdict.contains(r#".resolve.result == "success" and .scope.result == "success""#)
+            && gate_verdict.contains(r#"all(. == "success" or . == "skipped")"#),
+        "release-gate verdict must require resolve/scope success and selected legs success: {gate_verdict}"
     );
 
-    // `release-pr` runs only after `gate` succeeds and certifies the resolved SHA.
+    // `release-pr` runs only after `gate` succeeds and certifies the resolved SHA
+    // under the scoped status context and release-plz arguments.
     let release_pr_if = at(&wf, "jobs.release-pr.if")
         .map(scalar)
         .expect("release-pr if");
@@ -693,6 +816,18 @@ fn release_gate_verdict_and_release_pr() {
             .map(scalar)
             .as_deref(),
         Some("${{ needs.resolve.outputs.sha }}")
+    );
+    assert_eq!(
+        at(release_pr_step, "env.STATUS_CONTEXT")
+            .map(scalar)
+            .as_deref(),
+        Some("${{ needs.scope.outputs.status-context }}")
+    );
+    assert_eq!(
+        at(release_pr_step, "env.RELEASE_PLZ_ARGS")
+            .map(scalar)
+            .as_deref(),
+        Some("${{ needs.scope.outputs.release-plz-args }}")
     );
 
     // `nightly-report` covers every certification job and runs only on nightly runs.
@@ -731,6 +866,7 @@ fn rollback_workflow_declarations_and_deploy_edge_tag_message() {
         inputs,
         BTreeSet::from([
             "target_tag".to_owned(),
+            "cli_target_tag".to_owned(),
             "bad_tag".to_owned(),
             "rollback_edge".to_owned(),
             "rollback_cli".to_owned(),
@@ -743,19 +879,25 @@ fn rollback_workflow_declarations_and_deploy_edge_tag_message() {
         at(&wf, "on.workflow_dispatch.inputs.target_tag.required")
             .map(scalar)
             .as_deref(),
-        Some("true")
+        Some("false")
+    );
+    assert_eq!(
+        at(&wf, "on.workflow_dispatch.inputs.cli_target_tag.required")
+            .map(scalar)
+            .as_deref(),
+        Some("false")
     );
     assert_eq!(
         at(&wf, "on.workflow_dispatch.inputs.rollback_edge.default")
             .map(scalar)
             .as_deref(),
-        Some("true")
+        Some("false")
     );
     assert_eq!(
         at(&wf, "on.workflow_dispatch.inputs.rollback_cli.default")
             .map(scalar)
             .as_deref(),
-        Some("true")
+        Some("false")
     );
     assert_eq!(
         at(&wf, "on.workflow_dispatch.inputs.dry_run.default")
@@ -1041,6 +1183,18 @@ fn distributed_cli_builds_static_musl() {
     );
 
     let release = load_yaml(".github/workflows/release.yml");
+    let release_tags: BTreeSet<String> = string_list(at(&release, "on.push.tags"))
+        .into_iter()
+        .collect();
+    assert_eq!(
+        release_tags,
+        BTreeSet::from(["stow-cli/v[0-9]*".to_owned()]),
+        "release.yml must trigger only on standalone stow-cli/v* tags"
+    );
+    assert!(
+        !string_list(at(&release, "on.pull_request.paths")).is_empty(),
+        "release.yml pull_request trigger must be path-filtered"
+    );
     let local_env = at(&release, "jobs.build-local-artifacts.env")
         .and_then(Value::as_mapping)
         .expect("build-local-artifacts env");

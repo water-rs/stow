@@ -1,10 +1,10 @@
 //! Identity of the GitHub Actions workflows whose signatures the CLI trusts.
 //!
 //! The scheduler dispatches production workflows on the deployed edge's own
-//! release tag ([`RELEASE_TAG`]), and a verifier accepts a Fulcio certificate
-//! only when its subject is a trusted workflow file at a release tag
-//! (`@refs/tags/v<MAJOR>.<MINOR>.<PATCH>`). Spelling each piece once keeps the
-//! two ends from drifting apart.
+//! release tag (`v<MAJOR>.<MINOR>.<PATCH>`), and a verifier accepts a Fulcio
+//! certificate only when its subject is a trusted workflow file at a release
+//! tag (`@refs/tags/v<MAJOR>.<MINOR>.<PATCH>`). Spelling each piece once keeps
+//! the two ends from drifting apart.
 
 use std::fmt;
 use std::str::FromStr;
@@ -37,26 +37,23 @@ pub const INDEX_WORKFLOW_FILE: &str = "index-publish.yml";
 /// human request and submits its outcome (stow#428).
 ///
 /// The scheduler dispatches request resolutions to exactly this
-/// workflow on exactly [`RELEASE_TAG`] — the same arm [`WORKFLOW_FILE`] has
+/// workflow on the edge's [`ReleaseTag`] — the same arm [`WORKFLOW_FILE`] has
 /// for build tasks.
 pub const RESOLVE_WORKFLOW_FILE: &str = "resolve-request.yml";
 /// Workflow file under `.github/workflows/` that resolves a preheat
 /// wave and submits its trees (stow#880).
 ///
 /// The scheduler dispatches a new stable rustc's preheat to exactly
-/// this workflow on exactly [`RELEASE_TAG`]; the workflow confirms the
+/// this workflow on the edge's [`ReleaseTag`]; the workflow confirms the
 /// version against the official channel manifest before resolving.
 pub const PREHEAT_WORKFLOW_FILE: &str = "preheat-admin.yml";
 
-/// The release tag of this build: `v` and the workspace version.
-///
-/// The edge dispatches every production workflow on its own tag, and the
-/// CLI trusts any release tag by prefix ([`RELEASE_REF_PREFIX`]).
-pub const RELEASE_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-
-/// What every release tag ref begins with; a trusted certificate subject is
-/// `…@refs/tags/v` followed by `MAJOR.MINOR.PATCH`.
+/// What every platform release tag ref begins with; a trusted certificate
+/// subject is `…@refs/tags/v` followed by `MAJOR.MINOR.PATCH`.
 pub const RELEASE_REF_PREFIX: &str = "refs/tags/v";
+
+/// Prefix of standalone `stow-cli` release tags (`stow-cli/v<MAJOR>.<MINOR>.<PATCH>`).
+pub const CLI_RELEASE_TAG_PREFIX: &str = "stow-cli/v";
 
 /// A release tag: `v` followed by a strict `MAJOR.MINOR.PATCH`, with no
 /// pre-release, build metadata, leading zero or extra component.
@@ -77,17 +74,25 @@ impl<'de> serde::Deserialize<'de> for ReleaseTag {
 pub struct ReleaseTagError(String);
 
 impl ReleaseTag {
-    /// The tag of this build ([`RELEASE_TAG`]).
+    /// Construct a release tag from a strict `MAJOR.MINOR.PATCH` version string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReleaseTagError`] when `version` is not a plain
+    /// `MAJOR.MINOR.PATCH`.
+    pub fn for_version(version: &str) -> Result<Self, ReleaseTagError> {
+        format!("v{version}").parse()
+    }
+
+    /// Construct a release tag from a crate's compile-time `CARGO_PKG_VERSION`.
     ///
     /// # Panics
     ///
-    /// When the workspace version is not a plain `MAJOR.MINOR.PATCH`; a
-    /// release is cut only from such a version.
+    /// When `version` is not a plain `MAJOR.MINOR.PATCH`; a release is cut
+    /// only from such a version.
     #[must_use]
-    pub fn current() -> Self {
-        RELEASE_TAG
-            .parse()
-            .expect("the workspace version is a plain MAJOR.MINOR.PATCH")
+    pub fn for_crate_version(version: &str) -> Self {
+        Self::for_version(version).expect("crate version is a plain MAJOR.MINOR.PATCH")
     }
 
     /// The tag name, e.g. `v0.20.0`.
@@ -125,6 +130,53 @@ impl FromStr for ReleaseTag {
 }
 
 impl fmt::Display for ReleaseTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A standalone `stow-cli` release tag: `stow-cli/v` followed by a strict
+/// `MAJOR.MINOR.PATCH`, with no pre-release, build metadata, leading zero or
+/// extra component.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(transparent)]
+pub struct CliReleaseTag(String);
+
+impl<'de> serde::Deserialize<'de> for CliReleaseTag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let tag = String::deserialize(deserializer)?;
+        tag.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// A string that is not a [`CliReleaseTag`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a CLI release tag (`stow-cli/v` and a strict MAJOR.MINOR.PATCH)")]
+pub struct CliReleaseTagError(String);
+
+impl CliReleaseTag {
+    /// The tag name, e.g. `stow-cli/v0.22.7`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for CliReleaseTag {
+    type Err = CliReleaseTagError;
+
+    fn from_str(tag: &str) -> Result<Self, Self::Err> {
+        let version = tag
+            .strip_prefix("stow-cli/")
+            .ok_or_else(|| CliReleaseTagError(tag.to_owned()))?;
+        version
+            .parse::<ReleaseTag>()
+            .map_err(|_| CliReleaseTagError(tag.to_owned()))?;
+        Ok(Self(tag.to_owned()))
+    }
+}
+
+impl fmt::Display for CliReleaseTag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -191,7 +243,7 @@ impl TrustedWorkflow {
 
 #[cfg(test)]
 mod tests {
-    use super::{RELEASE_TAG, ReleaseTag, TrustedWorkflow};
+    use super::{CliReleaseTag, ReleaseTag, TrustedWorkflow};
 
     #[test]
     fn a_release_tag_is_v_and_a_strict_semver_triple() {
@@ -229,8 +281,11 @@ mod tests {
     }
 
     #[test]
-    fn the_build_of_this_crate_has_a_release_tag() {
-        assert_eq!(ReleaseTag::current().as_str(), RELEASE_TAG);
+    fn a_crate_version_composes_a_release_tag() {
+        assert_eq!(ReleaseTag::for_crate_version("1.2.3").as_str(), "v1.2.3");
+        assert!("stow-cli/v1.2.3".parse::<CliReleaseTag>().is_ok());
+        assert!("v1.2.3".parse::<CliReleaseTag>().is_err());
+        assert!("cli/v1.2.3".parse::<CliReleaseTag>().is_err());
     }
 
     #[test]

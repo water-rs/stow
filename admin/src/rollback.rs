@@ -24,7 +24,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use stow_types::stow_error;
 use stow_types::transient::Backoff;
-use stow_types::trusted_builder::ReleaseTag;
+use stow_types::trusted_builder::{CliReleaseTag, ReleaseTag};
 use zenwave::{Client as _, ResponseExt as _};
 
 use crate::render::{self, Output, Table};
@@ -39,13 +39,19 @@ const DEFAULT_SCRIPT: &str = "stow-edge";
 /// Arguments for `stow-admin deploy rollback`.
 #[derive(Debug, Args)]
 pub struct RollbackArgs {
-    /// Previous release tag to roll back to (`vMAJOR.MINOR.PATCH`).
+    /// Previous edge release tag to roll back to (`vMAJOR.MINOR.PATCH`).
+    /// Required when `--edge` is set.
     #[arg(long)]
-    pub target_tag: ReleaseTag,
-    /// Bad release tag to mark as a prerelease when `--cli` is set.
-    /// Omitted resolves the repository's current `latest` GitHub Release.
+    pub target_tag: Option<ReleaseTag>,
+    /// Previous CLI release tag to roll back to (`stow-cli/vMAJOR.MINOR.PATCH`).
+    /// Required when `--cli` is set.
     #[arg(long)]
-    pub bad_tag: Option<ReleaseTag>,
+    pub cli_target_tag: Option<CliReleaseTag>,
+    /// Bad CLI release tag to mark as a prerelease (`stow-cli/vMAJOR.MINOR.PATCH`)
+    /// when `--cli` is set. Omitted resolves the repository's current `latest`
+    /// GitHub Release.
+    #[arg(long)]
+    pub bad_tag: Option<CliReleaseTag>,
     /// Roll back the Cloudflare Worker deployment to `target_tag`'s version.
     #[arg(long)]
     pub edge: bool,
@@ -170,6 +176,16 @@ fn validate_args(args: &RollbackArgs) -> stow_types::error::Result<()> {
             "nothing to roll back: pass --edge, --cli, or both"
         ));
     }
+    if args.edge && args.target_tag.is_none() {
+        return Err(stow_error!(
+            "--edge requires --target-tag vMAJOR.MINOR.PATCH"
+        ));
+    }
+    if args.cli && args.cli_target_tag.is_none() {
+        return Err(stow_error!(
+            "--cli requires --cli-target-tag stow-cli/vMAJOR.MINOR.PATCH"
+        ));
+    }
     if args.edge_version_id.is_some() && !args.edge {
         return Err(stow_error!("--edge-version-id requires --edge"));
     }
@@ -181,12 +197,12 @@ fn validate_args(args: &RollbackArgs) -> stow_types::error::Result<()> {
     if args.bad_tag.is_some() && !args.cli {
         return Err(stow_error!("--bad-tag requires --cli"));
     }
-    if let Some(bad_tag) = &args.bad_tag
-        && bad_tag == &args.target_tag
+    if let (Some(bad_tag), Some(cli_target_tag)) = (&args.bad_tag, &args.cli_target_tag)
+        && bad_tag == cli_target_tag
     {
         return Err(stow_error!(
-            "--bad-tag and --target-tag must differ (both are {})",
-            args.target_tag.as_str()
+            "--bad-tag and --cli-target-tag must differ (both are {})",
+            cli_target_tag.as_str()
         ));
     }
     if args.edge && args.script.trim().is_empty() {
@@ -240,36 +256,48 @@ async fn execute_rollback(
 ) -> stow_types::error::Result<RollbackReport> {
     let edge_fut = async {
         let outcome: Option<EdgeRollbackOutcome> = match edge_ctx {
-            Some((cf_base, cf_token, account_id)) => Some(
-                rollback_edge_at(
-                    cf_base,
-                    cf_token,
-                    account_id,
-                    &args.script,
-                    &args.target_tag,
-                    args.edge_version_id.as_deref().map(str::trim),
-                    args.reason.as_deref(),
-                    args.yes,
+            Some((cf_base, cf_token, account_id)) => {
+                let target_tag = args
+                    .target_tag
+                    .as_ref()
+                    .ok_or_else(|| stow_error!("--edge requires --target-tag"))?;
+                Some(
+                    rollback_edge_at(
+                        cf_base,
+                        cf_token,
+                        account_id,
+                        &args.script,
+                        target_tag,
+                        args.edge_version_id.as_deref().map(str::trim),
+                        args.reason.as_deref(),
+                        args.yes,
+                    )
+                    .await?,
                 )
-                .await?,
-            ),
+            }
             None => None,
         };
         Ok::<_, stow_types::error::Error>(outcome)
     };
     let cli_fut = async {
         let outcome: Option<CliRollbackOutcome> = match cli_ctx {
-            Some((gh_base, gh_token)) => Some(
-                rollback_cli_at(
-                    gh_base,
-                    gh_token,
-                    &args.repo,
-                    &args.target_tag,
-                    args.bad_tag.as_ref(),
-                    args.yes,
+            Some((gh_base, gh_token)) => {
+                let cli_target_tag = args
+                    .cli_target_tag
+                    .as_ref()
+                    .ok_or_else(|| stow_error!("--cli requires --cli-target-tag"))?;
+                Some(
+                    rollback_cli_at(
+                        gh_base,
+                        gh_token,
+                        &args.repo,
+                        cli_target_tag,
+                        args.bad_tag.as_ref(),
+                        args.yes,
+                    )
+                    .await?,
                 )
-                .await?,
-            ),
+            }
             None => None,
         };
         Ok::<_, stow_types::error::Error>(outcome)
@@ -596,8 +624,8 @@ pub async fn rollback_cli_at(
     gh_base: &str,
     gh_token: &str,
     repo: &str,
-    target_tag: &ReleaseTag,
-    bad_tag: Option<&ReleaseTag>,
+    target_tag: &CliReleaseTag,
+    bad_tag: Option<&CliReleaseTag>,
     execute: bool,
 ) -> stow_types::error::Result<CliRollbackOutcome> {
     let target_path = format!("/repos/{repo}/releases/tags/{}", target_tag.as_str());
@@ -753,7 +781,8 @@ mod tests {
     #[test]
     fn validate_args_rejects_invalid_combinations() {
         let base = || RollbackArgs {
-            target_tag: "v0.21.6".parse().unwrap(),
+            target_tag: Some("v0.21.6".parse().unwrap()),
+            cli_target_tag: Some("stow-cli/v0.21.6".parse().unwrap()),
             bad_tag: None,
             edge: false,
             cli: false,
@@ -767,14 +796,24 @@ mod tests {
 
         assert!(validate_args(&base()).is_err());
 
+        let mut missing_edge_tag = base();
+        missing_edge_tag.edge = true;
+        missing_edge_tag.target_tag = None;
+        assert!(validate_args(&missing_edge_tag).is_err());
+
+        let mut missing_cli_tag = base();
+        missing_cli_tag.cli = true;
+        missing_cli_tag.cli_target_tag = None;
+        assert!(validate_args(&missing_cli_tag).is_err());
+
         let mut same = base();
         same.cli = true;
-        same.bad_tag = Some("v0.21.6".parse().unwrap());
+        same.bad_tag = Some("stow-cli/v0.21.6".parse().unwrap());
         assert!(validate_args(&same).is_err());
 
         let mut bad_without_cli = base();
         bad_without_cli.edge = true;
-        bad_without_cli.bad_tag = Some("v0.21.7".parse().unwrap());
+        bad_without_cli.bad_tag = Some("stow-cli/v0.21.7".parse().unwrap());
         assert!(validate_args(&bad_without_cli).is_err());
 
         let mut ver_without_edge = base();
@@ -785,7 +824,7 @@ mod tests {
         let mut ok = base();
         ok.edge = true;
         ok.cli = true;
-        ok.bad_tag = Some("v0.21.7".parse().unwrap());
+        ok.bad_tag = Some("stow-cli/v0.21.7".parse().unwrap());
         validate_args(&ok).unwrap();
     }
 
@@ -982,7 +1021,7 @@ mod tests {
                 get(handle_release_latest),
             )
             .route(
-                "/repos/{owner}/{repo}/releases/tags/{tag}",
+                "/repos/{owner}/{repo}/releases/tags/{*tag}",
                 get(handle_release_by_tag),
             )
             .route(
@@ -1032,19 +1071,19 @@ mod tests {
             ]),
             releases_by_tag: BTreeMap::from([
                 (
-                    "v0.21.7".to_owned(),
-                    json!({ "id": 700, "tag_name": "v0.21.7", "draft": false, "prerelease": false }),
+                    "stow-cli/v0.21.7".to_owned(),
+                    json!({ "id": 700, "tag_name": "stow-cli/v0.21.7", "draft": false, "prerelease": false }),
                 ),
                 (
-                    "v0.21.6".to_owned(),
-                    json!({ "id": 600, "tag_name": "v0.21.6", "draft": false, "prerelease": false }),
+                    "stow-cli/v0.21.6".to_owned(),
+                    json!({ "id": 600, "tag_name": "stow-cli/v0.21.6", "draft": false, "prerelease": false }),
                 ),
                 (
-                    "v0.21.5".to_owned(),
-                    json!({ "id": 500, "tag_name": "v0.21.5", "draft": true, "prerelease": false }),
+                    "stow-cli/v0.21.5".to_owned(),
+                    json!({ "id": 500, "tag_name": "stow-cli/v0.21.5", "draft": true, "prerelease": false }),
                 ),
             ]),
-            latest_tag: "v0.21.7".to_owned(),
+            latest_tag: "stow-cli/v0.21.7".to_owned(),
             requests: Mutex::new(Vec::new()),
         })
     }
@@ -1193,15 +1232,15 @@ mod tests {
     async fn cli_rollback_demotes_latest_then_promotes_target() {
         let state = standard_state();
         let server = spawn_mock(state.clone()).await;
-        let tag: ReleaseTag = "v0.21.6".parse().unwrap();
+        let tag: CliReleaseTag = "stow-cli/v0.21.6".parse().unwrap();
 
         let outcome = rollback_cli_at(server.url(), "gh-secret", "water-rs/stow", &tag, None, true)
             .await
             .unwrap();
 
-        assert_eq!(outcome.bad_tag, "v0.21.7");
+        assert_eq!(outcome.bad_tag, "stow-cli/v0.21.7");
         assert_eq!(outcome.bad_release_id, 700);
-        assert_eq!(outcome.target_tag, "v0.21.6");
+        assert_eq!(outcome.target_tag, "stow-cli/v0.21.6");
         assert_eq!(outcome.target_release_id, 600);
         assert!(outcome.applied);
 
@@ -1225,7 +1264,7 @@ mod tests {
     async fn cli_rollback_dry_run_makes_no_patches() {
         let state = standard_state();
         let server = spawn_mock(state.clone()).await;
-        let tag: ReleaseTag = "v0.21.6".parse().unwrap();
+        let tag: CliReleaseTag = "stow-cli/v0.21.6".parse().unwrap();
 
         let outcome = rollback_cli_at(
             server.url(),
@@ -1254,7 +1293,7 @@ mod tests {
         let state = standard_state();
         let server = spawn_mock(state.clone()).await;
 
-        let draft_tag: ReleaseTag = "v0.21.5".parse().unwrap();
+        let draft_tag: CliReleaseTag = "stow-cli/v0.21.5".parse().unwrap();
         let err = rollback_cli_at(
             server.url(),
             "gh-secret",
@@ -1267,7 +1306,7 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("draft"));
 
-        let current_tag: ReleaseTag = "v0.21.7".parse().unwrap();
+        let current_tag: CliReleaseTag = "stow-cli/v0.21.7".parse().unwrap();
         let err = rollback_cli_at(
             server.url(),
             "gh-secret",
@@ -1278,6 +1317,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("already v0.21.7"));
+        assert!(err.to_string().contains("already stow-cli/v0.21.7"));
     }
 }

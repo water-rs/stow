@@ -21,7 +21,6 @@ members = [
 ]
 
 [workspace.package]
-version = "0.22.6"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/water-rs/stow"

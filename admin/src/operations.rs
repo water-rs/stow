@@ -386,12 +386,14 @@ mod tests {
                 "--yes".to_owned(),
             ]
         );
-        let files: std::collections::BTreeMap<String, String> = serde_json::from_str(
-            dispatch.body(&ReleaseTag::current())["inputs"]["files"]
-                .as_str()
-                .expect("files is a string"),
-        )
-        .expect("files is a JSON object");
+        let files: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(
+                dispatch.body(&ReleaseTag::for_crate_version(env!("CARGO_PKG_VERSION")))["inputs"]
+                    ["files"]
+                    .as_str()
+                    .expect("files is a string"),
+            )
+            .expect("files is a JSON object");
         assert_eq!(files["crates.txt"], "serde\n");
         assert_eq!(files["projects.toml"], "[[project]]\n");
     }

@@ -108,20 +108,20 @@ jobs:
         with:
           persist-credentials: false
 
-      # The edge reports `v<workspace version>` as the tag it dispatches
+      # The edge reports `v<stow-edge version>` as the tag it dispatches
       # production workflows on, so a deploy is valid only on exactly that
-      # tag: any other ref, and a tag that is not the version of the
-      # commit it points at, is refused.
+      # tag: any other ref, and a tag that is not the version of `stow-edge`
+      # on the commit it points at, is refused.
       - name: Require the release tag of this commit's version
         run: |
           set -euo pipefail
-          version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p;}' Cargo.toml)"
+          version="$(sed -n '/^\[package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p;}' edge/Cargo.toml)"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::workspace version '$version' is not MAJOR.MINOR.PATCH" >&2
+            echo "::error::stow-edge version '$version' is not MAJOR.MINOR.PATCH" >&2
             exit 1
           fi
           if [ "$GITHUB_REF" != "refs/tags/v$version" ]; then
-            echo "::error::deploy-edge runs only on refs/tags/v$version (this commit's version); got $GITHUB_REF" >&2
+            echo "::error::deploy-edge runs only on refs/tags/v$version (this commit's stow-edge version); got $GITHUB_REF" >&2
             exit 1
           fi
 

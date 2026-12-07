@@ -1,7 +1,7 @@
 [package]
 name = "stow-cli"
 description = "CLI that routes rustc invocations through the stow public artifact cache"
-version.workspace = true
+version = "0.22.6"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -9,8 +9,8 @@ readme = "README.md"
 keywords = ["artifact-cache", "cargo", "rustc-wrapper"]
 categories = ["caching", "command-line-utilities", "development-tools::cargo-plugins"]
 default-run = "stow-cli"
-# Distributed as prebuilt cargo-dist archives from the `v<version>` release tag
-# while `skyzen-s3` / `skyzen-services` come from git.
+# Distributed as prebuilt cargo-dist archives from the `stow-cli/v<version>`
+# release tag while `skyzen-s3` / `skyzen-services` come from git.
 publish = false
 
 [package.metadata.dist]

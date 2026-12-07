@@ -51,6 +51,18 @@ mod stats;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod turnstile;
 
+/// The parsed [`stow_types::trusted_builder::ReleaseTag`] of this `stow-edge`
+/// build (`v` and `stow-edge`'s own crate version).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[must_use]
+pub(crate) fn edge_release_tag() -> stow_types::trusted_builder::ReleaseTag {
+    stow_types::trusted_builder::ReleaseTag::for_crate_version(env!("CARGO_PKG_VERSION"))
+}
+
+/// The raw `v<version>` release tag string of this `stow-edge` build for tests.
+#[cfg(test)]
+pub(crate) const EDGE_RELEASE_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 // Cloudflare-bound serving surface.
 #[cfg(target_arch = "wasm32")]
 mod api;

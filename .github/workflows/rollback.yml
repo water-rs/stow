@@ -10,29 +10,35 @@ name: Rollback
 # validated before any secret enters scope, and each rollback half sees only
 # the credential it needs (`CLOUDFLARE_API_TOKEN` for the edge Worker,
 # `GITHUB_TOKEN` for GitHub Releases).
-run-name: "Rollback to ${{ inputs.target_tag }} (edge=${{ inputs.rollback_edge }}, cli=${{ inputs.rollback_cli }}, dry_run=${{ inputs.dry_run }}) (by ${{ github.actor }})"
+run-name: "Rollback (edge=${{ inputs.rollback_edge }}:${{ inputs.target_tag }}, cli=${{ inputs.rollback_cli }}:${{ inputs.cli_target_tag }}, dry_run=${{ inputs.dry_run }}) (by ${{ github.actor }})"
 
 on:
   workflow_dispatch:
     inputs:
       target_tag:
-        description: "Previous release tag to roll back to (vMAJOR.MINOR.PATCH)"
-        required: true
+        description: "Previous edge release tag to roll back to (vMAJOR.MINOR.PATCH; required when rollback_edge=true)"
+        required: false
+        default: ""
+        type: string
+      cli_target_tag:
+        description: "Previous CLI release tag to roll back to (stow-cli/vMAJOR.MINOR.PATCH; required when rollback_cli=true)"
+        required: false
+        default: ""
         type: string
       bad_tag:
-        description: "Bad release tag to mark as prerelease; empty uses the current GitHub Release latest"
+        description: "Bad CLI release tag to mark as prerelease (stow-cli/vMAJOR.MINOR.PATCH); empty uses the current GitHub Release latest"
         required: false
         default: ""
         type: string
       rollback_edge:
         description: "Roll back the edge Worker to target_tag's Cloudflare version (no canary, no wait timer)"
         required: false
-        default: true
+        default: false
         type: boolean
       rollback_cli:
-        description: "Point GitHub Release latest back to target_tag and mark the bad release as prerelease"
+        description: "Point GitHub Release latest back to cli_target_tag and mark the bad release as prerelease"
         required: false
-        default: true
+        default: false
         type: boolean
       edge_version_id:
         description: "Optional Cloudflare Worker version ID override if Cloudflare deployment metadata does not carry target_tag"
@@ -84,19 +90,25 @@ jobs:
         id: check
         env:
           TARGET_TAG: ${{ inputs.target_tag }}
+          CLI_TARGET_TAG: ${{ inputs.cli_target_tag }}
           BAD_TAG: ${{ inputs.bad_tag }}
           ROLLBACK_EDGE: ${{ inputs.rollback_edge }}
           ROLLBACK_CLI: ${{ inputs.rollback_cli }}
           EDGE_VERSION_ID: ${{ inputs.edge_version_id }}
         run: |
           set -euo pipefail
-          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          if [[ ! "$TARGET_TAG" =~ $tag_re ]]; then
-            echo "::error::target_tag must be vMAJOR.MINOR.PATCH, got '$TARGET_TAG'" >&2
-            exit 1
-          fi
+          edge_tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          cli_tag_re='^stow-cli/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           if [ "$ROLLBACK_EDGE" != "true" ] && [ "$ROLLBACK_CLI" != "true" ]; then
             echo "::error::at least one of rollback_edge or rollback_cli must be true" >&2
+            exit 1
+          fi
+          if [ "$ROLLBACK_EDGE" = "true" ] && [[ ! "$TARGET_TAG" =~ $edge_tag_re ]]; then
+            echo "::error::target_tag must be vMAJOR.MINOR.PATCH when rollback_edge=true, got '$TARGET_TAG'" >&2
+            exit 1
+          fi
+          if [ "$ROLLBACK_CLI" = "true" ] && [[ ! "$CLI_TARGET_TAG" =~ $cli_tag_re ]]; then
+            echo "::error::cli_target_tag must be stow-cli/vMAJOR.MINOR.PATCH when rollback_cli=true, got '$CLI_TARGET_TAG'" >&2
             exit 1
           fi
           if [ -n "$BAD_TAG" ]; then
@@ -104,12 +116,12 @@ jobs:
               echo "::error::bad_tag requires rollback_cli=true" >&2
               exit 1
             fi
-            if [[ ! "$BAD_TAG" =~ $tag_re ]]; then
-              echo "::error::bad_tag must be vMAJOR.MINOR.PATCH, got '$BAD_TAG'" >&2
+            if [[ ! "$BAD_TAG" =~ $cli_tag_re ]]; then
+              echo "::error::bad_tag must be stow-cli/vMAJOR.MINOR.PATCH, got '$BAD_TAG'" >&2
               exit 1
             fi
-            if [ "$BAD_TAG" = "$TARGET_TAG" ]; then
-              echo "::error::bad_tag and target_tag must differ (both are $TARGET_TAG)" >&2
+            if [ "$BAD_TAG" = "$CLI_TARGET_TAG" ]; then
+              echo "::error::bad_tag and cli_target_tag must differ (both are $CLI_TARGET_TAG)" >&2
               exit 1
             fi
           fi
@@ -152,12 +164,12 @@ jobs:
         if: success() && inputs.rollback_cli
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_TAG: ${{ inputs.target_tag }}
+          CLI_TARGET_TAG: ${{ inputs.cli_target_tag }}
           BAD_TAG: ${{ inputs.bad_tag }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          args=(deploy rollback --cli --target-tag "$TARGET_TAG" --repo "$GITHUB_REPOSITORY")
+          args=(deploy rollback --cli --cli-target-tag "$CLI_TARGET_TAG" --repo "$GITHUB_REPOSITORY")
           if [ -n "$BAD_TAG" ]; then
             args+=(--bad-tag "$BAD_TAG")
           fi

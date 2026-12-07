@@ -1081,7 +1081,7 @@ async fn status(
 ) -> Result<Json<stow_types::api::SchedulerStatus>> {
     let graph = ensure_graph(&env, &db, &graph).await?;
     Ok(Json(stow_types::api::SchedulerStatus {
-        scheduler_release_tag: Some(stow_types::trusted_builder::ReleaseTag::current()),
+        scheduler_release_tag: Some(crate::edge_release_tag()),
         ..graph.with(|graph| graph.status())
     }))
 }
@@ -1315,6 +1315,7 @@ pub(super) async fn admit_request_pass(
                     dispatch::CiInterface::github(
                         &github_repo,
                         &token.token,
+                        crate::edge_release_tag(),
                         dispatch::CfTransport::new(pool.clone()),
                     )
                     .submit_resolve(&dispatch_payload)
@@ -2463,6 +2464,7 @@ async fn ci_interface(
             Ok(dispatch::CiInterface::github(
                 &github_repo,
                 &token.token,
+                crate::edge_release_tag(),
                 dispatch::CfTransport::new(pool),
             ))
         }
@@ -2558,6 +2560,7 @@ pub(super) async fn dispatch_pass(
                 Ok(token) => dispatch::CiInterface::github(
                     &bindings.github_repo,
                     &token.token,
+                    crate::edge_release_tag(),
                     dispatch::CfTransport::new(pool.clone()),
                 ),
                 Err(error) => {

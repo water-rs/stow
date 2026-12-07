@@ -356,18 +356,25 @@ impl CiEndpoint {
 #[derive(Debug)]
 pub struct CiInterface<T: CiTransport> {
     endpoint: CiEndpoint,
+    release_tag: Option<crate::trusted_builder::ReleaseTag>,
     transport: T,
 }
 
 impl<T: CiTransport> CiInterface<T> {
     /// An interface against real GitHub under an App installation
-    /// token.
-    pub fn github(repo: &str, token: &str, transport: T) -> Self {
+    /// token, dispatching production workflows at `release_tag`.
+    pub fn github(
+        repo: &str,
+        token: &str,
+        release_tag: crate::trusted_builder::ReleaseTag,
+        transport: T,
+    ) -> Self {
         Self {
             endpoint: CiEndpoint::GitHub {
                 repo: repo.to_owned(),
                 token: token.to_owned(),
             },
+            release_tag: Some(release_tag),
             transport,
         }
     }
@@ -379,6 +386,7 @@ impl<T: CiTransport> CiInterface<T> {
             endpoint: CiEndpoint::Local {
                 base: base_url.trim_end_matches('/').to_owned(),
             },
+            release_tag: None,
             transport,
         }
     }
@@ -779,7 +787,11 @@ impl<T: CiTransport> CiInterface<T> {
     ) -> Result<CiRequest, DispatchError> {
         match &self.endpoint {
             CiEndpoint::GitHub { repo, .. } => {
-                let mut payload = serde_json::json!({ "ref": crate::trusted_builder::RELEASE_TAG });
+                let release_tag = self
+                    .release_tag
+                    .as_ref()
+                    .expect("GitHub CiInterface always carries a release_tag");
+                let mut payload = serde_json::json!({ "ref": release_tag.as_str() });
                 if inputs.as_object().is_some_and(|inputs| !inputs.is_empty()) {
                     payload["inputs"] = inputs.clone();
                 }
@@ -818,10 +830,14 @@ impl<T: CiTransport> CiInterface<T> {
     ) -> Result<CiRequest, DispatchError> {
         match &self.endpoint {
             CiEndpoint::GitHub { repo, .. } => {
+                let release_tag = self
+                    .release_tag
+                    .as_ref()
+                    .expect("GitHub CiInterface always carries a release_tag");
                 let input_json = serde_json::to_string(input)
                     .map_err(|error| DispatchError::Network(error.to_string()))?;
                 let mut payload = serde_json::json!({
-                    "ref": crate::trusted_builder::RELEASE_TAG,
+                    "ref": release_tag.as_str(),
                     "inputs": { input_name: input_json },
                 });
                 if return_run_details {
@@ -1131,7 +1147,12 @@ mod tests {
                     requests: Mutex::new(Vec::new()),
                     answers: Mutex::new(vec![Stub::answer(200, &[], &body)]),
                 };
-                let ci = super::CiInterface::github("water-rs/stow", "test", transport);
+                let ci = super::CiInterface::github(
+                    "water-rs/stow",
+                    "test",
+                    "v0.22.6".parse().expect("tag"),
+                    transport,
+                );
                 let proof = ci
                     .source_failure_verification(crate::records::BuildRun {
                         run_id: 42,
@@ -1153,6 +1174,7 @@ mod tests {
             let ci = super::CiInterface::github(
                 "water-rs/stow",
                 "test",
+                "v0.22.6".parse().expect("tag"),
                 Stub {
                     requests: Mutex::new(Vec::new()),
                     answers: Mutex::new(vec![Stub::answer(200, &[], &body)]),
@@ -1266,7 +1288,12 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             answers: Mutex::new(answers),
         };
-        let interface = CiInterface::github("water-rs/stow", "token", stub);
+        let interface = CiInterface::github(
+            "water-rs/stow",
+            "token",
+            "v0.22.6".parse().expect("tag"),
+            stub,
+        );
         let occupancy = futures_lite::future::block_on(interface.status()).expect("status");
         assert_eq!(occupancy.of(RunnerFamily::Linux), 2);
         assert_eq!(occupancy.total(), 2);
@@ -1311,7 +1338,12 @@ mod tests {
             started: Mutex::new(Vec::new()),
             waiter: Mutex::new(None),
         };
-        let interface = CiInterface::github("water-rs/stow", "token", transport);
+        let interface = CiInterface::github(
+            "water-rs/stow",
+            "token",
+            "v0.22.6".parse().expect("tag"),
+            transport,
+        );
         let mut work = std::pin::pin!(interface.status());
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         let _ = work.as_mut().poll(&mut context);
@@ -1334,7 +1366,12 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             answers: Mutex::new(answers),
         };
-        let interface = CiInterface::github("water-rs/stow", "token", stub);
+        let interface = CiInterface::github(
+            "water-rs/stow",
+            "token",
+            "v0.22.6".parse().expect("tag"),
+            stub,
+        );
         let error = futures_lite::future::block_on(interface.submit("{}")).expect_err("refused");
         assert!(matches!(
             &error,
@@ -1382,7 +1419,8 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
         };
-        let github = CiInterface::github("water-rs/stow", "token", stub());
+        let release_tag: crate::trusted_builder::ReleaseTag = "v0.22.6".parse().expect("tag");
+        let github = CiInterface::github("water-rs/stow", "token", release_tag.clone(), stub());
         let request = github
             .plain_dispatch_request(workflow.as_str(), workflow.stem(), &serde_json::json!({}))
             .expect("request");
@@ -1392,10 +1430,7 @@ mod tests {
         );
         let body: serde_json::Value =
             serde_json::from_slice(&request.body.expect("body")).expect("json");
-        assert_eq!(
-            body,
-            serde_json::json!({ "ref": crate::trusted_builder::RELEASE_TAG })
-        );
+        assert_eq!(body, serde_json::json!({ "ref": release_tag.as_str() }));
 
         let local = CiInterface::local_ci("http://127.0.0.1:28124/", stub());
         let request = local
@@ -1450,7 +1485,12 @@ mod tests {
                 ),
             ]),
         };
-        let ci = CiInterface::github("water-rs/stow", "token", stub);
+        let ci = CiInterface::github(
+            "water-rs/stow",
+            "token",
+            "v0.22.6".parse().expect("tag"),
+            stub,
+        );
         futures_lite::future::block_on(async {
             let found = ci.get_run(77).await.expect("found");
             match found {

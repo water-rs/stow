@@ -479,25 +479,27 @@ skyzen deploy --provider cloudflare --manifest edge/Skyzen.toml
 ### On-demand production rollback
 
 `.github/workflows/rollback.yml` rolls production back to a previous release
-tag (`v<MAJOR.MINOR.PATCH>`) in one `workflow_dispatch`, without certification,
-a canary split, or wait timers (stow#1532). It runs in the `operations`
-environment (release tags only) using the commit's signed `stow-admin` binary
+tag (`v<MAJOR.MINOR.PATCH>` for the edge Worker, `stow-cli/v<MAJOR.MINOR.PATCH>`
+for the CLI) in one `workflow_dispatch`, without certification, a canary split,
+or wait timers (stow#1532). It runs in the `operations` environment (release
+tags only) using the commit's signed `stow-admin` binary
 (`stow-admin deploy rollback`):
 
-- **`rollback_edge`** (default `true`): resolves `target_tag`'s Cloudflare
+- **`rollback_edge`** (default `false`): resolves `target_tag`'s Cloudflare
   Worker version from Cloudflare's version/deployment metadata (`deploy-edge.yml`
   stamps `deploy-edge: v<version>` on every promoted deployment; pass
   `edge_version_id` to select an unannotated version explicitly) and creates a
   100% deployment pointing directly at it.
-- **`rollback_cli`** (default `true`): marks the bad GitHub Release (`bad_tag`,
-  or the repository's current `latest` when omitted) as a prerelease and
-  promotes `target_tag`'s GitHub Release back to `latest`.
+- **`rollback_cli`** (default `false`): marks the bad CLI GitHub Release
+  (`bad_tag`, or the repository's current `latest` when omitted) as a prerelease
+  and promotes `cli_target_tag`'s GitHub Release back to `latest`.
 
-Each half can run alone, and `dry_run=true` resolves targets and prints the
-plan without mutating Cloudflare or GitHub Releases.
+Each half can run alone or together, and `dry_run=true` resolves targets and
+prints the plan without mutating Cloudflare or GitHub Releases.
 
 ```sh
-gh workflow run rollback.yml --ref v0.21.6 -f target_tag=v0.21.6 -f reason="incident #..."
+gh workflow run rollback.yml --ref v0.22.6 -f rollback_edge=true -f target_tag=v0.22.6 -f reason="incident #..."
+gh workflow run rollback.yml --ref v0.22.6 -f rollback_cli=true -f cli_target_tag=stow-cli/v0.22.7
 ```
 
 ## CI runner (GitHub Actions)
@@ -1021,27 +1023,28 @@ ships. The flow:
    nightly is the edge's Cron Trigger (`0 7 * * *` UTC): it dispatches the
    workflow on the edge's release tag, where only the `trampoline` job
    runs — it dispatches `release-gate.yml` on `main` with `nightly=true`.
-   A day-time release is certified by name:
+   A day-time release is certified by name, scoped on demand via `component`
+   (`all` diffs against the last certified commit, `cli` certifies `stow-cli`
+   alone without scheduler/preheat cost legs, and `full` forces every leg):
 
    ```sh
+   gh workflow run release-gate.yml --ref main -f component=cli -f sha=<commit>
    gh workflow run release-gate.yml --ref main -f sha=<commit>
    ```
 
    (an empty `sha` certifies `main`'s head; an explicit `sha` must be an
-   ancestor of `origin/main`). Every leg runs unconditionally on the target
-   commit: the full `test.yml` workspace suite (`full: true`, which also
-   keeps the caches saved from `main`'s ref fresh on nightly runs), the mock
-   end-to-end, the release flow (below), and the traffic-cost and
-   preheat-cost tests, and `Release gate` requires every leg to succeed. A
-   failed nightly files or updates the `nightly` issue and opens nothing; a
-   pass closes it.
+   ancestor of `origin/main`). `scope` computes which legs are affected by the
+   diff against the latest certified commit (or selects `stow-cli` tests +
+   `mock-e2e` for `component=cli`), and `Release gate` requires `resolve`,
+   `scope`, and every selected leg to succeed. A failed nightly files or updates
+   the `nightly` issue and opens nothing; a pass closes it.
 2. **Release PR.** A passed gate runs the `release-pr` job, which runs
    `scripts/release-pr.sh <sha>`: the certified commit X is checked out as
    `main`, `release-plz release-pr` opens the release PR from it with the
-   App's token — its head H is X plus the version bump and changelog, one
-   commit, against `main` — and then the `Certified` commit status is set
-   on X with the run's own `GITHUB_TOKEN`, so its creator is
-   `github-actions[bot]`.
+   App's token (passing `--package stow-cli` when `component=cli`) — its head H
+   is X plus the version bump and changelog, one commit, against `main` — and
+   then the `Certified` (or `Certified (cli)`) commit status is set on X with
+   the run's own `GITHUB_TOKEN`, so its creator is `github-actions[bot]`.
 3. **Release.** Merging the release PR (a merge commit; `main` takes no
    other kind) pushes to `main` and starts `release-plz.yml`. Its
    `release` job runs `scripts/release-resolve.sh` on the pushed commit,
@@ -1049,29 +1052,28 @@ ships. The flow:
    App and takes its head H — never the merge commit, so commits merged to
    `main` after the certification are not in the release. It fails the job
    unless the merge's second parent is H, H has exactly one parent X, and X
-   carries a `Certified` success status created by `github-actions[bot]`;
-   a push that merges no release PR releases nothing. The job then checks
-   out H and runs `release-plz release`: every publishable library crate
-   (`stow-types`, `stow-shim`, `stow-oci`) whose version is not yet on
-   crates.io is published over OIDC trusted publishing and tagged
-   (`oci/v<version>`, `shim/v<version>` and `types/v<version>`, which no
-   workflow triggers on), while `stow-cli` (`publish = false`,
-   `git_only = true`) skips crates.io and is tagged `v<version>` at H with
-   the release App's token. The crates.io trusted
-   publisher entry of each published crate names `release-plz.yml`; leave
-   its environment empty or `release`.
-4. **Everything else runs from the tag `v<version>`.** Its push triggers
-   `release.yml` (cargo-dist), which builds `stow-cli` for
+   carries a matching certification status created by `github-actions[bot]`
+   (`Certified` for any bump, or `Certified (cli)` when only `stow-cli` was
+   bumped); a push that merges no release PR releases nothing. The job then
+   checks out H and runs `release-plz release`: each component carries its own
+   version and tag — `stow-cli` pushes `stow-cli/v<version>`, `stow-edge` pushes
+   `v<version>`, `stow-build` pushes `ci/v<version>`, `stow-admin` pushes
+   `admin/v<version>`, and publishable library crates (`stow-types`,
+   `stow-shim`, `stow-oci`) publish over OIDC trusted publishing under
+   `types/v<version>`, `shim/v<version>`, and `oci/v<version>`. The crates.io
+   trusted publisher entry of each published crate names `release-plz.yml`;
+   leave its environment empty or `release`.
+4. **Component-scoped tag triggers.** Pushing `stow-cli/v<version>` triggers
+   `release.yml` (cargo-dist) alone, which builds `stow-cli` for
    `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
    `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, and
-   `aarch64-pc-windows-msvc`, then creates the
-   GitHub Release and attaches the archives, the shell and PowerShell
-   installers, and `sha256` checksums; and `toolchain-publish.yml`, which
-   publishes the signed toolchain for H and then dispatches
-   `deploy-edge.yml` on the tag (see
-   [Automated deploys](#automated-deploys)). The deployed edge dispatches
-   every production workflow on that tag, and the builder and index
-   workflows sign under it.
+   `aarch64-pc-windows-msvc`, then creates the GitHub Release and attaches the
+   archives, installers, and `sha256` checksums. Pushing `v<version>` triggers
+   `toolchain-publish.yml`, which publishes the signed toolchain for H and then
+   dispatches `deploy-edge.yml` on `v<version>` (see
+   [Automated deploys](#automated-deploys)). The deployed edge dispatches every
+   production workflow on `v<version>`, and the builder and index workflows sign
+   under it.
 
 `scripts/release-flow-e2e.sh` runs steps 2 and 3 on the mock stack
 (`MOCK.md`) as the release gate's `release-flow` leg, so a change to

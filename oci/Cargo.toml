@@ -1,7 +1,7 @@
 [package]
 name = "stow-oci"
 description = "OCI registry push/pull/sign machinery shared by the stow CLI, stow-build and stow-admin"
-version.workspace = true
+version = "0.22.6"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
