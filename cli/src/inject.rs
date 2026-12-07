@@ -62,7 +62,7 @@ pub async fn write_artifacts(
         }
     }
     materialize_cached_bundle_stable_aliases(parsed, bundle, host, writers).await?;
-    write_dep_info(parsed).await?;
+    write_dep_info(parsed, &bundle.env_deps).await?;
     Ok(())
 }
 
@@ -395,7 +395,8 @@ async fn materialize_bundle_output_paths(
     Ok(())
 }
 
-/// Write a dep-info file cargo parses into an empty dependency list.
+/// Write a dep-info file cargo parses into an empty path-dependency list plus
+/// any `# env-dep:` lines recorded when the served artifact was compiled.
 ///
 /// The file must exist — cargo only translates dep-info into the unit's
 /// fingerprint when `rustc_dep_info_loc.exists()`, and a missing fingerprint
@@ -409,8 +410,13 @@ async fn materialize_bundle_output_paths(
 /// this one. The file keeps the make-rule shape (`<stem>:` with no
 /// prerequisites): `parse_rustc_dep_info` reads prerequisites only from the
 /// first line containing `": "`, which a bare trailing colon never forms, so
-/// the parsed list stays empty.
-async fn write_dep_info(parsed: &ParsedRustcArgs) -> stow_types::error::Result<()> {
+/// the parsed list stays empty while every `# env-dep:` line is still parsed
+/// into Cargo's fingerprint so subsequent environment changes trigger a
+/// rebuild even without `cargo clean` (stow#1857).
+async fn write_dep_info(
+    parsed: &ParsedRustcArgs,
+    env_deps: &[stow_types::rustc::EnvDep],
+) -> stow_types::error::Result<()> {
     let dep_info_path = parsed.output_dep_info_path().ok_or_else(|| {
         stow_types::stow_error!("cached rustc invocation is missing dep-info path")
     })?;
@@ -429,7 +435,12 @@ async fn write_dep_info(parsed: &ParsedRustcArgs) -> stow_types::error::Result<(
     async_fs::create_dir_all(out_dir)
         .await
         .wrap_err_with(|| format!("create dep-info dir {}", out_dir.display()))?;
-    write_file_if_changed(&dep_info_path, format!("{stem}:\n").as_bytes()).await?;
+    let mut contents = format!("{stem}:\n");
+    for dep in env_deps {
+        contents.push_str(&stow_types::rustc::format_dep_info_env_dep(dep));
+        contents.push('\n');
+    }
+    write_file_if_changed(&dep_info_path, contents.as_bytes()).await?;
     Ok(())
 }
 
@@ -1164,6 +1175,7 @@ mod tests {
             dependency_c_metadata_json: manifest.config.dependency_c_metadata_json.raw(),
             dependency_compile_keys_json: manifest.config.dependency_compile_keys_json.clone(),
             dependency_instances_json: "[]".to_owned(),
+            env_deps: Vec::new(),
             compile_millis: manifest.config.compile_millis,
             size_bytes: 0,
             profile,

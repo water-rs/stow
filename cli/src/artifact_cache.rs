@@ -17,8 +17,10 @@ use stow_types::platform::Profile;
 use stow_types::public_cache::{
     StableUnitIdentity, normalized_cache_profile, stable_c_metadata_for_compile_key,
 };
+use stow_types::rustc::{EnvDep, env_deps_are_bucket_portable};
 
 use crate::config::StowConfig;
+use crate::daemon::wrapper::InvocationEnv;
 use crate::fetch::{ArtifactBundle, FetchRequest, SemanticFetchRequest, bundle_file_path};
 use crate::file_lock::FileLock;
 use crate::inject::parsed_with_stable_identity;
@@ -169,6 +171,10 @@ pub struct LocalBuildArtifact {
     /// post-compile resolution hashed once — the local store records them
     /// verbatim instead of re-hashing the staged copy.
     pub outputs: Vec<LocalBuildOutput>,
+    /// Environment-variable dependencies rustc recorded in `# env-dep:` lines
+    /// of this compile's `.d` dep-info (excluding `OUT_DIR`), sorted and
+    /// deduplicated (stow#1857).
+    pub env_deps: Vec<EnvDep>,
     /// How long rustc took to build the outputs, in milliseconds: the compile
     /// time a later local hit on this entry reports as saved.
     pub compile_millis: u64,
@@ -277,6 +283,11 @@ pub struct CachedArtifactBundle {
     /// local entry was compiled against; `'[]'` on remote entries, whose
     /// binding is the published instance by construction (stow#836).
     pub dependency_instances_json: String,
+    /// Environment-variable dependencies rustc recorded in `# env-dep:` lines
+    /// when this entry was compiled (excluding `OUT_DIR`). Validated against
+    /// `InvocationEnv` before serving and written back to `.d` on hit
+    /// (stow#1857).
+    pub env_deps: Vec<EnvDep>,
     /// How far this entry's identity may travel — recorded at store
     /// time, so a served local-only bundle keeps marking its outputs
     /// (and therefore its consumers) `LocalOnly` (stow#1006).
@@ -506,6 +517,7 @@ pub async fn load_cached_bundle_in_tier(
     let sigstore_signatures =
         load_sigstore_signatures(&connection, &rustc_version, &cache_key).await?;
     let shape = EntryShape::parse(&entry, &rustc_version, &cache_key)?;
+    let env_deps = parse_env_deps_json(&entry.env_deps_json, &rustc_version, &cache_key)?;
     Ok(Some(CachedArtifactBundle {
         provenance: ArtifactProvenance::from_column(&entry.provenance)?,
         reach: stow_types::public_cache::Reach::from_int(entry.reach).ok_or_else(|| {
@@ -524,6 +536,7 @@ pub async fn load_cached_bundle_in_tier(
         dependency_c_metadata_json: entry.dependency_c_metadata_json,
         dependency_compile_keys_json: entry.dependency_compile_keys_json,
         dependency_instances_json: entry.dependency_instances_json,
+        env_deps,
         compile_millis: db_int(entry.compile_millis, "artifact cache entry compile_millis")?,
         size_bytes: db_int(entry.size_bytes, "artifact cache entry size_bytes")?,
         profile: shape.profile,
@@ -591,41 +604,108 @@ impl EntryShape {
 #[derive(Debug, Clone, FromRow)]
 struct CompileKeyLookupRow {
     target: String,
-    c_metadata: String,
+    cache_key: String,
 }
 
-pub async fn load_cached_bundle_by_compile_key(
+fn entry_key_from_cache_key<'a>(
+    target: &str,
+    cache_key: &'a str,
+) -> stow_types::error::Result<&'a str> {
+    let prefix = format!("{ARTIFACT_CACHE_LAYOUT_VERSION}/{target}/");
+    cache_key.strip_prefix(&prefix).ok_or_else(|| {
+        stow_types::stow_error!("artifact cache key `{cache_key}` does not start with `{prefix}`")
+    })
+}
+
+fn parse_env_deps_json(
+    raw: &str,
+    rustc_version: &str,
+    cache_key: &str,
+) -> stow_types::error::Result<Vec<EnvDep>> {
+    serde_json::from_str::<Vec<EnvDep>>(raw).wrap_err_with(|| {
+        format!(
+            "parse artifact cache env_deps_json for rustc {rustc_version} cache key {cache_key}"
+        )
+    })
+}
+
+/// Find every scoped local cache entry sharing the base `(rustc_version, target, c_metadata)`
+/// (excluding the plain `{target}/{c_metadata}` key already checked by the exact fast path),
+/// returning `(entry_key, env_deps)` pairs for secondary environment validation (stow#1857).
+pub async fn find_scoped_entries_in_tier(
+    config: &StowConfig,
+    tier: CacheTier,
+    rustc_version: &str,
+    target: &str,
+    c_metadata: &str,
+) -> stow_types::error::Result<Vec<(String, Vec<EnvDep>)>> {
+    if tier == CacheTier::CratesIo {
+        return Ok(Vec::new());
+    }
+    let Some(connection) = config.existing_tier_db_pool(tier).await? else {
+        return Ok(Vec::new());
+    };
+    let plain_cache_key = artifact_cache_key(target, c_metadata);
+    let rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT cache_key, env_deps_json \
+         FROM artifact_cache_entries \
+         WHERE rustc_version = ? AND target = ? AND c_metadata = ? AND cache_key != ? \
+         ORDER BY last_accessed_ms DESC, cache_key",
+    )
+    .bind(rustc_version)
+    .bind(target)
+    .bind(c_metadata)
+    .bind(&plain_cache_key)
+    .fetch_all(&connection)
+    .await?;
+    let mut candidates = Vec::with_capacity(rows.len());
+    for (cache_key, env_deps_json) in rows {
+        let entry_key = entry_key_from_cache_key(target, &cache_key)?.to_owned();
+        let env_deps = parse_env_deps_json(&env_deps_json, rustc_version, &cache_key)?;
+        candidates.push((entry_key, env_deps));
+    }
+    Ok(candidates)
+}
+
+/// Load a cached bundle matching `compile_key`, preferring the variant whose
+/// output instance digest equals `expected_instance` when multiple env-scoped
+/// variants of the same compile key coexist in the local cache (stow#1857).
+pub async fn load_cached_bundle_by_compile_key_for_instance(
     config: &StowConfig,
     rustc_version: &str,
     compile_key: &str,
+    expected_instance: Option<&str>,
 ) -> stow_types::error::Result<Option<CachedArtifactBundle>> {
+    let mut fallback: Option<CachedArtifactBundle> = None;
     for tier in enabled_lookup_tiers(config) {
         let Some(connection) = config.existing_tier_db_pool(tier).await? else {
             continue;
         };
-        let lookup = sqlx::query_as::<_, CompileKeyLookupRow>(
-            "SELECT target, c_metadata \
+        let lookups = sqlx::query_as::<_, CompileKeyLookupRow>(
+            "SELECT target, cache_key \
              FROM artifact_cache_entries \
-             WHERE rustc_version = ? AND compile_key = ?",
+             WHERE rustc_version = ? AND compile_key = ? \
+             ORDER BY last_accessed_ms DESC, cache_key",
         )
         .bind(rustc_version)
         .bind(compile_key)
-        .fetch_optional(&connection)
+        .fetch_all(&connection)
         .await?;
-        let Some(lookup) = lookup else {
-            continue;
-        };
-        if let Some(bundle) = load_cached_bundle_in_tier(
-            config,
-            tier,
-            &FetchRequest {
-                target: &lookup.target,
-                rustc_version,
-                c_metadata: &lookup.c_metadata,
-            },
-        )
-        .await?
-        {
+        for lookup in lookups {
+            let entry_key = entry_key_from_cache_key(&lookup.target, &lookup.cache_key)?;
+            let Some(bundle) = load_cached_bundle_in_tier(
+                config,
+                tier,
+                &FetchRequest {
+                    target: &lookup.target,
+                    rustc_version,
+                    c_metadata: entry_key,
+                },
+            )
+            .await?
+            else {
+                continue;
+            };
             if tier == CacheTier::CratesIo {
                 retire_superseded_local_crates_io_entry(
                     config,
@@ -634,10 +714,19 @@ pub async fn load_cached_bundle_by_compile_key(
                 )
                 .await;
             }
-            return Ok(Some(bundle));
+            if let Some(expected) = expected_instance {
+                if bundle.instance() == expected {
+                    return Ok(Some(bundle));
+                }
+                if fallback.is_none() {
+                    fallback = Some(bundle);
+                }
+            } else {
+                return Ok(Some(bundle));
+            }
         }
     }
-    Ok(None)
+    Ok(fallback)
 }
 
 /// Store a verified bundle's contents into `entry_dir` — the same layout a
@@ -702,6 +791,7 @@ pub fn load_bundle_entry_dir(
         // remote-provenance, so its binding is the published instance by
         // construction.
         dependency_instances_json: "[]".to_owned(),
+        env_deps: Vec::new(),
         compile_millis: manifest.config.compile_millis,
         size_bytes: directory_size(entry_dir)?,
         profile: manifest.config.profile,
@@ -754,13 +844,14 @@ pub async fn load_semantic_cached_bundle(
     if config.cache.local_crates_io {
         tiers.push(CacheTier::LocalCratesIo);
     }
-    load_semantic_cached_bundle_in_tiers(config, request, &tiers).await
+    load_semantic_cached_bundle_in_tiers(config, request, &tiers, None).await
 }
 
 pub async fn load_semantic_cached_bundle_in_tiers(
     config: &StowConfig,
     request: &SemanticFetchRequest,
     tiers: &[CacheTier],
+    invocation_env: Option<&InvocationEnv>,
 ) -> stow_types::error::Result<Option<CachedArtifactBundle>> {
     let profile_json = serde_json::to_string(&request.profile)?;
     let kind_json = serde_json::to_string(&request.kind)?;
@@ -775,8 +866,8 @@ pub async fn load_semantic_cached_bundle_in_tiers(
             continue;
         };
         let rows = sqlx::query_as::<_, SemanticCacheCandidateRow>(
-            "SELECT c_metadata, crate_version, emit_json, features_json, crate_name, \
-                    compile_key, dependency_c_metadata_json \
+            "SELECT cache_key, c_metadata, crate_version, emit_json, features_json, crate_name, \
+                    compile_key, dependency_c_metadata_json, env_deps_json \
              FROM artifact_cache_entries \
              WHERE rustc_version = ? AND target = ? AND crate_name = ? AND crate_version = ? \
                AND profile_json = ? AND kind_json = ? AND crate_types_json = ? \
@@ -793,6 +884,15 @@ pub async fn load_semantic_cached_bundle_in_tiers(
         .fetch_all(&connection)
         .await?;
         for row in rows {
+            let env_deps =
+                parse_env_deps_json(&row.env_deps_json, &request.rustc_version, &row.cache_key)?;
+            let env_ok = invocation_env.as_ref().map_or_else(
+                || env_deps.is_empty(),
+                |env| env.matches_env_deps(&env_deps),
+            );
+            if !env_ok {
+                continue;
+            }
             if let Some(candidate) = semantic_candidate_from_row(
                 tier,
                 row,
@@ -807,13 +907,14 @@ pub async fn load_semantic_cached_bundle_in_tiers(
     }
     candidates.sort_by(compare_semantic_candidates);
     for candidate in candidates {
+        let entry_key = entry_key_from_cache_key(&request.target, &candidate.row.cache_key)?;
         let loaded = load_cached_bundle_in_tier(
             config,
             candidate.tier,
             &FetchRequest {
                 target: &request.target,
                 rustc_version: &request.rustc_version,
-                c_metadata: &candidate.c_metadata,
+                c_metadata: entry_key,
             },
         )
         .await?;
@@ -1410,6 +1511,7 @@ fn cached_bundle_for_entry(
         // A remote entry's binding is the published instance by
         // construction; the column records '[]'.
         dependency_instances_json: "[]".to_owned(),
+        env_deps: Vec::new(),
         compile_millis: bundle.manifest.config.compile_millis,
         size_bytes,
         profile: bundle.manifest.config.profile.clone(),
@@ -1754,38 +1856,76 @@ async fn merge_artifact_cache_outputs(
 
 /// The `c_metadata` slot a locally built unit's entry lives under.
 ///
-/// A unit's stable `c_metadata` is its entry's identity everywhere the
-/// unit is published or served. A build script or proc macro whose
-/// compile read `CARGO_MANIFEST_DIR` embeds this checkout's path, so its
-/// output is only a hit for the same manifest directory: its local entry
-/// is keyed by the stable `c_metadata` scoped with a digest of that
-/// directory, and is never published. The entry's recorded `c_metadata`
-/// column stays the stable one.
+/// A unit with no tracked `# env-dep:` reads and no scoped dependencies lives
+/// under its plain stable `c_metadata`. When a compile reads any tracked
+/// environment variable (`option_env!`, `env!`, `cargo:rustc-env`,
+/// `CARGO_MANIFEST_DIR`) or compiles against a scoped dependency instance, its
+/// local entry is partitioned under `{c_metadata}-e<16-hex>` so multiple
+/// environment variants coexist cleanly without overwriting or serving stale
+/// outputs (stow#1857). The entry's recorded `c_metadata` column stays the
+/// base stable one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalEntryKey {
     key: String,
-    manifest_scoped: bool,
+    scoped: bool,
 }
 
 impl LocalEntryKey {
-    /// The key of a unit that embeds no path of this machine.
+    /// The key of a unit with no environment-variable or scoped-dependency
+    /// partitioning.
     #[must_use]
     pub fn plain(c_metadata: &str) -> Self {
         Self {
             key: c_metadata.to_owned(),
-            manifest_scoped: false,
+            scoped: false,
         }
     }
 
-    /// The key of a unit that read `CARGO_MANIFEST_DIR`, scoped to the
-    /// OS-encoded manifest directory it read.
+    /// The key of a unit partitioned by its recorded `# env-dep:` list and,
+    /// when any direct dependency itself lived under a scoped entry, its
+    /// canonical `dependency_instances_json` binding.
     #[must_use]
-    pub fn manifest_scoped(c_metadata: &str, manifest_dir: &[u8]) -> Self {
-        use sha2::Digest as _;
-        let digest = hex::encode(sha2::Sha256::digest(manifest_dir));
+    pub fn env_scoped(
+        c_metadata: &str,
+        env_deps: &[EnvDep],
+        dep_instances_salt: Option<&str>,
+    ) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"stow-local-entry-env-v1\0");
+        for dep in env_deps {
+            hasher.update(&(dep.name.len() as u64).to_le_bytes());
+            hasher.update(dep.name.as_bytes());
+            match &dep.value {
+                None => {
+                    hasher.update(&[0u8]);
+                }
+                Some(value) => {
+                    hasher.update(&[1u8]);
+                    hasher.update(&(value.len() as u64).to_le_bytes());
+                    hasher.update(value.as_bytes());
+                }
+            }
+        }
+        if let Some(salt) = dep_instances_salt {
+            hasher.update(b"\x02deps\0");
+            hasher.update(&(salt.len() as u64).to_le_bytes());
+            hasher.update(salt.as_bytes());
+        }
+        let digest = hasher.finalize().to_hex();
         Self {
-            key: format!("{c_metadata}-m{}", &digest[..16]),
-            manifest_scoped: true,
+            key: format!("{c_metadata}-e{}", &digest[..16]),
+            scoped: true,
+        }
+    }
+
+    /// Plain when `env_deps` is empty, otherwise [`Self::env_scoped`] without
+    /// a dependency-instance salt.
+    #[must_use]
+    pub fn for_env_deps(c_metadata: &str, env_deps: &[EnvDep]) -> Self {
+        if env_deps.is_empty() {
+            Self::plain(c_metadata)
+        } else {
+            Self::env_scoped(c_metadata, env_deps, None)
         }
     }
 
@@ -1795,21 +1935,32 @@ impl LocalEntryKey {
         &self.key
     }
 
-    /// Whether this entry is tied to one machine's `CARGO_MANIFEST_DIR` and
-    /// therefore must never leave the machine.
+    /// Whether this entry is partitioned beyond the plain `c_metadata` key.
     #[must_use]
-    pub const fn is_manifest_scoped(&self) -> bool {
-        self.manifest_scoped
+    pub const fn is_scoped(&self) -> bool {
+        self.scoped
     }
+}
+
+/// Outcome of storing a freshly compiled local build in the tier catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredLocalEntry {
+    /// The L1 entry key under which the entry was stored.
+    pub entry_key: LocalEntryKey,
+    /// Whether this entry carries no machine paths, caller secrets, or
+    /// env-scoped dependencies and may be uploaded to a shared remote bucket
+    /// (with its `env_deps` validated on pull).
+    pub bucket_portable: bool,
 }
 
 /// Cache the outputs of a successful rustc passthrough build under the same
 /// identity a remote bundle would carry, so the next worktree / `cargo
 /// clean` / branch switch hits the local entry instead of recompiling.
 ///
-/// Returns `true` when an entry was written and `false` when there was
-/// nothing worth storing — no restorable outputs, or an entry of either
-/// provenance already covers the key.
+/// Returns `Some(StoredLocalEntry)` when an entry was written and `None` when
+/// there was nothing worth storing — no restorable outputs, an unbindable
+/// dependency instance, or an entry of either provenance already covers the
+/// key.
 ///
 /// Only clean builds are stored: the caller gates on rustc exit 0 and every
 /// expected output must be present on disk. The entry is staged under a temp
@@ -1822,21 +1973,16 @@ pub async fn store_local_build_outputs(
     parsed: &ParsedRustcArgs,
     build: &LocalBuildArtifact,
     host: &str,
-    entry_key: &LocalEntryKey,
-) -> stow_types::error::Result<bool> {
-    if build.outputs.is_empty() {
-        return Ok(false);
+) -> stow_types::error::Result<Option<StoredLocalEntry>> {
+    if !all_build_outputs_present(parsed, build) {
+        return Ok(None);
     }
-    for output in &build.outputs {
-        if !output.source.exists() {
-            tracing::debug!(
-                crate_name = %parsed.crate_name,
-                output = %output.source.display(),
-                "skipping local artifact cache store: expected rustc output is missing"
-            );
-            return Ok(false);
-        }
-    }
+
+    let Some(binding) = bind_dependency_instances(config, parsed, build, host).await? else {
+        return Ok(None);
+    };
+
+    let (entry_key, bucket_portable) = compute_local_entry_key(build, &binding);
 
     let tier = CacheTier::for_local_reach(build.reach);
     let version_dir = config.tier_version_dir(tier, &build.rustc_version);
@@ -1847,35 +1993,22 @@ pub async fn store_local_build_outputs(
     let cache_key = artifact_cache_key(&build.target, entry_key.as_str());
     // When the remote tier already holds a published entry for this
     // public unit, `local-crates-io/` is already superseded.
-    if tier == CacheTier::LocalCratesIo
-        && config.cache.remote
-        && config
-            .tier_version_dir(CacheTier::CratesIo, &build.rustc_version)
-            .join(&entry_relative_dir)
-            .exists()
-        && let Some(remote_pool) = config.existing_tier_db_pool(CacheTier::CratesIo).await?
-        && load_artifact_cache_entry(&remote_pool, &build.rustc_version, &cache_key)
-            .await?
-            .is_some()
+    if is_superseded_by_remote_entry(
+        tier,
+        &entry_key,
+        config,
+        &build.rustc_version,
+        &entry_relative_dir,
+        &build.target,
+        entry_key.as_str(),
+    )
+    .await?
     {
-        return Ok(false);
+        return Ok(None);
     }
 
     let entry_dir = version_dir.join(&entry_relative_dir);
-    let entry_parent = entry_dir.parent().ok_or_else(|| {
-        stow_types::stow_error!(
-            "local artifact cache entry dir {} has no parent",
-            entry_dir.display()
-        )
-    })?;
-    async_fs::create_dir_all(entry_parent)
-        .await
-        .wrap_err_with(|| {
-            format!(
-                "create local artifact cache parent {}",
-                entry_parent.display()
-            )
-        })?;
+    ensure_entry_parent_dir(&entry_dir).await?;
     let connection = config.tier_db_pool(tier).await?;
 
     let write_lease = acquire_entry_exclusive_lock_async(&version_dir, &cache_key).await?;
@@ -1883,16 +2016,12 @@ pub async fn store_local_build_outputs(
     if let Some(entry) = existing.as_ref() {
         let _ = ArtifactProvenance::from_column(&entry.provenance)?;
         if entry_dir.exists() {
-            return Ok(false);
+            return Ok(None);
         }
     }
     if existing.is_none() && entry_dir.exists() {
         remove_orphaned_entry_dir(entry_dir.clone()).await?;
     }
-
-    let Some(binding) = bind_dependency_instances(config, parsed, build, host).await? else {
-        return Ok(false);
-    };
 
     let staging_dir = config
         .artifact_cache_staging_dir(tier, &build.rustc_version)
@@ -1924,7 +2053,95 @@ pub async fn store_local_build_outputs(
         &ProtectedEntry::Rustc(tier, &cache_key),
     )
     .await?;
-    Ok(true)
+    Ok(Some(StoredLocalEntry {
+        entry_key,
+        bucket_portable,
+    }))
+}
+
+fn all_build_outputs_present(parsed: &ParsedRustcArgs, build: &LocalBuildArtifact) -> bool {
+    if build.outputs.is_empty() {
+        return false;
+    }
+    for output in &build.outputs {
+        if !output.source.exists() {
+            tracing::debug!(
+                crate_name = %parsed.crate_name,
+                output = %output.source.display(),
+                "skipping local artifact cache store: expected rustc output is missing"
+            );
+            return false;
+        }
+    }
+    true
+}
+
+fn compute_local_entry_key(
+    build: &LocalBuildArtifact,
+    binding: &DependencyBinding,
+) -> (LocalEntryKey, bool) {
+    let c_metadata = build.identity.c_metadata.as_str();
+    let entry_key = if build.env_deps.is_empty() && !binding.has_scoped_dependency {
+        LocalEntryKey::plain(c_metadata)
+    } else {
+        LocalEntryKey::env_scoped(
+            c_metadata,
+            &build.env_deps,
+            binding
+                .has_scoped_dependency
+                .then_some(binding.instances_json.as_str()),
+        )
+    };
+    let bucket_portable =
+        !binding.has_scoped_dependency && env_deps_are_bucket_portable(&build.env_deps);
+    (entry_key, bucket_portable)
+}
+
+async fn ensure_entry_parent_dir(entry_dir: &std::path::Path) -> stow_types::error::Result<()> {
+    let entry_parent = entry_dir.parent().ok_or_else(|| {
+        stow_types::stow_error!(
+            "local artifact cache entry dir {} has no parent",
+            entry_dir.display()
+        )
+    })?;
+    async_fs::create_dir_all(entry_parent)
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "create local artifact cache parent {}",
+                entry_parent.display()
+            )
+        })
+}
+
+async fn is_superseded_by_remote_entry(
+    tier: CacheTier,
+    entry_key: &LocalEntryKey,
+    config: &StowConfig,
+    rustc_version: &str,
+    entry_relative_dir: &std::path::Path,
+    target: &str,
+    entry_key_str: &str,
+) -> stow_types::error::Result<bool> {
+    if tier != CacheTier::LocalCratesIo || entry_key.is_scoped() || !config.cache.remote {
+        return Ok(false);
+    }
+    if !config
+        .tier_version_dir(CacheTier::CratesIo, rustc_version)
+        .join(entry_relative_dir)
+        .exists()
+    {
+        return Ok(false);
+    }
+    let Some(remote_pool) = config.existing_tier_db_pool(CacheTier::CratesIo).await? else {
+        return Ok(false);
+    };
+    let cache_key = artifact_cache_key(target, entry_key_str);
+    Ok(
+        load_artifact_cache_entry(&remote_pool, rustc_version, &cache_key)
+            .await?
+            .is_some(),
+    )
 }
 
 /// Verified metadata for a remote-bucket artifact archive ready to be installed
@@ -1942,6 +2159,7 @@ pub struct BucketInstallInput<'a> {
     pub dependency_c_metadata_json: String,
     pub dependency_compile_keys_json: &'a str,
     pub dependency_instances_json: &'a str,
+    pub env_deps: &'a [EnvDep],
     pub reach: stow_types::public_cache::Reach,
     pub compile_millis: u64,
     pub profile: &'a Profile,
@@ -1958,6 +2176,8 @@ async fn record_bucket_entry_metadata(
     entry_relative_dir: &Path,
     input: &BucketInstallInput<'_>,
 ) -> stow_types::error::Result<()> {
+    let env_deps_json =
+        serde_json::to_string(input.env_deps).wrap_err("serialize bucket entry env_deps")?;
     replace_artifact_cache_metadata(
         connection,
         input.rustc_version,
@@ -1977,6 +2197,7 @@ async fn record_bucket_entry_metadata(
             dependency_c_metadata_json: input.dependency_c_metadata_json.clone(),
             dependency_compile_keys_json: input.dependency_compile_keys_json,
             dependency_instances_json: input.dependency_instances_json,
+            env_deps_json: &env_deps_json,
             reach: input.reach,
             compile_millis: input.compile_millis,
             target: input.target,
@@ -2083,6 +2304,10 @@ pub async fn install_staged_bucket_entry(
 struct DependencyBinding {
     compile_keys_json: String,
     instances_json: String,
+    /// `true` when at least one direct dependency resolved to a scoped
+    /// (`{c_metadata}-e...`) cache entry, so this consumer partitions its own
+    /// local slot by its bound dependency instances as well (stow#1857).
+    has_scoped_dependency: bool,
 }
 
 /// Bind a local build to the exact dependency instances it compiled
@@ -2099,60 +2324,50 @@ async fn bind_dependency_instances(
     let dep_entries = load_dependency_entry_instances(config, build, host).await?;
     let mut dependency_compile_keys = Vec::with_capacity(build.dependencies.externs.len());
     let mut dependency_instances = Vec::with_capacity(build.dependencies.externs.len());
+    let mut has_scoped_dependency = false;
     for extern_dep in &build.dependencies.externs {
-        match dep_entries.get(extern_dep.c_metadata.as_str()) {
-            Some(dep_entry)
-                if !config
+        let Some(candidates) = dep_entries.get(extern_dep.c_metadata.as_str()) else {
+            tracing::debug!(
+                crate_name = %parsed.crate_name,
+                dependency = %extern_dep.crate_name,
+                compiled_against = %extern_dep.instance,
+                "skipping local artifact cache store: no cache entry for dependency"
+            );
+            return Ok(None);
+        };
+        let matched = candidates.iter().find(|dep_entry| {
+            dep_entry.instance == extern_dep.instance
+                && config
                     .tier_version_dir(dep_entry.tier, &build.rustc_version)
                     .join(&dep_entry.relative_dir)
-                    .exists() =>
-            {
-                tracing::debug!(
-                    crate_name = %parsed.crate_name,
-                    dependency = %extern_dep.crate_name,
-                    compiled_against = %extern_dep.instance,
-                    "skipping local artifact cache store: dependency entry has a row but no files"
-                );
-                return Ok(None);
-            }
-            Some(dep_entry) if dep_entry.instance == extern_dep.instance => {
-                dependency_compile_keys.push(DependencyCompileKeyIdentity {
-                    crate_name: CrateName::parse(extern_dep.crate_name.as_str()).map_err(
-                        |error| {
-                            stow_types::stow_error!(
-                                "extern crate name `{}` is not a registry crate name: {error}",
-                                extern_dep.crate_name
-                            )
-                        },
-                    )?,
-                    compile_key: dep_entry.compile_key.clone(),
-                });
-                dependency_instances.push(DependencyInstanceIdentity {
-                    crate_name: extern_dep.crate_name.clone(),
-                    compile_key: dep_entry.compile_key.clone(),
-                    instance: extern_dep.instance.clone(),
-                });
-            }
-            Some(dep_entry) => {
-                tracing::debug!(
-                    crate_name = %parsed.crate_name,
-                    dependency = %extern_dep.crate_name,
-                    compiled_against = %extern_dep.instance,
-                    entry_instance = %dep_entry.instance,
-                    "skipping local artifact cache store: dependency instance differs from the cached one"
-                );
-                return Ok(None);
-            }
-            None => {
-                tracing::debug!(
-                    crate_name = %parsed.crate_name,
-                    dependency = %extern_dep.crate_name,
-                    compiled_against = %extern_dep.instance,
-                    "skipping local artifact cache store: no cache entry for dependency"
-                );
-                return Ok(None);
-            }
+                    .exists()
+        });
+        let Some(dep_entry) = matched else {
+            tracing::debug!(
+                crate_name = %parsed.crate_name,
+                dependency = %extern_dep.crate_name,
+                compiled_against = %extern_dep.instance,
+                "skipping local artifact cache store: dependency instance differs from the cached one"
+            );
+            return Ok(None);
+        };
+        if dep_entry.scoped {
+            has_scoped_dependency = true;
         }
+        dependency_compile_keys.push(DependencyCompileKeyIdentity {
+            crate_name: CrateName::parse(extern_dep.crate_name.as_str()).map_err(|error| {
+                stow_types::stow_error!(
+                    "extern crate name `{}` is not a registry crate name: {error}",
+                    extern_dep.crate_name
+                )
+            })?,
+            compile_key: dep_entry.compile_key.clone(),
+        });
+        dependency_instances.push(DependencyInstanceIdentity {
+            crate_name: extern_dep.crate_name.clone(),
+            compile_key: dep_entry.compile_key.clone(),
+            instance: extern_dep.instance.clone(),
+        });
     }
     let dependency_compile_keys_json = serde_json::to_string(
         &DependencyCompileKeyIdentity::canonicalize_list(dependency_compile_keys),
@@ -2165,6 +2380,7 @@ async fn bind_dependency_instances(
     Ok(Some(DependencyBinding {
         compile_keys_json: dependency_compile_keys_json,
         instances_json: dependency_instances_json,
+        has_scoped_dependency,
     }))
 }
 
@@ -2185,6 +2401,8 @@ async fn record_local_entry_metadata(
     let kind = crate::parsed_artifact_kind(parsed)?;
     let crate_types = crate::parsed_crate_types(parsed)?;
     let emit = parsed.emit.iter().cloned().collect::<Vec<_>>();
+    let env_deps_json =
+        serde_json::to_string(&build.env_deps).wrap_err("serialize local entry env_deps")?;
     replace_artifact_cache_metadata(
         connection,
         &build.rustc_version,
@@ -2204,6 +2422,7 @@ async fn record_local_entry_metadata(
             dependency_c_metadata_json: build.dependencies.c_metadata_json.clone(),
             dependency_compile_keys_json: &binding.compile_keys_json,
             dependency_instances_json: &binding.instances_json,
+            env_deps_json: &env_deps_json,
             reach: build.reach,
             compile_millis: build.compile_millis,
             target: &build.target,
@@ -3200,76 +3419,77 @@ struct DependencyEntryInstance {
     compile_key: String,
     relative_dir: String,
     instance: String,
+    scoped: bool,
 }
 
 /// The current cache entries for a local build's direct dependencies across
 /// the enabled cache tiers (`CratesIo` preferred over `LocalCratesIo` and
-/// `Local`).
+/// `Local`), including env-scoped variants sharing the same base `c_metadata`
+/// (stow#1857).
 async fn load_dependency_entry_instances(
     config: &StowConfig,
     build: &LocalBuildArtifact,
     host: &str,
-) -> stow_types::error::Result<BTreeMap<String, DependencyEntryInstance>> {
+) -> stow_types::error::Result<BTreeMap<String, Vec<DependencyEntryInstance>>> {
     if build.dependencies.externs.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let targets: BTreeSet<&str> = [build.target.as_str(), host].into_iter().collect();
-    let cache_keys: Vec<String> = build
+    let targets: Vec<&str> = [build.target.as_str(), host]
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let c_metadatas: Vec<&str> = build
         .dependencies
         .externs
         .iter()
-        .flat_map(|extern_dep| {
-            targets
-                .iter()
-                .map(|target| artifact_cache_key(target, extern_dep.c_metadata.as_str()))
-        })
+        .map(|extern_dep| extern_dep.c_metadata.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    let placeholders = cache_keys
+    let target_placeholders = targets.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    let meta_placeholders = c_metadatas
         .iter()
         .map(|_| "?")
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT e.c_metadata, e.cache_key, e.compile_key, e.relative_dir, o.sha256 \
+        "SELECT e.c_metadata, e.target, e.cache_key, e.compile_key, e.relative_dir, o.sha256 \
          FROM artifact_cache_entries e \
          LEFT JOIN artifact_cache_outputs o \
              ON o.rustc_version = e.rustc_version AND o.cache_key = e.cache_key \
-         WHERE e.rustc_version = ? AND e.cache_key IN ({placeholders}) \
+         WHERE e.rustc_version = ? AND e.target IN ({target_placeholders}) \
+           AND e.c_metadata IN ({meta_placeholders}) \
          ORDER BY e.cache_key, o.ordinal"
     );
-    let mut resolved = BTreeMap::new();
+    let mut resolved: BTreeMap<String, Vec<DependencyEntryInstance>> = BTreeMap::new();
     for tier in enabled_lookup_tiers(config) {
         let Some(connection) = config.existing_tier_db_pool(tier).await? else {
             continue;
         };
-        let mut query = sqlx::query_as::<_, (String, String, String, String, Option<String>)>(
-            sqlx::AssertSqlSafe(sql.as_str()),
-        )
-        .bind(&build.rustc_version);
-        for cache_key in &cache_keys {
-            query = query.bind(cache_key);
+        let mut query =
+            sqlx::query_as::<_, (String, String, String, String, String, Option<String>)>(
+                sqlx::AssertSqlSafe(sql.as_str()),
+            )
+            .bind(&build.rustc_version);
+        for target in &targets {
+            query = query.bind(*target);
+        }
+        for c_metadata in &c_metadatas {
+            query = query.bind(*c_metadata);
         }
         let rows = query.fetch_all(&connection).await?;
-        let mut tier_entries: BTreeMap<String, (String, String, String, Vec<String>)> =
+        let mut tier_entries: BTreeMap<String, (String, String, String, String, Vec<String>)> =
             BTreeMap::new();
-        for (c_metadata, cache_key, compile_key, relative_dir, sha256) in rows {
+        for (c_metadata, target, cache_key, compile_key, relative_dir, sha256) in rows {
             let entry = tier_entries
-                .entry(c_metadata.clone())
-                .or_insert_with(|| (cache_key.clone(), compile_key, relative_dir, Vec::new()));
-            if entry.0 != cache_key {
-                return Err(stow_types::stow_error!(
-                    "dependency c_metadata {c_metadata} has cache entries under both {} and {cache_key}",
-                    entry.0
-                ));
-            }
+                .entry(cache_key)
+                .or_insert_with(|| (c_metadata, target, compile_key, relative_dir, Vec::new()));
             if let Some(sha256) = sha256 {
-                entry.3.push(sha256);
+                entry.4.push(sha256);
             }
         }
-        for (c_metadata, (_, compile_key, relative_dir, sha256s)) in tier_entries {
-            if resolved.contains_key(&c_metadata) {
-                continue;
-            }
+        for (cache_key, (c_metadata, target, compile_key, relative_dir, sha256s)) in tier_entries {
             if !config
                 .tier_version_dir(tier, &build.rustc_version)
                 .join(&relative_dir)
@@ -3277,16 +3497,18 @@ async fn load_dependency_entry_instances(
             {
                 continue;
             }
+            let scoped = cache_key != artifact_cache_key(&target, &c_metadata);
             let instance = outputs_instance_digest(sha256s.iter().map(String::as_str));
-            resolved.insert(
-                c_metadata,
-                DependencyEntryInstance {
+            resolved
+                .entry(c_metadata)
+                .or_default()
+                .push(DependencyEntryInstance {
                     tier,
                     compile_key,
                     relative_dir,
                     instance,
-                },
-            );
+                    scoped,
+                });
         }
     }
     Ok(resolved)
@@ -4786,6 +5008,7 @@ struct ArtifactCacheEntryRow {
     dependency_c_metadata_json: String,
     dependency_compile_keys_json: String,
     dependency_instances_json: String,
+    env_deps_json: String,
     compile_millis: i64,
     size_bytes: i64,
     profile_json: String,
@@ -4800,6 +5023,7 @@ struct ArtifactCacheEntryRow {
 
 #[derive(Debug, Clone, FromRow)]
 struct SemanticCacheCandidateRow {
+    cache_key: String,
     c_metadata: String,
     crate_version: String,
     emit_json: String,
@@ -4807,6 +5031,7 @@ struct SemanticCacheCandidateRow {
     crate_name: String,
     compile_key: String,
     dependency_c_metadata_json: String,
+    env_deps_json: String,
 }
 
 #[derive(Debug, Clone)]
@@ -4851,7 +5076,7 @@ async fn load_artifact_cache_entry(
 ) -> stow_types::error::Result<Option<ArtifactCacheEntryRow>> {
     sqlx::query_as::<_, ArtifactCacheEntryRow>(
         "SELECT relative_dir, last_accessed_ms, oci_reference, oci_digest, \
-                compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, \
+                compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, \
                 compile_millis, size_bytes, \
                 profile_json, emit_json, kind_json, crate_types_json, \
                 verified_marker_version, verified_marker_policy, provenance, reach \
@@ -5030,6 +5255,7 @@ struct CacheEntryMetadata<'a> {
     dependency_c_metadata_json: String,
     dependency_compile_keys_json: &'a str,
     dependency_instances_json: &'a str,
+    env_deps_json: &'a str,
     /// `Public` for remote bundles; the local build's folded reach for
     /// self-produced entries.
     reach: stow_types::public_cache::Reach,
@@ -5059,6 +5285,7 @@ impl<'a> CacheEntryMetadata<'a> {
             dependency_c_metadata_json: bundle.manifest.config.dependency_c_metadata_json.raw(),
             dependency_compile_keys_json: &bundle.manifest.config.dependency_compile_keys_json,
             dependency_instances_json: "[]",
+            env_deps_json: "[]",
             reach: stow_types::public_cache::Reach::Public,
             compile_millis: bundle.manifest.config.compile_millis,
             target: bundle.manifest.config.target.as_str(),
@@ -5158,8 +5385,8 @@ async fn insert_artifact_cache_entry(
         .await?;
     sqlx::query(
         "INSERT INTO artifact_cache_entries \
-         (rustc_version, cache_key, relative_dir, size_bytes, last_accessed_ms, oci_reference, oci_digest, compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, compile_millis, target, profile_json, emit_json, kind_json, crate_types_json, verified_marker_version, verified_marker_policy, provenance, reach) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (rustc_version, cache_key, relative_dir, size_bytes, last_accessed_ms, oci_reference, oci_digest, compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, compile_millis, target, profile_json, emit_json, kind_json, crate_types_json, verified_marker_version, verified_marker_policy, provenance, reach) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(rustc_version)
     .bind(cache_key)
@@ -5179,6 +5406,7 @@ async fn insert_artifact_cache_entry(
     .bind(&metadata.dependency_c_metadata_json)
     .bind(metadata.dependency_compile_keys_json)
     .bind(metadata.dependency_instances_json)
+    .bind(metadata.env_deps_json)
     .bind(db_int::<_, i64>(
         metadata.compile_millis,
         "artifact cache entry compile_millis",
@@ -5438,23 +5666,68 @@ pub mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
 
-    /// An output that embeds its manifest directory is a hit only for that
-    /// directory: the scoped key follows the directory, never equals the
-    /// plain key a path-free unit lives under, and is stable.
+    /// An output that read environment variables is partitioned by its
+    /// recorded `# env-dep:` values: unset, empty, and distinct values key
+    /// apart and never collide with the plain key.
     #[test]
-    fn a_manifest_scoped_entry_key_follows_the_manifest_directory() {
+    fn env_scoped_entry_key_partitions_by_env_deps() {
         use super::LocalEntryKey;
+        use stow_types::rustc::EnvDep;
         let plain = LocalEntryKey::plain("0123456789abcdef");
-        let here = LocalEntryKey::manifest_scoped("0123456789abcdef", b"/work/a/itoa-1.0.0");
-        let there = LocalEntryKey::manifest_scoped("0123456789abcdef", b"/work/b/itoa-1.0.0");
+        let here = LocalEntryKey::for_env_deps(
+            "0123456789abcdef",
+            &[EnvDep {
+                name: "CARGO_MANIFEST_DIR".to_owned(),
+                value: Some("/work/a/itoa-1.0.0".to_owned()),
+            }],
+        );
+        let there = LocalEntryKey::for_env_deps(
+            "0123456789abcdef",
+            &[EnvDep {
+                name: "CARGO_MANIFEST_DIR".to_owned(),
+                value: Some("/work/b/itoa-1.0.0".to_owned()),
+            }],
+        );
+        let unset = LocalEntryKey::for_env_deps(
+            "0123456789abcdef",
+            &[EnvDep {
+                name: "STOW_REPRO_PORT".to_owned(),
+                value: None,
+            }],
+        );
+        let empty = LocalEntryKey::for_env_deps(
+            "0123456789abcdef",
+            &[EnvDep {
+                name: "STOW_REPRO_PORT".to_owned(),
+                value: Some(String::new()),
+            }],
+        );
+        let port = LocalEntryKey::for_env_deps(
+            "0123456789abcdef",
+            &[EnvDep {
+                name: "STOW_REPRO_PORT".to_owned(),
+                value: Some("11111".to_owned()),
+            }],
+        );
         assert_eq!(plain.as_str(), "0123456789abcdef");
+        assert!(!plain.is_scoped());
+        assert!(here.is_scoped());
         assert_ne!(here, plain);
         assert_ne!(here, there);
+        assert_ne!(unset, empty);
+        assert_ne!(unset, port);
+        assert_ne!(empty, port);
         assert_eq!(
             here,
-            LocalEntryKey::manifest_scoped("0123456789abcdef", b"/work/a/itoa-1.0.0")
+            LocalEntryKey::for_env_deps(
+                "0123456789abcdef",
+                &[EnvDep {
+                    name: "CARGO_MANIFEST_DIR".to_owned(),
+                    value: Some("/work/a/itoa-1.0.0".to_owned()),
+                }],
+            )
         );
-        assert!(here.as_str().starts_with("0123456789abcdef-m"));
+        assert!(here.as_str().starts_with("0123456789abcdef-e"));
     }
     use std::time::Duration;
 
@@ -5948,15 +6221,10 @@ pub mod tests {
                 .await
                 .expect("prepare cache");
             assert!(
-                super::store_local_build_outputs(
-                    &config,
-                    &parsed,
-                    &build,
-                    "aarch64-apple-darwin",
-                    &super::LocalEntryKey::plain(build.identity.c_metadata.as_str()),
-                )
-                .await
-                .expect("store local build")
+                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
+                    .await
+                    .expect("store local build")
+                    .is_some()
             );
 
             let staging = config
@@ -6626,6 +6894,7 @@ pub mod tests {
             dependency_c_metadata_json: "[]".to_owned(),
             dependency_compile_keys_json: "[]".to_owned(),
             dependency_instances_json: "[]".to_owned(),
+            env_deps: Vec::new(),
             compile_millis: 0,
             size_bytes: 0,
             profile: stow_types::platform::Profile {
@@ -6884,16 +7153,11 @@ pub mod tests {
             prepare_local_cache(&config, "1.91.1")
                 .await
                 .expect("prepare cache");
-            let stored = super::store_local_build_outputs(
-                &config,
-                &parsed,
-                &build,
-                "aarch64-apple-darwin",
-                &super::LocalEntryKey::plain(build.identity.c_metadata.as_str()),
-            )
-            .await
-            .expect("store local build");
-            assert!(stored);
+            let stored =
+                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
+                    .await
+                    .expect("store local build");
+            assert!(stored.is_some());
 
             let entry_dir = config
                 .tier_version_dir(CacheTier::LocalCratesIo, "1.91.1")
@@ -6965,16 +7229,11 @@ pub mod tests {
             prepare_local_cache(&config, "1.91.1")
                 .await
                 .expect("prepare cache");
-            let stored = super::store_local_build_outputs(
-                &config,
-                &parsed,
-                &build,
-                "aarch64-apple-darwin",
-                &super::LocalEntryKey::plain(build.identity.c_metadata.as_str()),
-            )
-            .await
-            .expect("store must not error on a dirty build");
-            assert!(!stored);
+            let stored =
+                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
+                    .await
+                    .expect("store must not error on a dirty build");
+            assert!(stored.is_none());
 
             let version_dir = config.tier_version_dir(CacheTier::LocalCratesIo, "1.91.1");
             let leftovers = std::fs::read_dir(version_dir.join("bundles/v3/aarch64-apple-darwin"))
@@ -7006,28 +7265,18 @@ pub mod tests {
                 .await
                 .expect("prepare cache");
             assert!(
-                super::store_local_build_outputs(
-                    &config,
-                    &parsed,
-                    &build,
-                    "aarch64-apple-darwin",
-                    &super::LocalEntryKey::plain(build.identity.c_metadata.as_str()),
-                )
-                .await
-                .expect("first store")
+                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
+                    .await
+                    .expect("first store")
+                    .is_some()
             );
             // A second worktree building the same identity must not
             // double-store or error.
             assert!(
-                !super::store_local_build_outputs(
-                    &config,
-                    &parsed,
-                    &build,
-                    "aarch64-apple-darwin",
-                    &super::LocalEntryKey::plain(build.identity.c_metadata.as_str()),
-                )
-                .await
-                .expect("second store")
+                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
+                    .await
+                    .expect("second store")
+                    .is_none()
             );
         });
     }
@@ -7079,15 +7328,10 @@ pub mod tests {
         )
         .await
         .expect("record dependency outputs");
-        super::store_local_build_outputs(
-            config,
-            parsed,
-            build,
-            "aarch64-apple-darwin",
-            &super::LocalEntryKey::plain(build.identity.c_metadata.as_str()),
-        )
-        .await
-        .expect("store dependency")
+        super::store_local_build_outputs(config, parsed, build, "aarch64-apple-darwin")
+            .await
+            .expect("store dependency")
+            .is_some()
     }
 
     /// Resolve a dependent's externs through the materialized outputs, as
@@ -7109,15 +7353,11 @@ pub mod tests {
         let mut build = local_build_artifact(parsed, stable_c_metadata);
         build.target = target.to_owned();
         build.dependencies = dependencies;
-        let stored = super::store_local_build_outputs(
-            config,
-            parsed,
-            &build,
-            "aarch64-apple-darwin",
-            &super::LocalEntryKey::plain(build.identity.c_metadata.as_str()),
-        )
-        .await
-        .expect("store dependent");
+        let stored =
+            super::store_local_build_outputs(config, parsed, &build, "aarch64-apple-darwin")
+                .await
+                .expect("store dependent")
+                .is_some();
         (stored, build)
     }
 
@@ -7695,15 +7935,10 @@ pub mod tests {
                 .await
                 .expect("prepare cache");
             assert!(
-                super::store_local_build_outputs(
-                    &config,
-                    &parsed,
-                    &build,
-                    "aarch64-apple-darwin",
-                    &super::LocalEntryKey::plain(build.identity.c_metadata.as_str()),
-                )
-                .await
-                .expect("store local-crates-io build")
+                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
+                    .await
+                    .expect("store local-crates-io build")
+                    .is_some()
             );
             assert!(
                 super::store_local_build_outputs(
@@ -7711,10 +7946,10 @@ pub mod tests {
                     &private_parsed,
                     &private_build,
                     "aarch64-apple-darwin",
-                    &super::LocalEntryKey::plain(private_build.identity.c_metadata.as_str()),
                 )
                 .await
                 .expect("store local build")
+                .is_some()
             );
 
             // Once the public cache publishes the unit, downloading into
@@ -7798,11 +8033,10 @@ pub mod tests {
                     &parsed,
                     &build,
                     "aarch64-apple-darwin",
-                    &super::LocalEntryKey::plain(build.identity.c_metadata.as_str()),
                 )
                 .await
                 .expect("store local build");
-                assert_eq!(stored, !remote, "remote {remote}: store outcome");
+                assert_eq!(stored.is_some(), !remote, "remote {remote}: store outcome");
 
                 let expected_tier = if remote {
                     CacheTier::CratesIo
@@ -7868,10 +8102,10 @@ pub mod tests {
                     &local_parsed,
                     &local_build,
                     "aarch64-apple-darwin",
-                    &super::LocalEntryKey::plain(local_build.identity.c_metadata.as_str())
                 )
                 .await
                 .expect("store local build")
+                .is_some()
             );
             // The build output the entry was cloned from is gone, so the
             // entry frees its full size on a copy-on-write volume too.
@@ -7960,10 +8194,10 @@ pub mod tests {
                     &local_parsed,
                     &local_build,
                     "aarch64-apple-darwin",
-                    &super::LocalEntryKey::plain(local_build.identity.c_metadata.as_str())
                 )
                 .await
                 .expect("store local build")
+                .is_some()
             );
             let local_size = list_all_tier_entries(&config, "1.91.1")
                 .await
@@ -8017,10 +8251,10 @@ pub mod tests {
                     &local_parsed,
                     &local_build,
                     "aarch64-apple-darwin",
-                    &super::LocalEntryKey::plain(local_build.identity.c_metadata.as_str())
                 )
                 .await
                 .expect("store local build")
+                .is_some()
             );
             // The build directory's output is gone, so on a copy-on-write
             // volume the local entry shares nothing either.
@@ -9259,6 +9493,7 @@ pub mod tests {
                 reach: stow_types::public_cache::Reach::Public,
             },
             outputs,
+            env_deps: Vec::new(),
         }
     }
 
@@ -9338,6 +9573,7 @@ pub mod tests {
                 .dependency_compile_keys_json
                 .clone(),
             dependency_instances_json: "[]".to_owned(),
+            env_deps: Vec::new(),
             compile_millis: artifact_bundle.manifest.config.compile_millis,
             size_bytes: 0,
             profile: artifact_bundle.manifest.config.profile.clone(),
@@ -9570,10 +9806,10 @@ pub mod tests {
                     &dependent,
                     &dependent_build,
                     "aarch64-apple-darwin",
-                    &super::LocalEntryKey::plain(dependent_build.identity.c_metadata.as_str()),
                 )
                 .await
                 .expect("store local/ dependent")
+                .is_some()
             );
             assert!(store_dependency(&config, &leaf, &leaf_build).await);
             clean_build_dirs(tempdir.path(), &["dep", "dependent", "leaf"]);

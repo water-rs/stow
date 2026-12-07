@@ -23,6 +23,12 @@ CREATE TABLE artifact_cache_entries (
     -- carry '[]' (a remote binding is the published instance by
     -- construction).
     dependency_instances_json TEXT NOT NULL DEFAULT '[]',
+    -- `[{"name":"VAR","value":"VAL"|null}]`: environment variables `rustc`
+    -- recorded in `# env-dep:` lines of the unit's dep-info (excluding
+    -- `OUT_DIR`). Local entries validate these against the current
+    -- invocation's environment before serving and write them back to `.d`
+    -- on hit (stow#1857).
+    env_deps_json TEXT NOT NULL DEFAULT '[]',
     compile_millis INTEGER NOT NULL DEFAULT 0,
     target TEXT NOT NULL DEFAULT '',
     profile_json TEXT NOT NULL DEFAULT '{}',
@@ -67,6 +73,12 @@ WHERE shared_bytes > 0;
 -- key through this index (stow#1053).
 CREATE INDEX idx_artifact_cache_entries_compile_key
 ON artifact_cache_entries (rustc_version, compile_key);
+
+-- Local env-scoped lookups and dependency-instance binding locate every
+-- variant of a unit sharing one base `(rustc_version, target, c_metadata)`
+-- through this index (stow#1857).
+CREATE INDEX idx_artifact_cache_entries_c_metadata
+ON artifact_cache_entries (rustc_version, target, c_metadata);
 
 CREATE INDEX idx_artifact_cache_entries_semantic
 ON artifact_cache_entries (

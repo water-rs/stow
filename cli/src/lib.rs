@@ -61,6 +61,7 @@ mod report;
 mod resolve;
 mod retry;
 mod rustc_args;
+pub use rustc_args::PreparedRustcArgs;
 mod sandbox;
 mod session_env;
 mod state_db;
@@ -123,10 +124,10 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer as _};
 
 use crate::artifact_cache::{
-    DependencyCMetadataResolution, DependencyInstanceIdentity, load_cached_bundle_by_compile_key,
-    prepare_local_cache, record_materialized_bundle_outputs,
-    record_materialized_local_build_outputs, remove_cached_bundle, remove_loaded_bundle_entry,
-    resolve_dependency_c_metadata_json,
+    DependencyCMetadataResolution, DependencyInstanceIdentity,
+    load_cached_bundle_by_compile_key_for_instance, prepare_local_cache,
+    record_materialized_bundle_outputs, record_materialized_local_build_outputs,
+    remove_cached_bundle, remove_loaded_bundle_entry, resolve_dependency_c_metadata_json,
 };
 use crate::cli_args::{Cli, Command as CliCommand, WrapperCommandArgs};
 use crate::config::StowConfig;
@@ -555,6 +556,18 @@ fn run_passthrough_status(
         .wrap_err("failed to spawn wrapped compiler")
 }
 
+/// Spawn `rustc` / `clippy-driver`, spilling long argument lists into a
+/// temporary `@response_file` on Windows so per-crate `-L` search paths never
+/// exceed `CreateProcessW`'s 32,767-character limit (stow#1858).
+fn run_rustc_passthrough_status(
+    executable: &OsString,
+    wrapped_args: &[std::ffi::OsString],
+) -> stow_types::error::Result<std::process::ExitStatus> {
+    let prepared = rustc_args::PreparedRustcArgs::for_spawn(executable, wrapped_args)
+        .wrap_err("prepare rustc response file")?;
+    run_passthrough_status(executable, &[], prepared.args())
+}
+
 /// Whether this unit has to be compiled locally because one of the
 /// dependencies cargo hands it on the command line was compiled locally
 /// in this build.
@@ -752,14 +765,8 @@ async fn finish_rustc_compile(
                     if base.config.cache.local(&build.identity.source) {
                         log_nonfatal_result(
                             "failed to store locally built artifact in the stow cache",
-                            store_local_build(
-                                &base.config,
-                                parsed,
-                                &build,
-                                &post.env,
-                                base.host_target(),
-                            )
-                            .await,
+                            store_local_build(&base.config, parsed, &mut build, base.host_target())
+                                .await,
                         );
                     }
                     artifact = Some(build);
@@ -795,61 +802,42 @@ async fn finish_rustc_compile(
     Ok(artifact)
 }
 
-/// Store a freshly compiled unit's outputs in the local cache, under the
-/// entry key its compile earned: scoped to the manifest directory when a
-/// build script or proc macro read `CARGO_MANIFEST_DIR`.
+/// Store a freshly compiled unit's outputs in the local cache, recording every
+/// tracked `# env-dep:` rustc wrote to its `.d` dep-info (excluding ephemeral
+/// `OUT_DIR`) so the entry is partitioned and validated against future
+/// invocations' environments (stow#1857).
 async fn store_local_build(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
-    build: &artifact_cache::LocalBuildArtifact,
-    env: &daemon::wrapper::InvocationEnv,
+    build: &mut artifact_cache::LocalBuildArtifact,
     host: &str,
 ) -> stow_types::error::Result<()> {
-    let c_metadata = build.identity.c_metadata.as_str();
-    let entry_key = if reads_manifest_dir(parsed, &build.identity.source).await? {
-        artifact_cache::LocalEntryKey::manifest_scoped(c_metadata, manifest_dir_bytes(env)?)
-    } else {
-        artifact_cache::LocalEntryKey::plain(c_metadata)
-    };
-    let stored =
-        artifact_cache::store_local_build_outputs(config, parsed, build, host, &entry_key).await?;
-    if stored && !entry_key.is_manifest_scoped() {
+    build.env_deps = read_tracked_env_deps(parsed).await?;
+    let stored = artifact_cache::store_local_build_outputs(config, parsed, build, host).await?;
+    if let Some(stored) = stored
+        && stored.bucket_portable
+    {
         let tier = state_db::CacheTier::for_local_reach(build.reach);
         bucket_cache::enqueue_rust_upload(
             config,
             tier,
             &build.rustc_version,
             &build.target,
-            entry_key.as_str(),
+            stored.entry_key.as_str(),
+            build.identity.c_metadata.as_str(),
         );
     }
     Ok(())
 }
 
-/// The invocation's `CARGO_MANIFEST_DIR`, which cargo sets on every rustc
-/// call; its absence is a broken invocation, not a case to default.
-fn manifest_dir_bytes(env: &daemon::wrapper::InvocationEnv) -> stow_types::error::Result<&[u8]> {
-    env.manifest_dir
-        .as_deref()
-        .ok_or_else(|| stow_types::stow_error!("the invocation carries no CARGO_MANIFEST_DIR"))
-}
-
-/// Whether the compile that just ran read `CARGO_MANIFEST_DIR` — a build
-/// script, proc macro, or path/workspace crate can embed it in its compiled
-/// output; rustc records every environment read as an `env-dep` line of the
-/// dep-info beside the output.
-async fn reads_manifest_dir(
+/// Every tracked `# env-dep:` recorded by rustc in this compile's `.d`
+/// dep-info file, excluding Cargo's ephemeral per-target-dir `OUT_DIR`
+/// (`include!(concat!(env!("OUT_DIR"), ...))`).
+async fn read_tracked_env_deps(
     parsed: &rustc_args::ParsedRustcArgs,
-    source: &UnitSource,
-) -> stow_types::error::Result<bool> {
-    if !(parsed.is_build_script()
-        || parsed.is_proc_macro()
-        || matches!(source, UnitSource::Path { .. }))
-    {
-        return Ok(false);
-    }
+) -> stow_types::error::Result<Vec<stow_types::rustc::EnvDep>> {
     if !parsed.emit.contains("dep-info") {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let path = parsed.output_dep_info_path().ok_or_else(|| {
         stow_types::stow_error!("`{}` has no dep-info path to read", parsed.crate_name)
@@ -857,7 +845,10 @@ async fn reads_manifest_dir(
     let dep_info = async_fs::read_to_string(&path)
         .await
         .wrap_err_with(|| format!("read dep-info {}", path.display()))?;
-    Ok(stow_types::rustc::dep_info_reads_manifest_dir(&dep_info))
+    Ok(stow_types::rustc::parse_dep_info_env_deps(&dep_info)
+        .into_iter()
+        .filter(|dep| !stow_types::rustc::is_ephemeral_out_dir_env(&dep.name))
+        .collect())
 }
 
 /// A compiled build script must leave its binary behind for cargo's run
@@ -1509,7 +1500,7 @@ fn run_decided(
         daemon::client::Decision::Compile { executable, args } => (executable, args),
     };
     let started = std::time::Instant::now();
-    let status = run_passthrough_status(&executable, &[], &args)?;
+    let status = run_rustc_passthrough_status(&executable, &args)?;
     let compile_time = started.elapsed();
     connection
         .report(status.success(), compile_time)
@@ -1800,6 +1791,7 @@ async fn try_serve_tier_exact_or_semantic(
             parsed,
             &env.source,
             semantic_request,
+            invocation_env,
             &[tier],
             closure,
             tally,
@@ -1844,6 +1836,7 @@ async fn lookup_chain(
             &env.source,
             &env.target,
             &env.rustc_version,
+            invocation_env,
             ctx,
             closure,
             tally,
@@ -1859,6 +1852,7 @@ async fn lookup_chain(
             parsed,
             &env.source,
             semantic_request,
+            invocation_env,
             &[state_db::CacheTier::CratesIo],
             closure,
             tally,
@@ -1936,6 +1930,7 @@ async fn try_serve_local_crates_io(
         parsed,
         &env.source,
         request,
+        invocation_env,
         state_db::CacheTier::LocalCratesIo,
         ClosureMemo::session(env.env_cache, &ctx.serve_map_ready),
         tally,
@@ -3134,11 +3129,13 @@ async fn try_remote_exact_serve(
     let guard = match claim_inflight_slot(env, &parsed.crate_name, row, RemoteServe::Miss).await {
         InflightClaim::Owner(guard) => guard,
         InflightClaim::CoalescedStored => {
+            let empty_env = daemon::wrapper::InvocationEnv::default();
             return try_serve_local_cached_bundle_in_tiers(
                 &env.env_base.config,
                 parsed,
                 &env.source,
                 request,
+                &empty_env,
                 &[state_db::CacheTier::CratesIo],
                 ClosureMemo::with_slice(env.env_cache, slice),
                 tally,
@@ -3329,11 +3326,13 @@ async fn download_and_serve_semantic_row(
     let guard = match claim_inflight_slot(env, &parsed.crate_name, row, RemoteServe::Bypass).await {
         InflightClaim::Owner(guard) => guard,
         InflightClaim::CoalescedStored => {
+            let empty_env = daemon::wrapper::InvocationEnv::default();
             return try_serve_local_semantic_cached_bundle_in_tiers(
                 &env.env_base.config,
                 parsed,
                 &env.source,
                 semantic_request,
+                &empty_env,
                 &[state_db::CacheTier::CratesIo],
                 ClosureMemo::with_slice(env.env_cache, slice),
                 tally,
@@ -3629,6 +3628,7 @@ async fn decide_local_only(
                 parsed,
                 source,
                 &request,
+                invocation_env,
                 tier,
                 closure,
                 &mut tally,
@@ -3651,20 +3651,6 @@ async fn decide_local_only(
             .await;
         }
         if let Some(notifications) = served {
-            if matches!(source, UnitSource::Path { .. })
-                && let Err(error) = write_path_source_dep_info(
-                    parsed,
-                    invocation_env,
-                    Some(prep.env_base.config.cache_dir.as_path()),
-                )
-                .await
-            {
-                tracing::warn!(
-                    error = %error,
-                    crate_name = %parsed.crate_name,
-                    "failed to record path source dep-info for served local unit"
-                );
-            }
             return Outcome::Served(notifications);
         }
     }
@@ -4018,42 +4004,81 @@ async fn try_serve_local_invocation_in_tiers(
     tally: &mut LookupTally,
 ) -> Option<ArtifactNotifications> {
     if let Some(notifications) = try_serve_local_cached_bundle_in_tiers(
-        config, parsed, source, request, tiers, closure, tally,
-    )
-    .await
-    {
-        return Some(notifications);
-    }
-    if !(parsed.is_build_script()
-        || parsed.is_proc_macro()
-        || matches!(source, UnitSource::Path { .. }))
-    {
-        return None;
-    }
-    let manifest_dir = invocation_env.manifest_dir.as_deref()?;
-    let scoped = artifact_cache::LocalEntryKey::manifest_scoped(request.c_metadata, manifest_dir);
-    let scoped_request = FetchRequest {
-        target: request.target,
-        rustc_version: request.rustc_version,
-        c_metadata: scoped.as_str(),
-    };
-    try_serve_local_cached_bundle_in_tiers(
         config,
         parsed,
         source,
-        &scoped_request,
+        request,
+        invocation_env,
         tiers,
         closure,
         tally,
     )
     .await
+    {
+        return Some(notifications);
+    }
+    for &tier in tiers {
+        if tier == state_db::CacheTier::CratesIo {
+            continue;
+        }
+        let candidates = match artifact_cache::find_scoped_entries_in_tier(
+            config,
+            tier,
+            request.rustc_version,
+            request.target,
+            request.c_metadata,
+        )
+        .await
+        {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    crate_name = %parsed.crate_name,
+                    target = %request.target,
+                    rustc_version = %request.rustc_version,
+                    tier = tier.dir_name(),
+                    "failed to query env-scoped local stow artifact cache entries"
+                );
+                tally.fail(ServeSource::LocalEntry, ServeStage::Read, &error);
+                continue;
+            }
+        };
+        for (entry_key, env_deps) in candidates {
+            if !invocation_env.matches_env_deps(&env_deps) {
+                continue;
+            }
+            let scoped_request = FetchRequest {
+                target: request.target,
+                rustc_version: request.rustc_version,
+                c_metadata: entry_key.as_str(),
+            };
+            if let Some(notifications) = try_serve_local_cached_bundle_in_tiers(
+                config,
+                parsed,
+                source,
+                &scoped_request,
+                invocation_env,
+                &[tier],
+                closure,
+                tally,
+            )
+            .await
+            {
+                return Some(notifications);
+            }
+        }
+    }
+    None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_serve_local_cached_bundle_in_tiers(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     request: &FetchRequest<'_>,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tiers: &[state_db::CacheTier],
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
@@ -4079,6 +4104,7 @@ async fn try_serve_local_cached_bundle_in_tiers(
         parsed,
         source,
         request,
+        invocation_env,
         EntryOrigin::ExactKey,
         cached_bundle,
         closure,
@@ -4089,19 +4115,25 @@ async fn try_serve_local_cached_bundle_in_tiers(
 
 /// Read-through a local-tier Rust artifact from the optional remote bucket
 /// into L1, then serve it through [`try_serve_loaded_local_cached_bundle`] so
-/// semantic, closure, and `dependency_instances` SVH checks apply identically
-/// to any locally stored entry.
+/// semantic, closure, env-dep, and `dependency_instances` SVH checks apply
+/// identically to any locally stored entry.
+#[allow(clippy::too_many_arguments)]
 async fn try_serve_bucket_rust_artifact(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     request: &FetchRequest<'_>,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tier: state_db::CacheTier,
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
 ) -> Option<ArtifactNotifications> {
     let cached_bundle = match Box::pin(bucket_cache::pull_rust_artifact(
-        config, tier, source, request,
+        config,
+        tier,
+        source,
+        request,
+        invocation_env,
     ))
     .await
     {
@@ -4124,6 +4156,7 @@ async fn try_serve_bucket_rust_artifact(
         parsed,
         source,
         request,
+        invocation_env,
         EntryOrigin::ExactKey,
         cached_bundle,
         closure,
@@ -4191,6 +4224,7 @@ async fn try_serve_local_prefetched_graph_bundle(
     source: &UnitSource,
     target: &str,
     rustc_version: &str,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     ctx: &BuildContext,
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
@@ -4280,6 +4314,7 @@ async fn try_serve_local_prefetched_graph_bundle(
             parsed,
             source,
             &request,
+            invocation_env,
             EntryOrigin::GraphCandidate,
             cached_bundle,
             closure,
@@ -4319,11 +4354,13 @@ async fn try_serve_loaded_local_cached_bundle(
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
 ) -> Option<ArtifactNotifications> {
+    let invocation_env = daemon::wrapper::InvocationEnv::default();
     try_serve_loaded_local_cached_bundle_with_memo(
         config,
         parsed,
         source,
         request,
+        &invocation_env,
         origin,
         cached_bundle,
         ClosureMemo::default(),
@@ -4338,6 +4375,7 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     request: &FetchRequest<'_>,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     origin: EntryOrigin,
     cached_bundle: artifact_cache::CachedArtifactBundle,
     closure: ClosureMemo<'_>,
@@ -4351,6 +4389,14 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
         );
         return None;
     }
+    if !invocation_env.matches_env_deps(&cached_bundle.env_deps) {
+        tracing::debug!(
+            crate_name = %parsed.crate_name,
+            cache_key = %cached_bundle.cache_key,
+            "skipping local cache entry whose recorded env-deps do not match this invocation"
+        );
+        return None;
+    }
     if let Some(mismatch) = bundle_mismatch(
         parsed,
         &cached_bundle.profile,
@@ -4359,36 +4405,8 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
         &cached_bundle.crate_types,
         &cached_bundle.crate_version,
     ) {
-        record_profile_divergence(config, &mismatch).await;
-        match origin {
-            EntryOrigin::GraphCandidate => {
-                tracing::debug!(
-                    error = %mismatch,
-                    crate_name = %parsed.crate_name,
-                    target = %request.target,
-                    rustc_version = %request.rustc_version,
-                    "prefetched candidate describes a different compile, trying the next one"
-                );
-                return None;
-            }
-            EntryOrigin::ExactKey => {}
-        }
-        tracing::warn!(
-            error = %mismatch,
-            crate_name = %parsed.crate_name,
-            target = %request.target,
-            rustc_version = %request.rustc_version,
-            "local stow artifact cache entry semantic mismatch, evicting and falling back to rustc"
-        );
-        tally.fail(ServeSource::LocalEntry, ServeStage::Identity, &mismatch);
         drop(cached_bundle);
-        evict_cached_bundle(
-            config,
-            parsed,
-            request,
-            "failed to evict local stow artifact cache entry with semantic mismatch",
-        )
-        .await;
+        handle_local_bundle_mismatch(config, parsed, request, origin, &mismatch, tally).await;
         return None;
     }
 
@@ -4437,7 +4455,55 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
         }
     };
 
-    materialize_local_cached_bundle(config, parsed, request, cached_bundle, tally).await
+    materialize_local_cached_bundle(
+        config,
+        parsed,
+        source,
+        invocation_env,
+        request,
+        cached_bundle,
+        tally,
+    )
+    .await
+}
+
+async fn handle_local_bundle_mismatch(
+    config: &StowConfig,
+    parsed: &rustc_args::ParsedRustcArgs,
+    request: &FetchRequest<'_>,
+    origin: EntryOrigin,
+    mismatch: &BundleMismatch,
+    tally: &mut LookupTally,
+) {
+    record_profile_divergence(config, mismatch).await;
+    match origin {
+        EntryOrigin::GraphCandidate => {
+            tracing::debug!(
+                error = %mismatch,
+                crate_name = %parsed.crate_name,
+                target = %request.target,
+                rustc_version = %request.rustc_version,
+                "prefetched candidate describes a different compile, trying the next one"
+            );
+            return;
+        }
+        EntryOrigin::ExactKey => {}
+    }
+    tracing::warn!(
+        error = %mismatch,
+        crate_name = %parsed.crate_name,
+        target = %request.target,
+        rustc_version = %request.rustc_version,
+        "local stow artifact cache entry semantic mismatch, evicting and falling back to rustc"
+    );
+    tally.fail(ServeSource::LocalEntry, ServeStage::Identity, mismatch);
+    evict_cached_bundle(
+        config,
+        parsed,
+        request,
+        "failed to evict local stow artifact cache entry with semantic mismatch",
+    )
+    .await;
 }
 
 /// Write a verified local cache entry's artifacts into the target dir.
@@ -4446,6 +4512,8 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
 async fn materialize_local_cached_bundle(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
+    source: &UnitSource,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     request: &FetchRequest<'_>,
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
@@ -4458,7 +4526,24 @@ async fn materialize_local_cached_bundle(
     )
     .await
     {
-        Ok(()) => finish_local_serve(config, parsed, request, cached_bundle, tally).await,
+        Ok(()) => {
+            if matches!(source, UnitSource::Path { .. })
+                && let Err(error) = write_path_source_dep_info(
+                    parsed,
+                    invocation_env,
+                    Some(config.cache_dir.as_path()),
+                    &cached_bundle.env_deps,
+                )
+                .await
+            {
+                tracing::warn!(
+                    error = %error,
+                    crate_name = %parsed.crate_name,
+                    "failed to record path source dep-info for served local unit"
+                );
+            }
+            finish_local_serve(config, parsed, request, cached_bundle, tally).await
+        }
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -4661,6 +4746,20 @@ impl<'a> ParsedDepsMemo<'a> {
 /// holds — this invocation compiles — with every stale local entry already
 /// evicted so a later local compile can store a consistent replacement;
 /// `Err` is a failure of the cache path itself.
+fn local_entry_expected_instances(
+    entry: &artifact_cache::CachedArtifactBundle,
+) -> stow_types::error::Result<BTreeMap<String, String>> {
+    if entry.provenance != artifact_cache::ArtifactProvenance::Local {
+        return Ok(BTreeMap::new());
+    }
+    let bound =
+        serde_json::from_str::<Vec<DependencyInstanceIdentity>>(&entry.dependency_instances_json)?;
+    Ok(bound
+        .into_iter()
+        .map(|identity| (identity.compile_key, identity.instance))
+        .collect())
+}
+
 async fn resolve_closure_dependency_bundles(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
@@ -4675,24 +4774,36 @@ async fn resolve_closure_dependency_bundles(
     )>,
 > {
     let mut bundles_by_compile_key = BTreeMap::new();
-    let mut pending = deps_memo
+    let root_expected = local_entry_expected_instances(&cached_bundle)?;
+    let mut pending: Vec<(
+        stow_types::identity::DependencyCompileKeyIdentity,
+        Option<String>,
+    )> = deps_memo
         .get(
             &cached_bundle.compile_key,
             &cached_bundle.dependency_compile_keys_json,
         )?
-        .to_vec();
+        .iter()
+        .cloned()
+        .map(|dep| {
+            let expected = root_expected.get(&dep.compile_key).cloned();
+            (dep, expected)
+        })
+        .collect();
     let mut visited = BTreeSet::new();
     let mut lazy_slice = LazySlice::Unresolved;
-    while let Some(dependency) = pending.pop() {
+    while let Some((dependency, expected_instance)) = pending.pop() {
         if !visited.insert(dependency.compile_key.clone()) {
             continue;
         }
-        let dependency_bundle = if let Some(bundle) = load_cached_bundle_by_compile_key(
-            config,
-            request.rustc_version,
-            &dependency.compile_key,
-        )
-        .await?
+        let dependency_bundle = if let Some(bundle) =
+            load_cached_bundle_by_compile_key_for_instance(
+                config,
+                request.rustc_version,
+                &dependency.compile_key,
+                expected_instance.as_deref(),
+            )
+            .await?
         {
             bundle
         } else {
@@ -4734,11 +4845,15 @@ async fn resolve_closure_dependency_bundles(
             )
             .await?
         };
+        let nested_expected = local_entry_expected_instances(&dependency_bundle)?;
         let nested = deps_memo.get(
             &dependency_bundle.compile_key,
             &dependency_bundle.dependency_compile_keys_json,
         )?;
-        pending.extend(nested.iter().cloned());
+        pending.extend(nested.iter().cloned().map(|dep| {
+            let expected = nested_expected.get(&dep.compile_key).cloned();
+            (dep, expected)
+        }));
         bundles_by_compile_key.insert(dependency.compile_key, dependency_bundle);
     }
     Ok(Some((cached_bundle, bundles_by_compile_key)))
@@ -5345,35 +5460,26 @@ async fn try_serve_downloaded_bundle(
     try_serve_verified_downloaded_bundle(env, parsed, request, bundle, slice, tally).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_serve_local_semantic_cached_bundle_in_tiers(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     semantic_request: &fetch::SemanticFetchRequest,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tiers: &[state_db::CacheTier],
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
 ) -> Option<ArtifactNotifications> {
-    let cached_bundle =
-        match artifact_cache::load_semantic_cached_bundle_in_tiers(config, semantic_request, tiers)
-            .await
-        {
-            Ok(bundle) => bundle,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    crate_name = %parsed.crate_name,
-                    semantic_crate_name = %semantic_request.crate_name,
-                    semantic_version = %semantic_request.version,
-                    target = %semantic_request.target,
-                    rustc_version = %semantic_request.rustc_version,
-                    "failed to read local semantic stow artifact cache entry"
-                );
-                tally.fail(ServeSource::LocalSemanticEntry, ServeStage::Read, &error);
-                return None;
-            }
-        };
-    let cached_bundle = cached_bundle?;
+    let cached_bundle = load_semantic_bundle_with_tally(
+        config,
+        parsed,
+        semantic_request,
+        invocation_env,
+        tiers,
+        tally,
+    )
+    .await?;
     if !config.cache.serves(cached_bundle.provenance, source) {
         return None;
     }
@@ -5451,6 +5557,39 @@ async fn try_serve_local_semantic_cached_bundle_in_tiers(
     };
 
     materialize_semantic_cached_bundle(config, parsed, semantic_request, cached_bundle, tally).await
+}
+
+async fn load_semantic_bundle_with_tally(
+    config: &StowConfig,
+    parsed: &rustc_args::ParsedRustcArgs,
+    semantic_request: &fetch::SemanticFetchRequest,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+    tiers: &[state_db::CacheTier],
+    tally: &mut LookupTally,
+) -> Option<artifact_cache::CachedArtifactBundle> {
+    match artifact_cache::load_semantic_cached_bundle_in_tiers(
+        config,
+        semantic_request,
+        tiers,
+        Some(invocation_env),
+    )
+    .await
+    {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                crate_name = %parsed.crate_name,
+                semantic_crate_name = %semantic_request.crate_name,
+                semantic_version = %semantic_request.version,
+                target = %semantic_request.target,
+                rustc_version = %semantic_request.rustc_version,
+                "failed to read local semantic stow artifact cache entry"
+            );
+            tally.fail(ServeSource::LocalSemanticEntry, ServeStage::Read, &error);
+            None
+        }
+    }
 }
 
 /// Write a verified semantic cache entry's artifacts into the target dir and
@@ -6207,6 +6346,7 @@ async fn resolve_local_build_artifact(
             features_json,
             dependencies,
             outputs,
+            env_deps: Vec::new(),
         },
     )))
 }
@@ -6609,6 +6749,23 @@ fn parse_rerun_if_changed_paths(output: &str) -> Vec<String> {
     paths
 }
 
+/// Locate the build-script stdout file beside `out_dir` under either Cargo
+/// layout: `<unit>/output` for `Layout::Shared` (`build/<pkg>-<hash>/out`) and
+/// `<unit>/run/stdout` for `Layout::BuildUnit` (`build/<pkg>/<hash>/out`, the
+/// default since Cargo 1.100) (stow#1857).
+fn resolve_build_script_stdout_path(out_dir: &Path) -> Option<PathBuf> {
+    let parent = out_dir.parent()?;
+    let (dirs, file_name) = stow_types::cargo_layout::UnitDir::new(out_dir)
+        .and_then(|unit| unit.build_script_stdout())
+        .ok()?;
+    let mut path = parent.to_path_buf();
+    for dir in dirs {
+        path.push(dir);
+    }
+    path.push(file_name);
+    Some(path)
+}
+
 fn hash_path_source_blocking(inputs: &PathSourceInputs) -> std::io::Result<(String, Vec<PathBuf>)> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"stow-path-source-v1\0");
@@ -6639,7 +6796,7 @@ fn hash_path_source_blocking(inputs: &PathSourceInputs) -> std::io::Result<(Stri
                 hash_file_into(&mut hasher, &path)?;
             }
         }
-        if let Some(output_file) = out_dir.parent().map(|parent| parent.join("output"))
+        if let Some(output_file) = resolve_build_script_stdout_path(out_dir)
             && output_file.is_file()
         {
             hasher.update(b"build-script-output\0");
@@ -6725,12 +6882,15 @@ fn escape_dep_info_path(path: &Path) -> Option<String> {
 }
 
 /// Populate the `.d` file of a served local path/workspace unit with the
-/// source files hashed into its identity so Cargo's own fingerprint
-/// invalidates the target directory whenever any of them changes (stow#978).
+/// source files hashed into its identity plus any `# env-dep:` lines recorded
+/// when the artifact was compiled, so Cargo's own fingerprint invalidates the
+/// target directory whenever any file or environment dependency changes
+/// (stow#978, stow#1857).
 async fn write_path_source_dep_info(
     parsed: &rustc_args::ParsedRustcArgs,
     invocation_env: &daemon::wrapper::InvocationEnv,
     cache_dir: Option<&Path>,
+    env_deps: &[stow_types::rustc::EnvDep],
 ) -> stow_types::error::Result<()> {
     if !parsed.emit.contains("dep-info") {
         return Ok(());
@@ -6746,6 +6906,7 @@ async fn write_path_source_dep_info(
         .map_err(stow_types::error::Error::msg)?;
     let cache_dir = cache_dir.map(Path::to_path_buf);
     let parsed_clone = parsed.clone();
+    let env_deps = env_deps.to_vec();
     smol::unblock(move || {
         let Some(inputs) = prepare_path_source_inputs(
             &parsed_clone,
@@ -6775,6 +6936,10 @@ async fn write_path_source_dep_info(
             }
         }
         contents.push('\n');
+        for dep in &env_deps {
+            contents.push_str(&stow_types::rustc::format_dep_info_env_dep(dep));
+            contents.push('\n');
+        }
         std::fs::write(&dep_info_path, contents.as_bytes())
             .wrap_err_with(|| format!("write path dep-info {}", dep_info_path.display()))?;
         Ok(())
@@ -8057,6 +8222,7 @@ mod tests {
         };
 
         let mut tally = super::LookupTally::default();
+        let inv_env = crate::daemon::wrapper::InvocationEnv::default();
         let served = super::try_serve_local_semantic_cached_bundle_in_tiers(
             &config,
             &parsed,
@@ -8065,6 +8231,7 @@ mod tests {
                 version: "1.0.103".to_owned(),
             },
             &semantic_request,
+            &inv_env,
             &[crate::state_db::CacheTier::CratesIo],
             super::ClosureMemo::default(),
             &mut tally,
@@ -9000,6 +9167,11 @@ mod tests {
                 b"rmeta-bytes",
             )
             .expect("write rmeta");
+            std::fs::write(
+                out_dir.join(format!("{stem}-{metadata}.d")),
+                format!("lib{stem}-{metadata}.rlib:\n"),
+            )
+            .expect("write dep-info");
         }
 
         /// A `Session` over a temp-dir config and the fixture's
@@ -10591,7 +10763,7 @@ mod tests {
         let root = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
         let manifest_dir = root.join("pkg");
         let src_dir = manifest_dir.join("src");
-        let build_out = root.join("target/debug/build/pkg-1234/out");
+        let build_out = root.join("target/debug/build/pkg-0123456789abcdef/out");
         let external = root.join("external");
         std::fs::create_dir_all(&src_dir).expect("mkdir src");
         std::fs::create_dir_all(&build_out).expect("mkdir build out");
@@ -10654,5 +10826,68 @@ mod tests {
         std::os::unix::fs::symlink(&ext_target_v2, &ext_link).expect("retarget symlink");
         let (digest_v2, _) = super::hash_path_source_blocking(&inputs).expect("rehash");
         assert_ne!(digest_v1, digest_v2);
+    }
+
+    /// Cargo 1.100+ (`Layout::BuildUnit`) stores a build script's stdout at
+    /// `<profile>/build/<pkg>/<hash>/run/stdout` instead of `<unit>/output`.
+    /// `hash_path_source_blocking` must hash it (covering `cargo:rustc-env`)
+    /// and parse its `cargo:rerun-if-changed=` directives (stow#1857).
+    #[test]
+    fn hash_path_source_reads_build_unit_layout_run_stdout() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        let manifest_dir = root.join("pkg");
+        let src_dir = manifest_dir.join("src");
+        let unit_dir = root.join("target/debug/build/pkg/0123456789abcdef");
+        let build_out = unit_dir.join("out");
+        let run_dir = unit_dir.join("run");
+        let external = root.join("external.txt");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::create_dir_all(&build_out).expect("mkdir build out");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run dir");
+        std::fs::write(&external, "ext-v1").expect("write external");
+
+        let input_path = src_dir.join("lib.rs");
+        std::fs::write(
+            &input_path,
+            "pub fn port() -> &'static str { env!(\"PORT\") }\n",
+        )
+        .expect("write lib.rs");
+
+        let stdout_file = run_dir.join("stdout");
+        std::fs::write(
+            &stdout_file,
+            format!(
+                "cargo:rerun-if-changed={}\ncargo:rustc-env=PORT=33333\n",
+                external.display()
+            ),
+        )
+        .expect("write run/stdout v1");
+
+        let inputs = super::PathSourceInputs {
+            manifest_dir,
+            input_path,
+            build_script_out_dir: Some(build_out),
+            skip_dirs: Vec::new(),
+        };
+        let (digest_v1, tracked) = super::hash_path_source_blocking(&inputs).expect("hash v1");
+        assert!(
+            tracked.contains(&external),
+            "Layout::BuildUnit run/stdout rerun-if-changed path must be tracked: {tracked:?}"
+        );
+
+        std::fs::write(
+            &stdout_file,
+            format!(
+                "cargo:rerun-if-changed={}\ncargo:rustc-env=PORT=44444\n",
+                external.display()
+            ),
+        )
+        .expect("write run/stdout v2");
+        let (digest_v2, _) = super::hash_path_source_blocking(&inputs).expect("hash v2");
+        assert_ne!(
+            digest_v1, digest_v2,
+            "cargo:rustc-env change in Layout::BuildUnit run/stdout must change path source digest"
+        );
     }
 }

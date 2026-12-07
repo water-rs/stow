@@ -358,8 +358,11 @@ pub fn compute_compile_key(inputs: &CompileKeyInputs<'_>) -> crate::error::Resul
 }
 
 /// The compile inputs one build script's output contributes to an
-/// invocation: the `--cfg` and link arguments cargo adds from its
-/// `cargo:rustc-cfg` and `cargo:rustc-link-arg` directives.
+/// invocation.
+///
+/// The `--cfg`, link arguments, and `rustc-env` values cargo adds
+/// from its `cargo:rustc-cfg`, `cargo:rustc-link-arg`, `cargo:rustc-link-lib`,
+/// and `cargo:rustc-env` directives.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildScriptInputs {
     /// Non-feature `--cfg` values, in directive order.
@@ -368,19 +371,22 @@ pub struct BuildScriptInputs {
     pub link_args: Vec<String>,
     /// `cargo:rustc-link-lib=…` directives in directive order (stow#1668).
     pub link_libs: Vec<String>,
+    /// `cargo:rustc-env=KEY=VAL` directives in directive order (stow#1857).
+    pub rustc_envs: Vec<String>,
 }
 
 impl BuildScriptInputs {
     /// Whether a feature-superset candidate's build-script outputs (`self`)
     /// preserve everything the consumer's local build script (`request`)
-    /// required: link arguments and native link libraries must match
-    /// identically, while the superset's build script may emit additional
-    /// additive `rustc-cfg` flags without dropping any of `request.cfgs`
-    /// (`stow#881`, `stow#1668`).
+    /// required: link arguments, native link libraries, and `rustc-env`
+    /// directives must match identically, while the superset's build script
+    /// may emit additional additive `rustc-cfg` flags without dropping any of
+    /// `request.cfgs` (`stow#881`, `stow#1668`, `stow#1857`).
     #[must_use]
     pub fn superset_honours(&self, request: &Self) -> bool {
         self.link_args == request.link_args
             && self.link_libs == request.link_libs
+            && self.rustc_envs == request.rustc_envs
             && without_each(&request.cfgs, &self.cfgs).is_empty()
     }
 
@@ -403,6 +409,7 @@ impl BuildScriptInputs {
                 }
                 Some(("rustc-link-arg", arg)) => inputs.link_args.push(format!("link-arg={arg}")),
                 Some(("rustc-link-lib", lib)) => inputs.link_libs.push(lib.to_owned()),
+                Some(("rustc-env", env)) => inputs.rustc_envs.push(env.to_owned()),
                 _ => {}
             }
         }
@@ -599,4 +606,25 @@ fn update_str(hasher: &mut Hasher, value: &str) {
     let len = u32::try_from(value.len()).expect("hash input string length exceeds u32 range");
     hasher.update(&len.to_le_bytes());
     hasher.update(value.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BuildScriptInputs;
+
+    #[test]
+    fn build_script_inputs_parses_and_checks_rustc_env_directives() {
+        let a = BuildScriptInputs::from_directives(&[
+            "cargo:rustc-env=STOW_PORT=11111".to_owned(),
+            "cargo::rustc-env=STOW_MODE=dev".to_owned(),
+        ]);
+        let b = BuildScriptInputs::from_directives(&[
+            "cargo:rustc-env=STOW_PORT=22222".to_owned(),
+            "cargo::rustc-env=STOW_MODE=dev".to_owned(),
+        ]);
+        assert_eq!(a.rustc_envs, vec!["STOW_PORT=11111", "STOW_MODE=dev"]);
+        assert!(a.superset_honours(&a));
+        assert!(!a.superset_honours(&b));
+        assert!(!BuildScriptInputs::default().superset_honours(&a));
+    }
 }

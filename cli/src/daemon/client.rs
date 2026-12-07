@@ -391,41 +391,85 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> WrapperStream<S> {
         self.converse(request).await
     }
 
-    async fn send(&mut self, request: &WrapperRequest) -> std::result::Result<(), String> {
+    fn encode_outbound(
+        &mut self,
+        request: &WrapperRequest,
+    ) -> std::result::Result<Vec<u8>, String> {
         // The `Hello` and the first request go out in one write.
         let mut bytes = match self.greeting.take() {
             Some(hello) => encode(&hello).map_err(|error| error.to_string())?,
             None => Vec::new(),
         };
         bytes.extend(encode(request).map_err(|error| error.to_string())?);
-        self.stream
-            .write_all(&bytes)
-            .await
-            .map_err(|error| format!("send a request to the stow daemon: {error}"))?;
-        self.stream
-            .flush()
-            .await
-            .map_err(|error| format!("send a request to the stow daemon: {error}"))
+        Ok(bytes)
+    }
+
+    /// Write `request` while concurrently reading the first reply frame so an
+    /// early rejection or retirement on `Hello` is observed even when the
+    /// pipelined request exceeds the kernel socket buffer.
+    async fn send_and_read_first(
+        &mut self,
+        request: &WrapperRequest,
+    ) -> std::result::Result<Frame, String> {
+        let bytes = self.encode_outbound(request)?;
+        let (mut read_half, mut write_half) = tokio::io::split(&mut self.stream);
+        let write_fut = async {
+            write_half.write_all(&bytes).await?;
+            write_half.flush().await
+        };
+        tokio::pin!(write_fut);
+        let read_fut = read_frame_async(&mut read_half);
+        tokio::pin!(read_fut);
+
+        let mut pending_write_error = None;
+        let read_result = tokio::select! {
+            write_outcome = &mut write_fut => {
+                if let Err(error) = write_outcome {
+                    pending_write_error =
+                        Some(format!("send a request to the stow daemon: {error}"));
+                }
+                // Keep awaiting the same pinned `read_fut` so partial header
+                // bytes are never dropped.
+                tokio::time::timeout(self.answer, &mut read_fut).await
+            }
+            early = tokio::time::timeout(self.answer, &mut read_fut) => early,
+        };
+        match read_result {
+            Ok(Ok(Some(frame))) => Ok(frame),
+            Ok(Ok(None)) => Err(pending_write_error.unwrap_or_else(|| {
+                "the stow daemon closed the connection without answering".to_owned()
+            })),
+            Ok(Err(error)) => Err(pending_write_error.unwrap_or_else(|| error.to_string())),
+            Err(_) => Err(pending_write_error.unwrap_or_else(|| {
+                format!(
+                    "the stow daemon did not answer or report progress within {} s",
+                    self.answer.as_secs()
+                )
+            })),
+        }
     }
 
     async fn converse(
         &mut self,
         request: &WrapperRequest,
     ) -> std::result::Result<Exchanged, String> {
-        self.send(request).await?;
+        let mut next_frame = Some(self.send_and_read_first(request).await?);
         loop {
-            let frame = tokio::time::timeout(self.answer, read_frame_async(&mut self.stream))
-                .await
-                .map_err(|_| {
-                    format!(
-                        "the stow daemon did not answer or report progress within {} s",
-                        self.answer.as_secs()
-                    )
-                })?
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| {
-                    "the stow daemon closed the connection without answering".to_owned()
-                })?;
+            let frame = match next_frame.take() {
+                Some(frame) => frame,
+                None => tokio::time::timeout(self.answer, read_frame_async(&mut self.stream))
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "the stow daemon did not answer or report progress within {} s",
+                            self.answer.as_secs()
+                        )
+                    })?
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| {
+                        "the stow daemon closed the connection without answering".to_owned()
+                    })?,
+            };
             match read_response(&frame).map_err(|error| error.to_string())? {
                 // What the daemon logged while deciding this wrapper's
                 // request, which it carries ahead of the answer.
@@ -435,7 +479,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> WrapperStream<S> {
                 Response::Working | Response::Event(_) => {}
                 Response::Answer(Answer::Describe) => {
                     let environment = BuildEnvironment::current()?;
-                    self.send(&WrapperRequest::Describe(environment)).await?;
+                    next_frame = Some(
+                        self.send_and_read_first(&WrapperRequest::Describe(environment))
+                            .await?,
+                    );
                 }
                 Response::Answer(answer) => return Ok(Exchanged::Answer(answer)),
                 Response::Retiring {
@@ -516,16 +563,32 @@ pub enum Decision {
     },
 }
 
+/// Outcome of writing a pipelined request to a blocking stream.
+#[derive(Debug)]
+pub enum WriteOutcome {
+    /// Every byte was written and flushed.
+    Sent,
+    /// The peer already wrote an early reply or closed before draining the
+    /// full request; read any buffered response frame before surfacing this
+    /// transport error.
+    PeerRespondedOrClosed(String),
+}
+
 /// Blocking transport used by [`SyncWrapperStream`] on the wrapper fast path
 /// (stow#610): a Unix domain socket on Unix, a named pipe on Windows, or a
 /// loopback TCP stream in tests.
 pub trait BlockingFrameStream: Sized {
-    /// Write all bytes and flush.
+    /// Write all bytes and flush, yielding [`WriteOutcome::PeerRespondedOrClosed`]
+    /// if the peer already sent an early reply or closed while writing.
     ///
     /// # Errors
     ///
-    /// Any write or flush failure.
-    fn write_all_and_flush(&mut self, bytes: &[u8]) -> std::result::Result<(), String>;
+    /// Any fatal write or flush failure.
+    fn write_all_and_flush(
+        &mut self,
+        bytes: &[u8],
+        answer: Duration,
+    ) -> std::result::Result<WriteOutcome, String>;
 
     /// Read the next protocol frame, enforcing `answer` as the read timeout.
     ///
@@ -547,12 +610,113 @@ pub trait BlockingFrameStream: Sized {
 }
 
 #[cfg(unix)]
+fn write_all_or_early_reply_unix<S: std::os::fd::AsRawFd + std::io::Write>(
+    stream: &mut S,
+    set_nonblocking: impl Fn(&S, bool) -> std::io::Result<()>,
+    bytes: &[u8],
+    timeout: Duration,
+) -> std::result::Result<WriteOutcome, String> {
+    set_nonblocking(stream, true)
+        .map_err(|error| format!("configure non-blocking daemon write: {error}"))?;
+    let outcome = write_loop_nonblocking_unix(stream, bytes, timeout);
+    let _ = set_nonblocking(stream, false);
+    outcome
+}
+
+#[cfg(unix)]
+fn write_loop_nonblocking_unix<S: std::os::fd::AsRawFd + std::io::Write>(
+    stream: &mut S,
+    bytes: &[u8],
+    timeout: Duration,
+) -> std::result::Result<WriteOutcome, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match stream.write(&bytes[offset..]) {
+            Ok(0) => {
+                return Ok(WriteOutcome::PeerRespondedOrClosed(
+                    "send a request to the stow daemon: unexpected EOF".to_owned(),
+                ));
+            }
+            Ok(written) => offset += written,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(WriteOutcome::PeerRespondedOrClosed(format!(
+                    "send a request to the stow daemon: {error}"
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("send a request to the stow daemon: timed out".to_owned());
+                }
+                let timeout_ms = i32::try_from(remaining.as_millis())
+                    .unwrap_or(i32::MAX)
+                    .max(1);
+                let mut pfd = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLIN | libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a single valid `pollfd` for the duration of the call.
+                let ready = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+                if ready < 0 {
+                    let poll_error = std::io::Error::last_os_error();
+                    if poll_error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(format!("send a request to the stow daemon: {poll_error}"));
+                }
+                if ready == 0 {
+                    return Err("send a request to the stow daemon: timed out".to_owned());
+                }
+                if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    return Ok(WriteOutcome::PeerRespondedOrClosed(
+                        "send a request to the stow daemon: peer responded before draining request"
+                            .to_owned(),
+                    ));
+                }
+            }
+            Err(error) => return Err(format!("send a request to the stow daemon: {error}")),
+        }
+    }
+    Ok(WriteOutcome::Sent)
+}
+
+#[cfg(not(unix))]
+fn write_all_or_closed<W: std::io::Write>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> std::result::Result<WriteOutcome, String> {
+    match writer.write_all(bytes).and_then(|()| writer.flush()) {
+        Ok(()) => Ok(WriteOutcome::Sent),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(WriteOutcome::PeerRespondedOrClosed(format!(
+                "send a request to the stow daemon: {error}"
+            )))
+        }
+        Err(error) => Err(format!("send a request to the stow daemon: {error}")),
+    }
+}
+
+#[cfg(unix)]
 impl BlockingFrameStream for std::os::unix::net::UnixStream {
-    fn write_all_and_flush(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
-        use std::io::Write as _;
-        self.write_all(bytes)
-            .and_then(|()| self.flush())
-            .map_err(|error| format!("send a request to the stow daemon: {error}"))
+    fn write_all_and_flush(
+        &mut self,
+        bytes: &[u8],
+        answer: Duration,
+    ) -> std::result::Result<WriteOutcome, String> {
+        write_all_or_early_reply_unix(self, Self::set_nonblocking, bytes, answer)
     }
 
     fn read_next_frame(
@@ -573,11 +737,12 @@ impl BlockingFrameStream for std::os::unix::net::UnixStream {
 
 #[cfg(windows)]
 impl BlockingFrameStream for std::fs::File {
-    fn write_all_and_flush(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
-        use std::io::Write as _;
-        self.write_all(bytes)
-            .and_then(|()| self.flush())
-            .map_err(|error| format!("send a request to the stow daemon: {error}"))
+    fn write_all_and_flush(
+        &mut self,
+        bytes: &[u8],
+        _answer: Duration,
+    ) -> std::result::Result<WriteOutcome, String> {
+        write_all_or_closed(self, bytes)
     }
 
     fn read_next_frame(
@@ -603,11 +768,20 @@ impl BlockingFrameStream for std::fs::File {
 }
 
 impl BlockingFrameStream for std::net::TcpStream {
-    fn write_all_and_flush(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
-        use std::io::Write as _;
-        self.write_all(bytes)
-            .and_then(|()| self.flush())
-            .map_err(|error| format!("send a request to the stow daemon: {error}"))
+    fn write_all_and_flush(
+        &mut self,
+        bytes: &[u8],
+        answer: Duration,
+    ) -> std::result::Result<WriteOutcome, String> {
+        #[cfg(unix)]
+        {
+            write_all_or_early_reply_unix(self, Self::set_nonblocking, bytes, answer)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = answer;
+            write_all_or_closed(self, bytes)
+        }
     }
 
     fn read_next_frame(
@@ -692,39 +866,52 @@ impl<S: BlockingFrameStream> SyncWrapperStream<S> {
             .map_or_else(|| failure.to_owned(), |reach| reach.explain(failure))
     }
 
-    fn send(&mut self, request: &WrapperRequest) -> std::result::Result<(), String> {
+    fn send(&mut self, request: &WrapperRequest) -> std::result::Result<WriteOutcome, String> {
         let mut bytes = match self.greeting.take() {
             Some(hello) => encode(&hello).map_err(|error| error.to_string())?,
             None => Vec::new(),
         };
         bytes.extend(encode(request).map_err(|error| error.to_string())?);
-        self.stream.write_all_and_flush(&bytes)
+        self.stream.write_all_and_flush(&bytes, self.answer)
     }
 
     fn converse(&mut self, request: &WrapperRequest) -> std::result::Result<Exchanged, String> {
-        self.send(request)?;
+        let mut pending_write_error = match self.send(request)? {
+            WriteOutcome::Sent => None,
+            WriteOutcome::PeerRespondedOrClosed(error) => Some(error),
+        };
         loop {
             let frame = match self.stream.read_next_frame(self.answer) {
-                Ok(Some(frame)) => frame,
+                Ok(Some(frame)) => {
+                    pending_write_error = None;
+                    frame
+                }
                 Ok(None) => {
-                    return Err(
+                    return Err(pending_write_error.unwrap_or_else(|| {
                         "the stow daemon closed the connection without answering".to_owned()
-                    );
+                    }));
                 }
                 Err(SyncReadError::TimedOut) => {
-                    return Err(format!(
-                        "the stow daemon did not answer or report progress within {} s",
-                        self.answer.as_secs()
-                    ));
+                    return Err(pending_write_error.unwrap_or_else(|| {
+                        format!(
+                            "the stow daemon did not answer or report progress within {} s",
+                            self.answer.as_secs()
+                        )
+                    }));
                 }
-                Err(SyncReadError::Failed(error)) => return Err(error),
+                Err(SyncReadError::Failed(error)) => {
+                    return Err(pending_write_error.unwrap_or(error));
+                }
             };
             match read_response(&frame).map_err(|error| error.to_string())? {
                 Response::Event(Event::Log(record)) => record_wrapper_log(&record),
                 Response::Working | Response::Event(_) => {}
                 Response::Answer(Answer::Describe) => {
                     let environment = BuildEnvironment::current()?;
-                    self.send(&WrapperRequest::Describe(environment))?;
+                    pending_write_error = match self.send(&WrapperRequest::Describe(environment))? {
+                        WriteOutcome::Sent => None,
+                        WriteOutcome::PeerRespondedOrClosed(error) => Some(error),
+                    };
                 }
                 Response::Answer(answer) => return Ok(Exchanged::Answer(answer)),
                 Response::Retiring {
@@ -1644,5 +1831,124 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// A daemon that rejects `Hello` and either closes or holds the socket
+    /// without draining a pipelined request larger than `SO_SNDBUF` (8 KiB on
+    /// macOS Unix sockets) must still deliver its refusal frame immediately.
+    #[cfg(unix)]
+    #[test]
+    fn sync_oversized_pipelined_request_reads_early_rejection_without_blocking() {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+
+        let large_args: Vec<std::ffi::OsString> = (0..512)
+            .map(|i| {
+                std::ffi::OsString::from(format!(
+                    "-Ldependency=/very/long/search/path/entry_{i:04}/deps"
+                ))
+            })
+            .collect();
+        let request = super::WrapperRequest::Plan(super::Plan::new(
+            std::ffi::OsStr::new("rustc"),
+            &large_args,
+            crate::daemon::wrapper::InvocationEnv::for_tests(),
+        ));
+
+        for close_after_reject in [true, false] {
+            let (client, mut daemon_end) = UnixStream::pair().expect("unix pair");
+            let server = std::thread::spawn(move || {
+                super::super::protocol::read_frame(&mut daemon_end).expect("hello");
+                let refusal = super::super::protocol::encode_at(
+                    1,
+                    &super::Response::Rejected {
+                        reason: "old daemon protocol".to_owned(),
+                    },
+                )
+                .expect("encode refusal");
+                daemon_end.write_all(&refusal).expect("write refusal");
+                if close_after_reject {
+                    drop(daemon_end);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            });
+
+            let mut stream = super::SyncWrapperStream::new(
+                client,
+                super::SessionRef::Cargo {
+                    cargo: None,
+                    rust_log: None,
+                },
+                std::time::Duration::from_secs(5),
+                std::path::Path::new("/stow"),
+            );
+            let exchanged = stream
+                .exchange_replayable(&request)
+                .expect("early rejection decoded cleanly");
+            assert_eq!(
+                exchanged,
+                super::Exchanged::TooOld {
+                    protocol: 1,
+                    reason: "old daemon protocol".to_owned(),
+                }
+            );
+            server.join().expect("server thread");
+        }
+    }
+
+    /// Async [`super::WrapperStream`] counterpart: an early rejection on
+    /// `Hello` over a small-buffer duplex must not deadlock waiting to finish
+    /// writing an oversized pipelined request.
+    #[tokio::test]
+    async fn async_oversized_pipelined_request_reads_early_rejection_without_blocking() {
+        let large_args: Vec<std::ffi::OsString> = (0..512)
+            .map(|i| {
+                std::ffi::OsString::from(format!(
+                    "-Ldependency=/very/long/search/path/entry_{i:04}/deps"
+                ))
+            })
+            .collect();
+        let request = super::WrapperRequest::Plan(super::Plan::new(
+            std::ffi::OsStr::new("rustc"),
+            &large_args,
+            crate::daemon::wrapper::InvocationEnv::for_tests(),
+        ));
+        let (client, mut daemon_end) = tokio::io::duplex(1024);
+        let mut stream = super::WrapperStream::new(
+            client,
+            super::SessionRef::Cargo {
+                cargo: None,
+                rust_log: None,
+            },
+            std::time::Duration::from_secs(5),
+            std::path::Path::new("/stow"),
+        );
+        let daemon = async move {
+            super::read_frame_async(&mut daemon_end)
+                .await
+                .expect("read hello")
+                .expect("hello frame");
+            let refusal = super::super::protocol::encode_at(
+                1,
+                &super::Response::Rejected {
+                    reason: "old daemon protocol".to_owned(),
+                },
+            )
+            .expect("encode refusal");
+            tokio::io::AsyncWriteExt::write_all(&mut daemon_end, &refusal)
+                .await
+                .expect("write refusal");
+            // Keep `daemon_end` open without draining the oversized `Plan`.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+        let (exchanged, ()) = tokio::join!(stream.exchange_replayable(&request), daemon);
+        assert_eq!(
+            exchanged,
+            Ok(super::Exchanged::TooOld {
+                protocol: 1,
+                reason: "old daemon protocol".to_owned(),
+            })
+        );
     }
 }
