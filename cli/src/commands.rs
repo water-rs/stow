@@ -1876,6 +1876,20 @@ async fn clean_cache_dir(
         }
     }
 
+    let cache_dir_for_fuse = cache_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::fuse_cow::recover_stale_mount(&cache_dir_for_fuse).wrap_err_with(|| {
+            let mountpoint = cache_dir_for_fuse.join(BUILD_DIR_PARENT);
+            format!(
+                "unmount stale FUSE mount at {} (try `fusermount3 -uz {}`)",
+                mountpoint.display(),
+                mountpoint.display()
+            )
+        })
+    })
+    .await
+    .wrap_err("join stale FUSE mount recovery task")??;
+
     let fuse_mounted = crate::fuse_cow::is_fuse_mount(&cache_dir.join(BUILD_DIR_PARENT));
     let mut skipped_build_dirs = 0usize;
     let mut entries = async_fs::read_dir(cache_dir)

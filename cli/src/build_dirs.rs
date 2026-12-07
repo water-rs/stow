@@ -202,6 +202,38 @@ pub async fn collect_if_due(
         .map(Some)
 }
 
+fn recover_stale_build_dir_mount(cache_dir: &Path) -> Result<()> {
+    let mountpoint = cache_dir.join(BUILD_DIR_PARENT);
+    crate::fuse_cow::recover_stale_mount(cache_dir).wrap_err_with(|| {
+        format!(
+            "unmount stale FUSE mount at {} (try `fusermount3 -uz {}`)",
+            mountpoint.display(),
+            mountpoint.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Resolve a recorded `<cache_dir>/build-dir/<rel>` path to the directory
+/// currently on disk: either directly under `build-dir/` or, when the FUSE
+/// layer is unmounted, its sibling under `build-dir-backing/`.
+fn resolve_existing_build_dir(
+    cache_dir: &Path,
+    recorded_dir: &Path,
+    fuse_mounted: bool,
+) -> Option<PathBuf> {
+    if recorded_dir.exists() {
+        return Some(recorded_dir.to_path_buf());
+    }
+    if fuse_mounted {
+        return None;
+    }
+    let build_root = cache_dir.join(BUILD_DIR_PARENT);
+    let rel = recorded_dir.strip_prefix(&build_root).ok()?;
+    let backing = cache_dir.join(crate::fuse_cow::BUILD_DIR_BACKING).join(rel);
+    backing.exists().then_some(backing)
+}
+
 /// Post-session collection: runs immediately when free space is below
 /// `policy.min_free_bytes`, runs a full budget sweep at most once per
 /// [`BUDGET_SWEEP_INTERVAL`], and otherwise stats recorded manifests at most
@@ -212,6 +244,10 @@ pub async fn collect_after_session(
     cache_dir: &Path,
     policy: Policy,
 ) -> Result<Option<Collected>> {
+    let cache_dir_for_fuse = cache_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || recover_stale_build_dir_mount(&cache_dir_for_fuse))
+        .await
+        .wrap_err("join stale FUSE mount recovery")??;
     let now = now_millis();
     let root = cache_dir.join(BUILD_DIR_PARENT);
     let low_disk = policy.min_free_bytes > 0
@@ -243,6 +279,8 @@ async fn collect_gone_recorded(pool: &SqlitePool, cache_dir: &Path) -> Result<Co
     }
     let cache_dir_owned = cache_dir.to_path_buf();
     let swept = tokio::task::spawn_blocking(move || {
+        recover_stale_build_dir_mount(&cache_dir_owned)?;
+        let fuse_mounted = crate::fuse_cow::is_fuse_mount(&cache_dir_owned.join(BUILD_DIR_PARENT));
         let mut collected = Collected::default();
         let mut removed_keys = Vec::new();
         let mut forgotten = Vec::new();
@@ -250,10 +288,12 @@ async fn collect_gone_recorded(pool: &SqlitePool, cache_dir: &Path) -> Result<Co
             if record.manifests.is_empty() {
                 continue;
             }
-            if !dir.exists() {
+            let Some(physical_dir) =
+                resolve_existing_build_dir(&cache_dir_owned, &dir, fuse_mounted)
+            else {
                 forgotten.push(record.key);
                 continue;
-            }
+            };
             let mut any_exists = false;
             for manifest in &record.manifests {
                 any_exists |= manifest
@@ -263,13 +303,15 @@ async fn collect_gone_recorded(pool: &SqlitePool, cache_dir: &Path) -> Result<Co
             if any_exists {
                 continue;
             }
-            let bytes = crate::reclaimable::reclaimable_bytes(&dir).unwrap_or(0);
-            if remove_unlocked(&dir)? {
+            let bytes = crate::reclaimable::reclaimable_bytes(&physical_dir).unwrap_or(0);
+            if remove_unlocked(&physical_dir)? {
                 collected.reclaimed_bytes = collected.reclaimed_bytes.saturating_add(bytes);
-                collected.removed.push((dir, Reason::WorkspaceGone));
+                collected
+                    .removed
+                    .push((physical_dir, Reason::WorkspaceGone));
                 removed_keys.push(record.key);
             } else {
-                collected.locked.push(dir);
+                collected.locked.push(physical_dir);
             }
         }
         if !collected.removed.is_empty()
@@ -328,10 +370,10 @@ async fn collect_with_avail_override(
     avail_override: Option<u64>,
 ) -> Result<Collected> {
     let records = load_records(pool).await?;
-    let root = cache_dir.join(BUILD_DIR_PARENT);
     let cache_dir_owned = cache_dir.to_path_buf();
     let swept = tokio::task::spawn_blocking(move || {
-        let swept = sweep(&root, &records, policy, now_ms, avail_override)?;
+        recover_stale_build_dir_mount(&cache_dir_owned)?;
+        let swept = sweep(&cache_dir_owned, &records, policy, now_ms, avail_override)?;
         if let Err(error) = crate::fuse_cow::gc_unreferenced_blobs(&cache_dir_owned) {
             tracing::debug!(%error, "failed to GC unreferenced FUSE CoW blobs");
         }
@@ -355,7 +397,9 @@ pub async fn gc_worktrees(
     let cache_dir_owned = cache_dir.to_path_buf();
     let worktrees_owned = worktrees.to_vec();
     let swept = tokio::task::spawn_blocking(move || {
+        recover_stale_build_dir_mount(&cache_dir_owned)?;
         let root = cache_dir_owned.join(BUILD_DIR_PARENT);
+        let fuse_mounted = crate::fuse_cow::is_fuse_mount(&root);
         let root_abs = std::path::absolute(&root).unwrap_or_else(|_| root.clone());
         let root_canon = std::fs::canonicalize(&root).ok();
         let mut prefixes = Vec::new();
@@ -400,17 +444,21 @@ pub async fn gc_worktrees(
                             .map(|(_, record)| record.key.clone())
                     })
                 });
-            if !dir.exists() {
+            let Some(physical_dir) =
+                resolve_existing_build_dir(&cache_dir_owned, &dir, fuse_mounted)
+            else {
                 removed_keys.extend(record_key);
                 continue;
-            }
-            let bytes = crate::reclaimable::reclaimable_bytes(&dir).unwrap_or(0);
-            if remove_unlocked(&dir)? {
+            };
+            let bytes = crate::reclaimable::reclaimable_bytes(&physical_dir).unwrap_or(0);
+            if remove_unlocked(&physical_dir)? {
                 collected.reclaimed_bytes = collected.reclaimed_bytes.saturating_add(bytes);
-                collected.removed.push((dir, Reason::WorkspaceGone));
+                collected
+                    .removed
+                    .push((physical_dir, Reason::WorkspaceGone));
                 removed_keys.extend(record_key);
             } else {
-                collected.locked.push(dir);
+                collected.locked.push(physical_dir);
             }
         }
         if !collected.removed.is_empty()
@@ -523,42 +571,92 @@ struct Survivor {
 }
 
 fn sweep(
-    root: &Path,
+    cache_dir: &Path,
     records: &HashMap<PathBuf, Record>,
     policy: Policy,
     now_ms: u64,
     avail_override: Option<u64>,
 ) -> Result<Swept> {
+    let root = cache_dir.join(BUILD_DIR_PARENT);
+    let backing = cache_dir.join(crate::fuse_cow::BUILD_DIR_BACKING);
+    let fuse_mounted = crate::fuse_cow::is_fuse_mount(&root);
     let mut swept = Swept {
         collected: Collected::default(),
         removed_keys: Vec::new(),
         forgotten: Vec::new(),
     };
     let mut present = std::collections::HashSet::new();
-    let listing = match std::fs::read_dir(root) {
-        Ok(listing) => listing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            swept
-                .forgotten
-                .extend(records.values().map(|record| record.key.clone()));
-            return Ok(swept);
-        }
-        Err(error) => return Err(error).wrap_err_with(|| format!("list {}", root.display())),
-    };
     let ctx = Sweep {
         records,
         idle_ms: duration_millis(policy.idle),
         now_ms,
     };
     let mut survivors = Vec::new();
+    let mut any_root_found = sweep_tree(
+        &root,
+        &root,
+        false,
+        &ctx,
+        &mut swept,
+        &mut present,
+        &mut survivors,
+    )?;
+    if !fuse_mounted && backing.exists() {
+        any_root_found |= sweep_tree(
+            &backing,
+            &root,
+            true,
+            &ctx,
+            &mut swept,
+            &mut present,
+            &mut survivors,
+        )?;
+    }
+    if !any_root_found {
+        swept
+            .forgotten
+            .extend(records.values().map(|record| record.key.clone()));
+        return Ok(swept);
+    }
+    let avail_root = if root.exists() { &root } else { cache_dir };
+    evict_survivors_for_bounds(avail_root, policy, avail_override, survivors, &mut swept)?;
+    swept.forgotten.extend(
+        records
+            .iter()
+            .filter(|(path, _)| !present.contains(*path))
+            .map(|(_, record)| record.key.clone()),
+    );
+    Ok(swept)
+}
+
+fn sweep_tree(
+    physical_root: &Path,
+    logical_root: &Path,
+    skip_cow_internal: bool,
+    ctx: &Sweep<'_>,
+    swept: &mut Swept,
+    present: &mut std::collections::HashSet<PathBuf>,
+    survivors: &mut Vec<Survivor>,
+) -> Result<bool> {
+    let listing = match std::fs::read_dir(physical_root) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("list {}", physical_root.display()));
+        }
+    };
     for entry in listing {
-        let entry = entry.wrap_err_with(|| format!("list {}", root.display()))?;
+        let entry = entry.wrap_err_with(|| format!("list {}", physical_root.display()))?;
         let path = entry.path();
         let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if skip_cow_internal && name_str.starts_with(crate::fuse_cow::COW_INTERNAL_PREFIX) {
+            continue;
+        }
         // Left by a sweep a crash ended between its rename and its
         // removal: no build can be in it, since no lock was free to be
         // taken for it after the rename.
-        if name.to_string_lossy().starts_with(COLLECTING_PREFIX) {
+        if name_str.starts_with(COLLECTING_PREFIX) {
             remove_path(&path)?;
             continue;
         }
@@ -570,22 +668,16 @@ fn sweep(
         if !kind.is_dir() {
             continue;
         }
+        let logical = logical_root.join(&name);
         // Cargo's `{workspace-path-hash}` shards workspaces into
         // `<2-hex>/<14-hex>`, and that is the directory `record` keys.
-        if is_hash_shard_name(&name.to_string_lossy()) {
-            sweep_shard(&path, &ctx, &mut swept, &mut present, &mut survivors)?;
+        if is_hash_shard_name(&name_str) {
+            sweep_shard(&path, &logical, ctx, swept, present, survivors)?;
         } else {
-            sweep_dir(path, &ctx, &mut swept, &mut present, &mut survivors)?;
+            sweep_dir(path, logical, ctx, swept, present, survivors)?;
         }
     }
-    evict_survivors_for_bounds(root, policy, avail_override, survivors, &mut swept)?;
-    swept.forgotten.extend(
-        records
-            .iter()
-            .filter(|(path, _)| !present.contains(*path))
-            .map(|(_, record)| record.key.clone()),
-    );
-    Ok(swept)
+    Ok(true)
 }
 
 fn evict_survivors_for_bounds(
@@ -712,6 +804,7 @@ struct Sweep<'a> {
 /// not find it removed.
 fn sweep_shard(
     shard: &Path,
+    logical_shard: &Path,
     ctx: &Sweep<'_>,
     swept: &mut Swept,
     present: &mut std::collections::HashSet<PathBuf>,
@@ -725,11 +818,8 @@ fn sweep_shard(
     for entry in listing {
         let entry = entry.wrap_err_with(|| format!("list {}", shard.display()))?;
         let path = entry.path();
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(COLLECTING_PREFIX)
-        {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(COLLECTING_PREFIX) {
             remove_path(&path)?;
             continue;
         }
@@ -739,7 +829,8 @@ fn sweep_shard(
             Err(error) => return Err(error).wrap_err_with(|| format!("stat {}", path.display())),
         };
         if kind.is_dir() {
-            sweep_dir(path, ctx, swept, present, survivors)?;
+            let logical = logical_shard.join(&name);
+            sweep_dir(path, logical, ctx, swept, present, survivors)?;
         }
     }
     Ok(())
@@ -749,13 +840,14 @@ fn sweep_shard(
 /// retain it as a candidate for capacity/disk-pressure LRU eviction.
 fn sweep_dir(
     dir: PathBuf,
+    logical_dir: PathBuf,
     ctx: &Sweep<'_>,
     swept: &mut Swept,
     present: &mut std::collections::HashSet<PathBuf>,
     survivors: &mut Vec<Survivor>,
 ) -> Result<()> {
-    present.insert(dir.clone());
-    let record = ctx.records.get(&dir);
+    let record = ctx.records.get(&logical_dir);
+    present.insert(logical_dir);
     let (reason, last_active_ms) = verdict(&dir, record, ctx.idle_ms, ctx.now_ms)?;
     let Some(reason) = reason else {
         survivors.push(Survivor {
@@ -1821,5 +1913,91 @@ mod tests {
         assert!(!target_dir.exists());
         assert!(other_dir.exists());
         assert_eq!(remaining_rows(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn collect_with_policy_reclaims_unmounted_backing_dirs_and_preserves_cow_internals() {
+        let fixture = Fixture::new();
+        let pool = connect(fixture.cache.path()).await.expect("state db");
+        let now = now_millis();
+
+        // Empty unmounted `build-dir/` alongside populated `build-dir-backing/`,
+        // matching the layout after a daemon stop or stale FUSE recovery.
+        std::fs::create_dir_all(fixture.cache.path().join(super::BUILD_DIR_PARENT))
+            .expect("create empty build-dir mountpoint");
+        let backing = fixture
+            .cache
+            .path()
+            .join(crate::fuse_cow::BUILD_DIR_BACKING);
+        let blobs = backing.join(".stow-cow-blobs");
+        let unlinked = backing.join(".stow-cow-unlinked");
+        std::fs::create_dir_all(&blobs).expect("create blobs dir");
+        std::fs::create_dir_all(&unlinked).expect("create unlinked dir");
+
+        let live_backing = backing.join("ab/11111111111111");
+        let gone_backing = backing.join("ab/22222222222222");
+        std::fs::create_dir_all(live_backing.join("debug")).expect("create live backing");
+        std::fs::create_dir_all(gone_backing.join("debug")).expect("create gone backing");
+
+        let live_manifest = fixture.workspace("live-ws");
+        let gone_manifest = fixture.workspace("gone-ws");
+        let live_logical = fixture
+            .cache
+            .path()
+            .join(super::BUILD_DIR_PARENT)
+            .join("ab/11111111111111");
+        let gone_logical = fixture
+            .cache
+            .path()
+            .join(super::BUILD_DIR_PARENT)
+            .join("ab/22222222222222");
+        record(
+            &pool,
+            &live_logical,
+            std::slice::from_ref(&live_manifest),
+            now,
+        )
+        .await
+        .expect("record live");
+        record(
+            &pool,
+            &gone_logical,
+            std::slice::from_ref(&gone_manifest),
+            now,
+        )
+        .await
+        .expect("record gone");
+
+        std::fs::remove_dir_all(gone_manifest.parent().expect("gone ws dir"))
+            .expect("delete gone workspace");
+
+        let collected = super::collect_with_policy(
+            &pool,
+            fixture.cache.path(),
+            super::Policy::unbounded(Duration::from_hours(24)),
+            now,
+        )
+        .await
+        .expect("collect unmounted backing dirs");
+
+        assert_eq!(
+            collected.removed,
+            [(gone_backing.clone(), Reason::WorkspaceGone)]
+        );
+        assert!(!gone_backing.exists());
+        assert!(live_backing.exists());
+        assert!(
+            blobs.exists(),
+            ".stow-cow-blobs must never be swept as a workspace"
+        );
+        assert!(
+            unlinked.exists(),
+            ".stow-cow-unlinked must never be swept as a workspace"
+        );
+        assert_eq!(
+            remaining_rows(&pool).await,
+            1,
+            "live workspace in build-dir-backing must keep its DB record"
+        );
     }
 }
