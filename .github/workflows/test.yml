@@ -71,7 +71,11 @@ jobs:
   # enters the queue at once instead of testing the same change a first time
   # on its own merge ref and then again in the queue.
   scope:
-    if: github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && !(github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == '')))
+    # Inside a reusable workflow (`workflow_call`), `github.event_name` is the
+    # caller's event (e.g. `workflow_dispatch` or `schedule`), never
+    # `'workflow_call'`. Drive scoping from `merge_group` or the explicit
+    # `workflow_call` inputs (`full`, `base`, `packages`) instead.
+    if: github.event_name == 'merge_group' || (!inputs.full && (inputs.base != '' || inputs.packages != ''))
     name: Affected scope
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -91,7 +95,7 @@ jobs:
       # merge-group or workflow_call base, so the checkout needs full history.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && (inputs.ref || github.sha) || '' }}
+          ref: ${{ inputs.ref || '' }}
           fetch-depth: 0
           persist-credentials: false
       # A release-plz bump changes workspace versions and changelogs and
@@ -107,7 +111,7 @@ jobs:
           only=$(python3 -I scripts/version-only.py "$BASE" "$GITHUB_SHA")
           echo "only=$only" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        if: steps.bump.outputs.only != 'true' && inputs.packages == ''
+        if: steps.bump.outputs.only != 'true'
         with:
           toolchain: stable
       - name: Select affected packages
@@ -116,7 +120,7 @@ jobs:
         uses: lexoliu/affected-crates@1a475cb34d6a6f29fb98d65fd4f88471e8749d31 # v0.0.1
         with:
           version: v0.0.1
-          base: ${{ github.event_name == 'workflow_call' && inputs.base || github.event.merge_group.base_sha }}
+          base: ${{ inputs.base || github.event.merge_group.base_sha }}
           rules: .github/affected-rules.toml
           locked: "true"
       - name: Compute scope outputs
@@ -139,7 +143,7 @@ jobs:
 
   test:
     needs: scope
-    if: "!failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.has-scope == 'true')"
+    if: "!failure() && !cancelled() && github.event_name != 'pull_request' && (needs.scope.result == 'skipped' || needs.scope.outputs.has-scope == 'true')"
     name: Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     # Bounded above the Windows full-workspace duration (~30m); per-test hangs
@@ -152,7 +156,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && (inputs.ref || github.sha) || '' }}
+          ref: ${{ inputs.ref || '' }}
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -169,21 +173,21 @@ jobs:
           # Pull requests restore the `main` cache and never save their own:
           # a per-PR copy of every job's cache duplicated the whole set
           # under the PR ref and evicted the build-crate caches (#177).
-          save-if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_call' || inputs.ref == '' || inputs.ref == github.sha) }}
-      - run: cargo nextest run ${{ env.NO_DEBUGINFO }} ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.package-args }} --no-fail-fast
+          save-if: ${{ github.ref == 'refs/heads/main' && (inputs.ref == '' || inputs.ref == github.sha) }}
+      - run: cargo nextest run ${{ env.NO_DEBUGINFO }} ${{ (needs.scope.result == 'skipped' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.package-args }} --no-fail-fast
       # Compile and run feature-gated tests that default features omit (stow#1504).
       - name: Mock-verify tests
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-verify-cli == 'true'
+        if: needs.scope.result == 'skipped' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-verify-cli == 'true'
         run: cargo nextest run ${{ env.NO_DEBUGINFO }} -p stow-cli --features mock-verify -E 'binary(setup_fetches_slice) | test(=commands::tests::github_env_output_serializes_verify_mode_as_wire_string)' --no-fail-fast
       - name: Mock-compile tests
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-compile == 'true'
+        if: needs.scope.result == 'skipped' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-compile == 'true'
         run: cargo nextest run ${{ env.NO_DEBUGINFO }} -p stow-build --features mock-compile,mock-verify -E 'test(mock_compile::)' --no-fail-fast
-      - if: github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.doc-package-args != ''
-        run: cargo test ${{ env.NO_DEBUGINFO }} --doc ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.doc-package-args }}
+      - if: needs.scope.result == 'skipped' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.doc-package-args != ''
+        run: cargo test ${{ env.NO_DEBUGINFO }} --doc ${{ (needs.scope.result == 'skipped' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.doc-package-args }}
 
   lint:
     needs: scope
-    if: "!failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.has-scope == 'true')"
+    if: "!failure() && !cancelled() && github.event_name != 'pull_request' && (needs.scope.result == 'skipped' || needs.scope.outputs.has-scope == 'true')"
     name: Lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -192,12 +196,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && (inputs.ref || github.sha) || '' }}
+          ref: ${{ inputs.ref || '' }}
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
           components: clippy, rustfmt
-          targets: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.wasm-edge == 'true') && 'wasm32-unknown-unknown' || '' }}
+          targets: ${{ (needs.scope.result == 'skipped' || needs.scope.outputs.wasm-edge == 'true') && 'wasm32-unknown-unknown' || '' }}
       # Host build scripts compile for x86_64-unknown-linux-gnu, so they
       # link with mold too.
       - uses: ./.github/actions/link-with-mold
@@ -207,21 +211,21 @@ jobs:
           # Pull requests restore the `main` cache and never save their own:
           # a per-PR copy of every job's cache duplicated the whole set
           # under the PR ref and evicted the build-crate caches (#177).
-          save-if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_call' || inputs.ref == '' || inputs.ref == github.sha) }}
+          save-if: ${{ github.ref == 'refs/heads/main' && (inputs.ref == '' || inputs.ref == github.sha) }}
       - run: cargo fmt --all --check
       - name: Verify publishable crate manifests
         run: |
           for pkg in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish == null or (.publish | length) > 0) | .name'); do
             cargo package --list --locked -p "$pkg" > /dev/null
           done
-      - run: cargo clippy ${{ env.NO_DEBUGINFO }} ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.package-args }} --all-targets -- -D warnings
+      - run: cargo clippy ${{ env.NO_DEBUGINFO }} ${{ (needs.scope.result == 'skipped' || needs.scope.outputs.workspace == 'true') && '--workspace' || needs.scope.outputs.package-args }} --all-targets -- -D warnings
       - name: Lint mock-verify targets
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-verify-args != ''
-        run: cargo clippy ${{ env.NO_DEBUGINFO }} ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.workspace == 'true') && '-p stow-oci -p stow-cli' || needs.scope.outputs.mock-verify-args }} --features mock-verify --all-targets -- -D warnings
+        if: needs.scope.result == 'skipped' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-verify-args != ''
+        run: cargo clippy ${{ env.NO_DEBUGINFO }} ${{ (needs.scope.result == 'skipped' || needs.scope.outputs.workspace == 'true') && '-p stow-oci -p stow-cli' || needs.scope.outputs.mock-verify-args }} --features mock-verify --all-targets -- -D warnings
       - name: Lint mock-compile targets
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-compile == 'true'
+        if: needs.scope.result == 'skipped' || needs.scope.outputs.workspace == 'true' || needs.scope.outputs.mock-compile == 'true'
         run: cargo clippy ${{ env.NO_DEBUGINFO }} -p stow-build --features mock-compile,mock-verify --all-targets -- -D warnings
-      - if: github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.wasm-edge == 'true'
+      - if: needs.scope.result == 'skipped' || needs.scope.outputs.wasm-edge == 'true'
         run: cargo clippy ${{ env.NO_DEBUGINFO }} -p stow-edge --target wasm32-unknown-unknown -- -D warnings
 
   # The scheduler idle proof (stow#593): the real workerd build under
@@ -230,7 +234,7 @@ jobs:
   # because a regression must block a merge, not a release.
   edge-idle:
     needs: scope
-    if: "!failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && (inputs.full || (inputs.base == '' && inputs.packages == ''))) || needs.scope.outputs.edge-idle == 'true')"
+    if: "!failure() && !cancelled() && github.event_name != 'pull_request' && (needs.scope.result == 'skipped' || needs.scope.outputs.edge-idle == 'true')"
     name: Edge idle suite
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -241,7 +245,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && (inputs.ref || github.sha) || '' }}
+          ref: ${{ inputs.ref || '' }}
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -281,7 +285,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && (inputs.ref || github.sha) || '' }}
+          ref: ${{ inputs.ref || '' }}
           persist-credentials: false
       # The gate covers every job only because it needs every job; a new job
       # that forgets to join `needs:` would ship ungated. Read the workflow
