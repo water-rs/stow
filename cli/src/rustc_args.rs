@@ -1,4 +1,5 @@
 use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -365,6 +366,377 @@ fn configured_text(env: &SessionEnv, key: &str) -> Option<String> {
         .and_then(OsStr::to_str)
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned)
+}
+
+/// Conservative UTF-16 command-line ceiling before spilling `rustc` /
+/// `clippy-driver` arguments into a `@response_file` on Windows.
+///
+/// Windows `CreateProcessW` rejects `lpCommandLine` above 32,767 UTF-16 code
+/// units with `ERROR_FILENAME_EXCED_RANGE` (os error 206). Leaving ~4.7K units
+/// of headroom accounts for executable path resolution and quoting overhead
+/// (stow#1858).
+const WINDOWS_COMMAND_LINE_SAFE_LIMIT: usize = 28_000;
+
+/// Conservative command-line ceiling on Unix (`macOS` `ARG_MAX` is 1,048,576
+/// bytes including environment; Linux `MAX_ARG_STRLEN` / `ARG_MAX` is larger).
+/// Keeps normal Unix invocations off disk while still preventing `E2BIG` on
+/// extreme dependency graphs.
+const UNIX_COMMAND_LINE_SAFE_LIMIT: usize = 200_000;
+
+/// Minimum byte/UTF-16 length for spilling a single standalone argument into
+/// its own response file when surrounded by non-spillable arguments.
+const MIN_SINGLE_ARG_SPILL_LEN: usize = 256;
+
+/// Arguments ready to pass to `rustc` or `clippy-driver`, with any oversized
+/// argument runs materialized into temporary `@response_file`s that are
+/// deleted automatically when this value drops (stow#1858).
+#[derive(Debug)]
+pub struct PreparedRustcArgs {
+    args: Vec<OsString>,
+    _response_files: Vec<tempfile::TempPath>,
+}
+
+impl PreparedRustcArgs {
+    /// Prepare `args` for spawning `executable` (`rustc` or `clippy-driver`),
+    /// spilling eligible arguments into temporary `@response_file`s whenever
+    /// the estimated command line exceeds the platform's safe limit.
+    ///
+    /// # Errors
+    ///
+    /// Creating or writing a temporary response file failed.
+    pub fn for_spawn(executable: &OsStr, args: &[OsString]) -> std::io::Result<Self> {
+        let limit = if cfg!(windows) {
+            WINDOWS_COMMAND_LINE_SAFE_LIMIT
+        } else {
+            UNIX_COMMAND_LINE_SAFE_LIMIT
+        };
+        Self::for_spawn_with_limit(executable, args, limit, &std::env::temp_dir())
+    }
+
+    /// Like [`Self::for_spawn`], with an explicit command-line limit and
+    /// response-file directory.
+    ///
+    /// # Errors
+    ///
+    /// Creating or writing a temporary response file failed.
+    pub fn for_spawn_with_limit(
+        executable: &OsStr,
+        args: &[OsString],
+        limit: usize,
+        temp_dir: &Path,
+    ) -> std::io::Result<Self> {
+        if estimated_windows_command_line_utf16_len(executable, args) <= limit {
+            return Ok(Self {
+                args: args.to_vec(),
+                _response_files: Vec::new(),
+            });
+        }
+        spill_args_to_response_files(args, temp_dir)
+    }
+
+    /// The final argv to hand to `Command::args`.
+    #[must_use]
+    pub fn args(&self) -> &[OsString] {
+        &self.args
+    }
+}
+
+/// Conservative upper bound on the UTF-16 code units `CreateProcessW` will see
+/// for `executable` followed by `args` after Windows command-line quoting.
+#[must_use]
+pub fn estimated_windows_command_line_utf16_len(executable: &OsStr, args: &[OsString]) -> usize {
+    let mut total = estimated_windows_arg_utf16_len(executable);
+    for arg in args {
+        total = total
+            .saturating_add(1)
+            .saturating_add(estimated_windows_arg_utf16_len(arg));
+    }
+    total
+}
+
+fn estimated_windows_arg_utf16_len(arg: &OsStr) -> usize {
+    arg.to_str().map_or_else(
+        || {
+            arg.as_encoded_bytes()
+                .len()
+                .saturating_mul(2)
+                .saturating_add(2)
+        },
+        |text| {
+            let utf16 = text.encode_utf16().count();
+            // Account for surrounding quotes (+2) plus worst-case backslash
+            // escaping of quotes and backslashes.
+            let escape_overhead = text.bytes().filter(|b| matches!(b, b'"' | b'\\')).count();
+            utf16.saturating_add(2).saturating_add(escape_overhead)
+        },
+    )
+}
+
+/// Whether `arg` names a wrapped `rustc` executable in `argv[1]` (e.g.
+/// `clippy-driver.exe C:\...\rustc.exe ...`). `clippy-driver` inspects
+/// `orig_args[1]` for a `rustc` file stem *before* calling
+/// `rustc_driver::args::arg_expand_all`, so placing `rustc` inside `@rsp`
+/// causes `clippy-driver` to treat `rustc` as a second input filename.
+fn is_wrapped_rustc_arg(arg: &OsStr) -> bool {
+    let Some(text) = arg.to_str() else {
+        return false;
+    };
+    let file_name = text.rsplit(['/', '\\']).next().unwrap_or(text);
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".EXE"))
+        .unwrap_or(file_name);
+    stem.eq_ignore_ascii_case("rustc")
+}
+
+/// Whether `arg` can be represented verbatim on one line of a `rustc`
+/// `@response_file`.
+///
+/// `rustc`'s `arg_expand_all` reads `@path` as UTF-8, splitting lines on
+/// `\n`/`\r\n` with no escape syntax and without recursively expanding nested
+/// `@` entries inside a response file.
+fn response_file_line(arg: &OsStr) -> Option<&str> {
+    let text = arg.to_str()?;
+    if text.starts_with('@') || text.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(text)
+}
+
+fn spill_args_to_response_files(
+    args: &[OsString],
+    temp_dir: &Path,
+) -> std::io::Result<PreparedRustcArgs> {
+    let mut final_args = Vec::new();
+    let mut response_files = Vec::new();
+
+    // Preserve a leading wrapped `rustc` executable directly on argv for
+    // `RUSTC_WORKSPACE_WRAPPER` drivers such as `clippy-driver`.
+    let rest = if let Some((first, tail)) = args.split_first()
+        && is_wrapped_rustc_arg(first)
+    {
+        final_args.push(first.clone());
+        tail
+    } else {
+        args
+    };
+
+    let mut run: Vec<&str> = Vec::new();
+    let flush_run = |run: &mut Vec<&str>,
+                     final_args: &mut Vec<OsString>,
+                     response_files: &mut Vec<tempfile::TempPath>|
+     -> std::io::Result<()> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        if run.len() == 1 && run[0].len() < MIN_SINGLE_ARG_SPILL_LEN {
+            final_args.push(OsString::from(run.pop().expect("single arg")));
+            return Ok(());
+        }
+        let mut file = tempfile::Builder::new()
+            .prefix("stow-rustc-")
+            .suffix(".rsp")
+            .tempfile_in(temp_dir)?;
+        for line in run.drain(..) {
+            file.write_all(line.as_bytes())?;
+            file.write_all(b"\n")?;
+        }
+        file.flush()?;
+        // Close the write handle before spawning the child so Windows never
+        // rejects reads with a sharing violation while keeping auto-delete on
+        // drop.
+        let temp_path = file.into_temp_path();
+        let mut at_arg = OsString::from("@");
+        at_arg.push(temp_path.as_os_str());
+        final_args.push(at_arg);
+        response_files.push(temp_path);
+        Ok(())
+    };
+
+    for arg in rest {
+        if let Some(line) = response_file_line(arg) {
+            run.push(line);
+        } else {
+            flush_run(&mut run, &mut final_args, &mut response_files)?;
+            final_args.push(arg.clone());
+        }
+    }
+    flush_run(&mut run, &mut final_args, &mut response_files)?;
+
+    Ok(PreparedRustcArgs {
+        args: final_args,
+        _response_files: response_files,
+    })
+}
+
+#[cfg(test)]
+mod response_file_tests {
+    use std::ffi::{OsStr, OsString};
+    use std::path::PathBuf;
+
+    use super::{
+        PreparedRustcArgs, WINDOWS_COMMAND_LINE_SAFE_LIMIT,
+        estimated_windows_command_line_utf16_len,
+    };
+
+    #[test]
+    fn short_invocations_stay_inline_without_response_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args = vec![
+            OsString::from("--crate-name"),
+            OsString::from("demo"),
+            OsString::from("src/lib.rs"),
+        ];
+        let prepared = PreparedRustcArgs::for_spawn_with_limit(
+            OsStr::new("rustc"),
+            &args,
+            WINDOWS_COMMAND_LINE_SAFE_LIMIT,
+            dir.path(),
+        )
+        .expect("prepare");
+        assert_eq!(prepared.args(), args.as_slice());
+        assert_eq!(std::fs::read_dir(dir.path()).expect("read dir").count(), 0);
+    }
+
+    #[test]
+    fn oversized_clippy_invocation_preserves_wrapped_rustc_and_existing_argfiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut args = vec![OsString::from(r"C:\toolchain\bin\rustc.exe")];
+        for i in 0..300 {
+            args.push(OsString::from("-L"));
+            args.push(OsString::from(format!(
+                r"dependency=D:\a\zenwave\zenwave\target\debug\build\crate_{i:03}\0123456789abcdef\out"
+            )));
+        }
+        args.push(OsString::from(r"@D:\a\existing.rsp"));
+        args.push(OsString::from("--crate-name"));
+        args.push(OsString::from("zenwave"));
+        args.push(OsString::from("--cfg"));
+        args.push(OsString::from("line1\nline2"));
+        args.push(OsString::from("src/lib.rs"));
+
+        assert!(
+            estimated_windows_command_line_utf16_len(
+                OsStr::new(r"C:\toolchain\bin\clippy-driver.exe"),
+                &args
+            ) > WINDOWS_COMMAND_LINE_SAFE_LIMIT
+        );
+
+        let prepared = PreparedRustcArgs::for_spawn_with_limit(
+            OsStr::new(r"C:\toolchain\bin\clippy-driver.exe"),
+            &args,
+            WINDOWS_COMMAND_LINE_SAFE_LIMIT,
+            dir.path(),
+        )
+        .expect("spill");
+
+        // Resulting argv stays tiny and preserves wrapped rustc, existing
+        // @argfile, and multiline cfg directly on argv in exact order.
+        assert!(
+            estimated_windows_command_line_utf16_len(
+                OsStr::new(r"C:\toolchain\bin\clippy-driver.exe"),
+                prepared.args()
+            ) < 1024
+        );
+        assert_eq!(
+            prepared.args()[0],
+            OsStr::new(r"C:\toolchain\bin\rustc.exe")
+        );
+        let first_rsp_arg = prepared.args()[1].to_str().expect("utf8 @rsp");
+        let first_rsp_path = PathBuf::from(
+            first_rsp_arg
+                .strip_prefix('@')
+                .expect("first spilled run uses @path"),
+        );
+        let first_contents = std::fs::read_to_string(&first_rsp_path).expect("read rsp 1");
+        assert_eq!(first_contents.lines().count(), 600);
+        assert_eq!(prepared.args()[2], OsStr::new(r"@D:\a\existing.rsp"));
+        assert!(
+            prepared.args()[3]
+                .to_str()
+                .is_some_and(|s| s.starts_with('@')),
+            "second run before newline arg must spill cleanly"
+        );
+        assert_eq!(prepared.args()[4], OsStr::new("line1\nline2"));
+        assert_eq!(prepared.args()[5], OsStr::new("src/lib.rs"));
+
+        drop(prepared);
+        assert!(
+            !first_rsp_path.exists(),
+            "temporary response file must be removed on drop"
+        );
+    }
+
+    #[test]
+    fn real_rustc_and_clippy_driver_compile_via_spilled_response_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("lib.rs");
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).expect("mkdir out");
+        std::fs::write(&src, "pub fn answer() -> u32 { 42 }\n").expect("write lib.rs");
+
+        // Build >32K chars of -L dependency=... flags matching zenwave's failure.
+        let mut rustc_args = vec![
+            OsString::from("--crate-name"),
+            OsString::from("rsp_real_test"),
+            OsString::from("--crate-type"),
+            OsString::from("lib"),
+            OsString::from("--edition=2021"),
+            OsString::from("--out-dir"),
+            out_dir.as_os_str().to_owned(),
+        ];
+        for i in 0..320 {
+            rustc_args.push(OsString::from("-L"));
+            rustc_args.push(OsString::from(format!(
+                "dependency={}/fake_build_dir_padding_for_windows_limit_{i:03}/0123456789abcdef/out",
+                dir.path().display()
+            )));
+        }
+        rustc_args.push(src.as_os_str().to_owned());
+
+        assert!(
+            estimated_windows_command_line_utf16_len(OsStr::new("rustc"), &rustc_args)
+                > WINDOWS_COMMAND_LINE_SAFE_LIMIT
+        );
+
+        let prepared_rustc = PreparedRustcArgs::for_spawn_with_limit(
+            OsStr::new("rustc"),
+            &rustc_args,
+            WINDOWS_COMMAND_LINE_SAFE_LIMIT,
+            dir.path(),
+        )
+        .expect("prepare rustc");
+        assert_eq!(prepared_rustc.args().len(), 1);
+        let status = std::process::Command::new("rustc")
+            .args(prepared_rustc.args())
+            .status()
+            .expect("spawn rustc");
+        assert!(status.success(), "rustc failed via @rsp: {status}");
+
+        // Also test clippy-driver wrapping rustc if available on PATH.
+        if std::process::Command::new("clippy-driver")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            let mut clippy_args = vec![OsString::from("rustc")];
+            clippy_args.extend(rustc_args);
+            let prepared_clippy = PreparedRustcArgs::for_spawn_with_limit(
+                OsStr::new("clippy-driver"),
+                &clippy_args,
+                WINDOWS_COMMAND_LINE_SAFE_LIMIT,
+                dir.path(),
+            )
+            .expect("prepare clippy-driver");
+            assert_eq!(prepared_clippy.args().len(), 2);
+            assert_eq!(prepared_clippy.args()[0], OsStr::new("rustc"));
+            let status = std::process::Command::new("clippy-driver")
+                .args(prepared_clippy.args())
+                .status()
+                .expect("spawn clippy-driver");
+            assert!(status.success(), "clippy-driver failed via @rsp: {status}");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

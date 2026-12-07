@@ -64,7 +64,8 @@ pub async fn run_rustc_capture_wrapper(
             parsed
         }
         Err(error) if error.contains("missing --crate-name") => {
-            let status = Command::new(rustc).args(&args).status().await?;
+            let prepared = stow_cli::PreparedRustcArgs::for_spawn(rustc, &args)?;
+            let status = Command::new(rustc).args(prepared.args()).status().await?;
             std::process::exit(status.code().unwrap_or(1));
         }
         Err(error) => {
@@ -219,7 +220,8 @@ async fn rustc_status(
             .wrap_err("flush mock artifact notifications")?;
         return Ok(std::process::ExitStatus::default());
     }
-    Ok(Command::new(rustc).args(args).status().await?)
+    let prepared = stow_cli::PreparedRustcArgs::for_spawn(rustc, args)?;
+    Ok(Command::new(rustc).args(prepared.args()).status().await?)
 }
 
 /// Run the rustc cargo asked for and capture its output for replay — or,
@@ -237,7 +239,8 @@ async fn rustc_output(
             stderr,
         });
     }
-    Ok(Command::new(rustc).args(args).output().await?)
+    let prepared = stow_cli::PreparedRustcArgs::for_spawn(rustc, args)?;
+    Ok(Command::new(rustc).args(prepared.args()).output().await?)
 }
 
 /// Record a compiled restorable unit: the materialized output identities

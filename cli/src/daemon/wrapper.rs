@@ -146,6 +146,13 @@ pub struct InvocationEnv {
     /// argv. Cargo runs rustc in the workspace root or the package
     /// directory, which is not the directory the deciding process runs in.
     pub cwd: Option<Vec<u8>>,
+    /// Every environment variable of this rustc invocation, OS-encoded like
+    /// the argv, so the daemon can validate `# env-dep:` records (including
+    /// ambient `option_env!`/`env!` variables and Cargo-injected
+    /// `cargo:rustc-env` values) against the exact environment rustc would see
+    /// (stow#1857).
+    #[serde(default)]
+    pub vars: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl InvocationEnv {
@@ -162,7 +169,76 @@ impl InvocationEnv {
             cwd: std::env::current_dir()
                 .ok()
                 .map(|dir| os_bytes::encode(dir.as_os_str())),
+            vars: std::env::vars_os()
+                .map(|(name, value)| (os_bytes::encode(&name), os_bytes::encode(&value)))
+                .collect(),
         }
+    }
+
+    /// Look up an environment variable on this invocation under host
+    /// environment-name rules (`stow_types::env_name::eq`):
+    /// - `None`: variable is unset
+    /// - `Some(Some(value))`: variable is set to valid UTF-8 `value`
+    /// - `Some(None)`: variable is set to non-UTF-8 bytes (or failed to decode)
+    #[must_use]
+    pub fn lookup_var(&self, name: &str) -> Option<Option<String>> {
+        for (raw_name, raw_value) in &self.vars {
+            let Ok(decoded_name) = os_bytes::decode(raw_name) else {
+                continue;
+            };
+            if stow_types::env_name::eq(&decoded_name, name) {
+                return Some(
+                    os_bytes::decode(raw_value)
+                        .ok()
+                        .and_then(|value| value.into_string().ok()),
+                );
+            }
+        }
+        // Fallback for synthetic test `InvocationEnv`s that populate only
+        // `manifest_dir` or `out_dir` without duplicating them in `vars`.
+        let fallback = if stow_types::env_name::eq(name, stow_types::rustc::MANIFEST_DIR_ENV) {
+            self.manifest_dir.as_deref()
+        } else if stow_types::env_name::eq(name, "OUT_DIR") {
+            self.out_dir.as_deref()
+        } else {
+            None
+        };
+        fallback.map(|bytes| {
+            os_bytes::decode(bytes)
+                .ok()
+                .and_then(|value| value.into_string().ok())
+        })
+    }
+
+    /// Whether this invocation's environment satisfies every `# env-dep:`
+    /// recorded when a cached artifact was compiled.
+    #[must_use]
+    pub fn matches_env_deps(&self, env_deps: &[stow_types::rustc::EnvDep]) -> bool {
+        env_deps
+            .iter()
+            .all(|dep| match (&dep.value, self.lookup_var(&dep.name)) {
+                (None, None) => true,
+                (Some(expected), Some(Some(actual))) => actual == *expected,
+                _ => false,
+            })
+    }
+
+    /// Return a copy with `(name, value)` added or replaced in `vars`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_var(
+        mut self,
+        name: impl AsRef<std::ffi::OsStr>,
+        value: impl AsRef<std::ffi::OsStr>,
+    ) -> Self {
+        let name = name.as_ref();
+        self.vars.retain(|(existing, _)| {
+            os_bytes::decode(existing)
+                .map_or(true, |decoded| !stow_types::env_name::eq(&decoded, name))
+        });
+        self.vars
+            .push((os_bytes::encode(name), os_bytes::encode(value.as_ref())));
+        self
     }
 
     /// An environment with no variables set, running in `cwd`.

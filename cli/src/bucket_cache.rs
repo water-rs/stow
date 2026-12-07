@@ -27,17 +27,19 @@ use stow_types::bundle::ArtifactBundleFile;
 use stow_types::error::Context as _;
 use stow_types::platform::Profile;
 use stow_types::public_cache::{Reach, UnitSource};
+use stow_types::rustc::{EnvDep, env_deps_are_bucket_portable};
 
 use crate::artifact_cache::{
-    ArtifactProvenance, BucketInstallInput, CachedArtifactBundle, install_staged_bucket_entry,
-    load_cached_bundle_in_tier,
+    ArtifactProvenance, BucketInstallInput, CachedArtifactBundle, LocalEntryKey,
+    install_staged_bucket_entry, load_cached_bundle_in_tier,
 };
 use crate::config::{BucketCacheConfig, StowConfig};
+use crate::daemon::wrapper::InvocationEnv;
 use crate::fetch::FetchRequest;
 use crate::state_db::{CacheTier, now_millis};
 
 /// Current manifest schema version stored inside `<entry_key>.tar.zst`.
-const BUCKET_MANIFEST_SCHEMA_VERSION: u32 = 1;
+const BUCKET_MANIFEST_SCHEMA_VERSION: u32 = 2;
 /// Manifest file name inside every Rust archive.
 const BUCKET_MANIFEST_PATH: &str = "manifest.json";
 /// Subdirectory holding artifact output files inside every Rust archive.
@@ -527,6 +529,7 @@ pub struct BucketArtifactManifest {
     pub dependency_c_metadata_json: String,
     pub dependency_compile_keys_json: String,
     pub dependency_instances_json: String,
+    pub env_deps: Vec<EnvDep>,
     pub reach: i64,
     pub compile_millis: u64,
     pub profile: Profile,
@@ -570,57 +573,28 @@ pub async fn pull_rust_artifact(
     tier: CacheTier,
     source: &UnitSource,
     request: &FetchRequest<'_>,
+    invocation_env: &InvocationEnv,
 ) -> stow_types::error::Result<Option<CachedArtifactBundle>> {
-    if tier == CacheTier::CratesIo || !config.bucket_syncs_tier(tier) || !config.cache.local(source)
-    {
-        return Ok(None);
-    }
-    let Some(bucket) = config.bucket.as_ref() else {
-        return Ok(None);
-    };
-    let Some(client) = config.bucket_handles.client_for(config).await else {
+    let Some(unpacked) = fetch_and_unpack_rust_artifact(config, tier, source, request).await?
+    else {
         return Ok(None);
     };
     let key = rust_object_key(
-        &bucket.prefix,
+        &config.bucket.as_ref().unwrap().prefix,
         tier,
         request.rustc_version,
         request.target,
         request.c_metadata,
     );
-    let Some(archive_bytes) = client.get(&key).await else {
+
+    if !invocation_env.matches_env_deps(&unpacked.manifest.env_deps) {
+        tracing::debug!(
+            key,
+            crate_name = %unpacked.manifest.crate_name,
+            "skipping remote bucket Rust artifact whose recorded env-deps do not match this invocation"
+        );
         return Ok(None);
-    };
-
-    let staging_dir = config
-        .artifact_cache_staging_dir(tier, request.rustc_version)
-        .await?;
-    let expected_rustc = request.rustc_version.to_owned();
-    let expected_target = request.target.to_owned();
-    let expected_entry_key = request.c_metadata.to_owned();
-    let unpacked = tokio::task::spawn_blocking(move || {
-        unpack_rust_entry_blocking(
-            staging_dir.path(),
-            &archive_bytes,
-            &expected_rustc,
-            &expected_target,
-            &expected_entry_key,
-        )
-    })
-    .await
-    .wrap_err("join bucket rust artifact unpack task")?;
-
-    let unpacked = match unpacked {
-        Ok(unpacked) => unpacked,
-        Err(error) => {
-            tracing::warn!(
-                key,
-                error = %error,
-                "discarding invalid or corrupted remote bucket Rust artifact"
-            );
-            return Ok(None);
-        }
-    };
+    }
 
     let Some(reach) = Reach::from_int(unpacked.manifest.reach) else {
         tracing::warn!(
@@ -654,6 +628,7 @@ pub async fn pull_rust_artifact(
         dependency_c_metadata_json: manifest.dependency_c_metadata_json.clone(),
         dependency_compile_keys_json: &manifest.dependency_compile_keys_json,
         dependency_instances_json: &manifest.dependency_instances_json,
+        env_deps: &manifest.env_deps,
         reach,
         compile_millis: manifest.compile_millis,
         profile: &manifest.profile,
@@ -664,7 +639,7 @@ pub async fn pull_rust_artifact(
         size_bytes: unpacked.size_bytes,
     };
 
-    let installed = install_staged_bucket_entry(config, unpacked.staged, &input).await?;
+    let installed = install_staged_bucket_entry(config, unpacked.staged.staged, &input).await?;
     if installed.is_some() {
         tracing::debug!(
             key,
@@ -676,8 +651,83 @@ pub async fn pull_rust_artifact(
     Ok(installed)
 }
 
-/// Enqueue a write-behind upload of a freshly stored, non-`manifest_scoped`
-/// local Rust cache entry.
+struct UnpackedRemoteArtifact {
+    manifest: BucketArtifactManifest,
+    staged: UnpackedBucketEntry,
+    size_bytes: u64,
+}
+
+async fn fetch_and_unpack_rust_artifact(
+    config: &StowConfig,
+    tier: CacheTier,
+    source: &UnitSource,
+    request: &FetchRequest<'_>,
+) -> stow_types::error::Result<Option<UnpackedRemoteArtifact>> {
+    if tier == CacheTier::CratesIo || !config.bucket_syncs_tier(tier) || !config.cache.local(source)
+    {
+        return Ok(None);
+    }
+    let Some(bucket) = config.bucket.as_ref() else {
+        return Ok(None);
+    };
+    let Some(client) = config.bucket_handles.client_for(config).await else {
+        return Ok(None);
+    };
+    let key = rust_object_key(
+        &bucket.prefix,
+        tier,
+        request.rustc_version,
+        request.target,
+        request.c_metadata,
+    );
+    let Some(archive_bytes) = client.get(&key).await else {
+        return Ok(None);
+    };
+
+    let staging_dir = config
+        .artifact_cache_staging_dir(tier, request.rustc_version)
+        .await?;
+    let expected_rustc = request.rustc_version.to_owned();
+    let expected_target = request.target.to_owned();
+    let expected_c_metadata = request.c_metadata.to_owned();
+    let unpacked = tokio::task::spawn_blocking(move || {
+        unpack_rust_entry_blocking(
+            staging_dir.path(),
+            &archive_bytes,
+            &expected_rustc,
+            &expected_target,
+            &expected_c_metadata,
+        )
+    })
+    .await
+    .wrap_err("join bucket rust artifact unpack task")?;
+
+    let unpacked = match unpacked {
+        Ok(unpacked) => unpacked,
+        Err(error) => {
+            tracing::warn!(
+                key,
+                error = %error,
+                "discarding invalid or corrupted remote bucket Rust artifact"
+            );
+            return Ok(None);
+        }
+    };
+    let size_bytes = unpacked.size_bytes;
+    Ok(Some(UnpackedRemoteArtifact {
+        manifest: unpacked.manifest.clone(),
+        staged: unpacked,
+        size_bytes,
+    }))
+}
+
+/// Enqueue a write-behind upload of a freshly stored, bucket-portable local
+/// Rust cache entry.
+///
+/// `l1_entry_key` identifies the L1 entry on disk (plain `c_metadata`, or
+/// `{c_metadata}-e<digest>` when only portable Cargo package-metadata env vars
+/// were read), while `bucket_c_metadata` is the base `c_metadata` object key
+/// remote machines query by.
 ///
 /// Never uploads [`CacheTier::CratesIo`] entries, skips when `read_only = true`
 /// or when `tier` is not enabled for the bucket.
@@ -686,7 +736,8 @@ pub fn enqueue_rust_upload(
     tier: CacheTier,
     rustc_version: &str,
     target: &str,
-    entry_key: &str,
+    l1_entry_key: &str,
+    bucket_c_metadata: &str,
 ) {
     if tier == CacheTier::CratesIo || !config.bucket_syncs_tier(tier) {
         return;
@@ -697,20 +748,26 @@ pub fn enqueue_rust_upload(
     if bucket.read_only {
         return;
     }
-    let object_key = rust_object_key(&bucket.prefix, tier, rustc_version, target, entry_key);
+    let object_key = rust_object_key(
+        &bucket.prefix,
+        tier,
+        rustc_version,
+        target,
+        bucket_c_metadata,
+    );
     let dedup_key = format!("{}::{object_key}", bucket.bucket);
     let uploader = config.bucket_handles.uploader().clone();
     let config = config.clone();
     let rustc_version = rustc_version.to_owned();
     let target = target.to_owned();
-    let entry_key = entry_key.to_owned();
+    let l1_entry_key = l1_entry_key.to_owned();
     uploader.enqueue(dedup_key, async move {
         upload_rust_entry(
             &config,
             tier,
             &rustc_version,
             &target,
-            &entry_key,
+            &l1_entry_key,
             &object_key,
         )
         .await;
@@ -722,7 +779,7 @@ async fn upload_rust_entry(
     tier: CacheTier,
     rustc_version: &str,
     target: &str,
-    entry_key: &str,
+    l1_entry_key: &str,
     object_key: &str,
 ) {
     let Some(client) = config.bucket_handles.client_for(config).await else {
@@ -737,7 +794,7 @@ async fn upload_rust_entry(
         &FetchRequest {
             target,
             rustc_version,
-            c_metadata: entry_key,
+            c_metadata: l1_entry_key,
         },
     )
     .await
@@ -753,11 +810,14 @@ async fn upload_rust_entry(
             return;
         }
     };
-    if bundle.provenance != ArtifactProvenance::Local || bundle.tier == CacheTier::CratesIo {
+    if bundle.provenance != ArtifactProvenance::Local
+        || bundle.tier == CacheTier::CratesIo
+        || !env_deps_are_bucket_portable(&bundle.env_deps)
+    {
         return;
     }
     let target_owned = target.to_owned();
-    let entry_key_owned = entry_key.to_owned();
+    let entry_key_owned = l1_entry_key.to_owned();
     let packed = tokio::task::spawn_blocking(move || {
         let bytes = pack_rust_entry_blocking(&bundle, &target_owned, &entry_key_owned);
         drop(bundle);
@@ -1069,6 +1129,7 @@ fn pack_rust_entry_blocking(
         dependency_c_metadata_json: bundle.dependency_c_metadata_json.clone(),
         dependency_compile_keys_json: bundle.dependency_compile_keys_json.clone(),
         dependency_instances_json: bundle.dependency_instances_json.clone(),
+        env_deps: bundle.env_deps.clone(),
         reach: bundle.reach.to_int(),
         compile_millis: bundle.compile_millis,
         profile: bundle.profile.clone(),
@@ -1229,7 +1290,7 @@ fn verify_unpacked_manifest(
     extracted_files: &BTreeMap<String, (String, u64)>,
     expected_rustc_version: &str,
     expected_target: &str,
-    expected_entry_key: &str,
+    expected_c_metadata: &str,
 ) -> stow_types::error::Result<u64> {
     if manifest.schema_version != BUCKET_MANIFEST_SCHEMA_VERSION {
         return Err(stow_types::stow_error!(
@@ -1237,13 +1298,20 @@ fn verify_unpacked_manifest(
             manifest.schema_version
         ));
     }
+    if !env_deps_are_bucket_portable(&manifest.env_deps) {
+        return Err(stow_types::stow_error!(
+            "remote bucket manifest declares non-portable env-deps"
+        ));
+    }
+    let expected_l1_entry_key =
+        LocalEntryKey::for_env_deps(&manifest.c_metadata, &manifest.env_deps);
     if manifest.rustc_version != expected_rustc_version
         || manifest.target != expected_target
-        || manifest.entry_key != expected_entry_key
-        || manifest.c_metadata != expected_entry_key
+        || manifest.c_metadata != expected_c_metadata
+        || manifest.entry_key != expected_l1_entry_key.as_str()
     {
         return Err(stow_types::stow_error!(
-            "remote bucket manifest identity ({}/{}/{}) does not match requested ({expected_rustc_version}/{expected_target}/{expected_entry_key})",
+            "remote bucket manifest identity ({}/{}/{}) does not match requested ({expected_rustc_version}/{expected_target}/{expected_c_metadata})",
             manifest.rustc_version,
             manifest.target,
             manifest.entry_key
@@ -1452,6 +1520,7 @@ mod tests {
             features_json: "[]".to_owned(),
             dependencies,
             outputs,
+            env_deps: Vec::new(),
             compile_millis: 42,
         }
     }
@@ -1493,7 +1562,7 @@ mod tests {
         let out_a = dir_a.path().join("target/deps");
         let parsed_a = make_parsed_rlib("gitdep", "cargo111111111111", &out_a, Vec::new());
         let stable = "aaaa111122223333";
-        let build_a = write_and_build_artifact(
+        let mut build_a = write_and_build_artifact(
             &parsed_a,
             stable,
             git_source(),
@@ -1502,8 +1571,7 @@ mod tests {
             b"git-rmeta-payload",
             empty_deps(Reach::LocalOnly),
         );
-        let env_a = InvocationEnv::for_tests();
-        crate::store_local_build(&cfg_a, &parsed_a, &build_a, &env_a, TEST_TARGET)
+        crate::store_local_build(&cfg_a, &parsed_a, &mut build_a, TEST_TARGET)
             .await
             .expect("store local build on machine A");
         cfg_a.bucket_handles.flush().await;
@@ -1528,10 +1596,16 @@ mod tests {
             rustc_version: TEST_RUSTC,
             c_metadata: stable,
         };
-        let pulled = pull_rust_artifact(&cfg_b, CacheTier::Local, &git_source(), &request)
-            .await
-            .expect("pull from bucket")
-            .expect("bucket hit on machine B");
+        let pulled = pull_rust_artifact(
+            &cfg_b,
+            CacheTier::Local,
+            &git_source(),
+            &request,
+            &InvocationEnv::for_tests(),
+        )
+        .await
+        .expect("pull from bucket")
+        .expect("bucket hit on machine B");
         assert_eq!(pulled.compile_millis, 42);
         assert_eq!(pulled.reach, Reach::LocalOnly);
 
@@ -1607,7 +1681,7 @@ mod tests {
         let parsed_a = make_parsed_rlib("uncovered", "cargo222222222222", &out_a, Vec::new());
         let stable = "bbbb111122223333";
         let source = crates_io_source("uncovered");
-        let build_a = write_and_build_artifact(
+        let mut build_a = write_and_build_artifact(
             &parsed_a,
             stable,
             source.clone(),
@@ -1616,15 +1690,9 @@ mod tests {
             b"crates-io-rmeta",
             empty_deps(Reach::Public),
         );
-        crate::store_local_build(
-            &cfg_a,
-            &parsed_a,
-            &build_a,
-            &InvocationEnv::for_tests(),
-            TEST_TARGET,
-        )
-        .await
-        .expect("store on A");
+        crate::store_local_build(&cfg_a, &parsed_a, &mut build_a, TEST_TARGET)
+            .await
+            .expect("store on A");
         cfg_a.bucket_handles.flush().await;
 
         let expected_key = rust_object_key(
@@ -1649,17 +1717,29 @@ mod tests {
         };
         // Machine C has local_crates_io = false on its bucket config: skips pull.
         assert!(
-            pull_rust_artifact(&cfg_c, CacheTier::LocalCratesIo, &source, &request)
-                .await
-                .expect("pull C")
-                .is_none()
+            pull_rust_artifact(
+                &cfg_c,
+                CacheTier::LocalCratesIo,
+                &source,
+                &request,
+                &InvocationEnv::for_tests(),
+            )
+            .await
+            .expect("pull C")
+            .is_none()
         );
 
         // Machine B pulls and serves it cleanly.
-        let pulled = pull_rust_artifact(&cfg_b, CacheTier::LocalCratesIo, &source, &request)
-            .await
-            .expect("pull B")
-            .expect("bucket hit on B");
+        let pulled = pull_rust_artifact(
+            &cfg_b,
+            CacheTier::LocalCratesIo,
+            &source,
+            &request,
+            &InvocationEnv::for_tests(),
+        )
+        .await
+        .expect("pull B")
+        .expect("bucket hit on B");
         assert_eq!(pulled.tier, CacheTier::LocalCratesIo);
         assert_eq!(pulled.reach, Reach::Public);
     }
@@ -1681,6 +1761,7 @@ mod tests {
             TEST_RUSTC,
             TEST_TARGET,
             "abcd1234abcd1234",
+            "abcd1234abcd1234",
         );
         cfg.bucket_handles.flush().await;
         let listed = Storage::new(storage.clone())
@@ -1695,10 +1776,16 @@ mod tests {
             c_metadata: "abcd1234abcd1234",
         };
         assert!(
-            pull_rust_artifact(&cfg, CacheTier::CratesIo, &crates_io_source("x"), &request)
-                .await
-                .expect("pull")
-                .is_none()
+            pull_rust_artifact(
+                &cfg,
+                CacheTier::CratesIo,
+                &crates_io_source("x"),
+                &request,
+                &InvocationEnv::for_tests(),
+            )
+            .await
+            .expect("pull")
+            .is_none()
         );
     }
 
@@ -1801,6 +1888,31 @@ mod tests {
         .await;
     }
 
+    async fn store_rlib_fixture(
+        cfg: &StowConfig,
+        dir: &Path,
+        crate_name: &str,
+        cargo_hash: &str,
+        c_metadata: &str,
+        rlib_bytes: &[u8],
+        rmeta_bytes: &[u8],
+    ) {
+        let out_dir = dir.join("target/deps");
+        let parsed = make_parsed_rlib(crate_name, cargo_hash, &out_dir, Vec::new());
+        let mut build = write_and_build_artifact(
+            &parsed,
+            c_metadata,
+            git_source(),
+            Reach::LocalOnly,
+            rlib_bytes,
+            rmeta_bytes,
+            empty_deps(Reach::LocalOnly),
+        );
+        crate::store_local_build(cfg, &parsed, &mut build, TEST_TARGET)
+            .await
+            .expect("store rlib fixture");
+    }
+
     #[tokio::test]
     async fn read_only_mode_reads_without_uploading() {
         let storage = InMemoryStorage::new();
@@ -1829,27 +1941,16 @@ mod tests {
             .await
             .expect("prep rw");
 
-        let readonly_out = readonly_dir.path().join("target/deps");
-        let readonly_parsed =
-            make_parsed_rlib("ro_crate", "cargo333333333333", &readonly_out, Vec::new());
-        let readonly_build = write_and_build_artifact(
-            &readonly_parsed,
+        store_rlib_fixture(
+            &readonly_cfg,
+            readonly_dir.path(),
+            "ro_crate",
+            "cargo333333333333",
             "cccc111122223333",
-            git_source(),
-            Reach::LocalOnly,
             b"ro-rlib",
             b"ro-rmeta",
-            empty_deps(Reach::LocalOnly),
-        );
-        crate::store_local_build(
-            &readonly_cfg,
-            &readonly_parsed,
-            &readonly_build,
-            &InvocationEnv::for_tests(),
-            TEST_TARGET,
         )
-        .await
-        .expect("store ro");
+        .await;
         store_cc_fixture(
             &readonly_cfg,
             readonly_dir.path(),
@@ -1868,28 +1969,17 @@ mod tests {
             "read_only machine must never upload"
         );
 
-        let writable_out = writable_dir.path().join("target/deps");
-        let writable_parsed =
-            make_parsed_rlib("rw_crate", "cargo444444444444", &writable_out, Vec::new());
         let stable_rw = "dddd111122223333";
-        let writable_build = write_and_build_artifact(
-            &writable_parsed,
+        store_rlib_fixture(
+            &writable_cfg,
+            writable_dir.path(),
+            "rw_crate",
+            "cargo444444444444",
             stable_rw,
-            git_source(),
-            Reach::LocalOnly,
             b"rw-rlib",
             b"rw-rmeta",
-            empty_deps(Reach::LocalOnly),
-        );
-        crate::store_local_build(
-            &writable_cfg,
-            &writable_parsed,
-            &writable_build,
-            &InvocationEnv::for_tests(),
-            TEST_TARGET,
         )
-        .await
-        .expect("store rw");
+        .await;
         writable_cfg.bucket_handles.flush().await;
 
         let request = FetchRequest {
@@ -1898,10 +1988,16 @@ mod tests {
             c_metadata: stable_rw,
         };
         assert!(
-            pull_rust_artifact(&readonly_cfg, CacheTier::Local, &git_source(), &request)
-                .await
-                .expect("pull ro")
-                .is_some(),
+            pull_rust_artifact(
+                &readonly_cfg,
+                CacheTier::Local,
+                &git_source(),
+                &request,
+                &InvocationEnv::for_tests(),
+            )
+            .await
+            .expect("pull ro")
+            .is_some(),
             "read_only machine must still read from bucket"
         );
     }
@@ -1948,6 +2044,7 @@ mod tests {
             dependency_c_metadata_json: loaded.dependency_c_metadata_json.clone(),
             dependency_compile_keys_json: loaded.dependency_compile_keys_json.clone(),
             dependency_instances_json: loaded.dependency_instances_json.clone(),
+            env_deps: loaded.env_deps.clone(),
             reach: loaded.reach.to_int(),
             compile_millis: loaded.compile_millis,
             profile: loaded.profile.clone(),
@@ -1996,15 +2093,9 @@ mod tests {
             b"good-rmeta",
             empty_deps(Reach::LocalOnly),
         );
-        store_local_build_outputs(
-            &cfg_a,
-            &parsed,
-            &build,
-            TEST_TARGET,
-            &LocalEntryKey::plain(stable),
-        )
-        .await
-        .expect("store");
+        store_local_build_outputs(&cfg_a, &parsed, &build, TEST_TARGET)
+            .await
+            .expect("store");
         let request = FetchRequest {
             target: TEST_TARGET,
             rustc_version: TEST_RUSTC,
@@ -2034,10 +2125,16 @@ mod tests {
             .expect("put corrupt");
 
         assert!(
-            pull_rust_artifact(&cfg_b, CacheTier::Local, &git_source(), &request)
-                .await
-                .expect("pull corrupt")
-                .is_none(),
+            pull_rust_artifact(
+                &cfg_b,
+                CacheTier::Local,
+                &git_source(),
+                &request,
+                &InvocationEnv::for_tests(),
+            )
+            .await
+            .expect("pull corrupt")
+            .is_none(),
             "corrupted archive must be discarded"
         );
         assert!(
@@ -2094,6 +2191,7 @@ mod tests {
                     rustc_version: TEST_RUSTC,
                     c_metadata: stable,
                 },
+                &InvocationEnv::for_tests(),
             )
             .await
             .expect("pull traversal")
@@ -2120,7 +2218,7 @@ mod tests {
             .expect("prep a");
         let out_a = dir_a.path().join("target/deps");
         let parsed_dep_a = make_parsed_rlib("dep_a", "cargo_dep_a", &out_a, Vec::new());
-        let build_dep_a = write_and_build_artifact(
+        let mut build_dep_a = write_and_build_artifact(
             &parsed_dep_a,
             stable_dep,
             git_source(),
@@ -2132,15 +2230,9 @@ mod tests {
         record_materialized_local_build_outputs(&cfg_a, &parsed_dep_a, &build_dep_a, TEST_TARGET)
             .await
             .expect("record dep_a on A");
-        crate::store_local_build(
-            &cfg_a,
-            &parsed_dep_a,
-            &build_dep_a,
-            &InvocationEnv::for_tests(),
-            TEST_TARGET,
-        )
-        .await
-        .expect("store dep_a on A");
+        crate::store_local_build(&cfg_a, &parsed_dep_a, &mut build_dep_a, TEST_TARGET)
+            .await
+            .expect("store dep_a on A");
 
         let parsed_consumer_a = make_parsed_rlib(
             "dep_b",
@@ -2161,7 +2253,7 @@ mod tests {
             }],
             reach: Reach::LocalOnly,
         };
-        let build_consumer_a = write_and_build_artifact(
+        let mut build_consumer_a = write_and_build_artifact(
             &parsed_consumer_a,
             stable_consumer,
             git_source(),
@@ -2173,8 +2265,7 @@ mod tests {
         crate::store_local_build(
             &cfg_a,
             &parsed_consumer_a,
-            &build_consumer_a,
-            &InvocationEnv::for_tests(),
+            &mut build_consumer_a,
             TEST_TARGET,
         )
         .await
@@ -2221,15 +2312,9 @@ mod tests {
         record_materialized_local_build_outputs(&cfg_b, &parsed_dep_b, &build_dep_b, TEST_TARGET)
             .await
             .expect("record dep_a v2 on B");
-        store_local_build_outputs(
-            &cfg_b,
-            &parsed_dep_b,
-            &build_dep_b,
-            TEST_TARGET,
-            &LocalEntryKey::plain(stable_dep),
-        )
-        .await
-        .expect("store dep_a v2 on B");
+        store_local_build_outputs(&cfg_b, &parsed_dep_b, &build_dep_b, TEST_TARGET)
+            .await
+            .expect("store dep_a v2 on B");
 
         let parsed_consumer_b = make_parsed_rlib(
             "dep_b",
@@ -2240,10 +2325,16 @@ mod tests {
                 path: parsed_dep_b.output_rlib_path().expect("dep_a rlib on B"),
             }],
         );
-        let pulled_b = pull_rust_artifact(&cfg_b, CacheTier::Local, &git_source(), &req_consumer)
-            .await
-            .expect("pull dep_b on B")
-            .expect("bucket has dep_b");
+        let pulled_b = pull_rust_artifact(
+            &cfg_b,
+            CacheTier::Local,
+            &git_source(),
+            &req_consumer,
+            &InvocationEnv::for_tests(),
+        )
+        .await
+        .expect("pull dep_b on B")
+        .expect("bucket has dep_b");
         let mut tally_b = crate::LookupTally::default();
         assert!(
             crate::try_serve_loaded_local_cached_bundle(
@@ -2300,10 +2391,16 @@ mod tests {
         let out_c = dir_c.path().join("target/deps");
         std::fs::create_dir_all(&out_c).expect("mkdir out_c");
         let parsed_dep_c = make_parsed_rlib("dep_a", "cargo_dep_c", &out_c, Vec::new());
-        let pulled_dep_c = pull_rust_artifact(&cfg_c, CacheTier::Local, &git_source(), &req_dep)
-            .await
-            .expect("pull dep_a on C")
-            .expect("bucket has dep_a");
+        let pulled_dep_c = pull_rust_artifact(
+            &cfg_c,
+            CacheTier::Local,
+            &git_source(),
+            &req_dep,
+            &InvocationEnv::for_tests(),
+        )
+        .await
+        .expect("pull dep_a on C")
+        .expect("bucket has dep_a");
         let mut tally_c = crate::LookupTally::default();
         assert!(
             crate::try_serve_loaded_local_cached_bundle(
@@ -2327,11 +2424,16 @@ mod tests {
                 path: parsed_dep_c.output_rlib_path().expect("dep_a rlib on C"),
             }],
         );
-        let pulled_consumer_c =
-            pull_rust_artifact(&cfg_c, CacheTier::Local, &git_source(), &req_consumer)
-                .await
-                .expect("pull dep_b on C")
-                .expect("bucket has dep_b");
+        let pulled_consumer_c = pull_rust_artifact(
+            &cfg_c,
+            CacheTier::Local,
+            &git_source(),
+            &req_consumer,
+            &InvocationEnv::for_tests(),
+        )
+        .await
+        .expect("pull dep_b on C")
+        .expect("bucket has dep_b");
         assert!(
             crate::try_serve_loaded_local_cached_bundle(
                 &cfg_c,
@@ -2404,7 +2506,7 @@ mod tests {
         let mut outputs =
             local_build_output_specs(&parsed, &stable_parsed, TEST_TARGET).expect("specs");
         hash_local_build_outputs_sync(&mut outputs).expect("hash");
-        let build = LocalBuildArtifact {
+        let mut build = LocalBuildArtifact {
             target: TEST_TARGET.to_owned(),
             rustc_version: TEST_RUSTC.to_owned(),
             identity,
@@ -2412,19 +2514,24 @@ mod tests {
             features_json: "[]".to_owned(),
             dependencies: empty_deps(Reach::LocalOnly),
             outputs,
+            env_deps: Vec::new(),
             compile_millis: 10,
         };
 
-        let mut env = InvocationEnv::for_tests();
-        env.manifest_dir = Some(b"/tmp/machine-a".to_vec());
-        crate::store_local_build(&cfg, &parsed, &build, &env, TEST_TARGET)
+        crate::store_local_build(&cfg, &parsed, &mut build, TEST_TARGET)
             .await
-            .expect("store manifest_scoped entry");
+            .expect("store env_scoped entry");
         cfg.bucket_handles.flush().await;
 
-        // Stored in L1 under manifest_scoped key, but NEVER uploaded to bucket!
-        let scoped = LocalEntryKey::manifest_scoped(stable, b"/tmp/machine-a");
-        assert!(scoped.is_manifest_scoped());
+        // Stored in L1 under env_scoped key, but NEVER uploaded to bucket!
+        let scoped = LocalEntryKey::for_env_deps(
+            stable,
+            &[stow_types::rustc::EnvDep {
+                name: "CARGO_MANIFEST_DIR".to_owned(),
+                value: Some("/tmp/machine-a".to_owned()),
+            }],
+        );
+        assert!(scoped.is_scoped());
         assert!(
             load_cached_bundle_in_tier(
                 &cfg,
@@ -2452,6 +2559,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_option_env_entries_are_excluded_from_bucket_uploads() {
+        let storage = InMemoryStorage::new();
+        let dir = tempfile::tempdir().expect("dir");
+        let cfg = machine_config(
+            dir.path(),
+            &storage,
+            BucketCacheConfig::for_bucket("shared"),
+            3,
+            Duration::from_secs(60),
+        );
+        let _lease = prepare_local_cache(&cfg, TEST_RUSTC).await.expect("prep");
+
+        let out_dir = dir.path().join("target/deps");
+        let parsed = make_parsed_rlib("env_dep_crate", "cargo_env_dep", &out_dir, Vec::new());
+        let stable = "7777aaaa8888bbbb";
+        let mut build = write_and_build_artifact(
+            &parsed,
+            stable,
+            git_source(),
+            Reach::LocalOnly,
+            b"env-rlib",
+            b"env-rmeta",
+            empty_deps(Reach::LocalOnly),
+        );
+        let dep_info = parsed.output_dep_info_path().expect("dep-info");
+        std::fs::write(
+            &dep_info,
+            format!(
+                "{}: src/lib.rs\n# env-dep:STOW_REPRO_PORT=11111\n",
+                parsed.output_rlib_path().expect("rlib").display()
+            ),
+        )
+        .expect("write dep-info");
+
+        crate::store_local_build(&cfg, &parsed, &mut build, TEST_TARGET)
+            .await
+            .expect("store env-dep entry");
+        cfg.bucket_handles.flush().await;
+
+        let scoped = LocalEntryKey::for_env_deps(
+            stable,
+            &[stow_types::rustc::EnvDep {
+                name: "STOW_REPRO_PORT".to_owned(),
+                value: Some("11111".to_owned()),
+            }],
+        );
+        assert!(
+            load_cached_bundle_in_tier(
+                &cfg,
+                CacheTier::Local,
+                &FetchRequest {
+                    target: TEST_TARGET,
+                    rustc_version: TEST_RUSTC,
+                    c_metadata: scoped.as_str(),
+                },
+            )
+            .await
+            .expect("load L1")
+            .is_some(),
+            "custom env-dep entry must be cached locally under its scoped key"
+        );
+        assert!(
+            Storage::new(storage.clone())
+                .list(ListOptions::default())
+                .await
+                .expect("list")
+                .objects
+                .is_empty(),
+            "custom env-dep entry must never be uploaded to remote bucket"
+        );
+    }
+
+    #[tokio::test]
+    async fn portable_cargo_pkg_env_dep_uploads_and_validates_on_pull() {
+        let storage = InMemoryStorage::new();
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        let dir_c = tempfile::tempdir().expect("dir_c");
+        let cfg_a = machine_config(
+            dir_a.path(),
+            &storage,
+            BucketCacheConfig::for_bucket("shared"),
+            3,
+            Duration::from_secs(60),
+        );
+        let cfg_b = machine_config(
+            dir_b.path(),
+            &storage,
+            BucketCacheConfig::for_bucket("shared"),
+            3,
+            Duration::from_secs(60),
+        );
+        let cfg_c = machine_config(
+            dir_c.path(),
+            &storage,
+            BucketCacheConfig::for_bucket("shared"),
+            3,
+            Duration::from_secs(60),
+        );
+        let _la = prepare_local_cache(&cfg_a, TEST_RUSTC).await.expect("a");
+        let _lb = prepare_local_cache(&cfg_b, TEST_RUSTC).await.expect("b");
+        let _lc = prepare_local_cache(&cfg_c, TEST_RUSTC).await.expect("c");
+
+        let out_a = dir_a.path().join("target/deps");
+        let parsed_a = make_parsed_rlib("pkg_ver", "cargo_pkg_ver", &out_a, Vec::new());
+        let stable = "6666aaaa5555bbbb";
+        let mut build_a = write_and_build_artifact(
+            &parsed_a,
+            stable,
+            git_source(),
+            Reach::LocalOnly,
+            b"ver-1-rlib",
+            b"ver-1-rmeta",
+            empty_deps(Reach::LocalOnly),
+        );
+        let dep_info = parsed_a.output_dep_info_path().expect("dep-info");
+        std::fs::write(
+            &dep_info,
+            format!(
+                "{}: src/lib.rs\n# env-dep:CARGO_PKG_VERSION=1.0.0\n",
+                parsed_a.output_rlib_path().expect("rlib").display()
+            ),
+        )
+        .expect("write dep-info");
+
+        crate::store_local_build(&cfg_a, &parsed_a, &mut build_a, TEST_TARGET)
+            .await
+            .expect("store on A");
+        cfg_a.bucket_handles.flush().await;
+
+        let request = FetchRequest {
+            target: TEST_TARGET,
+            rustc_version: TEST_RUSTC,
+            c_metadata: stable,
+        };
+        let matching_env = InvocationEnv::for_tests().with_var("CARGO_PKG_VERSION", "1.0.0");
+        let mismatched_env = InvocationEnv::for_tests().with_var("CARGO_PKG_VERSION", "2.0.0");
+
+        let pulled_match = pull_rust_artifact(
+            &cfg_b,
+            CacheTier::Local,
+            &git_source(),
+            &request,
+            &matching_env,
+        )
+        .await
+        .expect("pull match");
+        assert!(
+            pulled_match.is_some(),
+            "matching CARGO_PKG_VERSION must hit remote bucket"
+        );
+        assert_eq!(
+            pulled_match.unwrap().env_deps,
+            vec![stow_types::rustc::EnvDep {
+                name: "CARGO_PKG_VERSION".to_owned(),
+                value: Some("1.0.0".to_owned()),
+            }]
+        );
+
+        let pulled_mismatch = pull_rust_artifact(
+            &cfg_c,
+            CacheTier::Local,
+            &git_source(),
+            &request,
+            &mismatched_env,
+        )
+        .await
+        .expect("pull mismatch");
+        assert!(
+            pulled_mismatch.is_none(),
+            "mismatched CARGO_PKG_VERSION must not serve from remote bucket"
+        );
+    }
+
+    #[tokio::test]
     async fn circuit_breaker_trips_on_backend_failure_and_ignores_not_found() {
         let storage = InMemoryStorage::new();
         let dir = tempfile::tempdir().expect("dir");
@@ -2471,16 +2753,28 @@ mod tests {
         };
         // `None` (not found) never trips the circuit breaker.
         assert!(
-            pull_rust_artifact(&cfg, CacheTier::Local, &git_source(), &request)
-                .await
-                .expect("miss 1")
-                .is_none()
+            pull_rust_artifact(
+                &cfg,
+                CacheTier::Local,
+                &git_source(),
+                &request,
+                &InvocationEnv::for_tests(),
+            )
+            .await
+            .expect("miss 1")
+            .is_none()
         );
         assert!(
-            pull_rust_artifact(&cfg, CacheTier::Local, &git_source(), &request)
-                .await
-                .expect("miss 2")
-                .is_none()
+            pull_rust_artifact(
+                &cfg,
+                CacheTier::Local,
+                &git_source(),
+                &request,
+                &InvocationEnv::for_tests(),
+            )
+            .await
+            .expect("miss 2")
+            .is_none()
         );
         let client = cfg.bucket_handles.client_for(&cfg).await.expect("client");
         assert!(!client.circuit.is_tripped());
@@ -2488,10 +2782,16 @@ mod tests {
         // Inject backend failure -> degrades cleanly to Ok(None) and trips breaker.
         storage.fail_next_with("simulated S3 outage");
         assert!(
-            pull_rust_artifact(&cfg, CacheTier::Local, &git_source(), &request)
-                .await
-                .expect("outage degrades cleanly")
-                .is_none()
+            pull_rust_artifact(
+                &cfg,
+                CacheTier::Local,
+                &git_source(),
+                &request,
+                &InvocationEnv::for_tests(),
+            )
+            .await
+            .expect("outage degrades cleanly")
+            .is_none()
         );
         assert!(
             client.circuit.is_tripped(),

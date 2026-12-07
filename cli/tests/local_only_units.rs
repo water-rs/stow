@@ -138,7 +138,21 @@ impl Scenario {
         let build_number = self.builds.get() + 1;
         self.builds.set(build_number);
         let target = self.root.path().join(format!("target-{build_number}"));
-        std::fs::create_dir_all(&target).expect("create target dir");
+        let output = self.build_in_target(cache, project, &target, args, env);
+        (output, target)
+    }
+
+    /// Run `stow` on `project` reusing an existing `target` directory (for
+    /// testing Cargo's incremental fingerprint invalidation after a cache hit).
+    fn build_in_target(
+        &self,
+        cache: &Path,
+        project: &Path,
+        target: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Output {
+        std::fs::create_dir_all(target).expect("create target dir");
         let mut env = env.to_vec();
         env.push(("RUST_LOG", "stow_cli=debug"));
         let output = stow_build_in_with_env(
@@ -148,15 +162,15 @@ impl Scenario {
             &self.edge_url,
             cache,
             self.cargo_home.path(),
-            &target,
+            target,
             &env,
         );
         assert!(
             output.status.success(),
-            "stow build {args:?} failed:\n{}",
+            "stow {args:?} failed:\n{}",
             stderr_of(&output)
         );
-        (output, target)
+        output
     }
 
     /// `project` built against a fresh cache whose index slice names
@@ -947,4 +961,319 @@ fn a_manifest_relative_proc_macro_is_cached_per_source_directory() {
     .unwrap();
     assert!(result.status.success(), "{}", stderr_of(&result));
     assert_eq!(entries_for(&scenario.entries(), "manifest-probe").len(), 2);
+}
+
+fn setup_option_env_workspace(scenario: &Scenario) -> PathBuf {
+    let workspace = scenario.project_dir("oe");
+    std::fs::create_dir_all(workspace.join("dep/src")).unwrap();
+    std::fs::create_dir_all(workspace.join("mid/src")).unwrap();
+    std::fs::create_dir_all(workspace.join("tests")).unwrap();
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    std::fs::write(workspace.join("src/lib.rs"), "").unwrap();
+
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"dep\", \"mid\"]\n\n\
+         [package]\nname = \"optenv-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dev-dependencies]\noptenv-mid = { path = \"mid\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("dep/Cargo.toml"),
+        "[package]\nname = \"optenv-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("dep/src/lib.rs"),
+        "pub fn port() -> &'static str {\n\
+             match option_env!(\"STOW_REPRO_PORT\") {\n\
+                 Some(\"\") => \"<empty>\",\n\
+                 Some(s) => s,\n\
+                 None => \"<unset>\",\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("mid/Cargo.toml"),
+        "[package]\nname = \"optenv-mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\noptenv-dep = { path = \"../dep\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("mid/src/lib.rs"),
+        "pub fn port() -> &'static str {\n\
+             optenv_dep::port()\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("tests/t.rs"),
+        "#[test]\n\
+         fn check() {\n\
+             let expected = match std::env::var(\"STOW_REPRO_PORT\") {\n\
+                 Ok(v) if v.is_empty() => \"<empty>\".to_owned(),\n\
+                 Ok(v) => v,\n\
+                 Err(_) => \"<unset>\".to_owned(),\n\
+             };\n\
+             assert_eq!(optenv_mid::port(), expected);\n\
+         }\n",
+    )
+    .unwrap();
+    cargo_fetch(&workspace, scenario.cargo_home.path());
+    stow_setup_in(&workspace, scenario.cargo_home.path());
+    workspace
+}
+
+/// Local rustc cache entries partition and validate `# env-dep:` reads
+/// (`option_env!` / `env!`): changing or unsetting a variable invalidates
+/// both the unit and its transitive dependents, multiple values coexist in
+/// the local cache without thrashing, and served hits restore `# env-dep:`
+/// into `.d` so incremental rebuilds without `cargo clean` still invalidate
+/// (stow#1857).
+#[test]
+fn option_env_invalidates_local_cache_coexists_and_preserves_dep_info() {
+    let scenario = Scenario::new();
+    let workspace = setup_option_env_workspace(&scenario);
+
+    // 1. Cold build with STOW_REPRO_PORT=11111.
+    let (run1, _) = scenario.build(
+        &workspace,
+        &["test", "--offline", "--test", "t"],
+        &[("STOW_REPRO_PORT", "11111")],
+    );
+    assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "optenv_dep"));
+
+    // 2. Clean build with STOW_REPRO_PORT=22222 must miss and bake 22222.
+    let (run2, _) = scenario.build(
+        &workspace,
+        &["test", "--offline", "--test", "t"],
+        &[("STOW_REPRO_PORT", "22222")],
+    );
+    assert!(
+        !logged(&stderr_of(&run2), SERVED_LOCALLY, "optenv_dep"),
+        "changed option_env! must not serve stale dep:\n{}",
+        stderr_of(&run2)
+    );
+    assert!(
+        !logged(&stderr_of(&run2), SERVED_LOCALLY, "optenv_mid"),
+        "transitive consumer must not serve stale artifact:\n{}",
+        stderr_of(&run2)
+    );
+
+    // 3. Clean build with STOW_REPRO_PORT unset must miss both 11111 and 22222.
+    let (run3, _) = scenario.build(&workspace, &["test", "--offline", "--test", "t"], &[]);
+    assert!(!logged(&stderr_of(&run3), SERVED_LOCALLY, "optenv_dep"));
+
+    // 4. Clean build with STOW_REPRO_PORT="" must distinguish empty from unset.
+    let (run4, _) = scenario.build(
+        &workspace,
+        &["test", "--offline", "--test", "t"],
+        &[("STOW_REPRO_PORT", "")],
+    );
+    assert!(!logged(&stderr_of(&run4), SERVED_LOCALLY, "optenv_dep"));
+
+    // 5. Returning to STOW_REPRO_PORT=11111 in a fresh target dir hits BOTH
+    //    optenv_dep AND optenv_mid from the local cache.
+    let (run5, target5) = scenario.build(
+        &workspace,
+        &["test", "--offline", "--test", "t"],
+        &[("STOW_REPRO_PORT", "11111")],
+    );
+    assert!(
+        logged(&stderr_of(&run5), SERVED_LOCALLY, "optenv_dep"),
+        "returning to cached env value must hit optenv_dep:\n{}",
+        stderr_of(&run5)
+    );
+    assert!(
+        logged(&stderr_of(&run5), SERVED_LOCALLY, "optenv_mid"),
+        "returning to cached env value must hit transitive optenv_mid:\n{}",
+        stderr_of(&run5)
+    );
+
+    // 6. Without `cargo clean` (reusing target5 where optenv_dep was served
+    //    from stow's cache), changing STOW_REPRO_PORT=55555 must still rebuild
+    //    because stow restored `# env-dep:STOW_REPRO_PORT=11111` in `.d`.
+    let run6 = scenario.build_in_target(
+        scenario.cache.path(),
+        &workspace,
+        &target5,
+        &["test", "--offline", "--test", "t"],
+        &[("STOW_REPRO_PORT", "55555")],
+    );
+    assert!(
+        !logged(&stderr_of(&run6), SERVED_LOCALLY, "optenv_dep"),
+        "incremental rebuild after env change must not reuse stale dep:\n{}",
+        stderr_of(&run6)
+    );
+}
+
+/// `build.rs` emitting `cargo:rerun-if-env-changed` + `cargo:rustc-env` must
+/// invalidate across clean builds under both Cargo 1.100's `Layout::BuildUnit`
+/// (`run/stdout`) and legacy `Layout::Shared` (`output`) (stow#1857).
+#[test]
+fn build_script_rustc_env_invalidates_local_cache_across_layouts() {
+    for (label, extra_env) in [
+        ("d", &[][..]),
+        (
+            "s",
+            &[("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT", "1")][..],
+        ),
+    ] {
+        let scenario = Scenario::new();
+        let workspace = scenario.project_dir(&format!("bs-{label}"));
+        std::fs::create_dir_all(workspace.join("dep/src")).unwrap();
+        std::fs::create_dir_all(workspace.join("tests")).unwrap();
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/lib.rs"), "").unwrap();
+
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"dep\"]\n\n\
+             [package]\nname = \"bs-env-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dev-dependencies]\nbs-env-dep = { path = \"dep\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("dep/Cargo.toml"),
+            "[package]\nname = \"bs-env-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("dep/build.rs"),
+            "fn main() {\n\
+                 println!(\"cargo:rerun-if-env-changed=STOW_REPRO_PORT\");\n\
+                 if let Ok(v) = std::env::var(\"STOW_REPRO_PORT\") {\n\
+                     println!(\"cargo:rustc-env=STOW_REPRO_PORT={v}\");\n\
+                 }\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("dep/src/lib.rs"),
+            "pub fn port() -> &'static str {\n\
+                 option_env!(\"STOW_REPRO_PORT\").unwrap_or(\"\")\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("tests/t.rs"),
+            "#[test]\n\
+             fn check() {\n\
+                 assert_eq!(bs_env_dep::port(), std::env::var(\"STOW_REPRO_PORT\").unwrap());\n\
+             }\n",
+        )
+        .unwrap();
+        cargo_fetch(&workspace, scenario.cargo_home.path());
+        stow_setup_in(&workspace, scenario.cargo_home.path());
+
+        let env_with = |port: &'static str| {
+            let mut env = extra_env.to_vec();
+            env.push(("STOW_REPRO_PORT", port));
+            env
+        };
+
+        let (run1, _) = scenario.build(
+            &workspace,
+            &["test", "--offline", "--test", "t"],
+            &env_with("33333"),
+        );
+        assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "bs_env_dep"));
+
+        let (run2, _) = scenario.build(
+            &workspace,
+            &["test", "--offline", "--test", "t"],
+            &env_with("44444"),
+        );
+        assert!(
+            !logged(&stderr_of(&run2), SERVED_LOCALLY, "bs_env_dep"),
+            "{label}: changed cargo:rustc-env must not serve stale artifact:\n{}",
+            stderr_of(&run2)
+        );
+
+        let (run3, _) = scenario.build(
+            &workspace,
+            &["test", "--offline", "--test", "t"],
+            &env_with("33333"),
+        );
+        assert!(
+            logged(&stderr_of(&run3), SERVED_LOCALLY, "bs_env_dep"),
+            "{label}: returning to cached cargo:rustc-env must hit local cache:\n{}",
+            stderr_of(&run3)
+        );
+    }
+}
+
+/// A git dependency reading `option_env!` partitions and validates its local
+/// cache entries just like a path dependency (stow#1857).
+#[test]
+fn git_dependency_option_env_partitions_local_cache() {
+    let scenario = Scenario::new();
+    let repo = scenario.root.path().join("git-optenv-dep");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"git-optenv-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn val() -> &'static str {\n\
+             option_env!(\"STOW_GIT_ENV\").unwrap_or(\"none\")\n\
+         }\n",
+    )
+    .unwrap();
+    let git_home = scenario.root.path().join("git-home");
+    std::fs::create_dir_all(&git_home).unwrap();
+    let url = commit_git_repo(&repo, &git_home);
+    let dependencies = toml::to_string(&std::collections::BTreeMap::from([(
+        "dependencies",
+        std::collections::BTreeMap::from([(
+            "git-optenv-dep",
+            std::collections::BTreeMap::from([("git", url)]),
+        )]),
+    )]))
+    .unwrap();
+
+    let project = scenario.project_dir("g");
+    write_project(&project, scenario.cargo_home.path(), "g", "", &dependencies);
+    std::fs::create_dir_all(project.join("tests")).unwrap();
+    std::fs::write(
+        project.join("tests/t.rs"),
+        "#[test]\n\
+         fn check() {\n\
+             let expected = std::env::var(\"STOW_GIT_ENV\").unwrap_or_else(|_| \"none\".to_owned());\n\
+             assert_eq!(git_optenv_dep::val(), expected);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let (run1, _) = scenario.build(
+        &project,
+        &["test", "--offline", "--test", "t"],
+        &[("STOW_GIT_ENV", "alpha")],
+    );
+    assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "git_optenv_dep"));
+
+    let (run2, _) = scenario.build(
+        &project,
+        &["test", "--offline", "--test", "t"],
+        &[("STOW_GIT_ENV", "beta")],
+    );
+    assert!(
+        !logged(&stderr_of(&run2), SERVED_LOCALLY, "git_optenv_dep"),
+        "changed option_env! on git dep must miss:\n{}",
+        stderr_of(&run2)
+    );
+
+    let (run3, _) = scenario.build(
+        &project,
+        &["test", "--offline", "--test", "t"],
+        &[("STOW_GIT_ENV", "alpha")],
+    );
+    assert!(
+        logged(&stderr_of(&run3), SERVED_LOCALLY, "git_optenv_dep"),
+        "returning to cached option_env! on git dep must hit:\n{}",
+        stderr_of(&run3)
+    );
 }

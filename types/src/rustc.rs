@@ -532,6 +532,135 @@ impl ParsedRustcArgs {
 /// builder's checkout path.
 pub const MANIFEST_DIR_ENV: &str = "CARGO_MANIFEST_DIR";
 
+/// One environment-variable dependency recorded by `rustc` in a `.d`
+/// dep-info file (`# env-dep:NAME=value`, or `# env-dep:NAME` when unset).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct EnvDep {
+    /// Environment variable name, unescaped from rustc's dep-info format.
+    pub name: String,
+    /// `None` when the variable was unset during compilation; `Some(value)`
+    /// when set (including `Some("")` for an empty value).
+    pub value: Option<String>,
+}
+
+/// Escape an environment-variable name or value the way `rustc` writes
+/// `# env-dep:` lines (`compiler/rustc_interface/src/passes.rs::escape_dep_env`).
+#[must_use]
+pub fn escape_dep_env(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str(r"\\"),
+            '\n' => escaped.push_str(r"\n"),
+            '\r' => escaped.push_str(r"\r"),
+            '\0' => escaped.push_str(r"\0"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// Reverse [`escape_dep_env`] for `# env-dep:` lines parsed from a rustc `.d`
+/// dep-info file.
+#[must_use]
+pub fn unescape_dep_env(escaped: &str) -> String {
+    let mut out = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') | None => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('0') => out.push('\0'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Parse every `# env-dep:` entry from a rustc `.d` dep-info file, returning
+/// a sorted, deduplicated list.
+///
+/// rustc writes `# env-dep:NAME=value` for a variable that was set (with
+/// `\\`, `\n`, `\r`, `\0` escaped) and `# env-dep:NAME` for one that was
+/// unset.
+#[must_use]
+pub fn parse_dep_info_env_deps(dep_info: &str) -> Vec<EnvDep> {
+    let mut deps = Vec::new();
+    for line in dep_info.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some(rest) = line.strip_prefix("# env-dep:") else {
+            continue;
+        };
+        let (name, value) = match rest.split_once('=') {
+            Some((raw_name, raw_value)) => (
+                unescape_dep_env(raw_name),
+                Some(unescape_dep_env(raw_value)),
+            ),
+            None => (unescape_dep_env(rest), None),
+        };
+        if !name.is_empty() {
+            deps.push(EnvDep { name, value });
+        }
+    }
+    deps.sort();
+    deps.dedup();
+    deps
+}
+
+/// Format one [`EnvDep`] as the `# env-dep:...` line rustc and Cargo expect
+/// in a `.d` dep-info file (without a trailing newline).
+#[must_use]
+pub fn format_dep_info_env_dep(dep: &EnvDep) -> String {
+    dep.value.as_ref().map_or_else(
+        || format!("# env-dep:{}", escape_dep_env(&dep.name)),
+        |value| {
+            format!(
+                "# env-dep:{}={}",
+                escape_dep_env(&dep.name),
+                escape_dep_env(value)
+            )
+        },
+    )
+}
+
+/// Whether `name` is Cargo's ephemeral per-target-directory `OUT_DIR`
+/// variable.
+///
+/// Crates routinely read via `include!(concat!(env!("OUT_DIR"), ...))`
+/// and must not partition local cache hits across worktrees or target dirs.
+#[must_use]
+pub fn is_ephemeral_out_dir_env(name: &str) -> bool {
+    crate::env_name::eq(name, "OUT_DIR")
+}
+
+/// Whether an environment-variable dependency is portable package metadata.
+///
+/// (`CARGO_PKG_*` or `CARGO_CRATE_NAME`) that carries no machine paths or
+/// caller secrets and may therefore travel to a shared remote bucket alongside
+/// its recorded [`EnvDep`] list.
+#[must_use]
+pub fn is_bucket_portable_env_dep(name: &str) -> bool {
+    crate::env_name::eq(name, "CARGO_CRATE_NAME")
+        || crate::env_name::starts_with(name, "CARGO_PKG_")
+}
+
+/// Whether every recorded [`EnvDep`] is safe to upload to a shared remote
+/// bucket.
+#[must_use]
+pub fn env_deps_are_bucket_portable(env_deps: &[EnvDep]) -> bool {
+    env_deps
+        .iter()
+        .all(|dep| is_bucket_portable_env_dep(&dep.name))
+}
+
 /// Whether a rustc dep-info file records that the compile read
 /// `CARGO_MANIFEST_DIR` through `env!` or `option_env!`.
 ///
@@ -542,11 +671,9 @@ pub const MANIFEST_DIR_ENV: &str = "CARGO_MANIFEST_DIR";
 /// relocatable to another machine.
 #[must_use]
 pub fn dep_info_reads_manifest_dir(dep_info: &str) -> bool {
-    dep_info.lines().any(|line| {
-        line.strip_prefix("# env-dep:").is_some_and(|rest| {
-            rest.split_once('=').map_or(rest, |(name, _)| name) == MANIFEST_DIR_ENV
-        })
-    })
+    parse_dep_info_env_deps(dep_info)
+        .iter()
+        .any(|dep| dep.name == MANIFEST_DIR_ENV)
 }
 
 /// The classification one rustc invocation gets: keyed under a source
@@ -1220,6 +1347,81 @@ mod tests {
         let other = "build.o: build.rs\n\n# env-dep:CARGO_PKG_VERSION=1.0.0\n# env-dep:CARGO_MANIFEST_DIR_X=1\n";
         assert!(!super::dep_info_reads_manifest_dir(other));
         assert!(!super::dep_info_reads_manifest_dir("build.o: build.rs\n"));
+    }
+
+    #[test]
+    fn parse_and_format_dep_info_env_deps_round_trip() {
+        let dep_info = "\
+libfoo.d: src/lib.rs\n\
+\n\
+src/lib.rs:\n\
+# env-dep:STOW_UNSET\n\
+# env-dep:STOW_EMPTY=\n\
+# env-dep:STOW_EQ=a=b=c\n\
+# env-dep:STOW_SPACE=a b # c\n\
+# env-dep:STOW_ESCAPED=line1\\nline2\\r\\n\\\\end\n\
+# env-dep:STOW_UNSET\r\n";
+
+        let parsed = super::parse_dep_info_env_deps(dep_info);
+        assert_eq!(
+            parsed,
+            vec![
+                super::EnvDep {
+                    name: "STOW_EMPTY".to_owned(),
+                    value: Some(String::new()),
+                },
+                super::EnvDep {
+                    name: "STOW_EQ".to_owned(),
+                    value: Some("a=b=c".to_owned()),
+                },
+                super::EnvDep {
+                    name: "STOW_ESCAPED".to_owned(),
+                    value: Some("line1\nline2\r\n\\end".to_owned()),
+                },
+                super::EnvDep {
+                    name: "STOW_SPACE".to_owned(),
+                    value: Some("a b # c".to_owned()),
+                },
+                super::EnvDep {
+                    name: "STOW_UNSET".to_owned(),
+                    value: None,
+                },
+            ]
+        );
+
+        let formatted = parsed
+            .iter()
+            .map(super::format_dep_info_env_dep)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(super::parse_dep_info_env_deps(&formatted), parsed);
+    }
+
+    #[test]
+    fn bucket_portability_allows_only_cargo_package_metadata_env_deps() {
+        let portable = vec![
+            super::EnvDep {
+                name: "CARGO_CRATE_NAME".to_owned(),
+                value: Some("demo".to_owned()),
+            },
+            super::EnvDep {
+                name: "CARGO_PKG_VERSION".to_owned(),
+                value: Some("1.0.0".to_owned()),
+            },
+        ];
+        assert!(super::env_deps_are_bucket_portable(&[]));
+        assert!(super::env_deps_are_bucket_portable(&portable));
+
+        for non_portable in ["CARGO_MANIFEST_DIR", "STOW_REPRO_PORT", "API_KEY"] {
+            let deps = vec![super::EnvDep {
+                name: non_portable.to_owned(),
+                value: Some("v".to_owned()),
+            }];
+            assert!(
+                !super::env_deps_are_bucket_portable(&deps),
+                "{non_portable} must not be bucket-portable"
+            );
+        }
     }
 
     use std::collections::BTreeSet;
