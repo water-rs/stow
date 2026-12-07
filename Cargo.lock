@@ -9740,7 +9740,7 @@ dependencies = [
 
 [[package]]
 name = "stow-cli"
-version = "0.22.6"
+version = "0.22.7"
 dependencies = [
  "askama 0.16.1",
  "async-fs",
