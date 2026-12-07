@@ -199,11 +199,12 @@ release_pr() {
 }
 
 # The release job's resolve step for the commit a push to main created;
-# prints the script's output file.
+# prints the script's output file. Runs against `$ORIGIN`, matching
+# `release-plz.yml`'s full-history checkout.
 release_resolve() {
     local pushed="$1" output="$2"
     : >"$output"
-    GITHUB_REPOSITORY="$SLUG" GITHUB_API_URL="$API_URL" GH_TOKEN="$ACTIONS_TOKEN" \
+    GIT_DIR="$ORIGIN" GITHUB_REPOSITORY="$SLUG" GITHUB_API_URL="$API_URL" GH_TOKEN="$ACTIONS_TOKEN" \
         RELEASE_PR_AUTHOR="$APP_LOGIN" GITHUB_OUTPUT="$output" \
         "$REPO_ROOT/scripts/release-resolve.sh" "$pushed"
 }
@@ -317,4 +318,36 @@ grep -q "no Certified success status" "$LOG_DIR/resolve-2.log" \
     || die "the resolve step failed for another reason: $(cat "$LOG_DIR/resolve-2.log")"
 [ ! -s "$WORK_DIR/resolve-2.out" ] || die "the failed resolve step still named a commit"
 echo "[release-flow] a release PR with an extra commit releases nothing"
+
+# --- 5. Certified (cli) never admits a non-stow-cli release ----------------
+
+# Section 4 intentionally merged a bumped Cargo.toml without tagging it; tag
+# that commit so release-plz opens a fresh version-bump PR for the next change.
+PREV_VERSION="$(git -C "$ORIGIN" show "$MERGE_2:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p')"
+git -C "$ORIGIN" tag "v$PREV_VERSION" "$MERGE_2"
+land_on_main "$WORK_DIR/cli-only-clone" "feat: non-cli change"
+CERTIFIED_3="$(origin_head)"
+while [ "release-plz-$(date -u +%Y-%m-%dT%H-%M-%SZ)" = "$BRANCH_2" ]; do
+    sleep 0.2
+done
+clone_at "$WORK_DIR/pr-clone-3" "$CERTIFIED_3"
+(
+    cd "$WORK_DIR/pr-clone-3"
+    GITHUB_REPOSITORY="$SLUG" GITHUB_API_URL="$API_URL" \
+        GITHUB_TOKEN="$APP_TOKEN" STATUS_TOKEN="$ACTIONS_TOKEN" \
+        STATUS_CONTEXT="Certified (cli)" \
+        RUN_URL="http://$FORGE_ADDR/$SLUG/actions/runs/3" \
+        "$REPO_ROOT/scripts/release-pr.sh" "$CERTIFIED_3"
+) >"$LOG_DIR/release-pr-3.log" 2>&1 || die "the third release-pr.sh failed"
+PRS_3="$(api "$MAINTAINER_TOKEN" GET "pulls?state=open")"
+[ "$(jq 'length' <<<"$PRS_3")" -eq 1 ] || die "expected one open release PR: $PRS_3"
+PR_NUMBER_3="$(jq -r '.[0].number' <<<"$PRS_3")"
+MERGE_3="$(merge_pull "$PR_NUMBER_3")"
+if release_resolve "$MERGE_3" "$WORK_DIR/resolve-3.out" >"$LOG_DIR/resolve-3.log" 2>&1; then
+    die "the resolve step accepted Certified (cli) for a non-stow-cli package"
+fi
+grep -q "no Certified success status" "$LOG_DIR/resolve-3.log" \
+    || die "the resolve step failed for another reason: $(cat "$LOG_DIR/resolve-3.log")"
+[ ! -s "$WORK_DIR/resolve-3.out" ] || die "the failed resolve step still named a commit"
+echo "[release-flow] Certified (cli) refuses non-stow-cli releases"
 echo "[release-flow] ok"

@@ -848,7 +848,7 @@ fn run_response(state: &LocalServerState, run_id: u64) -> Response {
             "html_url": run.html_url,
             "path": run.path,
             "event": "workflow_dispatch",
-            "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+            "head_branch": concat!("v", env!("CARGO_PKG_VERSION")),
             "head_repository": {"full_name": stow_types::trusted_builder::REPOSITORY},
             "triggering_actor": {"login": run.triggering_actor_login},
         }),
@@ -920,7 +920,7 @@ async fn list_workflow_runs(
                 "html_url": run.html_url,
                 "path": run.path,
                 "event": "workflow_dispatch",
-                "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+                "head_branch": concat!("v", env!("CARGO_PKG_VERSION")),
                 "triggering_actor": {"login": run.triggering_actor_login},
             })
         })

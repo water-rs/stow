@@ -982,7 +982,7 @@ pub async fn scheduler_status(
     State(scheduler): State<CfDurableNamespace>,
 ) -> Result<Response, GetArtifactError> {
     let status = stow_types::api::EdgeSchedulerStatus {
-        release_tag: stow_types::trusted_builder::ReleaseTag::current(),
+        release_tag: crate::edge_release_tag(),
         scheduler: scheduler_client::get_status(&scheduler).await?,
     };
     cacheable_json(&status, POINT_IN_TIME_NO_STORE)

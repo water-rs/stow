@@ -1,7 +1,7 @@
 [package]
 name = "stow-types"
 description = "Shared API and artifact-identity types for the stow artifact cache"
-version.workspace = true
+version = "0.22.6"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

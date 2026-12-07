@@ -1077,7 +1077,7 @@ impl stow_types::ci::CiTransport for LostDeliveryDriveTransport {
                 "run_attempt": 1,
                 "path": ".github/workflows/build-crate.yml",
                 "event": "workflow_dispatch",
-                "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+                "head_branch": crate::edge_release_tag().as_str(),
                 "html_url": format!("https://github.com/water-rs/stow/actions/runs/{}", self.run_id),
             });
             stow_types::ci::CiResponse {
@@ -3480,6 +3480,7 @@ pub const DRIVES: &[Drive] = &[
                 let interface = stow_types::ci::CiInterface::github(
                     "water-rs/stow",
                     "drive-token",
+                    crate::edge_release_tag(),
                     LostDeliveryDriveTransport {
                         run_id: bound.run,
                         title: format!("{}-{}", stow_types::fixture::NAMED_RUSTC, bound.task),

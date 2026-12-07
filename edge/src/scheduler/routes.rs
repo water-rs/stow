@@ -4227,7 +4227,7 @@ mod backlog_tests {
             "run_attempt": 1,
             "path": ".github/workflows/build-crate.yml",
             "event": "workflow_dispatch",
-            "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+            "head_branch": crate::EDGE_RELEASE_TAG,
             "html_url": format!("https://github.com/water-rs/stow/actions/runs/{run_id}"),
         }))
         .expect("serialize run")
@@ -4259,7 +4259,12 @@ mod backlog_tests {
             responses: std::collections::HashMap::new(),
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
-        let interface = stow_types::ci::CiInterface::github("water-rs/stow", "tok", transport);
+        let interface = stow_types::ci::CiInterface::github(
+            "water-rs/stow",
+            "tok",
+            crate::edge_release_tag(),
+            transport,
+        );
         let verifier = MapRecordsVerifier {
             verdicts: std::collections::HashMap::new(),
         };
@@ -4294,6 +4299,7 @@ mod backlog_tests {
         let interface = stow_types::ci::CiInterface::github(
             "water-rs/stow",
             "tok",
+            crate::edge_release_tag(),
             StubMissingTransport {
                 responses,
                 calls: std::sync::atomic::AtomicUsize::new(0),
@@ -4532,6 +4538,7 @@ mod backlog_tests {
         let interface = stow_types::ci::CiInterface::github(
             "water-rs/stow",
             "tok",
+            crate::edge_release_tag(),
             StubMissingTransport {
                 responses,
                 calls: std::sync::atomic::AtomicUsize::new(0),
@@ -4652,7 +4659,7 @@ mod backlog_tests {
             "run_attempt": 1,
             "path": ".github/workflows/build-crate.yml",
             "event": "workflow_dispatch",
-            "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+            "head_branch": crate::EDGE_RELEASE_TAG,
             "html_url": format!("https://github.com/water-rs/stow/actions/runs/{run_id}"),
             "head_repository": { "full_name": stow_types::trusted_builder::REPOSITORY },
         })
@@ -4710,7 +4717,12 @@ mod backlog_tests {
             fallback_runs,
             urls: std::sync::Arc::clone(&urls_log),
         };
-        let interface = stow_types::ci::CiInterface::github("water-rs/stow", "tok", transport);
+        let interface = stow_types::ci::CiInterface::github(
+            "water-rs/stow",
+            "tok",
+            crate::edge_release_tag(),
+            transport,
+        );
         let mut verdicts = std::collections::HashMap::new();
         verdicts.insert(
             r0.task_id.clone(),
@@ -4794,7 +4806,7 @@ mod backlog_tests {
                 "run_attempt": 1,
                 "path": ".github/workflows/resolve-request.yml",
                 "event": "workflow_dispatch",
-                "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+                "head_branch": crate::EDGE_RELEASE_TAG,
                 "html_url": "https://github.com/water-rs/stow/actions/runs/77001",
                 "head_repository": { "full_name": stow_types::trusted_builder::REPOSITORY },
             }]
@@ -4803,6 +4815,7 @@ mod backlog_tests {
         let iface_running = stow_types::ci::CiInterface::github(
             "water-rs/stow",
             "tok",
+            crate::edge_release_tag(),
             BatchListingTransport {
                 completed_pages: Vec::new(),
                 resolve_runs_body: in_progress_body,
@@ -4830,7 +4843,7 @@ mod backlog_tests {
                 "run_attempt": 1,
                 "path": ".github/workflows/resolve-request.yml",
                 "event": "workflow_dispatch",
-                "head_branch": stow_types::trusted_builder::RELEASE_TAG,
+                "head_branch": crate::EDGE_RELEASE_TAG,
                 "html_url": "https://github.com/water-rs/stow/actions/runs/77001",
                 "head_repository": { "full_name": stow_types::trusted_builder::REPOSITORY },
             }]
@@ -4839,6 +4852,7 @@ mod backlog_tests {
         let iface_failed = stow_types::ci::CiInterface::github(
             "water-rs/stow",
             "tok",
+            crate::edge_release_tag(),
             BatchListingTransport {
                 completed_pages: Vec::new(),
                 resolve_runs_body: failed_body,

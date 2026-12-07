@@ -29,15 +29,15 @@ import { defineConfig } from "vitest/config";
 // records check requires. No cosign material is involved on this read
 // path — the check is manifest shape, not signature verification.
 
-// The release tag the edge under test dispatches on and admits: `v` and the
-// workspace version, as `stow_types::trusted_builder::RELEASE_TAG` composes it.
-const workspaceVersion = /^version = "([^"]+)"/m.exec(
-	readFileSync(path.resolve(import.meta.dirname, "../../../Cargo.toml"), "utf8"),
+// The release tag the edge under test dispatches on and admits: `v` and
+// `stow-edge`'s own package version.
+const edgeVersion = /^version = "([^"]+)"/m.exec(
+	readFileSync(path.resolve(import.meta.dirname, "../../Cargo.toml"), "utf8"),
 )?.[1];
-if (!workspaceVersion) throw new Error("workspace version not found in Cargo.toml");
+if (!edgeVersion) throw new Error("stow-edge version not found in edge/Cargo.toml");
 
 export default defineConfig(async () => ({
-	define: { RELEASE_TAG: JSON.stringify(`v${workspaceVersion}`) },
+	define: { RELEASE_TAG: JSON.stringify(`v${edgeVersion}`) },
 	plugins: [
 		cloudflareTest({
 			wrangler: {

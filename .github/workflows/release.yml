@@ -38,15 +38,22 @@ permissions:
 #
 # If there's a prerelease-style suffix to the version, then the release(s)
 # will be marked as a prerelease.
-# The trigger is restricted to the unified tag format that release-plz pushes
-# for the main crate (`v<version>`): dist announces the workspace's dist-able
-# package at that version, `stow-cli` alone. The other crates' tags
-# (`<dir>/v<version>`) never start a run.
+# The trigger is restricted to `stow-cli`'s own release tag (`stow-cli/v<version>`)
+# and CLI-packaging PR paths so unrelated component releases never trigger dist.
 on:
   pull_request:
+    paths:
+      - 'cli/**'
+      - 'types/**'
+      - 'oci/**'
+      - 'shim/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'dist-workspace.toml'
+      - '.github/workflows/release.yml'
   push:
     tags:
-      - 'v[0-9]*'
+      - 'stow-cli/v[0-9]*'
 
 # A branch pushed several times in a row only needs its newest run: the older
 # ones test a tree nobody will merge. Tag runs keep theirs, because those

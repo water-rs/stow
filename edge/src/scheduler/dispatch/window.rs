@@ -309,6 +309,7 @@ mod tests {
         let backend = CiInterface::github(
             "water-rs/stow",
             "token",
+            crate::edge_release_tag(),
             Refusing {
                 state,
                 posts: Arc::clone(&posts),
@@ -683,6 +684,7 @@ mod tests {
         let backend = CiInterface::github(
             "water-rs/stow",
             "token",
+            crate::edge_release_tag(),
             RateLimitedStateRead {
                 posts: Arc::clone(&posts),
                 reads: Arc::clone(&reads),

@@ -70,7 +70,7 @@ const PUSH_DENIED_TTL_SECS: i64 = 60;
 /// branch — can read but never mutate.
 #[must_use]
 pub fn release_ref() -> String {
-    stow_types::trusted_builder::ReleaseTag::current().git_ref()
+    crate::edge_release_tag().git_ref()
 }
 
 /// The workflow every operator mutation runs through (stow#955).

@@ -58,9 +58,10 @@ def emit(outputs: dict[str, str]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--report-file", required=True)
+    parser.add_argument("--report-file", default="")
     parser.add_argument("--manifest-path", default="Cargo.toml")
     parser.add_argument("--version-only", default="false")
+    parser.add_argument("--packages", default="")
     args = parser.parse_args()
 
     if args.version_only == "true":
@@ -80,16 +81,26 @@ def main() -> None:
         )
         return
 
-    report_text = Path(args.report_file).read_text(encoding="utf-8").strip()
-    if not report_text:
-        sys.exit("empty affected-crates report")
-    report = json.loads(report_text)
+    explicit_packages = [pkg for pkg in args.packages.split() if pkg]
+    if explicit_packages:
+        workspace = False
+        affected = explicit_packages
+        packages = " ".join(affected)
+        package_args = " ".join(f"-p {pkg}" for pkg in affected)
+    else:
+        if not args.report_file:
+            sys.exit("--report-file is required when --packages is empty")
+        report_text = Path(args.report_file).read_text(encoding="utf-8").strip()
+        if not report_text:
+            sys.exit("empty affected-crates report")
+        report = json.loads(report_text)
 
-    workspace = bool(report["workspace"])
-    affected = list(report.get("affected", []))
+        workspace = bool(report["workspace"])
+        affected = list(report.get("affected", []))
+        packages = str(report.get("packages", ""))
+        package_args = str(report.get("package_args", ""))
+
     affected_set = set(affected)
-    packages = str(report.get("packages", ""))
-    package_args = str(report.get("package_args", ""))
 
     if workspace:
         doc_package_args = ""

@@ -647,7 +647,7 @@ async fn rb_release_latest(
     );
     Json(json!({
         "id": 700,
-        "tag_name": "v0.21.7",
+        "tag_name": "stow-cli/v0.21.7",
         "draft": false,
         "prerelease": false
     }))
@@ -665,8 +665,8 @@ async fn rb_release_by_tag(
         String::new(),
     );
     let id = match tag.as_str() {
-        "v0.21.7" => 700,
-        "v0.21.6" => 600,
+        "stow-cli/v0.21.7" => 700,
+        "stow-cli/v0.21.6" => 600,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     Json(json!({
@@ -692,7 +692,7 @@ async fn rb_release_patch(
     );
     Json(json!({
         "id": id,
-        "tag_name": if id == 700 { "v0.21.7" } else { "v0.21.6" },
+        "tag_name": if id == 700 { "stow-cli/v0.21.7" } else { "stow-cli/v0.21.6" },
         "draft": false,
         "prerelease": id == 700
     }))
@@ -717,7 +717,7 @@ impl RollbackServer {
                 get(rb_release_latest),
             )
             .route(
-                "/repos/{owner}/{repo}/releases/tags/{tag}",
+                "/repos/{owner}/{repo}/releases/tags/{*tag}",
                 get(rb_release_by_tag),
             )
             .route(
@@ -779,6 +779,8 @@ fn rollback_both_halves_end_to_end() {
             "--cli",
             "--target-tag",
             "v0.21.6",
+            "--cli-target-tag",
+            "stow-cli/v0.21.6",
             "--yes",
         ],
     ));
@@ -792,8 +794,8 @@ fn rollback_both_halves_end_to_end() {
     assert_eq!(report["edge"]["target_version_id"], "ver-216");
     assert_eq!(report["edge"]["applied"], true);
     assert_eq!(report["edge"]["deployment_id"], "dep-rollback-42");
-    assert_eq!(report["cli"]["bad_tag"], "v0.21.7");
-    assert_eq!(report["cli"]["target_tag"], "v0.21.6");
+    assert_eq!(report["cli"]["bad_tag"], "stow-cli/v0.21.7");
+    assert_eq!(report["cli"]["target_tag"], "stow-cli/v0.21.6");
     assert_eq!(report["cli"]["applied"], true);
 
     let reqs = server.requests();
@@ -844,7 +846,10 @@ fn rollback_each_half_independently_and_dry_run() {
     assert!(reqs.iter().all(|r| r.path.starts_with("/accounts/")));
 
     // CLI-only works without CLOUDFLARE_API_TOKEN and touches only GitHub.
-    let mut cli_only = rollback_cmd(&server, &["--cli", "--target-tag", "v0.21.6", "--yes"]);
+    let mut cli_only = rollback_cmd(
+        &server,
+        &["--cli", "--cli-target-tag", "stow-cli/v0.21.6", "--yes"],
+    );
     cli_only
         .env_remove("CLOUDFLARE_API_TOKEN")
         .env_remove("CLOUDFLARE_ACCOUNT_ID")
@@ -862,7 +867,14 @@ fn rollback_each_half_independently_and_dry_run() {
     // Dry run (omitting `--yes`) plans both halves with zero mutations.
     let out = run(rollback_cmd(
         &server,
-        &["--edge", "--cli", "--target-tag", "v0.21.6"],
+        &[
+            "--edge",
+            "--cli",
+            "--target-tag",
+            "v0.21.6",
+            "--cli-target-tag",
+            "stow-cli/v0.21.6",
+        ],
     ));
     assert!(
         out.status.success(),
@@ -881,7 +893,13 @@ fn rollback_invalid_inputs_and_remote_base_fail_before_network() {
     for (args, needle) in [
         (vec!["--target-tag", "v0.21.6"], "nothing to roll back"),
         (
-            vec!["--cli", "--target-tag", "v0.21.6", "--bad-tag", "v0.21.6"],
+            vec![
+                "--cli",
+                "--cli-target-tag",
+                "stow-cli/v0.21.6",
+                "--bad-tag",
+                "stow-cli/v0.21.6",
+            ],
             "must differ",
         ),
         (
@@ -901,7 +919,7 @@ fn rollback_invalid_inputs_and_remote_base_fail_before_network() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("must name a loopback host"));
 
-    let mut remote_gh = rollback_cmd(&server, &["--cli", "--target-tag", "v0.21.6"]);
+    let mut remote_gh = rollback_cmd(&server, &["--cli", "--cli-target-tag", "stow-cli/v0.21.6"]);
     remote_gh.env("STOW_GITHUB_API_BASE", "https://evil.example");
     let out = run(remote_gh);
     assert!(!out.status.success());

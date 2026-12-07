@@ -10,7 +10,7 @@
 //! Worker looks the due workflows up by that string.
 //!
 //! An entry is a bare file name, dispatched on the edge's own release tag
-//! ([`crate::trusted_builder::RELEASE_TAG`]); the schedule names no branch.
+//! (`workflow_dispatch` on the edge's own release tag); the schedule names no branch.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;

@@ -1112,7 +1112,8 @@ mod tests {
         RECORDS_TASK_ID_ANNOTATION, RecordsSignature, RecordsSignatureEnvelope, records_tag,
     };
     use stow_types::registry::{cache_repository, sha256_digest};
-    use stow_types::trusted_builder::{CERTIFICATE_ISSUER, RELEASE_TAG};
+    use stow_types::trusted_builder::CERTIFICATE_ISSUER;
+    const RELEASE_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
     use super::*;
 

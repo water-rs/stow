@@ -2559,7 +2559,10 @@ fn rollback_both_halves_and_secret_scoping() {
     let runner = rollback_runner(
         &scn,
         &[
+            ("rollback_edge", Val::Bool(true)),
+            ("rollback_cli", Val::Bool(true)),
             ("target_tag", Val::Str("v0.21.6".to_owned())),
+            ("cli_target_tag", Val::Str("stow-cli/v0.21.6".to_owned())),
             ("reason", Val::Str("bad index parser".to_owned())),
         ],
     );
@@ -2597,8 +2600,8 @@ fn rollback_both_halves_and_secret_scoping() {
             "deploy",
             "rollback",
             "--cli",
-            "--target-tag",
-            "v0.21.6",
+            "--cli-target-tag",
+            "stow-cli/v0.21.6",
             "--repo",
             "water-rs/stow",
             "--yes",
@@ -2646,8 +2649,8 @@ fn rollback_each_half_independently_and_dry_run() {
     let runner = rollback_runner(
         &scn,
         &[
-            ("target_tag", Val::Str("v0.21.6".to_owned())),
-            ("bad_tag", Val::Str("v0.21.7".to_owned())),
+            ("cli_target_tag", Val::Str("stow-cli/v0.21.6".to_owned())),
+            ("bad_tag", Val::Str("stow-cli/v0.21.7".to_owned())),
             ("rollback_edge", Val::Bool(false)),
             ("rollback_cli", Val::Bool(true)),
             ("dry_run", Val::Bool(true)),
@@ -2662,8 +2665,12 @@ fn rollback_each_half_independently_and_dry_run() {
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(calls[0].argv.iter().any(|a| a == "--cli"));
     assert_eq!(
+        flag_value(&calls[0].argv, "--cli-target-tag").as_deref(),
+        Some("stow-cli/v0.21.6")
+    );
+    assert_eq!(
         flag_value(&calls[0].argv, "--bad-tag").as_deref(),
-        Some("v0.21.7")
+        Some("stow-cli/v0.21.7")
     );
     assert!(!calls[0].argv.iter().any(|a| a == "--yes"));
 }
@@ -2671,23 +2678,29 @@ fn rollback_each_half_independently_and_dry_run() {
 #[test]
 fn rollback_refuses_invalid_inputs_before_secrets() {
     for inputs in [
-        vec![("target_tag", Val::Str("main".to_owned()))],
+        vec![
+            ("rollback_edge", Val::Bool(true)),
+            ("target_tag", Val::Str("main".to_owned())),
+        ],
         vec![
             ("target_tag", Val::Str("v0.21.6".to_owned())),
             ("rollback_edge", Val::Bool(false)),
             ("rollback_cli", Val::Bool(false)),
         ],
         vec![
-            ("target_tag", Val::Str("v0.21.6".to_owned())),
-            ("bad_tag", Val::Str("v0.21.6".to_owned())),
+            ("rollback_cli", Val::Bool(true)),
+            ("cli_target_tag", Val::Str("stow-cli/v0.21.6".to_owned())),
+            ("bad_tag", Val::Str("stow-cli/v0.21.6".to_owned())),
         ],
         vec![
+            ("rollback_edge", Val::Bool(true)),
             ("target_tag", Val::Str("v0.21.6".to_owned())),
             ("rollback_cli", Val::Bool(false)),
-            ("bad_tag", Val::Str("v0.21.7".to_owned())),
+            ("bad_tag", Val::Str("stow-cli/v0.21.7".to_owned())),
         ],
         vec![
-            ("target_tag", Val::Str("v0.21.6".to_owned())),
+            ("rollback_cli", Val::Bool(true)),
+            ("cli_target_tag", Val::Str("stow-cli/v0.21.6".to_owned())),
             ("rollback_edge", Val::Bool(false)),
             ("edge_version_id", Val::Str("ver-216".to_owned())),
         ],

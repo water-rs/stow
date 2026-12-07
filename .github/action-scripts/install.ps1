@@ -29,13 +29,13 @@ $version = $env:STOW_VERSION
 if ($version -eq 'latest') {
   # The newest installable release; see install.sh.
   $tag = gh api 'repos/water-rs/stow/releases?per_page=100' `
-    --jq '[.[] | select(.draft == false and .prerelease == false) | select(any(.assets[]; .name | startswith("stow-cli-"))) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty'
+    --jq '[.[] | select(.draft == false and .prerelease == false) | select(any(.assets[]; .name | startswith("stow-cli-"))) | .tag_name | select(test("^stow-cli/v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty'
   if ($LASTEXITCODE -ne 0) { throw 'gh api failed while listing releases' }
-  if (-not $tag) { throw 'no installable v<version> release found on water-rs/stow' }
+  if (-not $tag) { throw 'no installable stow-cli/v<version> release found on water-rs/stow' }
 } else {
-  $tag = 'v' + ($version -replace '^v', '')
+  $tag = 'stow-cli/v' + (($version -replace '^stow-cli/', '') -replace '^v', '')
 }
-$version = $tag -replace '^v', ''
+$version = $tag -replace '^stow-cli/v', ''
 
 $target = switch ("$env:RUNNER_OS-$env:RUNNER_ARCH") {
   'Windows-X64' { 'x86_64-pc-windows-msvc' }
