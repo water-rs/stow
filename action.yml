@@ -155,7 +155,7 @@ runs:
     # `stow daemon stop` first — releasing SQLite handles, capping
     # `local-crates-io/`, and truncating WALs before either tier is archived.
     - name: Register post-job daemon drain
-      uses: water-rs/stow/.github/actions/stow-drain@2e1148a67ee920f8d200b3c83ad527928964bbc4
+      uses: water-rs/stow/.github/actions/stow-drain@449af23321c0fb8ab21e0bae215abf23be7428be
       with:
         stow-bin: ${{ steps.install-unix.outputs.stow-bin || steps.install-win.outputs.stow-bin }}
         local-crates-io-max-bytes: ${{ inputs.cache == 'true' && inputs.local-crates-io-max-bytes || '' }}
