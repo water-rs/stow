@@ -146,13 +146,11 @@ pub struct InvocationEnv {
     /// argv. Cargo runs rustc in the workspace root or the package
     /// directory, which is not the directory the deciding process runs in.
     pub cwd: Option<Vec<u8>>,
-    /// Every environment variable of this rustc invocation, OS-encoded like
-    /// the argv, so the daemon can validate `# env-dep:` records (including
-    /// ambient `option_env!`/`env!` variables and Cargo-injected
-    /// `cargo:rustc-env` values) against the exact environment rustc would see
-    /// (stow#1857).
-    #[serde(default)]
-    pub vars: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Environment variables of this rustc invocation, stored as JSON strings
+    /// (`None` value when a UTF-8 variable holds non-UTF-8 bytes) so `Plan`
+    /// frames stay compact while validating `# env-dep:` records (stow#1857).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vars: Vec<(String, Option<String>)>,
 }
 
 impl InvocationEnv {
@@ -160,6 +158,12 @@ impl InvocationEnv {
     /// the facade, which IS the invocation process.
     #[must_use]
     pub fn current() -> Self {
+        let vars = std::env::vars_os()
+            .filter_map(|(name, value)| {
+                let name = name.into_string().ok()?;
+                Some((name, value.into_string().ok()))
+            })
+            .collect();
         Self {
             primary_package: std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
             cargo_bin_name: std::env::var_os("CARGO_BIN_NAME").is_some(),
@@ -169,9 +173,7 @@ impl InvocationEnv {
             cwd: std::env::current_dir()
                 .ok()
                 .map(|dir| os_bytes::encode(dir.as_os_str())),
-            vars: std::env::vars_os()
-                .map(|(name, value)| (os_bytes::encode(&name), os_bytes::encode(&value)))
-                .collect(),
+            vars,
         }
     }
 
@@ -182,16 +184,9 @@ impl InvocationEnv {
     /// - `Some(None)`: variable is set to non-UTF-8 bytes (or failed to decode)
     #[must_use]
     pub fn lookup_var(&self, name: &str) -> Option<Option<String>> {
-        for (raw_name, raw_value) in &self.vars {
-            let Ok(decoded_name) = os_bytes::decode(raw_name) else {
-                continue;
-            };
-            if stow_types::env_name::eq(&decoded_name, name) {
-                return Some(
-                    os_bytes::decode(raw_value)
-                        .ok()
-                        .and_then(|value| value.into_string().ok()),
-                );
+        for (existing, value) in &self.vars {
+            if stow_types::env_name::eq(existing, name) {
+                return Some(value.clone());
             }
         }
         // Fallback for synthetic test `InvocationEnv`s that populate only
@@ -226,18 +221,12 @@ impl InvocationEnv {
     /// Return a copy with `(name, value)` added or replaced in `vars`.
     #[cfg(test)]
     #[must_use]
-    pub fn with_var(
-        mut self,
-        name: impl AsRef<std::ffi::OsStr>,
-        value: impl AsRef<std::ffi::OsStr>,
-    ) -> Self {
-        let name = name.as_ref();
-        self.vars.retain(|(existing, _)| {
-            os_bytes::decode(existing)
-                .map_or(true, |decoded| !stow_types::env_name::eq(&decoded, name))
-        });
+    pub fn with_var(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        let value = value.into();
         self.vars
-            .push((os_bytes::encode(name), os_bytes::encode(value.as_ref())));
+            .retain(|(existing, _)| !stow_types::env_name::eq(existing, &name));
+        self.vars.push((name, Some(value)));
         self
     }
 
