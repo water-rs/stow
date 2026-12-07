@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.8](https://github.com/water-rs/stow/compare/stow-cli/v0.22.7...stow-cli/v0.22.8) - 2026-12-07
+
+### Fixed
+
+- *(cli)* satisfy Linux clippy pedantic lints in fuse_cow
+- *(cli)* detect and recover stale Linux FUSE mounts across restart, gc, and clean
+
+### Other
+
+- Merge pull request #1866 from water-rs/fix/1865-action-cache-schema-key
+
 ## [0.22.7](https://github.com/water-rs/stow/compare/stow-cli/v0.22.6...stow-cli/v0.22.7) - 2026-12-07
 
 ### Added
