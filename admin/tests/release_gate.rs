@@ -171,14 +171,27 @@ fn test_workflow_supports_workflow_call() {
         );
     }
 
-    // Full workflow calls skip merge_group/affected-crates diffing; scoped
-    // workflow calls run `scope` against `inputs.base` or `inputs.packages`.
-    let scope_if = at(&wf, "jobs.scope.if").map(scalar).expect("scope job if");
+    // Reusable workflows inherit the caller's `github.event_name` (e.g.
+    // `workflow_dispatch`), never `'workflow_call'`, so `test.yml` must never
+    // gate on `github.event_name == 'workflow_call'` or `!= 'workflow_call'`.
+    let raw_test_yml = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/test.yml"),
+    )
+    .expect("read test.yml");
     assert!(
-        scope_if.contains("github.event_name != 'pull_request'"),
-        "{scope_if}"
+        !raw_test_yml.contains("github.event_name == 'workflow_call'")
+            && !raw_test_yml.contains("github.event_name != 'workflow_call'"),
+        "test.yml must not branch on github.event_name ==/!= 'workflow_call'"
     );
-    assert!(scope_if.contains("inputs.full"), "{scope_if}");
+
+    // `scope` runs on merge_group and on scoped workflow calls (inputs.base or
+    // inputs.packages when !inputs.full); direct workflow_dispatch and full
+    // workflow calls skip `scope` and run the full workspace.
+    let scope_if = at(&wf, "jobs.scope.if").map(scalar).expect("scope job if");
+    assert_eq!(
+        scope_if,
+        "github.event_name == 'merge_group' || (!inputs.full && (inputs.base != '' || inputs.packages != ''))"
+    );
     let bump_step = steps_of(&wf, "jobs.scope.steps")
         .iter()
         .find(|step| field(step, "id").map(scalar).as_deref() == Some("bump"))
@@ -188,9 +201,9 @@ fn test_workflow_supports_workflow_call() {
         Some("github.event_name == 'merge_group'")
     );
 
-    // Every execution leg honors `scope` outputs on scoped `workflow_call`,
-    // runs unconditionally on `workflow_call` with `full: true`, checks out
-    // `inputs.ref || github.sha`, and stays gated on `!failure() && !cancelled()`.
+    // Every execution leg honors `scope` outputs when `scope` ran, runs full
+    // workspace when `scope` was skipped (except on pull_request), checks out
+    // `inputs.ref || ''`, and stays gated on `!failure() && !cancelled()`.
     for job in ["test", "lint", "edge-idle"] {
         let cond =
             at(&wf, &format!("jobs.{job}.if")).map_or_else(|| panic!("jobs.{job}.if"), scalar);
@@ -199,12 +212,12 @@ fn test_workflow_supports_workflow_call() {
             "{job} must tolerate a skipped scope job without running after failure: {cond}"
         );
         assert!(
-            cond.contains("github.event_name == 'workflow_call' && (inputs.full"),
-            "{job} must scope workflow_call unless full is true: {cond}"
+            cond.contains("github.event_name != 'pull_request'"),
+            "{job} must skip pull_request runs: {cond}"
         );
         assert!(
-            cond.contains("github.event_name == 'workflow_dispatch'"),
-            "{job} must keep workflow_dispatch: {cond}"
+            cond.contains("needs.scope.result == 'skipped'"),
+            "{job} must treat a skipped scope job as full-workspace: {cond}"
         );
         let checkout = steps_of(&wf, &format!("jobs.{job}.steps"))
             .iter()
@@ -216,9 +229,9 @@ fn test_workflow_supports_workflow_call() {
             .unwrap_or_else(|| panic!("{job} checkout step"));
         let checkout_ref =
             at(checkout, "with.ref").map_or_else(|| panic!("{job} checkout ref"), scalar);
-        assert!(
-            checkout_ref.contains("inputs.ref || github.sha"),
-            "{job} checkout must support inputs.ref on workflow_call: {checkout_ref}"
+        assert_eq!(
+            checkout_ref, "${{ inputs.ref || '' }}",
+            "{job} checkout must honor inputs.ref without checking github.event_name"
         );
     }
 
