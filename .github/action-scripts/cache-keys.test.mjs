@@ -14,6 +14,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  computeCatalogSchemaTag,
   computeLockHash,
   computeToolchainHash,
   extractProfileSections,
@@ -271,7 +272,7 @@ opt-level = 3
       assert.ok(after["local-key"].startsWith(scopedPrefix));
       assert.match(
         after["local-key"],
-        /^stow-v1-local-Linux-X64-(?:[0-9a-f]{16}|no-rustc)-ci-check-[0-9a-f]{8}-[0-9a-f]{16}$/,
+        /^stow-v2-sql-[0-9a-f]{8}-local-Linux-X64-(?:[0-9a-f]{16}|no-rustc)-ci-check-[0-9a-f]{8}-[0-9a-f]{16}$/,
       );
     });
   });
@@ -547,11 +548,11 @@ opt-level = 1
       );
       assert.match(
         bareUbuntuScope["local-restore-keys"],
-        /^stow-v1-local-Linux-X64-(?:[0-9a-f]{16}|no-rustc)-cli-[0-9a-f]{8}-$/,
+        /^stow-v2-sql-[0-9a-f]{8}-local-Linux-X64-(?:[0-9a-f]{16}|no-rustc)-cli-[0-9a-f]{8}-$/,
       );
       assert.match(
         bareUbuntuScope["local-crates-io-restore-keys"],
-        /^stow-v1-local-crates-io-Linux-X64-(?:[0-9a-f]{16}|no-rustc)-cli-[0-9a-f]{8}-$/,
+        /^stow-v2-sql-[0-9a-f]{8}-local-crates-io-Linux-X64-(?:[0-9a-f]{16}|no-rustc)-cli-[0-9a-f]{8}-$/,
       );
       const prefixSharedKey = runScript(dir, {
         GITHUB_JOB: "lint",
@@ -636,9 +637,18 @@ describe("restore-keys scoping and host C toolchain identity (#1771, #1768)", ()
         cliScope["local-restore-keys"],
         extraScope["local-restore-keys"],
       );
-      assert.ok(nixScope["local-restore-keys"].endsWith("-reachability-linux-"));
-      assert.ok(cliScope["local-restore-keys"].endsWith("-cli-linux-"));
-      assert.ok(extraScope["local-restore-keys"].endsWith("-cli-linux-v2-"));
+      assert.match(
+        nixScope["local-restore-keys"],
+        /-reachability-linux-[0-9a-f]{8}-$/,
+      );
+      assert.match(
+        cliScope["local-restore-keys"],
+        /-cli-linux-[0-9a-f]{8}-$/,
+      );
+      assert.match(
+        extraScope["local-restore-keys"],
+        /-cli-linux-v2-[0-9a-f]{8}-$/,
+      );
     });
   });
 
@@ -675,6 +685,96 @@ describe("restore-keys scoping and host C toolchain identity (#1771, #1768)", ()
         hostOut["local-crates-io-restore-keys"],
         nixOut["local-crates-io-restore-keys"],
       );
+    });
+  });
+});
+
+describe("catalog schema versioning in cache keys (#1865)", () => {
+  it("scopes keys by stow __catalog-schema and rotates both primary and restore keys when schema changes", () => {
+    if (process.platform === "win32") return;
+    withTempDir((dir) => {
+      writeFiles(dir, { "Cargo.lock": SAMPLE_LOCK });
+      const binV228 = path.join(dir, "bin", "stow-0.22.8");
+      const binV229SameSchema = path.join(dir, "bin", "stow-0.22.9");
+      const binV230NewSchema = path.join(dir, "bin", "stow-0.23.0");
+      writeFiles(dir, {
+        "bin/stow-0.22.8":
+          "#!/bin/sh\nif [ \"$1\" = \"__catalog-schema\" ]; then echo 'a1b2c3d5'; exit 0; fi\necho 'stow 0.22.8'\n",
+        "bin/stow-0.22.9":
+          "#!/bin/sh\nif [ \"$1\" = \"__catalog-schema\" ]; then echo 'a1b2c3d5'; exit 0; fi\necho 'stow 0.22.9'\n",
+        "bin/stow-0.23.0":
+          "#!/bin/sh\nif [ \"$1\" = \"__catalog-schema\" ]; then echo 'deadbeef'; exit 0; fi\necho 'stow 0.23.0'\n",
+      });
+      chmodSync(binV228, 0o755);
+      chmodSync(binV229SameSchema, 0o755);
+      chmodSync(binV230NewSchema, 0o755);
+
+      const out228 = runScript(dir, { STOW_BIN: binV228 });
+      const out229 = runScript(dir, { STOW_BIN: binV229SameSchema });
+      const out230 = runScript(dir, { STOW_BIN: binV230NewSchema });
+
+      assert.equal(out228["local-key"], out229["local-key"]);
+      assert.equal(out228["local-crates-io-key"], out229["local-crates-io-key"]);
+      assert.ok(out228["local-key"].startsWith("stow-v2-s-a1b2c3d5-local-"));
+      assert.ok(
+        out228["local-crates-io-key"].startsWith(
+          "stow-v2-s-a1b2c3d5-local-crates-io-",
+        ),
+      );
+
+      assert.notEqual(out228["local-key"], out230["local-key"]);
+      assert.notEqual(out228["local-restore-keys"], out230["local-restore-keys"]);
+      assert.notEqual(
+        out228["local-crates-io-restore-keys"],
+        out230["local-crates-io-restore-keys"],
+      );
+      assert.ok(
+        !out230["local-key"].startsWith(out228["local-restore-keys"]),
+      );
+      assert.ok(
+        !out230["local-crates-io-key"].startsWith(
+          out228["local-crates-io-restore-keys"],
+        ),
+      );
+    });
+  });
+
+  it("isolates pre-__catalog-schema binaries (0.22.6 vs 0.22.7) by CLI version and never matches stow-v1-*", () => {
+    if (process.platform === "win32") return;
+    withTempDir((dir) => {
+      writeFiles(dir, { "Cargo.lock": SAMPLE_LOCK });
+      const bin226 = path.join(dir, "bin", "stow-0.22.6");
+      const bin227 = path.join(dir, "bin", "stow-0.22.7");
+      writeFiles(dir, {
+        "bin/stow-0.22.6":
+          "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'stow 0.22.6'; exit 0; fi\nexit 2\n",
+        "bin/stow-0.22.7":
+          "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'stow 0.22.7'; exit 0; fi\nexit 2\n",
+      });
+      chmodSync(bin226, 0o755);
+      chmodSync(bin227, 0o755);
+
+      const out226 = runScript(dir, { STOW_BIN: bin226 });
+      const out227 = runScript(dir, { STOW_BIN: bin227 });
+
+      assert.ok(out226["local-key"].startsWith("stow-v2-cli-0.22.6-local-"));
+      assert.ok(out227["local-key"].startsWith("stow-v2-cli-0.22.7-local-"));
+      assert.notEqual(out226["local-restore-keys"], out227["local-restore-keys"]);
+      assert.notEqual(
+        out226["local-crates-io-restore-keys"],
+        out227["local-crates-io-restore-keys"],
+      );
+      assert.ok(!out227["local-key"].startsWith("stow-v1-"));
+    });
+  });
+
+  it("fails fast when STOW_BIN cannot report schema or version", () => {
+    if (process.platform === "win32") return;
+    withTempDir((dir) => {
+      const broken = path.join(dir, "bin", "stow-broken");
+      writeFiles(dir, { "bin/stow-broken": "#!/bin/sh\nexit 1\n" });
+      chmodSync(broken, 0o755);
+      assert.throws(() => computeCatalogSchemaTag({ STOW_BIN: broken }));
     });
   });
 });
