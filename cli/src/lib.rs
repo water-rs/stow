@@ -509,6 +509,16 @@ async fn run_cli(
         },
         CliCommand::PurgeCacheDir(command) => commands::purge_cache_dirs(command).await,
         CliCommand::DrainMisses(args) => miss_journal::drain(&args.target_dir, state_db).await,
+        CliCommand::CatalogSchema => {
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(
+                stdout,
+                "{:08x}",
+                state_db::tier_schema_identity().cast_unsigned()
+            )
+            .wrap_err("write tier catalog schema identity")
+        }
     };
     done.map(|()| std::process::ExitStatus::default())
 }
@@ -541,6 +551,7 @@ const fn subcommand_name(command: &CliCommand) -> &'static str {
         CliCommand::Daemon(_) => "daemon",
         CliCommand::PurgeCacheDir(_) => "purge-cache-dir",
         CliCommand::DrainMisses(_) => "drain-misses",
+        CliCommand::CatalogSchema => "catalog-schema",
     }
 }
 

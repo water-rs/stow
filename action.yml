@@ -70,6 +70,40 @@ outputs:
 runs:
   using: composite
   steps:
+    # GH_TOKEN is the runner's own token and only raises the GitHub API rate
+    # limit for the release lookup/download; the action adds no credential to
+    # the consuming job. Installing stow-cli before computing cache keys lets
+    # the cache key embed the installed binary's exact catalog schema identity
+    # without changing the LIFO post order (`stow-drain` still registers after
+    # `actions/cache`).
+    - name: Install stow-cli
+      id: install-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+        STOW_VERSION: ${{ inputs.version }}
+        STOW_EDGE_URL: ${{ inputs.edge-url }}
+        STOW_VERIFY_MODE: ${{ inputs.verify-mode }}
+        STOW_LOCAL_ONLY: "0"
+      run: bash "${{ github.action_path }}/.github/action-scripts/install.sh"
+
+    - name: Install stow-cli
+      id: install-win
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+        STOW_VERSION: ${{ inputs.version }}
+        STOW_EDGE_URL: ${{ inputs.edge-url }}
+        STOW_VERIFY_MODE: ${{ inputs.verify-mode }}
+        STOW_LOCAL_ONLY: "0"
+      run: '& "${{ github.action_path }}\.github\action-scripts\install.ps1"'
+
     - name: Compute stow cache keys
       id: keys
       if: inputs.cache == 'true'
@@ -78,6 +112,7 @@ runs:
         RUNNER_OS: ${{ runner.os }}
         RUNNER_ARCH: ${{ runner.arch }}
         GITHUB_JOB: ${{ github.job }}
+        STOW_BIN: ${{ steps.install-unix.outputs.stow-bin || steps.install-win.outputs.stow-bin }}
         STOW_SHARED_KEY: ${{ inputs.shared-key }}
         STOW_EXTRA_KEY: ${{ inputs.key }}
         STOW_WORKSPACES: ${{ inputs.workspaces }}
@@ -119,37 +154,6 @@ runs:
         path: ${{ steps.keys.outputs.local-crates-io-path }}
         key: ${{ steps.keys.outputs.local-crates-io-key }}
         restore-keys: ${{ steps.keys.outputs.local-crates-io-restore-keys }}
-
-    # GH_TOKEN is the runner's own token and only raises the GitHub API rate
-    # limit for the release lookup/download; the action adds no credential to
-    # the consuming job.
-    - name: Install stow-cli
-      id: install-unix
-      if: runner.os != 'Windows'
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        RUNNER_OS: ${{ runner.os }}
-        RUNNER_ARCH: ${{ runner.arch }}
-        STOW_VERSION: ${{ inputs.version }}
-        STOW_EDGE_URL: ${{ inputs.edge-url }}
-        STOW_VERIFY_MODE: ${{ inputs.verify-mode }}
-        STOW_LOCAL_ONLY: "0"
-      run: bash "${{ github.action_path }}/.github/action-scripts/install.sh"
-
-    - name: Install stow-cli
-      id: install-win
-      if: runner.os == 'Windows'
-      shell: pwsh
-      env:
-        GH_TOKEN: ${{ github.token }}
-        RUNNER_OS: ${{ runner.os }}
-        RUNNER_ARCH: ${{ runner.arch }}
-        STOW_VERSION: ${{ inputs.version }}
-        STOW_EDGE_URL: ${{ inputs.edge-url }}
-        STOW_VERIFY_MODE: ${{ inputs.verify-mode }}
-        STOW_LOCAL_ONLY: "0"
-      run: '& "${{ github.action_path }}\.github\action-scripts\install.ps1"'
 
     # Registered after actions/cache so GitHub Actions' LIFO post order runs
     # `stow daemon stop` first — releasing SQLite handles, capping

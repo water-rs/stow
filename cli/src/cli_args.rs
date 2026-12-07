@@ -165,6 +165,11 @@ pub enum Command {
     /// or a later wrapper spawns it detached; it is never for users.
     #[command(name = "__drain-misses", hide = true)]
     DrainMisses(DrainMissesArgs),
+    /// `stow __catalog-schema`: print the 8-hex-digit identity of the tier
+    /// catalog SQLite schema this build expects. Internal — read by the
+    /// GitHub Action so cache keys rotate automatically on schema changes.
+    #[command(name = "__catalog-schema", hide = true)]
+    CatalogSchema,
 }
 
 /// The spelling of [`DaemonArgs::run_dir`]. A daemon starts its successor

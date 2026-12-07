@@ -57,6 +57,30 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Install stow-cli (local cache only)
+      id: install-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+        STOW_VERSION: ${{ inputs.version }}
+        STOW_LOCAL_ONLY: "1"
+      run: bash "${{ github.action_path }}/../.github/action-scripts/install.sh"
+
+    - name: Install stow-cli (local cache only)
+      id: install-win
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+        STOW_VERSION: ${{ inputs.version }}
+        STOW_LOCAL_ONLY: "1"
+      run: '& "${{ github.action_path }}\..\.github\action-scripts\install.ps1"'
+
     - name: Compute stow cache keys
       id: keys
       if: inputs.cache == 'true'
@@ -65,6 +89,7 @@ runs:
         RUNNER_OS: ${{ runner.os }}
         RUNNER_ARCH: ${{ runner.arch }}
         GITHUB_JOB: ${{ github.job }}
+        STOW_BIN: ${{ steps.install-unix.outputs.stow-bin || steps.install-win.outputs.stow-bin }}
         STOW_SHARED_KEY: ${{ inputs.shared-key }}
         STOW_EXTRA_KEY: ${{ inputs.key }}
         STOW_WORKSPACES: ${{ inputs.workspaces }}
@@ -106,30 +131,6 @@ runs:
         path: ${{ steps.keys.outputs.local-crates-io-path }}
         key: ${{ steps.keys.outputs.local-crates-io-key }}
         restore-keys: ${{ steps.keys.outputs.local-crates-io-restore-keys }}
-
-    - name: Install stow-cli (local cache only)
-      id: install-unix
-      if: runner.os != 'Windows'
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        RUNNER_OS: ${{ runner.os }}
-        RUNNER_ARCH: ${{ runner.arch }}
-        STOW_VERSION: ${{ inputs.version }}
-        STOW_LOCAL_ONLY: "1"
-      run: bash "${{ github.action_path }}/../.github/action-scripts/install.sh"
-
-    - name: Install stow-cli (local cache only)
-      id: install-win
-      if: runner.os == 'Windows'
-      shell: pwsh
-      env:
-        GH_TOKEN: ${{ github.token }}
-        RUNNER_OS: ${{ runner.os }}
-        RUNNER_ARCH: ${{ runner.arch }}
-        STOW_VERSION: ${{ inputs.version }}
-        STOW_LOCAL_ONLY: "1"
-      run: '& "${{ github.action_path }}\..\.github\action-scripts\install.ps1"'
 
     - name: Register post-job daemon drain
       uses: water-rs/stow/.github/actions/stow-drain@2e1148a67ee920f8d200b3c83ad527928964bbc4

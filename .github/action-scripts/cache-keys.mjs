@@ -609,12 +609,57 @@ function writeOutput(name, value) {
   }
 }
 
+const TIER_SCHEMA_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../cli/src/tier-catalog-schema.sql",
+);
+
+export function computeCatalogSchemaTag(env = process.env) {
+  const stowBin = (env.STOW_BIN ?? "").trim();
+  if (stowBin !== "") {
+    try {
+      const out = execFileSync(stowBin, ["__catalog-schema"], {
+        encoding: "utf8",
+        env,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (/^[0-9a-f]{8}$/.test(out)) {
+        return `s-${out}`;
+      }
+    } catch {
+      // Pre-__catalog-schema binaries (e.g. 0.22.7) do not know the hidden
+      // subcommand; scope their cache key by their exact CLI version instead
+      // so incompatible releases never restore each other's catalog SQLite DB.
+    }
+    const versionOut = execFileSync(stowBin, ["--version"], {
+      encoding: "utf8",
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const versionToken = versionOut.split(/\s+/).at(-1) ?? "";
+    if (versionToken === "") {
+      throw new Error(
+        `could not determine stow version from '${stowBin} --version'`,
+      );
+    }
+    return `cli-${sanitizeSegment(versionToken)}`;
+  }
+
+  const schemaSql = readFileSync(TIER_SCHEMA_PATH, "utf8").replace(
+    /\r\n/g,
+    "\n",
+  );
+  const hash = createHash("sha256").update(schemaSql).digest("hex").slice(0, 8);
+  return `sql-${hash}`;
+}
+
 function main() {
   const homeDir = resolveHomeDir();
   const stowCacheDir = resolveStowCacheDir(homeDir);
   const cargoHome = resolveCargoHome(homeDir);
   const runnerOs = sanitizeSegment(process.env.RUNNER_OS ?? process.platform);
   const runnerArch = sanitizeSegment(process.env.RUNNER_ARCH ?? process.arch);
+  const catalogSchemaTag = computeCatalogSchemaTag();
   const toolchainHash = computeToolchainHash();
   const sharedKey = (process.env.STOW_SHARED_KEY ?? "").trim();
   const extraKey = (process.env.STOW_EXTRA_KEY ?? "").trim();
@@ -639,9 +684,9 @@ function main() {
   ].join("\n");
   const localCratesIoPath = path.join(stowCacheDir, "local-crates-io");
 
-  const localPrefix = `stow-v1-local-${runnerOs}-${runnerArch}-${toolchainHash}`;
+  const localPrefix = `stow-v2-${catalogSchemaTag}-local-${runnerOs}-${runnerArch}-${toolchainHash}`;
   const localScopedPrefix = `${localPrefix}-${scopeSlug}-`;
-  const localCratesIoPrefix = `stow-v1-local-crates-io-${runnerOs}-${runnerArch}-${toolchainHash}`;
+  const localCratesIoPrefix = `stow-v2-${catalogSchemaTag}-local-crates-io-${runnerOs}-${runnerArch}-${toolchainHash}`;
   const localCratesIoScopedPrefix = `${localCratesIoPrefix}-${scopeSlug}-`;
 
   writeOutput("local-paths", localPaths);

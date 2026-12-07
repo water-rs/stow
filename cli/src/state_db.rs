@@ -457,6 +457,13 @@ fn schema_identity_of(sql: &str) -> i32 {
     i32::from_le_bytes(bytes) | 1
 }
 
+/// The tier catalog schema's identity stamped into `PRAGMA user_version`
+/// for every `<cache_dir>/<tier>/catalog-v1.sqlite3`.
+#[must_use]
+pub fn tier_schema_identity() -> i32 {
+    schema_identity_of(TIER_SCHEMA_SQL)
+}
+
 #[cfg(test)]
 fn schema_identity() -> i32 {
     schema_identity_of(SCHEMA_SQL)
@@ -1113,6 +1120,21 @@ mod schema_tests {
             assert_eq!(stamped, schema_identity());
             pool.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn tier_schema_identity_matches_stamped_tier_catalog() {
+        let cache_dir = tempfile::tempdir().expect("temp dir");
+        let pool = super::connect_tier_pool(cache_dir.path(), super::CacheTier::LocalCratesIo)
+            .await
+            .expect("create tier catalog");
+        let stamped: i32 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .expect("read tier stamp");
+        assert_eq!(stamped, super::tier_schema_identity());
+        assert_ne!(stamped, 0);
+        pool.close().await;
     }
 
     /// A database whose stamp is not this schema's — one an older stow
