@@ -443,10 +443,10 @@ mod linux {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum MountState {
-        NotFuse,
-        ActiveFuse,
-        StaleFuse,
+    enum FuseMountState {
+        Absent,
+        Active,
+        Stale,
     }
 
     /// Probe whether `path` is an active FUSE mount, a disconnected (`ENOTCONN`)
@@ -457,30 +457,29 @@ mod linux {
     /// 300 seconds: right after a daemon crash (`SIGKILL`), `lstat` still
     /// succeeds from the attribute cache while `statfs` issues `FUSE_STATFS`
     /// and immediately surfaces `ENOTCONN` (stow#1856).
-    fn probe_mount(path: &Path) -> MountState {
+    fn probe_mount(path: &Path) -> FuseMountState {
         if let Err(error) = std::fs::symlink_metadata(path) {
             return if error.raw_os_error() == Some(libc::ENOTCONN) {
-                MountState::StaleFuse
+                FuseMountState::Stale
             } else {
-                MountState::NotFuse
+                FuseMountState::Absent
             };
         }
         match statfs_type_result(path) {
-            Ok(FUSE_SUPER_MAGIC) => MountState::ActiveFuse,
-            Ok(_) => MountState::NotFuse,
-            Err(libc::ENOTCONN) => MountState::StaleFuse,
-            Err(_) => MountState::NotFuse,
+            Ok(FUSE_SUPER_MAGIC) => FuseMountState::Active,
+            Err(libc::ENOTCONN) => FuseMountState::Stale,
+            Ok(_) | Err(_) => FuseMountState::Absent,
         }
     }
 
     /// Whether `path` currently resides on an active FUSE filesystem.
     #[must_use]
     pub fn is_fuse_mount(path: &Path) -> bool {
-        probe_mount(path) == MountState::ActiveFuse
+        probe_mount(path) == FuseMountState::Active
     }
 
     fn is_stale_fuse_mount(path: &Path) -> bool {
-        probe_mount(path) == MountState::StaleFuse
+        probe_mount(path) == FuseMountState::Stale
     }
 
     /// Unmount a stale (`ENOTCONN`) FUSE mount at `<cache_dir>/build-dir/`
