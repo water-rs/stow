@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/water-rs/stow/compare/stow-cli/v0.22.6...stow-cli/v0.22.7) - 2026-12-07
+
+### Added
+
+- *(ci)* decouple component versions and scope release certification on demand
+
+### Fixed
+
+- *(cli)* re-resolve external rerun-if-changed symlinks and stat inode keys
+- *(daemon)* fix Linux pattern binding in endpoint_watch
+- *(daemon)* exit cleanly when Unix run directory or socket is removed
+
+### Other
+
+- Compact InvocationEnv vars and handle early daemon rejection on oversized pipelined frames
+- Track rustc env-deps in cache and spill long Windows rustc argv to @rsp
+- Merge pull request #1853 from water-rs/fix/1844-cc-cache-soundness
+- Merge pull request #1852 from water-rs/fix/1846-cargo-selector-args
+- Merge pull request #1851 from water-rs/fix/1845-build-script-rerun-symlinks
+- Merge pull request #1841 from water-rs/fix/1839-daemon-exit-on-unlinked-endpoint
+
 ## [0.22.4](https://github.com/water-rs/stow/compare/v0.22.3...v0.22.4) - 2026-12-02
 
 ### Other
