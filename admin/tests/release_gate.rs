@@ -414,7 +414,8 @@ fn release_gate_scope_script_behavior() {
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/scripts/release-gate-scope.py");
         let mut cmd = std::process::Command::new("python3");
-        cmd.arg(&script)
+        cmd.env_remove("GITHUB_OUTPUT")
+            .arg(&script)
             .args(["--component", component, "--base", base])
             .arg("--changed-files-file")
             .arg(&changed_path);
