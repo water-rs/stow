@@ -15467,16 +15467,24 @@ mod tests {
 
         let env_v1 = crate::daemon::wrapper::InvocationEnv::default()
             .with_var("CARGO_PKG_DESCRIPTION", "desc-v1")
+            .with_var("CARGO_CUSTOM_PROC_MACRO_FLAG", "custom-v1")
             .with_var("CARGO_MANIFEST_DIR", "/worktree-a/pkg")
             .with_var("CARGO_TARGET_DIR", "/worktree-a/target");
         let env_ephemeral_only = crate::daemon::wrapper::InvocationEnv::default()
             .with_var("CARGO_PKG_DESCRIPTION", "desc-v1")
+            .with_var("CARGO_CUSTOM_PROC_MACRO_FLAG", "custom-v1")
             .with_var("CARGO_MANIFEST_DIR", "/worktree-b/pkg")
             .with_var("CARGO_TARGET_DIR", "/worktree-b/target")
             .with_var("CARGO_HOME", "/other/cargo-home")
             .with_var("CARGO_MAKEFLAGS", "-j8");
-        let env_v2 = crate::daemon::wrapper::InvocationEnv::default()
+        let env_pkg_desc_changed = crate::daemon::wrapper::InvocationEnv::default()
             .with_var("CARGO_PKG_DESCRIPTION", "desc-v2")
+            .with_var("CARGO_CUSTOM_PROC_MACRO_FLAG", "custom-v1")
+            .with_var("CARGO_MANIFEST_DIR", "/worktree-a/pkg")
+            .with_var("CARGO_TARGET_DIR", "/worktree-a/target");
+        let env_custom_cargo_changed = crate::daemon::wrapper::InvocationEnv::default()
+            .with_var("CARGO_PKG_DESCRIPTION", "desc-v1")
+            .with_var("CARGO_CUSTOM_PROC_MACRO_FLAG", "custom-v2")
             .with_var("CARGO_MANIFEST_DIR", "/worktree-a/pkg")
             .with_var("CARGO_TARGET_DIR", "/worktree-a/target");
 
@@ -15500,24 +15508,38 @@ mod tests {
         )
         .await
         .expect("fp ephemeral");
-        let fp_v2 = super::compute_local_fingerprint(
+        let fp_pkg_desc = super::compute_local_fingerprint(
             &crate::toolchain::InvocationDriver::Rustc,
             &tc,
             &hashes,
             &pm_consumer,
-            &env_v2,
+            &env_pkg_desc_changed,
             None,
         )
         .await
-        .expect("fp v2");
+        .expect("fp pkg desc");
+        let fp_custom = super::compute_local_fingerprint(
+            &crate::toolchain::InvocationDriver::Rustc,
+            &tc,
+            &hashes,
+            &pm_consumer,
+            &env_custom_cargo_changed,
+            None,
+        )
+        .await
+        .expect("fp custom");
 
         assert_eq!(
             fp_v1, fp_ephemeral,
             "ephemeral CARGO_* path/job vars must not break cross-worktree proc-macro hits"
         );
         assert_ne!(
-            fp_v1, fp_v2,
-            "non-ephemeral CARGO_PKG_* change must invalidate proc-macro consumer fingerprint"
+            fp_v1, fp_pkg_desc,
+            "portable CARGO_PKG_* change must invalidate proc-macro consumer fingerprint"
+        );
+        assert_ne!(
+            fp_v1, fp_custom,
+            "non-ephemeral custom CARGO_* change must invalidate proc-macro consumer fingerprint"
         );
 
         let plain_v1 = super::compute_local_fingerprint(
@@ -15530,19 +15552,47 @@ mod tests {
         )
         .await
         .expect("plain v1");
-        let plain_v2 = super::compute_local_fingerprint(
+        let plain_ephemeral = super::compute_local_fingerprint(
             &crate::toolchain::InvocationDriver::Rustc,
             &tc,
             &hashes,
             &plain_lib,
-            &env_v2,
+            &env_ephemeral_only,
             None,
         )
         .await
-        .expect("plain v2");
+        .expect("plain ephemeral");
+        let plain_pkg_desc = super::compute_local_fingerprint(
+            &crate::toolchain::InvocationDriver::Rustc,
+            &tc,
+            &hashes,
+            &plain_lib,
+            &env_pkg_desc_changed,
+            None,
+        )
+        .await
+        .expect("plain pkg desc");
+        let plain_custom = super::compute_local_fingerprint(
+            &crate::toolchain::InvocationDriver::Rustc,
+            &tc,
+            &hashes,
+            &plain_lib,
+            &env_custom_cargo_changed,
+            None,
+        )
+        .await
+        .expect("plain custom");
         assert_eq!(
-            plain_v1, plain_v2,
-            "non-proc-macro crate must not hash unrelated CARGO_PKG_DESCRIPTION"
+            plain_v1, plain_ephemeral,
+            "ephemeral CARGO_* path/job vars must not perturb plain library fingerprint"
+        );
+        assert_ne!(
+            plain_v1, plain_pkg_desc,
+            "portable CARGO_PKG_DESCRIPTION metadata must invalidate all crates (stow#1881)"
+        );
+        assert_eq!(
+            plain_v1, plain_custom,
+            "non-proc-macro crate must not hash unrelated custom CARGO_* env vars"
         );
     }
 

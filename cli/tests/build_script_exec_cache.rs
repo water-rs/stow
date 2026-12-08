@@ -168,6 +168,11 @@ impl InstrumentedProject {
         let mut full_args = Vec::with_capacity(args.len() + 1);
         full_args.push("build");
         full_args.extend_from_slice(args);
+        let mut full_env: Vec<(&str, &str)> = Vec::with_capacity(env.len() + 1);
+        if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case("RUST_LOG")) {
+            full_env.push(("RUST_LOG", "stow_cli::build_script_cache=debug"));
+        }
+        full_env.extend_from_slice(env);
         stow_build_in_with_env(
             self.dir.path(),
             &full_args,
@@ -176,7 +181,7 @@ impl InstrumentedProject {
             self.cache.path(),
             self.cargo_home.path(),
             target_dir,
-            env,
+            &full_env,
         )
     }
 }
@@ -238,11 +243,11 @@ fn crates_io_build_script_cache_hits_replays_stderr_and_respects_rerun_invalidat
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        let stderr_2 = String::from_utf8_lossy(&second.stderr);
         assert_eq!(
             nonce_2, nonce_1,
-            "portable clean build must hit cache and reuse cached OUT_DIR without re-executing build.rs"
+            "portable clean build must hit cache and reuse cached OUT_DIR without re-executing build.rs\n--- first stderr ---\n{stderr_1}\n--- second stderr ---\n{stderr_2}"
         );
-        let stderr_2 = String::from_utf8_lossy(&second.stderr);
         assert!(
             stderr_2.contains(&format!("stow-bs-stderr-nonce={nonce_1}")),
             "cached build-script hit must replay captured stderr verbatim:\n{stderr_2}"
@@ -324,8 +329,11 @@ fn crates_io_build_script_cache_handles_out_dir_pinning_and_nonzero_exit() {
     let (nonce_2, _, _) = read_probe_nonce(target_a.path());
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert_eq!(
-        nonce_2, nonce_1,
-        "OUT_DIR-pinned entry must hit same OUT_DIR"
+        nonce_2,
+        nonce_1,
+        "OUT_DIR-pinned entry must hit same OUT_DIR\n--- fill stderr ---\n{}\n--- same stderr ---\n{}",
+        String::from_utf8_lossy(&fill.stderr),
+        String::from_utf8_lossy(&same.stderr),
     );
 
     // 3. Clean build on DIFFERENT target_b (different OUT_DIR) MUST MISS safely.

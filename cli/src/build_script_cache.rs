@@ -2392,6 +2392,53 @@ enum ConfinedRunResult {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_ambient_pkg_bin_dir(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/opt/homebrew/bin" | "/usr/local/bin" | "/opt/homebrew/sbin" | "/usr/local/sbin")
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn push_existing_grant(
+    raw_grants: &mut Vec<(PathBuf, heel::Access)>,
+    path: PathBuf,
+    access: heel::Access,
+) {
+    if path.exists() {
+        raw_grants.push((path, access));
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn push_toolchain_exe_grants(raw_grants: &mut Vec<(PathBuf, heel::Access)>, exe: &Path) {
+    use heel::Access;
+
+    push_existing_grant(raw_grants, exe.to_path_buf(), Access::READ | Access::EXEC);
+    if let Some(parent) = exe.parent()
+        && !is_ambient_pkg_bin_dir(parent)
+    {
+        push_existing_grant(
+            raw_grants,
+            parent.to_path_buf(),
+            Access::READ | Access::EXEC,
+        );
+    }
+    if let Ok(canon) = fs::canonicalize(exe) {
+        push_existing_grant(raw_grants, canon.clone(), Access::READ | Access::EXEC);
+        if let Some(parent) = canon.parent()
+            && !is_ambient_pkg_bin_dir(parent)
+        {
+            push_existing_grant(
+                raw_grants,
+                parent.to_path_buf(),
+                Access::READ | Access::EXEC,
+            );
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn collect_confinement_grants(
     prepared: &PreparedBuildScript,
     toolchain: &BuildToolchain,
@@ -2399,50 +2446,82 @@ async fn collect_confinement_grants(
     use heel::{Access, PathRequest};
 
     let mut raw_grants: Vec<(PathBuf, Access)> = Vec::new();
-    let mut push_grant = |path: PathBuf, access: Access| {
-        if path.exists() {
-            raw_grants.push((path, access));
-        }
-    };
-
-    push_grant(prepared.manifest_dir.clone(), Access::READ);
+    push_existing_grant(&mut raw_grants, prepared.manifest_dir.clone(), Access::READ);
     for dep in &prepared.dep_paths {
-        push_grant(dep.clone(), Access::READ);
+        push_existing_grant(&mut raw_grants, dep.clone(), Access::READ);
     }
     if let Some(sdk) = &prepared.apple_sdk_path {
-        push_grant(sdk.clone(), Access::READ);
+        push_existing_grant(&mut raw_grants, sdk.clone(), Access::READ);
     }
-    push_grant(prepared.real_exe.clone(), Access::READ | Access::EXEC);
+    push_existing_grant(
+        &mut raw_grants,
+        prepared.real_exe.clone(),
+        Access::READ | Access::EXEC,
+    );
     if let Some(exe_parent) = prepared.real_exe.parent() {
-        push_grant(exe_parent.to_path_buf(), Access::READ | Access::EXEC);
+        push_existing_grant(
+            &mut raw_grants,
+            exe_parent.to_path_buf(),
+            Access::READ | Access::EXEC,
+        );
     }
     if let Ok(sysroot) = toolchain.sysroot().await {
-        push_grant(sysroot.to_path_buf(), Access::READ | Access::EXEC);
+        push_existing_grant(
+            &mut raw_grants,
+            sysroot.to_path_buf(),
+            Access::READ | Access::EXEC,
+        );
     }
-    if let Some(rustc_dir) = toolchain.rustc().parent() {
-        push_grant(rustc_dir.to_path_buf(), Access::READ | Access::EXEC);
-    }
-    if let Some(launcher_dir) = toolchain.launcher().parent() {
-        push_grant(launcher_dir.to_path_buf(), Access::READ | Access::EXEC);
-    }
+    push_toolchain_exe_grants(&mut raw_grants, toolchain.rustc());
+    push_toolchain_exe_grants(&mut raw_grants, toolchain.launcher());
     if let Some(rustup_home) = toolchain.rustup_home() {
-        push_grant(rustup_home, Access::READ | Access::EXEC);
+        push_existing_grant(&mut raw_grants, rustup_home, Access::READ | Access::EXEC);
     }
     if let Some(resolved_rustc) = &prepared.resolved_rustc {
-        push_grant(resolved_rustc.clone(), Access::READ | Access::EXEC);
-        if let Some(parent) = resolved_rustc.parent() {
-            push_grant(parent.to_path_buf(), Access::READ | Access::EXEC);
-        }
+        push_toolchain_exe_grants(&mut raw_grants, resolved_rustc);
     }
     for compiler_path in &prepared.compiler_grant_paths {
         let canon = fs::canonicalize(compiler_path).unwrap_or_else(|_| compiler_path.clone());
         if canon.starts_with("/opt/homebrew") || canon.starts_with("/usr/local") {
-            push_grant(canon, Access::READ | Access::EXEC);
+            push_existing_grant(&mut raw_grants, canon, Access::READ | Access::EXEC);
         } else if let Some(parent) = canon.parent() {
-            push_grant(parent.to_path_buf(), Access::READ | Access::EXEC);
+            push_existing_grant(
+                &mut raw_grants,
+                parent.to_path_buf(),
+                Access::READ | Access::EXEC,
+            );
         }
     }
-    push_grant(prepared.out_dir.clone(), Access::WRITE | Access::EXEC);
+    #[cfg(target_os = "linux")]
+    {
+        // Standard immutable OS runtime data outside `heel`'s `/usr/{bin,lib,libexec}`
+        // rules: Ubuntu 26.04's `uutils` coreutils reads Fluent `.ftl` catalogs under
+        // `/usr/share/coreutils` or `/usr/share/locales`, and POSIX tools consult
+        // locale/timezone/terminfo tables. `/usr/share/pkgconfig` and `/usr/share/cmake`
+        // remain strictly denied.
+        for runtime_dir in [
+            "/usr/share/coreutils",
+            "/usr/share/locales",
+            "/usr/share/locale",
+            "/usr/share/zoneinfo",
+            "/usr/share/terminfo",
+        ] {
+            push_existing_grant(&mut raw_grants, PathBuf::from(runtime_dir), Access::READ);
+        }
+        // When `/usr/bin/ld` symlinks into `/usr/local/bin/mold` (e.g. Linux mold
+        // installations), grant only that canonical linker binary so C link probes
+        // inside confinement succeed while `/usr/local/{include,lib}` stay denied.
+        if let Ok(canon_ld) = fs::canonicalize("/usr/bin/ld")
+            && canon_ld.starts_with("/usr/local")
+        {
+            push_existing_grant(&mut raw_grants, canon_ld, Access::READ | Access::EXEC);
+        }
+    }
+    push_existing_grant(
+        &mut raw_grants,
+        prepared.out_dir.clone(),
+        Access::WRITE | Access::EXEC,
+    );
 
     smol::unblock(move || {
         let requests = raw_grants.into_iter().map(|(path, access)| {
@@ -2475,7 +2554,7 @@ fn build_confinement_denylist(
             .iter()
             .any(|(resolved, _)| resolved.as_path().starts_with(&canon_prefix));
         if grant_under_prefix {
-            for sub in ["include", "lib"] {
+            for sub in ["include", "lib", "share/pkgconfig", "share/cmake"] {
                 let sub_path = canon_prefix.join(sub);
                 if sub_path.exists()
                     && !resolved_grants
@@ -4283,6 +4362,55 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn diagnose_confined_passthrough(
+        config: &StowConfig,
+        bs_cache: &BuildScriptDaemonCache,
+        cc_cache: &CcDaemonCache,
+        toolchain: &BuildToolchain,
+        sources: &RegistrySources,
+        roots: &OutputRoots,
+        pure_exe: &Path,
+        manifest_dir: &Path,
+        out_pure_1: &Path,
+    ) -> String {
+        let mut diag_env = base_env(manifest_dir, out_pure_1);
+        diag_env.push((OsString::from("PATH"), OsString::from("/usr/bin:/bin")));
+        match lookup_build_script_blocking(
+            config,
+            bs_cache,
+            cc_cache,
+            toolchain,
+            sources,
+            roots,
+            pure_exe,
+            &[],
+            diag_env,
+            manifest_dir,
+        ) {
+            LookupOutcome::Miss(prepared) => {
+                match super::run_confined_build_script(&prepared, toolchain, roots).await {
+                    super::ConfinedRunResult::Executed {
+                        status,
+                        stdout,
+                        stderr,
+                        truncated,
+                        denials,
+                    } => format!(
+                        "Executed(status={status}, truncated={truncated}, denials={denials:?}, stdout={:?}, stderr={:?})",
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr),
+                    ),
+                    super::ConfinedRunResult::Unavailable { reason } => {
+                        format!("Unavailable({reason})")
+                    }
+                }
+            }
+            other => format!("lookup={other:?}"),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn heel_confinement_caches_pure_script_and_passthroughs_untracked_external_read() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4358,7 +4486,21 @@ mod tests {
                 );
             }
             BuildScriptPlanDecision::Passthrough => {
-                panic!("pure build-script confinement unexpectedly fell back to Passthrough");
+                let diag = diagnose_confined_passthrough(
+                    &config,
+                    &bs_cache,
+                    &cc_cache,
+                    &toolchain,
+                    &sources,
+                    &roots,
+                    &pure_exe,
+                    &manifest_dir,
+                    &out_pure_1,
+                )
+                .await;
+                panic!(
+                    "pure build-script confinement unexpectedly fell back to Passthrough: {diag}"
+                );
             }
         }
 
