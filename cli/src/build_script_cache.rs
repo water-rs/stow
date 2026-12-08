@@ -583,19 +583,22 @@ pub async fn handle_build_script_plan(
     let cc_for_lookup = cc_cache.clone();
     let toolchain_for_lookup = Arc::clone(&toolchain);
     let output_roots_for_lookup = output_roots.clone();
+    let lookup_span = tracing::Span::current();
     let lookup = smol::unblock(move || {
-        lookup_build_script_blocking(
-            &config_for_lookup,
-            &bs_for_lookup,
-            &cc_for_lookup,
-            &toolchain_for_lookup,
-            &registry_sources,
-            &output_roots_for_lookup,
-            &real_executable,
-            &args,
-            invocation_env,
-            &cwd,
-        )
+        lookup_span.in_scope(|| {
+            lookup_build_script_blocking(
+                &config_for_lookup,
+                &bs_for_lookup,
+                &cc_for_lookup,
+                &toolchain_for_lookup,
+                &registry_sources,
+                &output_roots_for_lookup,
+                &real_executable,
+                &args,
+                invocation_env,
+                &cwd,
+            )
+        })
     })
     .await;
 
@@ -618,14 +621,17 @@ pub async fn handle_build_script_plan(
             let stdout_for_record = stdout.clone();
             let stderr_for_record = stderr.clone();
             let prepared_for_record = prepared.clone();
+            let record_span = tracing::Span::current();
             smol::unblock(move || {
-                record_build_script_blocking(
-                    &config,
-                    &bs_cache,
-                    &prepared_for_record,
-                    &stdout_for_record,
-                    &stderr_for_record,
-                );
+                record_span.in_scope(|| {
+                    record_build_script_blocking(
+                        &config,
+                        &bs_cache,
+                        &prepared_for_record,
+                        &stdout_for_record,
+                        &stderr_for_record,
+                    );
+                });
             })
             .await;
             BuildScriptPlanDecision::Hit { stdout, stderr }
@@ -665,6 +671,62 @@ pub async fn handle_build_script_plan(
     }
 }
 
+fn try_serve_cached_build_script(
+    key_dir: &Path,
+    locks_dir: &Path,
+    cache_key: &str,
+    bs_cache: &BuildScriptDaemonCache,
+    real_binary_sha256: &str,
+    eligible: &EligibleBuildScript,
+    invocation_env: &[(OsString, OsString)],
+) -> Option<LookupOutcome> {
+    if !key_dir.exists() {
+        return None;
+    }
+    let out_dir_str = eligible.out_dir.to_string_lossy().into_owned();
+    let pinned_slot = pinned_slot_name(&out_dir_str);
+    let candidate_slots = [
+        (PORTABLE_SLOT_NAME, key_dir.join(PORTABLE_SLOT_NAME)),
+        (pinned_slot.as_str(), key_dir.join(&pinned_slot)),
+    ];
+
+    for (slot_name, slot_dir) in candidate_slots {
+        match try_materialize_hit(
+            locks_dir,
+            cache_key,
+            slot_name,
+            &slot_dir,
+            bs_cache,
+            real_binary_sha256,
+            &eligible.manifest_dir,
+            &eligible.out_dir,
+            &out_dir_str,
+            invocation_env,
+        ) {
+            Ok(Some((stdout, stderr))) => {
+                tracing::debug!(
+                    pkg_name = %eligible.pkg_name,
+                    pkg_version = %eligible.pkg_version,
+                    cache_key,
+                    "served cached crates.io build-script execution"
+                );
+                return Some(LookupOutcome::Hit { stdout, stderr });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    pkg_name = %eligible.pkg_name,
+                    pkg_version = %eligible.pkg_version,
+                    cache_key,
+                    error = %error,
+                    "cached build-script entry unusable; re-running build script"
+                );
+            }
+        }
+    }
+    None
+}
+
 /// Blocking lookup phase: verify eligibility, probe toolchains strictly under
 /// `invocation_env`, hash `DEP_*` contents, compute the v3 cache key, and
 /// materialize a valid hit (cleaning `OUT_DIR` and stamping fresh `mtime`
@@ -694,20 +756,44 @@ fn lookup_build_script_blocking(
         return LookupOutcome::Passthrough;
     };
 
-    let Ok(real_binary_sha256) = bs_cache.hash_immutable_binary(&eligible.real_exe) else {
-        return LookupOutcome::Passthrough;
+    let real_binary_sha256 = match bs_cache.hash_immutable_binary(&eligible.real_exe) {
+        Ok(sha) => sha,
+        Err(error) => {
+            tracing::debug!(
+                pkg_name = %eligible.pkg_name,
+                pkg_version = %eligible.pkg_version,
+                real_exe = %eligible.real_exe.display(),
+                error = %error,
+                "failed to hash build-script binary; bypassing build-script cache"
+            );
+            return LookupOutcome::Passthrough;
+        }
     };
 
     let Some((rustc_verbose, resolved_rustc)) =
         probe_rustc_verbose_under_env(bs_cache, toolchain, &invocation_env, cwd)
     else {
+        tracing::debug!(
+            pkg_name = %eligible.pkg_name,
+            pkg_version = %eligible.pkg_version,
+            "failed to probe rustc under build-script env; bypassing build-script cache"
+        );
         return LookupOutcome::Passthrough;
     };
 
     let native_probes = probe_native_toolchains_under_env(bs_cache, cc_cache, &invocation_env, cwd);
 
-    let Ok(hashed_deps) = collect_and_hash_dep_paths(bs_cache, &invocation_env, cwd) else {
-        return LookupOutcome::Passthrough;
+    let hashed_deps = match collect_and_hash_dep_paths(bs_cache, &invocation_env, cwd) {
+        Ok(deps) => deps,
+        Err(error) => {
+            tracing::debug!(
+                pkg_name = %eligible.pkg_name,
+                pkg_version = %eligible.pkg_version,
+                error = %error,
+                "failed to hash DEP_* paths; bypassing build-script cache"
+            );
+            return LookupOutcome::Passthrough;
+        }
     };
 
     let cache_key = compute_cache_key(
@@ -727,48 +813,17 @@ fn lookup_build_script_blocking(
     let root = build_scripts_cache_dir(config);
     let key_dir = root.join(&cache_key);
     let locks_dir = root.join(LOCKS_SUBDIR_NAME);
-    let out_dir_str = eligible.out_dir.to_string_lossy().into_owned();
-    let pinned_slot = pinned_slot_name(&out_dir_str);
-    let candidate_slots = [
-        (PORTABLE_SLOT_NAME, key_dir.join(PORTABLE_SLOT_NAME)),
-        (pinned_slot.as_str(), key_dir.join(&pinned_slot)),
-    ];
 
-    if key_dir.exists() {
-        for (slot_name, slot_dir) in candidate_slots {
-            match try_materialize_hit(
-                &locks_dir,
-                &cache_key,
-                slot_name,
-                &slot_dir,
-                bs_cache,
-                &real_binary_sha256,
-                &eligible.manifest_dir,
-                &eligible.out_dir,
-                &out_dir_str,
-                &invocation_env,
-            ) {
-                Ok(Some((stdout, stderr))) => {
-                    tracing::debug!(
-                        pkg_name = %eligible.pkg_name,
-                        pkg_version = %eligible.pkg_version,
-                        cache_key,
-                        "served cached crates.io build-script execution"
-                    );
-                    return LookupOutcome::Hit { stdout, stderr };
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(
-                        pkg_name = %eligible.pkg_name,
-                        pkg_version = %eligible.pkg_version,
-                        cache_key,
-                        error = %error,
-                        "cached build-script entry unusable; re-running build script"
-                    );
-                }
-            }
-        }
+    if let Some(outcome) = try_serve_cached_build_script(
+        &key_dir,
+        &locks_dir,
+        &cache_key,
+        bs_cache,
+        &real_binary_sha256,
+        &eligible,
+        &invocation_env,
+    ) {
+        return outcome;
     }
 
     LookupOutcome::Miss(Box::new(PreparedBuildScript {

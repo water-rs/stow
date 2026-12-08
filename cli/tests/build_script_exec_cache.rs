@@ -170,7 +170,10 @@ impl InstrumentedProject {
         full_args.extend_from_slice(args);
         let mut full_env: Vec<(&str, &str)> = Vec::with_capacity(env.len() + 1);
         if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case("RUST_LOG")) {
-            full_env.push(("RUST_LOG", "stow_cli::build_script_cache=debug"));
+            full_env.push((
+                "RUST_LOG",
+                "stow_cli::build_script_cache=debug,stow_cli::daemon::client=debug",
+            ));
         }
         full_env.extend_from_slice(env);
         stow_build_in_with_env(
@@ -380,10 +383,17 @@ fn untracked_external_file_read_falls_back_to_uncached_passthrough() {
     // 1. First build reads untracked external file -> heel denies inside confinement,
     // daemon cleans OUT_DIR and returns Passthrough -> wrapper succeeds cleanly without caching!
     let first = project.build_clean(target_a.path(), &[], env);
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
     assert!(
         first.status.success(),
-        "untracked external read must succeed via uncached passthrough:\n{}",
-        String::from_utf8_lossy(&first.stderr)
+        "untracked external read must succeed via uncached passthrough:\n{first_stderr}"
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert!(
+        first_stderr.contains(
+            "confined crates.io build-script execution fell back to uncached passthrough"
+        ),
+        "expected confinement fallback diagnostic on stderr:\n{first_stderr}"
     );
     let (nonce_1, text_1, _) = read_probe_nonce(target_a.path());
     assert!(
