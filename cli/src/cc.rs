@@ -15,7 +15,7 @@ use stow_types::error::Context;
 use crate::artifact_cache::{LRU_STAMP_INTERVAL_MS, recorded_millis};
 use crate::config::StowConfig;
 use crate::daemon::session::os_bytes;
-use crate::daemon::wrapper::CcDirectPreprocessData;
+use crate::daemon::wrapper::{CcDiagnostics, CcDirectPreprocessData};
 use crate::state_db::{CacheTier, db_int, now_millis};
 
 /// Which language the compiler shim was invoked for — the two roles resolve
@@ -153,16 +153,209 @@ const COMPILE_FLAGS_WITH_VALUE: &[&str] = &[
     "-x",
     "-std",
     "-target",
+    "--target",
     "-arch",
+    "-isysroot",
+    "--sysroot",
+    "-B",
+    "-mllvm",
+    "-working-directory",
+    "-ivfsoverlay",
+    "-specs",
+    "-aux-info",
+    "-dumpbase",
+    "-dumpdir",
+    "-imultilib",
+    "-isystem-after",
+    "-iwithsysroot",
+    "-iframeworkwithsysroot",
+    "--param",
     "-Xpreprocessor",
     "-Xclang",
     "-Xlinker",
     "-Xassembler",
 ];
 
+/// Maximum size per stream (`stdout` or `stderr`) captured and stored alongside
+/// a cached C/C++ object. Compiles that exceed this cap still forward live
+/// output to the caller and skip cache storage rather than replaying truncated
+/// diagnostics.
+pub const MAX_CACHED_CC_DIAGNOSTIC_BYTES: usize = 4 * 1024 * 1024;
+
+/// Schema version for local `local/cc/<cache_key>.diag.json` sidecar files.
+const CC_DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
+
 /// Canonical placeholder substituted for ephemeral Cargo `OUT_DIR` prefixes in
 /// C/C++ cache keys (stow#1739).
 const STOW_OUT_DIR_PLACEHOLDER: &str = "<STOW_OUT_DIR>";
+
+/// Driver language role inferred from the invoked compiler basename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriverRole {
+    C,
+    Cxx,
+    Msvc,
+    Other,
+}
+
+impl DriverRole {
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::C => "c",
+            Self::Cxx => "cxx",
+            Self::Msvc => "msvc",
+            Self::Other => "other",
+        }
+    }
+}
+
+fn compiler_file_name(compiler: &OsStr) -> Option<String> {
+    let raw = compiler.to_str()?;
+    let name = raw.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())?;
+    Some(name.to_owned())
+}
+
+fn driver_identity(compiler: &OsStr) -> (DriverRole, String) {
+    let Some(name) = compiler_file_name(compiler) else {
+        return (DriverRole::Other, String::new());
+    };
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let role = if stem == "cl"
+        || stem == "clang-cl"
+        || stem.starts_with("clang-cl-")
+        || stem.ends_with("-clang-cl")
+    {
+        DriverRole::Msvc
+    } else if stem.contains("++")
+        || stem == "cxx"
+        || stem.ends_with("-cxx")
+        || stem == "icpx"
+        || stem == "dpcpp"
+    {
+        DriverRole::Cxx
+    } else if stem == "cc"
+        || stem == "gcc"
+        || stem == "clang"
+        || stem == "c89"
+        || stem == "c99"
+        || stem == "c11"
+        || stem == "c17"
+        || stem == "icx"
+        || stem == "tcc"
+        || stem.starts_with("gcc-")
+        || stem.starts_with("clang-")
+        || stem.ends_with("-cc")
+        || stem.ends_with("-gcc")
+        || stem.ends_with("-clang")
+        || stem.contains("-gcc-")
+        || stem.contains("-clang-")
+    {
+        DriverRole::C
+    } else {
+        DriverRole::Other
+    };
+    #[cfg(windows)]
+    let normalized_name = stem.to_owned();
+    #[cfg(not(windows))]
+    let normalized_name = name;
+    (role, normalized_name)
+}
+
+/// Whether `compiler` is an MSVC-style driver (`cl.exe` or `clang-cl`) whose
+/// flag grammar collides with GCC/Clang options (`/Fo`, `-MD`, `-MT`, `-MTd`,
+/// `-MP`, etc.) and must pass through rather than being parsed as GCC/Clang.
+#[must_use]
+pub fn is_msvc_style_driver(compiler: &OsStr) -> bool {
+    driver_identity(compiler).0 == DriverRole::Msvc
+}
+
+/// Source input language resolved from `-x <lang>` or the source file's
+/// extension. Distinguishes inputs that must run through `cc -E` from
+/// non-preprocessed inputs (`.i`, `.ii`, `.mi`, `.mii`, `.s`, `-x assembler`,
+/// `-x *-cpp-output`) that must hash raw source bytes directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputLanguage {
+    C,
+    Cxx,
+    ObjectiveC,
+    ObjectiveCxx,
+    AssemblerWithCpp,
+    Assembler,
+    CppOutput,
+    CxxCppOutput,
+    ObjcCppOutput,
+    ObjcCxxCppOutput,
+    Other(String),
+}
+
+impl InputLanguage {
+    /// Whether the compiler runs the C preprocessor (`cc -E`) on this input.
+    #[must_use]
+    pub const fn needs_preprocess(&self) -> bool {
+        !matches!(
+            self,
+            Self::Assembler
+                | Self::CppOutput
+                | Self::CxxCppOutput
+                | Self::ObjcCppOutput
+                | Self::ObjcCxxCppOutput
+        )
+    }
+
+    /// Explicit language tag hashed into cache keys so identical bytes in
+    /// different languages never collide.
+    #[must_use]
+    pub const fn tag(&self) -> &str {
+        match self {
+            Self::C => "c",
+            Self::Cxx => "c++",
+            Self::ObjectiveC => "objective-c",
+            Self::ObjectiveCxx => "objective-c++",
+            Self::AssemblerWithCpp => "assembler-with-cpp",
+            Self::Assembler => "assembler",
+            Self::CppOutput => "cpp-output",
+            Self::CxxCppOutput => "c++-cpp-output",
+            Self::ObjcCppOutput => "objective-c-cpp-output",
+            Self::ObjcCxxCppOutput => "objective-c++-cpp-output",
+            Self::Other(tag) => tag.as_str(),
+        }
+    }
+
+    fn from_x_flag(lang: &str) -> Option<Self> {
+        match lang {
+            "c" => Some(Self::C),
+            "c++" => Some(Self::Cxx),
+            "objective-c" => Some(Self::ObjectiveC),
+            "objective-c++" => Some(Self::ObjectiveCxx),
+            "assembler-with-cpp" => Some(Self::AssemblerWithCpp),
+            "assembler" => Some(Self::Assembler),
+            "cpp-output" => Some(Self::CppOutput),
+            "c++-cpp-output" => Some(Self::CxxCppOutput),
+            "objective-c-cpp-output" => Some(Self::ObjcCppOutput),
+            "objective-c++-cpp-output" => Some(Self::ObjcCxxCppOutput),
+            _ => None,
+        }
+    }
+
+    fn from_source_path(path: &Path) -> Option<Self> {
+        match path.extension().and_then(OsStr::to_str)? {
+            "c" => Some(Self::C),
+            "cc" | "cp" | "cxx" | "cpp" | "CPP" | "c++" | "C" => Some(Self::Cxx),
+            "m" => Some(Self::ObjectiveC),
+            "mm" | "M" => Some(Self::ObjectiveCxx),
+            "S" | "sx" => Some(Self::AssemblerWithCpp),
+            "s" => Some(Self::Assembler),
+            "i" => Some(Self::CppOutput),
+            "ii" => Some(Self::CxxCppOutput),
+            "mi" => Some(Self::ObjcCppOutput),
+            "mii" => Some(Self::ObjcCxxCppOutput),
+            "h" | "hh" | "hpp" | "hxx" | "h++" | "H" | "pch" | "gch" | "pcm" | "o" | "obj"
+            | "a" | "so" | "dylib" | "ll" | "bc" => None,
+            other => Some(Self::Other(format!("ext:{other}"))),
+        }
+    }
+}
 
 /// Which header set the requested depfile must record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,26 +504,35 @@ pub struct DirectPreprocessArg {
 pub struct ParsedCcInvocation {
     pub source_path: PathBuf,
     pub output_path: PathBuf,
+    pub input_language: InputLanguage,
     pub depfile: Option<DepfileRequest>,
     pub preprocess_args: Vec<OsString>,
     pub compile_hash_args: Vec<OsString>,
     pub direct_preprocess_args: Vec<DirectPreprocessArg>,
     /// Whether direct-mode manifest caching is sound for this invocation
-    /// (false for `-imacros`, stdin `-`, or `-Wp,-M...` / `-Xpreprocessor -M...`).
+    /// (false for non-preprocessed inputs, `-imacros`, `-working-directory`,
+    /// `-ivfsoverlay`, `-specs`, `-isystem-after`, `-iwithsysroot`, or
+    /// `-Wp,-M...` / `-Xpreprocessor -M...`).
     pub direct_eligible: bool,
     /// Whether the object records the compile-time working directory
     /// (`DW_AT_comp_dir`), so the directory is part of its identity.
     pub records_working_dir: bool,
+    /// Whether the invocation uses host-specific CPU tuning (`-march=native`,
+    /// `-mcpu=native`, `-mtune=native`), keeping it locally cacheable while
+    /// blocking cross-machine remote bucket upload.
+    pub uses_native_cpu: bool,
 }
 
-/// Ambient environment variables that can affect `compiler --version` output
-/// or compiler driver selection (e.g. macOS `xcrun` shims, Clang driver
-/// overrides, MSVC `CL`/`_CL_`, GCC driver prefix).
+/// Ambient environment variables that can affect compiler fingerprinting or
+/// driver selection (e.g. macOS `xcrun` shims, Clang driver/config overrides,
+/// MSVC `CL`/`_CL_`, GCC driver prefix).
 const FINGERPRINT_ENV_VARS: &[&str] = &[
     "APPLE_SDK_PLATFORM",
     "APPLE_SDK_VERSION_OVERRIDE",
     "CCC_OVERRIDE_OPTIONS",
     "CL",
+    "CLANG_CONFIG_FILE_SYSTEM_DIR",
+    "CLANG_CONFIG_FILE_USER_DIR",
     "COMPILER_PATH",
     "DEVELOPER_DIR",
     "GCC_EXEC_PREFIX",
@@ -341,12 +543,15 @@ const FINGERPRINT_ENV_VARS: &[&str] = &[
 
 /// Ambient environment variables that can alter object code generation beyond
 /// `cc -E` output and `cc --version` stdout (deployment targets, SDK/driver
-/// selection, driver option overrides, reproducible-build epoch).
+/// selection, Clang config directories, driver option overrides,
+/// reproducible-build epoch).
 const CODEGEN_ENV_VARS: &[&str] = &[
     "APPLE_SDK_PLATFORM",
     "APPLE_SDK_VERSION_OVERRIDE",
     "CCC_OVERRIDE_OPTIONS",
     "CL",
+    "CLANG_CONFIG_FILE_SYSTEM_DIR",
+    "CLANG_CONFIG_FILE_USER_DIR",
     "COMPILER_PATH",
     "DEVELOPER_DIR",
     "DRIVERKIT_DEPLOYMENT_TARGET",
@@ -362,6 +567,26 @@ const CODEGEN_ENV_VARS: &[&str] = &[
     "_CL_",
 ];
 
+/// Environment variables that inject unseen compiler/preprocessor flags or
+/// config files and therefore disable direct-mode manifest caching.
+const DIRECT_DISABLE_ENV_VARS: &[&str] = &[
+    "CCC_OVERRIDE_OPTIONS",
+    "CL",
+    "_CL_",
+    "CLANG_CONFIG_FILE_USER_DIR",
+    "CLANG_CONFIG_FILE_SYSTEM_DIR",
+];
+
+/// Environment variables that produce side-effect files or diagnostic output
+/// stow does not replicate, forcing passthrough to the real compiler.
+const PASSTHROUGH_ENV_VARS: &[&str] = &[
+    "DEPENDENCIES_OUTPUT",
+    "SUNPRO_DEPENDENCIES",
+    "CC_PRINT_HEADERS",
+    "CC_PRINT_HEADERS_FORMAT",
+    "CC_PRINT_HEADERS_FILTERING",
+];
+
 /// Pure preprocessor include-search environment variables. These enter the
 /// direct-mode key and header-search chain but stay out of `cache_key` so
 /// ephemeral per-worktree include directories do not bust preprocessed hits
@@ -374,6 +599,31 @@ const PREPROCESS_INCLUDE_ENV_VARS: &[&str] = &[
     "OBJCPLUS_INCLUDE_PATH",
     "INCLUDE",
 ];
+
+fn has_any_env_var(
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+    names: &[&str],
+) -> bool {
+    compiler_env
+        .iter()
+        .chain(ambient_env.iter())
+        .any(|(key, _)| names.iter().any(|&name| env_name_matches(key, name)))
+}
+
+fn has_passthrough_env(
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+) -> bool {
+    has_any_env_var(compiler_env, ambient_env, PASSTHROUGH_ENV_VARS)
+}
+
+fn has_direct_disable_env(
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+) -> bool {
+    has_any_env_var(compiler_env, ambient_env, DIRECT_DISABLE_ENV_VARS)
+}
 
 fn env_name_matches(key: &OsStr, expected: &str) -> bool {
     #[cfg(windows)]
@@ -446,12 +696,14 @@ pub fn collect_compiler_ambient_env() -> Vec<(OsString, OsString)> {
     for &name in CODEGEN_ENV_VARS
         .iter()
         .chain(PREPROCESS_INCLUDE_ENV_VARS.iter())
+        .chain(PASSTHROUGH_ENV_VARS.iter())
     {
         if let Some(value) = std::env::var_os(name) {
             pairs.push((OsString::from(name), value));
         }
     }
     pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    pairs.dedup_by(|left, right| left.0 == right.0);
     pairs
 }
 
@@ -463,7 +715,7 @@ pub fn collect_compiler_ambient_env() -> Vec<(OsString, OsString)> {
 const FILE_MEMO_MIN_AGE: Duration = Duration::from_secs(2);
 const MAX_CACHED_FINGERPRINTS: usize = 256;
 const MAX_CACHED_FILE_HASHES: usize = 16_384;
-const DIRECT_MANIFEST_SCHEMA_VERSION: u32 = 2;
+const DIRECT_MANIFEST_SCHEMA_VERSION: u32 = 3;
 const MAX_DIRECT_MANIFEST_ENTRIES: usize = 16;
 const MAX_DIRECT_DEPFILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIRECT_MANIFEST_FILES: usize = 8_192;
@@ -474,10 +726,15 @@ const DIRECT_MANIFEST_PRUNE_INTERVAL: u64 = 256;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompilerFingerprintKey {
     /// Resolved executable path before canonicalization, preserving multi-call
-    /// symlink names such as `clang` vs `clang++`.
+    /// symlink names such as `clang` vs `clang++` and `/usr/bin/cc` vs
+    /// `/usr/bin/c++`.
     invoked_path: PathBuf,
-    /// Canonicalized real path of the compiler binary on disk.
+    /// Canonicalized real path of the compiler binary on disk (for macOS
+    /// `/usr/bin/*` xcrun shims, resolved through `xcrun --find` and then
+    /// canonicalized so Xcode/CLT upgrades invalidate the key).
     real_path: PathBuf,
+    /// Canonicalized Apple SDK path for macOS xcrun shims, if resolved.
+    apple_sdk_path: Option<PathBuf>,
     /// Modification time of `real_path` in nanoseconds since UNIX epoch.
     mtime_ns: i128,
     /// Byte length of `real_path`.
@@ -493,6 +750,12 @@ impl CompilerFingerprintKey {
     pub fn invoked_path(&self) -> &Path {
         &self.invoked_path
     }
+
+    /// Canonicalized real compiler binary path on disk.
+    #[must_use]
+    pub fn real_path(&self) -> &Path {
+        &self.real_path
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,6 +766,8 @@ struct FileStatStamp {
     ino: u64,
     #[cfg(unix)]
     ctime_ns: i128,
+    #[cfg(windows)]
+    creation_time_ns: i128,
     mtime_ns: i128,
     size: u64,
 }
@@ -522,7 +787,16 @@ impl FileStatStamp {
                 size: meta.len(),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let creation_time_ns = system_time_nanos(meta.created().ok()?);
+            Some(Self {
+                creation_time_ns,
+                mtime_ns,
+                size: meta.len(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Some(Self {
                 mtime_ns,
@@ -546,8 +820,25 @@ struct HashedFile {
     has_time_macro: bool,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct XcrunCacheKey {
+    invoked_path: PathBuf,
+    sorted_env_hash: [u8; 32],
+    xcode_select_link: Option<PathBuf>,
+    has_clt: bool,
+    has_xcode: bool,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone)]
+struct XcrunResolution {
+    real_path: PathBuf,
+    apple_sdk_path: Option<PathBuf>,
+}
+
 /// Daemon-resident in-memory caches for C/C++ direct mode:
-/// - `cc --version` fingerprints keyed by `(invoked, real_path, mtime_ns, len, env_hash)`
+/// - compiler fingerprints keyed by `(invoked, real_path, sdk, mtime_ns, len, env_hash)`
 /// - settled-file `(size, sha256, has_time_macro)` memos for headers and sources
 ///
 /// Shared across every session on one cache directory through `CacheDirHandles`.
@@ -560,11 +851,13 @@ pub struct CcDaemonCache {
 struct CcDaemonCacheInner {
     fingerprints: RwLock<HashMap<CompilerFingerprintKey, Vec<u8>>>,
     file_hashes: RwLock<HashMap<PathBuf, FileHashMemo>>,
+    #[cfg(target_os = "macos")]
+    xcrun_resolutions: RwLock<HashMap<XcrunCacheKey, XcrunResolution>>,
     manifest_writes: AtomicU64,
 }
 
 impl CcDaemonCache {
-    /// Look up a previously cached `cc --version` fingerprint.
+    /// Look up a previously cached compiler fingerprint.
     #[must_use]
     pub fn get_fingerprint(&self, key: &CompilerFingerprintKey) -> Option<Vec<u8>> {
         self.inner
@@ -575,7 +868,7 @@ impl CcDaemonCache {
             .cloned()
     }
 
-    /// Record a `cc --version` fingerprint in the daemon cache.
+    /// Record a compiler fingerprint in the daemon cache.
     pub fn insert_fingerprint(&self, key: CompilerFingerprintKey, fingerprint: Vec<u8>) {
         let mut map = self
             .inner
@@ -586,6 +879,29 @@ impl CcDaemonCache {
             map.clear();
         }
         map.insert(key, fingerprint);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn get_xcrun_resolution(&self, key: &XcrunCacheKey) -> Option<XcrunResolution> {
+        self.inner
+            .xcrun_resolutions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn insert_xcrun_resolution(&self, key: XcrunCacheKey, resolution: XcrunResolution) {
+        let mut map = self
+            .inner
+            .xcrun_resolutions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_CACHED_FINGERPRINTS && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, resolution);
     }
 
     fn get_file_hash(&self, path: &Path) -> Option<FileHashMemo> {
@@ -621,43 +937,71 @@ fn system_time_nanos(time: SystemTime) -> i128 {
     }
 }
 
-fn is_settled_mtime(meta: &std::fs::Metadata) -> bool {
-    meta.modified()
-        .ok()
-        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-        .is_some_and(|age| age >= FILE_MEMO_MIN_AGE)
+fn now_unix_nanos() -> i64 {
+    i64::try_from(system_time_nanos(SystemTime::now())).unwrap_or(i64::MAX)
 }
 
-/// Resolve `compiler` against `compiler_env`'s `PATH` (if overridden) or
-/// `path_env` in `cwd`, stat its canonical binary, and build its
-/// [`CompilerFingerprintKey`]. Returns `None` if the binary cannot be found or
-/// is not a regular file.
-#[must_use]
-pub fn resolve_compiler_fingerprint_key(
-    compiler: &OsStr,
+/// Whether `meta` shows a modification or metadata change at or after
+/// `threshold_ns` (Unix `mtime` or `ctime`; Windows `modified` or `created`),
+/// or if timestamps cannot be read.
+fn file_modified_at_or_after(meta: &std::fs::Metadata, threshold_ns: i64) -> bool {
+    let threshold = i128::from(threshold_ns);
+    let Ok(modified) = meta.modified() else {
+        return true;
+    };
+    if system_time_nanos(modified) >= threshold {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        ctime_ns >= threshold
+    }
+    #[cfg(windows)]
+    {
+        let Ok(created) = meta.created() else {
+            return true;
+        };
+        system_time_nanos(created) >= threshold
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Whether a file's timestamps are settled old enough for the daemon to trust
+/// its in-memory `(stat) -> (sha256, has_time_macro)` memo. Checks BOTH `mtime`
+/// and `ctime` on Unix; conservatively returns `false` on Windows because
+/// `std::fs::Metadata` carries no volume-unique file identity.
+fn is_settled_mtime(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let now_ns = system_time_nanos(SystemTime::now());
+        let min_age_ns = i128::try_from(FILE_MEMO_MIN_AGE.as_nanos()).unwrap_or(i128::MAX);
+        let Ok(mtime) = meta.modified() else {
+            return false;
+        };
+        let mtime_ns = system_time_nanos(mtime);
+        let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        now_ns.saturating_sub(mtime_ns) >= min_age_ns
+            && now_ns.saturating_sub(ctime_ns) >= min_age_ns
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn fingerprint_env_hash(
     compiler_env: &[(OsString, OsString)],
     ambient_env: &[(OsString, OsString)],
-    path_env: Option<&OsStr>,
-    cwd: &Path,
-) -> Option<CompilerFingerprintKey> {
-    let effective_path = compiler_env
-        .iter()
-        .rev()
-        .find(|(name, _)| env_name_matches(name, "PATH"))
-        .map(|(_, value)| value.as_os_str())
-        .or(path_env);
-
-    let invoked_path = which::which_in(compiler, effective_path, cwd).ok()?;
-    let real_path = std::fs::canonicalize(&invoked_path).ok()?;
-    let meta = std::fs::metadata(&real_path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mtime_ns = system_time_nanos(meta.modified().ok()?);
-    let file_len = meta.len();
-
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"stow-cc-fp-env-v1");
+    hasher.update(b"stow-cc-fp-env-v2");
     let mut explicit: Vec<(&OsStr, &OsStr)> = compiler_env
         .iter()
         .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
@@ -679,11 +1023,186 @@ pub fn resolve_compiler_fingerprint_key(
         hash_os(&mut hasher, k);
         hash_os(&mut hasher, v);
     }
-    let sorted_env_hash: [u8; 32] = hasher.finalize().into();
+    hasher.finalize().into()
+}
+
+#[cfg(target_os = "macos")]
+fn is_apple_xcrun_shim(canonical_path: &Path) -> bool {
+    canonical_path.parent() == Some(Path::new("/usr/bin"))
+}
+
+#[cfg(target_os = "macos")]
+fn configure_xcrun_env(
+    cmd: &mut std::process::Command,
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+) {
+    const XCRUN_VARS: &[&str] = &[
+        "DEVELOPER_DIR",
+        "TOOLCHAINS",
+        "SDKROOT",
+        "APPLE_SDK_PLATFORM",
+        "APPLE_SDK_VERSION_OVERRIDE",
+    ];
+    for &var in XCRUN_VARS {
+        cmd.env_remove(var);
+    }
+    for (k, v) in ambient_env {
+        if XCRUN_VARS.iter().any(|&name| env_name_matches(k, name)) {
+            cmd.env(k, v);
+        }
+    }
+    for (k, v) in compiler_env {
+        if XCRUN_VARS.iter().any(|&name| env_name_matches(k, name)) {
+            cmd.env(k, v);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_xcrun_shim_blocking(
+    invoked_path: &Path,
+    canonical_invoked: &Path,
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+) -> XcrunResolution {
+    let tool_name = invoked_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("cc");
+    let mut find_cmd = std::process::Command::new("/usr/bin/xcrun");
+    find_cmd.arg("--find").arg(tool_name);
+    configure_xcrun_env(&mut find_cmd, compiler_env, ambient_env);
+    let real_path = find_cmd
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .and_then(|found| std::fs::canonicalize(&found).ok().or(Some(found)))
+        .unwrap_or_else(|| canonical_invoked.to_path_buf());
+
+    let mut sdk_cmd = std::process::Command::new("/usr/bin/xcrun");
+    sdk_cmd.arg("--show-sdk-path");
+    configure_xcrun_env(&mut sdk_cmd, compiler_env, ambient_env);
+    let apple_sdk_path = sdk_cmd
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .map(|sdk| std::fs::canonicalize(&sdk).unwrap_or(sdk));
+
+    XcrunResolution {
+        real_path,
+        apple_sdk_path,
+    }
+}
+
+fn resolve_real_compiler_binary(
+    invoked_path: &Path,
+    sorted_env_hash: [u8; 32],
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+    cc_cache: Option<&CcDaemonCache>,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    let canonical_invoked = std::fs::canonicalize(invoked_path).ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        if is_apple_xcrun_shim(&canonical_invoked) {
+            let cache_key = XcrunCacheKey {
+                invoked_path: invoked_path.to_path_buf(),
+                sorted_env_hash,
+                xcode_select_link: std::fs::read_link("/var/db/xcode_select_link").ok(),
+                has_clt: std::fs::metadata("/Library/Developer/CommandLineTools").is_ok(),
+                has_xcode: std::fs::metadata("/Applications/Xcode.app/Contents/Developer").is_ok(),
+            };
+            if let Some(cached) = cc_cache.and_then(|cache| cache.get_xcrun_resolution(&cache_key))
+            {
+                return Some((cached.real_path, cached.apple_sdk_path));
+            }
+            let resolution = probe_xcrun_shim_blocking(
+                invoked_path,
+                &canonical_invoked,
+                compiler_env,
+                ambient_env,
+            );
+            if let Some(cache) = cc_cache {
+                cache.insert_xcrun_resolution(cache_key, resolution.clone());
+            }
+            return Some((resolution.real_path, resolution.apple_sdk_path));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (sorted_env_hash, compiler_env, ambient_env, cc_cache);
+    Some((canonical_invoked, None))
+}
+
+/// Resolve `compiler` against `compiler_env`'s `PATH` (if overridden) or
+/// `path_env` in `cwd`, stat its canonical binary (resolving macOS `/usr/bin/*`
+/// xcrun shims to the real toolchain binary), and build its
+/// [`CompilerFingerprintKey`]. Returns `None` if the binary cannot be found or
+/// is not a regular file.
+#[must_use]
+pub fn resolve_compiler_fingerprint_key(
+    compiler: &OsStr,
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+    path_env: Option<&OsStr>,
+    cwd: &Path,
+) -> Option<CompilerFingerprintKey> {
+    resolve_compiler_fingerprint_key_in_cache(
+        None,
+        compiler,
+        compiler_env,
+        ambient_env,
+        path_env,
+        cwd,
+    )
+}
+
+/// Like [`resolve_compiler_fingerprint_key`], reusing `cc_cache`'s in-memory
+/// macOS `xcrun` lookup cache when provided.
+#[must_use]
+pub fn resolve_compiler_fingerprint_key_in_cache(
+    cc_cache: Option<&CcDaemonCache>,
+    compiler: &OsStr,
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+    path_env: Option<&OsStr>,
+    cwd: &Path,
+) -> Option<CompilerFingerprintKey> {
+    let effective_path = compiler_env
+        .iter()
+        .rev()
+        .find(|(name, _)| env_name_matches(name, "PATH"))
+        .map(|(_, value)| value.as_os_str())
+        .or(path_env);
+
+    let invoked_path = which::which_in(compiler, effective_path, cwd).ok()?;
+    let sorted_env_hash = fingerprint_env_hash(compiler_env, ambient_env);
+    let (real_path, apple_sdk_path) = resolve_real_compiler_binary(
+        &invoked_path,
+        sorted_env_hash,
+        compiler_env,
+        ambient_env,
+        cc_cache,
+    )?;
+    let meta = std::fs::metadata(&real_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_ns = system_time_nanos(meta.modified().ok()?);
+    let file_len = meta.len();
 
     Some(CompilerFingerprintKey {
         invoked_path,
         real_path,
+        apple_sdk_path,
         mtime_ns,
         file_len,
         sorted_env_hash,
@@ -691,17 +1210,25 @@ pub fn resolve_compiler_fingerprint_key(
 }
 
 /// Whether raw C/C++ source or header bytes reference `__DATE__`, `__TIME__`,
-/// or `__TIMESTAMP__`.
+/// or `__TIMESTAMP__`, splicing line continuations (`\` + optional horizontal
+/// whitespace + `\n`) first so split spellings like `__TI\\\nME__` are caught.
 fn contains_time_macro(bytes: &[u8]) -> bool {
     const TOKENS: &[&[u8]] = &[b"__DATE__", b"__TIME__", b"__TIMESTAMP__"];
+    let owned;
+    let haystack = if bytes.contains(&b'\\') {
+        owned = splice_line_continuations(bytes);
+        owned.as_slice()
+    } else {
+        bytes
+    };
     let mut i = 0;
-    while i + 8 <= bytes.len() {
-        let Some(rel) = bytes[i..].iter().position(|&byte| byte == b'_') else {
+    while i + 8 <= haystack.len() {
+        let Some(rel) = haystack[i..].iter().position(|&byte| byte == b'_') else {
             return false;
         };
         i += rel;
-        if bytes.get(i + 1) == Some(&b'_') {
-            let tail = &bytes[i..];
+        if haystack.get(i + 1) == Some(&b'_') {
+            let tail = &haystack[i..];
             if TOKENS.iter().any(|token| tail.starts_with(token)) {
                 return true;
             }
@@ -730,8 +1257,24 @@ fn open_regular_for_hash(path: &Path) -> std::io::Result<std::fs::File> {
 /// directly otherwise. Returns `None` if the file is missing, unreadable, or
 /// not a regular file.
 fn hash_file_checked(path: &Path, cache: &CcDaemonCache) -> Option<HashedFile> {
+    hash_file_checked_before(path, cache, None)
+}
+
+/// Like [`hash_file_checked`], also returning `None` if the file's `mtime` or
+/// `ctime` (or Windows `created`) is at or after `max_timestamp_ns` to guard
+/// against TOCTOU races during compilation.
+fn hash_file_checked_before(
+    path: &Path,
+    cache: &CcDaemonCache,
+    max_timestamp_ns: Option<i64>,
+) -> Option<HashedFile> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
+        return None;
+    }
+    if let Some(threshold) = max_timestamp_ns
+        && file_modified_at_or_after(&meta, threshold)
+    {
         return None;
     }
     let stamp = FileStatStamp::from_metadata(&meta)?;
@@ -749,6 +1292,11 @@ fn hash_file_checked(path: &Path, cache: &CcDaemonCache) -> Option<HashedFile> {
     let mut file = open_regular_for_hash(path).ok()?;
     let fd_meta = file.metadata().ok()?;
     if !fd_meta.is_file() {
+        return None;
+    }
+    if let Some(threshold) = max_timestamp_ns
+        && file_modified_at_or_after(&fd_meta, threshold)
+    {
         return None;
     }
     let mut bytes = Vec::with_capacity(usize::try_from(fd_meta.len()).unwrap_or(0));
@@ -935,8 +1483,10 @@ fn compute_direct_key(
     source_sha256: &[u8; 32],
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"stow-cc-direct-v1");
+    hasher.update(b"stow-cc-direct-v2");
     hash_bytes(&mut hasher, compiler_fingerprint);
+    hasher.update(b"input-language");
+    hash_str(&mut hasher, parsed.input_language.tag());
 
     hasher.update(b"compiler-env");
     let mut explicit: Vec<(&OsStr, &OsStr)> = compiler_env
@@ -1017,6 +1567,9 @@ pub struct PendingDirectManifest {
     pub included_paths: Vec<PathBuf>,
     pub embeds_out_dir: bool,
     pub depfile_bytes: Option<Vec<u8>>,
+    /// Timestamp captured before preprocessing started; any source or header
+    /// modified at or after this instant blocks direct-manifest recording.
+    pub start_of_compilation_ns: i64,
 }
 
 /// Per-connection C/C++ state held by the daemon between `CcPlan`,
@@ -1031,7 +1584,55 @@ pub struct CcFlight {
     pub cwd: PathBuf,
     pub out_dir: Option<OsString>,
     pub out_dir_prefixes: Vec<String>,
+    pub start_of_compilation_ns: Option<i64>,
+    pub source_sha256: Option<[u8; 32]>,
+    pub included_paths: Vec<PathBuf>,
+    pub bucket_portable: bool,
     pub pending_manifest: Option<PendingDirectManifest>,
+}
+
+/// Verify that the source file and every included header from `flight` remained
+/// unmodified across the `-E` -> `-c` compilation window. Returns `false` if
+/// any input was modified at or after `start_of_compilation_ns`, disappeared,
+/// or if the source file's SHA-256 changed.
+#[must_use]
+pub fn inputs_stable_after_compile(flight: &CcFlight) -> bool {
+    let Some(start_ns) = flight.start_of_compilation_ns else {
+        return true;
+    };
+    let source_abs = clean_join(&flight.cwd, &flight.parsed.source_path);
+    let Ok(mut source_file) = open_regular_for_hash(&source_abs) else {
+        return false;
+    };
+    let Ok(source_meta) = source_file.metadata() else {
+        return false;
+    };
+    if !source_meta.is_file() || file_modified_at_or_after(&source_meta, start_ns) {
+        return false;
+    }
+    if let Some(expected_sha256) = flight.source_sha256 {
+        let mut bytes = Vec::with_capacity(usize::try_from(source_meta.len()).unwrap_or(0));
+        if std::io::Read::read_to_end(&mut source_file, &mut bytes).is_err() {
+            return false;
+        }
+        let actual_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        if actual_sha256 != expected_sha256 {
+            return false;
+        }
+    }
+    for raw_header in &flight.included_paths {
+        let header_abs = clean_join(&flight.cwd, raw_header);
+        if header_abs == source_abs {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&header_abs) else {
+            return false;
+        };
+        if !meta.is_file() || file_modified_at_or_after(&meta, start_ns) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Daemon-side outcome of planning a `CcPlanRequest` in a blocking worker.
@@ -1045,8 +1646,9 @@ pub enum DaemonCcPlan {
         matched: DirectMatch,
         flight: Box<CcFlight>,
     },
-    /// Direct mode missed or was ineligible; wrapper must run `cc -E` (and
-    /// `cc --version` only if `flight.compiler_fingerprint` is `None`).
+    /// Direct mode missed or was ineligible; wrapper must run `cc -E` (or raw
+    /// source hashing for non-preprocessed inputs) and probe compiler
+    /// fingerprint only if `flight.compiler_fingerprint` is `None`.
     NeedPreprocess { flight: Box<CcFlight> },
 }
 
@@ -1067,15 +1669,26 @@ pub fn plan_cc_in_daemon_blocking(
     cwd: PathBuf,
     out_dir: Option<OsString>,
 ) -> DaemonCcPlan {
+    if has_passthrough_env(&compiler_env, &ambient_env) {
+        return DaemonCcPlan::Passthrough;
+    }
     let Ok(expanded) = expand_response_args_in(args, &cwd) else {
         return DaemonCcPlan::Passthrough;
     };
-    let Ok(Some(parsed)) = ParsedCcInvocation::parse(&expanded) else {
+    let Ok(Some(mut parsed)) = ParsedCcInvocation::parse_for_compiler(compiler, &expanded) else {
         return DaemonCcPlan::Passthrough;
     };
-    let Some(fingerprint_key) =
-        resolve_compiler_fingerprint_key(compiler, &compiler_env, &ambient_env, path_env, &cwd)
-    else {
+    if has_direct_disable_env(&compiler_env, &ambient_env) {
+        parsed.direct_eligible = false;
+    }
+    let Some(fingerprint_key) = resolve_compiler_fingerprint_key_in_cache(
+        Some(cc_cache),
+        compiler,
+        &compiler_env,
+        &ambient_env,
+        path_env,
+        &cwd,
+    ) else {
         return DaemonCcPlan::Passthrough;
     };
     let cached_fp = cc_cache.get_fingerprint(&fingerprint_key);
@@ -1108,6 +1721,10 @@ pub fn plan_cc_in_daemon_blocking(
         cwd,
         out_dir,
         out_dir_prefixes,
+        start_of_compilation_ns: None,
+        source_sha256: None,
+        included_paths: Vec::new(),
+        bucket_portable: false,
         pending_manifest: None,
     });
 
@@ -1293,26 +1910,48 @@ const fn skip_hspace(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Translation phase 2: splice backslash-newline (`\\\n` and `\\\r\n`) line
-/// continuations before comment removal and directive scanning.
+/// If `bytes[pos..]` starts with `\` followed by zero or more horizontal
+/// whitespace bytes (` `, `\t`, `\r`, `\x0b`, `\x0c`) and `\n`, return the
+/// total byte length of the continuation sequence.
+fn line_continuation_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'\\') {
+        return None;
+    }
+    let mut j = pos + 1;
+    while j < bytes.len() && is_hspace(bytes[j]) {
+        j += 1;
+    }
+    (bytes.get(j) == Some(&b'\n')).then_some(j + 1 - pos)
+}
+
+/// Translation phase 2: splice backslash-newline (`\` + optional horizontal
+/// whitespace + `\n`) line continuations.
 fn splice_line_continuations(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            if bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
-                continue;
-            }
-            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
-                i += 3;
-                continue;
-            }
+        if let Some(len) = line_continuation_len(bytes, i) {
+            i += len;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
     }
     out
+}
+
+/// Peek the next logical byte at or after `pos`, skipping any line
+/// continuations (`\` + optional horizontal whitespace + `\n`). Returns
+/// `(byte, next_pos_after_byte)`.
+fn peek_logical_byte(bytes: &[u8], mut pos: usize) -> Option<(u8, usize)> {
+    while pos < bytes.len() {
+        if let Some(len) = line_continuation_len(bytes, pos) {
+            pos += len;
+            continue;
+        }
+        return Some((bytes[pos], pos + 1));
+    }
+    None
 }
 
 fn preceding_ident(bytes: &[u8], pos: usize) -> &[u8] {
@@ -1347,13 +1986,14 @@ const fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> usize {
 }
 
 /// If `bytes[r_pos..]` begins a C++ raw string literal (`R"delim(...)delim"`),
-/// return the byte index immediately past the closing quote.
-fn try_skip_raw_string_literal(bytes: &[u8], r_pos: usize) -> Option<usize> {
+/// return the byte index immediately past the closing quote. Operates on raw
+/// unspliced bytes so `\\\n` inside raw string bodies is never spliced.
+fn try_skip_raw_string_literal(bytes: &[u8], r_pos: usize, prefix_bytes: &[u8]) -> Option<usize> {
     if bytes.get(r_pos) != Some(&b'R') || bytes.get(r_pos + 1) != Some(&b'"') {
         return None;
     }
     if !matches!(
-        preceding_ident(bytes, r_pos),
+        preceding_ident(prefix_bytes, prefix_bytes.len()),
         b"" | b"L" | b"u" | b"U" | b"u8"
     ) {
         return None;
@@ -1385,32 +2025,148 @@ fn try_skip_raw_string_literal(bytes: &[u8], r_pos: usize) -> Option<usize> {
     None
 }
 
-/// Strip `//` and `/* ... */` comments (preserving newlines outside block
-/// comments, string/char literals, and collapsing C++ raw string bodies to
-/// `""` so embedded `#include` lines inside raw strings are never scanned as
-/// directives).
-fn strip_comments_and_continuations(bytes: &[u8]) -> Vec<u8> {
-    let spliced = splice_line_continuations(bytes);
-    let mut out = Vec::with_capacity(spliced.len());
+/// Whether `bytes` contains an assembly directive token such as `.incbin` or
+/// `.include` (case-insensitive ASCII, bounded away from adjacent identifier
+/// characters).
+fn bytes_contains_asm_directive(bytes: &[u8], directive_lower: &[u8]) -> bool {
+    let owned;
+    let haystack = if bytes.contains(&b'\\') {
+        owned = splice_line_continuations(bytes);
+        owned.as_slice()
+    } else {
+        bytes
+    };
+    let len = directive_lower.len();
+    if haystack.len() < len {
+        return false;
+    }
     let mut i = 0;
-    while i < spliced.len() {
-        match spliced[i] {
-            b'/' if spliced.get(i + 1) == Some(&b'/') => {
-                i += 2;
-                while i < spliced.len() && spliced[i] != b'\n' {
-                    i += 1;
+    while i + len <= haystack.len() {
+        let Some(rel) = haystack[i..].iter().position(|&byte| byte == b'.') else {
+            return false;
+        };
+        i += rel;
+        if i + len > haystack.len() {
+            return false;
+        }
+        let prev_ok = i == 0 || !is_ident_continue(haystack[i - 1]);
+        let next_ok = haystack
+            .get(i + len)
+            .is_none_or(|&byte| !is_ident_continue(byte));
+        if prev_ok && next_ok && haystack[i..i + len].eq_ignore_ascii_case(directive_lower) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn bytes_contains_incbin(bytes: &[u8]) -> bool {
+    bytes_contains_asm_directive(bytes, b".incbin")
+}
+
+fn bytes_contains_asm_include(bytes: &[u8]) -> bool {
+    bytes_contains_asm_directive(bytes, b".include")
+}
+
+/// Strip `//` and `/* ... */` comments while:
+/// - splicing `\` + optional horizontal whitespace + `\n` line continuations
+///   outside C++ raw string literals,
+/// - preserving newlines inside multi-line `/* ... \n ... */` block comments
+///   so directives following a multi-line comment remain at line start,
+/// - recognizing C++ raw string literals on unspliced bytes and collapsing
+///   their bodies to `""` (returning `true` in the second tuple element if any
+///   collapsed raw string contained `.incbin`).
+fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if let Some(len) = line_continuation_len(bytes, i) {
+            i += len;
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> usize {
+    while i < bytes.len() {
+        if let Some(len) = line_continuation_len(bytes, i) {
+            i += len;
+            continue;
+        }
+        if bytes[i] == b'*'
+            && let Some((b'/', after_slash)) = peek_logical_byte(bytes, i + 1)
+        {
+            i = after_slash;
+            break;
+        }
+        if bytes[i] == b'\n' {
+            out.push(b'\n');
+        }
+        i += 1;
+    }
+    out.push(b' ');
+    i
+}
+
+fn copy_quoted_literal(bytes: &[u8], mut i: usize, quote: u8, out: &mut Vec<u8>) -> usize {
+    out.push(quote);
+    i += 1;
+    while i < bytes.len() {
+        if let Some(len) = line_continuation_len(bytes, i) {
+            i += len;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+            out.push(bytes[i]);
+            out.push(bytes[i + 1]);
+            i += 2;
+        } else if bytes[i] == quote {
+            out.push(quote);
+            i += 1;
+            break;
+        } else if bytes[i] == b'\n' {
+            break;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    i
+}
+
+fn strip_comments_and_continuations_with_meta(bytes: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut saw_raw_incbin = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(len) = line_continuation_len(bytes, i) {
+            i += len;
+            continue;
+        }
+        match bytes[i] {
+            b'/' => {
+                if let Some((next, after_next)) = peek_logical_byte(bytes, i + 1) {
+                    if next == b'/' {
+                        i = skip_line_comment(bytes, after_next);
+                        continue;
+                    }
+                    if next == b'*' {
+                        i = skip_block_comment(bytes, after_next, &mut out);
+                        continue;
+                    }
                 }
+                out.push(b'/');
+                i += 1;
             }
-            b'/' if spliced.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < spliced.len() && !(spliced[i] == b'*' && spliced[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(spliced.len());
-                out.push(b' ');
-            }
-            b'R' if spliced.get(i + 1) == Some(&b'"') => {
-                if let Some(end) = try_skip_raw_string_literal(&spliced, i) {
+            b'R' if bytes.get(i + 1) == Some(&b'"') => {
+                if let Some(end) = try_skip_raw_string_literal(bytes, i, &out) {
+                    if bytes_contains_incbin(&bytes[i..end]) {
+                        saw_raw_incbin = true;
+                    }
                     out.extend_from_slice(b"\"\"");
                     i = end;
                 } else {
@@ -1418,15 +2174,9 @@ fn strip_comments_and_continuations(bytes: &[u8]) -> Vec<u8> {
                     i += 1;
                 }
             }
-            b'"' => {
-                let end = skip_quoted_literal(&spliced, i, b'"');
-                out.extend_from_slice(&spliced[i..end]);
-                i = end;
-            }
-            b'\'' if is_char_literal_start(&spliced, i) => {
-                let end = skip_quoted_literal(&spliced, i, b'\'');
-                out.extend_from_slice(&spliced[i..end]);
-                i = end;
+            b'"' => i = copy_quoted_literal(bytes, i, b'"', &mut out),
+            b'\'' if is_char_literal_start(&out, out.len()) => {
+                i = copy_quoted_literal(bytes, i, b'\'', &mut out);
             }
             byte => {
                 out.push(byte);
@@ -1434,7 +2184,12 @@ fn strip_comments_and_continuations(bytes: &[u8]) -> Vec<u8> {
             }
         }
     }
-    out
+    (out, saw_raw_incbin)
+}
+
+#[cfg(test)]
+fn strip_comments_and_continuations(bytes: &[u8]) -> Vec<u8> {
+    strip_comments_and_continuations_with_meta(bytes).0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1464,8 +2219,9 @@ struct ScannedInclude {
 #[derive(Debug, PartialEq, Eq)]
 enum ScanFileIncludes {
     Static(Vec<ScannedInclude>),
-    /// Found a computed/macro include (`#include MACRO` or `__has_include(MACRO)`)
-    /// or malformed include operand; direct-mode recording must bail out safely.
+    /// Found a computed/macro include, `#embed`, `__has_embed`, `.incbin`,
+    /// macro alias to `__has_include*`/`__has_embed`, or malformed include
+    /// operand; direct-mode recording must bail out safely.
     Computed,
 }
 
@@ -1481,6 +2237,36 @@ fn parse_header_name(slice: &[u8]) -> Option<(IncludeStyle, String, usize)> {
     }
     let path = std::str::from_utf8(&slice[1..=end_rel]).ok()?.to_owned();
     Some((style, path, end_rel + 2))
+}
+
+fn body_mentions_include_or_embed_operator(slice: &[u8]) -> bool {
+    let mut i = 0;
+    while i < slice.len() {
+        if slice[i] == b'"' {
+            i = skip_quoted_literal(slice, i, b'"');
+            continue;
+        }
+        if slice[i] == b'\'' && is_char_literal_start(slice, i) {
+            i = skip_quoted_literal(slice, i, b'\'');
+            continue;
+        }
+        if is_ident_start(slice[i]) {
+            let start = i;
+            i += 1;
+            while i < slice.len() && is_ident_continue(slice[i]) {
+                i += 1;
+            }
+            if matches!(
+                &slice[start..i],
+                b"__has_include" | b"__has_include_next" | b"__has_embed"
+            ) {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn scan_has_include_expr(slice: &[u8], out: &mut Vec<ScannedInclude>) -> bool {
@@ -1500,7 +2286,15 @@ fn scan_has_include_expr(slice: &[u8], out: &mut Vec<ScannedInclude>) -> bool {
             while i < slice.len() && is_ident_continue(slice[i]) {
                 i += 1;
             }
-            let kind = match &slice[start..i] {
+            let ident = &slice[start..i];
+            if ident == b"__has_embed" {
+                let j = skip_hspace(slice, i);
+                if slice.get(j) == Some(&b'(') {
+                    return false;
+                }
+                continue;
+            }
+            let kind = match ident {
                 b"__has_include" => Some(IncludeDirectiveKind::Normal),
                 b"__has_include_next" => Some(IncludeDirectiveKind::Next),
                 _ => None,
@@ -1568,6 +2362,7 @@ fn scan_directive_line(line: &[u8], out: &mut Vec<ScannedInclude>) -> bool {
             });
             true
         }
+        b"embed" => false,
         b"if" | b"elif" => scan_has_include_expr(&line[i..], out),
         b"define" => {
             let mut pos = skip_hspace(line, i);
@@ -1586,7 +2381,7 @@ fn scan_directive_line(line: &[u8], out: &mut Vec<ScannedInclude>) -> bool {
                     pos += 1;
                 }
             }
-            scan_has_include_expr(&line[pos..], out)
+            !body_mentions_include_or_embed_operator(&line[pos..])
         }
         _ => true,
     }
@@ -1594,9 +2389,14 @@ fn scan_directive_line(line: &[u8], out: &mut Vec<ScannedInclude>) -> bool {
 
 /// Scan raw C/C++ source or header bytes for `#include`, `#include_next`,
 /// `__has_include`, and `__has_include_next` references, stripping comments
-/// and splicing line continuations first.
+/// and splicing line continuations first. Bails to [`ScanFileIncludes::Computed`]
+/// on `#embed`, `__has_embed`, `.incbin`, computed includes, or macro
+/// definitions mentioning `__has_include`/`__has_include_next`/`__has_embed`.
 fn scan_file_includes(bytes: &[u8]) -> ScanFileIncludes {
-    let stripped = strip_comments_and_continuations(bytes);
+    let (stripped, saw_raw_incbin) = strip_comments_and_continuations_with_meta(bytes);
+    if saw_raw_incbin || bytes_contains_incbin(&stripped) {
+        return ScanFileIncludes::Computed;
+    }
     let mut includes = Vec::new();
     for line in stripped.split(|&byte| byte == b'\n') {
         if !scan_directive_line(line, &mut includes) {
@@ -1769,13 +2569,20 @@ fn check_search_candidate(
 
 /// Ordered header search chain extracted from compiler flags, environment
 /// include paths, and working directory for direct-mode shadowing checks.
+///
+/// Mirrors GCC/Clang's real include precedence:
+/// `-iquote` (quoted only) -> `-I`/`-F` -> `-iwithprefixbefore` -> `CPATH` ->
+/// `-isystem`/`-iframework` -> `C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH`/
+/// `OBJC_INCLUDE_PATH`/`OBJCPLUS_INCLUDE_PATH`/`INCLUDE` -> `-iwithprefix` ->
+/// `-idirafter`.
 #[derive(Debug)]
 struct HeaderSearchChain {
     iquote_dirs: Vec<PathBuf>,
     user_angled: Vec<SearchEntry>,
     withprefixbefore_dirs: Vec<PathBuf>,
-    env_dirs: Vec<PathBuf>,
+    cpath_dirs: Vec<PathBuf>,
     system_angled: Vec<SearchEntry>,
+    env_dirs: Vec<PathBuf>,
     withprefix_dirs: Vec<PathBuf>,
     dirafter_dirs: Vec<PathBuf>,
     cmd_includes: Vec<String>,
@@ -1788,15 +2595,18 @@ impl HeaderSearchChain {
         ambient_env: &[(OsString, OsString)],
         cwd: &Path,
     ) -> Option<Self> {
-        if has_tunneled_search_flags(&parsed.compile_hash_args) {
+        if has_tunneled_search_flags(&parsed.compile_hash_args)
+            || has_direct_disable_env(compiler_env, ambient_env)
+        {
             return None;
         }
         let mut chain = Self {
             iquote_dirs: Vec::new(),
             user_angled: Vec::new(),
             withprefixbefore_dirs: Vec::new(),
-            env_dirs: Vec::new(),
+            cpath_dirs: Vec::new(),
             system_angled: Vec::new(),
+            env_dirs: Vec::new(),
             withprefix_dirs: Vec::new(),
             dirafter_dirs: Vec::new(),
             cmd_includes: Vec::new(),
@@ -1888,7 +2698,11 @@ impl HeaderSearchChain {
                 if is_headermap_path(&dir) {
                     return None;
                 }
-                self.env_dirs.push(dir);
+                if name == "CPATH" {
+                    self.cpath_dirs.push(dir);
+                } else {
+                    self.env_dirs.push(dir);
+                }
             }
         }
         Some(())
@@ -1965,7 +2779,7 @@ impl HeaderSearchChain {
         for dir in self
             .withprefixbefore_dirs
             .iter()
-            .chain(self.env_dirs.iter())
+            .chain(self.cpath_dirs.iter())
         {
             let candidate = clean_join(dir, header_path);
             if let Some(done) = visit(&candidate) {
@@ -1977,7 +2791,12 @@ impl HeaderSearchChain {
                 return done;
             }
         }
-        for dir in self.withprefix_dirs.iter().chain(self.dirafter_dirs.iter()) {
+        for dir in self
+            .env_dirs
+            .iter()
+            .chain(self.withprefix_dirs.iter())
+            .chain(self.dirafter_dirs.iter())
+        {
             let candidate = clean_join(dir, header_path);
             if let Some(done) = visit(&candidate) {
                 return done;
@@ -2108,7 +2927,8 @@ fn build_direct_manifest_entry(
         if abs == source_abs || !seen_paths.insert(abs.clone()) {
             continue;
         }
-        let hashed = hash_file_checked(&abs, cc_cache)?;
+        let hashed =
+            hash_file_checked_before(&abs, cc_cache, Some(pending.start_of_compilation_ns))?;
         if hashed.has_time_macro {
             return None;
         }
@@ -2149,11 +2969,16 @@ fn record_direct_manifest_blocking(
     cc_cache: &CcDaemonCache,
     pending: &PendingDirectManifest,
 ) -> stow_types::error::Result<()> {
-    if !pending.parsed.direct_eligible || !is_cache_key(&pending.cache_key) {
+    if !pending.parsed.direct_eligible
+        || !is_cache_key(&pending.cache_key)
+        || has_direct_disable_env(&pending.compiler_env, &pending.ambient_env)
+    {
         return Ok(());
     }
     let source_abs = clean_join(&pending.cwd, &pending.parsed.source_path);
-    let Some(source_hashed) = hash_file_checked(&source_abs, cc_cache) else {
+    let Some(source_hashed) =
+        hash_file_checked_before(&source_abs, cc_cache, Some(pending.start_of_compilation_ns))
+    else {
         return Ok(());
     };
     if source_hashed.has_time_macro {
@@ -2297,7 +3122,8 @@ fn write_depfile_blocking(path: &Path, contents: &[u8]) -> stow_types::error::Re
     Ok(())
 }
 
-/// Output of the wrapper's slow-path preprocessing (`cc -E`, plus `cc --version`
+/// Output of the wrapper's slow-path preprocessing (`cc -E` or direct raw
+/// source hashing for non-preprocessed inputs, plus compiler fingerprinting
 /// only when the daemon did not already hold a cached compiler fingerprint).
 #[derive(Debug)]
 pub struct PreprocessedForDaemon {
@@ -2305,82 +3131,249 @@ pub struct PreprocessedForDaemon {
     pub output_path: PathBuf,
     pub learned_fingerprint: Option<Vec<u8>>,
     pub direct: Option<CcDirectPreprocessData>,
+    pub included_paths: Vec<PathBuf>,
+    pub start_of_compilation_ns: i64,
+    pub source_sha256: [u8; 32],
+    pub bucket_portable: bool,
 }
 
-/// Run preprocessing in the wrapper after [`Answer::CcPreprocess`].
-///
-/// When `cached_fingerprint` is `Some`, `cc --version` is skipped completely.
-/// When `None`, `cc --version` and `cc -E` run concurrently so the first
-/// compile on a fresh daemon pays only the slower of the two.
-pub async fn preprocess_for_daemon(
+struct PreparedKeyInput {
+    fingerprint: Vec<u8>,
+    learned_fingerprint: Option<Vec<u8>>,
+    key_input: Vec<u8>,
+    included_paths: Vec<PathBuf>,
+    embeds_out_dir: bool,
+    direct: Option<CcDirectPreprocessData>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_preprocessed_key_input(
     compiler: &ResolvedCompiler,
     ambient_env: &[(OsString, OsString)],
-    compiler_args: &[OsString],
+    path_env: Option<&OsStr>,
+    parsed: &ParsedCcInvocation,
     working_dir: &Path,
-    out_dir: Option<&OsStr>,
+    source_len: u64,
+    out_dir_prefixes: &[String],
     cached_fingerprint: Option<Vec<u8>>,
-) -> stow_types::error::Result<Option<PreprocessedForDaemon>> {
-    let expanded_args = expand_response_args_in(compiler_args, working_dir)?;
-    let Some(parsed) = ParsedCcInvocation::parse(&expanded_args)? else {
-        return Ok(None);
-    };
-    if let Some(depfile) = parsed.depfile.as_ref()
-        && let Some(parent) = depfile.path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        // clang creates the depfile's parent directory while gcc errors on a
-        // missing one; stow follows clang.
-        async_fs::create_dir_all(parent)
-            .await
-            .wrap_err_with(|| format!("create C depfile directory {}", parent.display()))?;
+) -> stow_types::error::Result<Option<PreparedKeyInput>> {
+    if let Some(depfile) = parsed.depfile.as_ref() {
+        let dep_abs = clean_join(working_dir, &depfile.path);
+        if let Some(parent) = dep_abs.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            // clang creates the depfile's parent directory while gcc errors on a
+            // missing one; stow follows clang.
+            async_fs::create_dir_all(parent)
+                .await
+                .wrap_err_with(|| format!("create C depfile directory {}", parent.display()))?;
+        }
     }
     let (fingerprint, learned_fingerprint, preprocessed) = if let Some(fp) = cached_fingerprint {
-        let preprocessed = preprocess_source(compiler, &parsed).await?;
+        let preprocessed = preprocess_source(compiler, ambient_env, parsed, working_dir).await?;
         (fp, None, preprocessed)
     } else {
         let (fp, preprocessed) = futures_util::future::try_join(
-            compiler_fingerprint(compiler),
-            preprocess_source(compiler, &parsed),
+            compiler_fingerprint(compiler, ambient_env, path_env, working_dir),
+            preprocess_source(compiler, ambient_env, parsed, working_dir),
         )
         .await?;
         (fp.clone(), Some(fp), preprocessed)
     };
 
+    // Fail-safe: `cc -E` exiting 0 with 0 bytes on a non-empty source file
+    // indicates an unhandled input kind that would otherwise collide on
+    // `cache_key(b"")`.
+    if preprocessed.is_empty() && source_len > 0 {
+        tracing::warn!(
+            source = %parsed.source_path.display(),
+            "C preprocessor returned empty output for non-empty source; bypassing cache"
+        );
+        return Ok(None);
+    }
+    if bytes_contains_incbin(&preprocessed) {
+        return Ok(None);
+    }
+
+    let (included_paths, embeds_out_dir) =
+        extract_direct_preprocess_info(&preprocessed, out_dir_prefixes);
+    let direct = if parsed.direct_eligible {
+        let depfile_bytes = match parsed.depfile.as_ref() {
+            Some(depfile) => {
+                let dep_abs = clean_join(working_dir, &depfile.path);
+                match async_fs::read(&dep_abs).await {
+                    Ok(bytes) if bytes.len() <= MAX_DIRECT_DEPFILE_BYTES => Some(bytes),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        Some(CcDirectPreprocessData::new(embeds_out_dir, depfile_bytes))
+    } else {
+        None
+    };
+
+    Ok(Some(PreparedKeyInput {
+        fingerprint,
+        learned_fingerprint,
+        key_input: preprocessed,
+        included_paths,
+        embeds_out_dir,
+        direct,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_raw_key_input(
+    compiler: &ResolvedCompiler,
+    ambient_env: &[(OsString, OsString)],
+    path_env: Option<&OsStr>,
+    parsed: &ParsedCcInvocation,
+    working_dir: &Path,
+    raw_source: Vec<u8>,
+    out_dir_prefixes: &[String],
+    cached_fingerprint: Option<Vec<u8>>,
+) -> stow_types::error::Result<Option<PreparedKeyInput>> {
+    // Non-preprocessed input (`.i`, `.ii`, `.mi`, `.mii`, `.s`, `-x assembler`,
+    // `-x *-cpp-output`): never run `cc -E`; hash raw bytes + language tag.
+    if bytes_contains_incbin(&raw_source) {
+        return Ok(None);
+    }
+    if parsed.input_language == InputLanguage::Assembler && bytes_contains_asm_include(&raw_source)
+    {
+        return Ok(None);
+    }
+    let (fingerprint, learned_fingerprint) = if let Some(fp) = cached_fingerprint {
+        (fp, None)
+    } else {
+        let fp = compiler_fingerprint(compiler, ambient_env, path_env, working_dir).await?;
+        (fp.clone(), Some(fp))
+    };
+    let embeds_out_dir = has_out_dir_in_non_marker_lines(&raw_source, out_dir_prefixes);
+    Ok(Some(PreparedKeyInput {
+        fingerprint,
+        learned_fingerprint,
+        key_input: raw_source,
+        included_paths: Vec::new(),
+        embeds_out_dir,
+        direct: None,
+    }))
+}
+
+/// Run preprocessing in the wrapper after [`Answer::CcPreprocess`].
+///
+/// When `cached_fingerprint` is `Some`, compiler fingerprinting is skipped
+/// completely. When `None`, compiler fingerprinting and `cc -E` run
+/// concurrently so the first compile on a fresh daemon pays only the slower of
+/// the two. Non-preprocessed inputs (`.i`, `.ii`, `.mi`, `.mii`, `.s`,
+/// `-x assembler`, `-x *-cpp-output`) never run `cc -E` and instead hash the
+/// raw source bytes with their explicit language tag.
+#[allow(clippy::too_many_arguments)]
+pub async fn preprocess_for_daemon(
+    compiler: &ResolvedCompiler,
+    ambient_env: &[(OsString, OsString)],
+    path_env: Option<&OsStr>,
+    compiler_args: &[OsString],
+    working_dir: &Path,
+    out_dir: Option<&OsStr>,
+    cached_fingerprint: Option<Vec<u8>>,
+) -> stow_types::error::Result<Option<PreprocessedForDaemon>> {
+    if has_passthrough_env(&compiler.env, ambient_env) {
+        return Ok(None);
+    }
+    let start_of_compilation_ns = now_unix_nanos();
+    let expanded_args = expand_response_args_in(compiler_args, working_dir)?;
+    let Some(mut parsed) =
+        ParsedCcInvocation::parse_for_compiler(&compiler.program, &expanded_args)?
+    else {
+        return Ok(None);
+    };
+    if has_direct_disable_env(&compiler.env, ambient_env) {
+        parsed.direct_eligible = false;
+    }
+
+    let source_abs = clean_join(working_dir, &parsed.source_path);
+    let source_abs_for_read = source_abs.clone();
+    let Some(raw_source) =
+        smol::unblock(move || read_regular_file_bytes(&source_abs_for_read)).await
+    else {
+        return Ok(None);
+    };
+    let source_len = raw_source.len() as u64;
+    let source_sha256: [u8; 32] = Sha256::digest(&raw_source).into();
     let out_dir_prefixes = out_dir_prefixes_from(out_dir);
+
+    let prepared = if parsed.input_language.needs_preprocess() {
+        prepare_preprocessed_key_input(
+            compiler,
+            ambient_env,
+            path_env,
+            &parsed,
+            working_dir,
+            source_len,
+            &out_dir_prefixes,
+            cached_fingerprint,
+        )
+        .await?
+    } else {
+        prepare_raw_key_input(
+            compiler,
+            ambient_env,
+            path_env,
+            &parsed,
+            working_dir,
+            raw_source,
+            &out_dir_prefixes,
+            cached_fingerprint,
+        )
+        .await?
+    };
+    let Some(PreparedKeyInput {
+        fingerprint,
+        learned_fingerprint,
+        key_input,
+        included_paths,
+        embeds_out_dir,
+        direct,
+    }) = prepared
+    else {
+        return Ok(None);
+    };
+
     let cache_key = cache_key(
         &fingerprint,
         &compiler.env,
         ambient_env,
         &parsed,
         working_dir,
-        &preprocessed,
+        &key_input,
         &out_dir_prefixes,
     );
 
-    let direct = if parsed.direct_eligible {
-        let (included_paths, embeds_out_dir) =
-            extract_direct_preprocess_info(&preprocessed, &out_dir_prefixes);
-        let depfile_bytes = match parsed.depfile.as_ref() {
-            Some(depfile) => match async_fs::read(&depfile.path).await {
-                Ok(bytes) if bytes.len() <= MAX_DIRECT_DEPFILE_BYTES => Some(bytes),
-                _ => None,
-            },
-            None => None,
-        };
-        Some(CcDirectPreprocessData::new(
-            &included_paths,
-            embeds_out_dir,
-            depfile_bytes,
-        ))
-    } else {
-        None
-    };
+    let references_out_dir_in_inputs = !out_dir_prefixes.is_empty()
+        && (path_under_out_dir(working_dir, &out_dir_prefixes)
+            || path_under_out_dir(&source_abs, &out_dir_prefixes)
+            || included_paths.iter().any(|path| {
+                let abs = clean_join(working_dir, path);
+                path_under_out_dir(&abs, &out_dir_prefixes)
+            }));
+    let bucket_portable = is_bucket_portable(
+        &parsed,
+        working_dir,
+        &out_dir_prefixes,
+        embeds_out_dir,
+        references_out_dir_in_inputs,
+    );
 
     Ok(Some(PreprocessedForDaemon {
         cache_key,
         output_path: parsed.output_path,
         learned_fingerprint,
         direct,
+        included_paths,
+        start_of_compilation_ns,
+        source_sha256,
+        bucket_portable,
     }))
 }
 
@@ -2398,61 +3391,167 @@ pub enum CcPlan {
 }
 
 /// Parse the invocation and compute its cache key: the compiler runs
-/// twice (`--version`, the preprocessor) and nothing touches the state
-/// database or the cache directory — this is the part of a C compile the
-/// wrapper process owns in every configuration.
+/// fingerprinting and preprocessing (or raw source hashing for
+/// non-preprocessed inputs) and nothing touches the state database or the
+/// cache directory.
 #[cfg(test)]
 pub async fn plan_compile(
     compiler: &ResolvedCompiler,
     compiler_args: &[OsString],
 ) -> stow_types::error::Result<CcPlan> {
-    let expanded_args = expand_response_args(compiler_args)?;
-    let Some(parsed) = ParsedCcInvocation::parse(&expanded_args)? else {
-        return Ok(CcPlan::Passthrough);
-    };
-    let compiler_fingerprint = compiler_fingerprint(compiler).await?;
-    if let Some(depfile) = parsed.depfile.as_ref()
-        && let Some(parent) = depfile.path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        // clang creates the depfile's parent directory while gcc errors on a
-        // missing one; stow follows clang.
-        async_fs::create_dir_all(parent)
-            .await
-            .wrap_err_with(|| format!("create C depfile directory {}", parent.display()))?;
-    }
-    let preprocessed = preprocess_source(compiler, &parsed).await?;
     let working_dir = std::env::current_dir().wrap_err("read the compiler working directory")?;
-    let out_dir_prefixes = out_dir_prefixes_from(std::env::var_os("OUT_DIR").as_deref());
+    let out_dir = std::env::var_os("OUT_DIR");
+    let path_env = std::env::var_os("PATH");
     let ambient_env = collect_compiler_ambient_env();
-    let cache_key = cache_key(
-        &compiler_fingerprint,
-        &compiler.env,
+    match preprocess_for_daemon(
+        compiler,
         &ambient_env,
-        &parsed,
+        path_env.as_deref(),
+        compiler_args,
         &working_dir,
-        &preprocessed,
-        &out_dir_prefixes,
-    );
-    Ok(CcPlan::Keyed {
-        cache_key,
-        output_path: parsed.output_path,
-    })
+        out_dir.as_deref(),
+        None,
+    )
+    .await?
+    {
+        Some(prepared) => Ok(CcPlan::Keyed {
+            cache_key: prepared.cache_key,
+            output_path: prepared.output_path,
+        }),
+        None => Ok(CcPlan::Passthrough),
+    }
 }
 
-/// The stored object at `cache_key`, if there is one. Makes sure the
-/// object directory exists so a later store has somewhere to stage.
+/// A locally cached C/C++ object paired with the compiler diagnostics recorded
+/// alongside it.
+#[derive(Debug, Clone)]
+pub struct CachedCcObject {
+    pub object_path: PathBuf,
+    pub diagnostics: CcDiagnostics,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCcDiagnostics {
+    version: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    stdout_b64: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    stderr_b64: String,
+}
+
+/// Sidecar path storing persisted compiler diagnostics for `cache_key` inside
+/// `cc_dir` (`local/cc/<cache_key>.diag.json`).
+#[must_use]
+pub fn cc_diagnostics_path(cc_dir: &Path, cache_key: &str) -> PathBuf {
+    cc_dir.join(format!("{cache_key}.diag.json"))
+}
+
+/// Sidecar path storing persisted compiler diagnostics for `cache_key` under
+/// `config`.
+#[must_use]
+pub fn cached_diagnostics_path(config: &StowConfig, cache_key: &str) -> PathBuf {
+    cc_diagnostics_path(&config.cc_cache_dir(), cache_key)
+}
+
+/// Atomically persist compiler diagnostics at `diag_path` via temp file +
+/// no-clobber rename (first writer wins, matching object publication).
+///
+/// # Errors
+/// Fails when the sidecar cannot be encoded, written, or moved into place.
+pub fn write_cc_diagnostics_blocking(
+    diag_path: &Path,
+    diagnostics: &CcDiagnostics,
+) -> stow_types::error::Result<()> {
+    let parent = diag_path.parent().ok_or_else(|| {
+        stow_types::stow_error!("C diagnostics path {} has no parent", diag_path.display())
+    })?;
+    std::fs::create_dir_all(parent)
+        .wrap_err_with(|| format!("create C cache directory {}", parent.display()))?;
+    let stored = StoredCcDiagnostics {
+        version: CC_DIAGNOSTICS_SCHEMA_VERSION,
+        stdout_b64: base64::engine::general_purpose::STANDARD.encode(&diagnostics.stdout),
+        stderr_b64: base64::engine::general_purpose::STANDARD.encode(&diagnostics.stderr),
+    };
+    let payload = serde_json::to_vec(&stored).wrap_err("encode C/C++ diagnostics sidecar")?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".diag-")
+        .suffix(".json")
+        .tempfile_in(parent)
+        .wrap_err_with(|| {
+            format!(
+                "create temporary C/C++ diagnostics sidecar in {}",
+                parent.display()
+            )
+        })?;
+    std::io::Write::write_all(&mut temp, &payload)
+        .wrap_err("write temporary C/C++ diagnostics sidecar")?;
+    match temp.persist_noclobber(diag_path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(
+            stow_types::error::Error::from(error.error).wrap_err(format!(
+                "persist C/C++ diagnostics sidecar {}",
+                diag_path.display()
+            )),
+        ),
+    }
+}
+
+/// Load persisted compiler diagnostics from `diag_path`, returning `Ok(None)`
+/// if missing, malformed, or at an unsupported schema version.
+///
+/// # Errors
+/// Returns an error only on unexpected filesystem read failures other than
+/// `NotFound`.
+pub fn read_cc_diagnostics_blocking(
+    diag_path: &Path,
+) -> stow_types::error::Result<Option<CcDiagnostics>> {
+    let bytes = match std::fs::read(diag_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| {
+                format!("read C/C++ diagnostics sidecar {}", diag_path.display())
+            });
+        }
+    };
+    let Ok(stored) = serde_json::from_slice::<StoredCcDiagnostics>(&bytes) else {
+        return Ok(None);
+    };
+    if stored.version != CC_DIAGNOSTICS_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let Ok(stdout) = base64::engine::general_purpose::STANDARD.decode(&stored.stdout_b64) else {
+        return Ok(None);
+    };
+    let Ok(stderr) = base64::engine::general_purpose::STANDARD.decode(&stored.stderr_b64) else {
+        return Ok(None);
+    };
+    Ok(Some(CcDiagnostics { stdout, stderr }))
+}
+
+/// The stored object and diagnostics at `cache_key`, if both exist and pass
+/// schema validation. Makes sure the object directory exists so a later store
+/// has somewhere to stage.
 pub async fn locate_cached_object(
     config: &StowConfig,
     cache_key: &str,
-) -> stow_types::error::Result<Option<PathBuf>> {
+) -> stow_types::error::Result<Option<CachedCcObject>> {
     let cache_path = cc_cache_path(config, cache_key);
+    let diag_path = cached_diagnostics_path(config, cache_key);
     if let Some(parent) = cache_path.parent() {
         async_fs::create_dir_all(parent)
             .await
             .wrap_err_with(|| format!("create C cache directory {}", parent.display()))?;
     }
-    Ok(cache_path.exists().then_some(cache_path))
+    if !cache_path.exists() {
+        return Ok(None);
+    }
+    let diagnostics = smol::unblock(move || read_cc_diagnostics_blocking(&diag_path)).await?;
+    Ok(diagnostics.map(|diagnostics| CachedCcObject {
+        object_path: cache_path,
+        diagnostics,
+    }))
 }
 
 /// Place a stored object at the compiler's output path.
@@ -2490,6 +3589,133 @@ fn expand_response_args_in(
     Ok(expanded)
 }
 
+/// Decode raw response-file bytes, supporting UTF-16LE BOM, UTF-16BE BOM,
+/// UTF-8 BOM, and plain UTF-8.
+fn decode_response_file_bytes(bytes: &[u8]) -> stow_types::error::Result<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if !rest.len().is_multiple_of(2) {
+            return Err(stow_types::stow_error!(
+                "UTF-16LE response file has odd byte length"
+            ));
+        }
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16(&units)
+            .map_err(|error| stow_types::stow_error!("invalid UTF-16LE response file: {error}"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        if !rest.len().is_multiple_of(2) {
+            return Err(stow_types::stow_error!(
+                "UTF-16BE response file has odd byte length"
+            ));
+        }
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16(&units)
+            .map_err(|error| stow_types::stow_error!("invalid UTF-16BE response file: {error}"));
+    }
+    let utf8_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8(utf8_bytes.to_vec())
+        .map_err(|error| stow_types::stow_error!("invalid UTF-8 response file: {error}"))
+}
+
+/// Tokenize a GCC/Clang `@response` file.
+///
+/// Unlike POSIX shell splitting, `#` is never a comment delimiter and
+/// backslashes only escape quote/whitespace/backslash metacharacters (leaving
+/// ordinary Windows path separators like `C:\Users\src\foo.c` intact).
+fn tokenize_response_file(input: &str) -> stow_types::error::Result<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote = Quote::None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Quote::None => {
+                if ch.is_ascii_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if ch == '\'' {
+                    in_token = true;
+                    quote = Quote::Single;
+                } else if ch == '"' {
+                    in_token = true;
+                    quote = Quote::Double;
+                } else if ch == '\\' {
+                    in_token = true;
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, ' ' | '\t' | '"' | '\'' | '\\') {
+                            current.push(next);
+                            chars.next();
+                        } else {
+                            current.push('\\');
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    in_token = true;
+                    current.push(ch);
+                }
+            }
+            Quote::Single => {
+                if ch == '\'' {
+                    quote = Quote::None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Quote::Double => {
+                if ch == '"' {
+                    quote = Quote::None;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\') {
+                            current.push(next);
+                            chars.next();
+                        } else {
+                            current.push('\\');
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+        }
+    }
+
+    if quote != Quote::None {
+        return Err(stow_types::stow_error!(
+            "unterminated quote in C compiler response file"
+        ));
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
 fn expand_response_arg(
     arg: &OsString,
     cwd: &Path,
@@ -2519,14 +3745,12 @@ fn expand_response_arg(
     } else {
         cwd.join(path)
     };
-    let contents = std::fs::read_to_string(&resolved)
+    let raw_bytes = std::fs::read(&resolved)
         .wrap_err_with(|| format!("read C compiler response file {}", resolved.display()))?;
-    let tokens = shell_words::split(&contents).map_err(|error| {
-        stow_types::stow_error!(
-            "parse C compiler response file {}: {error}",
-            resolved.display()
-        )
-    })?;
+    let contents = decode_response_file_bytes(&raw_bytes)
+        .wrap_err_with(|| format!("decode C compiler response file {}", resolved.display()))?;
+    let tokens = tokenize_response_file(&contents)
+        .wrap_err_with(|| format!("parse C compiler response file {}", resolved.display()))?;
     for token in tokens {
         let nested = OsString::from(token);
         expand_response_arg(&nested, cwd, depth + 1, output)?;
@@ -2546,6 +3770,7 @@ fn expand_response_arg(
 pub struct StagedCcObject {
     cache_key: String,
     staged: StagedObject,
+    diagnostics: CcDiagnostics,
 }
 
 /// Clone the compiled object `source`, already opened and checked by
@@ -2558,6 +3783,7 @@ pub async fn stage_opened_object(
     cache_path: &Path,
     source: std::fs::File,
     label: &Path,
+    diagnostics: CcDiagnostics,
 ) -> stow_types::error::Result<StagedCcObject> {
     let cache_key = cache_path
         .file_stem()
@@ -2573,21 +3799,36 @@ pub async fn stage_opened_object(
     let label = label.to_path_buf();
     let staged =
         smol::unblock(move || stage_open_object_blocking(&cache_path, &source, &label)).await?;
-    Ok(StagedCcObject { cache_key, staged })
+    Ok(StagedCcObject {
+        cache_key,
+        staged,
+        diagnostics,
+    })
 }
 
-/// Publish a staged object at its key, add it to the shared LRU and run
-/// the post-store eviction pass.
+/// Publish a staged object and its diagnostics sidecar at its key, add it to
+/// the shared LRU and run the post-store eviction pass.
 ///
 /// # Errors
-/// A rename that fails, or the state database.
+/// A sidecar write or rename that fails, or the state database.
 pub async fn publish_staged_object(
     config: &StowConfig,
     staged: StagedCcObject,
 ) -> stow_types::error::Result<()> {
-    let StagedCcObject { cache_key, staged } = staged;
+    let StagedCcObject {
+        cache_key,
+        staged,
+        diagnostics,
+    } = staged;
     let cache_path = staged.cache_path.clone();
-    smol::unblock(move || staged.publish()).await?;
+    let diag_path = cached_diagnostics_path(config, &cache_key);
+    // Write diagnostics sidecar before moving `.o` into place so any reader
+    // that observes `.o` also observes its diagnostics sidecar.
+    smol::unblock(move || {
+        write_cc_diagnostics_blocking(&diag_path, &diagnostics)?;
+        staged.publish()
+    })
+    .await?;
     let size_bytes = async_fs::metadata(&cache_path)
         .await
         .wrap_err_with(|| format!("stat stored C/C++ object {}", cache_path.display()))?
@@ -2619,6 +3860,7 @@ pub enum CcRecord {
         cache_key: String,
         staged: Option<StagedCcObject>,
         direct_manifest: Option<Box<PendingDirectManifest>>,
+        bucket_portable: bool,
     },
 }
 
@@ -2662,6 +3904,7 @@ pub async fn write_record(config: &StowConfig, cc_cache: &CcDaemonCache, record:
             cache_key,
             staged,
             direct_manifest,
+            bucket_portable,
         } => {
             let stored = match staged {
                 Some(staged) => publish_staged_object(config, staged).await,
@@ -2687,7 +3930,9 @@ pub async fn write_record(config: &StowConfig, cc_cache: &CcDaemonCache, record:
                     record_direct_manifest(config, cc_cache, *pending).await,
                 );
             }
-            crate::bucket_cache::enqueue_cc_upload(config, &cache_key);
+            if bucket_portable {
+                crate::bucket_cache::enqueue_cc_upload(config, &cache_key);
+            }
             crate::log_nonfatal_result(
                 "failed to record C/C++ cache miss stats",
                 crate::stats::record_miss(config, &format!("cc:{cache_key}")).await,
@@ -2918,7 +4163,10 @@ fn stage_open_object_blocking(
 /// cache entry's bytes is left in place, and any other gets a clone of
 /// the entry staged beside it, so concurrent serves of one output all
 /// succeed and none replaces an object another already placed
-/// (stow#1444). `None` when the output already held the bytes.
+/// (stow#1444). Stamps the materialized output's mtime to `now` on BOTH
+/// newly placed and kept outputs so `make`/`ninja`/`cmake` incremental
+/// builds never observe a stale reflink timestamp. `None` when the output
+/// already held the bytes.
 fn serve_cached_object_blocking(
     cache_path: &Path,
     output_path: &Path,
@@ -2944,6 +4192,10 @@ fn serve_cached_object_blocking(
             } else {
                 Placement::Cloned
             };
+            let file = crate::inject::open_to_read_and_stamp(&path)
+                .wrap_err_with(|| format!("open staged C/C++ object {}", path.display()))?;
+            crate::inject::stamp_materialized_mtime(&file, &path)?;
+            drop(file);
             Ok(tempfile::NamedTempFile::from_parts(placement, path))
         },
     )
@@ -2954,17 +4206,22 @@ fn serve_cached_object_blocking(
             output_path.display()
         )
     })?;
-    let crate::inject::Served::Placed(placement) = served else {
-        return Ok(None);
-    };
-    if placement == Placement::Copied {
-        tracing::debug!(
-            source = %cache_path.display(),
-            destination = %output_path.display(),
-            "filesystem cannot clone; copied C/C++ object bytes"
-        );
+    match served {
+        crate::inject::Served::Kept(found) => {
+            crate::inject::stamp_materialized_mtime(&found, output_path)?;
+            Ok(None)
+        }
+        crate::inject::Served::Placed(placement) => {
+            if placement == Placement::Copied {
+                tracing::debug!(
+                    source = %cache_path.display(),
+                    destination = %output_path.display(),
+                    "filesystem cannot clone; copied C/C++ object bytes"
+                );
+            }
+            Ok(Some(placement))
+        }
     }
-    Ok(Some(placement))
 }
 
 /// Whether `found`, the file open at `output_path`, already holds the
@@ -3096,30 +4353,212 @@ async fn touch_cc_cache_entry(
     Ok(())
 }
 
-async fn compiler_fingerprint(compiler: &ResolvedCompiler) -> stow_types::error::Result<Vec<u8>> {
-    let output = Command::new(&compiler.program)
+fn hash_compiler_binary(path: &Path) -> stow_types::error::Result<[u8; 32]> {
+    let mut file = std::fs::File::open(path)
+        .wrap_err_with(|| format!("open compiler binary {} for fingerprinting", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buf)
+            .wrap_err_with(|| format!("read compiler binary {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn encode_compiler_fingerprint(
+    role: DriverRole,
+    driver_name: &str,
+    version_stdout: &[u8],
+    dumpmachine: Option<&[u8]>,
+    binary_digest: Option<&[u8; 32]>,
+    apple_sdk_path: Option<&Path>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        64 + driver_name.len() + version_stdout.len() + dumpmachine.map_or(0, <[u8]>::len),
+    );
+    out.extend_from_slice(b"stow-cc-fp-v2");
+    push_len_prefixed(&mut out, role.tag().as_bytes());
+    push_len_prefixed(&mut out, driver_name.as_bytes());
+    push_len_prefixed(&mut out, version_stdout);
+    match dumpmachine {
+        Some(triple) => {
+            out.push(1);
+            push_len_prefixed(&mut out, triple);
+        }
+        None => out.push(0),
+    }
+    match binary_digest {
+        Some(digest) => {
+            out.push(1);
+            out.extend_from_slice(digest);
+        }
+        None => out.push(0),
+    }
+    match apple_sdk_path {
+        Some(sdk) => {
+            out.push(1);
+            let encoded = os_bytes::encode(sdk.as_os_str());
+            push_len_prefixed(&mut out, &encoded);
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
+}
+
+/// Synchronously probe the canonical compiler fingerprint (driver role &
+/// basename, `--version`, `-dumpmachine` when supported, real compiler binary
+/// BLAKE3 digest, and macOS SDK path for Apple xcrun shims) so `build_script_cache`
+/// and C/C++ caching share one consistent [`CcDaemonCache`] fingerprint format.
+///
+/// # Errors
+/// Fails when `--version` fails or the real compiler binary cannot be read.
+pub fn probe_compiler_fingerprint_blocking(
+    key: &CompilerFingerprintKey,
+    compiler: &OsStr,
+    compiler_env: &[(OsString, OsString)],
+    ambient_env: &[(OsString, OsString)],
+) -> stow_types::error::Result<Vec<u8>> {
+    let (role, driver_name) = driver_identity(compiler);
+    let version_output = std::process::Command::new(key.invoked_path())
         .arg("--version")
-        .envs(compiler.env.iter().cloned())
+        .envs(ambient_env.iter().cloned())
+        .envs(compiler_env.iter().cloned())
         .output()
-        .await
         .wrap_err("spawn compiler --version")?;
-    if !output.status.success() {
+    if !version_output.status.success() {
         return Err(stow_types::stow_error!(
             "compiler --version failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&version_output.stderr)
         ));
     }
-    Ok(output.stdout)
+    let dumpmachine = std::process::Command::new(key.invoked_path())
+        .arg("-dumpmachine")
+        .envs(ambient_env.iter().cloned())
+        .envs(compiler_env.iter().cloned())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| trim_ascii_bytes(&out.stdout).to_vec())
+        .filter(|bytes| !bytes.is_empty());
+    let binary_digest = hash_compiler_binary(key.real_path())?;
+    Ok(encode_compiler_fingerprint(
+        role,
+        &driver_name,
+        &version_output.stdout,
+        dumpmachine.as_deref(),
+        Some(&binary_digest),
+        key.apple_sdk_path.as_deref(),
+    ))
+}
+
+async fn compiler_fingerprint(
+    compiler: &ResolvedCompiler,
+    ambient_env: &[(OsString, OsString)],
+    path_env: Option<&OsStr>,
+    working_dir: &Path,
+) -> stow_types::error::Result<Vec<u8>> {
+    let (role, driver_name) = driver_identity(&compiler.program);
+
+    let version_fut = async {
+        let output = Command::new(&compiler.program)
+            .arg("--version")
+            .envs(ambient_env.iter().cloned())
+            .envs(compiler.env.iter().cloned())
+            .current_dir(working_dir)
+            .output()
+            .await
+            .wrap_err("spawn compiler --version")?;
+        if !output.status.success() {
+            return Err(stow_types::stow_error!(
+                "compiler --version failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(output.stdout)
+    };
+
+    let dumpmachine_fut = async {
+        Command::new(&compiler.program)
+            .arg("-dumpmachine")
+            .envs(ambient_env.iter().cloned())
+            .envs(compiler.env.iter().cloned())
+            .current_dir(working_dir)
+            .output()
+            .await
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| trim_ascii_bytes(&out.stdout).to_vec())
+            .filter(|bytes| !bytes.is_empty())
+    };
+
+    let program_owned = compiler.program.clone();
+    let compiler_env_owned = compiler.env.clone();
+    let ambient_env_owned = ambient_env.to_vec();
+    let path_env_owned = path_env.map(OsStr::to_os_string);
+    let cwd_owned = working_dir.to_path_buf();
+    let binary_fut = smol::unblock(move || {
+        let key = resolve_compiler_fingerprint_key(
+            &program_owned,
+            &compiler_env_owned,
+            &ambient_env_owned,
+            path_env_owned.as_deref(),
+            &cwd_owned,
+        );
+        let Some(key) = key else {
+            return Ok::<_, stow_types::error::Error>((None, None));
+        };
+        let digest = hash_compiler_binary(key.real_path())?;
+        Ok((Some(digest), key.apple_sdk_path))
+    });
+
+    let (version_res, dumpmachine, binary_res) =
+        futures_util::future::join3(version_fut, dumpmachine_fut, binary_fut).await;
+    let version_stdout = version_res?;
+    let (binary_digest, apple_sdk_path) = binary_res?;
+
+    Ok(encode_compiler_fingerprint(
+        role,
+        &driver_name,
+        &version_stdout,
+        dumpmachine.as_deref(),
+        binary_digest.as_ref(),
+        apple_sdk_path.as_deref(),
+    ))
 }
 
 async fn preprocess_source(
     compiler: &ResolvedCompiler,
+    ambient_env: &[(OsString, OsString)],
     parsed: &ParsedCcInvocation,
+    working_dir: &Path,
 ) -> stow_types::error::Result<Vec<u8>> {
     let mut command = Command::new(&compiler.program);
     command
         .args(&parsed.preprocess_args)
-        .envs(compiler.env.iter().cloned());
+        .envs(ambient_env.iter().cloned())
+        .envs(compiler.env.iter().cloned())
+        .current_dir(working_dir);
     if let Some(depfile) = parsed.depfile.as_ref() {
         depfile.append_compiler_args(&mut command);
     }
@@ -3484,12 +4923,171 @@ fn hash_preprocessed_normalized(hasher: &mut Sha256, preprocessed: &[u8], prefix
     }
 }
 
+fn has_out_dir_in_non_marker_lines(bytes: &[u8], out_dir_prefixes: &[String]) -> bool {
+    if out_dir_prefixes.is_empty() {
+        return false;
+    }
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        if parse_line_marker(line).is_some() {
+            continue;
+        }
+        if out_dir_prefixes
+            .iter()
+            .any(|prefix| bytes_contains_subslice(line, prefix.as_bytes()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_slash_path(path: &str) -> String {
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn path_under_out_dir(path: &Path, out_dir_prefixes: &[String]) -> bool {
+    if out_dir_prefixes.is_empty() {
+        return false;
+    }
+    let check = |candidate: &Path| {
+        let norm = normalize_slash_path(&candidate.to_string_lossy());
+        out_dir_prefixes
+            .iter()
+            .any(|prefix| path_matches_prefix(&norm, &normalize_slash_path(prefix)))
+    };
+    check(path) || std::fs::canonicalize(path).is_ok_and(|canonical| check(&canonical))
+}
+
+fn collect_debug_prefix_maps(compile_hash_args: &[OsString]) -> Vec<(String, String)> {
+    let mut maps = Vec::new();
+    for arg in compile_hash_args {
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        let rest = text
+            .strip_prefix("-fdebug-prefix-map=")
+            .or_else(|| text.strip_prefix("-ffile-prefix-map="));
+        if let Some(mapping) = rest
+            && let Some((old, new)) = mapping.split_once('=')
+        {
+            let old_norm = normalize_slash_path(old);
+            let new_norm = normalize_slash_path(new);
+            if !old_norm.is_empty() {
+                maps.push((old_norm, new_norm));
+            }
+        }
+    }
+    maps
+}
+
+fn path_covered_by_debug_prefix_maps(path: &Path, maps: &[(String, String)]) -> bool {
+    let check = |candidate: &Path| {
+        let norm = normalize_slash_path(&candidate.to_string_lossy());
+        maps.iter()
+            .any(|(old, new)| path_matches_prefix(&norm, old) && !new.contains(&norm))
+    };
+    check(path) || std::fs::canonicalize(path).is_ok_and(|canonical| check(&canonical))
+}
+
+fn has_remapped_debug_compilation_dir(
+    cwd: &Path,
+    out_dir_prefixes: &[String],
+    compile_hash_args: &[OsString],
+) -> bool {
+    let cwd_norm = normalize_slash_path(&cwd.to_string_lossy());
+    let mut iter = compile_hash_args.iter();
+    while let Some(arg) = iter.next() {
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        let dir = text.strip_prefix("-fdebug-compilation-dir=").or_else(|| {
+            if text == "-Xclang" {
+                match iter.next().and_then(|v| v.to_str()) {
+                    Some(v) if v.starts_with("-fdebug-compilation-dir=") => {
+                        v.strip_prefix("-fdebug-compilation-dir=")
+                    }
+                    Some("-fdebug-compilation-dir") => {
+                        let _ = iter.next(); // expecting "-Xclang"
+                        iter.next().and_then(|v| v.to_str())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+        if let Some(dir) = dir {
+            let dir_norm = normalize_slash_path(dir);
+            if !dir_norm.is_empty()
+                && !path_matches_prefix(&dir_norm, &cwd_norm)
+                && !out_dir_prefixes
+                    .iter()
+                    .any(|p| path_matches_prefix(&dir_norm, &normalize_slash_path(p)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a compiled C/C++ object is portable across machines and safe to
+/// upload to a shared remote bucket:
+/// - rejects host-tuned builds (`-march=native`, `-mcpu=native`, `-mtune=native`),
+/// - rejects objects whose preprocessed/raw code embeds `OUT_DIR` (e.g. `__FILE__`),
+/// - rejects objects with debug info (`-g`) whose `cwd` or referenced `OUT_DIR`
+///   is not remapped via `-fdebug-prefix-map` / `-ffile-prefix-map` /
+///   `-fdebug-compilation-dir`.
+#[must_use]
+pub fn is_bucket_portable(
+    parsed: &ParsedCcInvocation,
+    cwd: &Path,
+    out_dir_prefixes: &[String],
+    embeds_out_dir: bool,
+    references_out_dir_in_inputs: bool,
+) -> bool {
+    if parsed.uses_native_cpu || embeds_out_dir {
+        return false;
+    }
+    if parsed.records_working_dir {
+        let maps = collect_debug_prefix_maps(&parsed.compile_hash_args);
+        let cwd_remapped = path_covered_by_debug_prefix_maps(cwd, &maps)
+            || has_remapped_debug_compilation_dir(cwd, out_dir_prefixes, &parsed.compile_hash_args);
+        if !cwd_remapped {
+            return false;
+        }
+        if references_out_dir_in_inputs
+            && !out_dir_prefixes
+                .iter()
+                .any(|prefix| path_covered_by_debug_prefix_maps(Path::new(prefix), &maps))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// The key covers everything that shapes the object: compiler fingerprint,
-/// effective codegen-affecting environment (deployment targets, SDK/driver
-/// overrides, `SOURCE_DATE_EPOCH`, etc., excluding pure include/toolchain
-/// search paths), compile flags, optional working directory, and preprocessed
-/// source. `preprocessed` keeps its line markers (`# <line> "<file>"`): they
-/// carry the source and header paths and the line numbers `__builtin_LINE()`,
+/// input language tag, effective codegen-affecting environment (deployment
+/// targets, SDK/driver overrides, `SOURCE_DATE_EPOCH`, etc., excluding pure
+/// include/toolchain search paths), compile flags, optional working directory,
+/// and preprocessed source (or raw source bytes for non-preprocessed inputs).
+/// Preprocessed input keeps its line markers (`# <line> "<file>"`): they carry
+/// the source and header paths and the line numbers `__builtin_LINE()`,
 /// `__builtin_FILE()` and the `.file` / debug line tables are compiled from,
 /// none of which survive `-P`. Ephemeral Cargo `OUT_DIR` prefixes inside
 /// codegen env values, `compile_hash_args`, `working_dir`, and preprocessor
@@ -3502,12 +5100,14 @@ fn cache_key(
     ambient_env: &[(OsString, OsString)],
     parsed: &ParsedCcInvocation,
     working_dir: &Path,
-    preprocessed: &[u8],
+    key_input: &[u8],
     out_dir_prefixes: &[String],
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"stow-cc-v4");
+    hasher.update(b"stow-cc-v5");
     hash_bytes(&mut hasher, compiler_fingerprint);
+    hasher.update(b"input-language");
+    hash_str(&mut hasher, parsed.input_language.tag());
 
     hasher.update(b"codegen-env");
     let codegen_env = effective_codegen_env(compiler_env, ambient_env);
@@ -3534,8 +5134,13 @@ fn cache_key(
         let normalized = normalize_out_dir_path(&encoded, out_dir_prefixes);
         hash_str(&mut hasher, &normalized);
     }
-    hasher.update(b"preprocessed");
-    hash_preprocessed_normalized(&mut hasher, preprocessed, out_dir_prefixes);
+    if parsed.input_language.needs_preprocess() {
+        hasher.update(b"preprocessed");
+        hash_preprocessed_normalized(&mut hasher, key_input, out_dir_prefixes);
+    } else {
+        hasher.update(b"raw-source");
+        hash_bytes(&mut hasher, key_input);
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -3547,6 +5152,61 @@ fn debug_info_enabled(args: &[OsString]) -> bool {
         .filter_map(|arg| arg.to_str())
         .rfind(|arg| arg.starts_with("-g"))
         .is_some_and(|arg| arg != "-g0")
+}
+
+fn uses_native_cpu_flag(arg: &str) -> bool {
+    matches!(arg, "-march=native" | "-mcpu=native" | "-mtune=native")
+}
+
+fn is_msvc_attached_flag(arg: &str) -> bool {
+    const PREFIXES: &[&str] = &["-Fo", "-Fd", "-FI", "-Fe", "-Fm", "-Fp", "-FR", "-Fr"];
+    PREFIXES.iter().any(|prefix| arg.starts_with(prefix))
+}
+
+fn is_passthrough_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-P" | "-gsplit-dwarf"
+            | "--coverage"
+            | "-ftest-coverage"
+            | "-fprofile-arcs"
+            | "-fcoverage-mapping"
+            | "-save-temps"
+            | "--save-temps"
+            | "-fmodules"
+            | "-fmodules-ts"
+            | "-fcxx-modules"
+            | "-fimplicit-modules"
+            | "-include-pch"
+            | "-include-pth"
+            | "-fsyntax-only"
+            | "-###"
+            | "-E"
+            | "-S"
+            | "-ftime-report"
+            | "-H"
+            | "-showIncludes"
+            | "/showIncludes"
+            | "-MTd"
+            | "-MDd"
+            | "-"
+    ) || arg.starts_with("-gsplit-dwarf=")
+        || arg.starts_with("-fprofile-generate")
+        || arg.starts_with("-fprofile-instr-generate")
+        || arg.starts_with("-fprofile-use")
+        || arg.starts_with("-fprofile-sample-use")
+        || arg.starts_with("-fauto-profile")
+        || arg.starts_with("-save-temps=")
+        || arg.starts_with("--save-temps=")
+        || arg.starts_with("-fmodule-file")
+        || arg.starts_with("-fprebuilt-module-path")
+        || arg.starts_with("-include-pch=")
+        || arg.starts_with("-include-pth=")
+        || arg.starts_with("-fpch-")
+        || arg.starts_with("-fdump-")
+        || arg.starts_with("-ftime-trace")
+        || arg.starts_with("-fplugin")
+        || is_msvc_attached_flag(arg)
 }
 
 fn hash_bytes(hasher: &mut Sha256, value: &[u8]) {
@@ -3577,6 +5237,15 @@ fn preprocess_flag_normalizes_out_dir(flag: &str) -> bool {
 }
 
 fn split_preprocess_only_attached_flag(arg: &str) -> Option<(&'static str, &str)> {
+    if arg.starts_with("-include-pch")
+        || arg.starts_with("-include-pth")
+        || arg.starts_with("-isystem-after")
+        || arg.starts_with("-iwithsysroot")
+        || arg.starts_with("-iframeworkwithsysroot")
+        || is_msvc_attached_flag(arg)
+    {
+        return None;
+    }
     PREPROCESS_ONLY_FLAGS_WITH_VALUE.iter().find_map(|&prefix| {
         (arg.len() > prefix.len() && arg.starts_with(prefix))
             .then(|| (prefix, &arg[prefix.len()..]))
@@ -3586,12 +5255,15 @@ fn split_preprocess_only_attached_flag(arg: &str) -> Option<(&'static str, &str)
 struct CcArgParser {
     source_path: Option<PathBuf>,
     output_path: Option<PathBuf>,
+    current_x_lang: Option<String>,
+    source_x_lang: Option<String>,
     depfile_options: DepfileOptions,
     preprocess_args: Vec<OsString>,
     compile_hash_args: Vec<OsString>,
     direct_preprocess_args: Vec<DirectPreprocessArg>,
     direct_eligible: bool,
     seen_compile_flag: bool,
+    uses_native_cpu: bool,
 }
 
 impl CcArgParser {
@@ -3599,12 +5271,15 @@ impl CcArgParser {
         Self {
             source_path: None,
             output_path: None,
+            current_x_lang: None,
+            source_x_lang: None,
             depfile_options: DepfileOptions::default(),
             preprocess_args: Vec::new(),
             compile_hash_args: Vec::new(),
             direct_preprocess_args: Vec::new(),
             direct_eligible: true,
             seen_compile_flag: false,
+            uses_native_cpu: false,
         }
     }
 
@@ -3619,6 +5294,61 @@ impl CcArgParser {
         });
     }
 
+    fn apply_x_lang(&mut self, lang: &str) {
+        self.current_x_lang = if lang == "none" {
+            None
+        } else {
+            Some(lang.to_owned())
+        };
+    }
+
+    fn consume_compile_flag_with_value(
+        &mut self,
+        flag: &str,
+        arg: &OsString,
+        value: &OsString,
+    ) -> bool {
+        if flag == "-x" {
+            let Some(lang) = value.to_str() else {
+                return false;
+            };
+            self.apply_x_lang(lang);
+        } else if flag == "-Xclang"
+            && value.to_str().is_some_and(|v| {
+                matches!(
+                    v,
+                    "-include-pch"
+                        | "-include-pth"
+                        | "-load"
+                        | "-add-plugin"
+                        | "-plugin"
+                        | "-ftime-trace"
+                        | "-emit-pch"
+                )
+            })
+        {
+            return false;
+        } else if (flag == "-Xpreprocessor" && value.to_str().is_some_and(|v| v.starts_with("-M")))
+            || matches!(
+                flag,
+                "-working-directory"
+                    | "-ivfsoverlay"
+                    | "-specs"
+                    | "-imultilib"
+                    | "-isystem-after"
+                    | "-iwithsysroot"
+                    | "-iframeworkwithsysroot"
+            )
+        {
+            self.direct_eligible = false;
+        }
+        self.preprocess_args.push(arg.clone());
+        self.preprocess_args.push(value.clone());
+        self.compile_hash_args.push(arg.clone());
+        self.compile_hash_args.push(value.clone());
+        true
+    }
+
     fn consume_arg(
         &mut self,
         arg: &OsString,
@@ -3627,6 +5357,9 @@ impl CcArgParser {
         let Some(arg_str) = arg.to_str() else {
             return Ok(false);
         };
+        if is_passthrough_flag(arg_str) {
+            return Ok(false);
+        }
         match self.depfile_options.consume(arg_str, iter)? {
             DepfileArg::Consumed => return Ok(true),
             DepfileArg::Passthrough => return Ok(false),
@@ -3652,15 +5385,18 @@ impl CcArgParser {
                 let Some(value) = iter.next() else {
                     return Err(stow_types::stow_error!("missing value after {arg_str}"));
                 };
-                if flag == "-Xpreprocessor" && value.to_str().is_some_and(|v| v.starts_with("-M")) {
-                    self.direct_eligible = false;
+                if !self.consume_compile_flag_with_value(flag, arg, value) {
+                    return Ok(false);
                 }
-                self.preprocess_args.push(arg.clone());
-                self.preprocess_args.push(value.clone());
-                self.compile_hash_args.push(arg.clone());
-                self.compile_hash_args.push(value.clone());
             }
-            value if value.starts_with("-o") && value.len() > 2 => {
+            value if value.starts_with("-x") && value.len() > 2 => {
+                self.apply_x_lang(&value[2..]);
+                self.preprocess_args.push(arg.clone());
+                self.compile_hash_args.push(arg.clone());
+            }
+            value
+                if value.starts_with("-o") && value.len() > 2 && !value.starts_with("-objcmt") =>
+            {
                 self.output_path = Some(PathBuf::from(&value[2..]));
             }
             value if split_preprocess_only_attached_flag(value).is_some() => {
@@ -3670,8 +5406,14 @@ impl CcArgParser {
                 self.record_preprocess_flag(flag, OsString::from(attached));
             }
             value if value.starts_with('-') => {
-                if value.starts_with("-Wp,")
-                    && (value.starts_with("-Wp,-M") || value.contains(",-M"))
+                if uses_native_cpu_flag(value) {
+                    self.uses_native_cpu = true;
+                }
+                if (value.starts_with("-Wp,")
+                    && (value.starts_with("-Wp,-M") || value.contains(",-M")))
+                    || value.starts_with("-working-directory=")
+                    || value.starts_with("-ivfsoverlay=")
+                    || value.starts_with("-specs=")
                 {
                     self.direct_eligible = false;
                 }
@@ -3683,6 +5425,7 @@ impl CcArgParser {
                     return Ok(false);
                 }
                 self.source_path = Some(PathBuf::from(arg));
+                self.source_x_lang = self.current_x_lang.clone();
                 self.preprocess_args.push(arg.clone());
             }
         }
@@ -3691,6 +5434,18 @@ impl CcArgParser {
 }
 
 impl ParsedCcInvocation {
+    /// Parse a GCC/Clang compile invocation for `compiler`, passing through
+    /// MSVC-style drivers (`cl.exe`, `clang-cl`) before inspecting GCC flags.
+    pub fn parse_for_compiler(
+        compiler: &OsStr,
+        args: &[OsString],
+    ) -> stow_types::error::Result<Option<Self>> {
+        if is_msvc_style_driver(compiler) {
+            return Ok(None);
+        }
+        Self::parse(args)
+    }
+
     pub fn parse(args: &[OsString]) -> stow_types::error::Result<Option<Self>> {
         if args.is_empty()
             || args
@@ -3719,23 +5474,40 @@ impl ParsedCcInvocation {
         if parser.depfile_options.side_options_without_mode() {
             return Ok(None);
         }
-        if source_path.as_os_str() == "-" {
+        let input_language = if let Some(lang) = parser.source_x_lang.as_deref() {
+            let Some(resolved) = InputLanguage::from_x_flag(lang) else {
+                return Ok(None);
+            };
+            resolved
+        } else {
+            let Some(resolved) = InputLanguage::from_source_path(&source_path) else {
+                return Ok(None);
+            };
+            resolved
+        };
+        let depfile = parser.depfile_options.build(&output_path);
+        if input_language.needs_preprocess() {
+            // No `-P`: the line markers stay in the preprocessed text the key hashes.
+            parser.preprocess_args.push(OsString::from("-E"));
+        } else {
+            if depfile.is_some() {
+                return Ok(None);
+            }
             parser.direct_eligible = false;
         }
-        let depfile = parser.depfile_options.build(&output_path);
-        // No `-P`: the line markers stay in the preprocessed text the key hashes.
-        parser.preprocess_args.push(OsString::from("-E"));
         let records_working_dir = debug_info_enabled(&parser.compile_hash_args);
 
         Ok(Some(Self {
             source_path,
             output_path,
+            input_language,
             depfile,
             preprocess_args: parser.preprocess_args,
             compile_hash_args: parser.compile_hash_args,
             direct_preprocess_args: parser.direct_preprocess_args,
             direct_eligible: parser.direct_eligible,
             records_working_dir,
+            uses_native_cpu: parser.uses_native_cpu,
         }))
     }
 }
@@ -3798,9 +5570,10 @@ mod tests {
     #[cfg(unix)]
     async fn store(config: &StowConfig, cache_path: &std::path::Path, output: &std::path::Path) {
         let source = std::fs::File::open(output).expect("open the compiled object");
-        let staged = super::stage_opened_object(cache_path, source, output)
-            .await
-            .expect("stage the compiled object");
+        let staged =
+            super::stage_opened_object(cache_path, source, output, super::CcDiagnostics::default())
+                .await
+                .expect("stage the compiled object");
         super::publish_staged_object(config, staged)
             .await
             .expect("publish the compiled object");
@@ -4477,8 +6250,11 @@ mod tests {
             let parsed = ParsedCcInvocation::parse(&compile_args)
                 .expect("parse")
                 .expect("cacheable");
-            let fingerprint = super::compiler_fingerprint(&cc).await.expect("fingerprint");
-            let preprocessed = super::preprocess_source(&cc, &parsed)
+            let fingerprint =
+                super::compiler_fingerprint(&cc, &[], std::env::var_os("PATH").as_deref(), &work)
+                    .await
+                    .expect("fingerprint");
+            let preprocessed = super::preprocess_source(&cc, &[], &parsed, &work)
                 .await
                 .expect("preprocess");
             let prefixes = super::out_dir_prefixes_from(Some(root.as_os_str()));
@@ -4565,11 +6341,11 @@ mod tests {
         // daemon records the hit.
         let (second_key, output_path) = plan(&cc, &compiler_args).await;
         assert_eq!(second_key, cache_key);
-        let cache_path = super::locate_cached_object(&config, &cache_key)
+        let cached = super::locate_cached_object(&config, &cache_key)
             .await
             .expect("look the key up")
             .expect("the second compile must be a cache hit");
-        super::serve_cached_object(&cache_path, &output_path)
+        super::serve_cached_object(&cached.object_path, &output_path)
             .await
             .expect("serve the cached object");
         super::write_record(
@@ -4958,6 +6734,7 @@ mod tests {
             let prep = super::preprocess_for_daemon(
                 &resolved_cc,
                 &ambient_env,
+                std::env::var_os("PATH").as_deref(),
                 compile_args,
                 &cwd,
                 out_dir.as_deref(),
@@ -4986,27 +6763,29 @@ mod tests {
             assert!(status.success());
             let cache_path = super::cached_object_path(&self.config, &prep.cache_key);
             store(&self.config, &cache_path, object).await;
-            let direct = prep.direct.expect("direct preprocess data");
-            let out_dir_prefixes = super::out_dir_prefixes_from(out_dir.as_deref());
-            super::record_direct_manifest(
-                &self.config,
-                &self.cc_cache,
-                super::PendingDirectManifest {
-                    cache_key: prep.cache_key.clone(),
-                    compiler_fingerprint: fp,
-                    compiler_env,
-                    ambient_env,
-                    parsed: flight.parsed,
-                    cwd,
-                    out_dir,
-                    out_dir_prefixes,
-                    included_paths: direct.included_paths().expect("decode paths"),
-                    embeds_out_dir: direct.embeds_out_dir,
-                    depfile_bytes: direct.depfile_bytes,
-                },
-            )
-            .await
-            .expect("record direct manifest");
+            if let Some(direct) = prep.direct {
+                let out_dir_prefixes = super::out_dir_prefixes_from(out_dir.as_deref());
+                super::record_direct_manifest(
+                    &self.config,
+                    &self.cc_cache,
+                    super::PendingDirectManifest {
+                        cache_key: prep.cache_key.clone(),
+                        compiler_fingerprint: fp,
+                        compiler_env,
+                        ambient_env,
+                        parsed: flight.parsed,
+                        cwd,
+                        out_dir,
+                        out_dir_prefixes,
+                        included_paths: prep.included_paths,
+                        embeds_out_dir: direct.embeds_out_dir,
+                        depfile_bytes: direct.depfile_bytes,
+                        start_of_compilation_ns: prep.start_of_compilation_ns,
+                    },
+                )
+                .await
+                .expect("record direct manifest");
+            }
             prep.cache_key
         }
     }
@@ -5046,7 +6825,10 @@ mod tests {
 
         let first_key = fx.compile_and_store_miss(&compile_args, &object).await;
         let cold_count = fx.calls().len();
-        assert_eq!(cold_count, 3, "cold compile runs --version, -E, and -c");
+        assert_eq!(
+            cold_count, 4,
+            "cold compile runs --version, -dumpmachine, -E, and -c"
+        );
 
         // Warm rebuild after deleting `build/`: direct hit with ZERO cc spawns.
         std::fs::remove_dir_all(&build).expect("clean build dir");
@@ -5063,7 +6845,7 @@ mod tests {
             .await
             .expect("locate")
             .expect("cached object");
-        super::serve_cached_object(&cached, &object)
+        super::serve_cached_object(&cached.object_path, &object)
             .await
             .expect("serve object");
 
@@ -5081,7 +6863,7 @@ mod tests {
         );
 
         // Modify included header: direct mode misses, falls back to `-E`, and
-        // still skips `--version` via the daemon-cached fingerprint.
+        // still skips `--version` and `-dumpmachine` via the daemon-cached fingerprint.
         std::fs::write(&header, "#define VALUE 99\n").expect("modify value.h");
         let super::DaemonCcPlan::NeedPreprocess { flight } = fx.plan(&compile_args) else {
             panic!("modified header must invalidate direct hit");
@@ -5091,6 +6873,7 @@ mod tests {
         let prep = super::preprocess_for_daemon(
             &resolved_cc,
             &[],
+            std::env::var_os("PATH").as_deref(),
             &compile_args,
             &fx.dir,
             None,
@@ -5102,7 +6885,11 @@ mod tests {
         assert_ne!(prep.cache_key, first_key);
         let new_calls = &fx.calls()[cold_count..];
         assert_eq!(new_calls.len(), 1, "expected only -E: {new_calls:?}");
-        assert!(new_calls[0].contains("-E") && !new_calls[0].contains("--version"));
+        assert!(
+            new_calls[0].contains("-E")
+                && !new_calls[0].contains("--version")
+                && !new_calls[0].contains("-dumpmachine")
+        );
     }
 
     /// `__DATE__`/`__TIME__` in either source or an included header skips
@@ -5676,5 +7463,1260 @@ mod tests {
             .is_none(),
             "case-insensitive .hmap headermap must skip direct manifest recording"
         );
+    }
+
+    /// Real `cc` vs `c++` must never collide even when `--version` stdout is
+    /// byte-for-byte identical (as on Apple Clang), and on macOS `/usr/bin/cc`
+    /// resolves through `xcrun --find` to the real toolchain binary.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_cc_and_cxx_produce_distinct_fingerprints_and_cache_keys() {
+        for bin in ["cc", "c++"] {
+            if let Err(error) = async_process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .await
+            {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return;
+                }
+                panic!("spawn {bin} --version: {error}");
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("same.c");
+        let obj = dir.path().join("same.o");
+        std::fs::write(&src, "int answer(void) { return 42; }\n").expect("write same.c");
+
+        let path_env = std::env::var_os("PATH");
+        let cc_key = super::resolve_compiler_fingerprint_key(
+            std::ffi::OsStr::new("cc"),
+            &[],
+            &[],
+            path_env.as_deref(),
+            dir.path(),
+        )
+        .expect("resolve cc key");
+        let cxx_key = super::resolve_compiler_fingerprint_key(
+            std::ffi::OsStr::new("c++"),
+            &[],
+            &[],
+            path_env.as_deref(),
+            dir.path(),
+        )
+        .expect("resolve c++ key");
+        assert_ne!(
+            cc_key, cxx_key,
+            "cc and c++ must have distinct fingerprint keys"
+        );
+
+        #[cfg(target_os = "macos")]
+        if cc_key.invoked_path() == std::path::Path::new("/usr/bin/cc") {
+            assert_ne!(
+                cc_key.real_path(),
+                std::path::Path::new("/usr/bin/cc"),
+                "macOS /usr/bin/cc xcrun shim must resolve to the real toolchain binary"
+            );
+            assert!(
+                cc_key.apple_sdk_path.is_some(),
+                "macOS xcrun shim resolution should record the SDK path"
+            );
+        }
+
+        let cc = super::ResolvedCompiler::explicit(OsString::from("cc"));
+        let cxx = super::ResolvedCompiler::explicit(OsString::from("c++"));
+        let cc_fp = super::compiler_fingerprint(&cc, &[], path_env.as_deref(), dir.path())
+            .await
+            .expect("cc fingerprint");
+        let cxx_fp = super::compiler_fingerprint(&cxx, &[], path_env.as_deref(), dir.path())
+            .await
+            .expect("c++ fingerprint");
+        assert_ne!(
+            cc_fp, cxx_fp,
+            "cc and c++ must produce distinct compiler fingerprints even with identical --version"
+        );
+
+        let compile_args = vec![
+            OsString::from("-c"),
+            src.into_os_string(),
+            OsString::from("-o"),
+            obj.into_os_string(),
+        ];
+        let (key_c, _) = plan(&cc, &compile_args).await;
+        let (key_cxx, _) = plan(&cxx, &compile_args).await;
+        assert_ne!(
+            key_c, key_cxx,
+            "cc and c++ compiles of the same file must never share a cache key"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compiler_fingerprint_distinguishes_dumpmachine_and_binary_content() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write script");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod script");
+            path
+        };
+
+        // Two compilers with identical `--version` and same basename (in separate
+        // dirs) differing only in `-dumpmachine`.
+        let dir_x86 = dir.path().join("x86");
+        let dir_arm = dir.path().join("arm");
+        let dir_patch = dir.path().join("patch");
+        std::fs::create_dir_all(&dir_x86).expect("mkdir x86");
+        std::fs::create_dir_all(&dir_arm).expect("mkdir arm");
+        std::fs::create_dir_all(&dir_patch).expect("mkdir patch");
+
+        let cc_x86 = write_script(
+            "x86/mycc",
+            "#!/bin/sh\nif [ \"$1\" = \"-dumpmachine\" ]; then echo x86_64-linux-gnu; else echo 'mycc 1.0'; fi\n",
+        );
+        let cc_arm = write_script(
+            "arm/mycc",
+            "#!/bin/sh\nif [ \"$1\" = \"-dumpmachine\" ]; then echo aarch64-linux-gnu; else echo 'mycc 1.0'; fi\n",
+        );
+        let cc_patch = write_script(
+            "patch/mycc",
+            "#!/bin/sh\n# patched build\nif [ \"$1\" = \"-dumpmachine\" ]; then echo x86_64-linux-gnu; else echo 'mycc 1.0'; fi\n",
+        );
+
+        let fp_x86 = super::compiler_fingerprint(
+            &super::ResolvedCompiler::explicit(cc_x86.into_os_string()),
+            &[],
+            None,
+            dir.path(),
+        )
+        .await
+        .expect("fp x86");
+        let fp_arm = super::compiler_fingerprint(
+            &super::ResolvedCompiler::explicit(cc_arm.into_os_string()),
+            &[],
+            None,
+            dir.path(),
+        )
+        .await
+        .expect("fp arm");
+        let fp_patch = super::compiler_fingerprint(
+            &super::ResolvedCompiler::explicit(cc_patch.into_os_string()),
+            &[],
+            None,
+            dir.path(),
+        )
+        .await
+        .expect("fp patch");
+
+        assert_ne!(
+            fp_x86, fp_arm,
+            "-dumpmachine target triple must distinguish fingerprints"
+        );
+        assert_ne!(
+            fp_x86, fp_patch,
+            "compiler binary content digest must distinguish patched binaries with identical --version"
+        );
+    }
+
+    /// Non-preprocessed inputs (`.i`, `.ii`, `.mi`, `.mii`, `-x *-cpp-output`,
+    /// `-x assembler`) must NEVER run `cc -E`, must hash raw bytes + explicit
+    /// language tag without colliding, and must disable direct mode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_preprocessed_cpp_output_inputs_skip_preprocessor_and_never_collide() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let resolved_cc = super::ResolvedCompiler::explicit(fx.fake_cc.clone().into_os_string());
+        let path_env = std::env::var_os("PATH");
+        let fp = super::compiler_fingerprint(&resolved_cc, &[], path_env.as_deref(), &fx.dir)
+            .await
+            .expect("fp");
+        let baseline_calls = fx.calls().len();
+
+        let i_a = fx.dir.join("a.i");
+        let i_b = fx.dir.join("b.i");
+        std::fs::write(&i_a, "int f(void) { return 1; }\n").expect("write a.i");
+        std::fs::write(&i_b, "int f(void) { return 2; }\n").expect("write b.i");
+
+        let obj = fx.dir.join("out.o");
+        let prep_cpp_out_a = super::preprocess_for_daemon(
+            &resolved_cc,
+            &[],
+            path_env.as_deref(),
+            &[
+                OsString::from("-c"),
+                i_a.clone().into_os_string(),
+                OsString::from("-o"),
+                obj.clone().into_os_string(),
+            ],
+            &fx.dir,
+            None,
+            Some(fp.clone()),
+        )
+        .await
+        .expect("prep a.i")
+        .expect("a.i cacheable");
+        let prep_cpp_out_b = super::preprocess_for_daemon(
+            &resolved_cc,
+            &[],
+            path_env.as_deref(),
+            &[
+                OsString::from("-c"),
+                i_b.into_os_string(),
+                OsString::from("-o"),
+                obj.clone().into_os_string(),
+            ],
+            &fx.dir,
+            None,
+            Some(fp.clone()),
+        )
+        .await
+        .expect("prep b.i")
+        .expect("b.i cacheable");
+        assert_ne!(
+            prep_cpp_out_a.cache_key, prep_cpp_out_b.cache_key,
+            "different .i files must never collide on empty -E output"
+        );
+        assert!(prep_cpp_out_a.direct.is_none());
+        assert!(prep_cpp_out_b.direct.is_none());
+
+        let mut lang_keys = std::collections::BTreeSet::new();
+        for lang in [
+            "cpp-output",
+            "c++-cpp-output",
+            "objective-c-cpp-output",
+            "objective-c++-cpp-output",
+            "assembler",
+        ] {
+            let prep = super::preprocess_for_daemon(
+                &resolved_cc,
+                &[],
+                path_env.as_deref(),
+                &[
+                    OsString::from("-x"),
+                    OsString::from(lang),
+                    OsString::from("-c"),
+                    i_a.clone().into_os_string(),
+                    OsString::from("-o"),
+                    obj.clone().into_os_string(),
+                ],
+                &fx.dir,
+                None,
+                Some(fp.clone()),
+            )
+            .await
+            .expect("prep -x")
+            .expect("cacheable");
+            assert!(prep.direct.is_none(), "{lang} must disable direct mode");
+            assert!(
+                lang_keys.insert(prep.cache_key),
+                "language {lang} collided with another non-preprocessed language"
+            );
+        }
+        assert_eq!(
+            fx.calls().len(),
+            baseline_calls,
+            "non-preprocessed inputs must spawn ZERO -E invocations: {:?}",
+            &fx.calls()[baseline_calls..]
+        );
+    }
+
+    /// Plain `.s` skips `-E`, bypasses `.incbin`/`.include`, and only runs `-E`
+    /// when `-x assembler-with-cpp` is passed explicitly.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn assembly_inputs_skip_preprocessor_unless_assembler_with_cpp_and_bypass_incbin() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let resolved_cc = super::ResolvedCompiler::explicit(fx.fake_cc.clone().into_os_string());
+        let path_env = std::env::var_os("PATH");
+        let fp = super::compiler_fingerprint(&resolved_cc, &[], path_env.as_deref(), &fx.dir)
+            .await
+            .expect("fp");
+        let baseline_calls = fx.calls().len();
+        let obj = fx.dir.join("out.o");
+
+        let s_a = fx.dir.join("a.s");
+        let s_b = fx.dir.join("b.s");
+        std::fs::write(&s_a, ".text\n.globl _a\n_a:\nret\n").expect("write a.s");
+        std::fs::write(&s_b, ".text\n.globl _b\n_b:\nret\n").expect("write b.s");
+        let prep_asm_a = super::preprocess_for_daemon(
+            &resolved_cc,
+            &[],
+            path_env.as_deref(),
+            &[
+                OsString::from("-c"),
+                s_a.clone().into_os_string(),
+                OsString::from("-o"),
+                obj.clone().into_os_string(),
+            ],
+            &fx.dir,
+            None,
+            Some(fp.clone()),
+        )
+        .await
+        .expect("prep a.s")
+        .expect("a.s cacheable");
+        let prep_asm_b = super::preprocess_for_daemon(
+            &resolved_cc,
+            &[],
+            path_env.as_deref(),
+            &[
+                OsString::from("-c"),
+                s_b.into_os_string(),
+                OsString::from("-o"),
+                obj.clone().into_os_string(),
+            ],
+            &fx.dir,
+            None,
+            Some(fp.clone()),
+        )
+        .await
+        .expect("prep b.s")
+        .expect("b.s cacheable");
+        assert_ne!(prep_asm_a.cache_key, prep_asm_b.cache_key);
+        assert_eq!(fx.calls().len(), baseline_calls);
+
+        for (name, body) in [
+            ("incbin.s", ".data\n.incbin \"blob.bin\"\n"),
+            ("inc.s", ".include \"defs.inc\"\n"),
+        ] {
+            let path = fx.dir.join(name);
+            std::fs::write(&path, body).expect("write asm");
+            assert!(
+                super::preprocess_for_daemon(
+                    &resolved_cc,
+                    &[],
+                    path_env.as_deref(),
+                    &[
+                        OsString::from("-c"),
+                        path.into_os_string(),
+                        OsString::from("-o"),
+                        obj.clone().into_os_string(),
+                    ],
+                    &fx.dir,
+                    None,
+                    Some(fp.clone()),
+                )
+                .await
+                .expect("prep asm bypass")
+                .is_none(),
+                "{name} must passthrough"
+            );
+        }
+
+        let prep_s_cpp = super::preprocess_for_daemon(
+            &resolved_cc,
+            &[],
+            path_env.as_deref(),
+            &[
+                OsString::from("-x"),
+                OsString::from("assembler-with-cpp"),
+                OsString::from("-c"),
+                s_a.into_os_string(),
+                OsString::from("-o"),
+                obj.into_os_string(),
+            ],
+            &fx.dir,
+            None,
+            Some(fp),
+        )
+        .await
+        .expect("prep -x assembler-with-cpp")
+        .expect("cacheable");
+        assert_eq!(fx.calls().len(), baseline_calls + 1);
+        assert!(fx.calls()[baseline_calls].contains("-E"));
+        assert_ne!(prep_s_cpp.cache_key, prep_asm_a.cache_key);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_preprocessor_stdout_or_incbin_in_preprocessed_output_bypasses_cache() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty_e_cc = dir.path().join("empty-e-cc");
+        std::fs::write(
+            &empty_e_cc,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fake 1'; exit 0; fi\nexit 0\n",
+        )
+        .expect("write empty-e-cc");
+        std::fs::set_permissions(&empty_e_cc, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let src = dir.path().join("nonempty.c");
+        let obj = dir.path().join("nonempty.o");
+        std::fs::write(&src, "int f(void) { return 1; }\n").expect("write nonempty.c");
+
+        let res = super::preprocess_for_daemon(
+            &super::ResolvedCompiler::explicit(empty_e_cc.into_os_string()),
+            &[],
+            None,
+            &[
+                OsString::from("-c"),
+                src.into_os_string(),
+                OsString::from("-o"),
+                obj.clone().into_os_string(),
+            ],
+            dir.path(),
+            None,
+            Some(b"fake-fp".to_vec()),
+        )
+        .await
+        .expect("preprocess");
+        assert!(
+            res.is_none(),
+            "0-byte -E output on non-empty source must bypass cache"
+        );
+
+        // `.incbin` inside C inline asm preprocessed output must also bypass cache.
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let asm_src = fx.dir.join("with_incbin.c");
+        std::fs::write(&asm_src, "__asm__(\".incbin \\\"blob.bin\\\"\");\n")
+            .expect("write with_incbin.c");
+        let res_incbin = super::preprocess_for_daemon(
+            &super::ResolvedCompiler::explicit(fx.fake_cc.clone().into_os_string()),
+            &[],
+            std::env::var_os("PATH").as_deref(),
+            &[
+                OsString::from("-c"),
+                asm_src.into_os_string(),
+                OsString::from("-o"),
+                fx.dir.join("with_incbin.o").into_os_string(),
+            ],
+            &fx.dir,
+            None,
+            Some(b"fake-fp".to_vec()),
+        )
+        .await
+        .expect("preprocess incbin.c");
+        assert!(
+            res_incbin.is_none(),
+            ".incbin in preprocessed output must bypass cache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_manifest_and_compile_stability_reject_header_mtime_toctou() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let header = fx.dir.join("hdr.h");
+        let source = fx.dir.join("src.c");
+        let object = fx.dir.join("src.o");
+        std::fs::write(&header, "#define VAL 1\n").expect("write hdr.h");
+        std::fs::write(&source, "#include \"hdr.h\"\nint f(void) { return VAL; }\n")
+            .expect("write src.c");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let compile_args = vec![
+            OsString::from("-c"),
+            source.clone().into_os_string(),
+            OsString::from("-o"),
+            object.clone().into_os_string(),
+        ];
+
+        let super::DaemonCcPlan::NeedPreprocess { mut flight } = fx.plan(&compile_args) else {
+            panic!("expected NeedPreprocess");
+        };
+        let resolved_cc = super::ResolvedCompiler::explicit(fx.fake_cc.clone().into_os_string());
+        let prep = super::preprocess_for_daemon(
+            &resolved_cc,
+            &[],
+            std::env::var_os("PATH").as_deref(),
+            &compile_args,
+            &fx.dir,
+            None,
+            flight.compiler_fingerprint.clone(),
+        )
+        .await
+        .expect("prep")
+        .expect("cacheable");
+        let fp = prep.learned_fingerprint.clone().expect("learned fp");
+        fx.cc_cache
+            .insert_fingerprint(flight.fingerprint_key.clone().expect("fp key"), fp.clone());
+
+        flight.start_of_compilation_ns = Some(prep.start_of_compilation_ns);
+        flight.source_sha256 = Some(prep.source_sha256);
+        flight.included_paths.clone_from(&prep.included_paths);
+
+        assert!(super::inputs_stable_after_compile(&flight));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::write(&header, "#define VAL 2\n").expect("modify hdr.h");
+        assert!(
+            !super::inputs_stable_after_compile(&flight),
+            "header edit after start_of_compilation must fail stability check"
+        );
+        super::record_direct_manifest(
+            &fx.config,
+            &fx.cc_cache,
+            super::PendingDirectManifest {
+                cache_key: prep.cache_key.clone(),
+                compiler_fingerprint: fp,
+                compiler_env: Vec::new(),
+                ambient_env: Vec::new(),
+                parsed: flight.parsed.clone(),
+                cwd: fx.dir.clone(),
+                out_dir: None,
+                out_dir_prefixes: Vec::new(),
+                included_paths: prep.included_paths.clone(),
+                embeds_out_dir: false,
+                depfile_bytes: None,
+                start_of_compilation_ns: prep.start_of_compilation_ns,
+            },
+        )
+        .await
+        .expect("record_direct_manifest returns Ok when refusing raced inputs");
+        assert!(
+            matches!(
+                fx.plan(&compile_args),
+                super::DaemonCcPlan::NeedPreprocess { .. }
+            ),
+            "raced header modification must prevent writing direct manifest"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compile_stability_and_settled_mtime_reject_ctime_modifications() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let ctime_src = fx.dir.join("ctime.c");
+        std::fs::write(&ctime_src, "int g(void) { return 3; }\n").expect("write ctime.c");
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ctime_src)
+            .expect("open ctime.c")
+            .set_modified(old_time)
+            .expect("backdate mtime");
+        let meta = std::fs::metadata(&ctime_src).expect("stat ctime.c");
+        assert!(
+            !super::is_settled_mtime(&meta),
+            "is_settled_mtime must check BOTH mtime and ctime"
+        );
+
+        let ctime_args = vec![
+            OsString::from("-c"),
+            ctime_src.clone().into_os_string(),
+            OsString::from("-o"),
+            fx.dir.join("ctime.o").into_os_string(),
+        ];
+        let super::DaemonCcPlan::NeedPreprocess {
+            flight: mut ctime_flight,
+        } = fx.plan(&ctime_args)
+        else {
+            panic!("expected NeedPreprocess");
+        };
+        let resolved_cc = super::ResolvedCompiler::explicit(fx.fake_cc.clone().into_os_string());
+        let ctime_prep = super::preprocess_for_daemon(
+            &resolved_cc,
+            &[],
+            std::env::var_os("PATH").as_deref(),
+            &ctime_args,
+            &fx.dir,
+            None,
+            None,
+        )
+        .await
+        .expect("prep ctime")
+        .expect("cacheable");
+        ctime_flight.start_of_compilation_ns = Some(ctime_prep.start_of_compilation_ns);
+        ctime_flight.source_sha256 = Some(ctime_prep.source_sha256);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::set_permissions(&ctime_src, std::fs::Permissions::from_mode(0o640))
+            .expect("chmod ctime.c");
+        assert!(
+            !super::inputs_stable_after_compile(&ctime_flight),
+            "ctime bump at/after start_of_compilation must fail stability check"
+        );
+    }
+
+    #[test]
+    fn serve_cached_object_stamps_mtime_on_both_placed_and_kept_outputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_path = dir.path().join("cached.o");
+        let output_path = dir.path().join("out.o");
+        std::fs::write(&cache_path, b"object payload bytes").expect("write cached.o");
+
+        let one_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cache_path)
+            .expect("open cached.o")
+            .set_modified(one_hour_ago)
+            .expect("backdate cached.o");
+
+        // 1. Newly placed output gets a fresh mtime (not the stale reflink mtime).
+        let placement =
+            super::serve_cached_object_blocking(&cache_path, &output_path).expect("serve placed");
+        assert!(placement.is_some());
+        let placed_mtime = std::fs::metadata(&output_path)
+            .expect("stat placed")
+            .modified()
+            .expect("mtime");
+        assert!(
+            placed_mtime > one_hour_ago + Duration::from_mins(50),
+            "newly placed .o must have current mtime, not stale cached mtime"
+        );
+
+        // 2. Backdate existing identical output and serve again (`Served::Kept` path):
+        // mtime must STILL be bumped to now.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&output_path)
+            .expect("open out.o")
+            .set_modified(one_hour_ago)
+            .expect("backdate out.o");
+        let kept =
+            super::serve_cached_object_blocking(&cache_path, &output_path).expect("serve kept");
+        assert!(
+            kept.is_none(),
+            "identical output should take Served::Kept path"
+        );
+        let kept_mtime = std::fs::metadata(&output_path)
+            .expect("stat kept")
+            .modified()
+            .expect("mtime");
+        assert!(
+            kept_mtime > one_hour_ago + Duration::from_mins(50),
+            "kept .o must also have its mtime bumped to now"
+        );
+    }
+
+    #[test]
+    fn parser_rejects_passthrough_flags_and_msvc_drivers() {
+        // MSVC drivers always passthrough regardless of flags.
+        for driver in [
+            "cl",
+            "cl.exe",
+            r"C:\VS\cl.exe",
+            "clang-cl",
+            r"C:\LLVM\clang-cl.exe",
+        ] {
+            assert!(
+                ParsedCcInvocation::parse_for_compiler(
+                    std::ffi::OsStr::new(driver),
+                    &args(&["-c", "foo.c", "-o", "foo.o"]),
+                )
+                .expect("parse")
+                .is_none(),
+                "MSVC driver {driver} must passthrough"
+            );
+        }
+
+        let passthrough_cases: &[&[&str]] = &[
+            &["-P"],
+            &["-gsplit-dwarf"],
+            &["-gsplit-dwarf=single"],
+            &["--coverage"],
+            &["-ftest-coverage"],
+            &["-fprofile-arcs"],
+            &["-fprofile-generate"],
+            &["-fprofile-generate=/tmp/prof"],
+            &["-fprofile-instr-generate"],
+            &["-fprofile-instr-generate=default.profraw"],
+            &["-fcoverage-mapping"],
+            &["-fprofile-use"],
+            &["-fprofile-use=p.profdata"],
+            &["-fprofile-sample-use=s.prof"],
+            &["-fauto-profile=a.prof"],
+            &["-save-temps"],
+            &["-save-temps=obj"],
+            &["--save-temps"],
+            &["--save-temps=cwd"],
+            &["-fmodules"],
+            &["-fmodules-ts"],
+            &["-fcxx-modules"],
+            &["-fimplicit-modules"],
+            &["-fmodule-file=foo.pcm"],
+            &["-fprebuilt-module-path=mods"],
+            &["-include-pch", "foo.pch"],
+            &["-fpch-preprocess"],
+            &["-fsyntax-only"],
+            &["-###"],
+            &["-E"],
+            &["-S"],
+            &["-fdump-tree-all"],
+            &["-ftime-report"],
+            &["-ftime-trace"],
+            &["-ftime-trace=out.json"],
+            &["-fplugin=plugin.so"],
+            &["-H"],
+            &["-showIncludes"],
+            &["/showIncludes"],
+            &["-MTd"],
+            &["-MD", "-MTd"],
+            &["-MDd"],
+            &["-Fofoo.obj"],
+            &["-Fdfoo.pdb"],
+            &["-FIhdr.h"],
+            &["-Fefoo.exe"],
+            &["-Fmfoo.map"],
+            &["-Fpfoo.pch"],
+            &["-FRfoo.sbr"],
+            &["-Frfoo.sbr"],
+            &["-Xclang", "-include-pch"],
+            &["-Xclang", "-load"],
+        ];
+
+        for flags in passthrough_cases {
+            let mut argv = flags.to_vec();
+            argv.extend(["-c", "src/foo.c", "-o", "out/foo.o"]);
+            let parsed = ParsedCcInvocation::parse(&args(&argv)).expect("parse should not error");
+            assert!(parsed.is_none(), "expected passthrough for flags {flags:?}");
+        }
+    }
+
+    #[test]
+    fn parser_handles_two_arg_flags_and_native_cpu() {
+        for (flag, value, expect_direct) in [
+            ("-isysroot", "/SDKs/MacOSX.sdk", true),
+            ("--sysroot", "/sysroot", true),
+            ("-B", "/usr/libexec/gcc", true),
+            ("--target", "aarch64-apple-darwin", true),
+            ("-mllvm", "-inline-threshold=200", true),
+            ("-aux-info", "proto.sy", true),
+            ("-dumpbase", "foo.c", true),
+            ("-dumpdir", "dumps/", true),
+            ("-working-directory", "/alt/cwd", false),
+            ("-ivfsoverlay", "vfs.yaml", false),
+            ("-specs", "custom.specs", false),
+            ("-imultilib", "32", false),
+            ("-isystem-after", "/after/inc", false),
+            ("-iwithsysroot", "/usr/local/inc", false),
+            (
+                "-iframeworkwithsysroot",
+                "/System/Library/Frameworks",
+                false,
+            ),
+        ] {
+            let parsed = ParsedCcInvocation::parse(&args(&[
+                flag,
+                value,
+                "-c",
+                "src/foo.c",
+                "-o",
+                "out/foo.o",
+            ]))
+            .expect("parse")
+            .unwrap_or_else(|| panic!("{flag} {value} should be cacheable"));
+            assert_eq!(
+                parsed.source_path,
+                PathBuf::from("src/foo.c"),
+                "{flag}'s value {value} must not be misparsed as source_path"
+            );
+            assert_eq!(parsed.output_path, PathBuf::from("out/foo.o"));
+            assert_eq!(
+                parsed.direct_eligible, expect_direct,
+                "direct_eligible mismatch for {flag}"
+            );
+        }
+
+        // `-march=native` / `-mcpu=native` / `-mtune=native` remain locally cacheable
+        // while setting `uses_native_cpu = true`.
+        for flag in ["-march=native", "-mcpu=native", "-mtune=native"] {
+            let parsed = ParsedCcInvocation::parse(&args(&[
+                "-O2",
+                flag,
+                "-c",
+                "src/foo.c",
+                "-o",
+                "out/foo.o",
+            ]))
+            .expect("parse")
+            .unwrap_or_else(|| panic!("{flag} must stay locally cacheable"));
+            assert!(parsed.uses_native_cpu, "{flag} must set uses_native_cpu");
+        }
+    }
+
+    #[test]
+    fn parser_handles_objcmt_and_attached_preprocess_exclusions() {
+        // `-objcmt-*` must NEVER be misparsed as `-o bjcmt-*`.
+        assert!(
+            ParsedCcInvocation::parse(&args(&["-objcmt-migrate-literals", "-c", "src/foo.m"]))
+                .expect("parse")
+                .is_none(),
+            "-objcmt-* without -o must not fabricate an output path"
+        );
+        let objcmt = ParsedCcInvocation::parse(&args(&[
+            "-objcmt-migrate-literals",
+            "-c",
+            "src/foo.m",
+            "-o",
+            "out/foo.o",
+        ]))
+        .expect("parse")
+        .expect("cacheable");
+        assert_eq!(objcmt.output_path, PathBuf::from("out/foo.o"));
+        assert!(
+            objcmt
+                .compile_hash_args
+                .iter()
+                .any(|a| a == "-objcmt-migrate-literals")
+        );
+
+        // `split_preprocess_only_attached_flag` exclusions.
+        for non_attached in [
+            "-include-pch",
+            "-isystem-after",
+            "-iwithsysroot",
+            "-iframeworkwithsysroot",
+            "-Fofoo.obj",
+            "-Fdfoo.pdb",
+            "-FIhdr.h",
+            "-Fefoo.exe",
+            "-Fmfoo.map",
+            "-Fpfoo.pch",
+            "-FRfoo.sbr",
+            "-Frfoo.sbr",
+        ] {
+            assert_eq!(
+                super::split_preprocess_only_attached_flag(non_attached),
+                None,
+                "{non_attached} must not be split as an attached preprocess flag"
+            );
+        }
+        assert_eq!(
+            super::split_preprocess_only_attached_flag("-F/Library/Frameworks"),
+            Some(("-F", "/Library/Frameworks"))
+        );
+        assert_eq!(
+            super::split_preprocess_only_attached_flag("-includecfg.h"),
+            Some(("-include", "cfg.h"))
+        );
+    }
+
+    /// Real compiler test for `HeaderSearchChain` order:
+    /// 1. `-isystem` is searched BEFORE `C_INCLUDE_PATH` (adding header in `-isystem`
+    ///    shadows header in `C_INCLUDE_PATH` and invalidates direct mode).
+    /// 2. `CPATH` is searched BEFORE `-isystem` (adding header in `CPATH`
+    ///    shadows header in `-isystem` and invalidates direct mode).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn header_search_chain_orders_isystem_before_c_include_path_and_cpath_before_isystem() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+
+        // Case 1: `-isystem` vs `C_INCLUDE_PATH`
+        let sys_dir = fx.dir.join("sys1");
+        let cinc_dir = fx.dir.join("cinc1");
+        let build = fx.dir.join("build1");
+        std::fs::create_dir_all(&sys_dir).expect("mkdir sys1");
+        std::fs::create_dir_all(&cinc_dir).expect("mkdir cinc1");
+        std::fs::create_dir_all(&build).expect("mkdir build1");
+
+        std::fs::write(cinc_dir.join("v.h"), "#define V 1\n").expect("write cinc1/v.h");
+        let src1 = fx.dir.join("s1.c");
+        std::fs::write(&src1, "#include <v.h>\nint f(void) { return V; }\n").expect("write s1.c");
+        let obj1 = build.join("s1.o");
+        let args1 = vec![
+            OsString::from("-isystem"),
+            sys_dir.clone().into_os_string(),
+            OsString::from("-c"),
+            src1.into_os_string(),
+            OsString::from("-o"),
+            obj1.clone().into_os_string(),
+        ];
+        let env1 = vec![(OsString::from("C_INCLUDE_PATH"), cinc_dir.into_os_string())];
+        let key1_before = fx
+            .compile_and_store_miss_with_env(
+                &args1,
+                &obj1,
+                Vec::new(),
+                env1.clone(),
+                fx.dir.clone(),
+                None,
+            )
+            .await;
+        assert!(matches!(
+            fx.plan_with_env(&args1, Vec::new(), env1.clone(), fx.dir.clone(), None),
+            super::DaemonCcPlan::DirectCandidate { .. }
+        ));
+        std::fs::write(sys_dir.join("v.h"), "#define V 2\n").expect("write sys1/v.h");
+        assert!(
+            matches!(
+                fx.plan_with_env(&args1, Vec::new(), env1.clone(), fx.dir.clone(), None),
+                super::DaemonCcPlan::NeedPreprocess { .. }
+            ),
+            "creating v.h in -isystem must invalidate direct hit served from C_INCLUDE_PATH"
+        );
+        let key1_after = fx
+            .compile_and_store_miss_with_env(&args1, &obj1, Vec::new(), env1, fx.dir.clone(), None)
+            .await;
+        assert_ne!(key1_before, key1_after);
+
+        // Case 2: `CPATH` vs `-isystem`
+        let cpath_dir = fx.dir.join("cpath2");
+        let sys_dir2 = fx.dir.join("sys2");
+        std::fs::create_dir_all(&cpath_dir).expect("mkdir cpath2");
+        std::fs::create_dir_all(&sys_dir2).expect("mkdir sys2");
+        std::fs::write(sys_dir2.join("w.h"), "#define W 10\n").expect("write sys2/w.h");
+        let src2 = fx.dir.join("s2.c");
+        std::fs::write(&src2, "#include <w.h>\nint g(void) { return W; }\n").expect("write s2.c");
+        let obj2 = build.join("s2.o");
+        let args2 = vec![
+            OsString::from("-isystem"),
+            sys_dir2.into_os_string(),
+            OsString::from("-c"),
+            src2.into_os_string(),
+            OsString::from("-o"),
+            obj2.clone().into_os_string(),
+        ];
+        let env2 = vec![(OsString::from("CPATH"), cpath_dir.clone().into_os_string())];
+        let key2_before = fx
+            .compile_and_store_miss_with_env(
+                &args2,
+                &obj2,
+                Vec::new(),
+                env2.clone(),
+                fx.dir.clone(),
+                None,
+            )
+            .await;
+        assert!(matches!(
+            fx.plan_with_env(&args2, Vec::new(), env2.clone(), fx.dir.clone(), None),
+            super::DaemonCcPlan::DirectCandidate { .. }
+        ));
+        std::fs::write(cpath_dir.join("w.h"), "#define W 20\n").expect("write cpath2/w.h");
+        assert!(
+            matches!(
+                fx.plan_with_env(&args2, Vec::new(), env2.clone(), fx.dir.clone(), None),
+                super::DaemonCcPlan::NeedPreprocess { .. }
+            ),
+            "creating w.h in CPATH must invalidate direct hit served from -isystem"
+        );
+        let key2_after = fx
+            .compile_and_store_miss_with_env(&args2, &obj2, Vec::new(), env2, fx.dir.clone(), None)
+            .await;
+        assert_ne!(key2_before, key2_after);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn env_vars_disable_direct_mode_force_passthrough_and_affect_keys() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let src = fx.dir.join("envtest.c");
+        let obj = fx.dir.join("envtest.o");
+        std::fs::write(&src, "int e(void) { return 1; }\n").expect("write envtest.c");
+        let compile_args = vec![
+            OsString::from("-c"),
+            src.into_os_string(),
+            OsString::from("-o"),
+            obj.into_os_string(),
+        ];
+
+        for var in [
+            "DEPENDENCIES_OUTPUT",
+            "SUNPRO_DEPENDENCIES",
+            "CC_PRINT_HEADERS",
+            "CC_PRINT_HEADERS_FORMAT",
+            "CC_PRINT_HEADERS_FILTERING",
+        ] {
+            let env = vec![(OsString::from(var), OsString::from("1"))];
+            assert!(
+                matches!(
+                    fx.plan_with_env(&compile_args, Vec::new(), env, fx.dir.clone(), None),
+                    super::DaemonCcPlan::Passthrough
+                ),
+                "{var} must force passthrough"
+            );
+        }
+
+        for var in [
+            "CCC_OVERRIDE_OPTIONS",
+            "CL",
+            "_CL_",
+            "CLANG_CONFIG_FILE_USER_DIR",
+            "CLANG_CONFIG_FILE_SYSTEM_DIR",
+        ] {
+            let env = vec![(OsString::from(var), OsString::from("/tmp/cfg"))];
+            let super::DaemonCcPlan::NeedPreprocess { flight } =
+                fx.plan_with_env(&compile_args, Vec::new(), env, fx.dir.clone(), None)
+            else {
+                panic!("{var} should plan NeedPreprocess with direct mode disabled");
+            };
+            assert!(
+                !flight.parsed.direct_eligible,
+                "{var} must disable direct mode"
+            );
+        }
+
+        // CLANG_CONFIG_FILE_* enter both CompilerFingerprintKey and cache_key.
+        let parsed = ParsedCcInvocation::parse(&compile_args)
+            .expect("parse")
+            .expect("cacheable");
+        for var in ["CLANG_CONFIG_FILE_USER_DIR", "CLANG_CONFIG_FILE_SYSTEM_DIR"] {
+            let fp1 = super::resolve_compiler_fingerprint_key(
+                fx.fake_cc.as_os_str(),
+                &[],
+                &[(OsString::from(var), OsString::from("/cfg/a"))],
+                None,
+                &fx.dir,
+            )
+            .expect("fp1");
+            let fp2 = super::resolve_compiler_fingerprint_key(
+                fx.fake_cc.as_os_str(),
+                &[],
+                &[(OsString::from(var), OsString::from("/cfg/b"))],
+                None,
+                &fx.dir,
+            )
+            .expect("fp2");
+            assert_ne!(fp1, fp2, "{var} must distinguish CompilerFingerprintKey");
+
+            let k1 = super::cache_key(
+                b"fp",
+                &[],
+                &[(OsString::from(var), OsString::from("/cfg/a"))],
+                &parsed,
+                &fx.dir,
+                b"int e(void) { return 1; }\n",
+                &[],
+            );
+            let k2 = super::cache_key(
+                b"fp",
+                &[],
+                &[(OsString::from(var), OsString::from("/cfg/b"))],
+                &parsed,
+                &fx.dir,
+                b"int e(void) { return 1; }\n",
+                &[],
+            );
+            assert_ne!(k1, k2, "{var} must distinguish cache_key");
+        }
+    }
+
+    #[test]
+    fn include_scanner_handles_embed_incbin_multiline_comments_raw_strings_and_macro_aliases() {
+        // `#embed`, `__has_embed`, `.incbin` (including inside raw strings), and
+        // macro aliases to `__has_include*`/`__has_embed` all bail to Computed.
+        for computed_case in [
+            b"#embed \"blob.bin\"\n".as_slice(),
+            b"#if __has_embed(\"blob.bin\")\n#endif\n".as_slice(),
+            b"__asm__(\".incbin \\\"blob.bin\\\"\");\n".as_slice(),
+            b"asm(R\"(.incbin \"blob.bin\")\");\n".as_slice(),
+            b"#define HAS_INC __has_include\n".as_slice(),
+            b"#define HAS_NEXT __has_include_next\n".as_slice(),
+            b"#define HAS_EMB __has_embed\n".as_slice(),
+        ] {
+            assert_eq!(
+                super::scan_file_includes(computed_case),
+                super::ScanFileIncludes::Computed,
+                "expected Computed for {:?}",
+                String::from_utf8_lossy(computed_case)
+            );
+        }
+
+        // Multi-line block comment preserves newlines so a following directive on
+        // the closing line remains at line start.
+        let after_block = b"int x; /* start\nend */ #include \"after_block.h\"\n";
+        let stripped = super::strip_comments_and_continuations(after_block);
+        assert!(
+            stripped.contains(&b'\n'),
+            "multi-line block comment must preserve newline"
+        );
+        assert_eq!(
+            super::scan_file_includes(after_block),
+            super::ScanFileIncludes::Static(vec![super::ScannedInclude {
+                kind: super::IncludeDirectiveKind::Normal,
+                style: super::IncludeStyle::Quoted,
+                probe_only: false,
+                path: "after_block.h".to_owned(),
+            }])
+        );
+
+        // C++ raw string must NOT splice `\\\n` inside its body (so `)\\\n"` does
+        // not prematurely terminate the raw string).
+        let raw_with_continuation = concat!(
+            "const char *r = R\"(foo)\\\n",
+            "\"\n",
+            "#include \"inside_raw.h\"\n",
+            ")\";\n",
+            "#include \"outside_raw.h\"\n",
+        );
+        assert_eq!(
+            super::scan_file_includes(raw_with_continuation.as_bytes()),
+            super::ScanFileIncludes::Static(vec![super::ScannedInclude {
+                kind: super::IncludeDirectiveKind::Normal,
+                style: super::IncludeStyle::Quoted,
+                probe_only: false,
+                path: "outside_raw.h".to_owned(),
+            }])
+        );
+
+        // `\` + horizontal whitespace + `\n` line continuation is spliced cleanly.
+        let spaced_cont = b"#\\   \t \ninclude \"spaced.h\"\n";
+        assert_eq!(
+            super::scan_file_includes(spaced_cont),
+            super::ScanFileIncludes::Static(vec![super::ScannedInclude {
+                kind: super::IncludeDirectiveKind::Normal,
+                style: super::IncludeStyle::Quoted,
+                probe_only: false,
+                path: "spaced.h".to_owned(),
+            }])
+        );
+    }
+
+    #[test]
+    fn contains_time_macro_detects_line_continued_spellings() {
+        assert!(super::contains_time_macro(b"const char *t = __TI\\\nME__;"));
+        assert!(super::contains_time_macro(
+            b"const char *d = __DA\\   \t \nTE__;"
+        ));
+        assert!(super::contains_time_macro(
+            b"const char *ts = __TIME\\\r\nSTAMP__;"
+        ));
+    }
+
+    #[test]
+    fn response_file_tokenizer_handles_hashes_windows_backslashes_quotes_and_utf16le() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // `#` is never a comment, and Windows paths with backslashes are preserved.
+        let rsp = dir.path().join("win_and_hash.rsp");
+        std::fs::write(
+            &rsp,
+            concat!(
+                "-I/tmp/#build/inc #not_a_comment -DFOO=#bar\n",
+                "-IC:\\Users\\alice\\include \"-IC:\\Program Files\\SDK\\inc\"\n",
+                "-I C:\\trailing\\\n",
+                "-c path\\ with\\ spaces.c \"-DMSG=\\\"hi\\\"\" 'a # b\\c' -o out.o\n",
+            ),
+        )
+        .expect("write rsp");
+        let expanded =
+            super::expand_response_args(&[OsString::from(format!("@{}", rsp.display()))])
+                .expect("expand rsp");
+        assert_eq!(
+            expanded,
+            args(&[
+                "-I/tmp/#build/inc",
+                "#not_a_comment",
+                "-DFOO=#bar",
+                r"-IC:\Users\alice\include",
+                r"-IC:\Program Files\SDK\inc",
+                "-I",
+                r"C:\trailing\",
+                "-c",
+                "path with spaces.c",
+                r#"-DMSG="hi""#,
+                r"a # b\c",
+                "-o",
+                "out.o",
+            ])
+        );
+
+        // UTF-16LE BOM response file decodes cleanly.
+        let utf16_rsp = dir.path().join("utf16le.rsp");
+        let text = "-O2 -I/tmp/#utf16 -c src.c -o src.o";
+        let mut raw = vec![0xFFu8, 0xFEu8];
+        for unit in text.encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&utf16_rsp, raw).expect("write utf16le rsp");
+        let expanded_utf16 =
+            super::expand_response_args(&[OsString::from(format!("@{}", utf16_rsp.display()))])
+                .expect("expand utf16le rsp");
+        assert_eq!(
+            expanded_utf16,
+            args(&["-O2", "-I/tmp/#utf16", "-c", "src.c", "-o", "src.o"])
+        );
+    }
+
+    #[test]
+    fn bucket_portability_gates_native_cpu_embeds_out_dir_and_unremapped_debug_info() {
+        let cwd = std::path::Path::new("/work/proj");
+        let out_prefixes = vec!["/work/target/out".to_owned()];
+        let portable = |argv: &[&str], embeds_out_dir: bool, refs_out_dir: bool| {
+            let parsed = ParsedCcInvocation::parse(&args(argv))
+                .expect("parse")
+                .expect("cacheable");
+            super::is_bucket_portable(&parsed, cwd, &out_prefixes, embeds_out_dir, refs_out_dir)
+        };
+
+        assert!(portable(&["-O2", "-c", "a.c", "-o", "a.o"], false, false));
+        for flag in ["-march=native", "-mcpu=native", "-mtune=native"] {
+            assert!(
+                !portable(&["-O2", flag, "-c", "a.c", "-o", "a.o"], false, false),
+                "{flag} must block bucket portability"
+            );
+        }
+        assert!(!portable(&["-O2", "-c", "a.c", "-o", "a.o"], true, true));
+        assert!(!portable(
+            &["-g", "-O2", "-c", "a.c", "-o", "a.o"],
+            false,
+            false
+        ));
+        assert!(portable(
+            &["-g", "-g0", "-c", "a.c", "-o", "a.o"],
+            false,
+            false
+        ));
+        assert!(portable(
+            &[
+                "-g",
+                "-fdebug-prefix-map=/work/proj=/src",
+                "-c",
+                "a.c",
+                "-o",
+                "a.o"
+            ],
+            false,
+            false,
+        ));
+        assert!(!portable(
+            &[
+                "-g",
+                "-fdebug-prefix-map=/work/proj=/src",
+                "-c",
+                "a.c",
+                "-o",
+                "a.o"
+            ],
+            false,
+            true,
+        ));
+        assert!(portable(
+            &[
+                "-g",
+                "-ffile-prefix-map=/work/proj=/src",
+                "-fdebug-prefix-map=/work/target/out=/out",
+                "-c",
+                "a.c",
+                "-o",
+                "a.o",
+            ],
+            false,
+            true,
+        ));
+        assert!(portable(
+            &[
+                "-g",
+                "-fdebug-compilation-dir=/src",
+                "-c",
+                "a.c",
+                "-o",
+                "a.o"
+            ],
+            false,
+            false,
+        ));
     }
 }

@@ -324,6 +324,27 @@ pub struct CcLookup {
     pub cache_key: String,
 }
 
+/// Captured compiler diagnostics (`stdout` and `stderr`) emitted during a
+/// successful compilation, persisted alongside the cached object and replayed
+/// verbatim on cache hits.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CcDiagnostics {
+    /// Captured standard output bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stdout: Vec<u8>,
+    /// Captured standard error bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stderr: Vec<u8>,
+}
+
+impl CcDiagnostics {
+    /// Whether both `stdout` and `stderr` are empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.stdout.is_empty() && self.stderr.is_empty()
+    }
+}
+
 /// The wrapper reporting the compile a [`CcLookup`] miss sent it to run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CcCompiled {
@@ -334,16 +355,32 @@ pub struct CcCompiled {
     pub output_path: Vec<u8>,
     /// Whether the compiler exited successfully.
     pub success: bool,
+    /// Compiler diagnostics emitted on stdout/stderr during the compile.
+    #[serde(default, skip_serializing_if = "CcDiagnostics::is_empty")]
+    pub diagnostics: CcDiagnostics,
+    /// Whether captured diagnostics exceeded the capture cap, meaning the
+    /// daemon must not store the object because diagnostics cannot be replayed
+    /// verbatim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostics_truncated: bool,
 }
 
 impl CcCompiled {
     /// Build a report for this compile.
     #[must_use]
-    pub fn new(cache_key: String, output_path: &std::path::Path, success: bool) -> Self {
+    pub fn new(
+        cache_key: String,
+        output_path: &std::path::Path,
+        success: bool,
+        diagnostics: CcDiagnostics,
+        diagnostics_truncated: bool,
+    ) -> Self {
         Self {
             cache_key,
             output_path: os_bytes::encode(output_path.as_os_str()),
             success,
+            diagnostics,
+            diagnostics_truncated,
         }
     }
 
@@ -515,8 +552,6 @@ impl CcDepfileWrite {
 /// persist a direct manifest alongside the cached object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CcDirectPreprocessData {
-    /// Included header paths extracted from `# <line> "<path>"` markers, OS-encoded.
-    pub included_paths: Vec<Vec<u8>>,
     /// Whether any non-marker line of the preprocessed output contained an
     /// `OUT_DIR` prefix (e.g. from `__FILE__` inside `OUT_DIR`).
     pub embeds_out_dir: bool,
@@ -528,19 +563,55 @@ pub struct CcDirectPreprocessData {
 impl CcDirectPreprocessData {
     /// Encode direct-mode preprocessing metadata.
     #[must_use]
-    pub fn new(
-        included_paths: &[std::path::PathBuf],
-        embeds_out_dir: bool,
-        depfile_bytes: Option<Vec<u8>>,
-    ) -> Self {
+    pub const fn new(embeds_out_dir: bool, depfile_bytes: Option<Vec<u8>>) -> Self {
         Self {
-            included_paths: included_paths
-                .iter()
-                .map(|path| os_bytes::encode(path.as_os_str()))
-                .collect(),
             embeds_out_dir,
             depfile_bytes,
         }
+    }
+}
+
+/// The wrapper reporting the result of `cc -E` (and `--version` if needed)
+/// after [`Answer::CcPreprocess`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CcPreprocessedRequest {
+    /// The preprocessed object's cache key.
+    pub cache_key: String,
+    /// Present when the wrapper had to run compiler fingerprinting because the
+    /// daemon did not have the compiler fingerprint cached yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned_fingerprint: Option<Vec<u8>>,
+    /// Direct-mode metadata extracted from `cc -E`, when direct caching applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<CcDirectPreprocessData>,
+    /// Included header paths extracted from `# <line> "<path>"` markers,
+    /// OS-encoded. Carried for both direct-mode manifests and `-E`/`-c` TOCTOU
+    /// validation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub included_paths: Vec<Vec<u8>>,
+    /// Wall-clock timestamp (nanoseconds since UNIX epoch) captured immediately
+    /// before reading the source / running preprocessing, used to reject
+    /// TOCTOU races when recording direct manifests or storing objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_of_compilation_ns: Option<i64>,
+    /// SHA-256 digest of the raw source file captured before preprocessing,
+    /// re-checked after `-c` to guard against mid-compile edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<[u8; 32]>,
+    /// Whether the resulting object is portable across machines and eligible
+    /// for remote bucket upload.
+    #[serde(default)]
+    pub bucket_portable: bool,
+}
+
+impl CcPreprocessedRequest {
+    /// Encode included header paths as OS bytes.
+    #[must_use]
+    pub fn encode_included_paths(paths: &[std::path::PathBuf]) -> Vec<Vec<u8>> {
+        paths
+            .iter()
+            .map(|path| os_bytes::encode(path.as_os_str()))
+            .collect()
     }
 
     /// Decode the included file paths.
@@ -554,21 +625,6 @@ impl CcDirectPreprocessData {
             .map(|path| os_bytes::decode(path).map(std::path::PathBuf::from))
             .collect()
     }
-}
-
-/// The wrapper reporting the result of `cc -E` (and `--version` if needed)
-/// after [`Answer::CcPreprocess`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CcPreprocessedRequest {
-    /// The preprocessed object's cache key.
-    pub cache_key: String,
-    /// Present when the wrapper had to run `cc --version` because the daemon
-    /// did not have the compiler fingerprint cached yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub learned_fingerprint: Option<Vec<u8>>,
-    /// Direct-mode metadata extracted from `cc -E`, when direct caching applies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub direct: Option<CcDirectPreprocessData>,
 }
 
 /// One crates.io build-script invocation the thin-client launcher sends to the
@@ -742,10 +798,14 @@ pub enum Answer {
     /// (stow#1431).
     Received,
     /// The object cache holds the object: the wrapper clones the file at
-    /// `object` (OS-encoded) to the compiler's output path and exits 0.
+    /// `object` (OS-encoded) to the compiler's output path, replays
+    /// `diagnostics`, and exits 0.
     CcHit {
         /// The cached object's path.
         object: Vec<u8>,
+        /// Captured compiler diagnostics to replay verbatim on hit.
+        #[serde(default, skip_serializing_if = "CcDiagnostics::is_empty")]
+        diagnostics: CcDiagnostics,
     },
     /// The object cache does not hold it: the wrapper runs the real
     /// compiler and then sends [`CcCompiled`].
@@ -757,7 +817,8 @@ pub enum Answer {
     },
     /// Direct-mode hit: the object cache already holds `object` and every
     /// included header matched. The wrapper writes any `depfile`, clones
-    /// `object` to `output_path`, and exits 0 without spawning the compiler.
+    /// `object` to `output_path`, replays `diagnostics`, and exits 0 without
+    /// spawning the compiler.
     CcDirectHit {
         /// The cached object's path, OS-encoded.
         object: Vec<u8>,
@@ -766,6 +827,9 @@ pub enum Answer {
         /// Depfile to materialize alongside the object, if requested.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         depfile: Option<CcDepfileWrite>,
+        /// Captured compiler diagnostics to replay verbatim on hit.
+        #[serde(default, skip_serializing_if = "CcDiagnostics::is_empty")]
+        diagnostics: CcDiagnostics,
     },
     /// Direct mode missed or was ineligible: the wrapper runs `cc -E` (and
     /// `cc --version` only when `compiler_fingerprint` is `None`) and sends

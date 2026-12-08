@@ -4704,14 +4704,24 @@ async fn evict_cc_object(
 ) -> stow_types::error::Result<()> {
     crate::cc::delete_cc_cache_entry(connection, cache_key).await?;
     let object_path = crate::cc::cc_object_path(cc_dir, cache_key);
-    if object_path.exists() {
-        tokio::task::spawn_blocking(move || {
+    let diag_path = crate::cc::cc_diagnostics_path(cc_dir, cache_key);
+    tokio::task::spawn_blocking(move || -> stow_types::error::Result<()> {
+        if object_path.exists() {
             std::fs::remove_file(&object_path)
-                .wrap_err_with(|| format!("evict C/C++ object {}", object_path.display()))
-        })
-        .await
-        .wrap_err("join evict_entries remove_file task")??;
-    }
+                .wrap_err_with(|| format!("evict C/C++ object {}", object_path.display()))?;
+        }
+        match std::fs::remove_file(&diag_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .wrap_err_with(|| format!("evict C/C++ diagnostics {}", diag_path.display()));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .wrap_err("join evict_entries remove_file task")??;
     Ok(())
 }
 

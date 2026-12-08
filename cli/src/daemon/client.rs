@@ -26,7 +26,8 @@ use crate::daemon::session::handler::CONNECTION_DRAIN_BUDGET;
 use crate::daemon::session::os_bytes;
 use crate::daemon::wrapper::{
     Answer, ArtifactNotifications, BuildEnvironment, BuildScriptPlanRequest,
-    BuildScriptRecordRequest, CcCompiled, CcPlanRequest, CcPreprocessedRequest, Compiled, Plan,
+    BuildScriptRecordRequest, CcCompiled, CcDiagnostics, CcPlanRequest, CcPreprocessedRequest,
+    Compiled, Plan,
 };
 
 /// The variable a build's driver exports so its wrappers find the build's
@@ -514,8 +515,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> WrapperStream<S> {
 /// What the daemon decided for a keyed C/C++ invocation.
 #[derive(Debug)]
 pub enum CcDecision {
-    /// The cache holds the object at this path: clone it to the output.
-    Hit(PathBuf),
+    /// The cache holds the object at this path: clone it to the output and
+    /// replay `diagnostics`.
+    Hit {
+        object: PathBuf,
+        diagnostics: CcDiagnostics,
+    },
     /// Run the compiler, then call [`WrapperConnection::cc_report`].
     Miss,
     /// The daemon could not consult the cache (the message says why): run
@@ -527,11 +532,12 @@ pub enum CcDecision {
 #[derive(Debug)]
 pub enum CcPlanDecision {
     /// Direct-mode hit: write any depfile, clone `object` to `output_path`,
-    /// and exit 0 without spawning the compiler.
+    /// replay `diagnostics`, and exit 0 without spawning the compiler.
     DirectHit {
         object: PathBuf,
         output_path: PathBuf,
         depfile: Option<(PathBuf, Vec<u8>)>,
+        diagnostics: CcDiagnostics,
     },
     /// Run `cc -E` (and `cc --version` only when `compiler_fingerprint` is
     /// `None`), then send [`WrapperConnection::cc_preprocessed`].
@@ -1093,6 +1099,7 @@ impl WrapperConnection {
                 object,
                 output_path,
                 depfile,
+                diagnostics,
             } => {
                 let object = os_bytes::decode(&object)
                     .map(PathBuf::from)
@@ -1117,6 +1124,7 @@ impl WrapperConnection {
                     object,
                     output_path,
                     depfile,
+                    diagnostics,
                 })
             }
             Answer::CcPreprocess {
@@ -1146,8 +1154,14 @@ impl WrapperConnection {
             .exchange(&WrapperRequest::CcPreprocessed(request))?
             .ok_or_else(no_answer)?
         {
-            Answer::CcHit { object } => os_bytes::decode(&object)
-                .map(|object| CcDecision::Hit(PathBuf::from(object)))
+            Answer::CcHit {
+                object,
+                diagnostics,
+            } => os_bytes::decode(&object)
+                .map(|object| CcDecision::Hit {
+                    object: PathBuf::from(object),
+                    diagnostics,
+                })
                 .map_err(|error| format!("the daemon named an undecodable object path: {error}")),
             Answer::CcMiss => Ok(CcDecision::Miss),
             Answer::Failed { message } => Ok(CcDecision::Bypass(message)),
@@ -1172,8 +1186,16 @@ impl WrapperConnection {
         cache_key: &str,
         output_path: &Path,
         success: bool,
+        diagnostics: CcDiagnostics,
+        diagnostics_truncated: bool,
     ) -> std::result::Result<Option<String>, String> {
-        let report = CcCompiled::new(cache_key.to_owned(), output_path, success);
+        let report = CcCompiled::new(
+            cache_key.to_owned(),
+            output_path,
+            success,
+            diagnostics,
+            diagnostics_truncated,
+        );
         match self
             .exchange(&WrapperRequest::CcCompiled(report))?
             .ok_or_else(no_answer)?
