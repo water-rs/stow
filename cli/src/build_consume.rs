@@ -34,7 +34,7 @@ pub fn artifact_notifications(
     parsed: &ParsedRustcArgs,
     host: &str,
 ) -> stow_types::error::Result<ArtifactNotifications> {
-    crate::cached_rustc_artifact_notifications(parsed, host)
+    crate::cached_rustc_artifact_notifications(parsed, host, &[])
 }
 
 /// Write notification `lines` to this process's stderr, each

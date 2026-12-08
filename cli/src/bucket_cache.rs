@@ -27,7 +27,7 @@ use stow_types::bundle::ArtifactBundleFile;
 use stow_types::error::Context as _;
 use stow_types::platform::Profile;
 use stow_types::public_cache::{Reach, UnitSource};
-use stow_types::rustc::{EnvDep, env_deps_are_bucket_portable};
+use stow_types::rustc::{EnvDep, UnusedExternsRecord, env_deps_are_bucket_portable};
 
 use crate::artifact_cache::{
     ArtifactProvenance, BucketInstallInput, CachedArtifactBundle, LocalEntryKey,
@@ -39,7 +39,7 @@ use crate::fetch::FetchRequest;
 use crate::state_db::{CacheTier, now_millis};
 
 /// Current manifest schema version stored inside `<entry_key>.tar.zst`.
-const BUCKET_MANIFEST_SCHEMA_VERSION: u32 = 2;
+const BUCKET_MANIFEST_SCHEMA_VERSION: u32 = 3;
 /// Manifest file name inside every Rust archive.
 const BUCKET_MANIFEST_PATH: &str = "manifest.json";
 /// Subdirectory holding artifact output files inside every Rust archive.
@@ -530,6 +530,7 @@ pub struct BucketArtifactManifest {
     pub dependency_compile_keys_json: String,
     pub dependency_instances_json: String,
     pub env_deps: Vec<EnvDep>,
+    pub unused_externs: Option<UnusedExternsRecord>,
     pub reach: i64,
     pub compile_millis: u64,
     pub profile: Profile,
@@ -629,6 +630,7 @@ pub async fn pull_rust_artifact(
         dependency_compile_keys_json: &manifest.dependency_compile_keys_json,
         dependency_instances_json: &manifest.dependency_instances_json,
         env_deps: &manifest.env_deps,
+        unused_externs: manifest.unused_externs.as_ref(),
         reach,
         compile_millis: manifest.compile_millis,
         profile: &manifest.profile,
@@ -1130,6 +1132,7 @@ fn pack_rust_entry_blocking(
         dependency_compile_keys_json: bundle.dependency_compile_keys_json.clone(),
         dependency_instances_json: bundle.dependency_instances_json.clone(),
         env_deps: bundle.env_deps.clone(),
+        unused_externs: bundle.unused_externs.clone(),
         reach: bundle.reach.to_int(),
         compile_millis: bundle.compile_millis,
         profile: bundle.profile.clone(),
@@ -1455,6 +1458,7 @@ mod tests {
                 .map(str::to_owned)
                 .collect(),
             json: BTreeSet::default(),
+            unused_externs_lint_flags: Vec::new(),
             input_path: Some(out_dir.join(format!("{crate_name}.rs"))),
             target: Some(TEST_TARGET.to_owned()),
             c_metadata: Some(cargo_c_metadata.to_owned()),
@@ -1521,6 +1525,7 @@ mod tests {
             dependencies,
             outputs,
             env_deps: Vec::new(),
+            unused_externs: None,
             compile_millis: 42,
         }
     }
@@ -2045,6 +2050,7 @@ mod tests {
             dependency_compile_keys_json: loaded.dependency_compile_keys_json.clone(),
             dependency_instances_json: loaded.dependency_instances_json.clone(),
             env_deps: loaded.env_deps.clone(),
+            unused_externs: loaded.unused_externs.clone(),
             reach: loaded.reach.to_int(),
             compile_millis: loaded.compile_millis,
             profile: loaded.profile.clone(),
@@ -2515,6 +2521,7 @@ mod tests {
             dependencies: empty_deps(Reach::LocalOnly),
             outputs,
             env_deps: Vec::new(),
+            unused_externs: None,
             compile_millis: 10,
         };
 
@@ -2903,5 +2910,84 @@ mod tests {
             .expect("get")
             .expect("upload finished before daemon shutdown");
         assert_eq!(stored.body, b"uploaded-before-stop");
+    }
+
+    #[tokio::test]
+    async fn bucket_round_trip_preserves_unused_externs_record() {
+        let storage = InMemoryStorage::new();
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        let cfg_a = machine_config(
+            dir_a.path(),
+            &storage,
+            BucketCacheConfig::for_bucket("shared"),
+            3,
+            Duration::from_secs(60),
+        );
+        let cfg_b = machine_config(
+            dir_b.path(),
+            &storage,
+            BucketCacheConfig::for_bucket("shared"),
+            3,
+            Duration::from_secs(60),
+        );
+
+        let out_a = dir_a.path().join("out_a");
+        std::fs::create_dir_all(&out_a).expect("out_a");
+        let parsed = make_parsed_rlib("repro", "cargo01", &out_a, Vec::new());
+        let mut build = write_and_build_artifact(
+            &parsed,
+            "stable0123456789",
+            UnitSource::Path {
+                source_digest: "deadbeef".to_owned(),
+            },
+            Reach::LocalOnly,
+            b"rlib-bytes",
+            b"rmeta-bytes",
+            empty_deps(Reach::LocalOnly),
+        );
+        let expected_record = stow_types::rustc::UnusedExternsRecord {
+            request: stow_types::rustc::UnusedExternsRequest {
+                silent: true,
+                lint_flags: vec!["--force-warn=unused_crate_dependencies".to_owned()],
+            },
+            lines: vec![
+                r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#
+                    .to_owned(),
+            ],
+        };
+        build.unused_externs = Some(expected_record.clone());
+
+        store_local_build_outputs(&cfg_a, &parsed, &build, TEST_TARGET)
+            .await
+            .expect("store on A");
+        enqueue_rust_upload(
+            &cfg_a,
+            CacheTier::Local,
+            TEST_RUSTC,
+            TEST_TARGET,
+            "stable0123456789",
+            "stable0123456789",
+        );
+        cfg_a.bucket_handles.flush().await;
+
+        let pulled = pull_rust_artifact(
+            &cfg_b,
+            CacheTier::Local,
+            &UnitSource::Path {
+                source_digest: "deadbeef".to_owned(),
+            },
+            &FetchRequest {
+                target: TEST_TARGET,
+                rustc_version: TEST_RUSTC,
+                c_metadata: "stable0123456789",
+            },
+            &InvocationEnv::default(),
+        )
+        .await
+        .expect("pull on B")
+        .expect("entry hydrated on B");
+
+        assert_eq!(pulled.unused_externs, Some(expected_record));
     }
 }

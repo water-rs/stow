@@ -579,6 +579,110 @@ fn run_rustc_passthrough_status(
     run_passthrough_status(executable, &[], prepared.args())
 }
 
+/// Maximum byte length of a single stderr line inspected for an
+/// `unused_extern` JSON message: a rustc `unused_extern` payload carries only
+/// crate names, so any line above 1 MiB is a huge diagnostic and is skipped
+/// without buffering it in memory.
+const MAX_UNUSED_EXTERN_LINE_BYTES: usize = 1024 * 1024;
+
+/// Streaming line extractor that inspects rustc stderr chunks for complete
+/// `{"$message_type":"unused_extern",…}` JSON notifications while keeping
+/// memory bounded (stow#1871).
+#[derive(Default)]
+struct UnusedExternsLineExtractor {
+    pending: Vec<u8>,
+    oversized: bool,
+    lines: Vec<String>,
+}
+
+impl UnusedExternsLineExtractor {
+    fn push(&mut self, mut chunk: &[u8]) {
+        while let Some(newline) = chunk.iter().position(|&byte| byte == b'\n') {
+            self.append_segment(&chunk[..newline]);
+            self.flush_line();
+            chunk = &chunk[newline + 1..];
+        }
+        self.append_segment(chunk);
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if !self.pending.is_empty() || self.oversized {
+            self.flush_line();
+        }
+        self.lines
+    }
+
+    fn append_segment(&mut self, segment: &[u8]) {
+        if self.oversized || segment.is_empty() {
+            return;
+        }
+        if self.pending.len().saturating_add(segment.len()) > MAX_UNUSED_EXTERN_LINE_BYTES {
+            self.pending.clear();
+            self.oversized = true;
+            return;
+        }
+        self.pending.extend_from_slice(segment);
+    }
+
+    fn flush_line(&mut self) {
+        if self.oversized {
+            self.pending.clear();
+            self.oversized = false;
+            return;
+        }
+        let slice = self
+            .pending
+            .strip_suffix(b"\r")
+            .unwrap_or(self.pending.as_slice());
+        if let Ok(line) = std::str::from_utf8(slice)
+            && stow_types::rustc::is_unused_extern_json_line(line)
+        {
+            self.lines.push(line.to_owned());
+        }
+        self.pending.clear();
+    }
+}
+
+/// Run `rustc` while forwarding every stderr byte live to this process's
+/// stderr (preserving Cargo's pipelined artifact notifications) and capturing
+/// any `{"$message_type":"unused_extern",…}` JSON lines (stow#1871).
+fn run_rustc_capturing_unused_externs(
+    executable: &OsString,
+    wrapped_args: &[std::ffi::OsString],
+) -> stow_types::error::Result<(std::process::ExitStatus, Vec<String>)> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let prepared = rustc_args::PreparedRustcArgs::for_spawn(executable, wrapped_args)
+        .wrap_err("prepare rustc response file")?;
+    let mut child = std::process::Command::new(executable)
+        .args(prepared.args())
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .spawn()
+        .wrap_err_with(|| format!("execute rustc {}", Path::new(executable).display()))?;
+    let mut extractor = UnusedExternsLineExtractor::default();
+    if let Some(mut child_stderr) = child.stderr.take() {
+        let mut stderr = io::stderr().lock();
+        let mut buf = [0u8; 8192];
+        loop {
+            let read = child_stderr.read(&mut buf).wrap_err("read rustc stderr")?;
+            if read == 0 {
+                break;
+            }
+            let chunk = &buf[..read];
+            stderr
+                .write_all(chunk)
+                .and_then(|()| stderr.flush())
+                .wrap_err("forward rustc stderr")?;
+            extractor.push(chunk);
+        }
+    }
+    let status = child.wait().wrap_err("wait for rustc")?;
+    Ok((status, extractor.finish()))
+}
+
 /// Whether this unit has to be compiled locally because one of the
 /// dependencies cargo hands it on the command line was compiled locally
 /// in this build.
@@ -636,6 +740,10 @@ pub struct PostCompile {
     /// How long the real rustc ran, set once it has: the compile time a later
     /// local hit on the stored unit reports as saved.
     compile_time: std::time::Duration,
+    /// Captured `{"$message_type":"unused_extern",…}` stderr notifications
+    /// when the wrapper teed rustc's stderr; `None` when capture was not
+    /// requested (stow#1871).
+    unused_extern_lines: Option<Vec<String>>,
     /// The serve map ruled the unit out before any lookup ran: its
     /// compile still owes the miss outcome the lookup would have
     /// recorded.
@@ -655,6 +763,7 @@ impl PostCompile {
             parsed: None,
             env: daemon::wrapper::InvocationEnv::default(),
             compile_time: std::time::Duration::ZERO,
+            unused_extern_lines: None,
             owes_miss: false,
         }
     }
@@ -705,6 +814,7 @@ fn compile(
         parsed: Some(parsed.clone()),
         env: invocation_env.clone(),
         compile_time: std::time::Duration::ZERO,
+        unused_extern_lines: None,
         owes_miss: false,
     }))
 }
@@ -750,6 +860,15 @@ async fn finish_rustc_compile(
                 Ok(LocalBuildResolution::Resolved(build)) => {
                     let mut build = *build;
                     build.compile_millis = duration_millis(post.compile_time);
+                    if let (Some(request), Some(lines)) = (
+                        parsed.unused_externs_request(),
+                        post.unused_extern_lines.as_ref(),
+                    ) {
+                        build.unused_externs = Some(stow_types::rustc::UnusedExternsRecord {
+                            request,
+                            lines: lines.clone(),
+                        });
+                    }
                     log_nonfatal_result(
                         "failed to materialize stable local build aliases after successful rustc build",
                         inject::materialize_local_build_stable_aliases(
@@ -1503,18 +1622,27 @@ fn run_decided(
         served = matches!(decision, daemon::client::Decision::Served(_)),
         "the build's session answered this invocation"
     );
-    let (executable, args) = match decision {
+    let (executable, args, capture_unused_externs) = match decision {
         daemon::client::Decision::Served(notifications) => {
             write_served_artifact_notifications(&notifications)?;
             return Ok(std::process::ExitStatus::default());
         }
-        daemon::client::Decision::Compile { executable, args } => (executable, args),
+        daemon::client::Decision::Compile {
+            executable,
+            args,
+            capture_unused_externs,
+        } => (executable, args, capture_unused_externs),
     };
     let started = std::time::Instant::now();
-    let status = run_rustc_passthrough_status(&executable, &args)?;
+    let (status, unused_extern_lines) = if capture_unused_externs {
+        let (status, lines) = run_rustc_capturing_unused_externs(&executable, &args)?;
+        (status, Some(lines))
+    } else {
+        (run_rustc_passthrough_status(&executable, &args)?, None)
+    };
     let compile_time = started.elapsed();
     connection
-        .report(status.success(), compile_time)
+        .report(status.success(), compile_time, unused_extern_lines)
         .map_err(|error| stow_types::stow_error!("{error}"))?;
     Ok(status)
 }
@@ -4408,6 +4536,15 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
         );
         return None;
     }
+    if !unused_externs_satisfies_serve(
+        parsed,
+        cached_bundle.provenance,
+        cached_bundle.unused_externs.as_ref(),
+        source,
+        &cached_bundle.cache_key,
+    ) {
+        return None;
+    }
     if let Some(mismatch) = bundle_mismatch(
         parsed,
         &cached_bundle.profile,
@@ -4601,7 +4738,13 @@ async fn finish_local_serve(
         tally.fail(ServeSource::LocalEntry, ServeStage::RecordOutputs, &error);
         return None;
     }
-    let notifications = match cached_rustc_artifact_notifications(parsed, request.target) {
+    let unused_extern_lines =
+        served_unused_extern_lines(parsed, cached_bundle.unused_externs.as_ref());
+    let notifications = match cached_rustc_artifact_notifications(
+        parsed,
+        request.target,
+        unused_extern_lines,
+    ) {
         Ok(notifications) => notifications,
         Err(error) => {
             tracing::warn!(
@@ -5491,7 +5634,15 @@ async fn try_serve_local_semantic_cached_bundle_in_tiers(
         tally,
     )
     .await?;
-    if !config.cache.serves(cached_bundle.provenance, source) {
+    if !config.cache.serves(cached_bundle.provenance, source)
+        || !unused_externs_satisfies_serve(
+            parsed,
+            cached_bundle.provenance,
+            cached_bundle.unused_externs.as_ref(),
+            source,
+            &cached_bundle.cache_key,
+        )
+    {
         return None;
     }
     if let Some(mismatch) = bundle_mismatch(
@@ -5660,8 +5811,13 @@ async fn materialize_semantic_cached_bundle(
         );
         return None;
     }
-    let notifications = match cached_rustc_artifact_notifications(parsed, &semantic_request.target)
-    {
+    let unused_extern_lines =
+        served_unused_extern_lines(parsed, cached_bundle.unused_externs.as_ref());
+    let notifications = match cached_rustc_artifact_notifications(
+        parsed,
+        &semantic_request.target,
+        unused_extern_lines,
+    ) {
         Ok(notifications) => notifications,
         Err(error) => {
             tracing::warn!(
@@ -5809,6 +5965,16 @@ async fn try_serve_verified_downloaded_bundle(
         }
     };
 
+    if !unused_externs_satisfies_serve(
+        parsed,
+        cached_bundle.provenance,
+        cached_bundle.unused_externs.as_ref(),
+        &env.source,
+        &cached_bundle.cache_key,
+    ) {
+        return None;
+    }
+
     materialize_downloaded_bundle(env, parsed, request, cached_bundle, tally).await
 }
 
@@ -5900,34 +6066,37 @@ async fn finish_downloaded_serve(
         // circuit counts nothing for it (stow#1044).
         return None;
     }
-    let notifications = match cached_rustc_artifact_notifications(parsed, request.target) {
-        Ok(notifications) => notifications,
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                crate_name = %parsed.crate_name,
-                target = %request.target,
-                rustc_version = %request.rustc_version,
-                "failed to compute rustc artifact notifications for downloaded stow bundle"
-            );
-            tally.fail(
-                ServeSource::DownloadedBundle,
-                ServeStage::Notifications,
-                &error,
-            );
-            drop(cached_bundle);
-            evict_cached_bundle(
-                config,
-                parsed,
-                request,
-                "failed to evict downloaded stow bundle missing rustc artifact notifications",
-            )
-            .await;
-            // A local bookkeeping failure — the transport worked, so the
-            // circuit counts nothing for it (stow#1044).
-            return None;
-        }
-    };
+    let unused_extern_lines =
+        served_unused_extern_lines(parsed, cached_bundle.unused_externs.as_ref());
+    let notifications =
+        match cached_rustc_artifact_notifications(parsed, request.target, unused_extern_lines) {
+            Ok(notifications) => notifications,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    crate_name = %parsed.crate_name,
+                    target = %request.target,
+                    rustc_version = %request.rustc_version,
+                    "failed to compute rustc artifact notifications for downloaded stow bundle"
+                );
+                tally.fail(
+                    ServeSource::DownloadedBundle,
+                    ServeStage::Notifications,
+                    &error,
+                );
+                drop(cached_bundle);
+                evict_cached_bundle(
+                    config,
+                    parsed,
+                    request,
+                    "failed to evict downloaded stow bundle missing rustc artifact notifications",
+                )
+                .await;
+                // A local bookkeeping failure — the transport worked, so the
+                // circuit counts nothing for it (stow#1044).
+                return None;
+            }
+        };
     env.env_cache.record_circuit_success(config).await;
     log_nonfatal_result(
         "failed to record local usage statistics",
@@ -6358,6 +6527,7 @@ async fn resolve_local_build_artifact(
             dependencies,
             outputs,
             env_deps: Vec::new(),
+            unused_externs: None,
         },
     )))
 }
@@ -7201,41 +7371,121 @@ struct RustcArtifactNotification {
     emit: &'static str,
 }
 
-/// The artifact-notification lines a served invocation owes cargo, in
-/// rustc's emission order — empty when the invocation's `--json` set did
-/// not ask for `artifacts`.
+fn unused_externs_satisfies_serve(
+    parsed: &rustc_args::ParsedRustcArgs,
+    provenance: artifact_cache::ArtifactProvenance,
+    recorded: Option<&stow_types::rustc::UnusedExternsRecord>,
+    source: &UnitSource,
+    cache_key: &str,
+) -> bool {
+    if resolve_served_unused_externs(parsed, provenance, recorded, source).is_some() {
+        return true;
+    }
+    tracing::debug!(
+        crate_name = %parsed.crate_name,
+        cache_key,
+        "skipping cached entry whose recorded unused_externs does not satisfy this invocation"
+    );
+    false
+}
+
+/// The `unused_extern` JSON lines to replay for a bundle already validated by
+/// [`unused_externs_satisfies_serve`].
+fn served_unused_extern_lines<'a>(
+    parsed: &rustc_args::ParsedRustcArgs,
+    recorded: Option<&'a stow_types::rustc::UnusedExternsRecord>,
+) -> &'a [String] {
+    if let Some(requested) = parsed.unused_externs_request()
+        && let Some(record) = recorded
+        && record.request == requested
+    {
+        return record.lines.as_slice();
+    }
+    &[]
+}
+
+/// Decide whether a cached entry satisfies `parsed`'s
+/// `--json=…unused-externs…` contract, returning the exact `unused_extern`
+/// JSON lines to replay on stderr or `None` when the entry must be skipped so
+/// real `rustc` can run (stow#1871).
+fn resolve_served_unused_externs<'a>(
+    parsed: &rustc_args::ParsedRustcArgs,
+    provenance: artifact_cache::ArtifactProvenance,
+    recorded: Option<&'a stow_types::rustc::UnusedExternsRecord>,
+    source: &UnitSource,
+) -> Option<&'a [String]> {
+    let Some(requested) = parsed.unused_externs_request() else {
+        return Some(&[]);
+    };
+    if let Some(record) = recorded
+        && record.request == requested
+    {
+        return Some(record.lines.as_slice());
+    }
+    // Cargo 1.100 passes `--json=...,unused-externs-silent` to crates.io
+    // dependencies too, but only runs `lints.cargo.unused_dependencies`
+    // manifest finalization on local/workspace packages. Published GHCR
+    // bundles carry no `unused_extern` lines and still serve silent crates.io
+    // dependency requests; non-silent requests and all local/path/git entries
+    // require a matching captured record.
+    if requested.silent
+        && matches!(source, UnitSource::CratesIo { .. })
+        && provenance == artifact_cache::ArtifactProvenance::Remote
+    {
+        return Some(&[]);
+    }
+    None
+}
+
+/// The JSON stderr notification lines a served invocation owes cargo, in
+/// rustc's emission order: `dep-info` artifact (when `artifacts` is requested),
+/// captured `unused_extern` line(s) (when requested and recorded), then
+/// `metadata` and `link` artifacts (stow#633, stow#1871).
 fn cached_rustc_artifact_notifications(
     parsed: &rustc_args::ParsedRustcArgs,
     host: &str,
+    unused_extern_lines: &[String],
 ) -> stow_types::error::Result<ArtifactNotifications> {
-    if !parsed.requests_json_artifact_notifications() {
+    let wants_artifacts = parsed.requests_json_artifact_notifications();
+    if !wants_artifacts && unused_extern_lines.is_empty() {
         return Ok(ArtifactNotifications::default());
     }
 
-    let mut notifications = Vec::new();
-    if parsed.emit.contains("dep-info") {
-        notifications.push(RustcArtifactNotification {
+    let mut lines = Vec::new();
+    let push_artifact = |lines: &mut Vec<String>,
+                         artifact: PathBuf,
+                         emit: &'static str|
+     -> stow_types::error::Result<()> {
+        let notification = RustcArtifactNotification {
             message_type: "artifact",
-            artifact: parsed.output_dep_info_path().ok_or_else(|| {
-                stow_types::stow_error!("cached rustc invocation is missing dep-info path")
-            })?,
-            emit: "dep-info",
-        });
+            artifact,
+            emit,
+        };
+        lines.push(
+            serde_json::to_string(&notification)
+                .wrap_err("serialize rustc artifact notification")?,
+        );
+        Ok(())
+    };
+
+    if wants_artifacts && parsed.emit.contains("dep-info") {
+        let artifact = parsed.output_dep_info_path().ok_or_else(|| {
+            stow_types::stow_error!("cached rustc invocation is missing dep-info path")
+        })?;
+        push_artifact(&mut lines, artifact, "dep-info")?;
     }
-    if parsed.emit.contains("metadata") {
-        notifications.push(RustcArtifactNotification {
-            message_type: "artifact",
-            artifact: parsed.output_rmeta_path().ok_or_else(|| {
-                stow_types::stow_error!(
-                    "cached rustc invocation cannot emit metadata for crate types {:?}",
-                    parsed.crate_types
-                )
-            })?,
-            emit: "metadata",
-        });
+    lines.extend(unused_extern_lines.iter().cloned());
+    if wants_artifacts && parsed.emit.contains("metadata") {
+        let artifact = parsed.output_rmeta_path().ok_or_else(|| {
+            stow_types::stow_error!(
+                "cached rustc invocation cannot emit metadata for crate types {:?}",
+                parsed.crate_types
+            )
+        })?;
+        push_artifact(&mut lines, artifact, "metadata")?;
     }
-    if parsed.emit.contains("link") {
-        let before_link = notifications.len();
+    if wants_artifacts && parsed.emit.contains("link") {
+        let before_link = lines.len();
         if parsed.produces_rlib() {
             let artifact = parsed.output_rlib_path().ok_or_else(|| {
                 stow_types::stow_error!(
@@ -7243,11 +7493,7 @@ fn cached_rustc_artifact_notifications(
                     parsed.crate_types
                 )
             })?;
-            notifications.push(RustcArtifactNotification {
-                message_type: "artifact",
-                artifact,
-                emit: "link",
-            });
+            push_artifact(&mut lines, artifact, "link")?;
         }
         if parsed.produces_staticlib() {
             let artifact = parsed
@@ -7259,36 +7505,22 @@ fn cached_rustc_artifact_notifications(
                         parsed.crate_types
                     )
                 })?;
-            notifications.push(RustcArtifactNotification {
-                message_type: "artifact",
-                artifact,
-                emit: "link",
-            });
+            push_artifact(&mut lines, artifact, "link")?;
         }
         if let Some(artifact) = parsed
             .output_linked_image_path(host)
             .map_err(stow_types::error::Error::msg)?
         {
-            notifications.push(RustcArtifactNotification {
-                message_type: "artifact",
-                artifact,
-                emit: "link",
-            });
+            push_artifact(&mut lines, artifact, "link")?;
         }
-        if notifications.len() == before_link {
+        if lines.len() == before_link {
             return Err(stow_types::stow_error!(
                 "cached rustc invocation cannot emit link artifact for crate types {:?}",
                 parsed.crate_types
             ));
         }
     }
-    notifications
-        .iter()
-        .map(|notification| {
-            serde_json::to_string(notification).wrap_err("serialize rustc artifact notification")
-        })
-        .collect::<stow_types::error::Result<Vec<_>>>()
-        .map(ArtifactNotifications)
+    Ok(ArtifactNotifications(lines))
 }
 
 /// Write the artifact notifications a served decision carried to this
@@ -7994,8 +8226,9 @@ mod tests {
         ]))
         .expect("parse rustc args");
 
-        let notifications = cached_rustc_artifact_notifications(&parsed, "aarch64-apple-darwin")
-            .expect("build artifact notifications");
+        let notifications =
+            cached_rustc_artifact_notifications(&parsed, "aarch64-apple-darwin", &[])
+                .expect("build artifact notifications");
 
         // Byte-identical to the lines rustc itself prints: field order
         // and the `$message_type` tag included (stow#633).
@@ -8032,8 +8265,9 @@ mod tests {
         ]))
         .expect("parse rustc args");
 
-        let notifications = cached_rustc_artifact_notifications(&parsed, "aarch64-apple-darwin")
-            .expect("build artifact notifications");
+        let notifications =
+            cached_rustc_artifact_notifications(&parsed, "aarch64-apple-darwin", &[])
+                .expect("build artifact notifications");
 
         assert_eq!(
             notifications,
@@ -8065,12 +8299,209 @@ mod tests {
         ]))
         .expect("parse rustc args");
 
-        let notifications = cached_rustc_artifact_notifications(&parsed, "aarch64-apple-darwin")
-            .expect("build artifact notifications");
+        let notifications =
+            cached_rustc_artifact_notifications(&parsed, "aarch64-apple-darwin", &[])
+                .expect("build artifact notifications");
 
         assert_eq!(
             notifications,
             crate::daemon::wrapper::ArtifactNotifications::default()
+        );
+    }
+
+    #[test]
+    fn cached_notifications_interleave_unused_extern_in_rustc_order() {
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "repro",
+            "--crate-type",
+            "lib",
+            "--out-dir",
+            "/tmp/out",
+            "--emit",
+            "dep-info,metadata,link",
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent",
+            "-C",
+            "metadata=abc123",
+            "-C",
+            "extra-filename=-xyz789",
+            "--force-warn=unused_crate_dependencies",
+        ]))
+        .expect("parse rustc args");
+
+        let unused = r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#.to_owned();
+        let notifications = cached_rustc_artifact_notifications(
+            &parsed,
+            "aarch64-apple-darwin",
+            std::slice::from_ref(&unused),
+        )
+        .expect("build notifications");
+
+        assert_eq!(
+            notifications,
+            crate::daemon::wrapper::ArtifactNotifications(vec![
+                notification_line("repro-xyz789.d", "dep-info"),
+                unused.clone(),
+                notification_line("librepro-xyz789.rmeta", "metadata"),
+                notification_line("librepro-xyz789.rlib", "link"),
+            ])
+        );
+
+        let without_artifacts = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "repro",
+            "--crate-type",
+            "lib",
+            "--out-dir",
+            "/tmp/out",
+            "--emit",
+            "dep-info,metadata,link",
+            "--json=unused-externs-silent",
+            "-C",
+            "metadata=abc123",
+            "--force-warn=unused_crate_dependencies",
+        ]))
+        .expect("parse rustc args without artifacts");
+        let only_unused = cached_rustc_artifact_notifications(
+            &without_artifacts,
+            "aarch64-apple-darwin",
+            std::slice::from_ref(&unused),
+        )
+        .expect("build unused_extern-only notifications");
+        assert_eq!(
+            only_unused,
+            crate::daemon::wrapper::ArtifactNotifications(vec![unused])
+        );
+    }
+
+    #[test]
+    fn unused_externs_extractor_handles_chunk_splits_crlf_and_oversized_lines() {
+        let mut extractor = super::UnusedExternsLineExtractor::default();
+        let line1 = r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["dep_b"]}"#;
+        let line2 =
+            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":[]}"#;
+        let artifact = r#"{"$message_type":"artifact","artifact":"/tmp/a.d","emit":"dep-info"}"#;
+        let huge = "x".repeat(super::MAX_UNUSED_EXTERN_LINE_BYTES + 16);
+
+        extractor.push(format!("{artifact}\n").as_bytes());
+        let (head, tail) = line1.split_at(20);
+        extractor.push(head.as_bytes());
+        extractor.push(format!("{tail}\r\n").as_bytes());
+        extractor.push(huge.as_bytes());
+        extractor.push(b"\n");
+        extractor.push(line2.as_bytes());
+
+        assert_eq!(extractor.finish(), vec![line1.to_owned(), line2.to_owned()]);
+    }
+
+    #[test]
+    fn resolve_served_unused_externs_enforces_local_capture_and_allows_remote_silent() {
+        let silent_parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "repro",
+            "--crate-type",
+            "lib",
+            "--json=artifacts,unused-externs-silent",
+            "--force-warn=unused_crate_dependencies",
+        ]))
+        .expect("parse silent args");
+        let strict_parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "repro",
+            "--crate-type",
+            "lib",
+            "--json=artifacts,unused-externs",
+            "-D",
+            "unused_crate_dependencies",
+        ]))
+        .expect("parse strict args");
+        let plain_parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "repro",
+            "--crate-type",
+            "lib",
+            "--json=artifacts",
+        ]))
+        .expect("parse plain args");
+
+        let path_source = stow_types::public_cache::UnitSource::Path {
+            source_digest: "deadbeef".to_owned(),
+        };
+        let crates_io_source = stow_types::public_cache::UnitSource::CratesIo {
+            package: "serde".to_owned(),
+            version: "1.0.229".to_owned(),
+        };
+        let recorded = stow_types::rustc::UnusedExternsRecord {
+            request: silent_parsed
+                .unused_externs_request()
+                .expect("silent request"),
+            lines: vec![
+                r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#
+                    .to_owned(),
+            ],
+        };
+
+        // Matching local record replays its exact lines.
+        assert_eq!(
+            super::resolve_served_unused_externs(
+                &silent_parsed,
+                crate::artifact_cache::ArtifactProvenance::Local,
+                Some(&recorded),
+                &path_source,
+            ),
+            Some(recorded.lines.as_slice())
+        );
+
+        // Missing or mismatched local record refuses to serve.
+        assert_eq!(
+            super::resolve_served_unused_externs(
+                &silent_parsed,
+                crate::artifact_cache::ArtifactProvenance::Local,
+                None,
+                &path_source,
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_served_unused_externs(
+                &strict_parsed,
+                crate::artifact_cache::ArtifactProvenance::Local,
+                Some(&recorded),
+                &path_source,
+            ),
+            None
+        );
+
+        // Remote crates.io bundles still serve Cargo 1.100 silent requests,
+        // while non-silent requests require a captured record.
+        assert_eq!(
+            super::resolve_served_unused_externs(
+                &silent_parsed,
+                crate::artifact_cache::ArtifactProvenance::Remote,
+                None,
+                &crates_io_source,
+            ),
+            Some([].as_slice())
+        );
+        assert_eq!(
+            super::resolve_served_unused_externs(
+                &strict_parsed,
+                crate::artifact_cache::ArtifactProvenance::Remote,
+                None,
+                &crates_io_source,
+            ),
+            None
+        );
+
+        // Invocations without unused-externs flags always pass without lines.
+        assert_eq!(
+            super::resolve_served_unused_externs(
+                &plain_parsed,
+                crate::artifact_cache::ArtifactProvenance::Local,
+                None,
+                &path_source,
+            ),
+            Some([].as_slice())
         );
     }
 
@@ -9347,6 +9778,7 @@ mod tests {
                     .ask(Request::Compiled(Compiled {
                         success,
                         compile_millis: 0,
+                        unused_extern_lines: None,
                     }))
                     .await;
                 assert_eq!(
@@ -10129,6 +10561,7 @@ mod tests {
             (): (),
             _success: bool,
             _compile_time: std::time::Duration,
+            _unused_extern_lines: Option<Vec<String>>,
         ) {
             self.bookkeeping.wait().await;
         }

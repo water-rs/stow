@@ -560,6 +560,9 @@ pub enum Decision {
         executable: OsString,
         /// Its arguments.
         args: Vec<OsString>,
+        /// Whether to tee rustc's stderr and return extracted
+        /// `unused_extern` JSON lines in the report (stow#1871).
+        capture_unused_externs: bool,
     },
 }
 
@@ -1308,6 +1311,7 @@ pub trait Conversation {
             Answer::Compile(command) => Ok(Decision::Compile {
                 executable: command.executable()?,
                 args: command.args()?,
+                capture_unused_externs: command.capture_unused_externs,
             }),
             Answer::Failed { message } => Err(message),
             other => Err(format!(
@@ -1324,10 +1328,16 @@ pub trait Conversation {
     /// # Errors
     ///
     /// Transport failures, and a daemon that refuses the report.
-    fn report(&mut self, success: bool, compile_time: Duration) -> std::result::Result<(), String> {
+    fn report(
+        &mut self,
+        success: bool,
+        compile_time: Duration,
+        unused_extern_lines: Option<Vec<String>>,
+    ) -> std::result::Result<(), String> {
         let report = Compiled {
             success,
             compile_millis: crate::duration_millis(compile_time),
+            unused_extern_lines,
         };
         match Conversation::exchange(self, &WrapperRequest::Compiled(report))? {
             Answer::Received => Ok(()),
