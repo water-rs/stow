@@ -336,7 +336,8 @@ impl<O: Origin> Session<O> {
             registry_sources: build.registry_sources.clone(),
         };
         spawn_build_dir_bookkeeping(&span, config.as_ref(), &build.roots, origin.manifests());
-        let env_cache = WrapperEnvCache::for_session(config.clone(), toolchain);
+        let env_cache =
+            WrapperEnvCache::for_session(config.clone(), toolchain, handles.held_slices());
         let enrichment = spawn_session_background(SessionBackground {
             span: &span,
             seed,

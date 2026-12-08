@@ -358,13 +358,14 @@ pub async fn prepare_local_cache(
 ) -> stow_types::error::Result<RustcVersionLease> {
     let purge_root = config.artifact_cache_purge_root();
     let rustc_version = rustc_version.to_owned();
-    let host_connection = config.state_db_pool().await?;
+    let host_read = config.state_db_read_pool().await?;
     let host_active = sqlx::query_scalar::<_, String>(
         "SELECT value FROM metadata_values WHERE key = 'active_rustc_version'",
     )
-    .fetch_optional(&host_connection)
+    .fetch_optional(&host_read)
     .await?;
     if host_active.as_deref() != Some(rustc_version.as_str()) {
+        let host_connection = config.state_db_pool().await?;
         sqlx::query(
             "INSERT INTO metadata_values (key, value) VALUES ('active_rustc_version', ?) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -382,8 +383,8 @@ pub async fn prepare_local_cache(
         if !enabled.contains(&tier) && !tier_root.exists() {
             continue;
         }
-        let existing_pool = config.existing_tier_db_pool(tier).await?;
-        let tier_active = match &existing_pool {
+        let existing_read_pool = config.existing_tier_db_read_pool(tier).await?;
+        let tier_active = match &existing_read_pool {
             Some(pool) => {
                 sqlx::query_scalar::<_, String>(
                     "SELECT value FROM tier_metadata WHERE key = 'active_rustc_version'",
@@ -415,11 +416,14 @@ pub async fn prepare_local_cache(
         })
         .await
         .wrap_err("join prepare_local_cache blocking task")??;
-        if let Some(pool) = &existing_pool {
+        if existing_read_pool.is_some()
+            && (!prepared.purged_versions.is_empty() || !active_version_matches)
+            && let Some(pool) = config.existing_tier_db_pool(tier).await?
+        {
             for purged_version in &prepared.purged_versions {
                 sqlx::query("DELETE FROM artifact_cache_entries WHERE rustc_version = ?")
                     .bind(purged_version)
-                    .execute(pool)
+                    .execute(&pool)
                     .await?;
             }
             if !active_version_matches {
@@ -428,7 +432,7 @@ pub async fn prepare_local_cache(
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 )
                 .bind(&rustc_version)
-                .execute(pool)
+                .execute(&pool)
                 .await?;
             }
         }
@@ -500,8 +504,8 @@ pub async fn load_cached_bundle_in_tier(
         return Ok(None);
     }
 
-    let connection = config
-        .existing_tier_db_pool(tier)
+    let read_pool = config
+        .existing_tier_db_read_pool(tier)
         .await?
         .ok_or_else(|| {
             stow_types::stow_error!(
@@ -509,21 +513,27 @@ pub async fn load_cached_bundle_in_tier(
                 tier.dir_name()
             )
         })?;
-    let entry = load_artifact_cache_entry(&connection, &rustc_version, &cache_key)
-        .await?
-        .ok_or_else(|| {
-            stow_types::stow_error!(
-                "artifact cache entry {cache_key} for rustc {rustc_version} is missing from the {} state database",
-                tier.dir_name()
-            )
-        })?;
-    if now_millis().saturating_sub(recorded_millis(entry.last_accessed_ms)) > LRU_STAMP_INTERVAL_MS
+    let (entry, outputs, sigstore_signatures) = {
+        let mut conn = read_pool.acquire().await?;
+        let entry = load_artifact_cache_entry(&mut *conn, &rustc_version, &cache_key)
+            .await?
+            .ok_or_else(|| {
+                stow_types::stow_error!(
+                    "artifact cache entry {cache_key} for rustc {rustc_version} is missing from the {} state database",
+                    tier.dir_name()
+                )
+            })?;
+        let outputs = load_artifact_outputs(&mut *conn, &rustc_version, &cache_key).await?;
+        let sigstore_signatures =
+            load_sigstore_signatures(&mut *conn, &rustc_version, &cache_key).await?;
+        (entry, outputs, sigstore_signatures)
+    };
+    let now = now_millis();
+    if now.saturating_sub(recorded_millis(entry.last_accessed_ms)) > LRU_STAMP_INTERVAL_MS
+        && let Some(write_pool) = config.existing_tier_db_pool(tier).await?
     {
-        touch_artifact_cache_entry(&connection, &rustc_version, &cache_key, now_millis()).await?;
+        touch_artifact_cache_entry(&write_pool, &rustc_version, &cache_key, now).await?;
     }
-    let outputs = load_artifact_outputs(&connection, &rustc_version, &cache_key).await?;
-    let sigstore_signatures =
-        load_sigstore_signatures(&connection, &rustc_version, &cache_key).await?;
     let shape = EntryShape::parse(&entry, &rustc_version, &cache_key)?;
     let env_deps = parse_env_deps_json(&entry.env_deps_json, &rustc_version, &cache_key)?;
     let unused_externs = parse_unused_externs_json(
@@ -671,7 +681,7 @@ pub async fn find_scoped_entries_in_tier(
     if tier == CacheTier::CratesIo {
         return Ok(Vec::new());
     }
-    let Some(connection) = config.existing_tier_db_pool(tier).await? else {
+    let Some(connection) = config.existing_tier_db_read_pool(tier).await? else {
         return Ok(Vec::new());
     };
     let plain_cache_key = artifact_cache_key(target, c_metadata);
@@ -707,7 +717,7 @@ pub async fn load_cached_bundle_by_compile_key_for_instance(
 ) -> stow_types::error::Result<Option<CachedArtifactBundle>> {
     let mut fallback: Option<CachedArtifactBundle> = None;
     for tier in enabled_lookup_tiers(config) {
-        let Some(connection) = config.existing_tier_db_pool(tier).await? else {
+        let Some(connection) = config.existing_tier_db_read_pool(tier).await? else {
             continue;
         };
         let lookups = sqlx::query_as::<_, CompileKeyLookupRow>(
@@ -892,7 +902,7 @@ pub async fn load_semantic_cached_bundle_in_tiers(
         .wrap_err("parse semantic cache request features_json")?;
     let mut candidates = Vec::new();
     for &tier in tiers {
-        let Some(connection) = config.existing_tier_db_pool(tier).await? else {
+        let Some(connection) = config.existing_tier_db_read_pool(tier).await? else {
             continue;
         };
         let rows = sqlx::query_as::<_, SemanticCacheCandidateRow>(
@@ -2187,7 +2197,10 @@ async fn is_superseded_by_remote_entry(
     {
         return Ok(false);
     }
-    let Some(remote_pool) = config.existing_tier_db_pool(CacheTier::CratesIo).await? else {
+    let Some(remote_pool) = config
+        .existing_tier_db_read_pool(CacheTier::CratesIo)
+        .await?
+    else {
         return Ok(false);
     };
     let cache_key = artifact_cache_key(target, entry_key_str);
@@ -2684,7 +2697,7 @@ pub async fn load_artifact_dep_identities(
     );
     let mut identities = BTreeMap::new();
     for tier in CacheTier::ALL {
-        let Some(connection) = config.existing_tier_db_pool(tier).await? else {
+        let Some(connection) = config.existing_tier_db_read_pool(tier).await? else {
             continue;
         };
         let mut rows =
@@ -2735,7 +2748,7 @@ pub async fn locally_covered_units(
 ) -> stow_types::error::Result<Vec<(String, String, String)>> {
     let mut units = BTreeSet::new();
     for tier in enabled_lookup_tiers(config) {
-        let Some(connection) = config.existing_tier_db_pool(tier).await? else {
+        let Some(connection) = config.existing_tier_db_read_pool(tier).await? else {
             continue;
         };
         let rows = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(
@@ -2819,7 +2832,7 @@ pub async fn resolve_dependency_c_metadata_json(
     config: &StowConfig,
     parsed: &ParsedRustcArgs,
 ) -> stow_types::error::Result<DependencyCMetadataResolution> {
-    let connection = config.state_db_pool().await?;
+    let connection = config.state_db_read_pool().await?;
     let identities = extern_output_paths(parsed)?;
     if identities.is_empty() {
         return Ok(DependencyCMetadataResolution::Resolved(
@@ -3492,6 +3505,98 @@ struct DependencyEntryInstance {
     scoped: bool,
 }
 
+struct DependencyEntryInstanceWithMeta {
+    c_metadata: String,
+    instance: DependencyEntryInstance,
+}
+
+struct TierEntryOutputs {
+    c_metadata: String,
+    target: String,
+    compile_key: String,
+    relative_dir: String,
+    outputs: Vec<(i64, String)>,
+}
+
+async fn load_tier_entries(
+    config: &StowConfig,
+    tier: CacheTier,
+    rustc_version: &str,
+    sql: &str,
+    targets: &[&str],
+    c_metadatas: &[&str],
+) -> stow_types::error::Result<Vec<DependencyEntryInstanceWithMeta>> {
+    let Some(connection) = config.existing_tier_db_read_pool(tier).await? else {
+        return Ok(Vec::new());
+    };
+    let mut query = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+        ),
+    >(sqlx::AssertSqlSafe(sql))
+    .bind(rustc_version);
+    for target in targets {
+        query = query.bind(*target);
+    }
+    for c_metadata in c_metadatas {
+        query = query.bind(*c_metadata);
+    }
+    let rows = query.fetch_all(&connection).await?;
+    let mut tier_entries: BTreeMap<String, TierEntryOutputs> = BTreeMap::new();
+    for (c_metadata, target, cache_key, compile_key, relative_dir, ordinal, sha256) in rows {
+        let entry = tier_entries
+            .entry(cache_key)
+            .or_insert_with(|| TierEntryOutputs {
+                c_metadata,
+                target,
+                compile_key,
+                relative_dir,
+                outputs: Vec::new(),
+            });
+        if let Some(sha256) = sha256 {
+            entry.outputs.push((ordinal.unwrap_or(0), sha256));
+        }
+    }
+    let mut instances = Vec::new();
+    for (cache_key, tier_entry) in tier_entries {
+        let TierEntryOutputs {
+            c_metadata,
+            target,
+            compile_key,
+            relative_dir,
+            outputs: mut sha256s,
+        } = tier_entry;
+        if !config
+            .tier_version_dir(tier, rustc_version)
+            .join(&relative_dir)
+            .exists()
+        {
+            continue;
+        }
+        sha256s.sort_by_key(|(ordinal, _)| *ordinal);
+        let scoped = cache_key != artifact_cache_key(&target, &c_metadata);
+        let instance = outputs_instance_digest(sha256s.iter().map(|(_, sha256)| sha256.as_str()));
+        instances.push(DependencyEntryInstanceWithMeta {
+            c_metadata,
+            instance: DependencyEntryInstance {
+                tier,
+                compile_key,
+                relative_dir,
+                instance,
+                scoped,
+            },
+        });
+    }
+    Ok(instances)
+}
+
 /// The current cache entries for a local build's direct dependencies across
 /// the enabled cache tiers (`CratesIo` preferred over `LocalCratesIo` and
 /// `Local`), including env-scoped variants sharing the same base `c_metadata`
@@ -3523,62 +3628,35 @@ async fn load_dependency_entry_instances(
         .map(|_| "?")
         .collect::<Vec<_>>()
         .join(", ");
+    // Omit `ORDER BY e.cache_key, o.ordinal` so SQLite uses
+    // `idx_artifact_cache_entries_c_metadata(rustc_version, target, c_metadata)`
+    // instead of scanning every entry for `rustc_version`; grouping into
+    // `BTreeMap` and sorting each entry's outputs by `o.ordinal` preserves the
+    // exact same order in Rust.
     let sql = format!(
-        "SELECT e.c_metadata, e.target, e.cache_key, e.compile_key, e.relative_dir, o.sha256 \
+        "SELECT e.c_metadata, e.target, e.cache_key, e.compile_key, e.relative_dir, o.ordinal, o.sha256 \
          FROM artifact_cache_entries e \
          LEFT JOIN artifact_cache_outputs o \
              ON o.rustc_version = e.rustc_version AND o.cache_key = e.cache_key \
          WHERE e.rustc_version = ? AND e.target IN ({target_placeholders}) \
-           AND e.c_metadata IN ({meta_placeholders}) \
-         ORDER BY e.cache_key, o.ordinal"
+           AND e.c_metadata IN ({meta_placeholders})"
     );
     let mut resolved: BTreeMap<String, Vec<DependencyEntryInstance>> = BTreeMap::new();
     for tier in enabled_lookup_tiers(config) {
-        let Some(connection) = config.existing_tier_db_pool(tier).await? else {
-            continue;
-        };
-        let mut query =
-            sqlx::query_as::<_, (String, String, String, String, String, Option<String>)>(
-                sqlx::AssertSqlSafe(sql.as_str()),
-            )
-            .bind(&build.rustc_version);
-        for target in &targets {
-            query = query.bind(*target);
-        }
-        for c_metadata in &c_metadatas {
-            query = query.bind(*c_metadata);
-        }
-        let rows = query.fetch_all(&connection).await?;
-        let mut tier_entries: BTreeMap<String, (String, String, String, String, Vec<String>)> =
-            BTreeMap::new();
-        for (c_metadata, target, cache_key, compile_key, relative_dir, sha256) in rows {
-            let entry = tier_entries
-                .entry(cache_key)
-                .or_insert_with(|| (c_metadata, target, compile_key, relative_dir, Vec::new()));
-            if let Some(sha256) = sha256 {
-                entry.4.push(sha256);
-            }
-        }
-        for (cache_key, (c_metadata, target, compile_key, relative_dir, sha256s)) in tier_entries {
-            if !config
-                .tier_version_dir(tier, &build.rustc_version)
-                .join(&relative_dir)
-                .exists()
-            {
-                continue;
-            }
-            let scoped = cache_key != artifact_cache_key(&target, &c_metadata);
-            let instance = outputs_instance_digest(sha256s.iter().map(String::as_str));
+        let entries = load_tier_entries(
+            config,
+            tier,
+            &build.rustc_version,
+            &sql,
+            &targets,
+            &c_metadatas,
+        )
+        .await?;
+        for entry in entries {
             resolved
-                .entry(c_metadata)
+                .entry(entry.c_metadata)
                 .or_default()
-                .push(DependencyEntryInstance {
-                    tier,
-                    compile_key,
-                    relative_dir,
-                    instance,
-                    scoped,
-                });
+                .push(entry.instance);
         }
     }
     Ok(resolved)
@@ -3780,7 +3858,7 @@ pub async fn evict_after_cc_store(
     config: &StowConfig,
     cache_key: &str,
 ) -> stow_types::error::Result<()> {
-    let host_connection = config.state_db_pool().await?;
+    let host_connection = config.state_db_read_pool().await?;
     let rustc_version: Option<String> =
         sqlx::query_scalar("SELECT value FROM metadata_values WHERE key = 'active_rustc_version'")
             .fetch_optional(&host_connection)
@@ -5140,11 +5218,14 @@ struct SigstoreSignatureRow {
     rekor_bundle_json: Option<String>,
 }
 
-async fn load_artifact_cache_entry(
-    connection: &sqlx::SqlitePool,
+async fn load_artifact_cache_entry<'e, E>(
+    executor: E,
     rustc_version: &str,
     cache_key: &str,
-) -> stow_types::error::Result<Option<ArtifactCacheEntryRow>> {
+) -> stow_types::error::Result<Option<ArtifactCacheEntryRow>>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
     sqlx::query_as::<_, ArtifactCacheEntryRow>(
         "SELECT relative_dir, last_accessed_ms, oci_reference, oci_digest, \
                 compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, unused_externs_json, \
@@ -5156,7 +5237,7 @@ async fn load_artifact_cache_entry(
     )
     .bind(rustc_version)
     .bind(cache_key)
-    .fetch_optional(connection)
+    .fetch_optional(executor)
     .await
     .map_err(Into::into)
 }
@@ -5279,11 +5360,14 @@ fn compare_semantic_candidates(
         .then(left.c_metadata.cmp(&right.c_metadata))
 }
 
-async fn load_artifact_outputs(
-    connection: &sqlx::SqlitePool,
+async fn load_artifact_outputs<'e, E>(
+    executor: E,
     rustc_version: &str,
     cache_key: &str,
-) -> stow_types::error::Result<Vec<ArtifactBundleFile>> {
+) -> stow_types::error::Result<Vec<ArtifactBundleFile>>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
     let rows = sqlx::query_as::<_, OutputRow>(
         "SELECT file_name, media_type, sha256 \
          FROM artifact_cache_outputs \
@@ -5292,7 +5376,7 @@ async fn load_artifact_outputs(
     )
     .bind(rustc_version)
     .bind(cache_key)
-    .fetch_all(connection)
+    .fetch_all(executor)
     .await?;
     Ok(rows
         .into_iter()
@@ -5304,11 +5388,14 @@ async fn load_artifact_outputs(
         .collect())
 }
 
-async fn load_sigstore_signatures(
-    connection: &sqlx::SqlitePool,
+async fn load_sigstore_signatures<'e, E>(
+    executor: E,
     rustc_version: &str,
     cache_key: &str,
-) -> stow_types::error::Result<Vec<SigstoreSignature>> {
+) -> stow_types::error::Result<Vec<SigstoreSignature>>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
     let rows = sqlx::query_as::<_, SigstoreSignatureRow>(
         "SELECT payload_path, signature, certificate_pem, rekor_bundle_json \
          FROM artifact_cache_sigstore_signatures \
@@ -5317,7 +5404,7 @@ async fn load_sigstore_signatures(
     )
     .bind(rustc_version)
     .bind(cache_key)
-    .fetch_all(connection)
+    .fetch_all(executor)
     .await?;
     Ok(rows
         .into_iter()
@@ -5687,7 +5774,10 @@ pub async fn filter_locally_cached_keys(
     if cache_keys.is_empty() {
         return Ok(std::collections::BTreeSet::new());
     }
-    let Some(connection) = config.existing_tier_db_pool(CacheTier::CratesIo).await? else {
+    let Some(connection) = config
+        .existing_tier_db_read_pool(CacheTier::CratesIo)
+        .await?
+    else {
         return Ok(std::collections::BTreeSet::new());
     };
     let version_dir = config.tier_version_dir(CacheTier::CratesIo, rustc_version);

@@ -161,7 +161,7 @@ pub async fn clear_cached_entries(pool: &SqlitePool) -> stow_types::error::Resul
 }
 
 #[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FileIdentity {
     dev: u64,
     ino: u64,
@@ -188,12 +188,28 @@ async fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
         .map_err(std::io::Error::other)?
 }
 
+#[derive(Debug, Clone)]
+struct DbPools {
+    write: SqlitePool,
+    read: SqlitePool,
+}
+
+impl DbPools {
+    async fn close(&self) {
+        // Close read connections before the writer so no reader holds the WAL
+        // or a Windows file handle when the writer checkpoints or files are
+        // removed.
+        self.read.close().await;
+        self.write.close().await;
+    }
+}
+
 #[derive(Debug, Default)]
 enum PoolSlot {
     #[default]
     Unopened,
     Open {
-        pool: SqlitePool,
+        db: DbPools,
         identity: FileIdentity,
     },
     Closed,
@@ -201,12 +217,17 @@ enum PoolSlot {
 
 #[derive(Debug, Default)]
 struct StateDbInner {
-    host: tokio::sync::Mutex<PoolSlot>,
-    tiers: [tokio::sync::Mutex<PoolSlot>; 3],
+    host: tokio::sync::RwLock<PoolSlot>,
+    tiers: [tokio::sync::RwLock<PoolSlot>; 3],
 }
 
 /// The process's one handle on the host state database and the three
 /// self-contained tier catalogs (`crates-io/`, `local-crates-io/`, `local/`).
+///
+/// Each opened database carries a single-connection WAL writer pool (so
+/// in-process writers serialize cleanly without deferred-upgrade `SQLITE_BUSY`)
+/// paired with a lazily populated concurrent read-only WAL pool sized to
+/// available parallelism so read-heavy lookups never queue behind writes.
 ///
 /// The command entry point creates it, every config the process loads
 /// carries a clone, and the entry point closes it once the command's
@@ -222,52 +243,63 @@ impl StateDb {
     /// database (`stow-build`, stow#682).
     pub fn closed() -> Self {
         Self(Arc::new(StateDbInner {
-            host: tokio::sync::Mutex::new(PoolSlot::Closed),
-            tiers: std::array::from_fn(|_| tokio::sync::Mutex::new(PoolSlot::Closed)),
+            host: tokio::sync::RwLock::new(PoolSlot::Closed),
+            tiers: std::array::from_fn(|_| tokio::sync::RwLock::new(PoolSlot::Closed)),
         }))
     }
 
-    /// The host runtime pool (`state-v3.sqlite3`), opened on first call and
-    /// shared by every later one while the underlying file on disk stays the
-    /// same inode/handle.
+    async fn host_pools(&self, cache_dir: &Path) -> stow_types::error::Result<DbPools> {
+        let path = state_db_path(cache_dir);
+        open_slot(&self.0.host, &path, || connect_pool(cache_dir)).await
+    }
+
+    async fn tier_pools(
+        &self,
+        cache_dir: &Path,
+        tier: CacheTier,
+    ) -> stow_types::error::Result<DbPools> {
+        let path = tier_db_path(cache_dir, tier);
+        open_slot(&self.0.tiers[tier.index()], &path, || {
+            connect_tier_pool(cache_dir, tier)
+        })
+        .await
+    }
+
+    async fn existing_tier_pools(
+        &self,
+        cache_dir: &Path,
+        tier: CacheTier,
+    ) -> stow_types::error::Result<Option<DbPools>> {
+        let path = tier_db_path(cache_dir, tier);
+        open_existing_slot(&self.0.tiers[tier.index()], &path, || {
+            connect_tier_pool(cache_dir, tier)
+        })
+        .await
+    }
+
+    /// The host runtime writer pool (`state-v3.sqlite3`), opened on first call
+    /// and shared by every later one while the underlying file on disk stays
+    /// the same inode/handle.
     ///
     /// # Errors
     ///
     /// Whatever opening the database fails with, and any use after
     /// [`Self::close`].
     pub async fn pool(&self, cache_dir: &Path) -> stow_types::error::Result<SqlitePool> {
-        let mut slot = self.0.host.lock().await;
-        let path = state_db_path(cache_dir);
-        match &*slot {
-            PoolSlot::Closed => {
-                return Err(stow_types::stow_error!(
-                    "the state database was closed before this use"
-                ));
-            }
-            PoolSlot::Open { pool, identity } => {
-                if let Ok(current) = file_identity(&path).await
-                    && current == *identity
-                {
-                    return Ok(pool.clone());
-                }
-                pool.close().await;
-                *slot = PoolSlot::Unopened;
-            }
-            PoolSlot::Unopened => {}
-        }
-        let pool = connect_pool(cache_dir).await?;
-        let identity = file_identity(&path)
-            .await
-            .wrap_err_with(|| format!("identify {}", path.display()))?;
-        *slot = PoolSlot::Open {
-            pool: pool.clone(),
-            identity,
-        };
-        drop(slot);
-        Ok(pool)
+        Ok(self.host_pools(cache_dir).await?.write)
     }
 
-    /// The `SQLite` pool of `tier`'s self-contained catalog
+    /// The host runtime concurrent WAL read pool (`state-v3.sqlite3`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever opening the database fails with, and any use after
+    /// [`Self::close`].
+    pub async fn read_pool(&self, cache_dir: &Path) -> stow_types::error::Result<SqlitePool> {
+        Ok(self.host_pools(cache_dir).await?.read)
+    }
+
+    /// The `SQLite` writer pool of `tier`'s self-contained catalog
     /// (`<cache_dir>/<tier>/catalog-v1.sqlite3`), creating it on first write
     /// and reopening if the file on disk was removed or replaced.
     ///
@@ -280,41 +312,13 @@ impl StateDb {
         cache_dir: &Path,
         tier: CacheTier,
     ) -> stow_types::error::Result<SqlitePool> {
-        let mut slot = self.0.tiers[tier.index()].lock().await;
-        let path = tier_db_path(cache_dir, tier);
-        match &*slot {
-            PoolSlot::Closed => {
-                return Err(stow_types::stow_error!(
-                    "the state database was closed before this use"
-                ));
-            }
-            PoolSlot::Open { pool, identity } => {
-                if let Ok(current) = file_identity(&path).await
-                    && current == *identity
-                {
-                    return Ok(pool.clone());
-                }
-                pool.close().await;
-                *slot = PoolSlot::Unopened;
-            }
-            PoolSlot::Unopened => {}
-        }
-        let pool = connect_tier_pool(cache_dir, tier).await?;
-        let identity = file_identity(&path)
-            .await
-            .wrap_err_with(|| format!("identify {}", path.display()))?;
-        *slot = PoolSlot::Open {
-            pool: pool.clone(),
-            identity,
-        };
-        drop(slot);
-        Ok(pool)
+        Ok(self.tier_pools(cache_dir, tier).await?.write)
     }
 
-    /// Open `tier`'s catalog only when `<cache_dir>/<tier>/catalog-v1.sqlite3`
-    /// already exists on disk, leaving the slot unopened when absent so
-    /// read-only probes never create empty tier directories and a later store
-    /// can still create the catalog.
+    /// Open `tier`'s catalog writer pool only when
+    /// `<cache_dir>/<tier>/catalog-v1.sqlite3` already exists on disk, leaving
+    /// the slot unopened when absent so read-only probes never create empty
+    /// tier directories and a later store can still create the catalog.
     ///
     /// # Errors
     ///
@@ -324,47 +328,27 @@ impl StateDb {
         cache_dir: &Path,
         tier: CacheTier,
     ) -> stow_types::error::Result<Option<SqlitePool>> {
-        let mut slot = self.0.tiers[tier.index()].lock().await;
-        let path = tier_db_path(cache_dir, tier);
-        match &*slot {
-            PoolSlot::Closed => {
-                return Err(stow_types::stow_error!(
-                    "the state database was closed before this use"
-                ));
-            }
-            PoolSlot::Open { pool, identity } => match file_identity(&path).await {
-                Ok(current) if current == *identity => return Ok(Some(pool.clone())),
-                Ok(_) => {
-                    pool.close().await;
-                    *slot = PoolSlot::Unopened;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    pool.close().await;
-                    *slot = PoolSlot::Unopened;
-                    return Ok(None);
-                }
-                Err(error) => {
-                    return Err(error).wrap_err_with(|| format!("stat {}", path.display()));
-                }
-            },
-            PoolSlot::Unopened => match file_identity(&path).await {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => {
-                    return Err(error).wrap_err_with(|| format!("stat {}", path.display()));
-                }
-            },
-        }
-        let pool = connect_tier_pool(cache_dir, tier).await?;
-        let identity = file_identity(&path)
-            .await
-            .wrap_err_with(|| format!("identify {}", path.display()))?;
-        *slot = PoolSlot::Open {
-            pool: pool.clone(),
-            identity,
-        };
-        drop(slot);
-        Ok(Some(pool))
+        Ok(self
+            .existing_tier_pools(cache_dir, tier)
+            .await?
+            .map(|db| db.write))
+    }
+
+    /// Open `tier`'s concurrent WAL read pool only when
+    /// `<cache_dir>/<tier>/catalog-v1.sqlite3` already exists on disk.
+    ///
+    /// # Errors
+    ///
+    /// Stat/open failures, schema mismatches, and any use after [`Self::close`].
+    pub async fn existing_tier_read_pool(
+        &self,
+        cache_dir: &Path,
+        tier: CacheTier,
+    ) -> stow_types::error::Result<Option<SqlitePool>> {
+        Ok(self
+            .existing_tier_pools(cache_dir, tier)
+            .await?
+            .map(|db| db.read))
     }
 
     /// Close every opened pool and refuse every later open, truncating any
@@ -404,25 +388,165 @@ impl StateDb {
     }
 }
 
-async fn reset_pool_slot(mutex: &tokio::sync::Mutex<PoolSlot>) {
-    let mut slot = mutex.lock().await;
-    if let PoolSlot::Open { pool, .. } = std::mem::replace(&mut *slot, PoolSlot::Unopened) {
-        pool.close().await;
+async fn open_slot<F, Fut>(
+    lock: &tokio::sync::RwLock<PoolSlot>,
+    path: &Path,
+    connect: F,
+) -> stow_types::error::Result<DbPools>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = stow_types::error::Result<DbPools>>,
+{
+    let candidate = {
+        let slot = lock.read().await;
+        match &*slot {
+            PoolSlot::Closed => {
+                return Err(stow_types::stow_error!(
+                    "the state database was closed before this use"
+                ));
+            }
+            PoolSlot::Open { db, identity } => Some((db.clone(), identity.clone())),
+            PoolSlot::Unopened => None,
+        }
+    };
+    if let Some((db, expected)) = candidate
+        && let Ok(current) = file_identity(path).await
+        && current == expected
+    {
+        return Ok(db);
+    }
+
+    let mut slot = lock.write().await;
+    match &*slot {
+        PoolSlot::Closed => {
+            return Err(stow_types::stow_error!(
+                "the state database was closed before this use"
+            ));
+        }
+        PoolSlot::Open { db, identity } => {
+            if let Ok(current) = file_identity(path).await
+                && current == *identity
+            {
+                return Ok(db.clone());
+            }
+            db.close().await;
+            *slot = PoolSlot::Unopened;
+        }
+        PoolSlot::Unopened => {}
+    }
+    let db = connect().await?;
+    let identity = file_identity(path)
+        .await
+        .wrap_err_with(|| format!("identify {}", path.display()))?;
+    *slot = PoolSlot::Open {
+        db: db.clone(),
+        identity,
+    };
+    drop(slot);
+    Ok(db)
+}
+
+async fn open_existing_slot<F, Fut>(
+    lock: &tokio::sync::RwLock<PoolSlot>,
+    path: &Path,
+    connect: F,
+) -> stow_types::error::Result<Option<DbPools>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = stow_types::error::Result<DbPools>>,
+{
+    enum FastPath {
+        Open(DbPools, FileIdentity),
+        Unopened,
+    }
+    let fast = {
+        let slot = lock.read().await;
+        match &*slot {
+            PoolSlot::Closed => {
+                return Err(stow_types::stow_error!(
+                    "the state database was closed before this use"
+                ));
+            }
+            PoolSlot::Open { db, identity } => FastPath::Open(db.clone(), identity.clone()),
+            PoolSlot::Unopened => FastPath::Unopened,
+        }
+    };
+    match fast {
+        FastPath::Open(db, expected) => match file_identity(path).await {
+            Ok(current) if current == expected => return Ok(Some(db)),
+            Ok(_) | Err(_) => {}
+        },
+        FastPath::Unopened => match file_identity(path).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).wrap_err_with(|| format!("stat {}", path.display()));
+            }
+        },
+    }
+
+    let mut slot = lock.write().await;
+    match &*slot {
+        PoolSlot::Closed => {
+            return Err(stow_types::stow_error!(
+                "the state database was closed before this use"
+            ));
+        }
+        PoolSlot::Open { db, identity } => match file_identity(path).await {
+            Ok(current) if current == *identity => return Ok(Some(db.clone())),
+            Ok(_) => {
+                db.close().await;
+                *slot = PoolSlot::Unopened;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                db.close().await;
+                *slot = PoolSlot::Unopened;
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).wrap_err_with(|| format!("stat {}", path.display()));
+            }
+        },
+        PoolSlot::Unopened => match file_identity(path).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).wrap_err_with(|| format!("stat {}", path.display()));
+            }
+        },
+    }
+    let db = connect().await?;
+    let identity = file_identity(path)
+        .await
+        .wrap_err_with(|| format!("identify {}", path.display()))?;
+    *slot = PoolSlot::Open {
+        db: db.clone(),
+        identity,
+    };
+    drop(slot);
+    Ok(Some(db))
+}
+
+async fn reset_pool_slot(lock: &tokio::sync::RwLock<PoolSlot>) {
+    let mut slot = lock.write().await;
+    if let PoolSlot::Open { db, .. } = std::mem::replace(&mut *slot, PoolSlot::Unopened) {
+        db.close().await;
     }
 }
 
-async fn close_pool_slot(mutex: &tokio::sync::Mutex<PoolSlot>, force_truncate: bool) {
-    let mut slot = mutex.lock().await;
-    if let PoolSlot::Open { pool, .. } = std::mem::replace(&mut *slot, PoolSlot::Closed) {
+async fn close_pool_slot(lock: &tokio::sync::RwLock<PoolSlot>, force_truncate: bool) {
+    let mut slot = lock.write().await;
+    if let PoolSlot::Open { db, .. } = std::mem::replace(&mut *slot, PoolSlot::Closed) {
+        db.read.close().await;
         let outcome = if force_truncate {
-            truncate_wal(&pool).await
+            truncate_wal(&db.write).await
         } else {
-            reset_grown_wal(&pool).await
+            reset_grown_wal(&db.write).await
         };
         if let Err(error) = outcome {
             tracing::warn!(error = %error, "the state database's WAL was not reset");
         }
-        pool.close().await;
+        db.write.close().await;
     }
 }
 
@@ -470,7 +594,7 @@ fn schema_identity() -> i32 {
 }
 
 #[tracing::instrument(name = "stow.sqlite.connect", skip_all)]
-async fn connect_pool(cache_dir: &Path) -> stow_types::error::Result<SqlitePool> {
+async fn connect_pool(cache_dir: &Path) -> stow_types::error::Result<DbPools> {
     connect_db_at(&state_db_path(cache_dir), SCHEMA_SQL).await
 }
 
@@ -478,7 +602,7 @@ async fn connect_pool(cache_dir: &Path) -> stow_types::error::Result<SqlitePool>
 async fn connect_tier_pool(
     cache_dir: &Path,
     tier: CacheTier,
-) -> stow_types::error::Result<SqlitePool> {
+) -> stow_types::error::Result<DbPools> {
     connect_db_at(&tier_db_path(cache_dir, tier), TIER_SCHEMA_SQL).await
 }
 
@@ -487,10 +611,18 @@ async fn connect_tier_pool(
 /// default is too short under heavy parallel cold-cache writes.
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Concurrent WAL read connections scale with the host's available parallelism,
+/// matching the build's concurrent wrapper fan-out without starving readers
+/// behind a serialized writer.
+fn read_pool_max_connections() -> u32 {
+    let parallelism = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    u32::try_from(parallelism).unwrap_or(u32::MAX).max(2)
+}
+
 async fn connect_db_at(
     path: &Path,
     schema_sql: &'static str,
-) -> stow_types::error::Result<SqlitePool> {
+) -> stow_types::error::Result<DbPools> {
     if let Some(parent) = path.parent() {
         async_fs::create_dir_all(parent)
             .await
@@ -505,22 +637,33 @@ async fn connect_db_at(
         .busy_timeout(SQLITE_BUSY_TIMEOUT)
         .foreign_keys(true);
 
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+    let write = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .after_connect(|connection, _| Box::pin(keep_wal_on_close(connection)))
         .connect_with(options)
         .await
         .wrap_err_with(|| format!("open state db {}", path.display()))?;
-    match ensure_schema(&pool, path, schema_sql).await {
-        Ok(()) => Ok(pool),
-        Err(error) => {
-            // A dropped pool closes its connection in the background, and
-            // until it does Windows refuses to delete the file `stow clean`
-            // is about to remove.
-            pool.close().await;
-            Err(error)
-        }
+    if let Err(error) = ensure_schema(&write, path, schema_sql).await {
+        // A dropped pool closes its connection in the background, and
+        // until it does Windows refuses to delete the file `stow clean`
+        // is about to remove.
+        write.close().await;
+        return Err(error);
     }
+
+    let read_options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
+        .wrap_err_with(|| format!("build sqlite read connect options for {}", path.display()))?
+        .create_if_missing(false)
+        .read_only(true)
+        .busy_timeout(SQLITE_BUSY_TIMEOUT);
+    let read = sqlx::sqlite::SqlitePoolOptions::new()
+        .min_connections(0)
+        .max_connections(read_pool_max_connections())
+        .idle_timeout(None)
+        .after_connect(|connection, _| Box::pin(keep_wal_on_close(connection)))
+        .connect_lazy_with(read_options);
+
+    Ok(DbPools { write, read })
 }
 
 /// Accepts a database stamped with `schema_sql`'s identity, creates the
@@ -730,7 +873,7 @@ async fn truncate_wal(pool: &SqlitePool) -> stow_types::error::Result<()> {
 /// handle. Hot paths must go through [`StateDb::pool`].
 #[cfg(test)]
 pub async fn connect(cache_dir: &Path) -> stow_types::error::Result<SqlitePool> {
-    connect_pool(cache_dir).await
+    Ok(connect_pool(cache_dir).await?.write)
 }
 
 /// Test-only shim opening `tier`'s catalog directly without a [`StateDb`].
@@ -739,7 +882,7 @@ pub async fn connect_tier(
     cache_dir: &Path,
     tier: CacheTier,
 ) -> stow_types::error::Result<SqlitePool> {
-    connect_tier_pool(cache_dir, tier).await
+    Ok(connect_tier_pool(cache_dir, tier).await?.write)
 }
 
 pub fn now_millis() -> u64 {
@@ -1053,7 +1196,7 @@ mod schema_tests {
     use sqlx::{ConnectOptions, Connection};
     use std::str::FromStr;
 
-    use super::{connect_pool, schema_identity, state_db_path};
+    use super::{connect, connect_tier, schema_identity, state_db_path};
 
     /// A raw second connection to the same file, for stamping a
     /// `user_version` the schema did not write.
@@ -1071,7 +1214,7 @@ mod schema_tests {
     #[tokio::test]
     async fn a_fresh_database_is_created_and_stamped_and_reopens() {
         let cache_dir = tempfile::tempdir().expect("temp dir");
-        let pool = connect_pool(cache_dir.path())
+        let pool = connect(cache_dir.path())
             .await
             .expect("create the database");
         let stamped: i32 = sqlx::query_scalar("PRAGMA user_version")
@@ -1089,7 +1232,7 @@ mod schema_tests {
         assert!(tables > 0, "the schema's tables were created");
         pool.close().await;
 
-        connect_pool(cache_dir.path())
+        connect(cache_dir.path())
             .await
             .expect("reopen the stamped database");
     }
@@ -1110,7 +1253,7 @@ mod schema_tests {
             .await
             .expect("switch the empty file to WAL");
         empty.close().await;
-        let opens = (0..8).map(|_| connect_pool(cache_dir.path()));
+        let opens = (0..8).map(|_| connect(cache_dir.path()));
         for pool in futures_util::future::join_all(opens).await {
             let pool = pool.expect("every concurrent open succeeds");
             let stamped: i32 = sqlx::query_scalar("PRAGMA user_version")
@@ -1125,7 +1268,7 @@ mod schema_tests {
     #[tokio::test]
     async fn tier_schema_identity_matches_stamped_tier_catalog() {
         let cache_dir = tempfile::tempdir().expect("temp dir");
-        let pool = super::connect_tier_pool(cache_dir.path(), super::CacheTier::LocalCratesIo)
+        let pool = connect_tier(cache_dir.path(), super::CacheTier::LocalCratesIo)
             .await
             .expect("create tier catalog");
         let stamped: i32 = sqlx::query_scalar("PRAGMA user_version")
@@ -1155,7 +1298,7 @@ mod schema_tests {
             .expect("create an old-shaped table");
         conn.close().await.expect("close the raw connection");
 
-        let error = connect_pool(cache_dir.path())
+        let error = connect(cache_dir.path())
             .await
             .expect_err("an unstamped database with tables must fail");
         assert!(
@@ -1173,7 +1316,7 @@ mod schema_tests {
         // the database — so the same path is what recovers this state.
         std::fs::remove_dir_all(cache_dir.path())
             .expect("remove the cache dir, as stow clean does");
-        connect_pool(cache_dir.path())
+        connect(cache_dir.path())
             .await
             .expect("after the clean, a fresh database is created");
         assert!(state_db_path(cache_dir.path()).exists());
@@ -1255,5 +1398,115 @@ mod schema_tests {
             Some(1),
             "writes on the kept pool must remain visible after an external process closes"
         );
+    }
+
+    /// Concurrent WAL readers must not queue behind an in-progress write
+    /// transaction, must observe committed writes immediately, and must close
+    /// alongside the writer on [`StateDb::close`].
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_pool_runs_concurrently_with_active_write_transaction() {
+        let cache_dir = tempfile::tempdir().expect("temp dir");
+        let state_db = super::StateDb::default();
+        let write_pool = state_db
+            .pool(cache_dir.path())
+            .await
+            .expect("open write pool");
+        let read_pool = state_db
+            .read_pool(cache_dir.path())
+            .await
+            .expect("open read pool");
+
+        sqlx::query("INSERT INTO metadata_values (key, value) VALUES ('k', 'v1')")
+            .execute(&write_pool)
+            .await
+            .expect("seed metadata row");
+
+        // Hold the single writer connection inside an active write transaction.
+        let mut tx = write_pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin immediate write tx");
+        sqlx::query("UPDATE metadata_values SET value = 'v2' WHERE key = 'k'")
+            .execute(&mut *tx)
+            .await
+            .expect("uncommitted update");
+
+        // Eight concurrent reads must complete promptly with the committed
+        // snapshot while the write transaction is still open.
+        let reads = (0..8).map(|_| {
+            let read_pool = read_pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT value FROM metadata_values WHERE key = 'k'")
+                    .fetch_one(&read_pool)
+                    .await
+            }
+        });
+        let values = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            futures_util::future::try_join_all(reads),
+        )
+        .await
+        .expect("concurrent reads must not block behind writer transaction")
+        .expect("all concurrent reads succeed");
+        assert!(values.iter().all(|v| v == "v1"));
+
+        // Committing the writer immediately exposes the update to readers.
+        tx.commit().await.expect("commit write tx");
+        let after_commit: String =
+            sqlx::query_scalar("SELECT value FROM metadata_values WHERE key = 'k'")
+                .fetch_one(&read_pool)
+                .await
+                .expect("read after commit");
+        assert_eq!(after_commit, "v2");
+
+        // Hot query plans must use indexes instead of table scans.
+        let stats_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN \
+             SELECT substr(key, 15), value FROM metadata_values \
+             WHERE key >= 'serve_failure:' AND key < 'serve_failure;'",
+        )
+        .fetch_all(&read_pool)
+        .await
+        .expect("explain stats prefix range query");
+        assert!(
+            stats_plan
+                .iter()
+                .any(|(_, _, _, detail)| detail.contains("SEARCH metadata_values")),
+            "expected indexed SEARCH on metadata_values, got: {stats_plan:?}"
+        );
+
+        let tier_write = state_db
+            .tier_pool(cache_dir.path(), super::CacheTier::CratesIo)
+            .await
+            .expect("open tier write pool");
+        let tier_read = state_db
+            .existing_tier_read_pool(cache_dir.path(), super::CacheTier::CratesIo)
+            .await
+            .expect("open tier read pool")
+            .expect("tier exists");
+        let dep_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN \
+             SELECT e.c_metadata, e.target, e.cache_key, e.compile_key, e.relative_dir, o.ordinal, o.sha256 \
+             FROM artifact_cache_entries e \
+             LEFT JOIN artifact_cache_outputs o \
+                 ON o.rustc_version = e.rustc_version AND o.cache_key = e.cache_key \
+             WHERE e.rustc_version = '1.100.0' AND e.target IN ('x86_64-unknown-linux-gnu') \
+               AND e.c_metadata IN ('deadbeef')",
+        )
+        .fetch_all(&tier_read)
+        .await
+        .expect("explain dependency entry instances query");
+        assert!(
+            dep_plan
+                .iter()
+                .any(|(_, _, _, detail)| detail.contains("idx_artifact_cache_entries_c_metadata")),
+            "expected idx_artifact_cache_entries_c_metadata, got: {dep_plan:?}"
+        );
+
+        state_db.close().await;
+        assert!(write_pool.is_closed());
+        assert!(read_pool.is_closed());
+        assert!(tier_write.is_closed());
+        assert!(tier_read.is_closed());
     }
 }

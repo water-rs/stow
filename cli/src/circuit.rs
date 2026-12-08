@@ -91,7 +91,7 @@ impl BuildCircuit {
 }
 
 pub async fn is_tripped(config: &StowConfig) -> stow_types::error::Result<bool> {
-    let connection = config.state_db_pool().await?;
+    let connection = config.state_db_read_pool().await?;
     let row = sqlx::query_as::<_, (i64, Option<i64>)>(
         "SELECT consecutive_failures, tripped_at_ms \
          FROM circuit_state \
@@ -185,26 +185,22 @@ pub async fn negative_cache_contains(
     config: &StowConfig,
     key: &str,
 ) -> stow_types::error::Result<bool> {
-    let connection = config.state_db_pool().await?;
+    let connection = config.state_db_read_pool().await?;
     let now_ms: i64 = db_int(now_millis(), "negative cache current time")?;
     let ttl_ms: i64 = db_int(
         duration_millis(config.negative_cache_ttl),
         "negative cache TTL",
     )?;
-    sqlx::query(
-        "DELETE FROM negative_cache_entries \
-         WHERE ? - inserted_at_ms >= ?",
+    let exists = sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM negative_cache_entries \
+         WHERE cache_key = ? AND ? - inserted_at_ms < ?",
     )
+    .bind(key)
     .bind(now_ms)
     .bind(ttl_ms)
-    .execute(&connection)
-    .await?;
-    let exists =
-        sqlx::query_scalar::<_, i64>("SELECT 1 FROM negative_cache_entries WHERE cache_key = ?")
-            .bind(key)
-            .fetch_optional(&connection)
-            .await?
-            .is_some();
+    .fetch_optional(&connection)
+    .await?
+    .is_some();
     Ok(exists)
 }
 
