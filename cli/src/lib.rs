@@ -9264,9 +9264,10 @@ fn remote_bundle_diagnostics_compatible(
 
 /// Whether a silent `--json=…unused-externs-silent…` request on a remote
 /// crates.io bundle carries only Cargo's canonical dependency lint flags
-/// (`--cap-lints=allow`, `-A`, or `--force-warn=unused_crate_dependencies`),
-/// with no consumer override such as `-D unused_crate_dependencies` or
-/// `-D warnings` that could change compilation outcome (`stow#1878`).
+/// (`--cap-lints=allow`, `--cap-lints=warn` under `cargo -vv`, `-A`, or
+/// `--force-warn=unused_crate_dependencies`), with no consumer override such as
+/// `-D unused_crate_dependencies`, `-D warnings`, or `--cap-lints=deny` that
+/// could change compilation outcome (`stow#1878`).
 fn remote_silent_unused_externs_allowed(
     requested: &stow_types::rustc::UnusedExternsRequest,
 ) -> bool {
@@ -9274,6 +9275,7 @@ fn remote_silent_unused_externs_allowed(
         matches!(
             flag.as_str(),
             "--cap-lints=allow"
+                | "--cap-lints=warn"
                 | "--force-warn=unused_crate_dependencies"
                 | "-A=unused_crate_dependencies"
                 | "-A=warnings"
@@ -13907,7 +13909,8 @@ mod tests {
             ["-D", "rustc::unused_crate_dependencies"],
             ["-D", "warnings"],
             ["-W", "unused_crate_dependencies"],
-            ["--cap-lints", "warn"],
+            ["--cap-lints", "deny"],
+            ["--cap-lints", "forbid"],
         ] {
             let parsed = ParsedRustcArgs::parse(&args(&[
                 "--crate-name",
@@ -13923,18 +13926,21 @@ mod tests {
             );
         }
 
-        let canonical = ParsedRustcArgs::parse(&args(&[
-            "--crate-name",
-            "demo",
-            "--json=artifacts,unused-externs-silent",
-            "--cap-lints",
-            "allow",
-            "--force-warn=unused_crate_dependencies",
-        ]))
-        .expect("parse canonical");
-        assert!(super::remote_bundle_diagnostics_compatible(
-            &canonical, &source, "k"
-        ));
+        for cap_lints in ["allow", "warn"] {
+            let canonical = ParsedRustcArgs::parse(&args(&[
+                "--crate-name",
+                "demo",
+                "--json=artifacts,unused-externs-silent",
+                "--cap-lints",
+                cap_lints,
+                "--force-warn=unused_crate_dependencies",
+            ]))
+            .expect("parse canonical");
+            assert!(
+                super::remote_bundle_diagnostics_compatible(&canonical, &source, "k"),
+                "--cap-lints {cap_lints} must be allowed on remote silent crates.io bundles"
+            );
+        }
     }
 
     #[tokio::test]
