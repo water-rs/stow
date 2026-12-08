@@ -33,10 +33,10 @@ pub use resources::{CacheDirHandles, Resources};
 use crate::cache_policy;
 use crate::config::StowConfig;
 use crate::daemon::owner::CargoOwner;
-use crate::daemon::wrapper::InvocationEnv;
+use crate::daemon::wrapper::{InvocationEnv, RustcDiagnostics};
 use crate::session_env::SessionEnv;
 use crate::state_db::now_millis;
-use crate::toolchain::BuildToolchain;
+use crate::toolchain::{BuildToolchain, InvocationDriver};
 use crate::{
     AnalysisFacts, BuildContext, Outcome, PostCompile, ResolutionDone, UnitOutcome,
     WrapperEnvCache, artifact_cache, classify_invocation, classify_or_log,
@@ -336,8 +336,12 @@ impl<O: Origin> Session<O> {
             registry_sources: build.registry_sources.clone(),
         };
         spawn_build_dir_bookkeeping(&span, config.as_ref(), &build.roots, origin.manifests());
-        let env_cache =
-            WrapperEnvCache::for_session(config.clone(), toolchain, handles.held_slices());
+        let env_cache = WrapperEnvCache::for_session(
+            config.clone(),
+            toolchain,
+            handles.held_slices(),
+            handles.toolchain_hashes().clone(),
+        );
         let enrichment = spawn_session_background(SessionBackground {
             span: &span,
             seed,
@@ -843,6 +847,10 @@ impl<O: Origin> Handler for Session<O> {
         Some(&self.ctx.registry_sources)
     }
 
+    fn captures_diagnostics(self: &Arc<Self>, pending: &Self::Pending) -> bool {
+        pending.capture_diagnostics
+    }
+
     fn before_compile_receipt(self: &Arc<Self>, pending: &Self::Pending, success: bool) {
         if !success {
             return;
@@ -882,16 +890,33 @@ impl<O: Origin> Handler for Session<O> {
         invocation_env: InvocationEnv,
     ) -> Decision<Self::Pending> {
         self.origin.planned(&invocation_env);
-        let args = invocation.into_args();
+        let (driver, args) = invocation.into_parts();
+        let rustc_args = match &driver {
+            InvocationDriver::Rustc => args.as_slice(),
+            InvocationDriver::ClippyDriver(_) | InvocationDriver::CustomWorkspaceWrapper(_) => {
+                args.get(1..).unwrap_or(&[])
+            }
+        };
         let cwd = invocation_env.cwd().ok().flatten();
-        let classified = classify_invocation(&args, cwd.as_deref(), invocation_env.cargo_bin_name);
+        let classified =
+            classify_invocation(rustc_args, cwd.as_deref(), invocation_env.cargo_bin_name);
         if !self.resolution_done.has_completed() && describes_compile_unit(&classified) {
             self.resolution_done.complete();
         }
-        let Some(parsed) = classify_or_log(classified, &args) else {
+        if matches!(driver, InvocationDriver::CustomWorkspaceWrapper(_)) {
+            if let Some(parsed) = classify_or_log(classified, rustc_args) {
+                let target = parsed
+                    .target
+                    .clone()
+                    .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
+                record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
+            }
+            return Decision::Compile(Box::new(PostCompile::raw()));
+        }
+        let Some(parsed) = classify_or_log(classified, rustc_args) else {
             return Decision::Compile(Box::new(PostCompile::raw()));
         };
-        if self.serve_map_rules_out(&parsed).await {
+        if matches!(driver, InvocationDriver::Rustc) && self.serve_map_rules_out(&parsed).await {
             // The map ruled the unit out: no lookup runs, so nothing
             // before the compile waits on a dependency's records either.
             // The marker is the one a `Compile` decision writes before
@@ -902,11 +927,15 @@ impl<O: Origin> Handler for Session<O> {
                 .clone()
                 .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
             record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
+            let capture_diagnostics = parsed.is_restorable_artifact();
             return Decision::Compile(Box::new(PostCompile {
                 parsed: Some(parsed),
+                driver,
                 env: invocation_env,
                 compile_time: std::time::Duration::ZERO,
-                unused_extern_lines: None,
+                diagnostics: RustcDiagnostics::default(),
+                diagnostics_truncated: false,
+                capture_diagnostics,
                 owes_miss: true,
             }));
         }
@@ -920,20 +949,23 @@ impl<O: Origin> Handler for Session<O> {
         // which `load_cached_bundle_by_compile_key` in the serve binding
         // reads from the dependent's plan.
         self.ctx.in_flight.wait_for_exited_externs(&parsed).await;
-        let wrap_build_script_exe = self.eligible_build_script_exe(&parsed, &invocation_env);
+        let wrap_build_script_exe = matches!(driver, InvocationDriver::Rustc)
+            .then(|| self.eligible_build_script_exe(&parsed, &invocation_env))
+            .flatten();
         match Box::pin(decide_rustc_invocation(
             parsed,
+            driver,
             &self.env_cache,
             &self.ctx,
             &invocation_env,
         ))
         .await
         {
-            Outcome::Served(notifications) => {
+            Outcome::Served(output) => {
                 if let Some(exe_path) = wrap_build_script_exe.as_deref() {
                     Self::wrap_build_script_exe(exe_path);
                 }
-                Decision::Served(notifications)
+                Decision::Served(output)
             }
             Outcome::Compile(post) => {
                 if let Some(parsed) = post.parsed.as_ref() {
@@ -949,10 +981,12 @@ impl<O: Origin> Handler for Session<O> {
         mut pending: Self::Pending,
         success: bool,
         compile_time: std::time::Duration,
-        unused_extern_lines: Option<Vec<String>>,
+        diagnostics: RustcDiagnostics,
+        diagnostics_truncated: bool,
     ) {
         pending.compile_time = compile_time;
-        pending.unused_extern_lines = unused_extern_lines;
+        pending.diagnostics = diagnostics;
+        pending.diagnostics_truncated = diagnostics_truncated;
         if pending.owes_miss {
             self.report_uncovered(pending, success).await;
             return;

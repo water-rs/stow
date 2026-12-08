@@ -142,6 +142,33 @@ impl Scenario {
         (output, target)
     }
 
+    /// Run `stow` on `project` into a fresh target dir without asserting exit
+    /// success (for testing expected failures such as `-D warnings`).
+    fn run_unchecked(
+        &self,
+        project: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Output, PathBuf) {
+        let build_number = self.builds.get() + 1;
+        self.builds.set(build_number);
+        let target = self.root.path().join(format!("target-{build_number}"));
+        std::fs::create_dir_all(&target).expect("create target dir");
+        let mut env = env.to_vec();
+        env.push(("RUST_LOG", "stow_cli=debug"));
+        let output = stow_build_in_with_env(
+            project,
+            args,
+            &self.edge_url,
+            &self.edge_url,
+            self.cache.path(),
+            self.cargo_home.path(),
+            &target,
+            &env,
+        );
+        (output, target)
+    }
+
     /// Run `stow` on `project` reusing an existing `target` directory (for
     /// testing Cargo's incremental fingerprint invalidation after a cache hit).
     fn build_in_target(
@@ -1451,5 +1478,307 @@ fn cached_lib_preserves_real_unused_dependency_warning() {
     assert!(
         stderr2.contains("unused dependency `dep_unused`"),
         "served repro_warn (lib) must replay unused_extern so Cargo still warns about dep_unused:\n{stderr2}"
+    );
+}
+
+/// Issue #1879: a warning cached under default flags must NOT satisfy
+/// `RUSTFLAGS="-D warnings"` (which must miss and fail), and a subsequent
+/// default-flag build must hit the local cache and replay the warning verbatim
+/// on stderr.
+#[test]
+fn deny_warnings_misses_cached_warning_and_default_hit_replays_stderr() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("warn_replay");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"warn_replay\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/lib.rs"),
+        "pub fn warn_me() -> i32 {\n    let unused_marker_1879 = 7;\n    42\n}\n",
+    )
+    .unwrap();
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    // Run 1: default flags -> compiles, emits warning, caches artifact + stderr.
+    let (run1, _) = scenario.build(&project, &["check", "--offline"], &[]);
+    let stderr1 = stderr_of(&run1);
+    assert!(
+        !logged(&stderr1, SERVED_LOCALLY, "warn_replay"),
+        "cold check must compile locally:\n{stderr1}"
+    );
+    assert!(
+        stderr1.contains("unused_marker_1879"),
+        "cold check must emit the unused variable warning:\n{stderr1}"
+    );
+
+    // Run 2: `-D warnings` -> must miss the cached warning entry and fail!
+    let (run2, _) = scenario.run_unchecked(
+        &project,
+        &["check", "--offline"],
+        &[("RUSTFLAGS", "-D warnings")],
+    );
+    let stderr2 = stderr_of(&run2);
+    assert!(
+        !run2.status.success(),
+        "-D warnings must fail instead of serving a cached warning build:\n{stderr2}"
+    );
+    assert!(
+        !logged(&stderr2, SERVED_LOCALLY, "warn_replay"),
+        "-D warnings must miss the default-flag cache entry:\n{stderr2}"
+    );
+    assert!(
+        stderr2.contains("unused_marker_1879"),
+        "-D warnings failure must report the diagnostic:\n{stderr2}"
+    );
+
+    // Run 3: back to default flags in a clean target dir -> hits local cache
+    // and replays the original warning on stderr.
+    let (run3, _) = scenario.build(&project, &["check", "--offline"], &[]);
+    let stderr3 = stderr_of(&run3);
+    assert!(
+        logged(&stderr3, SERVED_LOCALLY, "warn_replay"),
+        "default-flag repeat must hit local cache:\n{stderr3}"
+    );
+    assert!(
+        stderr3.contains("unused_marker_1879"),
+        "local cache hit must replay the captured warning verbatim on stderr:\n{stderr3}"
+    );
+}
+
+/// Issue #1879: `cargo check` followed by `cargo clippy` (and `cargo clippy -- -D warnings`)
+/// must never hit plain `rustc`'s cache; `clippy-driver` caches in an isolated
+/// local namespace and replays exact clippy warnings on repeat `cargo clippy`.
+#[test]
+fn cargo_check_and_cargo_clippy_are_isolated_and_replay_clippy_warnings() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("clippy_iso");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"clippy_iso\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // `v.len() == 0` is clean under plain `rustc` and triggers `clippy::len_zero`.
+    std::fs::write(
+        project.join("src/lib.rs"),
+        "pub fn check_empty(v: &[u8]) -> bool {\n    v.len() == 0\n}\n",
+    )
+    .unwrap();
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    // Step 1: `stow check` warms plain rustc's local cache with zero warnings.
+    let (check1, _) = scenario.build(&project, &["check", "--offline"], &[]);
+    let check1_err = stderr_of(&check1);
+    assert!(!logged(&check1_err, SERVED_LOCALLY, "clippy_iso"));
+    assert!(
+        !check1_err.contains("clippy::len_zero"),
+        "plain rustc check must not emit clippy lints:\n{check1_err}"
+    );
+
+    // Step 2: `stow clippy` must MISS rustc's cache, run `clippy-driver`,
+    // emit `clippy::len_zero`, and store into the isolated clippy namespace.
+    let (clippy1, _) = scenario.build(&project, &["clippy", "--offline"], &[]);
+    let clippy1_err = stderr_of(&clippy1);
+    assert!(
+        !logged(&clippy1_err, SERVED_LOCALLY, "clippy_iso"),
+        "first clippy run must miss plain rustc's cached entry:\n{clippy1_err}"
+    );
+    assert!(
+        clippy1_err.contains("len_zero") || clippy1_err.contains("length comparison to zero"),
+        "clippy must emit len_zero warning:\n{clippy1_err}"
+    );
+
+    // Step 3: `stow clippy -- -D warnings` must MISS both rustc and default clippy, and fail.
+    let (clippy_deny, _) = scenario.run_unchecked(
+        &project,
+        &["clippy", "--offline", "--", "-D", "warnings"],
+        &[],
+    );
+    let clippy_deny_err = stderr_of(&clippy_deny);
+    assert!(
+        !clippy_deny.status.success(),
+        "clippy -- -D warnings must fail:\n{clippy_deny_err}"
+    );
+    assert!(
+        !logged(&clippy_deny_err, SERVED_LOCALLY, "clippy_iso"),
+        "clippy -- -D warnings must miss cached non-deny clippy entry:\n{clippy_deny_err}"
+    );
+
+    // Step 4: repeat `stow clippy` into a clean target dir hits isolated
+    // `clippy-driver` cache and replays exact clippy warnings on stderr.
+    let (clippy2, _) = scenario.build(&project, &["clippy", "--offline"], &[]);
+    let clippy2_err = stderr_of(&clippy2);
+    assert!(
+        logged(&clippy2_err, SERVED_LOCALLY, "clippy_iso"),
+        "repeat clippy must hit isolated clippy-driver cache:\n{clippy2_err}"
+    );
+    assert!(
+        clippy2_err.contains("len_zero") || clippy2_err.contains("length comparison to zero"),
+        "clippy cache hit must replay exact clippy warning on stderr:\n{clippy2_err}"
+    );
+
+    // Step 5: repeat `stow check` into a clean target dir still hits plain
+    // rustc's cache without emitting clippy warnings.
+    let (check2, _) = scenario.build(&project, &["check", "--offline"], &[]);
+    let check2_err = stderr_of(&check2);
+    assert!(
+        logged(&check2_err, SERVED_LOCALLY, "clippy_iso"),
+        "repeat check must hit plain rustc cache:\n{check2_err}"
+    );
+    assert!(
+        !check2_err.contains("clippy::len_zero")
+            && !check2_err.contains("length comparison to zero"),
+        "plain check cache hit must not emit clippy warnings:\n{check2_err}"
+    );
+}
+
+/// Issue #1879: editing `clippy.toml` or changing a `CLIPPY_*` env var must
+/// invalidate the `clippy-driver` cache and surface the updated clippy lints.
+#[test]
+fn clippy_toml_and_clippy_env_changes_invalidate_clippy_cache() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("clippy_cfg");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"clippy_cfg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/lib.rs"),
+        "pub fn four_args(a: i32, b: i32, c: i32, d: i32) -> i32 {\n    a + b + c + d\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("clippy.toml"),
+        "too-many-arguments-threshold = 5\n",
+    )
+    .unwrap();
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    // Run 1: threshold = 5 -> clean, cached.
+    let (run1, _) = scenario.build(&project, &["clippy", "--offline"], &[]);
+    let err1 = stderr_of(&run1);
+    assert!(!logged(&err1, SERVED_LOCALLY, "clippy_cfg"));
+    assert!(
+        !err1.contains("too_many_arguments"),
+        "threshold 5 must not warn on 4 args:\n{err1}"
+    );
+
+    // Run 2: lower threshold in `clippy.toml` to 3 -> MUST MISS and warn!
+    std::fs::write(
+        project.join("clippy.toml"),
+        "too-many-arguments-threshold = 3\n",
+    )
+    .unwrap();
+    let (run2, _) = scenario.build(&project, &["clippy", "--offline"], &[]);
+    let err2 = stderr_of(&run2);
+    assert!(
+        !logged(&err2, SERVED_LOCALLY, "clippy_cfg"),
+        "editing clippy.toml must invalidate clippy-driver cache:\n{err2}"
+    );
+    assert!(
+        err2.contains("too_many_arguments") || err2.contains("too many arguments"),
+        "threshold 3 must warn on 4 args:\n{err2}"
+    );
+
+    // Run 3: repeat with same `clippy.toml` -> hits & replays warning.
+    let (run3, _) = scenario.build(&project, &["clippy", "--offline"], &[]);
+    let err3 = stderr_of(&run3);
+    assert!(
+        logged(&err3, SERVED_LOCALLY, "clippy_cfg"),
+        "repeat clippy with unchanged clippy.toml must hit:\n{err3}"
+    );
+    assert!(
+        err3.contains("too_many_arguments") || err3.contains("too many arguments"),
+        "clippy hit must replay too_many_arguments warning:\n{err3}"
+    );
+
+    // Run 4: changing a `CLIPPY_*` env var must miss.
+    let (run4, _) = scenario.build(
+        &project,
+        &["clippy", "--offline"],
+        &[("CLIPPY_DISABLE_DOCS_LINKS", "1")],
+    );
+    let err4 = stderr_of(&run4);
+    assert!(
+        !logged(&err4, SERVED_LOCALLY, "clippy_cfg"),
+        "setting CLIPPY_DISABLE_DOCS_LINKS must invalidate clippy-driver cache:\n{err4}"
+    );
+}
+
+/// Issue #1879: a custom (non-clippy) `RUSTC_WORKSPACE_WRAPPER` must bypass
+/// caching completely — no lookup, no store, and the wrapper executes on every
+/// clean build.
+#[cfg(unix)]
+#[test]
+fn custom_rustc_workspace_wrapper_bypasses_cache_completely() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("custom_wrap");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"custom_wrap\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "pub fn value() -> u32 { 7 }\n").unwrap();
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    let sentinel = scenario.root.path().join("wrapper-invocations.log");
+    let wrapper = scenario.root.path().join("my-custom-workspace-wrapper.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf 'invoked\\n' >> '{}'\nexec \"$@\"\n",
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapper_str = wrapper.to_str().expect("utf8 wrapper path");
+
+    let (run1, _) = scenario.build(
+        &project,
+        &["check", "--offline"],
+        &[("RUSTC_WORKSPACE_WRAPPER", wrapper_str)],
+    );
+    let err1 = stderr_of(&run1);
+    assert!(!logged(&err1, SERVED_LOCALLY, "custom_wrap"));
+    let count1 = std::fs::read_to_string(&sentinel)
+        .expect("wrapper ran on build 1")
+        .lines()
+        .count();
+    assert!(count1 >= 1, "custom wrapper must execute on build 1");
+    assert!(
+        entries_for(&scenario.entries(), "custom_wrap").is_empty(),
+        "custom RUSTC_WORKSPACE_WRAPPER unit must never be stored in local cache"
+    );
+
+    let (run2, _) = scenario.build(
+        &project,
+        &["check", "--offline"],
+        &[("RUSTC_WORKSPACE_WRAPPER", wrapper_str)],
+    );
+    let err2 = stderr_of(&run2);
+    assert!(
+        !logged(&err2, SERVED_LOCALLY, "custom_wrap"),
+        "custom RUSTC_WORKSPACE_WRAPPER must never hit cache:\n{err2}"
+    );
+    let count2 = std::fs::read_to_string(&sentinel)
+        .expect("wrapper ran on build 2")
+        .lines()
+        .count();
+    assert!(
+        count2 > count1,
+        "custom wrapper must execute again on build 2 (before={count1}, after={count2})"
+    );
+    assert!(
+        entries_for(&scenario.entries(), "custom_wrap").is_empty(),
+        "custom RUSTC_WORKSPACE_WRAPPER unit must still never be stored in local cache"
     );
 }

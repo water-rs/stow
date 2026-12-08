@@ -1523,6 +1523,7 @@ mod tests {
             host_target: "x86_64-unknown-linux-gnu".to_owned(),
             release: "1.91.1".to_owned(),
             full_version: "rustc 1.91.1 (000000000 2026-01-01)".to_owned(),
+            vv: "rustc 1.91.1 (000000000 2026-01-01)\nbinary: rustc\ncommit-hash: 000000000\ncommit-date: 2026-01-01\nhost: x86_64-unknown-linux-gnu\nrelease: 1.91.1\n".to_owned(),
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

@@ -20,11 +20,11 @@ use tracing::Instrument as _;
 
 use super::invocation::{Refusal, RefusalPolicy, VerifiedInvocation};
 use crate::daemon::wrapper::{
-    Answer, ArtifactNotifications, BuildScriptPlanRequest, BuildScriptRecordRequest, CcCompiled,
-    CcDepfileWrite, CcLookup, CcPlanRequest, CcPreprocessedRequest, CompileCommand, Compiled, Plan,
-    Request,
+    Answer, BuildScriptPlanRequest, BuildScriptRecordRequest, CcCompiled, CcDepfileWrite, CcLookup,
+    CcPlanRequest, CcPreprocessedRequest, CompileCommand, Compiled, Plan, Request,
+    RustcDiagnostics, ServedOutput,
 };
-use crate::toolchain::BuildToolchain;
+use crate::toolchain::{BuildToolchain, InvocationDriver};
 
 /// What a session does with the invocations its wrappers send.
 ///
@@ -45,8 +45,15 @@ pub trait Handler: Send + Sync + 'static {
         pending: Self::Pending,
         success: bool,
         compile_time: Duration,
-        unused_extern_lines: Option<Vec<String>>,
+        diagnostics: RustcDiagnostics,
+        diagnostics_truncated: bool,
     ) -> impl Future<Output = ()> + Send;
+
+    /// Whether the wrapper should capture `stdout` and `stderr` diagnostics
+    /// for `pending` so they can be stored alongside the local cache entry.
+    fn captures_diagnostics(self: &Arc<Self>, _pending: &Self::Pending) -> bool {
+        false
+    }
 
     /// The toolchain this build compiles with, resolved by the driver
     /// before cargo started: the only source of every rustc fact the
@@ -127,10 +134,9 @@ pub trait Handler: Send + Sync + 'static {
 
 /// A handler's decision about one invocation.
 pub enum Decision<P> {
-    /// The outputs are in place; the wrapper exits 0. The payload is the
-    /// artifact-notification lines the wrapper owes cargo's stderr first
-    /// (stow#633).
-    Served(ArtifactNotifications),
+    /// The outputs are in place; the wrapper exits 0 after replaying the
+    /// served `stdout` and `stderr` bytes (`stow#633`, `stow#1879`).
+    Served(ServedOutput),
     /// The wrapper runs rustc and reports back with `pending` restored.
     Compile(P),
 }
@@ -485,7 +491,8 @@ enum ReportKind<P> {
         pending: P,
         success: bool,
         compile_time: Duration,
-        unused_extern_lines: Option<Vec<String>>,
+        diagnostics: RustcDiagnostics,
+        diagnostics_truncated: bool,
     },
     /// The records a C compiler wrapper's answer precedes.
     Cc(crate::cc::CcRecord),
@@ -500,10 +507,17 @@ pub async fn finish_report<H: Handler>(handler: &Arc<H>, work: ReportWork<H::Pen
             pending,
             success,
             compile_time,
-            unused_extern_lines,
+            diagnostics,
+            diagnostics_truncated,
         } => {
             handler
-                .compiled(pending, success, compile_time, unused_extern_lines)
+                .compiled(
+                    pending,
+                    success,
+                    compile_time,
+                    diagnostics,
+                    diagnostics_truncated,
+                )
                 .await;
         }
         ReportKind::Cc(record) => {
@@ -1030,20 +1044,24 @@ async fn answer_plan<H: Handler>(
         }
     };
     // The build's host names the unit's recordable outputs; an
-    // invocation the parser cannot model records nothing (stow#618).
+    // invocation the parser cannot model (or a custom workspace wrapper,
+    // which bypasses caching completely) records nothing (stow#618).
     let cwd = plan.env.cwd().ok().flatten();
-    let parsed_invocation = ParsedRustcArgs::parse_in(invocation.args(), cwd.as_deref()).ok();
-    let capture_unused_externs = parsed_invocation.as_ref().is_some_and(|parsed| {
-        parsed.is_restorable_artifact() && parsed.unused_externs_request().is_some()
-    });
-    let recordable_paths = parsed_invocation
-        .as_ref()
-        .and_then(|parsed| recordable_output_paths(parsed, handler.toolchain().host_target()));
+    let recordable_paths = if matches!(
+        invocation.driver(),
+        InvocationDriver::CustomWorkspaceWrapper(_)
+    ) {
+        None
+    } else {
+        ParsedRustcArgs::parse_in(invocation.rustc_args(), cwd.as_deref())
+            .ok()
+            .and_then(|parsed| recordable_output_paths(&parsed, handler.toolchain().host_target()))
+    };
     let mut command = command;
-    command.capture_unused_externs = capture_unused_externs;
     match handler.plan(invocation, plan.env).await {
-        Decision::Served(notifications) => Answer::Served(notifications),
+        Decision::Served(output) => Answer::Served(output),
         Decision::Compile(pending) => {
+            command.capture_diagnostics = handler.captures_diagnostics(&pending);
             // The wrapper was told to compile: the unit is in flight
             // until the `Compiled` report's bookkeeping — or this
             // connection's end — completes it (stow#618).
@@ -1197,7 +1215,8 @@ fn accept_report<H: Handler>(
                 pending,
                 success: report.success,
                 compile_time: Duration::from_millis(report.compile_millis),
-                unused_extern_lines: report.unused_extern_lines.clone(),
+                diagnostics: report.diagnostics.clone(),
+                diagnostics_truncated: report.diagnostics_truncated,
             },
         }),
     }

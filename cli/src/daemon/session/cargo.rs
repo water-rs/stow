@@ -339,7 +339,9 @@ fn rustc_of(
                 identify(wrapper.as_os_str()).is_some_and(|wrapper| {
                     identify(executable).is_some_and(|executable| executable == wrapper)
                 })
-            });
+            }) || env
+                .resolve_program(executable, env.cwd())
+                .is_ok_and(|path| crate::toolchain::is_clippy_driver_executable(&path));
             if is_wrapper {
                 args.first().cloned().ok_or_else(|| {
                     "the workspace wrapper was run without the rustc it wraps".to_owned()

@@ -17,7 +17,7 @@ use crate::verify;
 use crate::config::StowConfig;
 use crate::state_db::StateDb;
 
-pub use crate::daemon::wrapper::ArtifactNotifications;
+pub use crate::daemon::wrapper::ServedOutput as ArtifactNotifications;
 pub use crate::index::IndexSlice;
 
 /// The `--json=…artifacts…` notification lines a served unit owes cargo.
@@ -34,7 +34,11 @@ pub fn artifact_notifications(
     parsed: &ParsedRustcArgs,
     host: &str,
 ) -> stow_types::error::Result<ArtifactNotifications> {
-    crate::cached_rustc_artifact_notifications(parsed, host, &[])
+    crate::build_served_output(
+        parsed,
+        host,
+        &crate::daemon::wrapper::RustcDiagnostics::default(),
+    )
 }
 
 /// Write notification `lines` to this process's stderr, each
@@ -48,7 +52,7 @@ pub fn artifact_notifications(
 pub fn write_artifact_notifications(
     lines: &ArtifactNotifications,
 ) -> stow_types::error::Result<()> {
-    crate::write_served_artifact_notifications(lines)
+    crate::write_served_output(lines)
 }
 
 /// The edge/registry/verify-mode configuration the consumption path loads

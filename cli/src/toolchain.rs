@@ -8,14 +8,260 @@
 //! the same code. A rustc spelling
 //! a request carries is only ever compared against it, never run.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(not(unix))]
 use same_file::Handle;
 
 use crate::rustc_args::{self, BuildRustc};
 use crate::session_env::SessionEnv;
+
+/// Only memoize toolchain file hashes once the file's mtime is older than this
+/// margin so same-second edits in rebuilds or tests never collide with
+/// filesystem mtime granularity.
+const SETTLED_MTIME_MARGIN: Duration = Duration::from_secs(2);
+
+/// Which compiler driver a verified invocation runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvocationDriver {
+    /// The build's `rustc` directly.
+    Rustc,
+    /// `clippy-driver` wrapping the build's `rustc` (either inserted by
+    /// `cargo clippy` or explicitly configured via `RUSTC_WORKSPACE_WRAPPER`).
+    ClippyDriver(PathBuf),
+    /// Any other configured `RUSTC_WORKSPACE_WRAPPER` wrapping the build's
+    /// `rustc`. Caching is bypassed completely for custom workspace wrappers.
+    CustomWorkspaceWrapper(PathBuf),
+}
+
+/// Stat stamp keying memoized BLAKE3 hashes of toolchain binaries and sysroot
+/// shared libraries without holding open file descriptors.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileStatKey {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_nanos: i128,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+impl FileStatKey {
+    fn of_metadata(path: PathBuf, meta: &std::fs::Metadata) -> Self {
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let ctime_nanos =
+                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+            Self {
+                path,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_nanos,
+                len: meta.len(),
+                mtime_nanos,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                path,
+                len: meta.len(),
+                mtime_nanos,
+            }
+        }
+    }
+}
+
+/// Daemon-shared in-memory BLAKE3 file hash memo for toolchain executables
+/// (`rustc`, `clippy-driver`) and sysroot shared libraries, held in
+/// [`crate::daemon::session::CacheDirHandles`] (no global state).
+#[derive(Debug, Clone, Default)]
+pub struct ToolchainFileHashCache {
+    hashes: Arc<Mutex<HashMap<FileStatKey, [u8; 32]>>>,
+}
+
+impl ToolchainFileHashCache {
+    /// Compute or reuse the BLAKE3 digest of `path` after resolving symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when `path` cannot be canonicalized, is not a
+    /// regular file, or cannot be read.
+    pub fn hash_file(&self, path: &Path) -> std::io::Result<[u8; 32]> {
+        let canonical = std::fs::canonicalize(path)?;
+        let meta = std::fs::metadata(&canonical)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", canonical.display()),
+            ));
+        }
+        let settled = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .is_some_and(|age| age >= SETTLED_MTIME_MARGIN);
+        let key = FileStatKey::of_metadata(canonical.clone(), &meta);
+        if settled
+            && let Some(cached) = self
+                .hashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .copied()
+        {
+            return Ok(cached);
+        }
+        let digest = blake3_file_uncached(&canonical)?;
+        if settled {
+            self.hashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, digest);
+        }
+        Ok(digest)
+    }
+}
+
+fn blake3_file_uncached(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Whether `file_name` is a `clippy-driver` executable name on Unix or Windows.
+#[must_use]
+pub fn is_clippy_driver_executable(path: &Path) -> bool {
+    let matches_name = |candidate: &Path| {
+        candidate
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("clippy-driver")
+                    || name.eq_ignore_ascii_case("clippy-driver.exe")
+            })
+    };
+    if matches_name(path) {
+        return true;
+    }
+    std::fs::canonicalize(path).is_ok_and(|resolved| matches_name(&resolved))
+}
+
+#[cfg(unix)]
+fn is_sysroot_shared_lib_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dylib") || ext.eq_ignore_ascii_case("so"))
+        || name
+            .split_once(".so.")
+            .is_some_and(|(stem, rest)| !stem.is_empty() && !rest.is_empty())
+}
+
+#[cfg(not(unix))]
+fn is_sysroot_shared_lib_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+}
+
+/// Compute a portable BLAKE3 digest over the resolved `rustc` binary and every
+/// shared library in `<sysroot>/lib` (Unix) or `<sysroot>/bin` (Windows),
+/// sorted by relative filename under `sysroot` so identical toolchains at
+/// different install paths produce the exact same digest.
+fn compute_sysroot_digest_blocking(
+    sysroot: &Path,
+    fallback_rustc: &Path,
+    file_hashes: &ToolchainFileHashCache,
+) -> Result<String, String> {
+    let sysroot_rustc = sysroot
+        .join("bin")
+        .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    let rustc_bin = if sysroot_rustc.is_file() {
+        sysroot_rustc.as_path()
+    } else {
+        fallback_rustc
+    };
+    let rustc_digest = file_hashes
+        .hash_file(rustc_bin)
+        .map_err(|error| format!("hash rustc binary {}: {error}", rustc_bin.display()))?;
+
+    let (shlib_subdir, shlib_dir) = if cfg!(unix) {
+        ("lib", sysroot.join("lib"))
+    } else {
+        ("bin", sysroot.join("bin"))
+    };
+    let entries = std::fs::read_dir(&shlib_dir).map_err(|error| {
+        format!(
+            "read sysroot shared-library directory {}: {error}",
+            shlib_dir.display()
+        )
+    })?;
+
+    let mut shlibs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "iterate sysroot shared-library directory {}: {error}",
+                shlib_dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let Some(file_name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if !is_sysroot_shared_lib_name(&file_name) {
+            continue;
+        }
+        // Follow symlinks so versioned `.so` links are checked as files while
+        // still failing closed on unreadable/broken targets.
+        let meta = std::fs::metadata(&path)
+            .map_err(|error| format!("stat sysroot shared library {}: {error}", path.display()))?;
+        if !meta.is_file() {
+            continue;
+        }
+        shlibs.push((format!("{shlib_subdir}/{file_name}"), path));
+    }
+    shlibs.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stow-sysroot-shlibs-v1\0");
+    hasher.update(b"rustc\0");
+    hasher.update(&rustc_digest);
+    hasher.update(&(shlibs.len() as u64).to_le_bytes());
+    for (relative_name, path) in shlibs {
+        let digest = file_hashes
+            .hash_file(&path)
+            .map_err(|error| format!("hash sysroot shared library {}: {error}", path.display()))?;
+        hasher.update(&(relative_name.len() as u64).to_le_bytes());
+        hasher.update(relative_name.as_bytes());
+        hasher.update(&digest);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
 
 /// File identity compared without holding an open file descriptor on Unix
 /// (stow#1690): `(dev, ino)` from `stat` identifies the same file with zero
@@ -71,6 +317,10 @@ pub struct BuildToolchain {
     /// wrapper `cargo clippy` inserts itself, whether or not one is
     /// configured (stow#1456). `None` when the toolchain ships none.
     clippy_driver: Option<(PathBuf, FileIdentity)>,
+    /// The launcher-side clippy-driver beside `launcher` (e.g. rustup's proxy
+    /// `~/.cargo/bin/clippy-driver` when `launcher` is `~/.cargo/bin/rustc`).
+    /// `None` when absent or identical to `clippy_driver`.
+    launcher_clippy_driver: Option<(PathBuf, FileIdentity)>,
     /// The environment the toolchain was resolved in: its `PATH` and
     /// working directory are what bare and relative spellings resolve
     /// against, and the rustc probes run in it.
@@ -84,8 +334,14 @@ pub struct BuildToolchain {
     /// `ArtifactIndexHeader.rustc_full_version`, e.g.
     /// `"rustc 1.99.0 (a1b2c3d4e 2026-08-17)"`).
     full_version: String,
+    /// Full verbatim `rustc -vV` stdout (commit hash, LLVM version, host,
+    /// release, binary) used in local & remote-bucket fingerprints.
+    vv: String,
     /// The concrete CPU `native` resolves to, probed on first use.
     native_cpu: tokio::sync::OnceCell<Option<String>>,
+    /// Portable BLAKE3 digest of `rustc` and its sysroot shared libraries,
+    /// computed lazily on first local/bucket fingerprint lookup or store.
+    sysroot_digest: tokio::sync::OnceCell<Result<String, String>>,
 }
 
 impl BuildToolchain {
@@ -157,14 +413,24 @@ impl BuildToolchain {
             let workspace_wrapper = workspace_wrapper
                 .map(|wrapper| resolve_file(wrapper.as_os_str(), &env, env.cwd()))
                 .transpose()?;
+            let clippy_driver_name = format!("clippy-driver{}", std::env::consts::EXE_SUFFIX);
             let clippy_driver = resolve_file(
-                rustc
-                    .with_file_name(format!("clippy-driver{}", std::env::consts::EXE_SUFFIX))
-                    .as_os_str(),
+                rustc.with_file_name(&clippy_driver_name).as_os_str(),
                 &env,
                 env.cwd(),
             )
             .ok();
+            let launcher_clippy_driver = if launcher_file == rustc_file {
+                None
+            } else {
+                resolve_file(
+                    launcher.with_file_name(&clippy_driver_name).as_os_str(),
+                    &env,
+                    env.cwd(),
+                )
+                .ok()
+                .filter(|(_, id)| clippy_driver.as_ref().is_none_or(|(_, c)| c != id))
+            };
             Ok::<_, String>((
                 (
                     rustc,
@@ -173,13 +439,22 @@ impl BuildToolchain {
                     launcher_file,
                     workspace_wrapper,
                     clippy_driver,
+                    launcher_clippy_driver,
                 ),
                 env,
             ))
         })
         .await
         .map_err(|error| format!("join the rustc resolution task: {error}"))??;
-        let (rustc, rustc_file, launcher, launcher_file, workspace_wrapper, clippy_driver) = files;
+        let (
+            rustc,
+            rustc_file,
+            launcher,
+            launcher_file,
+            workspace_wrapper,
+            clippy_driver,
+            launcher_clippy_driver,
+        ) = files;
         Ok(Self {
             rustc,
             rustc_file,
@@ -187,11 +462,14 @@ impl BuildToolchain {
             launcher,
             workspace_wrapper,
             clippy_driver,
+            launcher_clippy_driver,
             env,
             host_target,
             release,
             full_version,
+            vv: vv.to_owned(),
             native_cpu: tokio::sync::OnceCell::new(),
+            sysroot_digest: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -213,10 +491,47 @@ impl BuildToolchain {
         &self.full_version
     }
 
+    /// The compiling rustc's full verbatim `rustc -vV` output.
+    #[must_use]
+    pub fn vv(&self) -> &str {
+        &self.vv
+    }
+
     /// The rustc this toolchain is.
     #[must_use]
     pub fn rustc(&self) -> &Path {
         &self.rustc
+    }
+
+    /// Portable BLAKE3 digest of this toolchain's `rustc` binary and sysroot
+    /// shared libraries, computed lazily on first call and cached for the
+    /// lifetime of this [`BuildToolchain`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `rustc --print sysroot` fails or a sysroot binary
+    /// or shared library cannot be read.
+    pub async fn sysroot_digest(
+        &self,
+        file_hashes: &ToolchainFileHashCache,
+    ) -> Result<&str, String> {
+        let result = self
+            .sysroot_digest
+            .get_or_init(|| async {
+                let sysroot = rustc_args::rustc_sysroot(self.rustc.as_os_str(), &self.env).await?;
+                let fallback_rustc = self.rustc.clone();
+                let file_hashes = file_hashes.clone();
+                tokio::task::spawn_blocking(move || {
+                    compute_sysroot_digest_blocking(&sysroot, &fallback_rustc, &file_hashes)
+                })
+                .await
+                .map_err(|error| format!("join sysroot fingerprint task: {error}"))?
+            })
+            .await;
+        match result {
+            Ok(digest) => Ok(digest.as_str()),
+            Err(error) => Err(error.clone()),
+        }
     }
 
     /// The concrete CPU `rustc --print target-cpus` reports for `native`,
@@ -251,23 +566,93 @@ impl BuildToolchain {
     /// the file system; callers run it off the runtime workers.
     #[must_use]
     pub fn is_rustc(&self, spelling: &OsStr, cwd: &Path) -> bool {
-        resolve_file(spelling, &self.env, cwd)
-            .is_ok_and(|(_, file)| file == self.rustc_file || file == self.launcher_file)
+        resolve_file(spelling, &self.env, cwd).is_ok_and(|(path, file)| {
+            !is_clippy_driver_executable(&path)
+                && (file == self.rustc_file || file == self.launcher_file)
+        })
     }
 
-    /// Whether `spelling`, written in a process running in `cwd`, names
-    /// the configured workspace wrapper — or the toolchain's
-    /// clippy-driver, the workspace wrapper `cargo clippy` inserts
-    /// itself (stow#1456).
+    /// Resolve `spelling` as `clippy-driver` for this toolchain, returning the
+    /// real `clippy-driver` executable path to fingerprint.
     #[must_use]
-    pub fn is_workspace_wrapper(&self, spelling: &OsStr, cwd: &Path) -> bool {
-        self.workspace_wrapper
-            .as_ref()
-            .is_some_and(|(_, wrapper)| names_file(spelling, &self.env, cwd, wrapper))
-            || self
-                .clippy_driver
-                .as_ref()
-                .is_some_and(|(_, driver)| names_file(spelling, &self.env, cwd, driver))
+    fn resolve_clippy_driver_path(&self, spelling: &OsStr, cwd: &Path) -> Option<PathBuf> {
+        let (resolved_path, resolved_file) = resolve_file(spelling, &self.env, cwd).ok()?;
+        // Under rustup, `~/.cargo/bin/rustc`, `~/.cargo/bin/clippy-driver`, and
+        // other shims are hardlinks to the same `rustup` binary (same inode), so
+        // require the resolved filename to name `clippy-driver` before matching
+        // by file identity.
+        if !is_clippy_driver_executable(&resolved_path) {
+            return None;
+        }
+        if let Some((path, id)) = &self.clippy_driver
+            && resolved_file == *id
+        {
+            return Some(path.clone());
+        }
+        if let Some((_, id)) = &self.launcher_clippy_driver
+            && resolved_file == *id
+        {
+            // Map rustup's launcher proxy to the toolchain's real sysroot
+            // `clippy-driver` binary when present so binary hashing tracks the
+            // real driver rather than the rustup proxy.
+            return Some(
+                self.clippy_driver
+                    .as_ref()
+                    .map_or(resolved_path, |(path, _)| path.clone()),
+            );
+        }
+        if let Some((_, id)) = &self.workspace_wrapper
+            && resolved_file == *id
+        {
+            return Some(resolved_path);
+        }
+        None
+    }
+
+    /// Resolve `spelling` as a configured non-clippy `RUSTC_WORKSPACE_WRAPPER`.
+    #[must_use]
+    fn resolve_custom_workspace_wrapper_path(
+        &self,
+        spelling: &OsStr,
+        cwd: &Path,
+    ) -> Option<PathBuf> {
+        let (resolved_path, resolved_file) = resolve_file(spelling, &self.env, cwd).ok()?;
+        let (_, wrapper_id) = self.workspace_wrapper.as_ref()?;
+        if resolved_file != *wrapper_id || is_clippy_driver_executable(&resolved_path) {
+            return None;
+        }
+        Some(resolved_path)
+    }
+
+    /// Classify an invocation's `(executable, args)` in `cwd` as either the
+    /// build's `rustc`, `clippy-driver` wrapping `rustc`, or a configured
+    /// custom `RUSTC_WORKSPACE_WRAPPER` wrapping `rustc`. Returns `None` when
+    /// the executable must be refused.
+    #[must_use]
+    pub fn classify_executable(
+        &self,
+        executable: &OsStr,
+        args: &[OsString],
+        cwd: &Path,
+    ) -> Option<InvocationDriver> {
+        // Check workspace wrappers (`clippy-driver` or custom
+        // `RUSTC_WORKSPACE_WRAPPER`) before `is_rustc`: under rustup the
+        // `clippy-driver` proxy can be a hardlink to the same `rustup` inode as
+        // the `rustc` launcher, and `rustc` itself never takes `rustc` as
+        // `args[0]`.
+        if args.first().is_some_and(|first| self.is_rustc(first, cwd)) {
+            if let Some(clippy_path) = self.resolve_clippy_driver_path(executable, cwd) {
+                return Some(InvocationDriver::ClippyDriver(clippy_path));
+            }
+            if let Some(wrapper_path) = self.resolve_custom_workspace_wrapper_path(executable, cwd)
+            {
+                return Some(InvocationDriver::CustomWorkspaceWrapper(wrapper_path));
+            }
+        }
+        if self.is_rustc(executable, cwd) {
+            return Some(InvocationDriver::Rustc);
+        }
+        None
     }
 
     /// The facts another process needs to rebuild this toolchain: paths
@@ -284,6 +669,7 @@ impl BuildToolchain {
             host_target: self.host_target.clone(),
             release: self.release.clone(),
             full_version: self.full_version.clone(),
+            vv: self.vv.clone(),
         }
     }
 
@@ -309,12 +695,20 @@ impl BuildToolchain {
                 .workspace_wrapper
                 .map(|path| identify(&path).map(|file| (path, file)))
                 .transpose()?;
-            let clippy_driver = facts
-                .rustc
-                .with_file_name(format!("clippy-driver{}", std::env::consts::EXE_SUFFIX));
+            let clippy_driver_name = format!("clippy-driver{}", std::env::consts::EXE_SUFFIX);
+            let clippy_driver = facts.rustc.with_file_name(&clippy_driver_name);
             let clippy_driver = identify(&clippy_driver)
                 .map(|file| (clippy_driver, file))
                 .ok();
+            let launcher_clippy_driver = if launcher_file == rustc_file {
+                None
+            } else {
+                let candidate = facts.launcher.with_file_name(&clippy_driver_name);
+                identify(&candidate)
+                    .map(|file| (candidate, file))
+                    .ok()
+                    .filter(|(_, id)| clippy_driver.as_ref().is_none_or(|(_, c)| c != id))
+            };
             Ok(Self {
                 rustc: facts.rustc,
                 rustc_file,
@@ -322,11 +716,14 @@ impl BuildToolchain {
                 launcher: facts.launcher,
                 workspace_wrapper,
                 clippy_driver,
+                launcher_clippy_driver,
                 env,
                 host_target: facts.host_target,
                 release: facts.release,
                 full_version: facts.full_version,
+                vv: facts.vv,
                 native_cpu: tokio::sync::OnceCell::new(),
+                sysroot_digest: tokio::sync::OnceCell::new(),
             })
         })
         .await
@@ -352,6 +749,16 @@ pub struct ToolchainFacts {
     pub release: String,
     /// The full first line of `rustc -vV`.
     pub full_version: String,
+    /// Full verbatim `rustc -vV` stdout.
+    pub vv: String,
+}
+
+#[cfg(test)]
+fn synthetic_sysroot_digest(vv: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stow-synthetic-sysroot-v1\0");
+    hasher.update(vv.as_bytes());
+    hasher.finalize().to_hex().to_string()
 }
 
 #[cfg(test)]
@@ -385,12 +792,11 @@ impl BuildToolchain {
     }
 
     /// [`Self::for_tests`] answering the host triple and release a test
-    /// fixture names instead of the machine's own.
+    /// fixture names instead of the machine's own, with a deterministic
+    /// synthetic `vv` and sysroot digest.
     pub async fn for_tests_with_facts(host_target: &str, release: &str) -> std::sync::Arc<Self> {
-        let mut toolchain = Self::of_the_test_rustc().await;
-        host_target.clone_into(&mut toolchain.host_target);
-        release.clone_into(&mut toolchain.release);
-        std::sync::Arc::new(toolchain)
+        let full_version = format!("rustc {release} (000000000 2026-01-01)");
+        Self::for_tests_with_full_version(host_target, release, &full_version).await
     }
 
     /// [`Self::for_tests_with_facts`] also pinning the full `rustc -vV`
@@ -400,10 +806,26 @@ impl BuildToolchain {
         release: &str,
         full_version: &str,
     ) -> std::sync::Arc<Self> {
+        let vv = format!(
+            "{full_version}\nbinary: rustc\ncommit-hash: 000000000\ncommit-date: 2026-01-01\nhost: {host_target}\nrelease: {release}\n"
+        );
+        let digest = synthetic_sysroot_digest(&vv);
+        Self::for_tests_with_vv_and_sysroot_digest(&vv, &digest).await
+    }
+
+    /// [`Self::for_tests`] pinning verbatim `rustc -vV` output and an explicit
+    /// sysroot shared-library digest for fast cross-nightly and custom-sysroot
+    /// fingerprint tests.
+    pub async fn for_tests_with_vv_and_sysroot_digest(
+        vv: &str,
+        sysroot_digest: &str,
+    ) -> std::sync::Arc<Self> {
         let mut toolchain = Self::of_the_test_rustc().await;
-        host_target.clone_into(&mut toolchain.host_target);
-        release.clone_into(&mut toolchain.release);
-        full_version.clone_into(&mut toolchain.full_version);
+        toolchain.host_target = rustc_args::vv_host(vv).expect("test vv has host");
+        toolchain.release = rustc_args::vv_release(vv).expect("test vv has release");
+        toolchain.full_version = rustc_args::vv_full_version(vv).expect("test vv has full_version");
+        vv.clone_into(&mut toolchain.vv);
+        toolchain.sysroot_digest = tokio::sync::OnceCell::from(Ok(sysroot_digest.to_owned()));
         std::sync::Arc::new(toolchain)
     }
 }
@@ -434,10 +856,6 @@ fn resolve_file(
     let file = FileIdentity::from_path(&path)
         .map_err(|error| format!("identify {}: {error}", path.display()))?;
     Ok((path, file))
-}
-
-fn names_file(spelling: &OsStr, env: &SessionEnv, cwd: &Path, target: &FileIdentity) -> bool {
-    resolve_file(spelling, env, cwd).is_ok_and(|(_, file)| file == *target)
 }
 
 #[cfg(test)]
@@ -525,6 +943,7 @@ mod tests {
             .await
             .expect("rebuild the toolchain");
         let cwd = dir.path();
+        let wrapped_args = [rustc.as_os_str().to_owned()];
         for spelling in [&rustc, &launcher, &wrapper, &other] {
             assert_eq!(
                 rebuilt.is_rustc(spelling.as_os_str(), cwd),
@@ -533,8 +952,8 @@ mod tests {
                 spelling.display()
             );
             assert_eq!(
-                rebuilt.is_workspace_wrapper(spelling.as_os_str(), cwd),
-                original.is_workspace_wrapper(spelling.as_os_str(), cwd),
+                rebuilt.classify_executable(spelling.as_os_str(), &wrapped_args, cwd),
+                original.classify_executable(spelling.as_os_str(), &wrapped_args, cwd),
                 "{}",
                 spelling.display()
             );
@@ -542,8 +961,17 @@ mod tests {
         assert_eq!(rebuilt.host_target(), original.host_target());
         assert_eq!(rebuilt.release(), original.release());
         assert_eq!(rebuilt.full_version(), original.full_version());
-        assert!(rebuilt.is_workspace_wrapper(wrapper.as_os_str(), cwd));
-        assert!(!rebuilt.is_workspace_wrapper(other.as_os_str(), cwd));
+        assert_eq!(rebuilt.vv(), original.vv());
+        assert_eq!(
+            rebuilt.classify_executable(wrapper.as_os_str(), &wrapped_args, cwd),
+            Some(super::InvocationDriver::CustomWorkspaceWrapper(
+                wrapper.clone()
+            ))
+        );
+        assert_eq!(
+            rebuilt.classify_executable(other.as_os_str(), &wrapped_args, cwd),
+            None
+        );
     }
 
     /// `cargo clippy` wraps workspace members in the toolchain's own
@@ -561,7 +989,12 @@ mod tests {
             "the test toolchain ships no clippy-driver"
         );
         let cwd = std::env::current_dir().expect("cwd");
-        assert!(toolchain.is_workspace_wrapper(driver.as_os_str(), &cwd));
+        let rustc_arg = [toolchain.rustc().as_os_str().to_owned()];
+        let classified = toolchain.classify_executable(driver.as_os_str(), &rustc_arg, &cwd);
+        assert!(matches!(
+            classified,
+            Some(super::InvocationDriver::ClippyDriver(_))
+        ));
         let rebuilt = super::BuildToolchain::from_facts(
             toolchain.facts(),
             &crate::session_env::SessionEnv::of_this_process()
@@ -569,6 +1002,96 @@ mod tests {
         )
         .await
         .expect("rebuild the toolchain");
-        assert!(rebuilt.is_workspace_wrapper(driver.as_os_str(), &cwd));
+        assert!(matches!(
+            rebuilt.classify_executable(driver.as_os_str(), &rustc_arg, &cwd),
+            Some(super::InvocationDriver::ClippyDriver(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_workspace_wrapper_pointing_to_clippy_driver_classifies_as_clippy() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let custom_clippy = dir.path().join("clippy-driver");
+        std::fs::write(&custom_clippy, b"#!/bin/sh\n").expect("write clippy-driver");
+        std::fs::set_permissions(&custom_clippy, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod clippy-driver");
+        let toolchain =
+            super::BuildToolchain::for_tests_with_workspace_wrapper(&custom_clippy).await;
+        let cwd = dir.path();
+        let driver = toolchain.classify_executable(
+            custom_clippy.as_os_str(),
+            &[toolchain.rustc().as_os_str().to_owned()],
+            cwd,
+        );
+        assert_eq!(
+            driver,
+            Some(super::InvocationDriver::ClippyDriver(custom_clippy))
+        );
+    }
+
+    #[test]
+    fn sysroot_digest_is_relocatable_and_detects_rustc_and_shlib_changes() {
+        let root_a = tempfile::tempdir().expect("sysroot a");
+        let root_b = tempfile::tempdir().expect("sysroot b");
+        let rustc_name = format!("rustc{}", std::env::consts::EXE_SUFFIX);
+        let (shlib_dir, shlib_name) = if cfg!(unix) {
+            ("lib", "librustc_driver-test.so")
+        } else {
+            ("bin", "rustc_driver_test.dll")
+        };
+
+        for root in [root_a.path(), root_b.path()] {
+            std::fs::create_dir_all(root.join("bin")).expect("mkdir bin");
+            std::fs::create_dir_all(root.join(shlib_dir)).expect("mkdir shlib dir");
+            std::fs::write(root.join("bin").join(&rustc_name), b"rustc-bin-v1")
+                .expect("write rustc");
+            std::fs::write(root.join(shlib_dir).join(shlib_name), b"driver-shlib-v1")
+                .expect("write shlib");
+        }
+
+        let hashes = super::ToolchainFileHashCache::default();
+        let digest_a = super::compute_sysroot_digest_blocking(
+            root_a.path(),
+            &root_a.path().join("bin").join(&rustc_name),
+            &hashes,
+        )
+        .expect("digest a");
+        let digest_b = super::compute_sysroot_digest_blocking(
+            root_b.path(),
+            &root_b.path().join("bin").join(&rustc_name),
+            &hashes,
+        )
+        .expect("digest b");
+        assert_eq!(
+            digest_a, digest_b,
+            "identical sysroots at different paths must produce the exact same portable digest"
+        );
+
+        // Mutating 1 byte of a sysroot shared library must change the digest.
+        std::fs::write(
+            root_b.path().join(shlib_dir).join(shlib_name),
+            b"driver-shlib-v2",
+        )
+        .expect("mutate shlib");
+        let digest_mutated_shlib = super::compute_sysroot_digest_blocking(
+            root_b.path(),
+            &root_b.path().join("bin").join(&rustc_name),
+            &hashes,
+        )
+        .expect("digest mutated shlib");
+        assert_ne!(digest_a, digest_mutated_shlib);
+
+        // Mutating 1 byte of the rustc binary must also change the digest.
+        std::fs::write(root_a.path().join("bin").join(&rustc_name), b"rustc-bin-v2")
+            .expect("mutate rustc");
+        let digest_mutated_rustc = super::compute_sysroot_digest_blocking(
+            root_a.path(),
+            &root_a.path().join("bin").join(&rustc_name),
+            &hashes,
+        )
+        .expect("digest mutated rustc");
+        assert_ne!(digest_a, digest_mutated_rustc);
     }
 }

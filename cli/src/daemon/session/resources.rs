@@ -35,6 +35,7 @@ pub struct CacheDirHandles {
     fuse_mount: Arc<std::sync::Mutex<Option<Arc<FuseMount>>>>,
     cc_cache: crate::cc::CcDaemonCache,
     build_script_cache: crate::build_script_cache::BuildScriptDaemonCache,
+    toolchain_hashes: crate::toolchain::ToolchainFileHashCache,
     non_additive_cache: NonAdditiveCache,
     stats_buffer: Arc<std::sync::Mutex<StatsDelta>>,
     inflight_prefetches: crate::prefetch::InflightPrefetches,
@@ -53,6 +54,7 @@ impl Default for CacheDirHandles {
             fuse_mount: Arc::default(),
             cc_cache: crate::cc::CcDaemonCache::default(),
             build_script_cache: crate::build_script_cache::BuildScriptDaemonCache::default(),
+            toolchain_hashes: crate::toolchain::ToolchainFileHashCache::default(),
             non_additive_cache: Arc::default(),
             stats_buffer: Arc::default(),
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
@@ -156,6 +158,13 @@ impl CacheDirHandles {
     #[must_use]
     pub const fn build_script_cache(&self) -> &crate::build_script_cache::BuildScriptDaemonCache {
         &self.build_script_cache
+    }
+
+    /// Daemon-shared BLAKE3 file-hash memo for toolchain executables (`rustc`,
+    /// `clippy-driver`) and sysroot shared libraries.
+    #[must_use]
+    pub const fn toolchain_hashes(&self) -> &crate::toolchain::ToolchainFileHashCache {
+        &self.toolchain_hashes
     }
 }
 
