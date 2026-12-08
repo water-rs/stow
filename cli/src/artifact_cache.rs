@@ -17,10 +17,10 @@ use stow_types::platform::Profile;
 use stow_types::public_cache::{
     StableUnitIdentity, normalized_cache_profile, stable_c_metadata_for_compile_key,
 };
-use stow_types::rustc::{EnvDep, UnusedExternsRecord, env_deps_are_bucket_portable};
+use stow_types::rustc::{EnvDep, env_deps_are_bucket_portable};
 
 use crate::config::StowConfig;
-use crate::daemon::wrapper::InvocationEnv;
+use crate::daemon::wrapper::{InvocationEnv, RustcDiagnostics};
 use crate::fetch::{ArtifactBundle, FetchRequest, SemanticFetchRequest, bundle_file_path};
 use crate::file_lock::FileLock;
 use crate::inject::parsed_with_stable_identity;
@@ -31,6 +31,9 @@ const BUNDLES_DIR: &str = "bundles";
 const CC_DIR: &str = "cc";
 pub const BUILD_SCRIPTS_DIR: &str = "build-scripts";
 const VERSION_LEASES_DIR: &str = "leases";
+/// File name of optional immutable compiler diagnostics stored inside a local
+/// cache entry directory (`<entry_dir>/diagnostics.json`), omitted when empty.
+pub const LOCAL_DIAGNOSTICS_FILE_NAME: &str = "diagnostics.json";
 
 /// Verified trust marker columns written atomically alongside a newly stored
 /// remote bundle row so callers never pay a second SQLite transaction to stamp
@@ -175,10 +178,17 @@ pub struct LocalBuildArtifact {
     /// of this compile's `.d` dep-info (excluding `OUT_DIR`), sorted and
     /// deduplicated (stow#1857).
     pub env_deps: Vec<EnvDep>,
-    /// Captured `{"$message_type":"unused_extern",…}` stderr notifications from
-    /// this compile together with the request flags that produced them
-    /// (stow#1871).
-    pub unused_externs: Option<UnusedExternsRecord>,
+    /// Full 64-hex BLAKE3 local cache fingerprint (`stow-local-rustc-v1` or
+    /// `stow-local-clippy-v1`) decoupling local & bucket entries from the
+    /// public GHCR `compile_key` (`stow#1879`).
+    pub local_fingerprint: String,
+    /// Immutable compiler diagnostics (`stdout` and non-artifact `stderr`)
+    /// captured during this compile and persisted alongside the entry
+    /// (`stow#1879`).
+    pub diagnostics: RustcDiagnostics,
+    /// Whether this entry's driver and flags allow uploading to a shared remote
+    /// bucket (`false` for `clippy-driver`).
+    pub bucket_eligible: bool,
     /// How long rustc took to build the outputs, in milliseconds: the compile
     /// time a later local hit on this entry reports as saved.
     pub compile_millis: u64,
@@ -297,10 +307,13 @@ pub struct CachedArtifactBundle {
     /// entries). Validated against local `OUT_DIR` directives before serving
     /// (`stow#1878`).
     pub native: Option<stow_types::artifact::NativeArtifacts>,
-    /// Captured `{"$message_type":"unused_extern",…}` stderr notifications
-    /// recorded when this entry was compiled locally, replayed on cache hits
-    /// whose request flags match (stow#1871).
-    pub unused_externs: Option<UnusedExternsRecord>,
+    /// Full 64-hex BLAKE3 local cache fingerprint recorded on local/bucket
+    /// entries; empty for remote `crates-io/` bundles (`stow#1879`).
+    pub local_fingerprint: String,
+    /// Immutable compiler diagnostics (`stdout` and non-artifact `stderr`)
+    /// persisted with this local/bucket entry (`RustcDiagnostics::default()`
+    /// for remote `crates-io/` bundles) (`stow#1879`).
+    pub diagnostics: RustcDiagnostics,
     /// How far this entry's identity may travel — recorded at store
     /// time, so a served local-only bundle keeps marking its outputs
     /// (and therefore its consumers) `LocalOnly` (stow#1006).
@@ -475,7 +488,8 @@ pub async fn load_cached_bundle_in_tiers(
                 retire_superseded_local_crates_io_entry(
                     config,
                     &bundle.rustc_version,
-                    &bundle.cache_key,
+                    request.target,
+                    &bundle.c_metadata,
                 )
                 .await;
             }
@@ -497,6 +511,58 @@ async fn load_entry_native_if_needed(
     } else {
         Ok(None)
     }
+}
+
+async fn load_entry_diagnostics_if_needed(
+    tier: CacheTier,
+    entry_dir: &std::path::Path,
+) -> stow_types::error::Result<RustcDiagnostics> {
+    if tier == CacheTier::CratesIo {
+        Ok(RustcDiagnostics::default())
+    } else {
+        let diag_dir = entry_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || read_entry_diagnostics_blocking(&diag_dir))
+            .await
+            .wrap_err("join read_entry_diagnostics task")?
+    }
+}
+
+/// Read persisted [`RustcDiagnostics`] from `<entry_dir>/diagnostics.json`,
+/// returning empty diagnostics when the file is absent.
+fn read_entry_diagnostics_blocking(
+    entry_dir: &Path,
+) -> stow_types::error::Result<RustcDiagnostics> {
+    let path = entry_dir.join(LOCAL_DIAGNOSTICS_FILE_NAME);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RustcDiagnostics::default());
+        }
+        Err(error) => {
+            return Err(error).wrap_err_with(|| {
+                format!("read local cache entry diagnostics {}", path.display())
+            });
+        }
+    };
+    serde_json::from_slice(&bytes)
+        .wrap_err_with(|| format!("parse local cache entry diagnostics {}", path.display()))
+}
+
+/// Write non-empty [`RustcDiagnostics`] into `<dir>/diagnostics.json`,
+/// returning the written byte count (`0` when empty and omitted).
+pub fn write_entry_diagnostics_blocking(
+    dir: &Path,
+    diagnostics: &RustcDiagnostics,
+) -> stow_types::error::Result<u64> {
+    if diagnostics.is_empty() {
+        return Ok(0);
+    }
+    let bytes =
+        serde_json::to_vec(diagnostics).wrap_err("serialize local cache entry diagnostics")?;
+    let path = dir.join(LOCAL_DIAGNOSTICS_FILE_NAME);
+    std::fs::write(&path, &bytes)
+        .wrap_err_with(|| format!("write local cache entry diagnostics {}", path.display()))?;
+    Ok(bytes.len() as u64)
 }
 
 pub async fn load_cached_bundle_in_tier(
@@ -556,11 +622,7 @@ pub async fn load_cached_bundle_in_tier(
     let shape = EntryShape::parse(&entry, &rustc_version, &cache_key)?;
     let env_deps = parse_env_deps_json(&entry.env_deps_json, &rustc_version, &cache_key)?;
     let native = load_entry_native_if_needed(tier, &entry_dir).await?;
-    let unused_externs = parse_unused_externs_json(
-        entry.unused_externs_json.as_deref(),
-        &rustc_version,
-        &cache_key,
-    )?;
+    let diagnostics = load_entry_diagnostics_if_needed(tier, &entry_dir).await?;
     Ok(Some(CachedArtifactBundle {
         provenance: ArtifactProvenance::from_column(&entry.provenance)?,
         reach: stow_types::public_cache::Reach::from_int(entry.reach).ok_or_else(|| {
@@ -581,7 +643,8 @@ pub async fn load_cached_bundle_in_tier(
         dependency_instances_json: entry.dependency_instances_json,
         env_deps,
         native,
-        unused_externs,
+        local_fingerprint: entry.local_fingerprint,
+        diagnostics,
         compile_millis: db_int(entry.compile_millis, "artifact cache entry compile_millis")?,
         size_bytes: db_int(entry.size_bytes, "artifact cache entry size_bytes")?,
         profile: shape.profile,
@@ -674,30 +737,18 @@ fn parse_env_deps_json(
     })
 }
 
-fn parse_unused_externs_json(
-    raw: Option<&str>,
-    rustc_version: &str,
-    cache_key: &str,
-) -> stow_types::error::Result<Option<UnusedExternsRecord>> {
-    raw.map(|value| {
-        serde_json::from_str::<UnusedExternsRecord>(value).wrap_err_with(|| {
-            format!(
-                "parse artifact cache unused_externs_json for rustc {rustc_version} cache key {cache_key}"
-            )
-        })
-    })
-    .transpose()
-}
-
-/// Find every scoped local cache entry sharing the base `(rustc_version, target, c_metadata)`
-/// (excluding the plain `{target}/{c_metadata}` key already checked by the exact fast path),
-/// returning `(entry_key, env_deps)` pairs for secondary environment validation (stow#1857).
+/// Find every env-scoped local cache entry sharing the exact
+/// `(rustc_version, target, c_metadata, local_fingerprint)` (excluding the
+/// non-env-scoped `{c_metadata}-f{fp16}` key already checked by the exact fast
+/// path), returning `(entry_key, env_deps)` pairs for secondary environment
+/// validation (`stow#1857`, `stow#1879`).
 pub async fn find_scoped_entries_in_tier(
     config: &StowConfig,
     tier: CacheTier,
     rustc_version: &str,
     target: &str,
     c_metadata: &str,
+    local_fingerprint: &str,
 ) -> stow_types::error::Result<Vec<(String, Vec<EnvDep>)>> {
     if tier == CacheTier::CratesIo {
         return Ok(Vec::new());
@@ -705,17 +756,20 @@ pub async fn find_scoped_entries_in_tier(
     let Some(connection) = config.existing_tier_db_read_pool(tier).await? else {
         return Ok(Vec::new());
     };
-    let plain_cache_key = artifact_cache_key(target, c_metadata);
+    let base_entry_key = LocalEntryKey::fingerprinted(c_metadata, local_fingerprint);
+    let base_cache_key = artifact_cache_key(target, base_entry_key.as_str());
     let rows = sqlx::query_as::<_, (String, String)>(
         "SELECT cache_key, env_deps_json \
          FROM artifact_cache_entries \
-         WHERE rustc_version = ? AND target = ? AND c_metadata = ? AND cache_key != ? \
+         WHERE rustc_version = ? AND target = ? AND c_metadata = ? \
+           AND local_fingerprint = ? AND cache_key != ? \
          ORDER BY last_accessed_ms DESC, cache_key",
     )
     .bind(rustc_version)
     .bind(target)
     .bind(c_metadata)
-    .bind(&plain_cache_key)
+    .bind(local_fingerprint)
+    .bind(&base_cache_key)
     .fetch_all(&connection)
     .await?;
     let mut candidates = Vec::with_capacity(rows.len());
@@ -770,7 +824,8 @@ pub async fn load_cached_bundle_by_compile_key_for_instance(
                 retire_superseded_local_crates_io_entry(
                     config,
                     &bundle.rustc_version,
-                    &bundle.cache_key,
+                    &lookup.target,
+                    &bundle.c_metadata,
                 )
                 .await;
             }
@@ -853,7 +908,8 @@ pub fn load_bundle_entry_dir(
         dependency_instances_json: "[]".to_owned(),
         env_deps: manifest.config.env_deps,
         native: manifest.config.native,
-        unused_externs: None,
+        local_fingerprint: String::new(),
+        diagnostics: RustcDiagnostics::default(),
         compile_millis: manifest.config.compile_millis,
         size_bytes: directory_size(entry_dir)?,
         profile: manifest.config.profile,
@@ -906,7 +962,7 @@ pub async fn load_semantic_cached_bundle(
     if config.cache.local_crates_io {
         tiers.push(CacheTier::LocalCratesIo);
     }
-    load_semantic_cached_bundle_in_tiers(config, request, &tiers, None).await
+    load_semantic_cached_bundle_in_tiers(config, request, &tiers, None, None).await
 }
 
 pub async fn load_semantic_cached_bundle_in_tiers(
@@ -914,6 +970,7 @@ pub async fn load_semantic_cached_bundle_in_tiers(
     request: &SemanticFetchRequest,
     tiers: &[CacheTier],
     invocation_env: Option<&InvocationEnv>,
+    expected_local_fingerprint: Option<&str>,
 ) -> stow_types::error::Result<Option<CachedArtifactBundle>> {
     let profile_json = serde_json::to_string(&request.profile)?;
     let kind_json = serde_json::to_string(&request.kind)?;
@@ -924,12 +981,15 @@ pub async fn load_semantic_cached_bundle_in_tiers(
         .wrap_err("parse semantic cache request features_json")?;
     let mut candidates = Vec::new();
     for &tier in tiers {
+        if tier != CacheTier::CratesIo && expected_local_fingerprint.is_none() {
+            continue;
+        }
         let Some(connection) = config.existing_tier_db_read_pool(tier).await? else {
             continue;
         };
         let rows = sqlx::query_as::<_, SemanticCacheCandidateRow>(
             "SELECT cache_key, c_metadata, crate_version, emit_json, features_json, crate_name, \
-                    compile_key, dependency_c_metadata_json, env_deps_json \
+                    compile_key, dependency_c_metadata_json, env_deps_json, local_fingerprint \
              FROM artifact_cache_entries \
              WHERE rustc_version = ? AND target = ? AND crate_name = ? AND crate_version = ? \
                AND profile_json = ? AND kind_json = ? AND crate_types_json = ? \
@@ -946,6 +1006,11 @@ pub async fn load_semantic_cached_bundle_in_tiers(
         .fetch_all(&connection)
         .await?;
         for row in rows {
+            if tier != CacheTier::CratesIo
+                && expected_local_fingerprint != Some(row.local_fingerprint.as_str())
+            {
+                continue;
+            }
             let env_deps =
                 parse_env_deps_json(&row.env_deps_json, &request.rustc_version, &row.cache_key)?;
             let env_ok = invocation_env.as_ref().map_or_else(
@@ -988,7 +1053,8 @@ pub async fn load_semantic_cached_bundle_in_tiers(
                 retire_superseded_local_crates_io_entry(
                     config,
                     &loaded.rustc_version,
-                    &loaded.cache_key,
+                    &request.target,
+                    &loaded.c_metadata,
                 )
                 .await;
             }
@@ -1085,22 +1151,18 @@ pub async fn store_downloaded_bundle(
     store_downloaded_bundle_with_marker(config, request, bundle, None).await
 }
 
-pub async fn store_downloaded_bundle_with_marker(
+async fn prepare_downloaded_bundle_entry_paths(
     config: &StowConfig,
-    request: &FetchRequest<'_>,
-    bundle: &ArtifactBundle,
-    trust_marker: Option<TrustMarker<'_>>,
-) -> stow_types::error::Result<CachedArtifactBundle> {
-    let request = OwnedFetchRequest::from(request);
-    let bundle = bundle.clone();
-    let tier = CacheTier::CratesIo;
+    tier: CacheTier,
+    request: &OwnedFetchRequest,
+) -> stow_types::error::Result<(PathBuf, PathBuf, PathBuf)> {
     let version_dir = config.tier_version_dir(tier, &request.rustc_version);
     let bundles_dir = version_dir.join(BUNDLES_DIR);
     async_fs::create_dir_all(&bundles_dir)
         .await
         .wrap_err_with(|| format!("create bundle cache directory {}", bundles_dir.display()))?;
 
-    let entry_relative_dir = entry_relative_dir_owned(&request)?;
+    let entry_relative_dir = entry_relative_dir_owned(request)?;
     let entry_dir = version_dir.join(&entry_relative_dir);
     let entry_parent = entry_dir.parent().ok_or_else(|| {
         stow_types::stow_error!(
@@ -1111,6 +1173,50 @@ pub async fn store_downloaded_bundle_with_marker(
     async_fs::create_dir_all(entry_parent)
         .await
         .wrap_err_with(|| format!("create artifact cache parent {}", entry_parent.display()))?;
+    Ok((version_dir, entry_relative_dir, entry_dir))
+}
+
+async fn finalize_downloaded_bundle_store(
+    config: &StowConfig,
+    version_dir: &Path,
+    request: &OwnedFetchRequest,
+    tier: CacheTier,
+    cache_key: &str,
+) -> stow_types::error::Result<FileLock> {
+    let lease_lock = tokio::task::spawn_blocking({
+        let version_dir = version_dir.to_path_buf();
+        let cache_key = cache_key.to_owned();
+        move || acquire_entry_shared_lock(&version_dir, &cache_key)
+    })
+    .await
+    .wrap_err("join store_downloaded_bundle lock task")??;
+    retire_superseded_local_crates_io_entry(
+        config,
+        &request.rustc_version,
+        &request.target,
+        &request.c_metadata,
+    )
+    .await;
+    evict_entries(
+        config,
+        &request.rustc_version,
+        &ProtectedEntry::Rustc(tier, cache_key),
+    )
+    .await?;
+    Ok(lease_lock)
+}
+
+pub async fn store_downloaded_bundle_with_marker(
+    config: &StowConfig,
+    request: &FetchRequest<'_>,
+    bundle: &ArtifactBundle,
+    trust_marker: Option<TrustMarker<'_>>,
+) -> stow_types::error::Result<CachedArtifactBundle> {
+    let request = OwnedFetchRequest::from(request);
+    let bundle = bundle.clone();
+    let tier = CacheTier::CratesIo;
+    let (version_dir, entry_relative_dir, entry_dir) =
+        prepare_downloaded_bundle_entry_paths(config, tier, &request).await?;
     let cache_key = cache_key_owned(&request);
     let connection = config.tier_db_pool(tier).await?;
 
@@ -1137,8 +1243,13 @@ pub async fn store_downloaded_bundle_with_marker(
             trust_marker,
         )
         .await?;
-        retire_superseded_local_crates_io_entry(config, &merged.rustc_version, &merged.cache_key)
-            .await;
+        retire_superseded_local_crates_io_entry(
+            config,
+            &merged.rustc_version,
+            &request.target,
+            &merged.c_metadata,
+        )
+        .await;
         return Ok(merged);
     }
 
@@ -1173,20 +1284,8 @@ pub async fn store_downloaded_bundle_with_marker(
     )
     .await?;
     drop(write_lease);
-    let lease_lock = tokio::task::spawn_blocking({
-        let version_dir = version_dir.clone();
-        let cache_key = cache_key.clone();
-        move || acquire_entry_shared_lock(&version_dir, &cache_key)
-    })
-    .await
-    .wrap_err("join store_downloaded_bundle lock task")??;
-    retire_superseded_local_crates_io_entry(config, &request.rustc_version, &cache_key).await;
-    evict_entries(
-        config,
-        &request.rustc_version,
-        &ProtectedEntry::Rustc(tier, &cache_key),
-    )
-    .await?;
+    let lease_lock =
+        finalize_downloaded_bundle_store(config, &version_dir, &request, tier, &cache_key).await?;
     Ok(cached_bundle_for_entry(
         &bundle,
         entry_dir,
@@ -1318,14 +1417,18 @@ pub async fn commit_staged_prefetched_bundles(
     }
 
     let mut outcomes = Vec::with_capacity(fresh.len() + merge_or_orphan.len());
-    let mut committed_keys: Vec<(String, String)> = Vec::new();
+    let mut committed_keys: Vec<(String, String, String)> = Vec::new();
 
     if !fresh.is_empty() {
         let now = now_millis();
         match commit_fresh_prefetch_transaction(&connection, &fresh, now).await {
             Ok(()) => {
                 for item in fresh {
-                    committed_keys.push((item.request.rustc_version, item.cache_key.clone()));
+                    committed_keys.push((
+                        item.request.rustc_version,
+                        item.request.target,
+                        item.request.c_metadata,
+                    ));
                     drop(item.write_lease);
                     outcomes.push((item.cache_key, Ok(())));
                 }
@@ -1341,10 +1444,12 @@ pub async fn commit_staged_prefetched_bundles(
                 for item in fresh {
                     let key = item.cache_key.clone();
                     let rustc = item.request.rustc_version.clone();
+                    let target = item.request.target.clone();
+                    let c_metadata = item.request.c_metadata.clone();
                     let result = commit_single_fresh_prefetch(&connection, &item, now).await;
                     drop(item.write_lease);
                     if result.is_ok() {
-                        committed_keys.push((rustc, key.clone()));
+                        committed_keys.push((rustc, target, c_metadata));
                     }
                     outcomes.push((key, result));
                 }
@@ -1355,30 +1460,17 @@ pub async fn commit_staged_prefetched_bundles(
     for item in merge_or_orphan {
         let key = item.cache_key.clone();
         let rustc = item.request.rustc_version.clone();
+        let target = item.request.target.clone();
+        let c_metadata = item.request.c_metadata.clone();
         let result = commit_existing_prefetch_entry(config, &connection, item).await;
         if result.is_ok() {
-            committed_keys.push((rustc, key.clone()));
+            committed_keys.push((rustc, target, c_metadata));
         }
         outcomes.push((key, result));
     }
 
-    if !committed_keys.is_empty()
-        && let Ok(Some(local_pool)) = config.existing_tier_db_pool(CacheTier::LocalCratesIo).await
-    {
-        for (rustc_version, cache_key) in committed_keys {
-            let version_dir = config.tier_version_dir(CacheTier::LocalCratesIo, &rustc_version);
-            if let Err(error) =
-                remove_cached_bundle_locked(&local_pool, &version_dir, &rustc_version, &cache_key)
-                    .await
-            {
-                tracing::debug!(
-                    %error,
-                    rustc_version,
-                    cache_key,
-                    "deferred retiring superseded local-crates-io entry"
-                );
-            }
-        }
+    for (rustc_version, target, c_metadata) in committed_keys {
+        retire_superseded_local_crates_io_entry(config, &rustc_version, &target, &c_metadata).await;
     }
 
     outcomes
@@ -1535,27 +1627,55 @@ pub async fn evict_entries_after_prefetch(
     evict_entries(config, rustc_version, &ProtectedEntry::None).await
 }
 
-/// Retire a transitional `local-crates-io/` entry once the published
+/// Retire transitional `local-crates-io/` entries once the published
 /// `crates-io/` bundle is stored or served. Best-effort when another
-/// process currently holds a lease on the transitional entry.
+/// process currently holds a lease on a transitional entry.
 async fn retire_superseded_local_crates_io_entry(
     config: &StowConfig,
     rustc_version: &str,
-    cache_key: &str,
+    target: &str,
+    c_metadata: &str,
 ) {
     let Ok(Some(pool)) = config.existing_tier_db_pool(CacheTier::LocalCratesIo).await else {
         return;
     };
-    let version_dir = config.tier_version_dir(CacheTier::LocalCratesIo, rustc_version);
-    if let Err(error) =
-        remove_cached_bundle_locked(&pool, &version_dir, rustc_version, cache_key).await
+    let rows = match sqlx::query_scalar::<_, String>(
+        "SELECT cache_key FROM artifact_cache_entries \
+         WHERE rustc_version = ? AND target = ? AND c_metadata = ?",
+    )
+    .bind(rustc_version)
+    .bind(target)
+    .bind(c_metadata)
+    .fetch_all(&pool)
+    .await
     {
-        tracing::debug!(
-            %error,
-            rustc_version,
-            cache_key,
-            "deferred retiring superseded local-crates-io entry"
-        );
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                rustc_version,
+                target,
+                c_metadata,
+                "deferred querying superseded local-crates-io entries"
+            );
+            return;
+        }
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let version_dir = config.tier_version_dir(CacheTier::LocalCratesIo, rustc_version);
+    for cache_key in rows {
+        if let Err(error) =
+            remove_cached_bundle_locked(&pool, &version_dir, rustc_version, &cache_key).await
+        {
+            tracing::debug!(
+                %error,
+                rustc_version,
+                cache_key,
+                "deferred retiring superseded local-crates-io entry"
+            );
+        }
     }
 }
 
@@ -1587,7 +1707,8 @@ fn cached_bundle_for_entry(
         dependency_instances_json: "[]".to_owned(),
         env_deps: bundle.manifest.config.env_deps.clone(),
         native: bundle.manifest.config.native.clone(),
-        unused_externs: None,
+        local_fingerprint: String::new(),
+        diagnostics: RustcDiagnostics::default(),
         compile_millis: bundle.manifest.config.compile_millis,
         size_bytes,
         profile: bundle.manifest.config.profile.clone(),
@@ -1932,14 +2053,31 @@ async fn merge_artifact_cache_outputs(
 
 /// The `c_metadata` slot a locally built unit's entry lives under.
 ///
-/// A unit with no tracked `# env-dep:` reads and no scoped dependencies lives
-/// under its plain stable `c_metadata`. When a compile reads any tracked
-/// environment variable (`option_env!`, `env!`, `cargo:rustc-env`,
-/// `CARGO_MANIFEST_DIR`) or compiles against a scoped dependency instance, its
-/// local entry is partitioned under `{c_metadata}-e<16-hex>` so multiple
-/// environment variants coexist cleanly without overwriting or serving stale
-/// outputs (stow#1857). The entry's recorded `c_metadata` column stays the
-/// base stable one.
+/// Format the 16-hex local fingerprint tag for local cache entry keys.
+fn local_fingerprint_tag(local_fingerprint: &str) -> String {
+    if local_fingerprint.len() >= 16
+        && local_fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        local_fingerprint[..16].to_ascii_lowercase()
+    } else {
+        let digest = blake3::hash(local_fingerprint.as_bytes()).to_hex();
+        digest[..16].to_owned()
+    }
+}
+
+/// A local tier (`local-crates-io/` or `local/`) entry key decoupled from the
+/// public GHCR `crates-io/` key space (`stow#1857`, `stow#1879`).
+///
+/// Every local entry carries `{c_metadata}-f<16-hex>` (derived from the full
+/// `local_fingerprint` digest covering `rustc -vV`, sysroot shared libraries,
+/// full normalized non-path argv, platform env vars, and `clippy-driver`
+/// inputs). When a compile also reads any tracked `# env-dep:` variable or
+/// compiles against an env-scoped dependency instance, its entry is further
+/// partitioned under `{c_metadata}-f<16-hex>-e<16-hex>`. The entry's recorded
+/// `c_metadata` column stays the base stable one so dependency resolution and
+/// closure eviction keep working seamlessly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalEntryKey {
     key: String,
@@ -1947,22 +2085,25 @@ pub struct LocalEntryKey {
 }
 
 impl LocalEntryKey {
-    /// The key of a unit with no environment-variable or scoped-dependency
-    /// partitioning.
+    /// The base key of a local entry with no environment-variable or
+    /// env-scoped-dependency partitioning (`{c_metadata}-f<16-hex>`).
     #[must_use]
-    pub fn plain(c_metadata: &str) -> Self {
+    pub fn fingerprinted(c_metadata: &str, local_fingerprint: &str) -> Self {
+        let fp16 = local_fingerprint_tag(local_fingerprint);
         Self {
-            key: c_metadata.to_owned(),
+            key: format!("{c_metadata}-f{fp16}"),
             scoped: false,
         }
     }
 
-    /// The key of a unit partitioned by its recorded `# env-dep:` list and,
-    /// when any direct dependency itself lived under a scoped entry, its
-    /// canonical `dependency_instances_json` binding.
+    /// The key of a local entry partitioned by its `local_fingerprint`, its
+    /// recorded `# env-dep:` list, and (when any direct dependency itself
+    /// lived under an env-scoped entry) its canonical
+    /// `dependency_instances_json` binding (`{c_metadata}-f<16-hex>-e<16-hex>`).
     #[must_use]
     pub fn env_scoped(
         c_metadata: &str,
+        local_fingerprint: &str,
         env_deps: &[EnvDep],
         dep_instances_salt: Option<&str>,
     ) -> Self {
@@ -1987,22 +2128,31 @@ impl LocalEntryKey {
             hasher.update(&(salt.len() as u64).to_le_bytes());
             hasher.update(salt.as_bytes());
         }
+        let fp16 = local_fingerprint_tag(local_fingerprint);
         let digest = hasher.finalize().to_hex();
         Self {
-            key: format!("{c_metadata}-e{}", &digest[..16]),
+            key: format!("{c_metadata}-f{fp16}-e{}", &digest[..16]),
             scoped: true,
         }
     }
 
-    /// Plain when `env_deps` is empty, otherwise [`Self::env_scoped`] without
-    /// a dependency-instance salt.
+    /// Fingerprinted base key when `env_deps` is empty, otherwise
+    /// [`Self::env_scoped`] without a dependency-instance salt.
     #[must_use]
-    pub fn for_env_deps(c_metadata: &str, env_deps: &[EnvDep]) -> Self {
+    pub fn for_env_deps(c_metadata: &str, local_fingerprint: &str, env_deps: &[EnvDep]) -> Self {
         if env_deps.is_empty() {
-            Self::plain(c_metadata)
+            Self::fingerprinted(c_metadata, local_fingerprint)
         } else {
-            Self::env_scoped(c_metadata, env_deps, None)
+            Self::env_scoped(c_metadata, local_fingerprint, env_deps, None)
         }
+    }
+
+    /// Whether `entry_key` carries an `-e<16-hex>` env-scoped suffix.
+    #[must_use]
+    pub fn is_env_scoped_entry_key(entry_key: &str) -> bool {
+        entry_key.rsplit_once("-e").is_some_and(|(_, suffix)| {
+            suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
     }
 
     /// The path segment and cache-key component.
@@ -2011,7 +2161,8 @@ impl LocalEntryKey {
         &self.key
     }
 
-    /// Whether this entry is partitioned beyond the plain `c_metadata` key.
+    /// Whether this entry is partitioned beyond `{c_metadata}-f<16-hex>` by
+    /// tracked `# env-dep:` values or an env-scoped dependency.
     #[must_use]
     pub const fn is_scoped(&self) -> bool {
         self.scoped
@@ -2065,15 +2216,15 @@ pub async fn store_local_build_outputs(
     let entry_relative_dir = validated_entry_relative_dir(&build.target, entry_key.as_str())?;
     let cache_key = artifact_cache_key(&build.target, entry_key.as_str());
     // When the remote tier already holds a published entry for this
-    // public unit, `local-crates-io/` is already superseded.
+    // canonical public unit, `local-crates-io/` is already superseded.
     if is_superseded_by_remote_entry(
         tier,
         &entry_key,
+        parsed,
         config,
         &build.rustc_version,
-        &entry_relative_dir,
         &build.target,
-        entry_key.as_str(),
+        build.identity.c_metadata.as_str(),
     )
     .await?
     {
@@ -2089,29 +2240,6 @@ pub async fn store_local_build_outputs(
     if let Some(entry) = existing.as_ref() {
         let _ = ArtifactProvenance::from_column(&entry.provenance)?;
         if entry_dir.exists() {
-            let new_unused_externs_json = build
-                .unused_externs
-                .as_ref()
-                .map(|record| {
-                    serde_json::to_string(record).wrap_err("serialize local entry unused_externs")
-                })
-                .transpose()?;
-            if new_unused_externs_json.is_some()
-                && entry.unused_externs_json != new_unused_externs_json
-            {
-                update_artifact_cache_unused_externs(
-                    &connection,
-                    &build.rustc_version,
-                    &cache_key,
-                    new_unused_externs_json.as_deref(),
-                )
-                .await?;
-                drop(write_lease);
-                return Ok(Some(StoredLocalEntry {
-                    entry_key,
-                    bucket_portable,
-                }));
-            }
             return Ok(None);
         }
     }
@@ -2126,7 +2254,10 @@ pub async fn store_local_build_outputs(
         let staging_dir = staging_dir.clone();
         let entry_dir = entry_dir.clone();
         let outputs = build.outputs.clone();
-        move || write_local_build_entry_blocking(staging_dir.path(), &entry_dir, &outputs)
+        let diagnostics = build.diagnostics.clone();
+        move || {
+            write_local_build_entry_blocking(staging_dir.path(), &entry_dir, &outputs, &diagnostics)
+        }
     })
     .await
     .wrap_err("join store_local_build_outputs file task")??;
@@ -2177,19 +2308,22 @@ fn compute_local_entry_key(
     binding: &DependencyBinding,
 ) -> (LocalEntryKey, bool) {
     let c_metadata = build.identity.c_metadata.as_str();
+    let local_fingerprint = build.local_fingerprint.as_str();
     let entry_key = if build.env_deps.is_empty() && !binding.has_scoped_dependency {
-        LocalEntryKey::plain(c_metadata)
+        LocalEntryKey::fingerprinted(c_metadata, local_fingerprint)
     } else {
         LocalEntryKey::env_scoped(
             c_metadata,
+            local_fingerprint,
             &build.env_deps,
             binding
                 .has_scoped_dependency
                 .then_some(binding.instances_json.as_str()),
         )
     };
-    let bucket_portable =
-        !binding.has_scoped_dependency && env_deps_are_bucket_portable(&build.env_deps);
+    let bucket_portable = build.bucket_eligible
+        && !binding.has_scoped_dependency
+        && env_deps_are_bucket_portable(&build.env_deps);
     (entry_key, bucket_portable)
 }
 
@@ -2213,18 +2347,26 @@ async fn ensure_entry_parent_dir(entry_dir: &std::path::Path) -> stow_types::err
 async fn is_superseded_by_remote_entry(
     tier: CacheTier,
     entry_key: &LocalEntryKey,
+    parsed: &ParsedRustcArgs,
     config: &StowConfig,
     rustc_version: &str,
-    entry_relative_dir: &std::path::Path,
     target: &str,
-    entry_key_str: &str,
+    c_metadata: &str,
 ) -> stow_types::error::Result<bool> {
-    if tier != CacheTier::LocalCratesIo || entry_key.is_scoped() || !config.cache.remote {
+    if tier != CacheTier::LocalCratesIo
+        || entry_key.is_scoped()
+        || !config.cache.remote
+        || parsed.json.contains("timings")
+        || parsed
+            .unused_externs_request()
+            .is_some_and(|request| !request.silent)
+    {
         return Ok(false);
     }
+    let remote_relative_dir = validated_entry_relative_dir(target, c_metadata)?;
     if !config
         .tier_version_dir(CacheTier::CratesIo, rustc_version)
-        .join(entry_relative_dir)
+        .join(&remote_relative_dir)
         .exists()
     {
         return Ok(false);
@@ -2235,7 +2377,7 @@ async fn is_superseded_by_remote_entry(
     else {
         return Ok(false);
     };
-    let cache_key = artifact_cache_key(target, entry_key_str);
+    let cache_key = artifact_cache_key(target, c_metadata);
     Ok(
         load_artifact_cache_entry(&remote_pool, rustc_version, &cache_key)
             .await?
@@ -2250,6 +2392,7 @@ pub struct BucketInstallInput<'a> {
     pub rustc_version: &'a str,
     pub target: &'a str,
     pub entry_key: &'a str,
+    pub local_fingerprint: &'a str,
     pub compile_key: &'a str,
     pub crate_name: &'a str,
     pub crate_version: String,
@@ -2259,7 +2402,6 @@ pub struct BucketInstallInput<'a> {
     pub dependency_compile_keys_json: &'a str,
     pub dependency_instances_json: &'a str,
     pub env_deps: &'a [EnvDep],
-    pub unused_externs: Option<&'a UnusedExternsRecord>,
     pub reach: stow_types::public_cache::Reach,
     pub compile_millis: u64,
     pub profile: &'a Profile,
@@ -2278,12 +2420,6 @@ async fn record_bucket_entry_metadata(
 ) -> stow_types::error::Result<()> {
     let env_deps_json =
         serde_json::to_string(input.env_deps).wrap_err("serialize bucket entry env_deps")?;
-    let unused_externs_json = input
-        .unused_externs
-        .map(|record| {
-            serde_json::to_string(record).wrap_err("serialize bucket entry unused_externs")
-        })
-        .transpose()?;
     replace_artifact_cache_metadata(
         connection,
         input.rustc_version,
@@ -2304,7 +2440,7 @@ async fn record_bucket_entry_metadata(
             dependency_compile_keys_json: input.dependency_compile_keys_json,
             dependency_instances_json: input.dependency_instances_json,
             env_deps_json,
-            unused_externs_json: unused_externs_json.as_deref(),
+            local_fingerprint: input.local_fingerprint,
             reach: input.reach,
             compile_millis: input.compile_millis,
             target: input.target,
@@ -2507,13 +2643,6 @@ async fn record_local_entry_metadata(
     let emit = parsed.emit.iter().cloned().collect::<Vec<_>>();
     let env_deps_json =
         serde_json::to_string(&build.env_deps).wrap_err("serialize local entry env_deps")?;
-    let unused_externs_json = build
-        .unused_externs
-        .as_ref()
-        .map(|record| {
-            serde_json::to_string(record).wrap_err("serialize local entry unused_externs")
-        })
-        .transpose()?;
     replace_artifact_cache_metadata(
         connection,
         &build.rustc_version,
@@ -2534,7 +2663,7 @@ async fn record_local_entry_metadata(
             dependency_compile_keys_json: &binding.compile_keys_json,
             dependency_instances_json: &binding.instances_json,
             env_deps_json,
-            unused_externs_json: unused_externs_json.as_deref(),
+            local_fingerprint: &build.local_fingerprint,
             reach: build.reach,
             compile_millis: build.compile_millis,
             target: &build.target,
@@ -3590,6 +3719,7 @@ fn write_local_build_entry_blocking(
     staging_dir: &Path,
     entry_dir: &Path,
     outputs: &[LocalBuildOutput],
+    diagnostics: &RustcDiagnostics,
 ) -> stow_types::error::Result<LocalEntryWrite> {
     let entry_name = entry_dir
         .file_name()
@@ -3636,6 +3766,8 @@ fn write_local_build_entry_blocking(
             sha256: output.sha256.clone(),
         });
     }
+    let diag_bytes = write_entry_diagnostics_blocking(tempdir.path(), diagnostics)?;
+    size_bytes = size_bytes.saturating_add(diag_bytes);
 
     if !entry_dir.exists() {
         std::fs::rename(tempdir.path(), entry_dir).wrap_err_with(|| {
@@ -3765,7 +3897,8 @@ async fn load_tier_entries(
             continue;
         }
         sha256s.sort_by_key(|(ordinal, _)| *ordinal);
-        let scoped = cache_key != artifact_cache_key(&target, &c_metadata);
+        let entry_key = entry_key_from_cache_key(&target, &cache_key)?;
+        let scoped = LocalEntryKey::is_env_scoped_entry_key(entry_key);
         let instance = outputs_instance_digest(sha256s.iter().map(|(_, sha256)| sha256.as_str()));
         instances.push(DependencyEntryInstanceWithMeta {
             c_metadata,
@@ -5371,7 +5504,7 @@ struct ArtifactCacheEntryRow {
     dependency_compile_keys_json: String,
     dependency_instances_json: String,
     env_deps_json: String,
-    unused_externs_json: Option<String>,
+    local_fingerprint: String,
     compile_millis: i64,
     size_bytes: i64,
     profile_json: String,
@@ -5395,6 +5528,7 @@ struct SemanticCacheCandidateRow {
     compile_key: String,
     dependency_c_metadata_json: String,
     env_deps_json: String,
+    local_fingerprint: String,
 }
 
 #[derive(Debug, Clone)]
@@ -5442,7 +5576,7 @@ where
 {
     sqlx::query_as::<_, ArtifactCacheEntryRow>(
         "SELECT relative_dir, last_accessed_ms, oci_reference, oci_digest, \
-                compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, unused_externs_json, \
+                compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, local_fingerprint, \
                 compile_millis, size_bytes, \
                 profile_json, emit_json, kind_json, crate_types_json, \
                 verified_marker_version, verified_marker_policy, provenance, reach \
@@ -5454,25 +5588,6 @@ where
     .fetch_optional(executor)
     .await
     .map_err(Into::into)
-}
-
-async fn update_artifact_cache_unused_externs(
-    connection: &sqlx::SqlitePool,
-    rustc_version: &str,
-    cache_key: &str,
-    unused_externs_json: Option<&str>,
-) -> stow_types::error::Result<()> {
-    sqlx::query(
-        "UPDATE artifact_cache_entries \
-         SET unused_externs_json = ? \
-         WHERE rustc_version = ? AND cache_key = ?",
-    )
-    .bind(unused_externs_json)
-    .bind(rustc_version)
-    .bind(cache_key)
-    .execute(connection)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -5647,7 +5762,7 @@ struct CacheEntryMetadata<'a> {
     dependency_compile_keys_json: &'a str,
     dependency_instances_json: &'a str,
     env_deps_json: String,
-    unused_externs_json: Option<&'a str>,
+    local_fingerprint: &'a str,
     /// `Public` for remote bundles; the local build's folded reach for
     /// self-produced entries.
     reach: stow_types::public_cache::Reach,
@@ -5679,7 +5794,7 @@ impl<'a> CacheEntryMetadata<'a> {
             dependency_instances_json: "[]",
             env_deps_json: serde_json::to_string(&bundle.manifest.config.env_deps)
                 .unwrap_or_else(|_| "[]".to_owned()),
-            unused_externs_json: None,
+            local_fingerprint: "",
             reach: stow_types::public_cache::Reach::Public,
             compile_millis: bundle.manifest.config.compile_millis,
             target: bundle.manifest.config.target.as_str(),
@@ -5779,7 +5894,7 @@ async fn insert_artifact_cache_entry(
         .await?;
     sqlx::query(
         "INSERT INTO artifact_cache_entries \
-         (rustc_version, cache_key, relative_dir, size_bytes, last_accessed_ms, oci_reference, oci_digest, compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, unused_externs_json, compile_millis, target, profile_json, emit_json, kind_json, crate_types_json, verified_marker_version, verified_marker_policy, provenance, reach) \
+         (rustc_version, cache_key, relative_dir, size_bytes, last_accessed_ms, oci_reference, oci_digest, compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, local_fingerprint, compile_millis, target, profile_json, emit_json, kind_json, crate_types_json, verified_marker_version, verified_marker_policy, provenance, reach) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(rustc_version)
@@ -5801,7 +5916,7 @@ async fn insert_artifact_cache_entry(
     .bind(metadata.dependency_compile_keys_json)
     .bind(metadata.dependency_instances_json)
     .bind(&metadata.env_deps_json)
-    .bind(metadata.unused_externs_json)
+    .bind(metadata.local_fingerprint)
     .bind(db_int::<_, i64>(
         metadata.compile_millis,
         "artifact cache entry compile_millis",
@@ -6071,9 +6186,13 @@ pub mod tests {
     fn env_scoped_entry_key_partitions_by_env_deps() {
         use super::LocalEntryKey;
         use stow_types::rustc::EnvDep;
-        let plain = LocalEntryKey::plain("0123456789abcdef");
+        let fp = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let fp_other = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let base = LocalEntryKey::fingerprinted("0123456789abcdef", fp);
+        let base_other = LocalEntryKey::fingerprinted("0123456789abcdef", fp_other);
         let here = LocalEntryKey::for_env_deps(
             "0123456789abcdef",
+            fp,
             &[EnvDep {
                 name: "CARGO_MANIFEST_DIR".to_owned(),
                 value: Some("/work/a/itoa-1.0.0".to_owned()),
@@ -6081,6 +6200,7 @@ pub mod tests {
         );
         let there = LocalEntryKey::for_env_deps(
             "0123456789abcdef",
+            fp,
             &[EnvDep {
                 name: "CARGO_MANIFEST_DIR".to_owned(),
                 value: Some("/work/b/itoa-1.0.0".to_owned()),
@@ -6088,6 +6208,7 @@ pub mod tests {
         );
         let unset = LocalEntryKey::for_env_deps(
             "0123456789abcdef",
+            fp,
             &[EnvDep {
                 name: "STOW_REPRO_PORT".to_owned(),
                 value: None,
@@ -6095,6 +6216,7 @@ pub mod tests {
         );
         let empty = LocalEntryKey::for_env_deps(
             "0123456789abcdef",
+            fp,
             &[EnvDep {
                 name: "STOW_REPRO_PORT".to_owned(),
                 value: Some(String::new()),
@@ -6102,15 +6224,19 @@ pub mod tests {
         );
         let port = LocalEntryKey::for_env_deps(
             "0123456789abcdef",
+            fp,
             &[EnvDep {
                 name: "STOW_REPRO_PORT".to_owned(),
                 value: Some("11111".to_owned()),
             }],
         );
-        assert_eq!(plain.as_str(), "0123456789abcdef");
-        assert!(!plain.is_scoped());
+        assert_eq!(base.as_str(), "0123456789abcdef-faabbccddeeff0011");
+        assert_ne!(base, base_other);
+        assert!(!base.is_scoped());
+        assert!(!LocalEntryKey::is_env_scoped_entry_key(base.as_str()));
         assert!(here.is_scoped());
-        assert_ne!(here, plain);
+        assert!(LocalEntryKey::is_env_scoped_entry_key(here.as_str()));
+        assert_ne!(here, base);
         assert_ne!(here, there);
         assert_ne!(unset, empty);
         assert_ne!(unset, port);
@@ -6119,13 +6245,17 @@ pub mod tests {
             here,
             LocalEntryKey::for_env_deps(
                 "0123456789abcdef",
+                fp,
                 &[EnvDep {
                     name: "CARGO_MANIFEST_DIR".to_owned(),
                     value: Some("/work/a/itoa-1.0.0".to_owned()),
                 }],
             )
         );
-        assert!(here.as_str().starts_with("0123456789abcdef-e"));
+        assert!(
+            here.as_str()
+                .starts_with("0123456789abcdef-faabbccddeeff0011-e")
+        );
     }
     use std::time::Duration;
 
@@ -6636,10 +6766,11 @@ pub mod tests {
                 0,
                 "the rename moves the staged entry out of <name>/"
             );
+            let entry_key = local_entry_key(stable_c_metadata);
             let entry_dir = config
                 .tier_version_dir(CacheTier::LocalCratesIo, "1.91.1")
                 .join("bundles/v3/aarch64-apple-darwin")
-                .join(stable_c_metadata);
+                .join(&entry_key);
             assert!(
                 entry_dir
                     .join("files/libdemo-0123456789abcdef.rlib")
@@ -7294,7 +7425,8 @@ pub mod tests {
             dependency_instances_json: "[]".to_owned(),
             env_deps: Vec::new(),
             native: None,
-            unused_externs: None,
+            local_fingerprint: "0123456789abcdef".to_owned(),
+            diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
             compile_millis: 0,
             size_bytes: 0,
             profile: stow_types::platform::Profile {
@@ -7583,10 +7715,11 @@ pub mod tests {
                     .expect("store local build");
             assert!(stored.is_some());
 
+            let entry_key = local_entry_key(stable_c_metadata);
             let entry_dir = config
                 .tier_version_dir(CacheTier::LocalCratesIo, "1.91.1")
                 .join("bundles/v3/aarch64-apple-darwin")
-                .join(stable_c_metadata);
+                .join(&entry_key);
             // Outputs land under the stable-name file names a remote bundle
             // would carry, with bytes identical to what rustc wrote.
             let staged_rlib = entry_dir.join("files/libdemo-0123456789abcdef.rlib");
@@ -7603,11 +7736,11 @@ pub mod tests {
             let leftovers = std::fs::read_dir(entry_dir.parent().expect("entry parent"))
                 .expect("read bundles dir")
                 .filter_map(std::result::Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy() != stable_c_metadata)
+                .filter(|entry| entry.file_name().to_string_lossy() != entry_key)
                 .count();
             assert_eq!(leftovers, 0);
 
-            let request = fetch_request(stable_c_metadata);
+            let request = fetch_request(&entry_key);
             let loaded = super::load_cached_bundle(&config, &request)
                 .await
                 .expect("load bundle")
@@ -7725,8 +7858,13 @@ pub mod tests {
             media_type: super::STOW_RLIB_MEDIA_TYPE,
             sha256: hex::encode(sha2::Sha256::digest(b"local-rlib-bytes")),
         }];
-        let write = super::write_local_build_entry_blocking(&staging_dir, &entry_dir, &outputs)
-            .expect("stage local build entry");
+        let write = super::write_local_build_entry_blocking(
+            &staging_dir,
+            &entry_dir,
+            &outputs,
+            &crate::daemon::wrapper::RustcDiagnostics::default(),
+        )
+        .expect("stage local build entry");
         assert_eq!(write.size_bytes, b"local-rlib-bytes".len() as u64);
 
         std::fs::write(&source, b"rewritten").expect("rewrite build output");
@@ -7878,7 +8016,7 @@ pub mod tests {
                 "a dependent bound to an instance the cache does not hold must not store"
             );
             assert!(
-                super::load_cached_bundle(&config, &fetch_request(toml_stable))
+                super::load_cached_bundle(&config, &fetch_request(&local_entry_key(toml_stable)))
                     .await
                     .expect("load toml bundle")
                     .is_none(),
@@ -7890,7 +8028,7 @@ pub mod tests {
             assert!(stored, "a dependent bound to the stored instance stores");
             let instances = stored_dependency_instances(
                 &config,
-                &super::artifact_cache_key("aarch64-apple-darwin", toml_stable),
+                &local_cache_key("aarch64-apple-darwin", toml_stable),
             )
             .await;
             assert_eq!(instances.len(), 1);
@@ -7943,7 +8081,7 @@ pub mod tests {
             );
             let instances = stored_dependency_instances(
                 &config,
-                &super::artifact_cache_key("x86_64-unknown-linux-gnu", "70a170a170a170a1"),
+                &local_cache_key("x86_64-unknown-linux-gnu", "70a170a170a170a1"),
             )
             .await;
             assert_eq!(instances.len(), 1);
@@ -7985,7 +8123,8 @@ pub mod tests {
         parsed: &ParsedRustcArgs,
         stable_c_metadata: &str,
     ) {
-        let bundle = super::load_cached_bundle(config, &fetch_request(stable_c_metadata))
+        let entry_key = local_entry_key(stable_c_metadata);
+        let bundle = super::load_cached_bundle(config, &fetch_request(&entry_key))
             .await
             .expect("load served bundle")
             .expect("served entry present");
@@ -8060,7 +8199,8 @@ pub mod tests {
             assert!(stored, "the dependent binds to dep-a's instance");
 
             // Dep-A's entry is evicted; another build's dep-B fills the key.
-            super::remove_cached_bundle(&config, &fetch_request(dep_stable))
+            let dep_entry_key = local_entry_key(dep_stable);
+            super::remove_cached_bundle(&config, &fetch_request(&dep_entry_key))
                 .await
                 .expect("evict dep-a entry");
             assert!(store_dependency(&config, &refilled_dep, &refilled_dep_build).await);
@@ -8071,7 +8211,8 @@ pub mod tests {
                 &third_dir,
                 refilled_dep_served.output_rmeta_path().expect("rmeta"),
             );
-            let request = fetch_request(toml_stable);
+            let toml_entry_key = local_entry_key(toml_stable);
+            let request = fetch_request(&toml_entry_key);
             let bundle = super::load_cached_bundle(&config, &request)
                 .await
                 .expect("load dependent bundle")
@@ -8175,7 +8316,8 @@ pub mod tests {
                 store_dependent(&config, &top_first, top_stable, "aarch64-apple-darwin").await;
             assert!(stored, "toml_edit binds to toml");
 
-            super::remove_cached_bundle(&config, &fetch_request(dep_stable))
+            let dep_entry_key = local_entry_key(dep_stable);
+            super::remove_cached_bundle(&config, &fetch_request(&dep_entry_key))
                 .await
                 .expect("evict dep-a entry");
             assert!(store_dependency(&config, &refilled_dep, &refilled_dep_build).await);
@@ -8193,7 +8335,8 @@ pub mod tests {
                 &serving_dir,
                 toml_served.output_rmeta_path().expect("rmeta"),
             );
-            let request = fetch_request(top_stable);
+            let top_entry_key = local_entry_key(top_stable);
+            let request = fetch_request(&top_entry_key);
             let bundle = super::load_cached_bundle(&config, &request)
                 .await
                 .expect("load toml_edit bundle")
@@ -8210,8 +8353,9 @@ pub mod tests {
                 served.is_none(),
                 "a closure holding a stale entry must miss"
             );
+            let toml_entry_key = local_entry_key(toml_stable);
             assert!(
-                super::load_cached_bundle(&config, &fetch_request(toml_stable))
+                super::load_cached_bundle(&config, &fetch_request(&toml_entry_key))
                     .await
                     .expect("reload toml")
                     .is_none(),
@@ -8314,8 +8458,9 @@ pub mod tests {
                     .is_some(),
                 "the remote dependent stays cached"
             );
+            let dep_entry_key = local_entry_key(dep_stable);
             assert!(
-                super::load_cached_bundle(&config, &fetch_request(dep_stable))
+                super::load_cached_bundle(&config, &fetch_request(&dep_entry_key))
                     .await
                     .expect("reload dep")
                     .is_none(),
@@ -8389,18 +8534,19 @@ pub mod tests {
             let local_crates_io_pool = connect_tier(&config.cache_dir, CacheTier::LocalCratesIo)
                 .await
                 .expect("connect local-crates-io db");
+            let transitional_entry_key = local_entry_key(stable_c_metadata);
             assert!(
                 !list_artifact_cache_entries(&local_crates_io_pool, "1.91.1")
                     .await
                     .expect("list local-crates-io")
-                    .contains_key(&cache_key(&request)),
+                    .contains_key(&local_cache_key("aarch64-apple-darwin", stable_c_metadata,)),
                 "transitional local-crates-io entry must be retired on remote hit"
             );
             assert!(
                 !config
                     .tier_version_dir(CacheTier::LocalCratesIo, "1.91.1")
                     .join("bundles/v3/aarch64-apple-darwin")
-                    .join(stable_c_metadata)
+                    .join(&transitional_entry_key)
                     .exists()
             );
 
@@ -8411,10 +8557,7 @@ pub mod tests {
                 list_artifact_cache_entries(&local_pool, "1.91.1")
                     .await
                     .expect("list local")
-                    .contains_key(&super::artifact_cache_key(
-                        "aarch64-apple-darwin",
-                        private_meta,
-                    )),
+                    .contains_key(&local_cache_key("aarch64-apple-darwin", private_meta)),
                 "private local/ entry must never be displaced by remote stores"
             );
         });
@@ -8467,6 +8610,12 @@ pub mod tests {
                 } else {
                     CacheTier::LocalCratesIo
                 };
+                let expected_entry_key = if remote {
+                    stable_c_metadata.to_owned()
+                } else {
+                    local_entry_key(stable_c_metadata)
+                };
+                let expected_request = fetch_request(&expected_entry_key);
                 let pool = connect_tier(&config.cache_dir, expected_tier)
                     .await
                     .expect("connect tier db");
@@ -8474,7 +8623,7 @@ pub mod tests {
                     "SELECT provenance FROM artifact_cache_entries \
                      WHERE rustc_version = '1.91.1' AND cache_key = ?",
                 )
-                .bind(cache_key(&request))
+                .bind(cache_key(&expected_request))
                 .fetch_one(&pool)
                 .await
                 .expect("load provenance row");
@@ -8483,7 +8632,7 @@ pub mod tests {
                     if remote { "remote" } else { "local" },
                     "remote {remote}: provenance"
                 );
-                let served = super::load_cached_bundle(&config, &request)
+                let served = super::load_cached_bundle(&config, &expected_request)
                     .await
                     .expect("reload")
                     .expect("the entry stays cached");
@@ -8507,7 +8656,8 @@ pub mod tests {
         let local_rlib = local_parsed.output_rlib_path().expect("rlib output path");
         std::fs::write(&local_rlib, b"evict-me").expect("write rlib");
         let local_build = local_build_artifact(&local_parsed, local_meta);
-        let local_key = super::artifact_cache_key("aarch64-apple-darwin", local_meta);
+        let local_entry = local_entry_key(local_meta);
+        let local_key = local_cache_key("aarch64-apple-darwin", local_meta);
         let remote_request = fetch_request("bbbb");
         let remote_bundle = sample_bundle("bbbb", "libdemo-bbbb.rmeta");
         let third_request = fetch_request("cccc");
@@ -8550,7 +8700,7 @@ pub mod tests {
             let local_dir = config
                 .tier_version_dir(CacheTier::LocalCratesIo, "1.91.1")
                 .join("bundles/v3/aarch64-apple-darwin")
-                .join(local_meta);
+                .join(&local_entry);
             assert!(local_dir.exists());
 
             super::store_downloaded_bundle(&config, &third_request, &third_bundle)
@@ -8596,7 +8746,7 @@ pub mod tests {
         )
         .expect("write rlib");
         let local_build = local_build_artifact(&local_parsed, local_meta);
-        let local_key = super::artifact_cache_key("aarch64-apple-darwin", local_meta);
+        let local_key = local_cache_key("aarch64-apple-darwin", local_meta);
 
         run_async(async {
             prepare_local_cache(&config, "1.91.1")
@@ -8659,7 +8809,7 @@ pub mod tests {
         let local_rlib = local_parsed.output_rlib_path().expect("rlib output path");
         std::fs::write(&local_rlib, b"older-local").expect("write rlib");
         let local_build = local_build_artifact(&local_parsed, local_meta);
-        let local_key = super::artifact_cache_key("aarch64-apple-darwin", local_meta);
+        let local_key = local_cache_key("aarch64-apple-darwin", local_meta);
         let remote_request = fetch_request("ffff");
         let remote_bundle = sample_bundle("ffff", "libdemo-ffff.rmeta");
         let third_request = fetch_request("abab");
@@ -9011,9 +9161,11 @@ pub mod tests {
             .expect("leaf rmeta metadata")
             .len();
 
-        let dep_key = super::artifact_cache_key("aarch64-apple-darwin", dep_stable);
-        let derive_key = super::artifact_cache_key("aarch64-apple-darwin", derive_stable);
-        let leaf_key = super::artifact_cache_key("aarch64-apple-darwin", leaf_stable);
+        let dep_entry = local_entry_key(dep_stable);
+        let derive_entry = local_entry_key(derive_stable);
+        let dep_key = local_cache_key("aarch64-apple-darwin", dep_stable);
+        let derive_key = local_cache_key("aarch64-apple-darwin", derive_stable);
+        let leaf_key = local_cache_key("aarch64-apple-darwin", leaf_stable);
 
         run_async(async {
             prepare_local_cache(&config, "1.91.1")
@@ -9052,8 +9204,8 @@ pub mod tests {
             let entries_dir = config
                 .tier_version_dir(CacheTier::LocalCratesIo, "1.91.1")
                 .join("bundles/v3/aarch64-apple-darwin");
-            assert!(!entries_dir.join(dep_stable).exists());
-            assert!(!entries_dir.join(derive_stable).exists());
+            assert!(!entries_dir.join(&dep_entry).exists());
+            assert!(!entries_dir.join(&derive_entry).exists());
             assert_closure_complete(&index);
         });
     }
@@ -9098,8 +9250,8 @@ pub mod tests {
                 .expect("measure remote bundle size");
         let remote_key = cache_key(&fetch_request(remote_meta));
 
-        let dep_key = super::artifact_cache_key("aarch64-apple-darwin", dep_stable);
-        let leaf_key = super::artifact_cache_key("aarch64-apple-darwin", leaf_stable);
+        let dep_key = local_cache_key("aarch64-apple-darwin", dep_stable);
+        let leaf_key = local_cache_key("aarch64-apple-darwin", leaf_stable);
 
         run_async(async {
             prepare_local_cache(&config, "1.91.1")
@@ -9182,10 +9334,10 @@ pub mod tests {
             .expect("trigger rmeta metadata")
             .len();
 
-        let dep_key = super::artifact_cache_key("aarch64-apple-darwin", dep_stable);
-        let toml_key = super::artifact_cache_key("aarch64-apple-darwin", toml_stable);
-        let leaf_key = super::artifact_cache_key("aarch64-apple-darwin", leaf_stable);
-        let trigger_key = super::artifact_cache_key("aarch64-apple-darwin", trigger_stable);
+        let dep_key = local_cache_key("aarch64-apple-darwin", dep_stable);
+        let toml_key = local_cache_key("aarch64-apple-darwin", toml_stable);
+        let leaf_key = local_cache_key("aarch64-apple-darwin", leaf_stable);
+        let trigger_key = local_cache_key("aarch64-apple-darwin", trigger_stable);
 
         run_async(async {
             prepare_local_cache(&config, "1.91.1")
@@ -9279,10 +9431,10 @@ pub mod tests {
             .expect("leaf rmeta metadata")
             .len();
 
-        let dep_key = super::artifact_cache_key("aarch64-apple-darwin", dep_stable);
-        let toml_key = super::artifact_cache_key("aarch64-apple-darwin", toml_stable);
-        let top_key = super::artifact_cache_key("aarch64-apple-darwin", top_stable);
-        let leaf_key = super::artifact_cache_key("aarch64-apple-darwin", leaf_stable);
+        let dep_key = local_cache_key("aarch64-apple-darwin", dep_stable);
+        let toml_key = local_cache_key("aarch64-apple-darwin", toml_stable);
+        let top_key = local_cache_key("aarch64-apple-darwin", top_stable);
+        let leaf_key = local_cache_key("aarch64-apple-darwin", leaf_stable);
 
         run_async(async {
             prepare_local_cache(&config, "1.91.1")
@@ -9720,6 +9872,18 @@ pub mod tests {
         }
     }
 
+    const TEST_LOCAL_FP: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn local_entry_key(c_metadata: &str) -> String {
+        super::LocalEntryKey::fingerprinted(c_metadata, TEST_LOCAL_FP)
+            .as_str()
+            .to_owned()
+    }
+
+    fn local_cache_key(target: &str, c_metadata: &str) -> String {
+        super::artifact_cache_key(target, &local_entry_key(c_metadata))
+    }
+
     fn fetch_request(c_metadata: &str) -> FetchRequest<'_> {
         FetchRequest {
             target: "aarch64-apple-darwin",
@@ -9827,6 +9991,10 @@ pub mod tests {
             check_cfgs: Vec::new(),
             emit: BTreeSet::default(),
             json: BTreeSet::default(),
+            error_format: None,
+            color: None,
+            diagnostic_width: None,
+            verbose: false,
             unused_externs_lint_flags: Vec::new(),
             cap_lints: Vec::new(),
             lint_flags: Vec::new(),
@@ -9931,7 +10099,10 @@ pub mod tests {
             },
             outputs,
             env_deps: Vec::new(),
-            unused_externs: None,
+            local_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
+            bucket_eligible: true,
         }
     }
 
@@ -9949,6 +10120,10 @@ pub mod tests {
             check_cfgs: Vec::new(),
             emit: BTreeSet::default(),
             json: BTreeSet::default(),
+            error_format: None,
+            color: None,
+            diagnostic_width: None,
+            verbose: false,
             unused_externs_lint_flags: Vec::new(),
             cap_lints: Vec::new(),
             lint_flags: Vec::new(),
@@ -10025,7 +10200,8 @@ pub mod tests {
             dependency_instances_json: "[]".to_owned(),
             env_deps: artifact_bundle.manifest.config.env_deps.clone(),
             native: artifact_bundle.manifest.config.native.clone(),
-            unused_externs: None,
+            local_fingerprint: String::new(),
+            diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
             compile_millis: artifact_bundle.manifest.config.compile_millis,
             size_bytes: 0,
             profile: artifact_bundle.manifest.config.profile.clone(),
@@ -10095,7 +10271,7 @@ pub mod tests {
         let mut private_build = local_build_artifact(&private_parsed, private_meta);
         private_build.reach = stow_types::public_cache::Reach::LocalOnly;
         private_build.identity.reach = stow_types::public_cache::Reach::LocalOnly;
-        let private_key = super::artifact_cache_key("aarch64-apple-darwin", private_meta);
+        let private_key = local_cache_key("aarch64-apple-darwin", private_meta);
 
         let public_local_meta = "20ca20ca20ca20ca";
         let public_local_parsed = local_build_parsed(
@@ -10112,7 +10288,7 @@ pub mod tests {
         )
         .expect("write pub_local rmeta");
         let public_local_build = local_build_artifact(&public_local_parsed, public_local_meta);
-        let public_local_key = super::artifact_cache_key("aarch64-apple-darwin", public_local_meta);
+        let public_local_key = local_cache_key("aarch64-apple-darwin", public_local_meta);
 
         let remote_request = fetch_request("30ca30ca30ca30ca");
         let remote_bundle = sample_bundle("30ca30ca30ca30ca", "libdemo-30ca30ca30ca30ca.rmeta");
@@ -10230,9 +10406,9 @@ pub mod tests {
         leaf_build.reach = stow_types::public_cache::Reach::LocalOnly;
         leaf_build.identity.reach = stow_types::public_cache::Reach::LocalOnly;
 
-        let dep_key = super::artifact_cache_key("aarch64-apple-darwin", dep_stable);
-        let dependent_key = super::artifact_cache_key("aarch64-apple-darwin", dependent_stable);
-        let leaf_key = super::artifact_cache_key("aarch64-apple-darwin", leaf_stable);
+        let dep_key = local_cache_key("aarch64-apple-darwin", dep_stable);
+        let dependent_key = local_cache_key("aarch64-apple-darwin", dependent_stable);
+        let leaf_key = local_cache_key("aarch64-apple-darwin", leaf_stable);
 
         run_async(async {
             prepare_local_cache(&config, "1.91.1")
@@ -10328,13 +10504,15 @@ pub mod tests {
                 &local_only_root.join(".stow/local"),
             );
             let local_only_config = test_config(&local_only_root);
-            let served_priv = load_cached_bundle(&local_only_config, &fetch_request(priv_meta))
+            let priv_entry = local_entry_key(priv_meta);
+            let pub_entry = local_entry_key(pub_meta);
+            let served_priv = load_cached_bundle(&local_only_config, &fetch_request(&priv_entry))
                 .await
                 .expect("load restored local/")
                 .expect("local/ entry must hit");
             assert_eq!(served_priv.tier, CacheTier::Local);
             assert!(
-                load_cached_bundle(&local_only_config, &fetch_request(pub_meta))
+                load_cached_bundle(&local_only_config, &fetch_request(&pub_entry))
                     .await
                     .expect("lookup absent local-crates-io/")
                     .is_none()
@@ -10358,7 +10536,7 @@ pub mod tests {
             );
             let two_tier_config = test_config(&two_tier_root);
             assert_eq!(
-                load_cached_bundle(&two_tier_config, &fetch_request(priv_meta))
+                load_cached_bundle(&two_tier_config, &fetch_request(&priv_entry))
                     .await
                     .expect("load local/")
                     .expect("local/ hit")
@@ -10366,7 +10544,7 @@ pub mod tests {
                 CacheTier::Local
             );
             assert_eq!(
-                load_cached_bundle(&two_tier_config, &fetch_request(pub_meta))
+                load_cached_bundle(&two_tier_config, &fetch_request(&pub_entry))
                     .await
                     .expect("load local-crates-io/")
                     .expect("local-crates-io/ hit")
@@ -10383,7 +10561,7 @@ pub mod tests {
     }
 
     #[test]
-    fn store_local_build_outputs_persists_and_backfills_unused_externs() {
+    fn store_local_build_outputs_persists_immutable_diagnostics_and_distinct_fingerprints() {
         let tempdir = tempfile::tempdir().expect("temp dir");
         let config = test_config(tempdir.path());
         let out_dir = tempdir.path().join("out");
@@ -10394,67 +10572,98 @@ pub mod tests {
         std::fs::write(out_dir.join("libdemo-cargo123.rmeta"), b"rmeta-bytes")
             .expect("write rmeta");
 
-        let mut build = local_build_artifact(&parsed, "stable0000000001");
-        let record = stow_types::rustc::UnusedExternsRecord {
-            request: stow_types::rustc::UnusedExternsRequest {
-                silent: true,
-                lint_flags: vec!["--force-warn=unused_crate_dependencies".to_owned()],
-            },
-            lines: vec![
-                r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#
-                    .to_owned(),
-            ],
+        let fp_one = "1111111111111111111111111111111111111111111111111111111111111111";
+        let fp_two = "2222222222222222222222222222222222222222222222222222222222222222";
+        let mut build_one = local_build_artifact(&parsed, "stable0000000001");
+        build_one.local_fingerprint = fp_one.to_owned();
+        build_one.diagnostics = crate::daemon::wrapper::RustcDiagnostics {
+            stdout: b"stdout-one\n".to_vec(),
+            stderr: b"warning: first diagnostic\n".to_vec(),
         };
+
+        let mut build_two = local_build_artifact(&parsed, "stable0000000001");
+        build_two.local_fingerprint = fp_two.to_owned();
+        build_two.diagnostics = crate::daemon::wrapper::RustcDiagnostics {
+            stdout: Vec::new(),
+            stderr: br#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#
+                .to_vec(),
+        };
+
+        let key_one = super::LocalEntryKey::fingerprinted("stable0000000001", fp_one);
+        let key_two = super::LocalEntryKey::fingerprinted("stable0000000001", fp_two);
 
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         rt.block_on(async {
-            // Initial store without unused_externs.
-            let stored =
-                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
-                    .await
-                    .expect("initial store");
-            assert!(stored.is_some());
-            let loaded = super::load_cached_bundle(
+            let stored_one = super::store_local_build_outputs(
+                &config,
+                &parsed,
+                &build_one,
+                "aarch64-apple-darwin",
+            )
+            .await
+            .expect("store build one")
+            .expect("build one stored");
+            assert_eq!(stored_one.entry_key, key_one);
+
+            // Storing a second invocation with a different `local_fingerprint`
+            // creates a distinct immutable entry and never mutates entry one.
+            let stored_two = super::store_local_build_outputs(
+                &config,
+                &parsed,
+                &build_two,
+                "aarch64-apple-darwin",
+            )
+            .await
+            .expect("store build two")
+            .expect("build two stored");
+            assert_eq!(stored_two.entry_key, key_two);
+            assert_ne!(stored_one.entry_key, stored_two.entry_key);
+
+            // Attempting to re-store build_one with different diagnostics under
+            // the same key is a no-op (entries are immutable; no in-place update).
+            let mut mutated = local_build_artifact(&parsed, "stable0000000001");
+            mutated.local_fingerprint = fp_one.to_owned();
+            mutated.diagnostics = crate::daemon::wrapper::RustcDiagnostics {
+                stdout: b"stdout-one\n".to_vec(),
+                stderr: b"attempted overwrite\n".to_vec(),
+            };
+            let duplicate = super::store_local_build_outputs(
+                &config,
+                &parsed,
+                &mutated,
+                "aarch64-apple-darwin",
+            )
+            .await
+            .expect("duplicate store");
+            assert!(duplicate.is_none());
+
+            let loaded_one = super::load_cached_bundle(
                 &config,
                 &FetchRequest {
                     target: "aarch64-apple-darwin",
                     rustc_version: "1.91.1",
-                    c_metadata: "stable0000000001",
+                    c_metadata: key_one.as_str(),
                 },
             )
             .await
-            .expect("load")
-            .expect("present");
-            assert_eq!(loaded.unused_externs, None);
-            drop(loaded);
+            .expect("load one")
+            .expect("entry one present");
+            assert_eq!(loaded_one.local_fingerprint, fp_one);
+            assert_eq!(loaded_one.diagnostics, build_one.diagnostics);
 
-            // Re-storing with captured unused_externs updates the column in place.
-            build.unused_externs = Some(record.clone());
-            let updated =
-                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
-                    .await
-                    .expect("update unused_externs");
-            assert!(updated.is_some());
-            let loaded = super::load_cached_bundle(
+            let loaded_two = super::load_cached_bundle(
                 &config,
                 &FetchRequest {
                     target: "aarch64-apple-darwin",
                     rustc_version: "1.91.1",
-                    c_metadata: "stable0000000001",
+                    c_metadata: key_two.as_str(),
                 },
             )
             .await
-            .expect("load updated")
-            .expect("present");
-            assert_eq!(loaded.unused_externs.as_ref(), Some(&record));
-            drop(loaded);
-
-            // Storing the identical unused_externs again remains idempotent.
-            let idempotent =
-                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
-                    .await
-                    .expect("idempotent store");
-            assert!(idempotent.is_none());
+            .expect("load two")
+            .expect("entry two present");
+            assert_eq!(loaded_two.local_fingerprint, fp_two);
+            assert_eq!(loaded_two.diagnostics, build_two.diagnostics);
         });
     }
 

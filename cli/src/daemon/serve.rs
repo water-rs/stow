@@ -1795,7 +1795,7 @@ where
             WrapperRequest::Plan(plan) => Answer::Compile(CompileCommand {
                 executable: plan.executable,
                 args: plan.args,
-                capture_unused_externs: false,
+                capture_diagnostics: false,
             }),
             WrapperRequest::Compiled(_) => Answer::Received,
             other => Answer::Failed {
@@ -2233,7 +2233,8 @@ mod tests {
             (): (),
             _success: bool,
             _time: Duration,
-            _unused_extern_lines: Option<Vec<String>>,
+            _diagnostics: crate::daemon::wrapper::RustcDiagnostics,
+            _diagnostics_truncated: bool,
         ) {
         }
 
@@ -3092,7 +3093,8 @@ mod tests {
             &WrapperRequest::Compiled(crate::daemon::wrapper::Compiled {
                 success: true,
                 compile_millis: 1,
-                unused_extern_lines: None,
+                diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
+                diagnostics_truncated: false,
             }),
         )
         .await;

@@ -131,7 +131,7 @@ use crate::artifact_cache::{
 };
 use crate::cli_args::{Cli, Command as CliCommand, WrapperCommandArgs};
 use crate::config::StowConfig;
-use crate::daemon::wrapper::ArtifactNotifications;
+use crate::daemon::wrapper::{RustcDiagnostics, ServedOutput};
 use crate::fetch::FetchRequest;
 use crate::state_db::StateDb;
 use crate::stats::{ServeSource, ServeStage};
@@ -579,78 +579,24 @@ fn run_rustc_passthrough_status(
     run_passthrough_status(executable, &[], prepared.args())
 }
 
-/// Maximum byte length of a single stderr line inspected for an
-/// `unused_extern` JSON message: a rustc `unused_extern` payload carries only
-/// crate names, so any line above 1 MiB is a huge diagnostic and is skipped
-/// without buffering it in memory.
-const MAX_UNUSED_EXTERN_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum bytes captured per stream (`stdout` and `stderr` independently) for
+/// a locally cached `rustc` or `clippy-driver` invocation (`stow#1879`).
+/// Exceeding the limit fails closed: live output still streams to Cargo, while
+/// the daemon refuses to store the entry so truncated diagnostics are never
+/// replayed.
+const MAX_CACHED_RUSTC_DIAGNOSTIC_BYTES: usize = 8 * 1024 * 1024;
 
-/// Streaming line extractor that inspects rustc stderr chunks for complete
-/// `{"$message_type":"unused_extern",…}` JSON notifications while keeping
-/// memory bounded (stow#1871).
-#[derive(Default)]
-struct UnusedExternsLineExtractor {
-    pending: Vec<u8>,
-    oversized: bool,
-    lines: Vec<String>,
-}
-
-impl UnusedExternsLineExtractor {
-    fn push(&mut self, mut chunk: &[u8]) {
-        while let Some(newline) = chunk.iter().position(|&byte| byte == b'\n') {
-            self.append_segment(&chunk[..newline]);
-            self.flush_line();
-            chunk = &chunk[newline + 1..];
-        }
-        self.append_segment(chunk);
-    }
-
-    fn finish(mut self) -> Vec<String> {
-        if !self.pending.is_empty() || self.oversized {
-            self.flush_line();
-        }
-        self.lines
-    }
-
-    fn append_segment(&mut self, segment: &[u8]) {
-        if self.oversized || segment.is_empty() {
-            return;
-        }
-        if self.pending.len().saturating_add(segment.len()) > MAX_UNUSED_EXTERN_LINE_BYTES {
-            self.pending.clear();
-            self.oversized = true;
-            return;
-        }
-        self.pending.extend_from_slice(segment);
-    }
-
-    fn flush_line(&mut self) {
-        if self.oversized {
-            self.pending.clear();
-            self.oversized = false;
-            return;
-        }
-        let slice = self
-            .pending
-            .strip_suffix(b"\r")
-            .unwrap_or(self.pending.as_slice());
-        if let Ok(line) = std::str::from_utf8(slice)
-            && stow_types::rustc::is_unused_extern_json_line(line)
-        {
-            self.lines.push(line.to_owned());
-        }
-        self.pending.clear();
-    }
-}
-
-/// Run `rustc` while forwarding every stderr byte live to this process's
-/// stderr (preserving Cargo's pipelined artifact notifications) and capturing
-/// any `{"$message_type":"unused_extern",…}` JSON lines (stow#1871).
-fn run_rustc_capturing_unused_externs(
+/// Run `rustc` or `clippy-driver` while forwarding every `stdout` and `stderr`
+/// byte live to this process's own streams (preserving Cargo's pipelined
+/// artifact notifications) and tee-capturing both streams up to
+/// [`MAX_CACHED_RUSTC_DIAGNOSTIC_BYTES`] per stream (`stow#1879`).
+///
+/// Returns `(exit_status, diagnostics, truncated)`. When `truncated` is `true`,
+/// `diagnostics` is cleared so callers never ship or store partial output.
+fn run_rustc_capturing_output(
     executable: &OsString,
     wrapped_args: &[std::ffi::OsString],
-) -> stow_types::error::Result<(std::process::ExitStatus, Vec<String>)> {
-    use std::io::Read as _;
+) -> stow_types::error::Result<(std::process::ExitStatus, RustcDiagnostics, bool)> {
     use std::process::Stdio;
 
     let prepared = rustc_args::PreparedRustcArgs::for_spawn(executable, wrapped_args)
@@ -658,29 +604,52 @@ fn run_rustc_capturing_unused_externs(
     let mut child = std::process::Command::new(executable)
         .args(prepared.args())
         .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .wrap_err_with(|| format!("execute rustc {}", Path::new(executable).display()))?;
-    let mut extractor = UnusedExternsLineExtractor::default();
-    if let Some(mut child_stderr) = child.stderr.take() {
-        let mut stderr = io::stderr().lock();
-        let mut buf = [0u8; 8192];
-        loop {
-            let read = child_stderr.read(&mut buf).wrap_err("read rustc stderr")?;
-            if read == 0 {
-                break;
-            }
-            let chunk = &buf[..read];
-            stderr
-                .write_all(chunk)
-                .and_then(|()| stderr.flush())
-                .wrap_err("forward rustc stderr")?;
-            extractor.push(chunk);
-        }
-    }
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+
+    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+        let stdout_handle = scope.spawn(move || {
+            child_stdout.map_or_else(
+                || Ok((Vec::new(), false)),
+                |reader| {
+                    pipe_and_capture_stream(
+                        reader,
+                        io::stdout().lock(),
+                        MAX_CACHED_RUSTC_DIAGNOSTIC_BYTES,
+                    )
+                },
+            )
+        });
+        let stderr_res = child_stderr.map_or_else(
+            || Ok((Vec::new(), false)),
+            |reader| {
+                pipe_and_capture_stream(
+                    reader,
+                    io::stderr().lock(),
+                    MAX_CACHED_RUSTC_DIAGNOSTIC_BYTES,
+                )
+            },
+        );
+        let stdout_res = stdout_handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("rustc stdout capture thread panicked")));
+        (stdout_res, stderr_res)
+    });
+
     let status = child.wait().wrap_err("wait for rustc")?;
-    Ok((status, extractor.finish()))
+    let (stdout, stdout_truncated) = stdout_res.wrap_err("capture rustc stdout")?;
+    let (stderr, stderr_truncated) = stderr_res.wrap_err("capture rustc stderr")?;
+    let truncated = stdout_truncated || stderr_truncated;
+    let diagnostics = if truncated {
+        RustcDiagnostics::default()
+    } else {
+        RustcDiagnostics { stdout, stderr }
+    };
+    Ok((status, diagnostics, truncated))
 }
 
 /// Whether this unit has to be compiled locally because one of the
@@ -717,33 +686,42 @@ fn must_build_locally(
 /// a facade over its socket while the facade runs the compiler itself.
 enum Outcome {
     /// The unit's outputs are in the target directory. The payload is
-    /// the artifact-notification lines the deciding process computed —
-    /// written to stderr only by the process cargo spawned, at the
-    /// `exit(0)` it earns (stow#633).
-    Served(daemon::wrapper::ArtifactNotifications),
-    /// Nothing serves this unit; the real rustc has to run, and
+    /// the stdout/stderr output (replayed diagnostics plus synthesized
+    /// artifact notifications) the deciding process computed — written only by
+    /// the process cargo spawned, at the `exit(0)` it earns (stow#633,
+    /// stow#1879).
+    Served(ServedOutput),
+    /// Nothing serves this unit; the real compiler has to run, and
     /// [`finish_rustc_compile`] finishes the work afterwards.
     Compile(Box<PostCompile>),
 }
 
-/// The bookkeeping that only exists once a real rustc has run: the stable
+/// The bookkeeping that only exists once a real compiler has run: the stable
 /// aliases, the output metadata, and the local cache entry this build's
 /// own outputs become for the next one.
 #[derive(Debug)]
 pub struct PostCompile {
-    /// `None` for an invocation stow could not parse — a probe, or a rustc
-    /// command line it does not understand. There is nothing to record.
+    /// `None` for an invocation stow could not parse — a probe, a custom
+    /// workspace wrapper, or a rustc command line it does not understand.
+    /// There is nothing to record.
     parsed: Option<rustc_args::ParsedRustcArgs>,
+    /// Which compiler driver ran (`rustc` or `clippy-driver`).
+    driver: toolchain::InvocationDriver,
     /// The invocation's environment as the session learned it: the
     /// `Plan` frame's values.
     env: daemon::wrapper::InvocationEnv,
-    /// How long the real rustc ran, set once it has: the compile time a later
-    /// local hit on the stored unit reports as saved.
+    /// How long the real compiler ran, set once it has: the compile time a
+    /// later local hit on the stored unit reports as saved.
     compile_time: std::time::Duration,
-    /// Captured `{"$message_type":"unused_extern",…}` stderr notifications
-    /// when the wrapper teed rustc's stderr; `None` when capture was not
-    /// requested (stow#1871).
-    unused_extern_lines: Option<Vec<String>>,
+    /// Captured `stdout` and `stderr` bytes when [`Self::capture_diagnostics`]
+    /// was set (`stow#1879`).
+    diagnostics: RustcDiagnostics,
+    /// Whether captured diagnostics exceeded [`MAX_CACHED_RUSTC_DIAGNOSTIC_BYTES`];
+    /// when `true`, local cache storage is skipped (fail-closed).
+    diagnostics_truncated: bool,
+    /// Whether the thin-client wrapper should tee-capture `stdout` and `stderr`
+    /// while streaming them live.
+    capture_diagnostics: bool,
     /// The serve map ruled the unit out before any lookup ran: its
     /// compile still owes the miss outcome the lookup would have
     /// recorded.
@@ -761,9 +739,12 @@ impl PostCompile {
     fn raw() -> Self {
         Self {
             parsed: None,
+            driver: toolchain::InvocationDriver::Rustc,
             env: daemon::wrapper::InvocationEnv::default(),
             compile_time: std::time::Duration::ZERO,
-            unused_extern_lines: None,
+            diagnostics: RustcDiagnostics::default(),
+            diagnostics_truncated: false,
+            capture_diagnostics: false,
             owes_miss: false,
         }
     }
@@ -803,6 +784,8 @@ fn record_local_build_mark(
 /// unit on a `--target` build marks and is found under the host triple.
 fn compile(
     parsed: &rustc_args::ParsedRustcArgs,
+    driver: toolchain::InvocationDriver,
+    capture_diagnostics: bool,
     mark_target: Option<&str>,
     local_marks: Option<&provenance::LocalBuildMarks>,
     invocation_env: &daemon::wrapper::InvocationEnv,
@@ -812,9 +795,12 @@ fn compile(
     }
     Outcome::Compile(Box::new(PostCompile {
         parsed: Some(parsed.clone()),
+        driver,
         env: invocation_env.clone(),
         compile_time: std::time::Duration::ZERO,
-        unused_extern_lines: None,
+        diagnostics: RustcDiagnostics::default(),
+        diagnostics_truncated: false,
+        capture_diagnostics,
         owes_miss: false,
     }))
 }
@@ -849,6 +835,7 @@ async fn finish_rustc_compile(
             match resolve_local_build_artifact(
                 base,
                 parsed,
+                &post.driver,
                 &ctx.in_flight,
                 ctx.unit_nodes(),
                 env_cache,
@@ -860,15 +847,6 @@ async fn finish_rustc_compile(
                 Ok(LocalBuildResolution::Resolved(build)) => {
                     let mut build = *build;
                     build.compile_millis = duration_millis(post.compile_time);
-                    if let (Some(request), Some(lines)) = (
-                        parsed.unused_externs_request(),
-                        post.unused_extern_lines.as_ref(),
-                    ) {
-                        build.unused_externs = Some(stow_types::rustc::UnusedExternsRecord {
-                            request,
-                            lines: lines.clone(),
-                        });
-                    }
                     log_nonfatal_result(
                         "failed to materialize stable local build aliases after successful rustc build",
                         inject::materialize_local_build_stable_aliases(
@@ -891,8 +869,29 @@ async fn finish_rustc_compile(
                     );
                     // A resolved unit is keyed by construction — the
                     // classification inside `resolve_local_build_artifact`
-                    // already excluded every uncached shape.
-                    if base.config.cache.local(&build.identity.source) {
+                    // already excluded every uncached shape. Refuse to store
+                    // when diagnostics were truncated or were not captured so
+                    // no local hit ever replays incomplete diagnostics
+                    // (`stow#1879`).
+                    if post.diagnostics_truncated {
+                        tracing::warn!(
+                            crate_name = %parsed.crate_name,
+                            "skipping local cache store because compiler diagnostics exceeded the capture limit"
+                        );
+                    } else if post.capture_diagnostics
+                        && base.config.cache.local(&build.identity.source)
+                    {
+                        let stderr = if parsed.requests_json_artifact_notifications() {
+                            stow_types::rustc::strip_artifact_notification_lines(
+                                &post.diagnostics.stderr,
+                            )
+                        } else {
+                            post.diagnostics.stderr.clone()
+                        };
+                        build.diagnostics = RustcDiagnostics {
+                            stdout: post.diagnostics.stdout.clone(),
+                            stderr,
+                        };
                         log_nonfatal_result(
                             "failed to store locally built artifact in the stow cache",
                             store_local_build(&base.config, parsed, &mut build, base.host_target())
@@ -955,13 +954,17 @@ async fn store_local_build(
         && stored.bucket_portable
     {
         let tier = state_db::CacheTier::for_local_reach(build.reach);
+        let bucket_key = artifact_cache::LocalEntryKey::fingerprinted(
+            build.identity.c_metadata.as_str(),
+            build.local_fingerprint.as_str(),
+        );
         bucket_cache::enqueue_rust_upload(
             config,
             tier,
             &build.rustc_version,
             &build.target,
             stored.entry_key.as_str(),
-            build.identity.c_metadata.as_str(),
+            bucket_key.as_str(),
         );
     }
     Ok(())
@@ -1631,27 +1634,35 @@ fn run_decided(
         served = matches!(decision, daemon::client::Decision::Served(_)),
         "the build's session answered this invocation"
     );
-    let (executable, args, capture_unused_externs) = match decision {
-        daemon::client::Decision::Served(notifications) => {
-            write_served_artifact_notifications(&notifications)?;
+    let (executable, args, capture_diagnostics) = match decision {
+        daemon::client::Decision::Served(output) => {
+            write_served_output(&output)?;
             return Ok(std::process::ExitStatus::default());
         }
         daemon::client::Decision::Compile {
             executable,
             args,
-            capture_unused_externs,
-        } => (executable, args, capture_unused_externs),
+            capture_diagnostics,
+        } => (executable, args, capture_diagnostics),
     };
     let started = std::time::Instant::now();
-    let (status, unused_extern_lines) = if capture_unused_externs {
-        let (status, lines) = run_rustc_capturing_unused_externs(&executable, &args)?;
-        (status, Some(lines))
+    let (status, diagnostics, diagnostics_truncated) = if capture_diagnostics {
+        run_rustc_capturing_output(&executable, &args)?
     } else {
-        (run_rustc_passthrough_status(&executable, &args)?, None)
+        (
+            run_rustc_passthrough_status(&executable, &args)?,
+            RustcDiagnostics::default(),
+            false,
+        )
     };
     let compile_time = started.elapsed();
     connection
-        .report(status.success(), compile_time, unused_extern_lines)
+        .report(
+            status.success(),
+            compile_time,
+            diagnostics,
+            diagnostics_truncated,
+        )
         .map_err(|error| stow_types::stow_error!("{error}"))?;
     Ok(status)
 }
@@ -1669,26 +1680,77 @@ fn compile_target<'a>(
         .unwrap_or_else(|| env_cache.toolchain.host_target())
 }
 
-/// Decide one rustc invocation: serve it from the cache, or say it has to
-/// be compiled. Runs in the build's session; nothing here exits the
-/// process or runs rustc.
+async fn decide_public_unit(
+    parsed: &rustc_args::ParsedRustcArgs,
+    driver: toolchain::InvocationDriver,
+    env: WrapperEnvironment<'_>,
+    ctx: &BuildContext,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+) -> Outcome {
+    // The policy wait only exists for a public lookup — a
+    // local-only unit was diverted before it (stow#788).
+    let exact_public_cache_allowed = exact_public_cache_allowed(parsed, ctx).await;
+    if must_build_locally(parsed, &env.target, ctx.local_marks.as_deref()) {
+        record_unit_outcome(
+            &env.env_base.config,
+            parsed,
+            &env.target,
+            &env.rustc_version,
+            UnitOutcome::LocalDependencyBuild,
+            true,
+        )
+        .await;
+        return compile(
+            parsed,
+            driver,
+            parsed.is_restorable_artifact(),
+            Some(env.target.as_str()),
+            ctx.local_marks.as_deref(),
+            invocation_env,
+        );
+    }
+    serve_or_compile(
+        parsed,
+        driver,
+        &env,
+        ctx,
+        exact_public_cache_allowed,
+        invocation_env,
+    )
+    .await
+}
+
+/// Decide one rustc or `clippy-driver` invocation: serve it from the cache, or
+/// say it has to be compiled. Runs in the build's session; nothing here exits
+/// the process or runs the compiler.
 async fn decide_rustc_invocation(
     mut parsed: rustc_args::ParsedRustcArgs,
+    driver: toolchain::InvocationDriver,
     env_cache: &WrapperEnvCache,
     ctx: &BuildContext,
     invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Outcome {
-    if ctx.cache.is_off() {
-        // Every cache layer is off: nothing is looked up, recorded or stored, so
-        // the unit compiles and owes no bookkeeping.
+    if ctx.cache.is_off()
+        || matches!(
+            driver,
+            toolchain::InvocationDriver::CustomWorkspaceWrapper(_)
+        )
+    {
+        // Every cache layer is off (or a custom workspace wrapper is running):
+        // nothing is looked up, recorded or stored, so the unit compiles and
+        // owes no bookkeeping.
         return Outcome::Compile(Box::default());
     }
-    let class = match classify_unit_invocation(&mut parsed, env_cache, ctx, invocation_env).await {
+    let class = match classify_unit_invocation(&mut parsed, &driver, env_cache, ctx, invocation_env)
+        .await
+    {
         Ok(class) => class,
         Err(error) => {
             tracing::warn!(error = %error, crate_name = %parsed.crate_name, "failed to detect the unit's source, bypassing the cache");
             return compile(
                 &parsed,
+                driver,
+                false,
                 Some(compile_target(&parsed, env_cache)),
                 ctx.local_marks.as_deref(),
                 invocation_env,
@@ -1704,15 +1766,21 @@ async fn decide_rustc_invocation(
         );
         return compile(
             &parsed,
+            driver,
+            false,
             Some(compile_target(&parsed, env_cache)),
             ctx.local_marks.as_deref(),
             invocation_env,
         );
     }
 
-    let Some(prepared) = prepare_unit_environment(&parsed, &class, env_cache, ctx).await else {
+    let Some(prepared) =
+        prepare_unit_environment(&parsed, &driver, &class, env_cache, ctx, invocation_env).await
+    else {
         return compile(
             &parsed,
+            driver,
+            false,
             Some(compile_target(&parsed, env_cache)),
             ctx.local_marks.as_deref(),
             invocation_env,
@@ -1724,37 +1792,19 @@ async fn decide_rustc_invocation(
                 crate_name = %parsed.crate_name,
                 "serving local lookups only for this invocation"
             );
-            decide_local_only(&parsed, &class, prep, env_cache, ctx, invocation_env).await
-        }
-        UnitPreparation::Public(env) => {
-            // The policy wait only exists for a public lookup — a
-            // local-only unit was diverted before it (stow#788).
-            let exact_public_cache_allowed = exact_public_cache_allowed(&parsed, ctx).await;
-            if must_build_locally(&parsed, &env.target, ctx.local_marks.as_deref()) {
-                record_unit_outcome(
-                    &env.env_base.config,
-                    &parsed,
-                    &env.target,
-                    &env.rustc_version,
-                    UnitOutcome::LocalDependencyBuild,
-                    true,
-                )
-                .await;
-                return compile(
-                    &parsed,
-                    Some(env.target.as_str()),
-                    ctx.local_marks.as_deref(),
-                    invocation_env,
-                );
-            }
-            serve_or_compile(
+            decide_local_only(
                 &parsed,
-                &env,
+                driver,
+                &class,
+                prep,
+                env_cache,
                 ctx,
-                exact_public_cache_allowed,
                 invocation_env,
             )
             .await
+        }
+        UnitPreparation::Public(env) => {
+            decide_public_unit(&parsed, driver, env, ctx, invocation_env).await
         }
     }
 }
@@ -1789,6 +1839,7 @@ pub(crate) fn classify_with_invocation_env(
 /// failure than an uncached classification, which is `Ok(Uncached(..))`.
 async fn classify_unit_invocation(
     parsed: &mut rustc_args::ParsedRustcArgs,
+    driver: &toolchain::InvocationDriver,
     env_cache: &WrapperEnvCache,
     ctx: &BuildContext,
     invocation_env: &daemon::wrapper::InvocationEnv,
@@ -1823,7 +1874,12 @@ async fn classify_unit_invocation(
         .target
         .clone()
         .unwrap_or_else(|| env_cache.toolchain.host_target().to_owned());
-    let class = classify_with_invocation_env(parsed, source, invocation_env, &target);
+    let mut class = classify_with_invocation_env(parsed, source, invocation_env, &target);
+    if matches!(driver, toolchain::InvocationDriver::ClippyDriver(_))
+        && let UnitClass::Keyed { local_only, .. } = &mut class
+    {
+        *local_only = true;
+    }
     tracing::Span::current().record("crate_name", parsed.crate_name.as_str());
     tracing::debug!(
         crate_name = %parsed.crate_name,
@@ -1884,6 +1940,7 @@ async fn exact_public_cache_allowed(
 /// records.
 async fn serve_or_compile(
     parsed: &rustc_args::ParsedRustcArgs,
+    driver: toolchain::InvocationDriver,
     env: &WrapperEnvironment<'_>,
     ctx: &BuildContext,
     exact_public_cache_allowed: bool,
@@ -1902,7 +1959,7 @@ async fn serve_or_compile(
     ))
     .await
     {
-        RemoteServe::Served(notifications) => (Some(notifications), false),
+        RemoteServe::Served(output) => (Some(output), false),
         RemoteServe::Refused => (None, true),
         RemoteServe::Bypass | RemoteServe::Miss => (None, false),
     };
@@ -1919,6 +1976,8 @@ async fn serve_or_compile(
         || {
             compile(
                 parsed,
+                driver,
+                parsed.is_restorable_artifact(),
                 Some(env.target.as_str()),
                 ctx.local_marks.as_deref(),
                 invocation_env,
@@ -1926,49 +1985,6 @@ async fn serve_or_compile(
         },
         Outcome::Served,
     )
-}
-
-/// The lookup chain for one invocation: local entries, then the remote
-/// serves a keyed or semantic request could hit. A local serve ends it
-/// the way a remote one does.
-async fn try_serve_tier_exact_or_semantic(
-    parsed: &rustc_args::ParsedRustcArgs,
-    env: &WrapperEnvironment<'_>,
-    ctx: &BuildContext,
-    request: &FetchRequest<'_>,
-    invocation_env: &daemon::wrapper::InvocationEnv,
-    tier: state_db::CacheTier,
-    tally: &mut LookupTally,
-) -> Option<daemon::wrapper::ArtifactNotifications> {
-    let closure = ClosureMemo::session(env.env_cache, &ctx.serve_map_ready);
-    if let Some(notifications) = try_serve_local_invocation_in_tiers(
-        &env.env_base.config,
-        parsed,
-        &env.source,
-        request,
-        invocation_env,
-        &[tier],
-        closure,
-        tally,
-    )
-    .await
-    {
-        return Some(notifications);
-    }
-    if let Some(semantic_request) = env.semantic_request(parsed, ctx).await {
-        return try_serve_local_semantic_cached_bundle_in_tiers(
-            &env.env_base.config,
-            parsed,
-            &env.source,
-            semantic_request,
-            invocation_env,
-            &[tier],
-            closure,
-            tally,
-        )
-        .await;
-    }
-    None
 }
 
 async fn try_serve_local_public_crates_io_tier(
@@ -1979,12 +1995,16 @@ async fn try_serve_local_public_crates_io_tier(
     invocation_env: &daemon::wrapper::InvocationEnv,
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
-    if let Some(notifications) = try_serve_local_invocation_in_tiers(
+) -> Option<ServedOutput> {
+    if !remote_bundle_diagnostics_compatible(parsed, &env.source, &env.cache_key) {
+        return None;
+    }
+    if let Some(output) = try_serve_local_cached_bundle_in_tiers(
         &env.env_base.config,
         parsed,
         &env.source,
         request,
+        None,
         invocation_env,
         &[state_db::CacheTier::CratesIo],
         closure,
@@ -1992,10 +2012,10 @@ async fn try_serve_local_public_crates_io_tier(
     )
     .await
     {
-        return Some(notifications);
+        return Some(output);
     }
     if env.env_base.config.cache.remote
-        && let Some(notifications) = try_serve_local_prefetched_graph_bundle(
+        && let Some(output) = try_serve_local_prefetched_graph_bundle(
             &env.env_base.config,
             parsed,
             &env.source,
@@ -2008,15 +2028,16 @@ async fn try_serve_local_public_crates_io_tier(
         )
         .await
     {
-        return Some(notifications);
+        return Some(output);
     }
     if env.env_base.config.cache.remote
         && let Some(semantic_request) = env.semantic_request(parsed, ctx).await
-        && let Some(notifications) = try_serve_local_semantic_cached_bundle_in_tiers(
+        && let Some(output) = try_serve_local_semantic_cached_bundle_in_tiers(
             &env.env_base.config,
             parsed,
             &env.source,
             semantic_request,
+            None,
             invocation_env,
             &[state_db::CacheTier::CratesIo],
             closure,
@@ -2024,7 +2045,7 @@ async fn try_serve_local_public_crates_io_tier(
         )
         .await
     {
-        return Some(notifications);
+        return Some(output);
     }
     None
 }
@@ -2043,6 +2064,15 @@ async fn lookup_chain(
         rustc_version: &env.rustc_version,
         c_metadata: env.request_c_metadata.as_str(),
     };
+    if !remote_bundle_diagnostics_compatible(parsed, &env.source, &env.cache_key) {
+        if env.env_base.config.cache.local_crates_io
+            && let Some(output) =
+                try_serve_local_crates_io(parsed, env, ctx, &request, invocation_env, tally).await
+        {
+            return RemoteServe::Served(output);
+        }
+        return RemoteServe::Miss;
+    }
     if env.env_base.config.cache.remote
         && env
             .env_cache
@@ -2054,14 +2084,14 @@ async fn lookup_chain(
             .await
     {
         if env.env_base.config.cache.local_crates_io
-            && let Some(notifications) =
+            && let Some(output) =
                 try_serve_local_crates_io(parsed, env, ctx, &request, invocation_env, tally).await
         {
-            return RemoteServe::Served(notifications);
+            return RemoteServe::Served(output);
         }
         return RemoteServe::Bypass;
     }
-    if let Some(notifications) = try_serve_local_public_crates_io_tier(
+    if let Some(output) = try_serve_local_public_crates_io_tier(
         parsed,
         env,
         ctx,
@@ -2072,7 +2102,7 @@ async fn lookup_chain(
     )
     .await
     {
-        return RemoteServe::Served(notifications);
+        return RemoteServe::Served(output);
     }
 
     // When the remote cache now publishes this unit, download into
@@ -2083,10 +2113,10 @@ async fn lookup_chain(
         remote_slice_covers_unit(env, parsed, ctx, &request, exact_public_cache_allowed).await;
     if !remote_publishes_unit
         && env.env_base.config.cache.local_crates_io
-        && let Some(notifications) =
+        && let Some(output) =
             try_serve_local_crates_io(parsed, env, ctx, &request, invocation_env, tally).await
     {
-        return RemoteServe::Served(notifications);
+        return RemoteServe::Served(output);
     }
 
     let remote_outcome = try_remote_serves(
@@ -2110,10 +2140,10 @@ async fn lookup_chain(
     // host glibc below the remote artifact's floor, or transient network
     // error): fall back to `local-crates-io/` (L1, then optional remote
     // bucket L2).
-    if let Some(notifications) =
+    if let Some(output) =
         try_serve_local_crates_io(parsed, env, ctx, &request, invocation_env, tally).await
     {
-        return RemoteServe::Served(notifications);
+        return RemoteServe::Served(output);
     }
     remote_outcome
 }
@@ -2125,28 +2155,49 @@ async fn try_serve_local_crates_io(
     request: &FetchRequest<'_>,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
-) -> Option<daemon::wrapper::ArtifactNotifications> {
-    if let Some(notifications) = try_serve_tier_exact_or_semantic(
+) -> Option<ServedOutput> {
+    let local_fingerprint = env.local_fingerprint(parsed, invocation_env).await?;
+    let closure = ClosureMemo::session(env.env_cache, &ctx.serve_map_ready);
+    if let Some(output) = try_serve_fingerprinted_local_in_tiers(
+        &env.env_base.config,
         parsed,
-        env,
-        ctx,
+        &env.source,
         request,
+        local_fingerprint,
         invocation_env,
-        state_db::CacheTier::LocalCratesIo,
+        &[state_db::CacheTier::LocalCratesIo],
+        closure,
         tally,
     )
     .await
     {
-        return Some(notifications);
+        return Some(output);
+    }
+    if let Some(semantic_request) = env.semantic_request(parsed, ctx).await
+        && let Some(output) = try_serve_local_semantic_cached_bundle_in_tiers(
+            &env.env_base.config,
+            parsed,
+            &env.source,
+            semantic_request,
+            Some(local_fingerprint),
+            invocation_env,
+            &[state_db::CacheTier::LocalCratesIo],
+            closure,
+            tally,
+        )
+        .await
+    {
+        return Some(output);
     }
     try_serve_bucket_rust_artifact(
         &env.env_base.config,
         parsed,
         &env.source,
         request,
+        local_fingerprint,
         invocation_env,
         state_db::CacheTier::LocalCratesIo,
-        ClosureMemo::session(env.env_cache, &ctx.serve_map_ready),
+        closure,
         tally,
     )
     .await
@@ -2183,6 +2234,10 @@ struct WrapperEnvironment<'a> {
     /// lookup so exact local/prefetched cache hits avoid hashing `OUT_DIR`
     /// and scanning package sources for non-additive features.
     semantic_request: tokio::sync::OnceCell<Option<Box<fetch::SemanticFetchRequest>>>,
+    /// Decoupled local/bucket fingerprint, initialized lazily only when a
+    /// `local-crates-io/` or remote-bucket lookup is reached so warm public
+    /// GHCR (`crates-io/`) hits pay zero sysroot hashing overhead (`stow#1879`).
+    local_fingerprint: tokio::sync::OnceCell<Option<String>>,
     /// The host's glibc release, read once and passed to every lookup —
     /// no global. `None` on musl and non-Linux hosts, where the index
     /// row's `min_glibc` is not applicable.
@@ -2190,6 +2245,37 @@ struct WrapperEnvironment<'a> {
 }
 
 impl WrapperEnvironment<'_> {
+    async fn local_fingerprint(
+        &self,
+        parsed: &rustc_args::ParsedRustcArgs,
+        invocation_env: &daemon::wrapper::InvocationEnv,
+    ) -> Option<&str> {
+        self.local_fingerprint
+            .get_or_init(|| async {
+                match compute_local_fingerprint(
+                    &toolchain::InvocationDriver::Rustc,
+                    &self.env_base.toolchain,
+                    self.env_cache.toolchain_file_hashes(),
+                    parsed,
+                    invocation_env,
+                )
+                .await
+                {
+                    Ok(fp) => Some(fp),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            crate_name = %parsed.crate_name,
+                            "failed to compute local rustc fingerprint; skipping local-crates-io lookup"
+                        );
+                        None
+                    }
+                }
+            })
+            .await
+            .as_deref()
+    }
+
     async fn semantic_request(
         &self,
         parsed: &rustc_args::ParsedRustcArgs,
@@ -2323,6 +2409,9 @@ pub(crate) struct WrapperEnvCache {
     /// The host's glibc release, probed once per session (on static musl
     /// Linux this avoids spawning `getconf` on every rustc invocation).
     host_glibc: tokio::sync::OnceCell<Option<stow_types::glibc::GlibcVersion>>,
+    /// Daemon-shared `StatKey`-memoized BLAKE3 file hash cache for `rustc`,
+    /// sysroot shared libraries, and `clippy-driver` (`stow#1879`).
+    toolchain_file_hashes: toolchain::ToolchainFileHashCache,
 }
 
 /// The slice memoization key and cell shape: `(target, rustc)` to a
@@ -2442,6 +2531,7 @@ impl WrapperEnvCache {
         config: Option<StowConfig>,
         toolchain: std::sync::Arc<toolchain::BuildToolchain>,
         held_slices: index::HeldSlices,
+        toolchain_file_hashes: toolchain::ToolchainFileHashCache,
     ) -> Self {
         Self {
             toolchain,
@@ -2453,7 +2543,14 @@ impl WrapperEnvCache {
             git_commits: std::sync::Mutex::new(std::collections::HashMap::new()),
             parsed_dep_compile_keys: std::sync::Mutex::new(std::collections::HashMap::new()),
             host_glibc: tokio::sync::OnceCell::new(),
+            toolchain_file_hashes,
         }
+    }
+
+    /// Daemon-shared memoized file hash cache for toolchain binaries and
+    /// sysroot shared libraries (`stow#1879`).
+    pub(crate) const fn toolchain_file_hashes(&self) -> &toolchain::ToolchainFileHashCache {
+        &self.toolchain_file_hashes
     }
 
     async fn host_glibc(&self) -> Option<stow_types::glibc::GlibcVersion> {
@@ -2704,9 +2801,9 @@ pub(crate) async fn load_wrapper_env_base(
 #[derive(Debug)]
 enum RemoteServe {
     /// An artifact was written into the target dir; the wrapper exits 0
-    /// after writing the artifact notifications the serve computed
-    /// (stow#633).
-    Served(daemon::wrapper::ArtifactNotifications),
+    /// after writing the served output the serve computed (stow#633,
+    /// stow#1879).
+    Served(ServedOutput),
     /// No remote artifact applies; fall through to the miss path.
     Miss,
     /// The cache path failed or the artifact could not be used; run the
@@ -2739,12 +2836,282 @@ enum UnitPreparation<'a> {
 }
 
 /// The local path's resolved inputs: the local base, the unit's target,
-/// and the stable identity (and reach) `build_stable_exact_identity`
-/// already computed once.
+/// the decoupled local/bucket fingerprint, and the stable identity (and reach)
+/// `build_stable_exact_identity` already computed once.
 struct LocalOnlyPreparation {
     env_base: std::sync::Arc<WrapperEnvBase>,
     target: String,
     identity: Option<(stow_types::public_cache::StableUnitIdentity, Reach)>,
+    local_fingerprint: String,
+}
+
+fn hash_len_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).expect("slice length fits in u64");
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_len_str(hasher: &mut blake3::Hasher, value: &str) {
+    hash_len_bytes(hasher, value.as_bytes());
+}
+
+fn hash_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            hasher.update(&[1]);
+            hash_len_str(hasher, value);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
+fn hash_opt_bool(hasher: &mut blake3::Hasher, value: Option<bool>) {
+    match value {
+        None => {
+            hasher.update(&[0]);
+        }
+        Some(false) => {
+            hasher.update(&[1]);
+        }
+        Some(true) => {
+            hasher.update(&[2]);
+        }
+    }
+}
+
+fn hash_str_iter<'a>(hasher: &mut blake3::Hasher, items: impl ExactSizeIterator<Item = &'a str>) {
+    let count = u64::try_from(items.len()).expect("item count fits in u64");
+    hasher.update(&count.to_le_bytes());
+    for item in items {
+        hash_len_str(hasher, item);
+    }
+}
+
+/// Discover Clippy configuration files following Clippy's exact resolution:
+/// 1. When `CLIPPY_CONF_DIR` is set and non-empty (UTF-8), inspect only
+///    `clippy.toml` and `.clippy.toml` in that directory (relative paths
+///    resolved against `cwd`).
+/// 2. Otherwise walk ancestors starting from `CARGO_MANIFEST_DIR` (resolved
+///    against `cwd`, falling back to `cwd`), stopping at the first directory
+///    containing `clippy.toml` or `.clippy.toml`.
+///
+/// Fails closed (returns `Err`) if `CLIPPY_CONF_DIR` is non-UTF-8, a relative
+/// path has no `cwd`, or any candidate file is unreadable. Never hashes
+/// absolute directory paths so identical repositories in separate worktrees
+/// share the same fingerprint.
+fn discover_clippy_config_blocking(
+    invocation_env: &daemon::wrapper::InvocationEnv,
+) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    let cwd = invocation_env.cwd()?;
+    let read_dir_configs = |dir: &Path| -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+        let mut found = Vec::new();
+        for name in ["clippy.toml", ".clippy.toml"] {
+            let path = dir.join(name);
+            match std::fs::read(&path) {
+                Ok(bytes) => found.push((name, bytes)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    return Err(format!("read clippy config {}: {error}", path.display()));
+                }
+            }
+        }
+        Ok(found)
+    };
+
+    match invocation_env.lookup_var("CLIPPY_CONF_DIR") {
+        Some(None) => return Err("CLIPPY_CONF_DIR is not valid UTF-8".to_owned()),
+        Some(Some(conf_dir)) if !conf_dir.is_empty() => {
+            let raw = PathBuf::from(conf_dir);
+            let dir = if raw.is_relative() {
+                let cwd = cwd
+                    .as_deref()
+                    .ok_or_else(|| "relative CLIPPY_CONF_DIR requires invocation cwd".to_owned())?;
+                cwd.join(raw)
+            } else {
+                raw
+            };
+            return read_dir_configs(&dir);
+        }
+        _ => {}
+    }
+
+    let start_dir = match invocation_env.manifest_dir()? {
+        Some(manifest_dir) if manifest_dir.is_relative() => {
+            let cwd = cwd
+                .as_deref()
+                .ok_or_else(|| "relative CARGO_MANIFEST_DIR requires invocation cwd".to_owned())?;
+            cwd.join(manifest_dir)
+        }
+        Some(manifest_dir) => manifest_dir,
+        None => cwd.ok_or_else(|| {
+            "clippy config discovery requires CARGO_MANIFEST_DIR or cwd".to_owned()
+        })?,
+    };
+    for ancestor in start_dir.ancestors() {
+        let found = read_dir_configs(ancestor)?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    Ok(Vec::new())
+}
+
+async fn hash_clippy_inputs(
+    hasher: &mut blake3::Hasher,
+    clippy_path: &Path,
+    file_hashes: &toolchain::ToolchainFileHashCache,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+) -> Result<(), String> {
+    let clippy_path = clippy_path.to_path_buf();
+    let file_hashes = file_hashes.clone();
+    let env_for_blocking = invocation_env.clone();
+    let (driver_digest, clippy_configs) = tokio::task::spawn_blocking(move || {
+        let driver_digest = file_hashes
+            .hash_file(&clippy_path)
+            .map_err(|error| format!("hash clippy-driver {}: {error}", clippy_path.display()))?;
+        let clippy_configs = discover_clippy_config_blocking(&env_for_blocking)?;
+        Ok::<_, String>((driver_digest, clippy_configs))
+    })
+    .await
+    .map_err(|error| format!("clippy fingerprint task failed: {error}"))??;
+    hash_len_bytes(hasher, &driver_digest);
+    if clippy_configs.is_empty() {
+        hasher.update(b"no-clippy-config\0");
+    } else {
+        hasher.update(b"clippy-config\0");
+        let count = u64::try_from(clippy_configs.len()).expect("config count fits in u64");
+        hasher.update(&count.to_le_bytes());
+        for (name, bytes) in &clippy_configs {
+            hash_len_str(hasher, name);
+            hash_len_bytes(hasher, bytes);
+        }
+    }
+    let mut clippy_vars: Vec<(String, Option<&str>)> = invocation_env
+        .vars
+        .iter()
+        .filter(|(name, _)| stow_types::env_name::starts_with(name, "CLIPPY_"))
+        .map(|(name, value)| (stow_types::env_name::canonical(name), value.as_deref()))
+        .collect();
+    clippy_vars.sort();
+    let var_count = u64::try_from(clippy_vars.len()).expect("clippy var count fits in u64");
+    hasher.update(&var_count.to_le_bytes());
+    for (name, value) in clippy_vars {
+        hash_len_str(hasher, &name);
+        match value {
+            Some(value) => {
+                hasher.update(&[1]);
+                hash_len_str(hasher, value);
+            }
+            None => {
+                hasher.update(&[2]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hash_normalized_rustc_argv(hasher: &mut blake3::Hasher, parsed: &rustc_args::ParsedRustcArgs) {
+    hash_opt_str(hasher, parsed.edition.as_deref());
+    hash_str_iter(hasher, parsed.check_cfgs.iter().map(String::as_str));
+    hash_str_iter(hasher, parsed.cap_lints.iter().map(String::as_str));
+    let lint_count = u64::try_from(parsed.lint_flags.len()).expect("lint count fits in u64");
+    hasher.update(&lint_count.to_le_bytes());
+    for (flag, lint) in &parsed.lint_flags {
+        hash_len_str(hasher, flag);
+        hash_len_str(hasher, lint);
+    }
+    hash_str_iter(hasher, parsed.json.iter().map(String::as_str));
+    hash_opt_str(hasher, parsed.error_format.as_deref());
+    hash_opt_str(hasher, parsed.color.as_deref());
+    hash_opt_str(hasher, parsed.diagnostic_width.as_deref());
+    hasher.update(&[u8::from(parsed.verbose)]);
+    hash_opt_str(hasher, parsed.debuginfo.as_deref());
+    hash_opt_str(hasher, parsed.strip.as_deref());
+    hash_opt_str(hasher, parsed.opt_level.as_deref());
+    hash_opt_str(hasher, parsed.panic_strategy.as_deref());
+    hash_opt_bool(hasher, parsed.debug_assertions);
+    hash_opt_bool(hasher, parsed.overflow_checks);
+    let extra_metadata = parsed.c_metadata_values.get(1..).unwrap_or(&[]);
+    hash_str_iter(hasher, extra_metadata.iter().map(String::as_str));
+    hash_str_iter(hasher, parsed.link_libs.iter().map(String::as_str));
+    hash_str_iter(
+        hasher,
+        parsed.bundled_static_libs.iter().map(String::as_str),
+    );
+    hash_str_iter(hasher, parsed.extra_codegen.iter().map(String::as_str));
+    hash_str_iter(hasher, parsed.link_options.iter().map(String::as_str));
+    hash_str_iter(hasher, parsed.cfgs.iter().map(String::as_str));
+    hash_str_iter(hasher, parsed.cfg_args.iter().map(String::as_str));
+    hash_str_iter(hasher, parsed.features.iter().map(String::as_str));
+    hash_str_iter(hasher, parsed.crate_types.iter().map(String::as_str));
+    hash_str_iter(hasher, parsed.emit.iter().map(String::as_str));
+    hash_opt_bool(hasher, parsed.embed_metadata);
+    hasher.update(&[u8::from(parsed.embed_bitcode)]);
+}
+
+/// Compute the decoupled BLAKE3 `local_fingerprint` used to key and verify
+/// local (`local/`, `local-crates-io/`) and remote-bucket Rust/Clippy entries
+/// without altering public GHCR `compile_key` (`stow#1879`).
+pub(crate) async fn compute_local_fingerprint(
+    driver: &toolchain::InvocationDriver,
+    toolchain: &toolchain::BuildToolchain,
+    file_hashes: &toolchain::ToolchainFileHashCache,
+    parsed: &rustc_args::ParsedRustcArgs,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+) -> Result<String, String> {
+    let mut hasher = blake3::Hasher::new();
+    match driver {
+        toolchain::InvocationDriver::Rustc => {
+            hasher.update(b"stow-local-rustc-v1\0");
+        }
+        toolchain::InvocationDriver::ClippyDriver(_) => {
+            hasher.update(b"stow-local-clippy-v1\0");
+        }
+        toolchain::InvocationDriver::CustomWorkspaceWrapper(_) => {
+            return Err("custom workspace wrapper is never cached".to_owned());
+        }
+    }
+
+    // 1. Full toolchain identity: verbatim `rustc -vV` + portable sysroot digest.
+    hash_len_str(&mut hasher, toolchain.vv());
+    let sysroot_digest = toolchain.sysroot_digest(file_hashes).await?;
+    hash_len_str(&mut hasher, sysroot_digest);
+
+    // 2. Clippy-specific inputs: `clippy-driver` binary digest, discovered
+    // `clippy.toml` / `.clippy.toml`, and all `CLIPPY_*` env vars.
+    if let toolchain::InvocationDriver::ClippyDriver(clippy_path) = driver {
+        hash_clippy_inputs(&mut hasher, clippy_path, file_hashes, invocation_env).await?;
+    }
+
+    // 3. Full normalized non-path argv (excluding ephemeral target/workspace
+    // path flags and Cargo's primary `-C metadata=` hash).
+    hash_normalized_rustc_argv(&mut hasher, parsed);
+
+    // 4. Rustc-consumed platform env vars (distinguishing unset vs empty vs
+    // UTF-8 value vs non-UTF-8).
+    for name in daemon::wrapper::RUSTC_PLATFORM_ENV_VARS {
+        hash_len_str(&mut hasher, name);
+        match invocation_env.lookup_var(name) {
+            None => {
+                hasher.update(&[0]);
+            }
+            Some(Some(value)) => {
+                hasher.update(&[1]);
+                hash_len_str(&mut hasher, &value);
+            }
+            Some(None) => {
+                hasher.update(&[2]);
+            }
+        }
+    }
+
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn is_unnamed_profile_local_only(
@@ -2762,26 +3129,59 @@ fn is_unnamed_profile_local_only(
         .is_some_and(|resolved| matches!(resolved, unit_node::ResolvedUnitNode::LocalOnly(_)))
 }
 
+async fn compute_local_fingerprint_or_warn(
+    driver: &toolchain::InvocationDriver,
+    toolchain: &toolchain::BuildToolchain,
+    file_hashes: &toolchain::ToolchainFileHashCache,
+    parsed: &rustc_args::ParsedRustcArgs,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+    bypass_msg: &str,
+) -> Option<String> {
+    match compute_local_fingerprint(driver, toolchain, file_hashes, parsed, invocation_env).await {
+        Ok(fp) => Some(fp),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                crate_name = %parsed.crate_name,
+                "{bypass_msg}"
+            );
+            None
+        }
+    }
+}
+
 /// The preparation half of the decision: which cache shape the unit's
 /// identity takes, with the identity resolved exactly once whichever
 /// branch it lands on. `None` bypasses the cache entirely.
 async fn prepare_unit_environment<'a>(
     parsed: &rustc_args::ParsedRustcArgs,
+    driver: &toolchain::InvocationDriver,
     class: &UnitClass,
     env_cache: &'a WrapperEnvCache,
     ctx: &'a BuildContext,
+    invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Option<UnitPreparation<'a>> {
     let UnitClass::Keyed { source, .. } = class else {
         unreachable!("prepare_unit_environment only runs for a keyed unit");
     };
-    if ctx.public_cache_disabled || class.source_local_only() {
+    if ctx.public_cache_disabled
+        || class.source_local_only()
+        || matches!(driver, toolchain::InvocationDriver::ClippyDriver(_))
+    {
         // An off public cache disables the *public* cache; a self-produced
-        // local entry is not public. A git source or extra codegen is
-        // local-only by construction — it can never be looked up
-        // remotely or reported (stow#1006).
-        return prepare_local_only(parsed, source, class.source_local_only(), env_cache)
-            .await
-            .map(UnitPreparation::LocalOnly);
+        // local entry is not public. A git source, extra codegen, or
+        // `clippy-driver` is local-only by construction — it can never be
+        // looked up remotely or reported (stow#1006, stow#1879).
+        return prepare_local_only(
+            parsed,
+            driver,
+            source,
+            class.source_local_only(),
+            env_cache,
+            invocation_env,
+        )
+        .await
+        .map(UnitPreparation::LocalOnly);
     }
     let env_base = env_cache.base().await?;
     let target = parsed
@@ -2814,10 +3214,20 @@ async fn prepare_unit_environment<'a>(
         // profile (such as `[profile.dev.package."*"] opt-level = 3`) is
         // served and stored locally only (`local-crates-io/` or `local/`):
         // no remote lookup and no public miss (stow#1006).
+        let local_fingerprint = compute_local_fingerprint_or_warn(
+            driver,
+            &env_base.toolchain,
+            env_cache.toolchain_file_hashes(),
+            parsed,
+            invocation_env,
+            "failed to compute local rustc fingerprint, bypassing local cache",
+        )
+        .await?;
         return Some(UnitPreparation::LocalOnly(LocalOnlyPreparation {
             env_base,
             target,
             identity: stable_exact_identity,
+            local_fingerprint,
         }));
     }
 
@@ -2851,23 +3261,35 @@ async fn prepare_unit_environment<'a>(
         cache_key,
         request_c_metadata,
         semantic_request: tokio::sync::OnceCell::new(),
+        local_fingerprint: tokio::sync::OnceCell::new(),
         host_glibc: env_cache.host_glibc().await,
     }))
 }
 
-/// The local-only preparation: the local base plus the stable identity
-/// — resolved against the same `materialized_outputs` table either
-/// config reads — for the local serve and store the decision runs.
+/// The local-only preparation: the local base, decoupled local fingerprint,
+/// plus the stable identity — resolved against the same `materialized_outputs`
+/// table either config reads — for the local serve and store the decision runs.
 /// `source_local_only` is the identity's own reach input — a public-cache-off
 /// detour passes `false`, since the recorded reach must reflect the
 /// identity, not this build's cache policy.
 async fn prepare_local_only(
     parsed: &rustc_args::ParsedRustcArgs,
+    driver: &toolchain::InvocationDriver,
     source: &UnitSource,
     source_local_only: bool,
     env_cache: &WrapperEnvCache,
+    invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Option<LocalOnlyPreparation> {
     let local_base = env_cache.base().await?;
+    let local_fingerprint = compute_local_fingerprint_or_warn(
+        driver,
+        &local_base.toolchain,
+        env_cache.toolchain_file_hashes(),
+        parsed,
+        invocation_env,
+        "failed to compute local rustc fingerprint, bypassing local artifact cache",
+    )
+    .await?;
     let target = parsed
         .target
         .clone()
@@ -2892,6 +3314,7 @@ async fn prepare_local_only(
         env_base: local_base,
         target,
         identity,
+        local_fingerprint,
     })
 }
 
@@ -3379,6 +3802,7 @@ async fn try_remote_exact_serve(
                 parsed,
                 &env.source,
                 request,
+                None,
                 invocation_env,
                 &[state_db::CacheTier::CratesIo],
                 ClosureMemo::with_slice(env.env_cache, slice),
@@ -3582,6 +4006,7 @@ async fn download_and_serve_semantic_row(
                 parsed,
                 &env.source,
                 semantic_request,
+                None,
                 invocation_env,
                 &[state_db::CacheTier::CratesIo],
                 ClosureMemo::with_slice(env.env_cache, slice),
@@ -3819,12 +4244,14 @@ async fn evict_cached_bundle(
 }
 
 /// Wrapper path for invocations the remote cache does not cover — chiefly
-/// release-profile crates, which `is_cacheable` restricts to the canonical
-/// dev profile. A self-produced local entry covers dev *and* release builds,
-/// so look the identity up locally before compiling; on a miss the
-/// passthrough stores this build's outputs for the next worktree.
+/// release-profile crates, local workspace/path/git crates, lint overrides,
+/// platform env overrides, and `clippy-driver` invocations. A self-produced
+/// local entry covers all of these in the decoupled fingerprinted namespace;
+/// on a miss the compile stores this build's outputs and diagnostics for the
+/// next worktree (`stow#1879`).
 async fn decide_local_only(
     parsed: &rustc_args::ParsedRustcArgs,
+    driver: toolchain::InvocationDriver,
     class: &UnitClass,
     prep: LocalOnlyPreparation,
     env_cache: &WrapperEnvCache,
@@ -3834,6 +4261,7 @@ async fn decide_local_only(
     let UnitClass::Keyed { source, .. } = class else {
         unreachable!("decide_local_only only runs for a keyed unit");
     };
+    let is_clippy = matches!(driver, toolchain::InvocationDriver::ClippyDriver(_));
     let target = prep.target;
     if must_build_locally(parsed, &target, ctx.local_marks.as_deref()) {
         // A remote-missable unit records the build against stats; a
@@ -3849,6 +4277,8 @@ async fn decide_local_only(
         .await;
         return compile(
             parsed,
+            driver,
+            parsed.is_restorable_artifact(),
             Some(target.as_str()),
             ctx.local_marks.as_deref(),
             invocation_env,
@@ -3862,23 +4292,42 @@ async fn decide_local_only(
             c_metadata: identity.c_metadata.as_str(),
         };
         let mut tally = LookupTally::default();
-        let mut served = try_serve_local_invocation(
-            &prep.env_base.config,
-            parsed,
-            source,
-            &request,
-            invocation_env,
-            closure,
-            &mut tally,
-        )
-        .await;
-        if served.is_none() {
+        let tiers: Vec<state_db::CacheTier> = if is_clippy {
+            if prep.env_base.config.cache.local(source) {
+                vec![state_db::CacheTier::Local]
+            } else {
+                Vec::new()
+            }
+        } else {
+            artifact_cache::enabled_lookup_tiers(&prep.env_base.config)
+                .into_iter()
+                .filter(|&tier| tier != state_db::CacheTier::CratesIo)
+                .collect()
+        };
+        let mut served = if tiers.is_empty() {
+            None
+        } else {
+            try_serve_fingerprinted_local_in_tiers(
+                &prep.env_base.config,
+                parsed,
+                source,
+                &request,
+                &prep.local_fingerprint,
+                invocation_env,
+                &tiers,
+                closure,
+                &mut tally,
+            )
+            .await
+        };
+        if served.is_none() && !is_clippy {
             let tier = state_db::CacheTier::for_local_reach(reach);
             served = try_serve_bucket_rust_artifact(
                 &prep.env_base.config,
                 parsed,
                 source,
                 &request,
+                &prep.local_fingerprint,
                 invocation_env,
                 tier,
                 closure,
@@ -3901,12 +4350,14 @@ async fn decide_local_only(
             )
             .await;
         }
-        if let Some(notifications) = served {
-            return Outcome::Served(notifications);
+        if let Some(output) = served {
+            return Outcome::Served(output);
         }
     }
     compile(
         parsed,
+        driver,
+        parsed.is_restorable_artifact(),
         Some(target.as_str()),
         ctx.local_marks.as_deref(),
         invocation_env,
@@ -4357,47 +4808,35 @@ fn run_cc_session(
     Ok(status)
 }
 
-/// Both public and local-only builds query the same manifest-scoped
-/// program entries before proceeding to their other lookup stages.
-async fn try_serve_local_invocation(
-    config: &StowConfig,
-    parsed: &rustc_args::ParsedRustcArgs,
-    source: &UnitSource,
-    request: &FetchRequest<'_>,
-    invocation_env: &daemon::wrapper::InvocationEnv,
-    closure: ClosureMemo<'_>,
-    tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
-    let tiers = artifact_cache::enabled_lookup_tiers(config);
-    try_serve_local_invocation_in_tiers(
-        config,
-        parsed,
-        source,
-        request,
-        invocation_env,
-        &tiers,
-        closure,
-        tally,
-    )
-    .await
-}
-
+/// Look up a local-tier (`local-crates-io/` or `local/`) entry keyed by
+/// `{c_metadata}-f{fp16}` first, then any env-scoped sibling
+/// `{c_metadata}-f{fp16}-e{env16}` whose recorded `local_fingerprint` and
+/// `# env-dep:` set match this invocation (`stow#1879`).
 #[allow(clippy::too_many_arguments)]
-async fn try_serve_local_invocation_in_tiers(
+async fn try_serve_fingerprinted_local_in_tiers(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     request: &FetchRequest<'_>,
+    local_fingerprint: &str,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tiers: &[state_db::CacheTier],
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
-    if let Some(notifications) = try_serve_local_cached_bundle_in_tiers(
+) -> Option<ServedOutput> {
+    let base_entry_key =
+        artifact_cache::LocalEntryKey::fingerprinted(request.c_metadata, local_fingerprint);
+    let fingerprinted_request = FetchRequest {
+        target: request.target,
+        rustc_version: request.rustc_version,
+        c_metadata: base_entry_key.as_str(),
+    };
+    if let Some(output) = try_serve_local_cached_bundle_in_tiers(
         config,
         parsed,
         source,
-        request,
+        &fingerprinted_request,
+        Some(local_fingerprint),
         invocation_env,
         tiers,
         closure,
@@ -4405,7 +4844,7 @@ async fn try_serve_local_invocation_in_tiers(
     )
     .await
     {
-        return Some(notifications);
+        return Some(output);
     }
     for &tier in tiers {
         if tier == state_db::CacheTier::CratesIo {
@@ -4417,6 +4856,7 @@ async fn try_serve_local_invocation_in_tiers(
             request.rustc_version,
             request.target,
             request.c_metadata,
+            local_fingerprint,
         )
         .await
         {
@@ -4443,11 +4883,12 @@ async fn try_serve_local_invocation_in_tiers(
                 rustc_version: request.rustc_version,
                 c_metadata: entry_key.as_str(),
             };
-            if let Some(notifications) = try_serve_local_cached_bundle_in_tiers(
+            if let Some(output) = try_serve_local_cached_bundle_in_tiers(
                 config,
                 parsed,
                 source,
                 &scoped_request,
+                Some(local_fingerprint),
                 invocation_env,
                 &[tier],
                 closure,
@@ -4455,7 +4896,7 @@ async fn try_serve_local_invocation_in_tiers(
             )
             .await
             {
-                return Some(notifications);
+                return Some(output);
             }
         }
     }
@@ -4468,11 +4909,12 @@ async fn try_serve_local_cached_bundle_in_tiers(
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     request: &FetchRequest<'_>,
+    expected_local_fingerprint: Option<&str>,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tiers: &[state_db::CacheTier],
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     let cached_bundle =
         match artifact_cache::load_cached_bundle_in_tiers(config, request, tiers).await {
             Ok(bundle) => bundle,
@@ -4494,6 +4936,7 @@ async fn try_serve_local_cached_bundle_in_tiers(
         parsed,
         source,
         request,
+        expected_local_fingerprint,
         invocation_env,
         EntryOrigin::ExactKey,
         cached_bundle,
@@ -4504,25 +4947,28 @@ async fn try_serve_local_cached_bundle_in_tiers(
 }
 
 /// Read-through a local-tier Rust artifact from the optional remote bucket
-/// into L1, then serve it through [`try_serve_loaded_local_cached_bundle`] so
-/// semantic, closure, env-dep, and `dependency_instances` SVH checks apply
-/// identically to any locally stored entry.
+/// into L1, then serve it through [`try_serve_loaded_local_cached_bundle_with_memo`]
+/// so `local_fingerprint`, semantic, closure, env-dep, and
+/// `dependency_instances` SVH checks apply identically to any locally stored
+/// entry (`stow#1879`).
 #[allow(clippy::too_many_arguments)]
 async fn try_serve_bucket_rust_artifact(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     request: &FetchRequest<'_>,
+    local_fingerprint: &str,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tier: state_db::CacheTier,
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     let cached_bundle = match Box::pin(bucket_cache::pull_rust_artifact(
         config,
         tier,
         source,
         request,
+        local_fingerprint,
         invocation_env,
     ))
     .await
@@ -4541,11 +4987,19 @@ async fn try_serve_bucket_rust_artifact(
             return None;
         }
     };
+    let fingerprinted_key =
+        artifact_cache::LocalEntryKey::fingerprinted(request.c_metadata, local_fingerprint);
+    let entry_request = FetchRequest {
+        target: request.target,
+        rustc_version: request.rustc_version,
+        c_metadata: fingerprinted_key.as_str(),
+    };
     try_serve_loaded_local_cached_bundle_with_memo(
         config,
         parsed,
         source,
-        request,
+        &entry_request,
+        Some(local_fingerprint),
         invocation_env,
         EntryOrigin::ExactKey,
         cached_bundle,
@@ -4621,7 +5075,7 @@ async fn try_serve_local_prefetched_graph_bundle(
     ctx: &BuildContext,
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     // A build script is an output of its crate's node: the prefetched
     // graph holds nodes, never a node's build script.
     if parsed.is_build_script() {
@@ -4702,11 +5156,12 @@ async fn try_serve_local_prefetched_graph_bundle(
             );
             continue;
         }
-        if let Some(notifications) = try_serve_loaded_local_cached_bundle_with_memo(
+        if let Some(output) = try_serve_loaded_local_cached_bundle_with_memo(
             config,
             parsed,
             source,
             &request,
+            None,
             invocation_env,
             EntryOrigin::GraphCandidate,
             cached_bundle,
@@ -4715,7 +5170,7 @@ async fn try_serve_local_prefetched_graph_bundle(
         )
         .await
         {
-            return Some(notifications);
+            return Some(output);
         }
     }
     None
@@ -4738,21 +5193,24 @@ enum EntryOrigin {
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn try_serve_loaded_local_cached_bundle(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     request: &FetchRequest<'_>,
+    expected_local_fingerprint: Option<&str>,
     origin: EntryOrigin,
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     let invocation_env = daemon::wrapper::InvocationEnv::default();
     try_serve_loaded_local_cached_bundle_with_memo(
         config,
         parsed,
         source,
         request,
+        expected_local_fingerprint,
         &invocation_env,
         origin,
         cached_bundle,
@@ -4762,25 +5220,34 @@ async fn try_serve_loaded_local_cached_bundle(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_serve_loaded_local_cached_bundle_with_memo(
+async fn local_cached_bundle_eligible(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
-    request: &FetchRequest<'_>,
+    expected_local_fingerprint: Option<&str>,
     invocation_env: &daemon::wrapper::InvocationEnv,
-    origin: EntryOrigin,
-    cached_bundle: artifact_cache::CachedArtifactBundle,
-    closure: ClosureMemo<'_>,
-    tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+    cached_bundle: &artifact_cache::CachedArtifactBundle,
+) -> bool {
     if !config.cache.serves(cached_bundle.provenance, source) {
         tracing::debug!(
             crate_name = %parsed.crate_name,
             provenance = cached_bundle.provenance.as_column(),
             "cache layer off for this entry, compiling the unit locally"
         );
-        return None;
+        return false;
+    }
+    if cached_bundle.provenance == artifact_cache::ArtifactProvenance::Local {
+        let Some(expected) = expected_local_fingerprint.filter(|value| !value.is_empty()) else {
+            return false;
+        };
+        if cached_bundle.local_fingerprint != expected {
+            tracing::debug!(
+                crate_name = %parsed.crate_name,
+                cache_key = %cached_bundle.cache_key,
+                "skipping local cache entry whose local_fingerprint does not match this invocation"
+            );
+            return false;
+        }
     }
     if !invocation_env.matches_env_deps(&cached_bundle.env_deps) {
         tracing::debug!(
@@ -4788,20 +5255,43 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
             cache_key = %cached_bundle.cache_key,
             "skipping local cache entry whose recorded env-deps do not match this invocation"
         );
-        return None;
+        return false;
     }
-    if cached_bundle.provenance == artifact_cache::ArtifactProvenance::Remote
-        && !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_ref()).await
-    {
-        return None;
+    if cached_bundle.provenance == artifact_cache::ArtifactProvenance::Remote {
+        if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_ref()).await
+        {
+            return false;
+        }
+        if !remote_bundle_diagnostics_compatible(parsed, source, &cached_bundle.cache_key) {
+            return false;
+        }
     }
-    if !unused_externs_satisfies_serve(
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_serve_loaded_local_cached_bundle_with_memo(
+    config: &StowConfig,
+    parsed: &rustc_args::ParsedRustcArgs,
+    source: &UnitSource,
+    request: &FetchRequest<'_>,
+    expected_local_fingerprint: Option<&str>,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+    origin: EntryOrigin,
+    cached_bundle: artifact_cache::CachedArtifactBundle,
+    closure: ClosureMemo<'_>,
+    tally: &mut LookupTally,
+) -> Option<ServedOutput> {
+    if !local_cached_bundle_eligible(
+        config,
         parsed,
-        cached_bundle.provenance,
-        cached_bundle.unused_externs.as_ref(),
         source,
-        &cached_bundle.cache_key,
-    ) {
+        expected_local_fingerprint,
+        invocation_env,
+        &cached_bundle,
+    )
+    .await
+    {
         return None;
     }
     if let Some(mismatch) = bundle_mismatch(
@@ -4924,7 +5414,7 @@ async fn materialize_local_cached_bundle(
     request: &FetchRequest<'_>,
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     match inject::write_artifacts(
         parsed,
         &cached_bundle,
@@ -4983,7 +5473,7 @@ async fn finish_local_serve(
     request: &FetchRequest<'_>,
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     if let Err(error) =
         record_materialized_bundle_outputs(config, parsed, &cached_bundle, request.target).await
     {
@@ -4997,14 +5487,12 @@ async fn finish_local_serve(
         tally.fail(ServeSource::LocalEntry, ServeStage::RecordOutputs, &error);
         return None;
     }
-    let unused_extern_lines =
-        served_unused_extern_lines(parsed, cached_bundle.unused_externs.as_ref());
-    let notifications = match cached_rustc_artifact_notifications(
+    let served_output = match build_served_output(
         parsed,
         request.target,
-        unused_extern_lines,
+        &cached_bundle.diagnostics,
     ) {
-        Ok(notifications) => notifications,
+        Ok(output) => output,
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -5041,7 +5529,7 @@ async fn finish_local_serve(
         rustc_version = %request.rustc_version,
         "served rustc invocation from local stow artifact cache"
     );
-    Some(notifications)
+    Some(served_output)
 }
 
 /// Session-scoped caches threaded into closure dependency resolution so
@@ -5882,7 +6370,7 @@ async fn try_serve_downloaded_bundle(
     slice: &SliceIndex,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     let config = &env.env_base.config;
     // The bundle's `crate_name` is the package name — compare against the
     // registry path's name, not `parsed.crate_name`, which `[lib] name`
@@ -5955,28 +6443,27 @@ async fn try_serve_local_semantic_cached_bundle_in_tiers(
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     semantic_request: &fetch::SemanticFetchRequest,
+    expected_local_fingerprint: Option<&str>,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tiers: &[state_db::CacheTier],
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     let cached_bundle = load_semantic_bundle_with_tally(
         config,
         parsed,
         semantic_request,
+        expected_local_fingerprint,
         invocation_env,
         tiers,
         tally,
     )
     .await?;
-    if !config.cache.serves(cached_bundle.provenance, source)
-        || !unused_externs_satisfies_serve(
-            parsed,
-            cached_bundle.provenance,
-            cached_bundle.unused_externs.as_ref(),
-            source,
-            &cached_bundle.cache_key,
-        )
+    if !config.cache.serves(cached_bundle.provenance, source) {
+        return None;
+    }
+    if cached_bundle.provenance == artifact_cache::ArtifactProvenance::Remote
+        && !remote_bundle_diagnostics_compatible(parsed, source, &cached_bundle.cache_key)
     {
         return None;
     }
@@ -6060,6 +6547,7 @@ async fn load_semantic_bundle_with_tally(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
     semantic_request: &fetch::SemanticFetchRequest,
+    expected_local_fingerprint: Option<&str>,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tiers: &[state_db::CacheTier],
     tally: &mut LookupTally,
@@ -6069,6 +6557,7 @@ async fn load_semantic_bundle_with_tally(
         semantic_request,
         tiers,
         Some(invocation_env),
+        expected_local_fingerprint,
     )
     .await
     {
@@ -6099,7 +6588,7 @@ async fn materialize_semantic_cached_bundle(
     semantic_request: &fetch::SemanticFetchRequest,
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     if let Err(error) = inject::write_artifacts(
         parsed,
         &cached_bundle,
@@ -6146,14 +6635,12 @@ async fn materialize_semantic_cached_bundle(
         );
         return None;
     }
-    let unused_extern_lines =
-        served_unused_extern_lines(parsed, cached_bundle.unused_externs.as_ref());
-    let notifications = match cached_rustc_artifact_notifications(
+    let served_output = match build_served_output(
         parsed,
         &semantic_request.target,
-        unused_extern_lines,
+        &cached_bundle.diagnostics,
     ) {
-        Ok(notifications) => notifications,
+        Ok(output) => output,
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -6192,7 +6679,7 @@ async fn materialize_semantic_cached_bundle(
         cached_c_metadata = %cached_bundle.c_metadata,
         "served rustc invocation from local semantic stow artifact cache"
     );
-    Some(notifications)
+    Some(served_output)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6205,7 +6692,7 @@ async fn try_serve_semantic_downloaded_bundle(
     slice: &SliceIndex,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     if let Err(error) =
         fetch::validate_semantic_bundle_identity(bundle, semantic_request, allow_superset)
     {
@@ -6253,7 +6740,7 @@ async fn try_serve_verified_downloaded_bundle(
     slice: &SliceIndex,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     let config = &env.env_base.config;
     let cached_bundle = match cache_verified_downloaded_bundle(config, request, bundle).await {
         Ok(cached_bundle) => cached_bundle,
@@ -6283,13 +6770,7 @@ async fn try_serve_verified_downloaded_bundle(
     if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_ref()).await {
         return None;
     }
-    if !unused_externs_satisfies_serve(
-        parsed,
-        cached_bundle.provenance,
-        cached_bundle.unused_externs.as_ref(),
-        &env.source,
-        &cached_bundle.cache_key,
-    ) {
+    if !remote_bundle_diagnostics_compatible(parsed, &env.source, &cached_bundle.cache_key) {
         return None;
     }
 
@@ -6345,7 +6826,7 @@ async fn materialize_downloaded_bundle(
     request: &FetchRequest<'_>,
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     let config = &env.env_base.config;
     match inject::write_artifacts(
         parsed,
@@ -6395,7 +6876,7 @@ async fn finish_downloaded_serve(
     request: &FetchRequest<'_>,
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
-) -> Option<ArtifactNotifications> {
+) -> Option<ServedOutput> {
     let config = &env.env_base.config;
     if let Err(error) =
         record_materialized_bundle_outputs(config, parsed, &cached_bundle, request.target).await
@@ -6424,11 +6905,9 @@ async fn finish_downloaded_serve(
         // circuit counts nothing for it (stow#1044).
         return None;
     }
-    let unused_extern_lines =
-        served_unused_extern_lines(parsed, cached_bundle.unused_externs.as_ref());
-    let notifications =
-        match cached_rustc_artifact_notifications(parsed, request.target, unused_extern_lines) {
-            Ok(notifications) => notifications,
+    let served_output =
+        match build_served_output(parsed, request.target, &cached_bundle.diagnostics) {
+            Ok(output) => output,
             Err(error) => {
                 tracing::warn!(
                     error = %error,
@@ -6472,7 +6951,7 @@ async fn finish_downloaded_serve(
         rustc_version = %request.rustc_version,
         "served rustc invocation from downloaded stow artifact cache"
     );
-    Some(notifications)
+    Some(served_output)
 }
 
 async fn build_semantic_fetch_request(
@@ -6743,12 +7222,54 @@ enum LocalBuildResolution {
     },
 }
 
+async fn detect_and_classify_local_build(
+    parsed: &rustc_args::ParsedRustcArgs,
+    driver: &toolchain::InvocationDriver,
+    env_cache: &WrapperEnvCache,
+    ctx: &BuildContext,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+    target: &str,
+) -> stow_types::error::Result<Option<(UnitSource, bool)>> {
+    let manifest_dir = invocation_env
+        .manifest_dir()
+        .map_err(stow_types::error::Error::msg)?;
+    let cwd = invocation_env
+        .cwd()
+        .map_err(stow_types::error::Error::msg)?;
+    let parsed_with_out_dir = parsed_with_invocation_out_dir(parsed, invocation_env)?;
+    let parsed_for_source = parsed_with_out_dir.as_ref().unwrap_or(parsed);
+    let source = detect_unit_source(
+        parsed_for_source,
+        manifest_dir.as_deref(),
+        cwd.as_deref(),
+        env_cache,
+        ctx,
+    )
+    .await?;
+    let is_clippy = matches!(driver, toolchain::InvocationDriver::ClippyDriver(_));
+    let class = classify_with_invocation_env(parsed, source, invocation_env, target);
+    let local_only = class.source_local_only() || is_clippy;
+    let UnitClass::Keyed { source, .. } = class else {
+        if let UnitClass::Uncached(reason) = &class {
+            tracing::debug!(
+                crate_name = %parsed.crate_name,
+                reason = ?reason,
+                "not storing locally built unit"
+            );
+        }
+        return Ok(None);
+    };
+    Ok(Some((source, local_only)))
+}
+
 /// Resolve the stable identity a finished local build would carry as a cache
 /// entry, plus the identity inputs `store_local_build_outputs` persists with
 /// it.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_local_build_artifact(
     base: &WrapperEnvBase,
     parsed: &rustc_args::ParsedRustcArgs,
+    driver: &toolchain::InvocationDriver,
     in_flight: &crate::daemon::session::handler::InFlightUnits,
     unit_nodes: Option<&unit_node::UnitNodeTable>,
     env_cache: &WrapperEnvCache,
@@ -6760,7 +7281,12 @@ async fn resolve_local_build_artifact(
     // project binaries are never cache units, while build-script binaries
     // are outputs of their owning crate. Excluded units never wait on
     // dependency bookkeeping or enter artifact identity resolution.
-    if !parsed.is_restorable_artifact() {
+    if !parsed.is_restorable_artifact()
+        || matches!(
+            driver,
+            toolchain::InvocationDriver::CustomWorkspaceWrapper(_)
+        )
+    {
         return Ok(LocalBuildResolution::NotAnArtifactUnit);
     }
     // The identity resolution reads each `--extern` dependency's
@@ -6789,34 +7315,25 @@ async fn resolve_local_build_artifact(
             return Ok(LocalBuildResolution::UnrecordedExtern { extern_path });
         }
     };
-    let manifest_dir = invocation_env
-        .manifest_dir()
-        .map_err(stow_types::error::Error::msg)?;
-    let cwd = invocation_env
-        .cwd()
-        .map_err(stow_types::error::Error::msg)?;
-    let parsed_with_out_dir = parsed_with_invocation_out_dir(parsed, invocation_env)?;
-    let parsed_for_source = parsed_with_out_dir.as_ref().unwrap_or(parsed);
-    let source = detect_unit_source(
-        parsed_for_source,
-        manifest_dir.as_deref(),
-        cwd.as_deref(),
-        env_cache,
-        ctx,
-    )
-    .await?;
-    let class = classify_with_invocation_env(parsed, source, invocation_env, &target);
-    let local_only = class.source_local_only();
-    let UnitClass::Keyed { ref source, .. } = class else {
-        if let UnitClass::Uncached(reason) = &class {
-            tracing::debug!(
-                crate_name = %parsed.crate_name,
-                reason = ?reason,
-                "not storing locally built unit"
-            );
-        }
+    let Some((source, local_only)) =
+        detect_and_classify_local_build(parsed, driver, env_cache, ctx, invocation_env, &target)
+            .await?
+    else {
         return Ok(LocalBuildResolution::NotAnArtifactUnit);
     };
+    let Some(local_fingerprint) = compute_local_fingerprint_or_warn(
+        driver,
+        &base.toolchain,
+        env_cache.toolchain_file_hashes(),
+        parsed,
+        invocation_env,
+        "failed to compute local rustc fingerprint after compile; not storing locally built unit",
+    )
+    .await
+    else {
+        return Ok(LocalBuildResolution::NotAnArtifactUnit);
+    };
+    let is_clippy = matches!(driver, toolchain::InvocationDriver::ClippyDriver(_));
     let reach = if local_only {
         Reach::LocalOnly
     } else {
@@ -6829,7 +7346,7 @@ async fn resolve_local_build_artifact(
     let scan_features_json = command_line_features_json(parsed)?;
     let identity = stable_unit_identity(
         parsed,
-        source,
+        &source,
         reach,
         &target,
         &rustc_version,
@@ -6885,7 +7402,9 @@ async fn resolve_local_build_artifact(
             dependencies,
             outputs,
             env_deps: Vec::new(),
-            unused_externs: None,
+            local_fingerprint,
+            diagnostics: RustcDiagnostics::default(),
+            bucket_eligible: !is_clippy,
         },
     )))
 }
@@ -7729,71 +8248,39 @@ struct RustcArtifactNotification {
     emit: &'static str,
 }
 
-fn unused_externs_satisfies_serve(
+/// Whether a public GHCR bundle (`provenance == Remote`, which carries no
+/// captured compiler `stdout`/`stderr`) may safely serve `parsed` (`stow#1871`,
+/// `stow#1878`, `stow#1879`).
+///
+/// Rejects `--json=timings`, consumer lint overrides, non-silent
+/// `--json=unused-externs`, non-crates.io units, and silent
+/// `--json=unused-externs-silent` paired with non-canonical lint flags.
+fn remote_bundle_diagnostics_compatible(
     parsed: &rustc_args::ParsedRustcArgs,
-    provenance: artifact_cache::ArtifactProvenance,
-    recorded: Option<&stow_types::rustc::UnusedExternsRecord>,
     source: &UnitSource,
     cache_key: &str,
 ) -> bool {
-    if resolve_served_unused_externs(parsed, provenance, recorded, source).is_some() {
-        return true;
+    if parsed.json.contains("timings") || parsed.has_consumer_lint_override() {
+        tracing::debug!(
+            crate_name = %parsed.crate_name,
+            cache_key,
+            "skipping remote cached entry whose diagnostics cannot satisfy this invocation"
+        );
+        return false;
     }
-    tracing::debug!(
-        crate_name = %parsed.crate_name,
-        cache_key,
-        "skipping cached entry whose recorded unused_externs does not satisfy this invocation"
-    );
-    false
-}
-
-/// The `unused_extern` JSON lines to replay for a bundle already validated by
-/// [`unused_externs_satisfies_serve`].
-fn served_unused_extern_lines<'a>(
-    parsed: &rustc_args::ParsedRustcArgs,
-    recorded: Option<&'a stow_types::rustc::UnusedExternsRecord>,
-) -> &'a [String] {
     if let Some(requested) = parsed.unused_externs_request()
-        && let Some(record) = recorded
-        && record.request == requested
+        && !(requested.silent
+            && matches!(source, UnitSource::CratesIo { .. })
+            && remote_silent_unused_externs_allowed(&requested))
     {
-        return record.lines.as_slice();
+        tracing::debug!(
+            crate_name = %parsed.crate_name,
+            cache_key,
+            "skipping remote cached entry whose unused_externs contract cannot satisfy this invocation"
+        );
+        return false;
     }
-    &[]
-}
-
-/// Decide whether a cached entry satisfies `parsed`'s
-/// `--json=…unused-externs…` contract, returning the exact `unused_extern`
-/// JSON lines to replay on stderr or `None` when the entry must be skipped so
-/// real `rustc` can run (stow#1871).
-fn resolve_served_unused_externs<'a>(
-    parsed: &rustc_args::ParsedRustcArgs,
-    provenance: artifact_cache::ArtifactProvenance,
-    recorded: Option<&'a stow_types::rustc::UnusedExternsRecord>,
-    source: &UnitSource,
-) -> Option<&'a [String]> {
-    let Some(requested) = parsed.unused_externs_request() else {
-        return Some(&[]);
-    };
-    if let Some(record) = recorded
-        && record.request == requested
-    {
-        return Some(record.lines.as_slice());
-    }
-    // Cargo 1.100 passes `--json=...,unused-externs-silent` to crates.io
-    // dependencies too, but only runs `lints.cargo.unused_dependencies`
-    // manifest finalization on local/workspace packages. Published GHCR
-    // bundles carry no `unused_extern` lines and still serve silent crates.io
-    // dependency requests; non-silent requests and all local/path/git entries
-    // require a matching captured record.
-    if requested.silent
-        && matches!(source, UnitSource::CratesIo { .. })
-        && provenance == artifact_cache::ArtifactProvenance::Remote
-        && remote_silent_unused_externs_allowed(&requested)
-    {
-        return Some(&[]);
-    }
-    None
+    true
 }
 
 /// Whether a silent `--json=…unused-externs-silent…` request on a remote
@@ -7815,22 +8302,31 @@ fn remote_silent_unused_externs_allowed(
     })
 }
 
-/// The JSON stderr notification lines a served invocation owes cargo, in
-/// rustc's emission order: `dep-info` artifact (when `artifacts` is requested),
-/// captured `unused_extern` line(s) (when requested and recorded), then
-/// `metadata` and `link` artifacts (stow#633, stow#1871).
-fn cached_rustc_artifact_notifications(
+/// Build the exact `stdout` and `stderr` bytes a served invocation owes Cargo
+/// (`stow#633`, `stow#1871`, `stow#1879`).
+///
+/// - `stdout` replays `diagnostics.stdout` verbatim.
+/// - When `--json=…artifacts…` is not requested, `stderr` replays
+///   `diagnostics.stderr` verbatim.
+/// - When `--json=…artifacts…` is requested, `stderr` interleaves synthesized
+///   artifact notifications for this invocation's `--out-dir` and
+///   `-C extra-filename` in rustc's emission order: `dep-info`, stored
+///   non-artifact `stderr` diagnostics/JSON messages, then `metadata` and
+///   `link` artifacts.
+pub(crate) fn build_served_output(
     parsed: &rustc_args::ParsedRustcArgs,
     host: &str,
-    unused_extern_lines: &[String],
-) -> stow_types::error::Result<ArtifactNotifications> {
+    diagnostics: &RustcDiagnostics,
+) -> stow_types::error::Result<ServedOutput> {
     let wants_artifacts = parsed.requests_json_artifact_notifications();
-    if !wants_artifacts && unused_extern_lines.is_empty() {
-        return Ok(ArtifactNotifications::default());
+    if !wants_artifacts {
+        return Ok(ServedOutput {
+            stdout: diagnostics.stdout.clone(),
+            stderr: diagnostics.stderr.clone(),
+        });
     }
 
-    let mut lines = Vec::new();
-    let push_artifact = |lines: &mut Vec<String>,
+    let push_artifact = |stderr: &mut Vec<u8>,
                          artifact: PathBuf,
                          emit: &'static str|
      -> stow_types::error::Result<()> {
@@ -7839,31 +8335,35 @@ fn cached_rustc_artifact_notifications(
             artifact,
             emit,
         };
-        lines.push(
-            serde_json::to_string(&notification)
-                .wrap_err("serialize rustc artifact notification")?,
-        );
+        serde_json::to_writer(&mut *stderr, &notification)
+            .wrap_err("serialize rustc artifact notification")?;
+        stderr.push(b'\n');
         Ok(())
     };
 
-    if wants_artifacts && parsed.emit.contains("dep-info") {
+    let mut stderr = Vec::with_capacity(diagnostics.stderr.len() + 256);
+    if parsed.emit.contains("dep-info") {
         let artifact = parsed.output_dep_info_path().ok_or_else(|| {
             stow_types::stow_error!("cached rustc invocation is missing dep-info path")
         })?;
-        push_artifact(&mut lines, artifact, "dep-info")?;
+        push_artifact(&mut stderr, artifact, "dep-info")?;
     }
-    lines.extend(unused_extern_lines.iter().cloned());
-    if wants_artifacts && parsed.emit.contains("metadata") {
+    if !diagnostics.stderr.is_empty() {
+        stderr.extend_from_slice(&diagnostics.stderr);
+    }
+
+    let mut tail_artifacts = Vec::new();
+    if parsed.emit.contains("metadata") {
         let artifact = parsed.output_rmeta_path().ok_or_else(|| {
             stow_types::stow_error!(
                 "cached rustc invocation cannot emit metadata for crate types {:?}",
                 parsed.crate_types
             )
         })?;
-        push_artifact(&mut lines, artifact, "metadata")?;
+        push_artifact(&mut tail_artifacts, artifact, "metadata")?;
     }
-    if wants_artifacts && parsed.emit.contains("link") {
-        let before_link = lines.len();
+    if parsed.emit.contains("link") {
+        let before_link = tail_artifacts.len();
         if parsed.produces_rlib() {
             let artifact = parsed.output_rlib_path().ok_or_else(|| {
                 stow_types::stow_error!(
@@ -7871,7 +8371,7 @@ fn cached_rustc_artifact_notifications(
                     parsed.crate_types
                 )
             })?;
-            push_artifact(&mut lines, artifact, "link")?;
+            push_artifact(&mut tail_artifacts, artifact, "link")?;
         }
         if parsed.produces_staticlib() {
             let artifact = parsed
@@ -7883,48 +8383,59 @@ fn cached_rustc_artifact_notifications(
                         parsed.crate_types
                     )
                 })?;
-            push_artifact(&mut lines, artifact, "link")?;
+            push_artifact(&mut tail_artifacts, artifact, "link")?;
         }
         if let Some(artifact) = parsed
             .output_linked_image_path(host)
             .map_err(stow_types::error::Error::msg)?
         {
-            push_artifact(&mut lines, artifact, "link")?;
+            push_artifact(&mut tail_artifacts, artifact, "link")?;
         }
-        if lines.len() == before_link {
+        if tail_artifacts.len() == before_link {
             return Err(stow_types::stow_error!(
                 "cached rustc invocation cannot emit link artifact for crate types {:?}",
                 parsed.crate_types
             ));
         }
     }
-    Ok(ArtifactNotifications(lines))
+    if !tail_artifacts.is_empty() {
+        if !stderr.is_empty() && !stderr.ends_with(b"\n") {
+            stderr.push(b'\n');
+        }
+        stderr.extend_from_slice(&tail_artifacts);
+    }
+    Ok(ServedOutput {
+        stdout: diagnostics.stdout.clone(),
+        stderr,
+    })
 }
 
-/// Write the artifact notifications a served decision carried to this
-/// process's own stderr, each line `\n`-terminated and flushed — this is
-/// the process cargo spawned, and the session's notifications travel
-/// here in the answer because cargo reads them from its child, not from
-/// the build's terminal (stow#633).
+/// Write the `stdout` and `stderr` bytes a served decision carried to this
+/// process's own streams and flush them — this is the process Cargo spawned,
+/// and the session's replayed diagnostics and artifact notifications travel
+/// here because Cargo reads them from its child, not from the build's terminal
+/// (`stow#633`, `stow#1879`).
 ///
 /// # Errors
 ///
-/// A write or flush failure is an error: cargo is owed these lines, and
-/// exiting 0 without them leaves it blind to the artifacts it was told
-/// were emitted.
-pub(crate) fn write_served_artifact_notifications(
-    notifications: &ArtifactNotifications,
-) -> stow_types::error::Result<()> {
-    let mut stderr = io::stderr().lock();
-    for line in notifications.lines() {
-        stderr
-            .write_all(line.as_bytes())
-            .and_then(|()| stderr.write_all(b"\n"))
-            .wrap_err("write rustc artifact notification")?;
+/// A write or flush failure is an error: Cargo is owed these bytes, and
+/// exiting 0 without them leaves it blind to emitted artifacts or warnings.
+pub(crate) fn write_served_output(output: &ServedOutput) -> stow_types::error::Result<()> {
+    if !output.stdout.is_empty() {
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(&output.stdout)
+            .and_then(|()| stdout.flush())
+            .wrap_err("write served rustc stdout")?;
     }
-    stderr
-        .flush()
-        .wrap_err("flush rustc artifact notifications")
+    if !output.stderr.is_empty() {
+        let mut stderr = io::stderr().lock();
+        stderr
+            .write_all(&output.stderr)
+            .and_then(|()| stderr.flush())
+            .wrap_err("write served rustc stderr")?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_stdout(message: &str) -> stow_types::error::Result<()> {
@@ -8036,9 +8547,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        UnparseableInvocation, cached_rustc_artifact_notifications, classify_invocation,
-        expand_wrapper_role, should_install_tracing_for_args, strip_cargo_subcommand_word,
-        tracing_inputs, tracing_subscriber_for, wrapper_tracing_requested,
+        UnparseableInvocation, build_served_output, classify_invocation, expand_wrapper_role,
+        should_install_tracing_for_args, strip_cargo_subcommand_word, tracing_inputs,
+        tracing_subscriber_for, wrapper_tracing_requested,
     };
     use crate::rustc_args::ParsedRustcArgs;
 
@@ -8073,6 +8584,7 @@ mod tests {
                     None,
                     crate::toolchain::BuildToolchain::for_tests().await,
                     crate::index::HeldSlices::default(),
+                    crate::toolchain::ToolchainFileHashCache::default(),
                 ),
                 roots: crate::daemon::session::invocation::OutputRoots::new(
                     sessions.path().to_path_buf(),
@@ -8586,6 +9098,14 @@ mod tests {
         format!(r#"{{"$message_type":"artifact","artifact":{artifact},"emit":"{emit}"}}"#)
     }
 
+    fn served_lines(output: &crate::daemon::wrapper::ServedOutput) -> Vec<String> {
+        String::from_utf8(output.stderr.clone())
+            .expect("utf8 stderr")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
     #[test]
     fn cached_rlib_notifications_match_rustc_protocol() {
         let parsed = ParsedRustcArgs::parse(&args(&[
@@ -8606,19 +9126,23 @@ mod tests {
         ]))
         .expect("parse rustc args");
 
-        let notifications =
-            cached_rustc_artifact_notifications(&parsed, "aarch64-apple-darwin", &[])
-                .expect("build artifact notifications");
+        let output = build_served_output(
+            &parsed,
+            "aarch64-apple-darwin",
+            &crate::daemon::wrapper::RustcDiagnostics::default(),
+        )
+        .expect("build served output");
 
         // Byte-identical to the lines rustc itself prints: field order
         // and the `$message_type` tag included (stow#633).
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert_eq!(
-            notifications,
-            crate::daemon::wrapper::ArtifactNotifications(vec![
+            served_lines(&output),
+            vec![
                 notification_line("autocfg-xyz789.d", "dep-info"),
                 notification_line("libautocfg-xyz789.rmeta", "metadata"),
                 notification_line("libautocfg-xyz789.rlib", "link"),
-            ])
+            ]
         );
         assert!(parsed.requests_json_artifact_notifications());
     }
@@ -8645,16 +9169,20 @@ mod tests {
         ]))
         .expect("parse rustc args");
 
-        let notifications =
-            cached_rustc_artifact_notifications(&parsed, "aarch64-apple-darwin", &[])
-                .expect("build artifact notifications");
+        let output = build_served_output(
+            &parsed,
+            "aarch64-apple-darwin",
+            &crate::daemon::wrapper::RustcDiagnostics::default(),
+        )
+        .expect("build served output");
 
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert_eq!(
-            notifications,
-            crate::daemon::wrapper::ArtifactNotifications(vec![
+            served_lines(&output),
+            vec![
                 notification_line("serde_derive-xyz789.d", "dep-info"),
                 notification_line("libserde_derive-xyz789.dylib", "link"),
-            ])
+            ]
         );
     }
 
@@ -8679,18 +9207,37 @@ mod tests {
         ]))
         .expect("parse rustc args");
 
-        let notifications =
-            cached_rustc_artifact_notifications(&parsed, "aarch64-apple-darwin", &[])
-                .expect("build artifact notifications");
+        let output = build_served_output(
+            &parsed,
+            "aarch64-apple-darwin",
+            &crate::daemon::wrapper::RustcDiagnostics::default(),
+        )
+        .expect("build served output");
 
-        assert_eq!(
-            notifications,
-            crate::daemon::wrapper::ArtifactNotifications::default()
-        );
+        assert_eq!(output, crate::daemon::wrapper::ServedOutput::default());
     }
 
     #[test]
-    fn cached_notifications_interleave_unused_extern_in_rustc_order() {
+    fn cached_notifications_interleave_diagnostics_and_resynthesize_paths() {
+        let build_one_stderr = concat!(
+            r#"{"$message_type":"artifact","artifact":"/old/out/repro-old111.d","emit":"dep-info"}"#,
+            "\n",
+            r#"{"$message_type":"future_incompat","future_incompat_report":[]}"#,
+            "\n",
+            r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["dep_b"]}"#,
+            "\n",
+            r#"{"$message_type":"artifact","artifact":"/old/out/librepro-old111.rmeta","emit":"metadata"}"#,
+            "\n",
+            r#"{"$message_type":"artifact","artifact":"/old/out/librepro-old111.rlib","emit":"link"}"#,
+            "\n",
+        );
+        let stripped =
+            stow_types::rustc::strip_artifact_notification_lines(build_one_stderr.as_bytes());
+        let diagnostics = crate::daemon::wrapper::RustcDiagnostics {
+            stdout: b"raw-rustc-stdout\n".to_vec(),
+            stderr: stripped,
+        };
+
         let parsed = ParsedRustcArgs::parse(&args(&[
             "--crate-name",
             "repro",
@@ -8709,22 +9256,24 @@ mod tests {
         ]))
         .expect("parse rustc args");
 
-        let unused = r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#.to_owned();
-        let notifications = cached_rustc_artifact_notifications(
-            &parsed,
-            "aarch64-apple-darwin",
-            std::slice::from_ref(&unused),
-        )
-        .expect("build notifications");
-
+        let output =
+            build_served_output(&parsed, "aarch64-apple-darwin", &diagnostics).expect("served");
+        assert_eq!(output.stdout, b"raw-rustc-stdout\n");
+        let lines = served_lines(&output);
         assert_eq!(
-            notifications,
-            crate::daemon::wrapper::ArtifactNotifications(vec![
+            lines,
+            vec![
                 notification_line("repro-xyz789.d", "dep-info"),
-                unused.clone(),
+                r#"{"$message_type":"future_incompat","future_incompat_report":[]}"#.to_owned(),
+                r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["dep_b"]}"#
+                    .to_owned(),
                 notification_line("librepro-xyz789.rmeta", "metadata"),
                 notification_line("librepro-xyz789.rlib", "link"),
-            ])
+            ]
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("/old/out"),
+            "build #1 artifact paths must never leak into build #2 stderr"
         );
 
         let without_artifacts = ParsedRustcArgs::parse(&args(&[
@@ -8742,40 +9291,15 @@ mod tests {
             "--force-warn=unused_crate_dependencies",
         ]))
         .expect("parse rustc args without artifacts");
-        let only_unused = cached_rustc_artifact_notifications(
-            &without_artifacts,
-            "aarch64-apple-darwin",
-            std::slice::from_ref(&unused),
-        )
-        .expect("build unused_extern-only notifications");
-        assert_eq!(
-            only_unused,
-            crate::daemon::wrapper::ArtifactNotifications(vec![unused])
-        );
+        let only_diagnostics =
+            build_served_output(&without_artifacts, "aarch64-apple-darwin", &diagnostics)
+                .expect("build non-artifact served output");
+        assert_eq!(only_diagnostics.stdout, diagnostics.stdout);
+        assert_eq!(only_diagnostics.stderr, diagnostics.stderr);
     }
 
     #[test]
-    fn unused_externs_extractor_handles_chunk_splits_crlf_and_oversized_lines() {
-        let mut extractor = super::UnusedExternsLineExtractor::default();
-        let line1 = r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["dep_b"]}"#;
-        let line2 =
-            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":[]}"#;
-        let artifact = r#"{"$message_type":"artifact","artifact":"/tmp/a.d","emit":"dep-info"}"#;
-        let huge = "x".repeat(super::MAX_UNUSED_EXTERN_LINE_BYTES + 16);
-
-        extractor.push(format!("{artifact}\n").as_bytes());
-        let (head, tail) = line1.split_at(20);
-        extractor.push(head.as_bytes());
-        extractor.push(format!("{tail}\r\n").as_bytes());
-        extractor.push(huge.as_bytes());
-        extractor.push(b"\n");
-        extractor.push(line2.as_bytes());
-
-        assert_eq!(extractor.finish(), vec![line1.to_owned(), line2.to_owned()]);
-    }
-
-    #[test]
-    fn resolve_served_unused_externs_enforces_local_capture_and_allows_remote_silent() {
+    fn remote_bundle_diagnostics_compatible_gates_timings_lints_and_unused_externs() {
         let silent_parsed = ParsedRustcArgs::parse(&args(&[
             "--crate-name",
             "repro",
@@ -8795,12 +9319,20 @@ mod tests {
             "unused_crate_dependencies",
         ]))
         .expect("parse strict args");
+        let timings_parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "repro",
+            "--crate-type",
+            "lib",
+            "--json=artifacts,timings",
+        ]))
+        .expect("parse timings args");
         let plain_parsed = ParsedRustcArgs::parse(&args(&[
             "--crate-name",
             "repro",
             "--crate-type",
             "lib",
-            "--json=artifacts",
+            "--json=artifacts,future-incompat",
         ]))
         .expect("parse plain args");
 
@@ -8811,78 +9343,32 @@ mod tests {
             package: "serde".to_owned(),
             version: "1.0.229".to_owned(),
         };
-        let recorded = stow_types::rustc::UnusedExternsRecord {
-            request: silent_parsed
-                .unused_externs_request()
-                .expect("silent request"),
-            lines: vec![
-                r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#
-                    .to_owned(),
-            ],
-        };
 
-        // Matching local record replays its exact lines.
-        assert_eq!(
-            super::resolve_served_unused_externs(
-                &silent_parsed,
-                crate::artifact_cache::ArtifactProvenance::Local,
-                Some(&recorded),
-                &path_source,
-            ),
-            Some(recorded.lines.as_slice())
-        );
-
-        // Missing or mismatched local record refuses to serve.
-        assert_eq!(
-            super::resolve_served_unused_externs(
-                &silent_parsed,
-                crate::artifact_cache::ArtifactProvenance::Local,
-                None,
-                &path_source,
-            ),
-            None
-        );
-        assert_eq!(
-            super::resolve_served_unused_externs(
-                &strict_parsed,
-                crate::artifact_cache::ArtifactProvenance::Local,
-                Some(&recorded),
-                &path_source,
-            ),
-            None
-        );
-
-        // Remote crates.io bundles still serve Cargo 1.100 silent requests,
-        // while non-silent requests require a captured record.
-        assert_eq!(
-            super::resolve_served_unused_externs(
-                &silent_parsed,
-                crate::artifact_cache::ArtifactProvenance::Remote,
-                None,
-                &crates_io_source,
-            ),
-            Some([].as_slice())
-        );
-        assert_eq!(
-            super::resolve_served_unused_externs(
-                &strict_parsed,
-                crate::artifact_cache::ArtifactProvenance::Remote,
-                None,
-                &crates_io_source,
-            ),
-            None
-        );
-
-        // Invocations without unused-externs flags always pass without lines.
-        assert_eq!(
-            super::resolve_served_unused_externs(
-                &plain_parsed,
-                crate::artifact_cache::ArtifactProvenance::Local,
-                None,
-                &path_source,
-            ),
-            Some([].as_slice())
-        );
+        assert!(super::remote_bundle_diagnostics_compatible(
+            &silent_parsed,
+            &crates_io_source,
+            "k"
+        ));
+        assert!(!super::remote_bundle_diagnostics_compatible(
+            &silent_parsed,
+            &path_source,
+            "k"
+        ));
+        assert!(!super::remote_bundle_diagnostics_compatible(
+            &strict_parsed,
+            &crates_io_source,
+            "k"
+        ));
+        assert!(!super::remote_bundle_diagnostics_compatible(
+            &timings_parsed,
+            &crates_io_source,
+            "k"
+        ));
+        assert!(super::remote_bundle_diagnostics_compatible(
+            &plain_parsed,
+            &crates_io_source,
+            "k"
+        ));
     }
 
     /// stow#578: the name a bundle's `crate_name` is checked against is
@@ -9053,6 +9539,7 @@ mod tests {
                 version: "1.0.103".to_owned(),
             },
             &semantic_request,
+            None,
             &inv_env,
             &[crate::state_db::CacheTier::CratesIo],
             super::ClosureMemo::default(),
@@ -9127,6 +9614,7 @@ mod tests {
             None,
             crate::toolchain::BuildToolchain::for_tests().await,
             crate::index::HeldSlices::default(),
+            crate::toolchain::ToolchainFileHashCache::default(),
         )
     }
 
@@ -9360,6 +9848,7 @@ mod tests {
             cache_key: format!("{target}/{rustc_version}/{c_metadata}"),
             request_c_metadata: c_metadata.to_owned(),
             semantic_request: tokio::sync::OnceCell::new(),
+            local_fingerprint: tokio::sync::OnceCell::new(),
             host_glibc: None,
             source: super::UnitSource::CratesIo {
                 package: "anyhow".to_owned(),
@@ -9794,6 +10283,7 @@ mod tests {
             Some(config.clone()),
             crate::toolchain::BuildToolchain::for_tests().await,
             held.clone(),
+            crate::toolchain::ToolchainFileHashCache::default(),
         );
         let signal = std::sync::Arc::new(crate::facade::ServeMapSignal::pending());
         let memo = env_cache
@@ -10217,6 +10707,7 @@ mod tests {
                 Some(config.clone()),
                 toolchain,
                 crate::index::HeldSlices::default(),
+                crate::toolchain::ToolchainFileHashCache::default(),
             );
             let handler = crate::daemon::session::Session::from_parts_for_tests(
                 crate::daemon::session::TestParts {
@@ -10287,7 +10778,8 @@ mod tests {
                     .ask(Request::Compiled(Compiled {
                         success,
                         compile_millis: 0,
-                        unused_extern_lines: None,
+                        diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
+                        diagnostics_truncated: false,
                     }))
                     .await;
                 assert_eq!(
@@ -11070,7 +11562,8 @@ mod tests {
             (): (),
             _success: bool,
             _compile_time: std::time::Duration,
-            _unused_extern_lines: Option<Vec<String>>,
+            _diagnostics: crate::daemon::wrapper::RustcDiagnostics,
+            _diagnostics_truncated: bool,
         ) {
             self.bookkeeping.wait().await;
         }
@@ -11638,10 +12131,17 @@ mod tests {
             Some(config.clone()),
             std::sync::Arc::clone(&toolchain),
             crate::index::HeldSlices::default(),
+            crate::toolchain::ToolchainFileHashCache::default(),
         );
         let ctx1 = unnamed_profile_test_ctx(&host_target, config.cache);
-        let outcome1 =
-            super::decide_rustc_invocation(cold_parsed, &env_cache, &ctx1, &inv_env).await;
+        let outcome1 = super::decide_rustc_invocation(
+            cold_parsed,
+            crate::toolchain::InvocationDriver::Rustc,
+            &env_cache,
+            &ctx1,
+            &inv_env,
+        )
+        .await;
         let super::Outcome::Compile(post) = outcome1 else {
             panic!("cold build must compile");
         };
@@ -11667,10 +12167,17 @@ mod tests {
             Some(config.clone()),
             toolchain,
             crate::index::HeldSlices::default(),
+            crate::toolchain::ToolchainFileHashCache::default(),
         );
         let ctx2 = unnamed_profile_test_ctx(&host_target, config.cache);
-        let outcome2 =
-            super::decide_rustc_invocation(warm_parsed, &env_cache2, &ctx2, &inv_env).await;
+        let outcome2 = super::decide_rustc_invocation(
+            warm_parsed,
+            crate::toolchain::InvocationDriver::Rustc,
+            &env_cache2,
+            &ctx2,
+            &inv_env,
+        )
+        .await;
         assert!(
             matches!(outcome2, super::Outcome::Served(_)),
             "warm build of unnamed-profile opt-level=3 unit must hit local-crates-io"
@@ -12008,6 +12515,7 @@ mod tests {
             Some(config.clone()),
             matching_tc,
             crate::index::HeldSlices::default(),
+            crate::toolchain::ToolchainFileHashCache::default(),
         );
         let mut matching_env =
             serve_env(&config, &matching_cache, target, rustc_version, c_metadata).await;
@@ -12030,6 +12538,7 @@ mod tests {
             Some(config.clone()),
             distro_tc,
             crate::index::HeldSlices::default(),
+            crate::toolchain::ToolchainFileHashCache::default(),
         );
         let mut distro_env =
             serve_env(&config, &distro_cache, target, rustc_version, c_metadata).await;
@@ -12080,6 +12589,7 @@ mod tests {
             parsed,
             source,
             req,
+            None,
             inv_env,
             super::EntryOrigin::ExactKey,
             loaded,
@@ -12281,6 +12791,7 @@ mod tests {
             &parsed,
             &env.source,
             &req,
+            None,
             &right_env,
             super::EntryOrigin::ExactKey,
             loaded,
@@ -12312,14 +12823,8 @@ mod tests {
                 extra[1],
             ]))
             .expect("parse");
-            assert_eq!(
-                super::resolve_served_unused_externs(
-                    &parsed,
-                    crate::artifact_cache::ArtifactProvenance::Remote,
-                    None,
-                    &source,
-                ),
-                None,
+            assert!(
+                !super::remote_bundle_diagnostics_compatible(&parsed, &source, "k"),
                 "remote silent bypass must refuse {extra:?}"
             );
         }
@@ -12333,15 +12838,9 @@ mod tests {
             "--force-warn=unused_crate_dependencies",
         ]))
         .expect("parse canonical");
-        assert_eq!(
-            super::resolve_served_unused_externs(
-                &canonical,
-                crate::artifact_cache::ArtifactProvenance::Remote,
-                None,
-                &source,
-            ),
-            Some(&[][..])
-        );
+        assert!(super::remote_bundle_diagnostics_compatible(
+            &canonical, &source, "k"
+        ));
     }
 
     #[tokio::test]
@@ -12506,7 +13005,10 @@ mod tests {
             },
             outputs,
             env_deps: Vec::new(),
-            unused_externs: None,
+            local_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
+            bucket_eligible: true,
             compile_millis: 10,
         };
 
@@ -12621,5 +13123,678 @@ mod tests {
         assert!(!truncated);
         assert_eq!(diagnostics.stdout, b"stdout-line\n");
         assert_eq!(diagnostics.stderr, b"stderr-warning\n");
+    }
+
+    fn make_nightly_test_parsed(
+        out_dir: &std::path::Path,
+        meta: &str,
+        src_file: &std::path::Path,
+    ) -> ParsedRustcArgs {
+        ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "pkg",
+            "--crate-type",
+            "lib",
+            "--edition=2021",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            &format!("metadata={meta}"),
+            "-C",
+            &format!("extra-filename=-{meta}"),
+            "--out-dir",
+            out_dir.to_str().expect("out_dir"),
+            src_file.to_str().expect("src_file"),
+        ]))
+        .expect("parse")
+    }
+
+    async fn decide_with_test_toolchain(
+        config: crate::StowConfig,
+        toolchain: std::sync::Arc<crate::toolchain::BuildToolchain>,
+        parsed: ParsedRustcArgs,
+        ctx: &super::BuildContext,
+        inv_env: &crate::daemon::wrapper::InvocationEnv,
+    ) -> super::Outcome {
+        let env_cache = super::WrapperEnvCache::for_session(
+            Some(config),
+            toolchain,
+            crate::index::HeldSlices::default(),
+            crate::toolchain::ToolchainFileHashCache::default(),
+        );
+        Box::pin(super::decide_rustc_invocation(
+            parsed,
+            crate::toolchain::InvocationDriver::Rustc,
+            &env_cache,
+            ctx,
+            inv_env,
+        ))
+        .await
+    }
+
+    async fn seed_nightly_day1_cache(
+        dir: &std::path::Path,
+        src_file: &std::path::Path,
+        config: &crate::StowConfig,
+        tc_day1: std::sync::Arc<crate::toolchain::BuildToolchain>,
+        ctx: &super::BuildContext,
+        inv_env: &crate::daemon::wrapper::InvocationEnv,
+    ) -> (
+        super::WrapperEnvCache,
+        crate::artifact_cache::LocalBuildArtifact,
+    ) {
+        let out1 = dir.join("target-1/debug/deps");
+        std::fs::create_dir_all(&out1).expect("out1");
+        let parsed1 = make_nightly_test_parsed(&out1, "1111111111111111", src_file);
+        let cache_day1 = super::WrapperEnvCache::for_session(
+            Some(config.clone()),
+            tc_day1,
+            crate::index::HeldSlices::default(),
+            crate::toolchain::ToolchainFileHashCache::default(),
+        );
+        let outcome1 = Box::pin(super::decide_rustc_invocation(
+            parsed1.clone(),
+            crate::toolchain::InvocationDriver::Rustc,
+            &cache_day1,
+            ctx,
+            inv_env,
+        ))
+        .await;
+        let super::Outcome::Compile(mut post1) = outcome1 else {
+            panic!("day1 cold build must miss");
+        };
+        assert!(post1.capture_diagnostics);
+        std::fs::write(parsed1.output_rmeta_path().expect("rmeta"), b"day1-rmeta")
+            .expect("write rmeta");
+        std::fs::write(parsed1.output_rlib_path().expect("rlib"), b"day1-rlib")
+            .expect("write rlib");
+        std::fs::write(
+            parsed1.output_dep_info_path().expect("dep-info"),
+            format!(
+                "{}: src/lib.rs\n",
+                parsed1.output_rlib_path().unwrap().display()
+            ),
+        )
+        .expect("write dep-info");
+        post1.diagnostics = crate::daemon::wrapper::RustcDiagnostics {
+            stdout: Vec::new(),
+            stderr: b"warning: nightly-day1-diag\n".to_vec(),
+        };
+        let base1 = cache_day1.base().await.expect("base1");
+        let built1 = super::finish_rustc_compile(&post1, true, Some(&base1), &cache_day1, ctx)
+            .await
+            .expect("finish day1")
+            .expect("stored day1");
+        (cache_day1, built1)
+    }
+
+    /// Issue #1879: cross-nightly collision prevention (same `release: 1.88.0-nightly`,
+    /// different `rustc -vV` commit hash) AND custom/rebuilt sysroot shared library
+    /// collision prevention (identical `rustc -vV`, different sysroot digest).
+    #[tokio::test]
+    async fn local_cache_isolates_cross_nightly_commits_and_sysroot_shlib_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg_dir = dir.path().join("pkg");
+        std::fs::create_dir_all(pkg_dir.join("src")).expect("create src");
+        let src_file = pkg_dir.join("src/lib.rs");
+        std::fs::write(&src_file, "pub fn answer() -> u32 { 42 }\n").expect("write lib.rs");
+        std::fs::write(
+            pkg_dir.join("Cargo.toml"),
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write Cargo.toml");
+
+        let target = "aarch64-apple-darwin";
+        let release = "1.88.0-nightly";
+        let vv_day1 = format!(
+            "rustc {release} (111111111 2025-03-01)\nbinary: rustc\ncommit-hash: 111111111\ncommit-date: 2025-03-01\nhost: {target}\nrelease: {release}\nLLVM version: 20.1.0\n"
+        );
+        let vv_day2 = format!(
+            "rustc {release} (222222222 2025-03-02)\nbinary: rustc\ncommit-hash: 222222222\ncommit-date: 2025-03-02\nhost: {target}\nrelease: {release}\nLLVM version: 20.1.0\n"
+        );
+
+        let tc_day1 = crate::toolchain::BuildToolchain::for_tests_with_vv_and_sysroot_digest(
+            &vv_day1,
+            "sysroot-digest-aaa",
+        )
+        .await;
+        let tc_day2 = crate::toolchain::BuildToolchain::for_tests_with_vv_and_sysroot_digest(
+            &vv_day2,
+            "sysroot-digest-aaa",
+        )
+        .await;
+        let tc_rebuilt_shlib =
+            crate::toolchain::BuildToolchain::for_tests_with_vv_and_sysroot_digest(
+                &vv_day1,
+                "sysroot-digest-bbb",
+            )
+            .await;
+
+        let mut config = env_base_test_config(&dir);
+        config.artifact_cache_max_bytes = u64::MAX;
+        config.cache.remote = false;
+        let inv_env = crate::daemon::wrapper::InvocationEnv {
+            manifest_dir: Some(crate::daemon::session::os_bytes::encode(
+                pkg_dir.as_os_str(),
+            )),
+            ..crate::daemon::wrapper::InvocationEnv::in_dir(&pkg_dir)
+        };
+        let settled = std::sync::Arc::new(crate::facade::ServeMapSignal::settled());
+        let ctx = serve_ctx(&settled);
+        let (cache_day1, built1) =
+            seed_nightly_day1_cache(dir.path(), &src_file, &config, tc_day1, &ctx, &inv_env).await;
+
+        // Same nightly day1 + same sysroot in a fresh target dir hits & replays stderr.
+        let out_hit = dir.path().join("target-hit/debug/deps");
+        std::fs::create_dir_all(&out_hit).expect("out_hit");
+        let parsed_hit = make_nightly_test_parsed(&out_hit, "2222222222222222", &src_file);
+        let outcome_hit = Box::pin(super::decide_rustc_invocation(
+            parsed_hit,
+            crate::toolchain::InvocationDriver::Rustc,
+            &cache_day1,
+            &ctx,
+            &inv_env,
+        ))
+        .await;
+        let super::Outcome::Served(served) = outcome_hit else {
+            panic!("matching nightly + sysroot must hit local cache");
+        };
+        assert_eq!(served.stderr, b"warning: nightly-day1-diag\n");
+
+        // Nightly day2 (same `release: 1.88.0-nightly`, different `rustc -vV` commit) MUST miss.
+        let out_day2 = dir.path().join("target-day2/debug/deps");
+        std::fs::create_dir_all(&out_day2).expect("out_day2");
+        let parsed_day2 = make_nightly_test_parsed(&out_day2, "3333333333333333", &src_file);
+        let outcome_day2 =
+            decide_with_test_toolchain(config.clone(), tc_day2, parsed_day2, &ctx, &inv_env).await;
+        assert!(
+            matches!(outcome_day2, super::Outcome::Compile(_)),
+            "different nightly commit sharing release 1.88.0-nightly must miss"
+        );
+
+        // Identical `rustc -vV` but rebuilt sysroot shared library MUST miss.
+        let out_shlib = dir.path().join("target-shlib/debug/deps");
+        std::fs::create_dir_all(&out_shlib).expect("out_shlib");
+        let parsed_shlib = make_nightly_test_parsed(&out_shlib, "4444444444444444", &src_file);
+        let outcome_shlib =
+            decide_with_test_toolchain(config, tc_rebuilt_shlib, parsed_shlib, &ctx, &inv_env)
+                .await;
+        assert!(
+            matches!(outcome_shlib, super::Outcome::Compile(_)),
+            "rebuilt sysroot shared library with identical rustc -vV must miss"
+        );
+        assert_ne!(built1.local_fingerprint, "");
+    }
+
+    async fn demo_local_fingerprint(
+        tc: &crate::toolchain::BuildToolchain,
+        hashes: &crate::toolchain::ToolchainFileHashCache,
+        extra_args: &[&str],
+        env: &crate::daemon::wrapper::InvocationEnv,
+    ) -> String {
+        let mut argv = vec![
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "--edition=2024",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "metadata=cargo111",
+            "-C",
+            "extra-filename=-cargo111",
+            "--out-dir",
+            "/work/a/target/debug/deps",
+            "/work/a/src/lib.rs",
+        ];
+        argv.extend_from_slice(extra_args);
+        let parsed = ParsedRustcArgs::parse(&args(&argv)).expect("parse");
+        super::compute_local_fingerprint(
+            &crate::toolchain::InvocationDriver::Rustc,
+            tc,
+            hashes,
+            &parsed,
+            env,
+        )
+        .await
+        .expect("compute_local_fingerprint")
+    }
+
+    async fn assert_distinct_demo_flag_cases(
+        tc: &crate::toolchain::BuildToolchain,
+        hashes: &crate::toolchain::ToolchainFileHashCache,
+        base_env: &crate::daemon::wrapper::InvocationEnv,
+        cases: &[&[&str]],
+        context: &str,
+    ) {
+        let mut seen = std::collections::BTreeSet::new();
+        for case in cases {
+            let fp = demo_local_fingerprint(tc, hashes, case, base_env).await;
+            assert!(
+                seen.insert(fp),
+                "{context} {case:?} collided with another case"
+            );
+        }
+    }
+
+    /// Issue #1879: raw `-C debuginfo` spellings, diagnostic formatting flags,
+    /// extra `-C metadata=` values, and all 5 platform env vars (unset / empty /
+    /// UTF-8 / non-UTF-8) produce distinct `local_fingerprint` values, while
+    /// ephemeral workspace/target paths and primary `-C metadata=` remain
+    /// cross-worktree invariant.
+    #[tokio::test]
+    async fn local_fingerprint_distinguishes_raw_debuginfo_flags_and_platform_env() {
+        let tc = crate::toolchain::BuildToolchain::for_tests_with_facts(
+            "aarch64-apple-darwin",
+            "1.91.1",
+        )
+        .await;
+        let hashes = crate::toolchain::ToolchainFileHashCache::default();
+        let driver = crate::toolchain::InvocationDriver::Rustc;
+        let base_env = crate::daemon::wrapper::InvocationEnv::default();
+
+        // Cross-worktree ephemeral path flags + primary `-C metadata=` + `stow-ci://` remaps
+        // MUST yield the exact same `local_fingerprint`.
+        let fp_worktree_a = demo_local_fingerprint(
+            &tc,
+            &hashes,
+            &["--remap-path-prefix=/work/a=stow-ci://workspace"],
+            &base_env,
+        )
+        .await;
+        let parsed_worktree_b = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "--edition=2024",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "metadata=cargo999",
+            "-C",
+            "extra-filename=-cargo999",
+            "--out-dir",
+            "/work/b/target/debug/deps",
+            "-L",
+            "dependency=/work/b/target/debug/deps",
+            "--extern",
+            "dep=/work/b/target/debug/deps/libdep-999.rmeta",
+            "--remap-path-prefix=/work/b=stow-ci://workspace",
+            "/work/b/src/lib.rs",
+        ]))
+        .expect("parse worktree b");
+        let fp_worktree_b =
+            super::compute_local_fingerprint(&driver, &tc, &hashes, &parsed_worktree_b, &base_env)
+                .await
+                .expect("fp b");
+        assert_eq!(
+            fp_worktree_a, fp_worktree_b,
+            "ephemeral paths and primary -C metadata must not perturb local_fingerprint"
+        );
+
+        // Extra `-C metadata=` value beyond Cargo's primary hash MUST distinguish local_fingerprint.
+        let fp_extra_meta =
+            demo_local_fingerprint(&tc, &hashes, &["-C", "metadata=extra-tag"], &base_env).await;
+        assert_ne!(fp_worktree_a, fp_extra_meta);
+
+        // All 7 raw `-C debuginfo` spellings MUST be pairwise distinct.
+        assert_distinct_demo_flag_cases(
+            &tc,
+            &hashes,
+            &base_env,
+            &[
+                &[],
+                &["-C", "debuginfo=0"],
+                &["-C", "debuginfo=1"],
+                &["-C", "debuginfo=2"],
+                &["-C", "debuginfo=limited"],
+                &["-C", "debuginfo=line-tables-only"],
+                &["-C", "debuginfo=line-directives-only"],
+            ],
+            "raw debuginfo spelling",
+        )
+        .await;
+
+        // Diagnostic formatting & verbosity flags MUST distinguish local_fingerprint.
+        assert_distinct_demo_flag_cases(
+            &tc,
+            &hashes,
+            &base_env,
+            &[
+                &[],
+                &["--error-format=json"],
+                &["--error-format=short"],
+                &["--color=always"],
+                &["--color=never"],
+                &["--diagnostic-width=80"],
+                &["--diagnostic-width=120"],
+                &["-v"],
+                &["-D", "warnings"],
+                &["--json=future-incompat"],
+                &["--json=unused-externs"],
+            ],
+            "diagnostic/lint flag",
+        )
+        .await;
+
+        // All 5 rustc-consumed platform env vars MUST distinguish unset vs empty vs values vs non-UTF-8.
+        for var in crate::daemon::wrapper::RUSTC_PLATFORM_ENV_VARS {
+            let mut states = std::collections::BTreeSet::new();
+            for env in [
+                base_env.clone(),
+                base_env.clone().with_var(var, ""),
+                base_env.clone().with_var(var, "14.0"),
+                base_env.clone().with_var(var, "15.0"),
+                base_env.clone().with_non_utf8_var(var),
+            ] {
+                let fp = demo_local_fingerprint(&tc, &hashes, &[], &env).await;
+                assert!(
+                    states.insert(fp),
+                    "platform env var {var} states must all produce distinct fingerprints"
+                );
+            }
+        }
+    }
+
+    async fn compute_clippy_fp(
+        clippy_bin: &std::path::Path,
+        tc: &crate::toolchain::BuildToolchain,
+        hashes: &crate::toolchain::ToolchainFileHashCache,
+        parsed: &ParsedRustcArgs,
+        env: &crate::daemon::wrapper::InvocationEnv,
+    ) -> Result<String, String> {
+        super::compute_local_fingerprint(
+            &crate::toolchain::InvocationDriver::ClippyDriver(clippy_bin.to_path_buf()),
+            tc,
+            hashes,
+            parsed,
+            env,
+        )
+        .await
+    }
+
+    async fn assert_clippy_conf_and_env_checks(
+        dir: &std::path::Path,
+        clippy_bin_a: &std::path::Path,
+        tc: &crate::toolchain::BuildToolchain,
+        hashes: &crate::toolchain::ToolchainFileHashCache,
+        parsed: &ParsedRustcArgs,
+        env_a: &crate::daemon::wrapper::InvocationEnv,
+        env_b: &crate::daemon::wrapper::InvocationEnv,
+    ) -> String {
+        // Ancestor `clippy.toml` is discovered, worktree-relocatable, and content-sensitive.
+        std::fs::write(
+            dir.join("ws-a/clippy.toml"),
+            "too-many-arguments-threshold = 3\n",
+        )
+        .expect("write ws-a clippy.toml");
+        std::fs::write(
+            dir.join("ws-b/clippy.toml"),
+            "too-many-arguments-threshold = 3\n",
+        )
+        .expect("write ws-b clippy.toml");
+        let with_cfg_a = compute_clippy_fp(clippy_bin_a, tc, hashes, parsed, env_a)
+            .await
+            .expect("with cfg a");
+        let with_cfg_b = compute_clippy_fp(clippy_bin_a, tc, hashes, parsed, env_b)
+            .await
+            .expect("with cfg b");
+        assert_eq!(
+            with_cfg_a, with_cfg_b,
+            "identical ancestor clippy.toml across worktrees must produce same fingerprint"
+        );
+
+        std::fs::write(
+            dir.join("ws-a/clippy.toml"),
+            "too-many-arguments-threshold = 7\n",
+        )
+        .expect("modify clippy.toml");
+        let modified_cfg_a = compute_clippy_fp(clippy_bin_a, tc, hashes, parsed, env_a)
+            .await
+            .expect("modified cfg a");
+        assert_ne!(with_cfg_a, modified_cfg_a);
+
+        // `CLIPPY_*` env vars (including `CLIPPY_ARGS`) change fingerprint.
+        let with_clippy_args = compute_clippy_fp(
+            clippy_bin_a,
+            tc,
+            hashes,
+            parsed,
+            &env_a.clone().with_var("CLIPPY_ARGS", "-D\x1fwarnings"),
+        )
+        .await
+        .expect("with CLIPPY_ARGS");
+        assert_ne!(modified_cfg_a, with_clippy_args);
+
+        // `CLIPPY_CONF_DIR` overrides ancestor search.
+        let conf_dir = dir.join("override-conf");
+        std::fs::create_dir_all(&conf_dir).expect("conf dir");
+        std::fs::write(
+            conf_dir.join(".clippy.toml"),
+            "cognitive-complexity-threshold = 5\n",
+        )
+        .expect("write .clippy.toml");
+        let with_conf_dir = compute_clippy_fp(
+            clippy_bin_a,
+            tc,
+            hashes,
+            parsed,
+            &env_a
+                .clone()
+                .with_var("CLIPPY_CONF_DIR", conf_dir.to_str().expect("conf_dir")),
+        )
+        .await
+        .expect("with CLIPPY_CONF_DIR");
+        assert_ne!(modified_cfg_a, with_conf_dir);
+
+        // Unreadable `clippy.toml` (e.g. a directory at that path, portable across Unix & Windows)
+        // fails closed so the invocation bypasses caching cleanly.
+        let bad_conf_dir = dir.join("bad-conf");
+        std::fs::create_dir_all(bad_conf_dir.join("clippy.toml")).expect("dir as clippy.toml");
+        let bad_res = compute_clippy_fp(
+            clippy_bin_a,
+            tc,
+            hashes,
+            parsed,
+            &env_a
+                .clone()
+                .with_var("CLIPPY_CONF_DIR", bad_conf_dir.to_str().expect("bad_conf")),
+        )
+        .await;
+        assert!(
+            bad_res.is_err(),
+            "unreadable clippy.toml must fail closed and bypass cache"
+        );
+        with_cfg_a
+    }
+
+    /// Issue #1879: `clippy-driver` fingerprint isolation from `rustc`,
+    /// `clippy.toml` / `.clippy.toml` ancestor walk & `CLIPPY_CONF_DIR`
+    /// override, worktree relocatability, `CLIPPY_*` env sensitivity, and
+    /// fail-closed behavior on unreadable config.
+    #[tokio::test]
+    async fn clippy_fingerprint_tracks_binary_config_and_clippy_env_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clippy_bin_a = dir.path().join("clippy-driver-a");
+        let clippy_bin_b = dir.path().join("clippy-driver-b");
+        std::fs::write(&clippy_bin_a, b"clippy-binary-v1").expect("write bin a");
+        std::fs::write(&clippy_bin_b, b"clippy-binary-v2").expect("write bin b");
+
+        let ws_a = dir.path().join("ws-a/crates/member");
+        let ws_b = dir.path().join("ws-b/crates/member");
+        std::fs::create_dir_all(&ws_a).expect("ws a");
+        std::fs::create_dir_all(&ws_b).expect("ws b");
+
+        let tc = crate::toolchain::BuildToolchain::for_tests_with_facts(
+            "aarch64-apple-darwin",
+            "1.91.1",
+        )
+        .await;
+        let hashes = crate::toolchain::ToolchainFileHashCache::default();
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "member",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata",
+            "-C",
+            "metadata=aaa",
+            "--out-dir",
+            "/tmp/out",
+        ]))
+        .expect("parse");
+
+        let env_a = crate::daemon::wrapper::InvocationEnv {
+            manifest_dir: Some(crate::daemon::session::os_bytes::encode(ws_a.as_os_str())),
+            ..crate::daemon::wrapper::InvocationEnv::in_dir(&ws_a)
+        };
+        let env_b = crate::daemon::wrapper::InvocationEnv {
+            manifest_dir: Some(crate::daemon::session::os_bytes::encode(ws_b.as_os_str())),
+            ..crate::daemon::wrapper::InvocationEnv::in_dir(&ws_b)
+        };
+
+        let rustc_fp = super::compute_local_fingerprint(
+            &crate::toolchain::InvocationDriver::Rustc,
+            &tc,
+            &hashes,
+            &parsed,
+            &env_a,
+        )
+        .await
+        .expect("rustc fp");
+        let clippy_no_cfg_a = compute_clippy_fp(&clippy_bin_a, &tc, &hashes, &parsed, &env_a)
+            .await
+            .expect("clippy fp a");
+        let clippy_no_cfg_b = compute_clippy_fp(&clippy_bin_a, &tc, &hashes, &parsed, &env_b)
+            .await
+            .expect("clippy fp b");
+        assert_ne!(
+            rustc_fp, clippy_no_cfg_a,
+            "clippy must never collide with rustc"
+        );
+        assert_eq!(
+            clippy_no_cfg_a, clippy_no_cfg_b,
+            "identical worktrees without clippy.toml must share fingerprint"
+        );
+
+        // Changing clippy-driver binary contents changes fingerprint.
+        let clippy_bin_changed = compute_clippy_fp(&clippy_bin_b, &tc, &hashes, &parsed, &env_a)
+            .await
+            .expect("clippy fp bin b");
+        assert_ne!(clippy_no_cfg_a, clippy_bin_changed);
+
+        let with_cfg_a = assert_clippy_conf_and_env_checks(
+            dir.path(),
+            &clippy_bin_a,
+            &tc,
+            &hashes,
+            &parsed,
+            &env_a,
+            &env_b,
+        )
+        .await;
+        assert_ne!(with_cfg_a, clippy_no_cfg_a);
+    }
+
+    /// Issue #1879: when captured diagnostics exceed the stream limit
+    /// (`diagnostics_truncated == true`), `finish_rustc_compile` fails closed
+    /// and skips storing the entry in the local cache.
+    #[tokio::test]
+    async fn finish_rustc_compile_skips_local_store_when_diagnostics_truncated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg_dir = dir.path().join("pkg");
+        std::fs::create_dir_all(pkg_dir.join("src")).expect("create src");
+        let src_file = pkg_dir.join("src/lib.rs");
+        std::fs::write(&src_file, "pub fn ok() {}\n").expect("write lib.rs");
+        std::fs::write(
+            pkg_dir.join("Cargo.toml"),
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write Cargo.toml");
+
+        let out_dir = dir.path().join("target/debug/deps");
+        std::fs::create_dir_all(&out_dir).expect("out_dir");
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "pkg",
+            "--crate-type",
+            "lib",
+            "--edition=2021",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "metadata=trunc123",
+            "-C",
+            "extra-filename=-trunc123",
+            "--out-dir",
+            out_dir.to_str().expect("out_dir"),
+            src_file.to_str().expect("src_file"),
+        ]))
+        .expect("parse");
+        std::fs::write(parsed.output_rmeta_path().expect("rmeta"), b"rmeta").expect("rmeta");
+        std::fs::write(parsed.output_rlib_path().expect("rlib"), b"rlib").expect("rlib");
+        std::fs::write(
+            parsed.output_dep_info_path().expect("dep-info"),
+            format!(
+                "{}: src/lib.rs\n",
+                parsed.output_rlib_path().unwrap().display()
+            ),
+        )
+        .expect("dep-info");
+
+        let mut config = env_base_test_config(&dir);
+        config.artifact_cache_max_bytes = u64::MAX;
+        config.cache.remote = false;
+        let tc = crate::toolchain::BuildToolchain::for_tests_with_facts(
+            "aarch64-apple-darwin",
+            "1.91.1",
+        )
+        .await;
+        let env_cache = super::WrapperEnvCache::for_session(
+            Some(config.clone()),
+            tc,
+            crate::index::HeldSlices::default(),
+            crate::toolchain::ToolchainFileHashCache::default(),
+        );
+        let settled = std::sync::Arc::new(crate::facade::ServeMapSignal::settled());
+        let ctx = serve_ctx(&settled);
+        let inv_env = crate::daemon::wrapper::InvocationEnv {
+            manifest_dir: Some(crate::daemon::session::os_bytes::encode(
+                pkg_dir.as_os_str(),
+            )),
+            ..crate::daemon::wrapper::InvocationEnv::in_dir(&pkg_dir)
+        };
+        let post = super::PostCompile {
+            parsed: Some(parsed),
+            driver: crate::toolchain::InvocationDriver::Rustc,
+            env: inv_env,
+            compile_time: std::time::Duration::from_millis(5),
+            diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
+            diagnostics_truncated: true,
+            capture_diagnostics: true,
+            owes_miss: false,
+        };
+        let base = env_cache.base().await.expect("base");
+        let built = super::finish_rustc_compile(&post, true, Some(&base), &env_cache, &ctx)
+            .await
+            .expect("finish_rustc_compile")
+            .expect("unit identity still resolves");
+        let entry_key = crate::artifact_cache::LocalEntryKey::fingerprinted(
+            &built.identity.c_metadata,
+            &built.local_fingerprint,
+        );
+        let loaded = crate::artifact_cache::load_cached_bundle_in_tiers(
+            &config,
+            &crate::fetch::FetchRequest {
+                target: "aarch64-apple-darwin",
+                rustc_version: "1.91.1",
+                c_metadata: entry_key.as_str(),
+            },
+            &[crate::state_db::CacheTier::Local],
+        )
+        .await
+        .expect("load local");
+        assert!(
+            loaded.is_none(),
+            "truncated diagnostics must fail closed and refuse storing into local cache"
+        );
     }
 }

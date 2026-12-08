@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::daemon::wrapper::InvocationEnv;
-use crate::toolchain::BuildToolchain;
+use crate::toolchain::{BuildToolchain, InvocationDriver};
 
 /// The request field a [`Refusal`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +193,7 @@ impl RefusalPolicy {
 /// build's own facts.
 #[derive(Debug)]
 pub struct VerifiedInvocation {
+    driver: InvocationDriver,
     args: Vec<OsString>,
 }
 
@@ -235,12 +236,7 @@ impl VerifiedInvocation {
         let checked = {
             let toolchain = Arc::clone(toolchain);
             tokio::task::spawn_blocking(move || {
-                let allowed = toolchain.is_rustc(&executable, &cwd)
-                    || (toolchain.is_workspace_wrapper(&executable, &cwd)
-                        && args
-                            .first()
-                            .is_some_and(|rustc| toolchain.is_rustc(rustc, &cwd)));
-                if !allowed {
+                let Some(driver) = toolchain.classify_executable(&executable, &args, &cwd) else {
                     return Err(refuse(
                         Field::Executable,
                         format!(
@@ -249,9 +245,14 @@ impl VerifiedInvocation {
                             rustc.display()
                         ),
                     ));
-                }
-                let expanded = stow_types::rustc::expand_response_files(&args, Some(&cwd));
-                let scan_args = expanded.as_deref().unwrap_or(&args);
+                };
+                let rustc_args = match &driver {
+                    InvocationDriver::Rustc => args.as_slice(),
+                    InvocationDriver::ClippyDriver(_)
+                    | InvocationDriver::CustomWorkspaceWrapper(_) => args.get(1..).unwrap_or(&[]),
+                };
+                let expanded = stow_types::rustc::expand_response_files(rustc_args, Some(&cwd));
+                let scan_args = expanded.as_deref().unwrap_or(rustc_args);
                 let named = out_dir_args(scan_args)
                     .into_iter()
                     .map(PathBuf::from)
@@ -270,29 +271,43 @@ impl VerifiedInvocation {
                         .contain(&path, &cwd)
                         .map_err(|reason| refuse(Field::OutDir, reason))?;
                 }
-                Ok(args)
+                Ok((driver, args))
             })
             .await
         };
-        let args = checked.map_err(|error| {
+        let (driver, args) = checked.map_err(|error| {
             refuse(
                 Field::Executable,
                 format!("the check did not finish: {error}"),
             )
         })??;
-        Ok(Self { args })
+        Ok(Self { driver, args })
     }
 
-    /// Everything after the executable, in order.
+    /// Which compiler driver this verified invocation runs.
     #[must_use]
-    pub fn args(&self) -> &[OsString] {
-        &self.args
+    pub const fn driver(&self) -> &InvocationDriver {
+        &self.driver
     }
 
-    /// Take the arguments.
+    /// The `rustc` arguments passed to the compiler: all of `args` when
+    /// running `rustc` directly, or `args[1..]` (after the leading wrapped
+    /// `rustc` executable) when running `clippy-driver` or another workspace
+    /// wrapper.
     #[must_use]
-    pub fn into_args(self) -> Vec<OsString> {
-        self.args
+    pub fn rustc_args(&self) -> &[OsString] {
+        match &self.driver {
+            InvocationDriver::Rustc => &self.args,
+            InvocationDriver::ClippyDriver(_) | InvocationDriver::CustomWorkspaceWrapper(_) => {
+                self.args.get(1..).unwrap_or(&[])
+            }
+        }
+    }
+
+    /// Consume the verified invocation into its driver and raw arguments.
+    #[must_use]
+    pub fn into_parts(self) -> (InvocationDriver, Vec<OsString>) {
+        (self.driver, self.args)
     }
 }
 

@@ -34,34 +34,44 @@ pub struct UnusedExternsRequest {
     pub lint_flags: Vec<String>,
 }
 
-/// Captured `{"$message_type":"unused_extern",…}` stderr notifications from a
-/// real rustc invocation together with the request flags that produced them
-/// (stow#1871).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnusedExternsRecord {
-    /// The `--json=…unused-externs…` mode and relevant lint flags active when
-    /// rustc ran.
-    pub request: UnusedExternsRequest,
-    /// Complete JSON lines emitted on stderr whose `"$message_type"` is
-    /// `"unused_extern"` (empty when the lint was effectively allowed).
-    pub lines: Vec<String>,
-}
-
 /// Whether `line` is a complete rustc JSON stderr message with
-/// `"$message_type": "unused_extern"`.
+/// `"$message_type": "artifact"`.
 #[must_use]
-pub fn is_unused_extern_json_line(line: &str) -> bool {
+pub fn is_artifact_notification_json_line(line: &str) -> bool {
     #[derive(Deserialize)]
     struct Envelope<'a> {
         #[serde(rename = "$message_type")]
         message_type: &'a str,
     }
 
-    if !line.contains("\"unused_extern\"") {
+    if !line.contains("\"artifact\"") {
         return false;
     }
     serde_json::from_str::<Envelope<'_>>(line)
-        .is_ok_and(|envelope| envelope.message_type == "unused_extern")
+        .is_ok_and(|envelope| envelope.message_type == "artifact")
+}
+
+/// Remove only complete `{"$message_type":"artifact",…}` JSON lines from
+/// captured rustc `stderr`.
+///
+/// Preserves every other line (diagnostics, warnings, clippy lints,
+/// `unused_extern`, `future_incompat`, `timings`, non-JSON or non-UTF-8 lines)
+/// with their exact original bytes, line endings, and order.
+#[must_use]
+pub fn strip_artifact_notification_lines(stderr: &[u8]) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(stderr.len());
+    for line_with_ending in stderr.split_inclusive(|&byte| byte == b'\n') {
+        let stripped = line_with_ending
+            .strip_suffix(b"\n")
+            .unwrap_or(line_with_ending);
+        let stripped = stripped.strip_suffix(b"\r").unwrap_or(stripped);
+        let is_artifact =
+            std::str::from_utf8(stripped).is_ok_and(is_artifact_notification_json_line);
+        if !is_artifact {
+            kept.extend_from_slice(line_with_ending);
+        }
+    }
+    kept
 }
 
 /// The subset of a rustc command line that determines cache identity and
@@ -95,6 +105,14 @@ pub struct ParsedRustcArgs {
     pub emit: BTreeSet<String>,
     /// `--json` kinds, deduplicated.
     pub json: BTreeSet<String>,
+    /// `--error-format` value when explicitly supplied.
+    pub error_format: Option<String>,
+    /// `--color` value when explicitly supplied.
+    pub color: Option<String>,
+    /// `--diagnostic-width` value when explicitly supplied.
+    pub diagnostic_width: Option<String>,
+    /// Whether `-v` or `--verbose` was passed.
+    pub verbose: bool,
     /// Canonicalized lint flags affecting `unused_crate_dependencies`
     /// (`--cap-lints` and lint-level flags targeting `unused_crate_dependencies`
     /// or `warnings`), in argv order (stow#1871).
@@ -244,6 +262,10 @@ impl ParsedRustcArgs {
             check_cfgs: Vec::new(),
             emit: BTreeSet::new(),
             json: BTreeSet::new(),
+            error_format: None,
+            color: None,
+            diagnostic_width: None,
+            verbose: false,
             unused_externs_lint_flags: Vec::new(),
             cap_lints: Vec::new(),
             lint_flags: Vec::new(),
@@ -1145,15 +1167,17 @@ fn apply_rustc_arg<'a>(
             parse_json_kinds(next_str(iter, "--json")?, parsed);
         }
         "--error-format" => {
-            let _ = next_str(iter, "--error-format")?;
+            parsed.error_format = Some(next_str(iter, "--error-format")?.to_owned());
         }
         "--color" => {
-            let _ = next_str(iter, "--color")?;
+            parsed.color = Some(next_str(iter, "--color")?.to_owned());
         }
         "--diagnostic-width" => {
-            let _ = next_str(iter, "--diagnostic-width")?;
+            parsed.diagnostic_width = Some(next_str(iter, "--diagnostic-width")?.to_owned());
         }
-        "-v" | "--verbose" => {}
+        "-v" | "--verbose" => {
+            parsed.verbose = true;
+        }
         "--cap-lints" => {
             apply_cap_lints(next_str(iter, "--cap-lints")?, parsed);
         }
@@ -1267,10 +1291,16 @@ fn apply_attached_arg(arg: &str, parsed: &mut ParsedRustcArgs) -> Result<(), Str
         parse_json_kinds(value, parsed);
         return Ok(());
     }
-    if arg.starts_with("--error-format=")
-        || arg.starts_with("--color=")
-        || arg.starts_with("--diagnostic-width=")
-    {
+    if let Some(value) = arg.strip_prefix("--error-format=") {
+        parsed.error_format = Some(value.to_owned());
+        return Ok(());
+    }
+    if let Some(value) = arg.strip_prefix("--color=") {
+        parsed.color = Some(value.to_owned());
+        return Ok(());
+    }
+    if let Some(value) = arg.strip_prefix("--diagnostic-width=") {
+        parsed.diagnostic_width = Some(value.to_owned());
         return Ok(());
     }
     if apply_attached_lint_arg(arg, parsed) {
@@ -2008,7 +2038,7 @@ src/lib.rs:\n\
 
     use super::{
         ParsedRustcArgs, UncachedReason, UnitClass, UnusedExternsRequest,
-        is_unused_extern_json_line,
+        is_artifact_notification_json_line, strip_artifact_notification_lines,
     };
     use crate::platform::StripLevel;
 
@@ -3437,20 +3467,112 @@ src/lib.rs:\n\
     }
 
     #[test]
-    fn detects_only_unused_extern_json_lines() {
-        assert!(is_unused_extern_json_line(
-            r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#
-        ));
-        assert!(is_unused_extern_json_line(
-            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":["dep_b"]}"#
-        ));
-        assert!(!is_unused_extern_json_line(
+    fn preserves_diagnostic_format_and_verbose_flags_in_both_spellings() {
+        let spaced = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--error-format",
+            "json",
+            "--color",
+            "always",
+            "--diagnostic-width",
+            "120",
+            "-v",
+        ]))
+        .expect("parse spaced flags");
+        assert_eq!(spaced.error_format.as_deref(), Some("json"));
+        assert_eq!(spaced.color.as_deref(), Some("always"));
+        assert_eq!(spaced.diagnostic_width.as_deref(), Some("120"));
+        assert!(spaced.verbose);
+
+        let attached = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--error-format=short",
+            "--color=never",
+            "--diagnostic-width=80",
+            "--verbose",
+        ]))
+        .expect("parse attached flags");
+        assert_eq!(attached.error_format.as_deref(), Some("short"));
+        assert_eq!(attached.color.as_deref(), Some("never"));
+        assert_eq!(attached.diagnostic_width.as_deref(), Some("80"));
+        assert!(attached.verbose);
+
+        let clippy = ParsedRustcArgs::parse(&args(&[
+            "/toolchain/bin/rustc",
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata",
+            "--cfg",
+            "clippy",
+            "-W",
+            "clippy::all",
+            "-D",
+            "warnings",
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+            "-C",
+            "metadata=abc",
+            "--out-dir",
+            "/tmp/out",
+            "src/lib.rs",
+        ]))
+        .expect("parse clippy-driver args");
+        assert_eq!(clippy.unrecognized_flags, [] as [std::string::String; 0]);
+        assert!(clippy.uncacheable_arg_reason().is_none());
+        assert!(clippy.cfgs.contains("clippy"));
+        assert_eq!(
+            clippy.lint_flags,
+            vec![
+                ("-W".to_owned(), "clippy::all".to_owned()),
+                ("-D".to_owned(), "warnings".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn strips_only_artifact_notification_json_lines_preserving_all_other_stderr() {
+        assert!(is_artifact_notification_json_line(
             r#"{"$message_type":"artifact","artifact":"/tmp/a.rlib","emit":"link"}"#
         ));
-        assert!(!is_unused_extern_json_line(
-            r#"{"$message_type":"diagnostic","message":"mentions \"unused_extern\" in text"}"#
+        assert!(!is_artifact_notification_json_line(
+            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":["dep_b"]}"#
         ));
-        assert!(!is_unused_extern_json_line("warning: unused_extern"));
+        assert!(!is_artifact_notification_json_line(
+            r#"{"$message_type":"diagnostic","message":"mentions \"artifact\" in text"}"#
+        ));
+        assert!(!is_artifact_notification_json_line("warning: artifact"));
+
+        let raw = concat!(
+            r#"{"$message_type":"artifact","artifact":"/old/demo.d","emit":"dep-info"}"#,
+            "\n",
+            r#"{"$message_type":"diagnostic","message":"unused variable"}"#,
+            "\n",
+            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":["dep_b"]}"#,
+            "\r\n",
+            r#"{"$message_type":"future_incompat","items":[]}"#,
+            "\n",
+            "plain warning line mentioning artifact\n",
+            r#"{"$message_type":"artifact","artifact":"/old/libdemo.rmeta","emit":"metadata"}"#,
+            "\r\n",
+            r#"{"$message_type":"artifact","artifact":"/old/libdemo.rlib","emit":"link"}"#,
+            "\n",
+            "trailing without newline"
+        );
+        let stripped = strip_artifact_notification_lines(raw.as_bytes());
+        let expected = concat!(
+            r#"{"$message_type":"diagnostic","message":"unused variable"}"#,
+            "\n",
+            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":["dep_b"]}"#,
+            "\r\n",
+            r#"{"$message_type":"future_incompat","items":[]}"#,
+            "\n",
+            "plain warning line mentioning artifact\n",
+            "trailing without newline"
+        );
+        assert_eq!(stripped, expected.as_bytes());
     }
 
     #[test]

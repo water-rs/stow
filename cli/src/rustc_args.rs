@@ -301,13 +301,9 @@ impl BuildRustc {
     }
 }
 
-/// The toolchain's own `rustc`, `<sysroot>/bin/rustc` — the string cargo
-/// hands the build's rustc wrapper when neither `RUSTC` nor `build.rustc`
-/// is set: cargo asks the rustup shim for its real rustc rather than
-/// passing the bare name, and `rustc --print sysroot` answers the same
-/// directory. `rustc` is the executable the probe runs — the build
-/// rustc's [`BuildRustc::executable`].
-async fn sysroot_rustc_executable(rustc: &OsStr, env: &SessionEnv) -> Result<OsString, String> {
+/// The toolchain's sysroot directory reported by `rustc --print sysroot`
+/// under `env`, cached on disk by executable stamp and rustup selection.
+pub async fn rustc_sysroot(rustc: &OsStr, env: &SessionEnv) -> Result<PathBuf, String> {
     let cache_path = probe_cache_file("sysroot", rustc, env);
     let sysroot = if let Some(path) = cache_path.as_deref()
         && let Some(cached) = read_probe_cache(path)
@@ -333,7 +329,22 @@ async fn sysroot_rustc_executable(rustc: &OsStr, env: &SessionEnv) -> Result<OsS
         }
         stdout
     };
-    Ok(Path::new(sysroot.trim())
+    let trimmed = sysroot.trim();
+    if trimmed.is_empty() {
+        return Err("rustc --print sysroot returned empty path".to_owned());
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// The toolchain's own `rustc`, `<sysroot>/bin/rustc` — the string cargo
+/// hands the build's rustc wrapper when neither `RUSTC` nor `build.rustc`
+/// is set: cargo asks the rustup shim for its real rustc rather than
+/// passing the bare name, and `rustc --print sysroot` answers the same
+/// directory. `rustc` is the executable the probe runs — the build
+/// rustc's [`BuildRustc::executable`].
+async fn sysroot_rustc_executable(rustc: &OsStr, env: &SessionEnv) -> Result<OsString, String> {
+    let sysroot = rustc_sysroot(rustc, env).await?;
+    Ok(sysroot
         .join("bin")
         .join(format!("rustc{}", std::env::consts::EXE_SUFFIX))
         .into_os_string())

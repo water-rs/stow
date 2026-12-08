@@ -153,6 +153,17 @@ pub struct InvocationEnv {
     pub vars: Vec<(String, Option<String>)>,
 }
 
+/// Rustc-consumed platform environment variables that affect compilation or
+/// diagnostics and therefore participate in local/bucket fingerprints and
+/// public-cache gating (`stow#1878`, `stow#1879`).
+pub const RUSTC_PLATFORM_ENV_VARS: [&str; 5] = [
+    "MACOSX_DEPLOYMENT_TARGET",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "SDKROOT",
+    "RUSTC_BOOTSTRAP",
+    "SOURCE_DATE_EPOCH",
+];
+
 impl InvocationEnv {
     /// The values this process's invocation carries — only ever called in
     /// the facade, which IS the invocation process.
@@ -225,14 +236,7 @@ impl InvocationEnv {
     /// GHCR cache (`stow#1878`).
     #[must_use]
     pub fn has_non_canonical_platform_env(&self) -> bool {
-        const PLATFORM_ENV_VARS: [&str; 5] = [
-            "RUSTC_BOOTSTRAP",
-            "MACOSX_DEPLOYMENT_TARGET",
-            "IPHONEOS_DEPLOYMENT_TARGET",
-            "SDKROOT",
-            "SOURCE_DATE_EPOCH",
-        ];
-        PLATFORM_ENV_VARS
+        RUSTC_PLATFORM_ENV_VARS
             .iter()
             .any(|name| match self.lookup_var(name) {
                 None => false,
@@ -250,6 +254,18 @@ impl InvocationEnv {
         self.vars
             .retain(|(existing, _)| !stow_types::env_name::eq(existing, &name));
         self.vars.push((name, Some(value)));
+        self
+    }
+
+    /// Return a copy with `(name, None)` (representing a non-UTF-8 value)
+    /// added or replaced in `vars`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_non_utf8_var(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.vars
+            .retain(|(existing, _)| !stow_types::env_name::eq(existing, &name));
+        self.vars.push((name, None));
         self
     }
 
@@ -322,6 +338,31 @@ pub struct Plan {
     pub env: InvocationEnv,
 }
 
+/// Captured compiler diagnostics (`stdout` and `stderr`) from a successful
+/// `rustc` / `clippy-driver` compilation.
+///
+/// Persisted immutably with the local cache entry and replayed verbatim on
+/// cache hits (`stow#1879`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RustcDiagnostics {
+    /// Captured standard output bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stdout: Vec<u8>,
+    /// Captured standard error bytes (with `"$message_type":"artifact"` JSON
+    /// notification lines stripped before persistence when `--json=…artifacts…`
+    /// was requested).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stderr: Vec<u8>,
+}
+
+impl RustcDiagnostics {
+    /// Whether both `stdout` and `stderr` are empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.stdout.is_empty() && self.stderr.is_empty()
+    }
+}
+
 /// The facade reporting the compile the session asked for. The session
 /// answers it with a receipt that precedes its bookkeeping.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -331,11 +372,15 @@ pub struct Compiled {
     /// How long rustc ran, in milliseconds: the compile time a later local
     /// hit on this unit saves.
     pub compile_millis: u64,
-    /// Complete `{"$message_type":"unused_extern",…}` JSON lines rustc wrote
-    /// to stderr when [`CompileCommand::capture_unused_externs`] was set;
-    /// `None` when stderr capture was not requested (stow#1871).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unused_extern_lines: Option<Vec<String>>,
+    /// Captured `stdout` and `stderr` bytes emitted by `rustc` /
+    /// `clippy-driver` when [`CompileCommand::capture_diagnostics`] was set.
+    #[serde(default, skip_serializing_if = "RustcDiagnostics::is_empty")]
+    pub diagnostics: RustcDiagnostics,
+    /// Whether captured diagnostics exceeded the capture cap, meaning the
+    /// daemon must not store the entry in local cache because diagnostics
+    /// cannot be replayed verbatim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostics_truncated: bool,
 }
 
 /// One keyed C/C++ compile as the wrapper computed it: the key covers
@@ -736,26 +781,21 @@ pub struct BuildScriptRecordRequest {
     pub stdout: Vec<u8>,
 }
 
-/// The rustc artifact-notification lines a served invocation owes cargo.
+/// The `stdout` and `stderr` bytes a served `rustc` / `clippy-driver`
+/// invocation owes cargo.
 ///
-/// Each entry is one complete `{"$message_type":"artifact",…}` line —
-/// the JSON message rustc itself would have printed under
-/// `--json=…artifacts…`. The session computes them because it holds
-/// the serve decision, but only the process cargo spawned may write
-/// them: cargo reads artifact notifications from its own child's stderr,
-/// so the lines travel with the `Served` answer and the facade prints
-/// them just before it exits (stow#633). An invocation whose `--json`
-/// set lacks `artifacts` carries an empty set.
+/// Replays verbatim diagnostics with any synthesized `--json=…artifacts…` lines
+/// interleaved in rustc emission order (`stow#633`, `stow#1879`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct ArtifactNotifications(pub Vec<String>);
-
-impl ArtifactNotifications {
-    /// The notification lines, each a complete JSON message without its
-    /// terminating newline.
-    pub fn lines(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(String::as_str)
-    }
+pub struct ServedOutput {
+    /// Raw `stdout` bytes to replay verbatim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stdout: Vec<u8>,
+    /// Raw `stderr` bytes to replay verbatim (including synthesized
+    /// `{"$message_type":"artifact",…}` lines when `--json=…artifacts…` was
+    /// requested).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stderr: Vec<u8>,
 }
 
 /// The compile a wrapper runs, as the deciding process fixed it: the
@@ -767,11 +807,12 @@ pub struct CompileCommand {
     pub executable: Vec<u8>,
     /// Everything after the executable, in order.
     pub args: Vec<Vec<u8>>,
-    /// When `true`, the wrapper forwards rustc's stderr live while extracting
-    /// complete `{"$message_type":"unused_extern",…}` JSON lines to return in
-    /// [`Compiled::unused_extern_lines`] (stow#1871).
+    /// When `true`, the wrapper pipes and forwards both `stdout` and `stderr`
+    /// live while tee-capturing them up to the capture cap to return in
+    /// [`Compiled::diagnostics`] / [`Compiled::diagnostics_truncated`]
+    /// (`stow#1879`).
     #[serde(default)]
-    pub capture_unused_externs: bool,
+    pub capture_diagnostics: bool,
 }
 
 impl CompileCommand {
@@ -781,7 +822,7 @@ impl CompileCommand {
         Self {
             executable: os_bytes::encode(executable),
             args: args.iter().map(|arg| os_bytes::encode(arg)).collect(),
-            capture_unused_externs: false,
+            capture_diagnostics: false,
         }
     }
 
@@ -808,9 +849,10 @@ impl CompileCommand {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Answer {
     /// The unit's outputs are in the target directory; the facade exits 0
-    /// without running rustc. The payload is the artifact-notification
-    /// lines the facade owes cargo's stderr first (stow#633).
-    Served(ArtifactNotifications),
+    /// without running rustc. The payload carries the exact `stdout` and
+    /// `stderr` bytes (including synthesized artifact notifications) the
+    /// facade owes cargo first (`stow#633`, `stow#1879`).
+    Served(ServedOutput),
     /// Nothing serves this unit. The facade runs exactly the command in
     /// the answer and then sends [`Compiled`] on the same connection,
     /// which holds the compile until it does.
@@ -925,7 +967,7 @@ impl Plan {
 mod tests {
     use std::ffi::OsString;
 
-    use super::{Answer, ArtifactNotifications, Plan, Request};
+    use super::{Answer, Plan, Request, ServedOutput};
 
     /// The messages cross a process boundary as JSON.
     fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned>(message: &T) -> T {
@@ -948,19 +990,24 @@ mod tests {
         assert_eq!(decoded.args().expect("args"), vec!["--crate-name", "serde"]);
     }
 
-    /// The artifact-notification lines a served unit owes cargo ride the
-    /// answer itself (stow#633).
+    /// The output bytes a served unit owes cargo ride the answer itself
+    /// (`stow#633`, `stow#1879`).
     #[test]
-    fn a_served_answer_round_trips_its_notifications() {
-        let lines = ArtifactNotifications(vec![
-            r#"{"$message_type":"artifact","artifact":"/tmp/out/libserde-abc.rmeta","emit":"metadata"}"#
-                .to_owned(),
-            r#"{"$message_type":"artifact","artifact":"/tmp/out/libserde-abc.rlib","emit":"link"}"#
-                .to_owned(),
-        ]);
+    fn a_served_answer_round_trips_its_output() {
+        let output = ServedOutput {
+            stdout: b"hello\n".to_vec(),
+            stderr: concat!(
+                r#"{"$message_type":"artifact","artifact":"/tmp/out/libserde-abc.rmeta","emit":"metadata"}"#,
+                "\n",
+                r#"{"$message_type":"artifact","artifact":"/tmp/out/libserde-abc.rlib","emit":"link"}"#,
+                "\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        };
         assert_eq!(
-            round_trip(&Answer::Served(lines.clone())),
-            Answer::Served(lines)
+            round_trip(&Answer::Served(output.clone())),
+            Answer::Served(output)
         );
     }
 }

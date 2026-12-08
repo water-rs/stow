@@ -25,9 +25,9 @@ use super::{RunDir, Settings};
 use crate::daemon::session::handler::CONNECTION_DRAIN_BUDGET;
 use crate::daemon::session::os_bytes;
 use crate::daemon::wrapper::{
-    Answer, ArtifactNotifications, BuildEnvironment, BuildScriptPlanRequest,
-    BuildScriptRecordRequest, CcCompiled, CcDiagnostics, CcPlanRequest, CcPreprocessedRequest,
-    Compiled, Plan,
+    Answer, BuildEnvironment, BuildScriptPlanRequest, BuildScriptRecordRequest, CcCompiled,
+    CcDiagnostics, CcPlanRequest, CcPreprocessedRequest, Compiled, Plan, RustcDiagnostics,
+    ServedOutput,
 };
 
 /// The variable a build's driver exports so its wrappers find the build's
@@ -554,10 +554,10 @@ pub enum CcPlanDecision {
 /// What the daemon decided for a rustc invocation.
 #[derive(Debug)]
 pub enum Decision {
-    /// The outputs are already in place; exit 0 after writing the
-    /// artifact-notification lines cargo is owed to this process's stderr
-    /// (stow#633).
-    Served(ArtifactNotifications),
+    /// The outputs are already in place; exit 0 after writing the replayed
+    /// `stdout` and `stderr` bytes (including synthesized artifact
+    /// notifications) cargo is owed (`stow#633`, `stow#1879`).
+    Served(ServedOutput),
     /// Run exactly this command — the build's own arguments are already in
     /// it — then call [`WrapperConnection::report`] with its outcome on
     /// this connection.
@@ -566,9 +566,9 @@ pub enum Decision {
         executable: OsString,
         /// Its arguments.
         args: Vec<OsString>,
-        /// Whether to tee rustc's stderr and return extracted
-        /// `unused_extern` JSON lines in the report (stow#1871).
-        capture_unused_externs: bool,
+        /// Whether to pipe and tee `stdout` and `stderr` live and return
+        /// captured diagnostics in the report (`stow#1879`).
+        capture_diagnostics: bool,
     },
 }
 
@@ -1329,11 +1329,11 @@ pub trait Conversation {
             crate::daemon::wrapper::InvocationEnv::current(),
         );
         match Conversation::exchange(self, &WrapperRequest::Plan(plan))? {
-            Answer::Served(notifications) => Ok(Decision::Served(notifications)),
+            Answer::Served(output) => Ok(Decision::Served(output)),
             Answer::Compile(command) => Ok(Decision::Compile {
                 executable: command.executable()?,
                 args: command.args()?,
-                capture_unused_externs: command.capture_unused_externs,
+                capture_diagnostics: command.capture_diagnostics,
             }),
             Answer::Failed { message } => Err(message),
             other => Err(format!(
@@ -1354,12 +1354,14 @@ pub trait Conversation {
         &mut self,
         success: bool,
         compile_time: Duration,
-        unused_extern_lines: Option<Vec<String>>,
+        diagnostics: RustcDiagnostics,
+        diagnostics_truncated: bool,
     ) -> std::result::Result<(), String> {
         let report = Compiled {
             success,
             compile_millis: crate::duration_millis(compile_time),
-            unused_extern_lines,
+            diagnostics,
+            diagnostics_truncated,
         };
         match Conversation::exchange(self, &WrapperRequest::Compiled(report))? {
             Answer::Received => Ok(()),
