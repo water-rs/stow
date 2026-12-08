@@ -712,6 +712,7 @@ pub fn collect_compiler_ambient_env() -> Vec<(OsString, OsString)> {
 /// Freshly written files (e.g. build-script generated headers or rapid test
 /// edits) are always hashed directly so coarse filesystem mtime ticks can
 /// never produce a stale hit.
+#[cfg(unix)]
 const FILE_MEMO_MIN_AGE: Duration = Duration::from_secs(2);
 const MAX_CACHED_FINGERPRINTS: usize = 256;
 const MAX_CACHED_FILE_HASHES: usize = 16_384;
@@ -5526,7 +5527,6 @@ mod tests {
 
     use std::ffi::OsString;
     use std::path::PathBuf;
-    #[cfg(unix)]
     use std::time::Duration;
 
     use super::{DepfileMode, DepfileTarget, ParsedCcInvocation};
