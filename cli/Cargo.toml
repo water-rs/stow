@@ -50,9 +50,9 @@ smol = "2"
 tempfile = "3"
 toml_edit = "0.25"
 cargo-config2 = "0.1"
-# `head_id` resolves a checkout's reset commit — the git source's
-# identity input (stow#1006).
-gix = { version = "0.85", default-features = false, features = ["sha1"] }
+# `head_id` and `status` resolve a checkout's reset commit and verify clean
+# worktree/submodule state — the git source's identity input (stow#1006, stow#1880).
+gix = { version = "0.85", default-features = false, features = ["sha1", "status"] }
 url = "2"
 zenwave.workspace = true
 toml.workspace = true

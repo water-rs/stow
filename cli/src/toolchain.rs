@@ -21,10 +21,15 @@ use same_file::Handle;
 use crate::rustc_args::{self, BuildRustc};
 use crate::session_env::SessionEnv;
 
-/// Only memoize toolchain file hashes once the file's mtime is older than this
+/// Only memoize file hashes once the file's mtime is older than this
 /// margin so same-second edits in rebuilds or tests never collide with
 /// filesystem mtime granularity.
 const SETTLED_MTIME_MARGIN: Duration = Duration::from_secs(2);
+
+/// Upper bound on in-memory memoized file hashes per daemon cache directory
+/// so long-lived daemons hashing source files across many workspaces stay
+/// bounded in memory without eviction lock contention.
+const MAX_CACHED_FILE_HASHES: usize = 65_536;
 
 /// Which compiler driver a verified invocation runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,10 +133,14 @@ impl ToolchainFileHashCache {
         }
         let digest = blake3_file_uncached(&canonical)?;
         if settled {
-            self.hashes
+            let mut guard = self
+                .hashes
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, digest);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= MAX_CACHED_FILE_HASHES {
+                guard.clear();
+            }
+            guard.insert(key, digest);
         }
         Ok(digest)
     }

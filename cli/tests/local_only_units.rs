@@ -1782,3 +1782,860 @@ fn custom_rustc_workspace_wrapper_bypasses_cache_completely() {
         "custom RUSTC_WORKSPACE_WRAPPER unit must still never be stored in local cache"
     );
 }
+
+fn run_built_bin(target: &Path, profile_dir: &str, bin_name: &str) -> String {
+    let exe = target
+        .join(profile_dir)
+        .join(format!("{bin_name}{}", std::env::consts::EXE_SUFFIX));
+    let output = std::process::Command::new(&exe)
+        .output()
+        .unwrap_or_else(|error| panic!("run built binary {}: {error}", exe.display()));
+    assert!(
+        output.status.success(),
+        "built binary {} failed:\nstdout:\n{}\nstderr:\n{}",
+        exe.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Issue #1880: compiler-driven `rustc --emit=dep-info` input discovery tracks
+/// out-of-package `include_str!("../...")` and `#[path = "../..."]` files,
+/// invalidates both local cache and Cargo `.d` fingerprints on edits, and still
+/// shares local cache hits across separate checkouts via relative normalization.
+#[test]
+fn out_of_package_include_str_and_path_attr_invalidate_and_hit_across_checkouts() {
+    let scenario = Scenario::new();
+
+    let setup_checkout = |checkout_name: &str, txt: &str, rs_val: u32| -> PathBuf {
+        let base = scenario.project_dir(checkout_name);
+        std::fs::write(base.join("shared.txt"), txt).unwrap();
+        std::fs::write(
+            base.join("shared.rs"),
+            format!("pub fn external_num() -> u32 {{ {rs_val} }}\n"),
+        )
+        .unwrap();
+        let pkg = base.join("pkg");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"ext_inputs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("src/lib.rs"),
+            "#[path = \"../../shared.rs\"]\nmod ext_mod;\n\
+             pub fn message() -> String {\n\
+                 format!(\"{}:{}\", include_str!(\"../../shared.txt\").trim(), ext_mod::external_num())\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("src/main.rs"),
+            "fn main() { println!(\"{}\", ext_inputs::message()); }\n",
+        )
+        .unwrap();
+        stow_setup_in(&pkg, scenario.cargo_home.path());
+        pkg
+    };
+
+    let pkg_a = setup_checkout("checkout_a", "hello", 10);
+    let (run1, target1) = scenario.build(
+        &pkg_a,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "ext_inputs"));
+    assert_eq!(run_built_bin(&target1, "debug", "ext_inputs"), "hello:10");
+
+    // Identical separate checkout hits local cache across worktrees!
+    let pkg_b = setup_checkout("checkout_b", "hello", 10);
+    let (run2, target2) = scenario.build(
+        &pkg_b,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        logged(&stderr_of(&run2), SERVED_LOCALLY, "ext_inputs"),
+        "identical checkout with out-of-package inputs must hit local cache:\n{}",
+        stderr_of(&run2)
+    );
+    assert_eq!(run_built_bin(&target2, "debug", "ext_inputs"), "hello:10");
+
+    // Reusing target2 after cache hit with no edits stays fresh in Cargo.
+    let run2_fresh = scenario.build_in_target(
+        scenario.cache.path(),
+        &pkg_b,
+        &target2,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        !stderr_of(&run2_fresh).contains("Compiling ext_inputs"),
+        "rebuilding unchanged checkout after hit must remain fresh:\n{}",
+        stderr_of(&run2_fresh)
+    );
+
+    // Edit out-of-package `../shared.txt` and rebuild IN THE SAME target2:
+    // `.d` dep-info must trigger Cargo rebuild AND stow must miss stale cache!
+    std::fs::write(pkg_b.parent().unwrap().join("shared.txt"), "updated").unwrap();
+    let run3 = scenario.build_in_target(
+        scenario.cache.path(),
+        &pkg_b,
+        &target2,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        !logged(&stderr_of(&run3), SERVED_LOCALLY, "ext_inputs"),
+        "editing out-of-package include_str! file must invalidate local cache:\n{}",
+        stderr_of(&run3)
+    );
+    assert_eq!(run_built_bin(&target2, "debug", "ext_inputs"), "updated:10");
+
+    // Edit out-of-package `#[path = "../../shared.rs"]` and build into a clean target dir:
+    std::fs::write(
+        pkg_b.parent().unwrap().join("shared.rs"),
+        "pub fn external_num() -> u32 { 99 }\n",
+    )
+    .unwrap();
+    let (run4, target4) = scenario.build(
+        &pkg_b,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        !logged(&stderr_of(&run4), SERVED_LOCALLY, "ext_inputs"),
+        "editing out-of-package #[path] module must invalidate local cache:\n{}",
+        stderr_of(&run4)
+    );
+    assert_eq!(run_built_bin(&target4, "debug", "ext_inputs"), "updated:99");
+}
+
+/// Issue #1880: `src/target/mod.rs` and nested fixture directories containing a
+/// `Cargo.toml` are discovered by `rustc --emit=dep-info` and invalidate the
+/// local cache on edit (no longer skipped by heuristic directory filters).
+#[test]
+fn src_target_module_and_nested_fixture_cargo_toml_are_not_skipped() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("nested_inputs");
+    std::fs::create_dir_all(project.join("src/target")).unwrap();
+    std::fs::create_dir_all(project.join("fixtures/sub")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"nested_inputs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/target/mod.rs"),
+        "pub fn val() -> &'static str { \"target-v1\" }\n",
+    )
+    .unwrap();
+    // Nested fixture crate with its own `Cargo.toml`!
+    std::fs::write(
+        project.join("fixtures/sub/Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("fixtures/sub/data.txt"), "fixture-v1").unwrap();
+    std::fs::write(
+        project.join("src/lib.rs"),
+        "mod target;\n\
+         pub fn report() -> String {\n\
+             format!(\"{}:{}\", target::val(), include_str!(\"../fixtures/sub/data.txt\").trim())\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/main.rs"),
+        "fn main() { println!(\"{}\", nested_inputs::report()); }\n",
+    )
+    .unwrap();
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    let (run1, target1) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "nested_inputs"));
+    assert_eq!(
+        run_built_bin(&target1, "debug", "nested_inputs"),
+        "target-v1:fixture-v1"
+    );
+
+    // Warm build hits local cache.
+    let (run2, target2) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(logged(&stderr_of(&run2), SERVED_LOCALLY, "nested_inputs"));
+    assert_eq!(
+        run_built_bin(&target2, "debug", "nested_inputs"),
+        "target-v1:fixture-v1"
+    );
+
+    // Edit `src/target/mod.rs` -> MUST MISS and produce updated output.
+    std::fs::write(
+        project.join("src/target/mod.rs"),
+        "pub fn val() -> &'static str { \"target-v2\" }\n",
+    )
+    .unwrap();
+    let (run3, target3) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        !logged(&stderr_of(&run3), SERVED_LOCALLY, "nested_inputs"),
+        "editing src/target/mod.rs must invalidate local cache:\n{}",
+        stderr_of(&run3)
+    );
+    assert_eq!(
+        run_built_bin(&target3, "debug", "nested_inputs"),
+        "target-v2:fixture-v1"
+    );
+
+    // Edit `fixtures/sub/data.txt` inside a directory with `Cargo.toml` -> MUST MISS!
+    std::fs::write(project.join("fixtures/sub/data.txt"), "fixture-v2").unwrap();
+    let (run4, target4) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        !logged(&stderr_of(&run4), SERVED_LOCALLY, "nested_inputs"),
+        "editing file inside nested Cargo.toml fixture dir must invalidate local cache:\n{}",
+        stderr_of(&run4)
+    );
+    assert_eq!(
+        run_built_bin(&target4, "debug", "nested_inputs"),
+        "target-v2:fixture-v2"
+    );
+}
+
+/// Issue #1880: paths containing `#` in generated `.d` dep-info files must NOT
+/// be escaped as `\#` (which breaks Cargo dep-info parsing and triggers
+/// infinite rebuilds), and editing the `#`-named file must still invalidate.
+#[test]
+fn hash_character_in_dep_info_path_stays_fresh_and_invalidates_on_edit() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("dir#1").join("hash_pkg");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"hash_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/note#1.txt"), "hash-v1").unwrap();
+    std::fs::write(
+        project.join("src/lib.rs"),
+        "pub fn note() -> &'static str { include_str!(\"note#1.txt\") }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/main.rs"),
+        "fn main() { println!(\"{}\", hash_pkg::note()); }\n",
+    )
+    .unwrap();
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    // Cold build stores artifact.
+    let (run1, _) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "hash_pkg"));
+
+    // Warm build into a fresh target dir hits local cache and writes `.d`.
+    let (run2, target2) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        logged(&stderr_of(&run2), SERVED_LOCALLY, "hash_pkg"),
+        "warm build with `#` in path must hit local cache:\n{}",
+        stderr_of(&run2)
+    );
+    assert_eq!(run_built_bin(&target2, "debug", "hash_pkg"), "hash-v1");
+
+    // Verify no `.d` file in target2 contains corrupted `\#`.
+    let mut found_hash_dep = false;
+    for entry in walkdir::WalkDir::new(&target2)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if entry.file_type().is_file()
+            && entry.path().extension().and_then(|e| e.to_str()) == Some("d")
+        {
+            let content = std::fs::read_to_string(entry.path()).expect("read .d");
+            assert!(
+                !content.contains("\\#"),
+                ".d file {} must not escape `#` as `\\#`:\n{content}",
+                entry.path().display()
+            );
+            if content.contains("note#1.txt") {
+                found_hash_dep = true;
+            }
+        }
+    }
+    assert!(
+        found_hash_dep,
+        "expected a `.d` file referencing note#1.txt"
+    );
+
+    // Re-running in the SAME target2 with no changes must stay fresh in Cargo!
+    let run3 = scenario.build_in_target(
+        scenario.cache.path(),
+        &project,
+        &target2,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        !stderr_of(&run3).contains("Compiling hash_pkg"),
+        "path with `#` must not cause spurious Cargo rebuilds after cache hit:\n{}",
+        stderr_of(&run3)
+    );
+
+    // Editing `note#1.txt` in the SAME target2 must invalidate Cargo & stow!
+    std::fs::write(project.join("src/note#1.txt"), "hash-v2").unwrap();
+    let run4 = scenario.build_in_target(
+        scenario.cache.path(),
+        &project,
+        &target2,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        !logged(&stderr_of(&run4), SERVED_LOCALLY, "hash_pkg"),
+        "editing `#`-named file must invalidate local cache:\n{}",
+        stderr_of(&run4)
+    );
+    assert_eq!(run_built_bin(&target2, "debug", "hash_pkg"), "hash-v2");
+}
+
+/// Issue #1880: `OUT_DIR` codegen changes on a git dependency (same commit!)
+/// must invalidate the local cache and never serve a stale `.rlib`.
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn git_dependency_out_dir_codegen_changes_invalidate_local_cache() {
+    let scenario = Scenario::new();
+    let home = scenario.root.path().join("git-home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let repo = scenario.root.path().join("gen_git_repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"gen_git_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("build.rs"),
+        "fn main() {\n\
+             println!(\"cargo:rerun-if-env-changed=STOW_GEN_TOKEN\");\n\
+             let tok = std::env::var(\"STOW_GEN_TOKEN\").unwrap_or_else(|_| \"default\".into());\n\
+             let out = std::path::PathBuf::from(std::env::var(\"OUT_DIR\").unwrap());\n\
+             std::fs::write(out.join(\"gen.rs\"), format!(\"pub fn token() -> &'static str {{ {tok:?} }}\\n\")).unwrap();\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+    )
+    .unwrap();
+    let url = commit_git_repo(&repo, &home);
+
+    let project = scenario.project_dir("git_out_consumer");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"git_out_consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\ngen_git_dep = {{ git = \"{url}\" }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/main.rs"),
+        "fn main() { println!(\"{}\", gen_git_dep::token()); }\n",
+    )
+    .unwrap();
+    cargo_fetch(&project, scenario.cargo_home.path());
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    // Build 1: STOW_GEN_TOKEN=alpha -> cold compile & store.
+    let (run1, target1) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("STOW_GEN_TOKEN", "alpha")],
+    );
+    assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "gen_git_dep"));
+    assert_eq!(
+        run_built_bin(&target1, "debug", "git_out_consumer"),
+        "alpha"
+    );
+
+    // Build 2: same commit + STOW_GEN_TOKEN=alpha -> HIT local cache!
+    let (run2, target2) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("STOW_GEN_TOKEN", "alpha")],
+    );
+    assert!(
+        logged(&stderr_of(&run2), SERVED_LOCALLY, "gen_git_dep"),
+        "identical git OUT_DIR codegen must hit local cache:\n{}",
+        stderr_of(&run2)
+    );
+    assert_eq!(
+        run_built_bin(&target2, "debug", "git_out_consumer"),
+        "alpha"
+    );
+
+    // Build 3: SAME git commit, different STOW_GEN_TOKEN=beta -> MUST MISS!
+    let (run3, target3) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("STOW_GEN_TOKEN", "beta")],
+    );
+    assert!(
+        !logged(&stderr_of(&run3), SERVED_LOCALLY, "gen_git_dep"),
+        "changed OUT_DIR generated file on git dep must invalidate local cache:\n{}",
+        stderr_of(&run3)
+    );
+    assert_eq!(run_built_bin(&target3, "debug", "git_out_consumer"), "beta");
+
+    // Build 4: back to STOW_GEN_TOKEN=alpha -> HIT cached alpha variant!
+    let (run4, target4) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("STOW_GEN_TOKEN", "alpha")],
+    );
+    assert!(
+        logged(&stderr_of(&run4), SERVED_LOCALLY, "gen_git_dep"),
+        "returning to earlier OUT_DIR variant must hit cached entry:\n{}",
+        stderr_of(&run4)
+    );
+    assert_eq!(
+        run_built_bin(&target4, "debug", "git_out_consumer"),
+        "alpha"
+    );
+}
+
+/// Issue #1880: modifying a native static archive linked via
+/// `-l static:+bundle=<name>` invalidates the local cache and produces the
+/// updated linked symbol in the consumer binary.
+#[test]
+fn bundled_static_lib_archive_modification_invalidates_local_cache() {
+    let scenario = Scenario::new();
+    let native_dir = scenario.project_dir("native_libs");
+    let native_src = native_dir.join("native.rs");
+
+    let build_native_archive = |val: i32| {
+        std::fs::write(
+            &native_src,
+            format!(
+                "#[unsafe(no_mangle)]\npub extern \"C\" fn stow_native_num() -> i32 {{ {val} }}\n"
+            ),
+        )
+        .unwrap();
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--crate-name",
+                "stow_native",
+                "--crate-type",
+                "staticlib",
+                "--edition=2024",
+                "--out-dir",
+                native_dir.to_str().unwrap(),
+                native_src.to_str().unwrap(),
+            ])
+            .status()
+            .expect("compile staticlib");
+        assert!(status.success(), "rustc staticlib compilation failed");
+    };
+    build_native_archive(111);
+
+    let project = scenario.project_dir("static_bundle_ws");
+    std::fs::create_dir_all(project.join("bundled_dep/src")).unwrap();
+    std::fs::create_dir_all(project.join("app/src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"bundled_dep\", \"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("bundled_dep/Cargo.toml"),
+        "[package]\nname = \"bundled_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("bundled_dep/build.rs"),
+        format!(
+            "fn main() {{\n\
+                 println!(\"cargo:rustc-link-search=native={}\");\n\
+                 println!(\"cargo:rustc-link-lib=static:+bundle=stow_native\");\n\
+             }}\n",
+            native_dir.display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("bundled_dep/src/lib.rs"),
+        "extern \"C\" { fn stow_native_num() -> i32; }\n\
+         pub fn value() -> i32 { unsafe { stow_native_num() } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nbundled_dep = { path = \"../bundled_dep\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", bundled_dep::value()); }\n",
+    )
+    .unwrap();
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    // Build 1: cold compile -> outputs 111.
+    let (run1, target1) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "bundled_dep"));
+    assert_eq!(run_built_bin(&target1, "debug", "app"), "111");
+
+    // Build 2: clean target dir, unchanged static archive -> HIT!
+    let (run2, target2) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        logged(&stderr_of(&run2), SERVED_LOCALLY, "bundled_dep"),
+        "unchanged bundled staticlib must hit local cache:\n{}",
+        stderr_of(&run2)
+    );
+    assert_eq!(run_built_bin(&target2, "debug", "app"), "111");
+
+    // Replace the static archive bytes with a new return value -> MUST MISS!
+    build_native_archive(222);
+    let (run3, target3) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        !logged(&stderr_of(&run3), SERVED_LOCALLY, "bundled_dep"),
+        "modified bundled staticlib archive must invalidate local cache:\n{}",
+        stderr_of(&run3)
+    );
+    assert_eq!(run_built_bin(&target3, "debug", "app"), "222");
+}
+
+/// Issue #1880: a proc-macro reading `CARGO_PKG_*` via `std::env::var` (without
+/// `env!` / `# env-dep:`) still invalidates the consumer's local cache when
+/// `Cargo.toml` metadata changes.
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn proc_macro_reading_cargo_pkg_env_invalidates_local_cache() {
+    let scenario = Scenario::new();
+    let ws = scenario.project_dir("pm_cargo_env");
+    std::fs::create_dir_all(ws.join("pm/src")).unwrap();
+    std::fs::create_dir_all(ws.join("consumer/src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pm\", \"consumer\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("pm/Cargo.toml"),
+        "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("pm/src/lib.rs"),
+        "extern crate proc_macro;\n\
+         use proc_macro::TokenStream;\n\n\
+         #[proc_macro]\n\
+         pub fn pkg_desc(_input: TokenStream) -> TokenStream {\n\
+             let desc = std::env::var(\"CARGO_PKG_DESCRIPTION\").unwrap_or_default();\n\
+             format!(\"{desc:?}\").parse().unwrap()\n\
+         }\n",
+    )
+    .unwrap();
+
+    let write_consumer_manifest = |desc: &str| {
+        std::fs::write(
+            ws.join("consumer/Cargo.toml"),
+            format!(
+                "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 description = \"{desc}\"\n\n\
+                 [dependencies]\npm = {{ path = \"../pm\" }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    write_consumer_manifest("alpha-description");
+    std::fs::write(
+        ws.join("consumer/src/lib.rs"),
+        "pub fn desc() -> &'static str { pm::pkg_desc!() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("consumer/src/main.rs"),
+        "fn main() { println!(\"{}\", consumer::desc()); }\n",
+    )
+    .unwrap();
+    stow_setup_in(&ws, scenario.cargo_home.path());
+
+    // Build 1: cold compile (`-p consumer` builds `pm` as a host proc-macro dependency).
+    let (run1, target1) = scenario.build(
+        &ws,
+        &["build", "--offline", "-p", "consumer"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "consumer"));
+    assert_eq!(
+        run_built_bin(&target1, "debug", "consumer"),
+        "alpha-description"
+    );
+
+    // Build 2: clean target dir, same Cargo.toml description -> HIT!
+    let (run2, target2) = scenario.build(
+        &ws,
+        &["build", "--offline", "-p", "consumer"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        logged(&stderr_of(&run2), SERVED_LOCALLY, "consumer"),
+        "unchanged proc-macro consumer must hit local cache:\n{}",
+        stderr_of(&run2)
+    );
+    assert_eq!(
+        run_built_bin(&target2, "debug", "consumer"),
+        "alpha-description"
+    );
+
+    // Change only `description` in consumer/Cargo.toml (`src/lib.rs` untouched!) -> MUST MISS!
+    write_consumer_manifest("beta-description");
+    let (run3, target3) = scenario.build(
+        &ws,
+        &["build", "--offline", "-p", "consumer"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        !logged(&stderr_of(&run3), SERVED_LOCALLY, "consumer"),
+        "changing CARGO_PKG_DESCRIPTION read by proc-macro must invalidate local cache:\n{}",
+        stderr_of(&run3)
+    );
+    assert_eq!(
+        run_built_bin(&target3, "debug", "consumer"),
+        "beta-description"
+    );
+}
+
+/// Issue #1880: on macOS, Rust `dylib` artifacts bake `LC_ID_DYLIB` from
+/// `--out-dir` and `extra-filename` (unless `-C rpath` / `-install_name` is
+/// passed). Release `dylib` builds (no unpacked/packed split-debuginfo sidecars)
+/// hit in the same target dir, miss when non-rpath `out_dir` changes so runtime
+/// execution never fails with `dyld: Library not loaded`, hit across clean
+/// target dirs under `-C rpath`, and fail closed on debug builds with split
+/// debuginfo sidecars.
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn macos_dylib_runtime_loading_and_rpath_cache_behavior() {
+    let scenario = Scenario::new();
+    let ws = scenario.project_dir("macos_dylib_ws");
+    std::fs::create_dir_all(ws.join("dyn_dep/src")).unwrap();
+    std::fs::create_dir_all(ws.join("dyn_app/src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"dyn_dep\", \"dyn_app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("dyn_dep/Cargo.toml"),
+        "[package]\nname = \"dyn_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\ncrate-type = [\"dylib\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("dyn_dep/src/lib.rs"),
+        "pub fn greeting() -> u32 { 4242 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("dyn_app/Cargo.toml"),
+        "[package]\nname = \"dyn_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ndyn_dep = { path = \"../dyn_dep\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("dyn_app/src/main.rs"),
+        "fn main() { println!(\"{}\", dyn_dep::greeting()); }\n",
+    )
+    .unwrap();
+    stow_setup_in(&ws, scenario.cargo_home.path());
+
+    let sysroot_libdir = String::from_utf8(
+        std::process::Command::new("rustc")
+            .args(["--print", "target-libdir"])
+            .output()
+            .expect("rustc --print target-libdir")
+            .stdout,
+    )
+    .expect("utf8 target-libdir")
+    .trim()
+    .to_owned();
+
+    let run_dyn_app = |target: &Path, profile_dir: &str, include_profile_dir: bool| -> String {
+        let exe = target.join(profile_dir).join("dyn_app");
+        let fallback = if include_profile_dir {
+            format!("{}:{sysroot_libdir}", target.join(profile_dir).display())
+        } else {
+            sysroot_libdir.clone()
+        };
+        let output = std::process::Command::new(&exe)
+            .env("DYLD_FALLBACK_LIBRARY_PATH", fallback)
+            .output()
+            .unwrap_or_else(|error| panic!("run {}: {error}", exe.display()));
+        assert!(
+            output.status.success(),
+            "built macOS dylib consumer {} failed:\nstdout:\n{}\nstderr:\n{}",
+            exe.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+
+    // 1. Release build (no debuginfo -> no Apple split-debuginfo sidecars) in target_a.
+    let target_a = scenario.root.path().join("target-dylib-a");
+    let run1 = scenario.build_in_target(
+        scenario.cache.path(),
+        &ws,
+        &target_a,
+        &["build", "--release", "--offline"],
+        &[
+            ("CARGO_INCREMENTAL", "0"),
+            ("RUSTFLAGS", "-C prefer-dynamic"),
+        ],
+    );
+    assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "dyn_dep"));
+    assert_eq!(run_dyn_app(&target_a, "release", false), "4242");
+
+    // 2. Clean target_a and rebuild in the SAME target_a -> HITS local cache and executes cleanly!
+    std::fs::remove_dir_all(&target_a).unwrap();
+    let run2 = scenario.build_in_target(
+        scenario.cache.path(),
+        &ws,
+        &target_a,
+        &["build", "--release", "--offline"],
+        &[
+            ("CARGO_INCREMENTAL", "0"),
+            ("RUSTFLAGS", "-C prefer-dynamic"),
+        ],
+    );
+    assert!(
+        logged(&stderr_of(&run2), SERVED_LOCALLY, "dyn_dep"),
+        "same-target clean rebuild of release macOS dylib must hit local cache:\n{}",
+        stderr_of(&run2)
+    );
+    assert_eq!(run_dyn_app(&target_a, "release", false), "4242");
+
+    // 3. Build in a DIFFERENT target_b (without `-C rpath`) -> MUST MISS so `LC_ID_DYLIB`
+    // points to target_b, NOT target_a! Deleting target_a afterwards proves runtime loading
+    // does not depend on target_a and never fails with `dyld: Library not loaded`.
+    let target_b = scenario.root.path().join("target-dylib-b");
+    let run3 = scenario.build_in_target(
+        scenario.cache.path(),
+        &ws,
+        &target_b,
+        &["build", "--release", "--offline"],
+        &[
+            ("CARGO_INCREMENTAL", "0"),
+            ("RUSTFLAGS", "-C prefer-dynamic"),
+        ],
+    );
+    assert!(
+        !logged(&stderr_of(&run3), SERVED_LOCALLY, "dyn_dep"),
+        "non-rpath macOS dylib in a different out_dir must miss instead of serving stale LC_ID_DYLIB:\n{}",
+        stderr_of(&run3)
+    );
+    std::fs::remove_dir_all(&target_a).unwrap();
+    assert_eq!(run_dyn_app(&target_b, "release", false), "4242");
+
+    // 4. With `-C rpath`, `LC_ID_DYLIB` is `@rpath/libdyn_dep.dylib`, so a
+    // second clean target dir HITS local cache and executes even after the first target dir is deleted!
+    let target_r1 = scenario.root.path().join("target-dylib-rpath-1");
+    let run4 = scenario.build_in_target(
+        scenario.cache.path(),
+        &ws,
+        &target_r1,
+        &["build", "--release", "--offline"],
+        &[
+            ("CARGO_INCREMENTAL", "0"),
+            ("RUSTFLAGS", "-C prefer-dynamic -C rpath"),
+        ],
+    );
+    assert!(!logged(&stderr_of(&run4), SERVED_LOCALLY, "dyn_dep"));
+    assert_eq!(run_dyn_app(&target_r1, "release", true), "4242");
+
+    let target_r2 = scenario.root.path().join("target-dylib-rpath-2");
+    let run5 = scenario.build_in_target(
+        scenario.cache.path(),
+        &ws,
+        &target_r2,
+        &["build", "--release", "--offline"],
+        &[
+            ("CARGO_INCREMENTAL", "0"),
+            ("RUSTFLAGS", "-C prefer-dynamic -C rpath"),
+        ],
+    );
+    assert!(
+        logged(&stderr_of(&run5), SERVED_LOCALLY, "dyn_dep"),
+        "-C rpath macOS dylib must hit across target dirs when extra_filename matches:\n{}",
+        stderr_of(&run5)
+    );
+    std::fs::remove_dir_all(&target_r1).unwrap();
+    assert_eq!(run_dyn_app(&target_r2, "release", true), "4242");
+
+    // 5. Dev profile (with default macOS `-C debuginfo=2 -C split-debuginfo=unpacked`):
+    // Apple dylib with split-debuginfo sidecars must fail closed (never stored/served).
+    let (dev1, dev_target1) = scenario.build(
+        &ws,
+        &["build", "--offline"],
+        &[
+            ("CARGO_INCREMENTAL", "0"),
+            ("RUSTFLAGS", "-C prefer-dynamic"),
+        ],
+    );
+    assert!(!logged(&stderr_of(&dev1), SERVED_LOCALLY, "dyn_dep"));
+    assert_eq!(run_dyn_app(&dev_target1, "debug", false), "4242");
+    let (dev2, dev_target2) = scenario.build(
+        &ws,
+        &["build", "--offline"],
+        &[
+            ("CARGO_INCREMENTAL", "0"),
+            ("RUSTFLAGS", "-C prefer-dynamic"),
+        ],
+    );
+    assert!(
+        !logged(&stderr_of(&dev2), SERVED_LOCALLY, "dyn_dep"),
+        "Apple dylib with split-debuginfo=unpacked sidecars must fail closed and bypass cache:\n{}",
+        stderr_of(&dev2)
+    );
+    assert_eq!(run_dyn_app(&dev_target2, "debug", false), "4242");
+}

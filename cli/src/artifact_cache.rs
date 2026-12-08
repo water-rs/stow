@@ -203,6 +203,10 @@ pub struct LocalBuildArtifact {
     /// How long rustc took to build the outputs, in milliseconds: the compile
     /// time a later local hit on this entry reports as saved.
     pub compile_millis: u64,
+    /// Resolved L1 `LocalEntryKey` computed during local store / dependency
+    /// binding, used to isolate local stable aliases in `deps/` per entry key
+    /// (`stow#1880`).
+    pub resolved_entry_key: Option<LocalEntryKey>,
 }
 
 impl LocalBuildArtifact {
@@ -211,6 +215,25 @@ impl LocalBuildArtifact {
     /// with, so a dependent's binding compares like for like.
     pub fn instance(&self) -> String {
         outputs_instance_digest(self.outputs.iter().map(|output| output.sha256.as_str()))
+    }
+
+    /// Extra-filename suffix (`-<entry_key>`) for local stable aliases in
+    /// `deps/`, isolating fingerprinted and env-scoped variants sharing one
+    /// `c_metadata` from clobbering each other (`stow#1880`).
+    #[must_use]
+    pub fn alias_extra_filename(&self) -> String {
+        if let Some(key) = &self.resolved_entry_key {
+            return format!("-{}", key.as_str());
+        }
+        if !self.local_fingerprint.is_empty() {
+            let key = LocalEntryKey::for_env_deps(
+                &self.identity.c_metadata,
+                &self.local_fingerprint,
+                &self.env_deps,
+            );
+            return format!("-{}", key.as_str());
+        }
+        self.identity.extra_filename.clone()
     }
 }
 
@@ -366,6 +389,24 @@ impl CachedArtifactBundle {
     /// `materialized_outputs` rows compare against (stow#836).
     pub fn instance(&self) -> String {
         outputs_instance_digest(self.outputs.iter().map(|output| output.sha256.as_str()))
+    }
+
+    /// Suffix identifier used when materializing stable/closure aliases into a
+    /// build's `deps/` directory:
+    /// - Remote bundles use their canonical 16-hex `stable_c_metadata`.
+    /// - Local bundles use their full L1 `entry_key` (`{c_metadata}-f<fp16>`
+    ///   or `{c_metadata}-f<fp16>-e<env16>`) so fingerprinted and env-scoped
+    ///   variants sharing one `c_metadata` never clobber each other in `deps/`
+    ///   (`stow#1880`).
+    pub fn stable_alias_identity(&self) -> stow_types::error::Result<String> {
+        if self.provenance == ArtifactProvenance::Local
+            && let Some((_, entry_key)) = self.cache_key.rsplit_once('/')
+            && !entry_key.is_empty()
+            && !entry_key.contains('\\')
+        {
+            return Ok(entry_key.to_owned());
+        }
+        stable_c_metadata_for_compile_key(&self.compile_key)
     }
 }
 
@@ -2180,7 +2221,6 @@ impl LocalEntryKey {
     /// package-metadata vars already folded into `local_fingerprint` (including
     /// empty `env_deps`), otherwise [`Self::env_scoped`] without a
     /// dependency-instance salt (`stow#1881`).
-    #[cfg(test)]
     #[must_use]
     pub fn for_env_deps(c_metadata: &str, local_fingerprint: &str, env_deps: &[EnvDep]) -> Self {
         if env_deps_are_bucket_portable(env_deps) {
@@ -2221,6 +2261,23 @@ pub struct StoredLocalEntry {
     /// env-scoped dependencies and may be uploaded to a shared remote bucket
     /// (with its `env_deps` validated on pull).
     pub bucket_portable: bool,
+}
+
+/// Resolve the exact [`LocalEntryKey`] that `build` binds to (including any
+/// env-scoped dependency salt) without writing to the tier cache, so local
+/// alias isolation uses the exact key even when an entry already exists or
+/// storage is skipped (`stow#1880`).
+pub async fn resolve_local_entry_key(
+    config: &StowConfig,
+    parsed: &ParsedRustcArgs,
+    build: &LocalBuildArtifact,
+    host: &str,
+) -> stow_types::error::Result<Option<LocalEntryKey>> {
+    let Some(binding) = bind_dependency_instances(config, parsed, build, host).await? else {
+        return Ok(None);
+    };
+    let (entry_key, _) = compute_local_entry_key(parsed, build, &binding);
+    Ok(Some(entry_key))
 }
 
 /// Cache the outputs of a successful rustc passthrough build under the same
@@ -2762,7 +2819,8 @@ pub async fn record_materialized_bundle_outputs(
     let updated_at_ms: i64 = db_int(now_millis(), "materialized output timestamp")?;
     let stable_c_metadata = stable_c_metadata_for_compile_key(&bundle.compile_key)?;
     let dependency_identity = stable_c_metadata.as_str();
-    let stable_extra_filename = format!("-{stable_c_metadata}");
+    let alias_id = bundle.stable_alias_identity()?;
+    let stable_extra_filename = format!("-{alias_id}");
     let instance =
         outputs_instance_digest(bundle.outputs.iter().map(|output| output.sha256.as_str()));
     // The entry's own reach: a served local-only bundle keeps marking
@@ -2775,7 +2833,7 @@ pub async fn record_materialized_bundle_outputs(
     let mut paths = Vec::with_capacity(bundle.outputs.len() * 3);
     for file in &bundle.outputs {
         let output_path = crate::inject::expected_output_path(parsed, out_dir, file, host)?;
-        let original_path = crate::inject::original_output_path(out_dir, file)?;
+        let original_path = crate::inject::closure_output_path(out_dir, bundle, file)?;
         let stable_output_path =
             crate::inject::expected_output_path(&stable_parsed, out_dir, file, host)?;
         paths.push(output_path);
@@ -2811,7 +2869,7 @@ pub async fn record_materialized_closure_outputs(
         outputs_instance_digest(bundle.outputs.iter().map(|output| output.sha256.as_str()));
     let mut paths = Vec::with_capacity(bundle.outputs.len());
     for file in &bundle.outputs {
-        paths.push(crate::inject::original_output_path(out_dir, file)?);
+        paths.push(crate::inject::closure_output_path(out_dir, bundle, file)?);
     }
     record_materialized_outputs(
         &connection,
@@ -2869,11 +2927,9 @@ pub async fn record_materialized_local_build_outputs(
     let updated_at_ms: i64 = db_int(now_millis(), "materialized output timestamp")?;
     let dependency_identity = build.identity.c_metadata.as_str();
     let instance = build.instance();
-    let stable_parsed = parsed_with_stable_identity(
-        parsed,
-        &build.identity.c_metadata,
-        &build.identity.extra_filename,
-    );
+    let alias_extra_filename = build.alias_extra_filename();
+    let stable_parsed =
+        parsed_with_stable_identity(parsed, &build.identity.c_metadata, &alias_extra_filename);
 
     // The stable-named invocation is the same unit under another file
     // name, so it names the same outputs: a shape present under one name
@@ -10265,12 +10321,14 @@ pub mod tests {
             overflow_checks: Some(true),
             strip: None,
             native_search_paths: Vec::new(),
+            native_link_search_dirs: Vec::new(),
             library_search_paths: Vec::new(),
             link_libs: Vec::new(),
             bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
             extern_crates,
+            extern_proc_macro: false,
             bare_externs: Vec::new(),
             uncacheable_flags: Vec::new(),
             unrecognized_flags: Vec::new(),
@@ -10361,6 +10419,7 @@ pub mod tests {
             diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
             bucket_eligible: true,
             replace_existing: false,
+            resolved_entry_key: None,
         }
     }
 
@@ -10398,6 +10457,7 @@ pub mod tests {
             overflow_checks: None,
             strip: None,
             native_search_paths: Vec::new(),
+            native_link_search_dirs: Vec::new(),
             library_search_paths: Vec::new(),
             link_libs: Vec::new(),
             bundled_static_libs: Vec::new(),
@@ -10407,6 +10467,7 @@ pub mod tests {
                 crate_name: "colorchoice".to_owned(),
                 path: dependency_rmeta,
             }],
+            extern_proc_macro: false,
             bare_externs: Vec::new(),
             uncacheable_flags: Vec::new(),
             unrecognized_flags: Vec::new(),
@@ -11181,6 +11242,185 @@ pub mod tests {
                 "orphan artifact directory must be removed during recovery"
             );
         });
+    }
+
+    /// Issue #1880: two fingerprinted / env-scoped local cache entries sharing
+    /// the same `c_metadata` produce distinct per-entry-key alias filenames in
+    /// `deps/` and never clobber each other when materialized into the same
+    /// output directory.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn local_stable_aliases_isolate_variants_sharing_c_metadata_by_entry_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(dir.path());
+        let target = "aarch64-apple-darwin";
+        let rustc_version = "1.91.1";
+        let stable_meta = "0123456789abcdef";
+
+        let src_a = dir.path().join("build-a");
+        let src_b = dir.path().join("build-b");
+        std::fs::create_dir_all(&src_a).expect("src_a");
+        std::fs::create_dir_all(&src_b).expect("src_b");
+
+        let parse_in = |out_dir: &Path, cargo_meta: &str| {
+            ParsedRustcArgs::parse(&[
+                std::ffi::OsString::from("--crate-name"),
+                std::ffi::OsString::from("demo"),
+                std::ffi::OsString::from("--crate-type"),
+                std::ffi::OsString::from("rlib"),
+                std::ffi::OsString::from("--emit=dep-info,metadata,link"),
+                std::ffi::OsString::from("-C"),
+                std::ffi::OsString::from(format!("metadata={cargo_meta}")),
+                std::ffi::OsString::from("-C"),
+                std::ffi::OsString::from(format!("extra-filename=-{cargo_meta}")),
+                std::ffi::OsString::from("--out-dir"),
+                out_dir.as_os_str().to_os_string(),
+            ])
+            .expect("parse")
+        };
+        let parsed_a = parse_in(&src_a, "cargoaaaa");
+        let parsed_b = parse_in(&src_b, "cargobbbb");
+
+        std::fs::write(parsed_a.output_rlib_path().unwrap(), b"variant-A-rlib").unwrap();
+        std::fs::write(parsed_a.output_rmeta_path().unwrap(), b"variant-A-rmeta").unwrap();
+        std::fs::write(parsed_b.output_rlib_path().unwrap(), b"variant-B-rlib").unwrap();
+        std::fs::write(parsed_b.output_rmeta_path().unwrap(), b"variant-B-rmeta").unwrap();
+
+        let make_build = |parsed: &ParsedRustcArgs, fp: &str, env_val: &str| {
+            let identity = stow_types::public_cache::StableUnitIdentity {
+                compile_key: format!("{stable_meta}{stable_meta}"),
+                c_metadata: stable_meta.to_owned(),
+                extra_filename: format!("-{stable_meta}"),
+                crate_name: "demo".to_owned(),
+                version: String::new(),
+                source: stow_types::public_cache::UnitSource::Path {
+                    source_digest: "deadbeef".to_owned(),
+                },
+                reach: stow_types::public_cache::Reach::LocalOnly,
+            };
+            let stable_parsed = crate::inject::parsed_with_stable_identity(
+                parsed,
+                &identity.c_metadata,
+                &identity.extra_filename,
+            );
+            let mut outputs =
+                super::local_build_output_specs(parsed, &stable_parsed, target).expect("specs");
+            super::hash_local_build_outputs_sync(&mut outputs).expect("hash");
+            super::LocalBuildArtifact {
+                target: target.to_owned(),
+                rustc_version: rustc_version.to_owned(),
+                identity,
+                reach: stow_types::public_cache::Reach::LocalOnly,
+                features_json: "[]".to_owned(),
+                dependencies: super::ResolvedDependencies {
+                    c_metadata_json: "[]".to_owned(),
+                    externs: Vec::new(),
+                    reach: stow_types::public_cache::Reach::LocalOnly,
+                },
+                outputs,
+                env_deps: vec![stow_types::rustc::EnvDep {
+                    name: "MODE".to_owned(),
+                    value: Some(env_val.to_owned()),
+                }],
+                local_fingerprint: fp.to_owned(),
+                rustc_vv: "rustc 1.91.1 (test)\n".to_owned(),
+                min_glibc: None,
+                diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
+                bucket_eligible: false,
+                replace_existing: false,
+                compile_millis: 5,
+                resolved_entry_key: None,
+            }
+        };
+
+        let fp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut build_a = make_build(&parsed_a, fp, "alpha");
+        let mut build_b = make_build(&parsed_b, fp, "beta");
+
+        let key_a = super::store_local_build_outputs(&config, &parsed_a, &build_a, target)
+            .await
+            .expect("store a")
+            .expect("stored entry a")
+            .entry_key;
+        let key_b = super::store_local_build_outputs(&config, &parsed_b, &build_b, target)
+            .await
+            .expect("store b")
+            .expect("stored entry b")
+            .entry_key;
+        assert_ne!(
+            key_a, key_b,
+            "distinct env-deps must yield distinct entry keys"
+        );
+        build_a.resolved_entry_key = Some(key_a.clone());
+        build_b.resolved_entry_key = Some(key_b.clone());
+
+        let req_a = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata: key_a.as_str(),
+        };
+        let req_b = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata: key_b.as_str(),
+        };
+        let bundle_a = super::load_cached_bundle_in_tiers(&config, &req_a, &[CacheTier::Local])
+            .await
+            .expect("load a")
+            .expect("bundle a");
+        let bundle_b = super::load_cached_bundle_in_tiers(&config, &req_b, &[CacheTier::Local])
+            .await
+            .expect("load b")
+            .expect("bundle b");
+
+        assert_eq!(
+            format!("-{}", bundle_a.stable_alias_identity().expect("alias a")),
+            build_a.alias_extra_filename()
+        );
+        assert_eq!(
+            format!("-{}", bundle_b.stable_alias_identity().expect("alias b")),
+            build_b.alias_extra_filename()
+        );
+
+        // Materialize both into the same `deps/` directory: distinct per-entry-key
+        // aliases must coexist without overwriting each other.
+        let shared_deps = dir.path().join("shared-deps");
+        std::fs::create_dir_all(&shared_deps).expect("shared_deps");
+        let target_a = parse_in(&shared_deps, "targetaaa");
+        let target_b = parse_in(&shared_deps, "targetbbb");
+        crate::inject::write_artifacts(
+            &target_a,
+            &bundle_a,
+            target,
+            crate::inject::OutputDirWriters::StowOnly,
+        )
+        .await
+        .expect("write a");
+        crate::inject::write_artifacts(
+            &target_b,
+            &bundle_b,
+            target,
+            crate::inject::OutputDirWriters::StowOnly,
+        )
+        .await
+        .expect("write b");
+
+        let alias_rlib_a = shared_deps.join(format!("libdemo-{}.rlib", key_a.as_str()));
+        let alias_rlib_b = shared_deps.join(format!("libdemo-{}.rlib", key_b.as_str()));
+        assert_eq!(
+            std::fs::read(&alias_rlib_a).expect("read alias a"),
+            b"variant-A-rlib"
+        );
+        assert_eq!(
+            std::fs::read(&alias_rlib_b).expect("read alias b"),
+            b"variant-B-rlib"
+        );
+        assert!(
+            !shared_deps
+                .join(format!("libdemo-{stable_meta}.rlib"))
+                .exists(),
+            "local fingerprinted variants must not write an un-isolated shared c_metadata alias"
+        );
     }
 
     fn copy_tree(src: &Path, dst: &Path) {
