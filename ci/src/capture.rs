@@ -54,7 +54,8 @@ pub async fn run_rustc_capture_wrapper(
         std::env::var_os("CARGO_TARGET_DIR").as_deref(),
     );
     stow_types::rustc::remap_build_output(&mut args, std::env::var_os("OUT_DIR").as_deref());
-    let original_parsed = match ParsedRustcArgs::parse(&args) {
+    let cwd = std::env::current_dir().ok();
+    let original_parsed = match ParsedRustcArgs::parse_in(&args, cwd.as_deref()) {
         Ok(mut parsed) => {
             // Cargo exports OUT_DIR on the rustc invocation of a links crate's
             // unit; a served bundle's native artifacts must restore into it,
@@ -493,6 +494,7 @@ async fn consumed_capture_record(
         compile_millis: 0,
         package: registry_identity.map(|(package, _)| package),
         reads_manifest_dir: false,
+        env_deps: Vec::new(),
         cargo_bin_name: cargo_bin_name_env(),
     })
 }
@@ -594,6 +596,7 @@ fn observed_capture_record(
         compile_millis,
         package: None,
         reads_manifest_dir: false,
+        env_deps: Vec::new(),
         cargo_bin_name: cargo_bin_name_env(),
     })
 }
@@ -740,9 +743,11 @@ async fn prepare_stable_rustc_invocation(
         &identity.extra_filename,
         original_parsed.extra_filename.is_empty(),
     )?;
-    let mut rewritten_parsed = ParsedRustcArgs::parse(&rewritten_args).map_err(|error| {
-        stow_types::stow_error!("parse rewritten rustc wrapper arguments: {error}")
-    })?;
+    let cwd = std::env::current_dir().ok();
+    let mut rewritten_parsed =
+        ParsedRustcArgs::parse_in(&rewritten_args, cwd.as_deref()).map_err(|error| {
+            stow_types::stow_error!("parse rewritten rustc wrapper arguments: {error}")
+        })?;
     rewritten_parsed
         .build_script_out_dir
         .clone_from(&original_parsed.build_script_out_dir);
@@ -1149,7 +1154,11 @@ async fn build_capture_record(
     }
     let dependencies = load_recorded_dependencies(capture_dir, parsed).await?;
     let registry_identity = stow_types::public_cache::detect_registry_crate_version(parsed)?;
-    let reads_manifest_dir = reads_manifest_dir(parsed).await?;
+    let env_deps = captured_env_deps(parsed).await?;
+    let reads_manifest_dir = (parsed.is_build_script() || parsed.is_proc_macro())
+        && env_deps
+            .iter()
+            .any(|dep| dep.name == stow_types::rustc::MANIFEST_DIR_ENV);
 
     Ok(CapturedRustcArtifact {
         crate_name: parsed.crate_name.clone(),
@@ -1184,18 +1193,22 @@ async fn build_capture_record(
         compile_millis,
         package: registry_identity.map(|(package, _)| package),
         reads_manifest_dir,
+        env_deps,
         cargo_bin_name: cargo_bin_name_env(),
     })
 }
 
-/// Whether the compile that just ran read `CARGO_MANIFEST_DIR` through
-/// `env!`: rustc records every environment variable a compile reads as an
-/// `env-dep` line of the dep-info it wrote beside the output. Only a unit
-/// that links an image is asked — an rlib's embedded path is the
-/// documented, relocatable-by-remap `CARGO_MANIFEST_DIR` of any library.
-async fn reads_manifest_dir(parsed: &ParsedRustcArgs) -> stow_types::error::Result<bool> {
-    if !(parsed.is_build_script() || parsed.is_proc_macro()) {
-        return Ok(false);
+/// Read all `# env-dep:` environment-variable dependencies recorded in the
+/// `.d` dep-info file rustc wrote beside the outputs, excluding Cargo's
+/// ephemeral per-target-directory `OUT_DIR` (`stow#1878`).
+async fn captured_env_deps(
+    parsed: &ParsedRustcArgs,
+) -> stow_types::error::Result<Vec<stow_types::rustc::EnvDep>> {
+    if !parsed.emit.iter().any(|entry| entry == "dep-info") {
+        return Err(stow_types::stow_error!(
+            "cacheable rustc invocation for `{}` did not emit dep-info",
+            parsed.crate_name
+        ));
     }
     let dep_info_path = parsed.output_dep_info_path().ok_or_else(|| {
         stow_types::stow_error!(
@@ -1206,7 +1219,7 @@ async fn reads_manifest_dir(parsed: &ParsedRustcArgs) -> stow_types::error::Resu
     let dep_info = async_fs::read_to_string(&dep_info_path)
         .await
         .wrap_err_with(|| format!("read dep-info {}", dep_info_path.display()))?;
-    Ok(stow_types::rustc::dep_info_reads_manifest_dir(&dep_info))
+    Ok(stow_types::rustc::parse_tracked_env_deps(&dep_info))
 }
 
 async fn load_recorded_dependencies(
@@ -1654,9 +1667,11 @@ mod tests {
         ParsedRustcArgs {
             crate_name: crate_name.to_owned(),
             crate_types: vec!["lib".to_owned()],
+            edition: None,
             features: BTreeSet::new(),
             cfgs: BTreeSet::default(),
             cfg_args: Vec::new(),
+            check_cfgs: Vec::new(),
             emit: BTreeSet::from([
                 "dep-info".to_owned(),
                 "link".to_owned(),
@@ -1664,9 +1679,12 @@ mod tests {
             ]),
             json: BTreeSet::new(),
             unused_externs_lint_flags: Vec::new(),
+            cap_lints: Vec::new(),
+            lint_flags: Vec::new(),
             input_path: None,
             target: Some("aarch64-apple-darwin".to_owned()),
             c_metadata: Some(extra_filename.trim_start_matches('-').to_owned()),
+            c_metadata_values: vec![extra_filename.trim_start_matches('-').to_owned()],
             out_dir: Some(out_dir),
             extra_filename: extra_filename.to_owned(),
             opt_level: Some("0".to_owned()),
@@ -1676,9 +1694,15 @@ mod tests {
             overflow_checks: Some(true),
             strip: None,
             native_search_paths: Vec::new(),
+            library_search_paths: Vec::new(),
+            link_libs: Vec::new(),
+            bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
             extern_crates: Vec::new(),
+            bare_externs: Vec::new(),
+            uncacheable_flags: Vec::new(),
+            unrecognized_flags: Vec::new(),
             embed_metadata: None,
             embed_bitcode: false,
             extra_codegen: Vec::new(),
@@ -1774,6 +1798,12 @@ mod tests {
                 .count(),
             2
         );
+
+        std::fs::write(
+            stable.output_dep_info_path().expect("stable dep-info"),
+            b"libchrono.rlib: src/lib.rs\n",
+        )
+        .expect("write stable dep-info");
 
         smol::block_on(async {
             let capture_dir = tempdir.path().join("capture");
@@ -1926,15 +1956,20 @@ mod tests {
         ParsedRustcArgs {
             crate_name: crate_name.to_owned(),
             crate_types: vec!["proc-macro".to_owned()],
+            edition: None,
             features: BTreeSet::new(),
             cfgs: BTreeSet::default(),
             cfg_args: Vec::new(),
+            check_cfgs: Vec::new(),
             emit: BTreeSet::from(["dep-info".to_owned(), "metadata".to_owned()]),
             json: BTreeSet::new(),
             unused_externs_lint_flags: Vec::new(),
+            cap_lints: Vec::new(),
+            lint_flags: Vec::new(),
             input_path: None,
             target: Some("aarch64-apple-darwin".to_owned()),
             c_metadata: Some(extra_filename.trim_start_matches('-').to_owned()),
+            c_metadata_values: vec![extra_filename.trim_start_matches('-').to_owned()],
             out_dir: Some(out_dir),
             extra_filename: extra_filename.to_owned(),
             opt_level: Some("0".to_owned()),
@@ -1944,9 +1979,15 @@ mod tests {
             overflow_checks: Some(true),
             strip: None,
             native_search_paths: Vec::new(),
+            library_search_paths: Vec::new(),
+            link_libs: Vec::new(),
+            bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
             extern_crates: Vec::new(),
+            bare_externs: Vec::new(),
+            uncacheable_flags: Vec::new(),
+            unrecognized_flags: Vec::new(),
             embed_metadata: None,
             embed_bitcode: false,
             extra_codegen: Vec::new(),
@@ -2126,6 +2167,7 @@ mod tests {
             compile_millis: 0,
             package: None,
             reads_manifest_dir: false,
+            env_deps: Vec::new(),
             cargo_bin_name: None,
         }
     }
@@ -2562,6 +2604,63 @@ mod tests {
                 std::fs::read(&alias).expect("read alias"),
                 b"rustc-output-bytes",
                 "a rewrite of the source reached the materialized alias"
+            );
+        });
+    }
+
+    #[test]
+    fn build_capture_record_captures_all_tracked_env_deps_on_rlib_excluding_out_dir() {
+        let tempdir = tempdir().expect("tempdir");
+        let out_dir = tempdir.path().join("deps");
+        std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+        let stable = parsed_lib("demo", out_dir, "-47d1962f861b84d6");
+        std::fs::write(stable.output_rlib_path().expect("rlib"), b"demo-rlib").expect("write rlib");
+        std::fs::write(stable.output_rmeta_path().expect("rmeta"), b"demo-rmeta")
+            .expect("write rmeta");
+        std::fs::write(
+            stable.output_dep_info_path().expect("dep-info"),
+            "libdemo.rlib: src/lib.rs\n\
+             # env-dep:CARGO_PKG_VERSION=1.2.3\n\
+             # env-dep:CUSTOM_FLAG\n\
+             # env-dep:OUT_DIR=/tmp/ephemeral/out\n\
+             # env-dep:CARGO_MANIFEST_DIR=/home/runner/demo-1.2.3\n",
+        )
+        .expect("write dep-info");
+
+        smol::block_on(async {
+            let capture_dir = tempdir.path().join("capture");
+            let record = build_capture_record(
+                &stable,
+                None,
+                "test-compile-key".to_owned(),
+                "aarch64-apple-darwin",
+                &capture_dir,
+                0,
+            )
+            .await
+            .expect("capture record");
+            assert_eq!(
+                record.env_deps,
+                vec![
+                    stow_types::rustc::EnvDep {
+                        name: "CARGO_MANIFEST_DIR".to_owned(),
+                        value: Some("/home/runner/demo-1.2.3".to_owned()),
+                    },
+                    stow_types::rustc::EnvDep {
+                        name: "CARGO_PKG_VERSION".to_owned(),
+                        value: Some("1.2.3".to_owned()),
+                    },
+                    stow_types::rustc::EnvDep {
+                        name: "CUSTOM_FLAG".to_owned(),
+                        value: None,
+                    },
+                ],
+                "all tracked env-deps except ephemeral OUT_DIR must be captured on every unit"
+            );
+            assert!(
+                !record.reads_manifest_dir,
+                "reads_manifest_dir remains scoped to build-scripts and proc-macros"
             );
         });
     }

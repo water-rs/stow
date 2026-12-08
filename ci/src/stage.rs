@@ -317,6 +317,7 @@ mod tests {
                 },
             }],
             native: None,
+            env_deps: Vec::new(),
             node_profile: stow_types::node_profile::NodeProfile::Dev,
         }
     }

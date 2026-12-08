@@ -551,12 +551,17 @@ pub fn validate_semantic_bundle_identity(
     let features_json = config.features_json.raw();
     let crate_version = config.crate_version.to_string();
     let dependency_c_metadata_json = config.dependency_c_metadata_json.raw();
+    let bundle_build_script =
+        stow_types::upload_plan::BuildScriptInputs::of(config.native.as_ref());
     let build_script =
         if let Some(own) = request.build_script_of_same_build(&crate_version, &features_json) {
+            if !bundle_build_script.exact_matches(own) {
+                return Err(stow_types::stow_error!(
+                    "downloaded semantic bundle build-script inputs differ from the request"
+                ));
+            }
             std::borrow::Cow::Borrowed(own)
         } else {
-            let bundle_build_script =
-                stow_types::upload_plan::BuildScriptInputs::of(config.native.as_ref());
             if !bundle_build_script.superset_honours(&request.build_script) {
                 return Err(stow_types::stow_error!(
                     "downloaded semantic bundle build-script inputs differ from the request"
@@ -1517,6 +1522,7 @@ pub mod tests {
                 sha256: hex::encode(Sha256::digest(&output_contents)),
             }],
             native: None,
+            env_deps: Vec::new(),
             native_archive: None,
         };
         let config_bytes = serde_json::to_vec(&config).expect("serialize bundle config");

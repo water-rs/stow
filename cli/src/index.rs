@@ -195,6 +195,12 @@ impl SliceIndex {
             .get(compile_key)
             .map(|&position| &self.slice.index.rows[position])
     }
+
+    /// Whether this verified public index slice's `rustc_full_version` (when
+    /// present) matches `local_full_version` (`stow#1878`).
+    pub(crate) fn matches_toolchain(&self, local_full_version: &str) -> bool {
+        crate::index_slice_matches_toolchain(&self.slice.index.header, local_full_version)
+    }
 }
 
 /// Drop `arc`'s inner value on a blocking thread if `arc` was the last strong
@@ -416,7 +422,7 @@ impl HeldSlices {
         target: &str,
         rustc_version: &str,
     ) -> stow_types::error::Result<Option<Arc<SliceIndex>>> {
-        let dir = slice_dir_in(config, target, rustc_version, IndexChannel::Live);
+        let dir = slice_dir_in(config, target, rustc_version, IndexChannel::Live)?;
         let Some(pointer) = read_pointer(&dir).await? else {
             return Ok(None);
         };
@@ -492,7 +498,7 @@ impl SliceFetches {
             if let Some(held) = &self.held
                 && let Some(entry) = held.get(&key)
             {
-                let pointer = read_pointer(&slice_dir(config, target, rustc_version)).await?;
+                let pointer = read_pointer(&slice_dir(config, target, rustc_version)?).await?;
                 let reusable = match (&entry.slice.manifest_digest, pointer.as_ref()) {
                     (Some(held_digest), Some(pointer)) => {
                         let same_digest = pointer.manifest_digest == *held_digest
@@ -548,7 +554,7 @@ pub async fn cached_slice(
     rustc_version: &str,
 ) -> stow_types::error::Result<Option<IndexSlice>> {
     load_cached(
-        &slice_dir_in(config, target, rustc_version, IndexChannel::Live),
+        &slice_dir_in(config, target, rustc_version, IndexChannel::Live)?,
         IndexChannel::Live,
         None,
     )
@@ -566,7 +572,7 @@ pub async fn cached_slice_pointer_digest(
     target: &str,
     rustc_version: &str,
 ) -> stow_types::error::Result<Option<String>> {
-    Ok(read_pointer(&slice_dir(config, target, rustc_version))
+    Ok(read_pointer(&slice_dir(config, target, rustc_version)?)
         .await?
         .map(|pointer| pointer.manifest_digest))
 }
@@ -747,7 +753,7 @@ async fn fetch_slice(
     patient: bool,
     held_slice: Option<&IndexSlice>,
 ) -> Result<IndexSlice, SliceFetchError> {
-    let dir = slice_dir_in(config, target, rustc_version, channel);
+    let dir = slice_dir_in(config, target, rustc_version, channel)?;
     let pointer = read_pointer(&dir).await?;
     // A commit landing between the pointer read and the load serves its
     // newer generation, which is at least as fresh.
@@ -1351,7 +1357,25 @@ fn blob_name(manifest_digest: &str) -> String {
     manifest_digest.replace(':', "_")
 }
 
-fn slice_dir(config: &StowConfig, target: &str, rustc_version: &str) -> PathBuf {
+fn validate_slice_path_component(value: &str, label: &str) -> stow_types::error::Result<()> {
+    let mut components = Path::new(value).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None)
+            if !value.contains('/') && !value.contains('\\') =>
+        {
+            Ok(())
+        }
+        _ => Err(stow_types::stow_error!(
+            "invalid index slice {label} `{value}`: must be a single path component"
+        )),
+    }
+}
+
+fn slice_dir(
+    config: &StowConfig,
+    target: &str,
+    rustc_version: &str,
+) -> stow_types::error::Result<PathBuf> {
     slice_dir_in(config, target, rustc_version, IndexChannel::Live)
 }
 
@@ -1360,16 +1384,18 @@ fn slice_dir_in(
     target: &str,
     rustc_version: &str,
     channel: IndexChannel,
-) -> PathBuf {
+) -> stow_types::error::Result<PathBuf> {
+    validate_slice_path_component(target, "target")?;
+    validate_slice_path_component(rustc_version, "rustc_version")?;
     let subdir = match channel {
         IndexChannel::Live => "index",
         IndexChannel::Provisional => "provisional-index",
     };
-    config
+    Ok(config
         .cache_dir
         .join(subdir)
         .join(target)
-        .join(rustc_version)
+        .join(rustc_version))
 }
 
 /// The one freshness rule for a cached slice pointer: inside
@@ -1395,7 +1421,7 @@ pub async fn slice_fetch_pending(
     target: &str,
     rustc_version: &str,
 ) -> stow_types::error::Result<bool> {
-    Ok(read_pointer(&slice_dir(config, target, rustc_version))
+    Ok(read_pointer(&slice_dir(config, target, rustc_version)?)
         .await?
         .is_none_or(|pointer| !pointer_is_fresh(&pointer, config.index_refresh_interval)))
 }
@@ -1417,7 +1443,7 @@ pub async fn write_cached_test_slice(
     rustc_version: &str,
     index: &ArtifactIndex,
 ) -> stow_types::error::Result<String> {
-    let dir = slice_dir(config, target, rustc_version);
+    let dir = slice_dir(config, target, rustc_version)?;
     let blob = stow_shim::encode_index(index)
         .map_err(|error| stow_types::stow_error!("encode test index slice: {error}"))?;
     let digest = format!(
@@ -1606,7 +1632,7 @@ mod tests {
     async fn commit_then_load_cached_round_trips() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let index = test_index(vec![test_row("aaaa"), test_row("bbbb")]);
         let blob = stow_shim::encode_index(&index).expect("encode");
         let digest = "sha256:deadbeef".to_owned();
@@ -1634,7 +1660,7 @@ mod tests {
     async fn load_cached_returns_none_on_a_foreign_format() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let mut index = test_index(vec![test_row("aaaa")]);
         index.header.format_version += 1;
         let blob = stow_shim::encode_index(&index).expect("encode");
@@ -1658,7 +1684,7 @@ mod tests {
     async fn a_commit_evicts_stale_blobs_and_leftover_staging_files() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let blob = stow_shim::encode_index(&test_index(vec![test_row("aaaa")])).expect("encode");
 
         commit_slice(&dir, "sha256:aaaa", blob.clone(), 1)
@@ -1691,7 +1717,7 @@ mod tests {
     fn readers_share_a_slice_and_a_commit_excludes_them() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         assert!(
             LockedSlice::shared(&dir)
                 .expect("lock an absent slice")
@@ -1730,7 +1756,7 @@ mod tests {
     async fn cached_slices_reports_pointer_fields() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let index = test_index(vec![test_row("aaaa")]);
         let blob = stow_shim::encode_index(&index).expect("encode");
         commit_slice(&dir, "sha256:aaaa", blob, 1)
@@ -1786,7 +1812,7 @@ mod tests {
         };
         assert!(pending(&config).await, "no pointer: the fetch runs");
 
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let pointer = SlicePointer {
             manifest_digest: "sha256:aaaa".to_owned(),
             fetched_at: now_secs(),
@@ -1826,7 +1852,7 @@ mod tests {
     async fn two_slice_memos_each_fetch_once() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let seed = |digest: &'static str, c_metadata: &'static str| {
             let dir = dir.clone();
             async move {
@@ -1882,7 +1908,7 @@ mod tests {
     async fn a_held_slice_serves_the_next_build_until_pointer_moves_or_interval_expires() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let seed = |digest: &'static str, c_metadata: &'static str| {
             let dir = dir.clone();
             async move {
@@ -1999,7 +2025,7 @@ mod tests {
             index_refresh_interval: Duration::from_secs(600),
             ..test_config(tempdir.path())
         };
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let blob = stow_shim::encode_index(&test_index(vec![test_row("aaaa")])).expect("encode");
         commit_slice(&dir, "sha256:aaaa", blob, 1)
             .await
@@ -2094,7 +2120,7 @@ mod tests {
             registry_base_url: format!("http://{address}"),
             ..test_config(tempdir.path())
         };
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let blob = stow_shim::encode_index(&test_index(vec![test_row("aaaa")])).expect("encode");
         commit_slice(&dir, "sha256:aaaa", blob, 1)
             .await
@@ -2246,7 +2272,7 @@ mod tests {
             .expect("cold build prefetch serves empty index");
         assert_eq!(cold_confirmed.index.rows.len(), 0);
 
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let blob = stow_shim::encode_index(&test_index(vec![test_row("aaaa")])).expect("encode");
         commit_slice(&dir, "sha256:aaaa", blob, 1)
             .await
@@ -2332,7 +2358,7 @@ mod tests {
         const GENERATIONS: usize = 40;
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
-        let dir = slice_dir(&config, TARGET, RUSTC);
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let (digest, blob) = generation_slice(0);
         smol::block_on(commit_slice(&dir, &digest, blob, 1)).expect("seed generation 0");
 
@@ -2397,6 +2423,27 @@ mod tests {
             ],
             "the last generation's blob and pointer, no stale blob or staging file"
         );
+    }
+
+    #[test]
+    fn slice_dir_rejects_path_traversal_components() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tempdir.path());
+        for bad_target in [
+            "../escape",
+            "/abs/custom.json",
+            "a/b",
+            r"a\b",
+            ".",
+            "..",
+            "",
+        ] {
+            assert!(
+                slice_dir(&config, bad_target, RUSTC).is_err(),
+                "expected slice_dir to reject target `{bad_target}`"
+            );
+        }
+        assert!(slice_dir(&config, TARGET, "../1.91.1").is_err());
     }
 
     /// Daemon-shared `HeldSlices::cached_slice_index` reuses the exact built

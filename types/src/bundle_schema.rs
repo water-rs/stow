@@ -372,6 +372,7 @@ mod tests {
             crate_types: vec![RustCrateType::Lib],
             outputs,
             native: None,
+            env_deps: Vec::new(),
             native_archive: None,
         }
     }
@@ -583,5 +584,37 @@ mod tests {
         config.kind = ArtifactKind::BuildScript;
         config.crate_types = vec![RustCrateType::Bin];
         validate_bundle_schema(&bundle_bytes(config)).unwrap();
+    }
+
+    #[test]
+    fn artifact_blob_config_env_deps_is_backwards_compatible_and_omitted_when_empty() {
+        let config = stable_config(vec![bundle_file(
+            "libproc_macro2-df1c5df8d44a9ede.rlib",
+            crate::bundle::STOW_RLIB_MEDIA_TYPE,
+        )]);
+        let json = serde_json::to_string(&config).expect("serialize empty env_deps");
+        assert!(
+            !json.contains("env_deps"),
+            "empty env_deps must be omitted from JSON: {json}"
+        );
+        let decoded: ArtifactBlobConfig =
+            serde_json::from_str(&json).expect("deserialize legacy JSON without env_deps");
+        assert_eq!(decoded.env_deps, []);
+
+        let mut with_env = config;
+        with_env.env_deps = vec![
+            crate::rustc::EnvDep {
+                name: "CARGO_PKG_VERSION".to_owned(),
+                value: Some("1.0.106".to_owned()),
+            },
+            crate::rustc::EnvDep {
+                name: "OPTIONAL_SWITCH".to_owned(),
+                value: None,
+            },
+        ];
+        let with_env_json = serde_json::to_string(&with_env).expect("serialize env_deps");
+        let round_trip: ArtifactBlobConfig =
+            serde_json::from_str(&with_env_json).expect("deserialize env_deps");
+        assert_eq!(round_trip.env_deps, with_env.env_deps);
     }
 }

@@ -2,8 +2,8 @@
 //! decide cacheability and predict output paths from the parsed arguments.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use target_lexicon::{Architecture, BinaryFormat, Environment, OperatingSystem, Triple};
@@ -75,6 +75,8 @@ pub struct ParsedRustcArgs {
     pub crate_name: String,
     /// `--crate-type` list, split on `,`.
     pub crate_types: Vec<String>,
+    /// `--edition` value when explicitly supplied.
+    pub edition: Option<String>,
     /// `feature="…"` values collected from `--cfg` flags.
     pub features: BTreeSet<String>,
     /// Every other `--cfg` value: build-script `cargo:rustc-cfg` output and
@@ -87,6 +89,8 @@ pub struct ParsedRustcArgs {
     /// set by both `RUSTFLAGS` and the build script appears twice; telling
     /// the two sources apart needs the count, which the set loses.
     pub cfg_args: Vec<String>,
+    /// `--check-cfg` specifications observed on argv.
+    pub check_cfgs: Vec<String>,
     /// `--emit` kinds, deduplicated.
     pub emit: BTreeSet<String>,
     /// `--json` kinds, deduplicated.
@@ -95,12 +99,22 @@ pub struct ParsedRustcArgs {
     /// (`--cap-lints` and lint-level flags targeting `unused_crate_dependencies`
     /// or `warnings`), in argv order (stow#1871).
     pub unused_externs_lint_flags: Vec<String>,
+    /// All `--cap-lints` values observed on argv, in order.
+    pub cap_lints: Vec<String>,
+    /// All explicit lint-level flags (`-A`, `-W`, `-D`, `-F`, `--force-warn`)
+    /// normalized to `(canonical_flag, normalized_lint_name)`, in argv order.
+    pub lint_flags: Vec<(String, String)>,
     /// The `.rs` input file, when one was passed.
     pub input_path: Option<PathBuf>,
     /// `--target` triple, or `None` for an implicit host target.
     pub target: Option<String>,
-    /// `-C metadata` value.
+    /// Primary `-C metadata` value (the first `-C metadata=` passed on argv,
+    /// matching Cargo's unit metadata hash).
     pub c_metadata: Option<String>,
+    /// All `-C metadata=` values in argv order; rustc hashes every value into
+    /// the crate's SVH and symbol mangling, so additional values are preserved
+    /// instead of overwriting earlier ones.
+    pub c_metadata_values: Vec<String>,
     /// `--out-dir` directory.
     pub out_dir: Option<PathBuf>,
     /// `-C extra-filename` suffix (empty when absent).
@@ -119,6 +133,14 @@ pub struct ParsedRustcArgs {
     pub strip: Option<String>,
     /// `-L native=…` search paths.
     pub native_search_paths: Vec<PathBuf>,
+    /// Non-`native=` `-L` search path specifications (`dependency=`, `crate=`,
+    /// `framework=`, `all=`, or bare path).
+    pub library_search_paths: Vec<String>,
+    /// All `-l` native library link specifications in argv order.
+    pub link_libs: Vec<String>,
+    /// `-l static…` specifications whose `bundle` modifier resolves to enabled
+    /// (`+bundle`, rustc's default for `static` unless `-bundle` overrides it).
+    pub bundled_static_libs: Vec<String>,
     /// The `OUT_DIR` cargo exports to the rustc invocation of a crate that
     /// `links` — where the unit's own build script wrote. Never parsed
     /// from argv (it arrives as an environment variable): callers
@@ -134,6 +156,16 @@ pub struct ParsedRustcArgs {
     pub cargo_bin_name: bool,
     /// `--extern` pairs, sorted by crate name then path.
     pub extern_crates: Vec<ParsedExternCrate>,
+    /// Bare `--extern <name>` arguments (without `=path`, excluding rustc's
+    /// sysroot `proc_macro`) that resolve implicitly through `-L` search paths.
+    pub bare_externs: Vec<String>,
+    /// Flags that explicitly disqualify caching (`--sysroot`, `-o`, `--test`,
+    /// `--print`, `--pretty`, `--unpretty`, `--explain`, `--help`, `-h`,
+    /// `--version`, `-V`, `-`).
+    pub uncacheable_flags: Vec<String>,
+    /// Unrecognized flags or unexpected positional arguments (fail-closed:
+    /// never silently dropped while still caching).
+    pub unrecognized_flags: Vec<String>,
     /// `-Z embed-metadata` value. Nightly cargo passes this flag on every
     /// unit, so it is toolchain identity rather than custom codegen; it
     /// changes the produced rlib, so it participates in the compile key.
@@ -168,30 +200,57 @@ pub struct ParsedRustcArgs {
 }
 
 impl ParsedRustcArgs {
-    /// Parse a captured rustc argv into `ParsedRustcArgs`.
+    /// Parse a captured rustc argv into `ParsedRustcArgs` without a working
+    /// directory for relative `@response_file` arguments.
     ///
     /// Recognizes the flags cargo passes for dependency compilations.
     /// Unknown `-C` / `-Z` options land in `extra_codegen` rather than
     /// failing, so the invocation is still parsed — they key it
-    /// local-only, and the unfoldable ones classify it uncached.
+    /// local-only, and the unfoldable ones classify it uncached. Any
+    /// unrecognized non-codegen flag lands in `unrecognized_flags` and marks
+    /// the invocation uncached (fail-closed).
     ///
     /// # Errors
-    /// Returns an error when an argument is not valid UTF-8, a flag that
-    /// requires a value is the last argument, an `--extern` pair or codegen
-    /// boolean is malformed, or `--crate-name` is missing.
+    /// Returns an error when an argument is not valid UTF-8, a `@response_file`
+    /// cannot be read or is relative without `cwd`, a flag that requires a
+    /// value is the last argument, an `--extern` pair or codegen boolean is
+    /// malformed, or `--crate-name` is missing.
     pub fn parse(args: &[OsString]) -> Result<Self, String> {
+        Self::parse_in(args, None)
+    }
+
+    /// Parse a captured rustc argv into `ParsedRustcArgs`, resolving relative
+    /// `@response_file` paths against `cwd`.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::parse`].
+    pub fn parse_in(args: &[OsString], cwd: Option<&Path>) -> Result<Self, String> {
+        // Workspace wrappers such as `clippy-driver` receive the wrapped
+        // `rustc` executable directly as argv[1] before `@response_file`
+        // expansion.
+        let rustc_args = match args.split_first() {
+            Some((first, rest)) if is_wrapped_rustc_arg(first) => rest,
+            _ => args,
+        };
+        let expanded = expand_response_files(rustc_args, cwd)?;
+
         let mut parsed = Self {
             crate_name: String::new(),
             crate_types: Vec::new(),
+            edition: None,
             features: BTreeSet::new(),
             cfgs: BTreeSet::new(),
             cfg_args: Vec::new(),
+            check_cfgs: Vec::new(),
             emit: BTreeSet::new(),
             json: BTreeSet::new(),
             unused_externs_lint_flags: Vec::new(),
+            cap_lints: Vec::new(),
+            lint_flags: Vec::new(),
             input_path: None,
             target: None,
             c_metadata: None,
+            c_metadata_values: Vec::new(),
             out_dir: None,
             extra_filename: String::new(),
             opt_level: None,
@@ -201,16 +260,22 @@ impl ParsedRustcArgs {
             overflow_checks: None,
             strip: None,
             native_search_paths: Vec::new(),
+            library_search_paths: Vec::new(),
+            link_libs: Vec::new(),
+            bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
             extern_crates: Vec::new(),
+            bare_externs: Vec::new(),
+            uncacheable_flags: Vec::new(),
+            unrecognized_flags: Vec::new(),
             embed_metadata: None,
             embed_bitcode: true,
             extra_codegen: Vec::new(),
             link_options: Vec::new(),
         };
 
-        let mut iter = args.iter();
+        let mut iter = expanded.iter();
         while let Some(arg) = iter.next() {
             let Some(arg) = arg.to_str() else {
                 return Err(format!(
@@ -227,6 +292,87 @@ impl ParsedRustcArgs {
         parsed.drop_inert_prefer_dynamic();
 
         Ok(parsed)
+    }
+
+    /// The first argument-level disqualifier that prevents this invocation
+    /// from ever being cached or restored, if any.
+    #[must_use]
+    pub fn uncacheable_arg_reason(&self) -> Option<UncachedReason> {
+        if let Some(target) = self.target.as_deref()
+            && is_custom_target_spec(target)
+        {
+            return Some(UncachedReason::CustomTargetJson(target.to_owned()));
+        }
+        if let Some(flag) = self.uncacheable_flags.first() {
+            return Some(UncachedReason::UncacheableFlag(flag.clone()));
+        }
+        if let Some(flag) = self.unrecognized_flags.first() {
+            return Some(UncachedReason::UnrecognizedFlag(flag.clone()));
+        }
+        if let Some(bare) = self.bare_externs.first() {
+            return Some(UncachedReason::BareExtern(bare.clone()));
+        }
+        if let Some(emit) = self.unsupported_emit() {
+            return Some(UncachedReason::UnsupportedEmit(emit.to_owned()));
+        }
+        None
+    }
+
+    /// The first `--emit` entry outside `{"dep-info", "metadata", "link"}` or
+    /// carrying an explicit `kind=path` spelling, if any.
+    #[must_use]
+    pub fn unsupported_emit(&self) -> Option<&str> {
+        self.emit.iter().map(String::as_str).find(|entry| {
+            entry.contains('=') || !matches!(*entry, "dep-info" | "metadata" | "link")
+        })
+    }
+
+    /// Whether every declared `--crate-type` is one stow can restore (either
+    /// a single build-script `bin`, or a non-empty list whose members are all
+    /// in `{"lib", "rlib", "dylib", "proc-macro", "staticlib"}`).
+    #[must_use]
+    pub fn all_crate_types_restorable(&self) -> bool {
+        if self.is_build_script() {
+            return true;
+        }
+        !self.crate_types.is_empty()
+            && self.crate_types.iter().all(|kind| {
+                matches!(
+                    kind.as_str(),
+                    "lib" | "rlib" | "dylib" | "proc-macro" | "staticlib"
+                )
+            })
+    }
+
+    /// Whether this invocation links any static library with bundling enabled
+    /// (`-l static=foo`, `-l static:+bundle=foo`, `-l static:+whole-archive=foo`),
+    /// which embeds host/build-script archive bytes directly into the rlib.
+    #[must_use]
+    pub const fn has_bundled_static_lib(&self) -> bool {
+        !self.bundled_static_libs.is_empty()
+    }
+
+    /// Whether this invocation carries lint overrides beyond Cargo's canonical
+    /// dependency flags (`--cap-lints allow`, `-A`/`--allow`, and Cargo 1.100's
+    /// `--force-warn=unused_crate_dependencies` paired with
+    /// `--json=…unused-externs-silent…`) that can turn a clean compile into an
+    /// error or alter emitted warnings.
+    #[must_use]
+    pub fn has_consumer_lint_override(&self) -> bool {
+        if self.cap_lints.iter().any(|level| level != "allow") {
+            return true;
+        }
+        let silent_unused_externs = self.json.contains("unused-externs-silent");
+        self.lint_flags
+            .iter()
+            .any(|(flag, lint)| match flag.as_str() {
+                "-A" => false,
+                "--force-warn" => {
+                    !(silent_unused_externs
+                        && canonical_rustc_lint(lint) == "unused_crate_dependencies")
+                }
+                _ => true,
+            })
     }
 
     /// Classify this invocation for the cache: a keyed unit — its source
@@ -247,12 +393,14 @@ impl ParsedRustcArgs {
         primary_package: bool,
         target: &str,
     ) -> UnitClass {
+        if is_custom_target_spec(target) {
+            return UnitClass::Uncached(UncachedReason::CustomTargetJson(target.to_owned()));
+        }
+        if let Some(reason) = self.uncacheable_arg_reason() {
+            return UnitClass::Uncached(reason);
+        }
         let extra_codegen = self.extra_codegen_for(target);
-        if !(self.produces_dynamic_library()
-            || self.produces_rlib()
-            || self.produces_staticlib()
-            || self.is_build_script())
-        {
+        if !self.all_crate_types_restorable() {
             return UnitClass::Uncached(UncachedReason::UnrestorableCrateType(
                 self.crate_types.join(","),
             ));
@@ -280,6 +428,8 @@ impl ParsedRustcArgs {
                 let local_only = !extra_codegen.is_empty()
                     || primary_package
                     || self.produces_staticlib()
+                    || self.has_bundled_static_lib()
+                    || self.has_consumer_lint_override()
                     || matches!(
                         source,
                         crate::public_cache::UnitSource::Git { .. }
@@ -335,17 +485,21 @@ impl ParsedRustcArgs {
             .any(|kind| matches!(kind.as_str(), "proc-macro" | "dylib" | "cdylib" | "bin"))
     }
 
-    /// Whether the invocation produces an artifact stow can restore: an
-    /// rlib, a dynamic library, a staticlib or a build-script executable with
-    /// both `-C metadata` and `--out-dir` present.
+    /// Whether the invocation produces an artifact stow can restore: every
+    /// declared crate type is restorable (or it is a single build-script `bin`),
+    /// both `-C metadata` and `--out-dir` are present, and no argument-level
+    /// disqualifier (`--target *.json`, `--sysroot`, `-o`, `--test`, unknown
+    /// flags, bare `--extern`, unsupported `--emit`, `-C save-temps`,
+    /// `-Z profile`, `-C incremental`) is present.
     #[must_use]
     pub fn is_restorable_artifact(&self) -> bool {
-        (self.produces_rlib()
-            || self.produces_dynamic_library()
-            || self.produces_staticlib()
-            || self.is_build_script())
+        self.all_crate_types_restorable()
             && self.c_metadata.is_some()
             && self.out_dir.is_some()
+            && self.uncacheable_arg_reason().is_none()
+            && !self.extra_codegen.iter().any(|option| {
+                option.starts_with("-C incremental") || is_unfoldable_codegen_option(option)
+            })
     }
 
     /// Whether any `--crate-type` is `proc-macro`.
@@ -384,10 +538,13 @@ impl ParsedRustcArgs {
 
     /// Whether this is the binary Cargo compiles for a package's
     /// `custom-build` target (`build_script_<stem>` from `package.build`,
-    /// without `CARGO_BIN_NAME`).
+    /// without `CARGO_BIN_NAME`, and declaring `bin` as its sole crate type).
     #[must_use]
     pub fn is_build_script(&self) -> bool {
-        self.is_binary() && !self.cargo_bin_name && is_build_script_crate_name(&self.crate_name)
+        self.crate_types.len() == 1
+            && self.crate_types[0] == "bin"
+            && !self.cargo_bin_name
+            && is_build_script_crate_name(&self.crate_name)
     }
 
     /// Whether `--json` includes `artifacts` (cargo's artifact-notification
@@ -709,6 +866,16 @@ pub fn is_ephemeral_out_dir_env(name: &str) -> bool {
     crate::env_name::eq(name, "OUT_DIR")
 }
 
+/// Parse every `# env-dep:` line in a rustc `.d` dep-info file, excluding
+/// Cargo's ephemeral per-target-directory `OUT_DIR`.
+#[must_use]
+pub fn parse_tracked_env_deps(dep_info: &str) -> Vec<EnvDep> {
+    parse_dep_info_env_deps(dep_info)
+        .into_iter()
+        .filter(|dep| !is_ephemeral_out_dir_env(&dep.name))
+        .collect()
+}
+
 /// Whether an environment-variable dependency is portable package metadata.
 ///
 /// (`CARGO_PKG_*` or `CARGO_CRATE_NAME`) that carries no machine paths or
@@ -817,21 +984,136 @@ pub enum UncachedReason {
     /// `<short id>` directory is not a prefix of it — the identity the
     /// source would have keyed under cannot be verified.
     GitIdentityFailed,
+    /// `--target` names a custom target specification file (`.json` or a path
+    /// with directory components) rather than a built-in target triple.
+    CustomTargetJson(String),
+    /// A rustc flag whose output shape or semantics cannot be cached
+    /// (`--sysroot`, `-o`, `--test`, `--print`, `--pretty`, `--unpretty`,
+    /// `--explain`, `--help`, `-h`, `--version`, `-V`, `-vV`, `-`).
+    UncacheableFlag(String),
+    /// A bare `--extern <name>` (without `=path`, other than sysroot
+    /// `proc_macro`) resolved implicitly via `-L` search paths.
+    BareExtern(String),
+    /// An `--emit` kind outside `{"dep-info", "metadata", "link"}` or
+    /// carrying an explicit `kind=path` spelling.
+    UnsupportedEmit(String),
+    /// An unrecognized flag or unexpected positional argument (fail-closed:
+    /// never silently dropped while caching).
+    UnrecognizedFlag(String),
+}
+
+/// Expand `@response_file` arguments using rustc's own rules: split on
+/// newlines, trim surrounding whitespace, skip empty lines, no quoting or
+/// escaping, and no recursive `@` expansion.
+///
+/// # Errors
+/// Returns an error if a response-file argument is non-UTF-8, empty (`@`),
+/// relative when `cwd` is `None`, or unreadable as UTF-8.
+pub fn expand_response_files(
+    args: &[OsString],
+    cwd: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some(text) = arg.to_str() else {
+            if arg.as_encoded_bytes().starts_with(b"@") {
+                return Err(format!(
+                    "rustc response file argument is not valid UTF-8: {}",
+                    arg.display()
+                ));
+            }
+            expanded.push(arg.clone());
+            continue;
+        };
+        let Some(raw_path) = text.strip_prefix('@') else {
+            expanded.push(arg.clone());
+            continue;
+        };
+        if raw_path.is_empty() {
+            return Err("empty @response_file argument in rustc invocation".to_owned());
+        }
+        let path = Path::new(raw_path);
+        let resolved = if path.is_relative() {
+            let cwd = cwd.ok_or_else(|| {
+                format!("relative rustc response file `@{raw_path}` requires a working directory")
+            })?;
+            cwd.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        let contents = std::fs::read_to_string(&resolved).map_err(|error| {
+            format!("read rustc response file `{}`: {error}", resolved.display())
+        })?;
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                expanded.push(OsString::from(trimmed));
+            }
+        }
+    }
+    Ok(expanded)
+}
+
+/// Whether `arg` is a leading wrapped `rustc` executable name passed to
+/// workspace wrappers like `clippy-driver`.
+fn is_wrapped_rustc_arg(arg: &OsStr) -> bool {
+    let Some(text) = arg.to_str() else {
+        return false;
+    };
+    if text.is_empty() || text.starts_with('-') || text.starts_with('@') {
+        return false;
+    }
+    Path::new(text)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("rustc") || name.eq_ignore_ascii_case("rustc.exe")
+        })
+}
+
+/// Whether `target` names a custom `.json` target specification or a
+/// non-single-component path instead of a built-in target triple.
+#[must_use]
+pub fn is_custom_target_spec(target: &str) -> bool {
+    target.is_empty()
+        || target == "."
+        || target == ".."
+        || Path::new(target)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        || target.contains('/')
+        || target.contains('\\')
+}
+
+/// Normalize a rustc lint name: hyphens become underscores and a leading
+/// `rustc::` tool prefix is stripped.
+fn canonical_rustc_lint(raw_lint: &str) -> String {
+    let normalized = raw_lint.replace('-', "_");
+    normalized
+        .strip_prefix("rustc::")
+        .unwrap_or(&normalized)
+        .to_owned()
 }
 
 /// Options whose output depends on a file or a location the compile key
 /// cannot see — never folded, always uncached.
 fn is_unfoldable_codegen_option(option: &str) -> bool {
-    let name = option
-        .split_once(' ')
-        .map_or(option, |(_, rest)| rest)
-        .split('=')
-        .next()
-        .unwrap_or_default();
-    match option.split(' ').next().unwrap_or_default() {
-        "-C" => matches!(name, "profile-use" | "profile-sample-use"),
+    let Some((prefix, rest)) = option.split_once(' ') else {
+        return false;
+    };
+    let (name, value) = match rest.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (rest, None),
+    };
+    let enabled = !matches!(value, Some("no" | "n" | "off" | "false"));
+    match prefix {
+        "-C" => {
+            matches!(name, "profile-use" | "profile-sample-use")
+                || (name == "save-temps" && enabled)
+        }
         "-Z" => {
             matches!(name, "codegen-backend" | "llvm-plugins" | "temps-dir")
+                || (name == "profile" && enabled)
                 || name.starts_with("split-dwarf")
                 || name.starts_with("self-profile")
                 || name.starts_with("dump-")
@@ -848,8 +1130,10 @@ fn apply_rustc_arg<'a>(
     match arg {
         "--crate-name" => apply_crate_name(next_str(iter, "--crate-name")?, parsed),
         "--crate-type" => apply_crate_types(next_str(iter, "--crate-type")?, parsed),
+        "--edition" => apply_edition(next_str(iter, "--edition")?, parsed),
         "--target" => apply_target(next_str(iter, "--target")?, parsed),
         "--cfg" => apply_cfg(next_str(iter, "--cfg")?, parsed),
+        "--check-cfg" => apply_check_cfg(next_str(iter, "--check-cfg")?, parsed),
         "--out-dir" => parsed.out_dir = Some(PathBuf::from(next_os(iter, "--out-dir")?)),
         "--extern" => {
             parse_extern_crate(next_os(iter, "--extern")?.clone(), parsed)?;
@@ -860,6 +1144,16 @@ fn apply_rustc_arg<'a>(
         "--json" => {
             parse_json_kinds(next_str(iter, "--json")?, parsed);
         }
+        "--error-format" => {
+            let _ = next_str(iter, "--error-format")?;
+        }
+        "--color" => {
+            let _ = next_str(iter, "--color")?;
+        }
+        "--diagnostic-width" => {
+            let _ = next_str(iter, "--diagnostic-width")?;
+        }
+        "-v" | "--verbose" => {}
         "--cap-lints" => {
             apply_cap_lints(next_str(iter, "--cap-lints")?, parsed);
         }
@@ -881,6 +1175,9 @@ fn apply_rustc_arg<'a>(
         "-C" | "--codegen" => {
             parse_codegen_option(next_str(iter, arg)?, parsed)?;
         }
+        "-Z" => {
+            parse_unstable_option(next_str(iter, "-Z")?, parsed)?;
+        }
         "-O" => parsed.opt_level = Some("3".to_owned()),
         "-g" => parsed.debuginfo = Some("2".to_owned()),
         "--remap-path-prefix" => {
@@ -892,22 +1189,45 @@ fn apply_rustc_arg<'a>(
         "-L" => {
             parse_library_search(next_str(iter, "-L")?, parsed);
         }
-        _ => apply_attached_arg(arg, iter, parsed)?,
+        "-l" => {
+            parse_link_lib(next_str(iter, "-l")?, parsed);
+        }
+        "--sysroot" => {
+            let _ = next_os(iter, "--sysroot")?;
+            parsed.uncacheable_flags.push("--sysroot".to_owned());
+        }
+        "-o" => {
+            let _ = next_os(iter, "-o")?;
+            parsed.uncacheable_flags.push("-o".to_owned());
+        }
+        "--print" => {
+            let _ = next_str(iter, "--print")?;
+            parsed.uncacheable_flags.push("--print".to_owned());
+        }
+        "--unpretty" => {
+            let _ = next_str(iter, "--unpretty")?;
+            parsed.uncacheable_flags.push("--unpretty".to_owned());
+        }
+        "--explain" => {
+            let _ = next_str(iter, "--explain")?;
+            parsed.uncacheable_flags.push("--explain".to_owned());
+        }
+        "--test" | "--pretty" | "--help" | "-h" | "--version" | "-V" | "-vV" | "-" => {
+            parsed.uncacheable_flags.push(arg.to_owned());
+        }
+        _ => apply_attached_arg(arg, parsed)?,
     }
     Ok(())
 }
 
-/// Handle a flag carrying its value inline (`--flag=value` or `-Xvalue`).
+/// Handle a flag carrying its value inline (`--flag=value` or `-Xvalue`), or
+/// fail closed on any unrecognized flag or unexpected positional argument.
 ///
 /// Every equals spelling shares the space spelling's handler so the two
 /// forms can never drift: cargo emits the space forms, but rustc accepts
 /// both and a unit passed with `=` would otherwise parse as restorable-in-
 /// name-only — recognized by nothing downstream.
-fn apply_attached_arg<'a>(
-    arg: &str,
-    iter: &mut impl Iterator<Item = &'a OsString>,
-    parsed: &mut ParsedRustcArgs,
-) -> Result<(), String> {
+fn apply_attached_arg(arg: &str, parsed: &mut ParsedRustcArgs) -> Result<(), String> {
     if let Some(value) = arg.strip_prefix("--crate-name=") {
         apply_crate_name(value, parsed);
         return Ok(());
@@ -916,12 +1236,20 @@ fn apply_attached_arg<'a>(
         apply_crate_types(value, parsed);
         return Ok(());
     }
+    if let Some(value) = arg.strip_prefix("--edition=") {
+        apply_edition(value, parsed);
+        return Ok(());
+    }
     if let Some(value) = arg.strip_prefix("--target=") {
         apply_target(value, parsed);
         return Ok(());
     }
     if let Some(value) = arg.strip_prefix("--cfg=") {
         apply_cfg(value, parsed);
+        return Ok(());
+    }
+    if let Some(value) = arg.strip_prefix("--check-cfg=") {
+        apply_check_cfg(value, parsed);
         return Ok(());
     }
     if let Some(value) = arg.strip_prefix("--out-dir=") {
@@ -937,6 +1265,12 @@ fn apply_attached_arg<'a>(
     }
     if let Some(value) = arg.strip_prefix("--json=") {
         parse_json_kinds(value, parsed);
+        return Ok(());
+    }
+    if arg.starts_with("--error-format=")
+        || arg.starts_with("--color=")
+        || arg.starts_with("--diagnostic-width=")
+    {
         return Ok(());
     }
     if apply_attached_lint_arg(arg, parsed) {
@@ -955,26 +1289,47 @@ fn apply_attached_arg<'a>(
     if let Some(option) = arg.strip_prefix("-C") {
         return parse_codegen_option(option, parsed);
     }
+    if let Some(option) = arg.strip_prefix("-Z") {
+        return parse_unstable_option(option, parsed);
+    }
     if let Some(option) = arg.strip_prefix("-L") {
         parse_library_search(option, parsed);
         return Ok(());
     }
-    if arg == "-Z" {
-        return parse_unstable_option(next_str(iter, "-Z")?, parsed);
+    if let Some(option) = arg.strip_prefix("-l") {
+        parse_link_lib(option, parsed);
+        return Ok(());
     }
-    if let Some(option) = arg.strip_prefix("-Z") {
-        return parse_unstable_option(option, parsed);
+    for (prefix, label) in [
+        ("--sysroot=", "--sysroot"),
+        ("-o", "-o"),
+        ("--print=", "--print"),
+        ("--pretty=", "--pretty"),
+        ("--unpretty=", "--unpretty"),
+        ("--explain=", "--explain"),
+    ] {
+        if arg.starts_with(prefix) {
+            parsed.uncacheable_flags.push(label.to_owned());
+            return Ok(());
+        }
     }
     if !arg.starts_with('-')
         && parsed.input_path.is_none()
-        && std::path::Path::new(arg)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            == Some("rs")
+        && Path::new(arg).extension().and_then(OsStr::to_str) == Some("rs")
     {
         parsed.input_path = Some(PathBuf::from(arg));
+        return Ok(());
     }
+    parsed.unrecognized_flags.push(arg.to_owned());
     Ok(())
+}
+
+fn apply_edition(value: &str, parsed: &mut ParsedRustcArgs) {
+    parsed.edition = Some(value.to_owned());
+}
+
+fn apply_check_cfg(value: &str, parsed: &mut ParsedRustcArgs) {
+    parsed.check_cfgs.push(value.to_owned());
 }
 
 fn apply_crate_name(value: &str, parsed: &mut ParsedRustcArgs) {
@@ -1126,7 +1481,12 @@ fn parse_codegen_option(option: &str, parsed: &mut ParsedRustcArgs) -> Result<()
         ("debug-assertions", value) => parsed.debug_assertions = Some(parse_codegen_bool(value)?),
         ("overflow-checks", value) => parsed.overflow_checks = Some(parse_codegen_bool(value)?),
         ("embed-bitcode", value) => parsed.embed_bitcode = parse_codegen_bool(value)?,
-        ("metadata", Some(value)) => parsed.c_metadata = Some(value.to_owned()),
+        ("metadata", Some(value)) => {
+            if parsed.c_metadata.is_none() {
+                parsed.c_metadata = Some(value.to_owned());
+            }
+            parsed.c_metadata_values.push(value.to_owned());
+        }
         ("extra-filename", Some(value)) => value.clone_into(&mut parsed.extra_filename),
         ("opt-level", Some(value)) => parsed.opt_level = Some(value.to_owned()),
         ("debuginfo", Some(value)) => parsed.debuginfo = Some(value.to_owned()),
@@ -1183,11 +1543,34 @@ impl ParsedRustcArgs {
             "{SPLIT_DEBUGINFO_OPTION}{}",
             cargo_default_split_debuginfo(target)
         );
-        self.extra_codegen
+        let mut out: Vec<String> = self
+            .extra_codegen
             .iter()
             .filter(|seen| **seen != default)
             .cloned()
-            .collect()
+            .collect();
+        // `normalized_cache_profile` maps omitted `-C debuginfo` (rustc default 0)
+        // to `debuginfo = 1` on published GHCR keys, so keep explicit level-1
+        // debuginfo spellings on linked units distinct from omitted debuginfo
+        // (and from each other) without moving existing GHCR keys.
+        let emits_link = self.emit.is_empty() || self.emit.iter().any(|entry| entry == "link");
+        if emits_link && !self.is_build_script() {
+            match self.debuginfo.as_deref() {
+                Some("1" | "limited") => out.push("-C debuginfo=1".to_owned()),
+                Some("line-tables-only") => out.push("-C debuginfo=line-tables-only".to_owned()),
+                Some("line-directives-only") => {
+                    out.push("-C debuginfo=line-directives-only".to_owned());
+                }
+                _ => {}
+            }
+        }
+        // Cargo passes a single `-C metadata=<unit-hash>`; additional
+        // `-C metadata=` values also hash into SVH/symbol mangling and must
+        // distinguish the compile key without overwriting the primary value.
+        for extra in self.c_metadata_values.iter().skip(1) {
+            out.push(format!("-C metadata={extra}"));
+        }
+        out
     }
 }
 
@@ -1285,9 +1668,48 @@ fn parse_unstable_option(option: &str, parsed: &mut ParsedRustcArgs) -> Result<(
 }
 
 fn parse_library_search(option: &str, parsed: &mut ParsedRustcArgs) {
-    if let Some(path) = option.strip_prefix("native=") {
-        parsed.native_search_paths.push(PathBuf::from(path));
+    if let Some((kind, path)) = option.split_once('=') {
+        match kind {
+            "native" => parsed.native_search_paths.push(PathBuf::from(path)),
+            "dependency" | "crate" | "framework" | "all" => {
+                parsed.library_search_paths.push(option.to_owned());
+            }
+            _ => parsed.unrecognized_flags.push(format!("-L{option}")),
+        }
+    } else {
+        parsed.library_search_paths.push(option.to_owned());
     }
+}
+
+fn parse_link_lib(option: &str, parsed: &mut ParsedRustcArgs) {
+    parsed.link_libs.push(option.to_owned());
+    if is_bundled_static_link_lib(option) {
+        parsed.bundled_static_libs.push(option.to_owned());
+    }
+}
+
+fn is_bundled_static_link_lib(spec: &str) -> bool {
+    let Some((kind_and_mods, _name)) = spec.split_once('=') else {
+        return false;
+    };
+    let (kind, modifiers) = match kind_and_mods.split_once(':') {
+        Some((kind, mods)) => (kind, Some(mods)),
+        None => (kind_and_mods, None),
+    };
+    if kind != "static" {
+        return false;
+    }
+    let mut bundle = true;
+    if let Some(modifiers) = modifiers {
+        for modifier in modifiers.split(',') {
+            match modifier {
+                "+bundle" => bundle = true,
+                "-bundle" => bundle = false,
+                _ => {}
+            }
+        }
+    }
+    bundle
 }
 
 fn parse_extern_crate(arg: OsString, parsed: &mut ParsedRustcArgs) -> Result<(), String> {
@@ -1297,31 +1719,54 @@ fn parse_extern_crate(arg: OsString, parsed: &mut ParsedRustcArgs) -> Result<(),
             value.display()
         )
     })?;
-    let Some((crate_name, path)) = arg.split_once('=') else {
+    if let Some((spec, path)) = arg.split_once('=') {
+        let crate_name = match spec.split_once(':') {
+            Some((options, name)) => {
+                let valid_options = !options.is_empty()
+                    && options
+                        .split(',')
+                        .all(|opt| matches!(opt, "force" | "noprelude" | "priv" | "nounused"));
+                if !valid_options {
+                    parsed.unrecognized_flags.push(format!("--extern={arg}"));
+                    return Ok(());
+                }
+                name
+            }
+            None => spec,
+        };
+        if crate_name.is_empty() || path.is_empty() {
+            return Err(format!("invalid rustc --extern argument: {arg}"));
+        }
+        parsed.extern_crates.push(ParsedExternCrate {
+            crate_name: crate_name.to_owned(),
+            path: PathBuf::from(path),
+        });
+        parsed.extern_crates.sort_by(|left, right| {
+            left.crate_name
+                .cmp(&right.crate_name)
+                .then(left.path.cmp(&right.path))
+        });
         return Ok(());
-    };
-    if crate_name.is_empty() || path.is_empty() {
-        return Err(format!("invalid rustc --extern argument: {arg}"));
     }
-    parsed.extern_crates.push(ParsedExternCrate {
-        crate_name: crate_name.to_owned(),
-        path: PathBuf::from(path),
-    });
-    parsed.extern_crates.sort_by(|left, right| {
-        left.crate_name
-            .cmp(&right.crate_name)
-            .then(left.path.cmp(&right.path))
-    });
+    // Cargo passes bare `--extern proc_macro` for every proc-macro crate to
+    // resolve the built-in sysroot `proc_macro`. Any other bare `--extern`
+    // resolves implicitly via `-L` search paths and cannot be keyed safely.
+    if arg == "proc_macro" {
+        return Ok(());
+    }
+    if arg.is_empty() {
+        return Err("invalid rustc --extern argument: empty value".to_owned());
+    }
+    parsed.bare_externs.push(arg);
     Ok(())
 }
 
 fn parse_emit_kinds(value: &str, parsed: &mut ParsedRustcArgs) {
-    parsed.emit.extend(
-        value
-            .split(',')
-            .filter(|emit| !emit.is_empty())
-            .map(str::to_owned),
-    );
+    if value.is_empty() {
+        parsed.emit.insert(String::new());
+        return;
+    }
+    parsed.emit.extend(value.split(',').map(str::to_owned));
 }
 
 fn parse_json_kinds(value: &str, parsed: &mut ParsedRustcArgs) {
@@ -1362,27 +1807,26 @@ fn apply_attached_lint_arg(arg: &str, parsed: &mut ParsedRustcArgs) -> bool {
 }
 
 fn apply_cap_lints(value: &str, parsed: &mut ParsedRustcArgs) {
+    parsed.cap_lints.push(value.to_owned());
     parsed
         .unused_externs_lint_flags
         .push(format!("--cap-lints={value}"));
 }
 
 fn apply_lint_flag(flag: &str, raw_lint: &str, parsed: &mut ParsedRustcArgs) {
-    let normalized = raw_lint.replace('-', "_");
-    if matches!(
-        normalized.as_str(),
-        "unused_crate_dependencies" | "warnings"
-    ) {
+    let canonical = canonical_rustc_lint(raw_lint);
+    parsed.lint_flags.push((flag.to_owned(), canonical.clone()));
+    if matches!(canonical.as_str(), "unused_crate_dependencies" | "warnings") {
         parsed
             .unused_externs_lint_flags
-            .push(format!("{flag}={normalized}"));
+            .push(format!("{flag}={canonical}"));
     }
 }
 
 fn parse_bool(value: &str) -> Result<bool, String> {
     match value {
-        "yes" | "true" | "on" => Ok(true),
-        "no" | "false" | "off" => Ok(false),
+        "yes" | "y" | "true" | "on" => Ok(true),
+        "no" | "n" | "false" | "off" => Ok(false),
         _ => Err(format!("invalid boolean rustc codegen value: {value}")),
     }
 }
@@ -2091,7 +2535,16 @@ src/lib.rs:\n\
             vec!["link-arg=-L/opt/custom/lib".to_owned()],
             "a lib+cdylib unit dropped the link option from its key"
         );
-        assert!(keyed(&parsed), "a lib+cdylib unit stopped serving");
+        assert!(
+            !parsed.is_restorable_artifact(),
+            "mixed lib+cdylib produces a cdylib stow does not restore"
+        );
+        assert_eq!(
+            parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+            UnitClass::Uncached(UncachedReason::UnrestorableCrateType(
+                "lib,cdylib".to_owned()
+            ))
+        );
     }
 
     #[test]
@@ -2998,5 +3451,416 @@ src/lib.rs:\n\
             r#"{"$message_type":"diagnostic","message":"mentions \"unused_extern\" in text"}"#
         ));
         assert!(!is_unused_extern_json_line("warning: unused_extern"));
+    }
+
+    #[test]
+    fn response_file_expands_lines_without_recursion_and_requires_cwd_when_relative() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rsp = dir.path().join("args.rsp");
+        std::fs::write(
+            &rsp,
+            "  --crate-name  \n\n  serde  \n--crate-type=lib\n-C\nmetadata=0123456789abcdef\n--out-dir\n/tmp/out\n",
+        )
+        .expect("write rsp");
+
+        let rel = args(&["@args.rsp"]);
+        assert!(
+            ParsedRustcArgs::parse(&rel).is_err(),
+            "relative @rsp without cwd must fail closed"
+        );
+        let parsed = ParsedRustcArgs::parse_in(&rel, Some(dir.path())).expect("parse relative rsp");
+        assert_eq!(parsed.crate_name, "serde");
+        assert_eq!(parsed.crate_types, vec!["lib"]);
+        assert_eq!(parsed.c_metadata.as_deref(), Some("0123456789abcdef"));
+        assert!(keyed(&parsed));
+
+        // Absolute @rsp works even without cwd.
+        let abs_arg = format!("@{}", rsp.display());
+        let parsed_abs = ParsedRustcArgs::parse(&args(&[&abs_arg])).expect("parse abs rsp");
+        assert_eq!(parsed_abs.crate_name, "serde");
+
+        // No recursive `@` expansion: a `@nested.rsp` line stays literal and is
+        // refused as an unrecognized flag (fail-closed).
+        let nested = dir.path().join("nested.rsp");
+        std::fs::write(&nested, "--cfg\nfoo\n").expect("write nested");
+        let outer = dir.path().join("outer.rsp");
+        std::fs::write(
+            &outer,
+            "--crate-name\nserde\n--crate-type\nlib\n-C\nmetadata=0123456789abcdef\n--out-dir\n/tmp/out\n@nested.rsp\n",
+        )
+        .expect("write outer");
+        let outer_parsed =
+            ParsedRustcArgs::parse_in(&args(&["@outer.rsp"]), Some(dir.path())).expect("parse");
+        assert_eq!(
+            outer_parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+            UnitClass::Uncached(UncachedReason::UnrecognizedFlag("@nested.rsp".to_owned()))
+        );
+        assert!(!outer_parsed.is_restorable_artifact());
+    }
+
+    #[test]
+    fn fail_closed_on_unknown_and_uncacheable_flags() {
+        let base = [
+            "--crate-name",
+            "itoa",
+            "--crate-type",
+            "lib",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+        ];
+
+        for extra in [
+            &["--unknown-flag"][..],
+            &["--env-set=FOO=bar"][..],
+            &["-x"][..],
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(extra);
+            let parsed = ParsedRustcArgs::parse(&args(&argv)).expect("parse");
+            assert!(
+                matches!(
+                    parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+                    UnitClass::Uncached(UncachedReason::UnrecognizedFlag(_))
+                ),
+                "expected UnrecognizedFlag for {extra:?}"
+            );
+            assert!(!parsed.is_restorable_artifact());
+        }
+
+        for extra in [
+            &["--sysroot", "/custom/sysroot"][..],
+            &["--sysroot=/custom/sysroot"][..],
+            &["-o", "/tmp/custom.rlib"][..],
+            &["-o/tmp/custom.rlib"][..],
+            &["--test"][..],
+            &["--print", "cfg"][..],
+            &["--print=file-names"][..],
+            &["--pretty"][..],
+            &["--pretty=expanded"][..],
+            &["--unpretty", "expanded"][..],
+            &["--unpretty=expanded"][..],
+            &["--explain", "E0001"][..],
+            &["--explain=E0001"][..],
+            &["--help"][..],
+            &["-h"][..],
+            &["--version"][..],
+            &["-V"][..],
+            &["-vV"][..],
+            &["-"][..],
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(extra);
+            let parsed = ParsedRustcArgs::parse(&args(&argv)).expect("parse");
+            assert!(
+                matches!(
+                    parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+                    UnitClass::Uncached(UncachedReason::UncacheableFlag(_))
+                ),
+                "expected UncacheableFlag for {extra:?}"
+            );
+            assert!(!parsed.is_restorable_artifact());
+        }
+    }
+
+    #[test]
+    fn bare_extern_save_temps_and_profile_are_refused_while_proc_macro_and_extern_modifiers_parse()
+    {
+        let base = [
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+        ];
+
+        // Bare --extern foo is refused; bare --extern proc_macro is allowed.
+        let mut bare_argv = base.to_vec();
+        bare_argv.extend_from_slice(&["--extern", "foo"]);
+        let bare_parsed = ParsedRustcArgs::parse(&args(&bare_argv)).expect("parse");
+        assert_eq!(
+            bare_parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+            UnitClass::Uncached(UncachedReason::BareExtern("foo".to_owned()))
+        );
+        assert!(!bare_parsed.is_restorable_artifact());
+
+        let proc_macro = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "serde_derive",
+            "--crate-type",
+            "proc-macro",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+            "--extern",
+            "proc_macro",
+            "--extern",
+            "force:quote=/tmp/libquote.rlib",
+            "--extern",
+            "noprelude:syn=/tmp/libsyn.rlib",
+            "--extern",
+            "priv:proc_macro2=/tmp/libpm2.rlib",
+        ]))
+        .expect("parse proc-macro");
+        assert!(keyed(&proc_macro));
+        assert!(proc_macro.is_restorable_artifact());
+        assert_eq!(
+            proc_macro
+                .extern_crates
+                .iter()
+                .map(|dep| dep.crate_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["proc_macro2", "quote", "syn"]
+        );
+
+        // -C save-temps and -Z profile (all truthy/bare forms) are uncacheable.
+        for flag in [
+            ["-C", "save-temps"],
+            ["-C", "save-temps=yes"],
+            ["-C", "save-temps=y"],
+            ["-C", "save-temps=on"],
+            ["-C", "save-temps=true"],
+            ["-Z", "profile"],
+            ["-Z", "profile=yes"],
+            ["-Z", "profile=y"],
+            ["-Z", "profile=on"],
+            ["-Z", "profile=true"],
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(&flag);
+            let parsed = ParsedRustcArgs::parse(&args(&argv)).expect("parse");
+            assert!(
+                matches!(
+                    parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+                    UnitClass::Uncached(UncachedReason::UnfoldableOption(_))
+                ),
+                "expected UnfoldableOption for {flag:?}"
+            );
+            assert!(!parsed.is_restorable_artifact());
+        }
+    }
+
+    #[test]
+    fn unsupported_emit_mixed_crate_types_and_custom_target_are_refused() {
+        let base = [
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+        ];
+
+        for emit in [
+            "asm",
+            "llvm-ir",
+            "dep-info,link,asm",
+            "link=/tmp/out.rlib",
+            "",
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(&["--emit", emit]);
+            let parsed = ParsedRustcArgs::parse(&args(&argv)).expect("parse");
+            assert!(
+                matches!(
+                    parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+                    UnitClass::Uncached(UncachedReason::UnsupportedEmit(_))
+                ),
+                "expected UnsupportedEmit for --emit={emit}"
+            );
+            assert!(!parsed.is_restorable_artifact());
+        }
+
+        let lib_bin = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "--crate-type",
+            "bin",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+        ]))
+        .expect("parse lib+bin");
+        assert_eq!(
+            lib_bin.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+            UnitClass::Uncached(UncachedReason::UnrestorableCrateType("lib,bin".to_owned()))
+        );
+        assert!(!lib_bin.is_restorable_artifact());
+
+        for bad_target in [
+            "/abs/custom.json",
+            "custom.json",
+            "../escape",
+            "dir/triple",
+            r"dir\triple",
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(&["--target", bad_target]);
+            let parsed = ParsedRustcArgs::parse(&args(&argv)).expect("parse");
+            assert_eq!(
+                parsed.unit_class(Ok(test_source()), false, bad_target),
+                UnitClass::Uncached(UncachedReason::CustomTargetJson(bad_target.to_owned())),
+                "expected CustomTargetJson for {bad_target}"
+            );
+            assert!(!parsed.is_restorable_artifact());
+        }
+    }
+
+    #[test]
+    fn standard_cargo_dependency_flags_stay_public() {
+        let standard = ParsedRustcArgs::parse(&args(&[
+            "/usr/local/bin/rustc",
+            "--crate-name",
+            "serde",
+            "--edition=2021",
+            "src/lib.rs",
+            "--error-format=json",
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent",
+            "--diagnostic-width=120",
+            "--color=always",
+            "-v",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "debuginfo=2",
+            "--check-cfg",
+            "cfg(docsrs,test)",
+            "-C",
+            "metadata=0123456789abcdef",
+            "-C",
+            "extra-filename=-0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+            "-L",
+            "dependency=/tmp/out",
+            "-L",
+            "native=/tmp/native",
+            "-L",
+            "framework=/System/Library/Frameworks",
+            "-l",
+            "dylib=z",
+            "-l",
+            "static:-bundle=foo",
+            "-l",
+            "static:+whole-archive,-bundle=bar",
+            "--cap-lints",
+            "allow",
+            "--force-warn=unused_crate_dependencies",
+        ]))
+        .expect("parse standard cargo argv");
+        assert_eq!(standard.edition.as_deref(), Some("2021"));
+        assert!(!standard.has_bundled_static_lib());
+        assert!(!standard.has_consumer_lint_override());
+        assert_eq!(
+            standard.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+            UnitClass::Keyed {
+                source: test_source(),
+                extra_codegen: Vec::new(),
+                local_only: false,
+            }
+        );
+    }
+
+    #[test]
+    fn bundled_static_libs_consumer_lints_and_multi_metadata_route_local_only() {
+        let base = [
+            "--crate-name",
+            "zstd_sys",
+            "--crate-type",
+            "lib",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+        ];
+
+        for lib in [
+            "static=zstd",
+            "static:+bundle=zstd",
+            "static:+whole-archive=zstd",
+            "static:-bundle,+bundle=zstd",
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(&["-l", lib]);
+            let parsed = ParsedRustcArgs::parse(&args(&argv)).expect("parse");
+            assert!(parsed.has_bundled_static_lib(), "{lib} must detect bundle");
+            assert!(
+                parsed
+                    .unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu")
+                    .source_local_only(),
+                "{lib} must route local_only"
+            );
+        }
+
+        for lint in [
+            &["-D", "warnings"][..],
+            &["-D", "rustc::unused_crate_dependencies"][..],
+            &["-F", "unsafe_code"][..],
+            &["-W", "dead_code"][..],
+            &["--force-warn=dead_code"][..],
+            &["--cap-lints", "warn"][..],
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(lint);
+            let parsed = ParsedRustcArgs::parse(&args(&argv)).expect("parse");
+            assert!(parsed.has_consumer_lint_override(), "{lint:?}");
+            assert!(
+                parsed
+                    .unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu")
+                    .source_local_only(),
+                "{lint:?} must route local_only"
+            );
+        }
+
+        let qualified = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--json=unused-externs-silent",
+            "-D",
+            "rustc::unused-crate-dependencies",
+        ]))
+        .expect("parse qualified lint");
+        assert_eq!(
+            qualified.unused_externs_lint_flags,
+            vec!["-D=unused_crate_dependencies".to_owned()]
+        );
+
+        let multi = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "-C",
+            "metadata=firsthash",
+            "-C",
+            "metadata=extra_tag",
+            "--out-dir",
+            "/tmp/out",
+        ]))
+        .expect("parse multi metadata");
+        assert_eq!(multi.c_metadata.as_deref(), Some("firsthash"));
+        assert_eq!(multi.c_metadata_values, vec!["firsthash", "extra_tag"]);
+        assert_eq!(
+            multi.extra_codegen_for("x86_64-unknown-linux-gnu"),
+            vec!["-C metadata=extra_tag".to_owned()]
+        );
+        assert!(
+            multi
+                .unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu")
+                .source_local_only()
+        );
     }
 }

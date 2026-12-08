@@ -57,6 +57,13 @@ CREATE TABLE materialized_outputs (
     -- dependent folds this column into its own reach, so a git-sourced
     -- or codegen-keyed dep marks every consumer local-only (stow#1006).
     reach INTEGER NOT NULL,
+    -- On-disk file stamp recorded when the output was materialized so an
+    -- external overwrite (e.g. plain `cargo` or `rust-analyzer`) invalidates
+    -- the stale row instead of silently reusing its identity (stow#1878).
+    file_size INTEGER NOT NULL,
+    mtime_secs INTEGER NOT NULL,
+    mtime_nanos INTEGER NOT NULL,
+    file_id TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
 

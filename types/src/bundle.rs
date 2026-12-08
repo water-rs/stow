@@ -243,6 +243,11 @@ pub struct ArtifactBlobConfig {
     /// semantic superset checks (`stow#1047`); `OUT_DIR` files are no longer
     /// captured or packed (`stow#678`).
     pub native: Option<NativeArtifacts>,
+    /// All `# env-dep:` environment-variable dependencies recorded in rustc's
+    /// `.d` dep-info (excluding ephemeral `OUT_DIR`). Omitted when empty so
+    /// already-published GHCR bundles deserialize unchanged (`stow#1878`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_deps: Vec<crate::rustc::EnvDep>,
     /// Legacy packed `OUT_DIR` member from bundles published before `stow#678`.
     ///
     /// New builds never capture or publish a native archive (`None`, omitted

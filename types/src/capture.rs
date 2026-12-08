@@ -121,6 +121,10 @@ pub struct CapturedRustcArtifact {
     /// relocatable to another machine.
     #[serde(default)]
     pub reads_manifest_dir: bool,
+    /// All `# env-dep:` environment-variable dependencies recorded in rustc's
+    /// `.d` dep-info (excluding ephemeral `OUT_DIR`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_deps: Vec<crate::rustc::EnvDep>,
     /// `CARGO_BIN_NAME` when Cargo set one (`[[bin]]` and `[[example]]`
     /// targets, never `custom-build`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

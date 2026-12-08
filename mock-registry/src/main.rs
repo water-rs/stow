@@ -978,6 +978,7 @@ async fn write_mock_registry_entry(
             .map(|output| output.bundle_file.clone())
             .collect(),
         native: plan.native.clone(),
+        env_deps: plan.env_deps.clone(),
         native_archive: None,
     };
     let config_bytes = serde_json::to_vec(&config)?;
@@ -3458,6 +3459,7 @@ mod tests {
                 },
             }],
             native: None,
+            env_deps: Vec::new(),
             node_profile: stow_types::node_profile::NodeProfile::Dev,
         }
     }

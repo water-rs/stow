@@ -1031,7 +1031,8 @@ async fn answer_plan<H: Handler>(
     };
     // The build's host names the unit's recordable outputs; an
     // invocation the parser cannot model records nothing (stow#618).
-    let parsed_invocation = ParsedRustcArgs::parse(invocation.args()).ok();
+    let cwd = plan.env.cwd().ok().flatten();
+    let parsed_invocation = ParsedRustcArgs::parse_in(invocation.args(), cwd.as_deref()).ok();
     let capture_unused_externs = parsed_invocation.as_ref().is_some_and(|parsed| {
         parsed.is_restorable_artifact() && parsed.unused_externs_request().is_some()
     });

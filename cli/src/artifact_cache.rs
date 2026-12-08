@@ -292,6 +292,11 @@ pub struct CachedArtifactBundle {
     /// `InvocationEnv` before serving and written back to `.d` on hit
     /// (stow#1857).
     pub env_deps: Vec<EnvDep>,
+    /// Build-script directives recorded on a published remote bundle (loaded
+    /// from its `manifest.json` on `CacheTier::CratesIo`; `None` for local
+    /// entries). Validated against local `OUT_DIR` directives before serving
+    /// (`stow#1878`).
+    pub native: Option<stow_types::artifact::NativeArtifacts>,
     /// Captured `{"$message_type":"unused_extern",…}` stderr notifications
     /// recorded when this entry was compiled locally, replayed on cache hits
     /// whose request flags match (stow#1871).
@@ -480,13 +485,27 @@ pub async fn load_cached_bundle_in_tiers(
     Ok(None)
 }
 
+async fn load_entry_native_if_needed(
+    tier: CacheTier,
+    entry_dir: &std::path::Path,
+) -> stow_types::error::Result<Option<stow_types::artifact::NativeArtifacts>> {
+    if tier == CacheTier::CratesIo {
+        let native_dir = entry_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || read_entry_native(&native_dir))
+            .await
+            .wrap_err("join read_entry_native task")?
+    } else {
+        Ok(None)
+    }
+}
+
 pub async fn load_cached_bundle_in_tier(
     config: &StowConfig,
     tier: CacheTier,
     request: &FetchRequest<'_>,
 ) -> stow_types::error::Result<Option<CachedArtifactBundle>> {
     let version_dir = config.tier_version_dir(tier, request.rustc_version);
-    let entry_relative_dir = entry_relative_dir(request);
+    let entry_relative_dir = entry_relative_dir(request)?;
     let cache_key = cache_key(request);
     let rustc_version = request.rustc_version.to_owned();
     let entry_dir = version_dir.join(&entry_relative_dir);
@@ -536,6 +555,7 @@ pub async fn load_cached_bundle_in_tier(
     }
     let shape = EntryShape::parse(&entry, &rustc_version, &cache_key)?;
     let env_deps = parse_env_deps_json(&entry.env_deps_json, &rustc_version, &cache_key)?;
+    let native = load_entry_native_if_needed(tier, &entry_dir).await?;
     let unused_externs = parse_unused_externs_json(
         entry.unused_externs_json.as_deref(),
         &rustc_version,
@@ -560,6 +580,7 @@ pub async fn load_cached_bundle_in_tier(
         dependency_compile_keys_json: entry.dependency_compile_keys_json,
         dependency_instances_json: entry.dependency_instances_json,
         env_deps,
+        native,
         unused_externs,
         compile_millis: db_int(entry.compile_millis, "artifact cache entry compile_millis")?,
         size_bytes: db_int(entry.size_bytes, "artifact cache entry size_bytes")?,
@@ -830,7 +851,8 @@ pub fn load_bundle_entry_dir(
         // remote-provenance, so its binding is the published instance by
         // construction.
         dependency_instances_json: "[]".to_owned(),
-        env_deps: Vec::new(),
+        env_deps: manifest.config.env_deps,
+        native: manifest.config.native,
         unused_externs: None,
         compile_millis: manifest.config.compile_millis,
         size_bytes: directory_size(entry_dir)?,
@@ -996,14 +1018,26 @@ fn semantic_candidate_honours_consumer(
     candidate: &SemanticCacheCandidate,
     loaded: &CachedArtifactBundle,
 ) -> stow_types::error::Result<bool> {
+    let candidate_native = if loaded.provenance == ArtifactProvenance::Remote {
+        Some(stow_types::upload_plan::BuildScriptInputs::of(
+            loaded.native.as_ref(),
+        ))
+    } else {
+        None
+    };
     let build_script = if let Some(own) = request
         .build_script_of_same_build(&candidate.row.crate_version, &candidate.row.features_json)
     {
+        if let Some(ref bundle_inputs) = candidate_native
+            && !bundle_inputs.exact_matches(own)
+        {
+            return Ok(false);
+        }
         std::borrow::Cow::Borrowed(own)
     } else {
-        let candidate_build_script = stow_types::upload_plan::BuildScriptInputs::of(
-            read_entry_native(&loaded.entry_dir)?.as_ref(),
-        );
+        let candidate_build_script = candidate_native.unwrap_or_else(|| {
+            stow_types::upload_plan::BuildScriptInputs::of(loaded.native.as_ref())
+        });
         if !candidate_build_script.superset_honours(&request.build_script) {
             return Ok(false);
         }
@@ -1066,7 +1100,7 @@ pub async fn store_downloaded_bundle_with_marker(
         .await
         .wrap_err_with(|| format!("create bundle cache directory {}", bundles_dir.display()))?;
 
-    let entry_relative_dir = entry_relative_dir_owned(&request);
+    let entry_relative_dir = entry_relative_dir_owned(&request)?;
     let entry_dir = version_dir.join(&entry_relative_dir);
     let entry_parent = entry_dir.parent().ok_or_else(|| {
         stow_types::stow_error!(
@@ -1200,7 +1234,7 @@ pub async fn stage_prefetched_bundle_files(
         .await
         .wrap_err_with(|| format!("create bundle cache directory {}", bundles_dir.display()))?;
 
-    let entry_relative_dir = entry_relative_dir_owned(&request);
+    let entry_relative_dir = entry_relative_dir_owned(&request)?;
     let entry_dir = version_dir.join(&entry_relative_dir);
     let entry_parent = entry_dir.parent().ok_or_else(|| {
         stow_types::stow_error!(
@@ -1551,7 +1585,8 @@ fn cached_bundle_for_entry(
         // A remote entry's binding is the published instance by
         // construction; the column records '[]'.
         dependency_instances_json: "[]".to_owned(),
-        env_deps: Vec::new(),
+        env_deps: bundle.manifest.config.env_deps.clone(),
+        native: bundle.manifest.config.native.clone(),
         unused_externs: None,
         compile_millis: bundle.manifest.config.compile_millis,
         size_bytes,
@@ -2027,10 +2062,7 @@ pub async fn store_local_build_outputs(
 
     let tier = CacheTier::for_local_reach(build.reach);
     let version_dir = config.tier_version_dir(tier, &build.rustc_version);
-    let entry_relative_dir = PathBuf::from(BUNDLES_DIR)
-        .join(ARTIFACT_CACHE_LAYOUT_VERSION)
-        .join(&build.target)
-        .join(entry_key.as_str());
+    let entry_relative_dir = validated_entry_relative_dir(&build.target, entry_key.as_str())?;
     let cache_key = artifact_cache_key(&build.target, entry_key.as_str());
     // When the remote tier already holds a published entry for this
     // public unit, `local-crates-io/` is already superseded.
@@ -2271,7 +2303,7 @@ async fn record_bucket_entry_metadata(
             dependency_c_metadata_json: input.dependency_c_metadata_json.clone(),
             dependency_compile_keys_json: input.dependency_compile_keys_json,
             dependency_instances_json: input.dependency_instances_json,
-            env_deps_json: &env_deps_json,
+            env_deps_json,
             unused_externs_json: unused_externs_json.as_deref(),
             reach: input.reach,
             compile_millis: input.compile_millis,
@@ -2303,10 +2335,7 @@ pub async fn install_staged_bucket_entry(
         ));
     }
     let version_dir = config.tier_version_dir(input.tier, input.rustc_version);
-    let entry_relative_dir = PathBuf::from(BUNDLES_DIR)
-        .join(ARTIFACT_CACHE_LAYOUT_VERSION)
-        .join(input.target)
-        .join(input.entry_key);
+    let entry_relative_dir = validated_entry_relative_dir(input.target, input.entry_key)?;
     let cache_key = artifact_cache_key(input.target, input.entry_key);
     let entry_dir = version_dir.join(&entry_relative_dir);
     let entry_parent = entry_dir.parent().ok_or_else(|| {
@@ -2504,7 +2533,7 @@ async fn record_local_entry_metadata(
             dependency_c_metadata_json: build.dependencies.c_metadata_json.clone(),
             dependency_compile_keys_json: &binding.compile_keys_json,
             dependency_instances_json: &binding.instances_json,
-            env_deps_json: &env_deps_json,
+            env_deps_json,
             unused_externs_json: unused_externs_json.as_deref(),
             reach: build.reach,
             compile_millis: build.compile_millis,
@@ -2828,6 +2857,63 @@ pub struct MaterializedDependency {
     pub instance: String,
 }
 
+struct RecordedMaterializedRow {
+    c_metadata: String,
+    instance: String,
+    reach: stow_types::public_cache::Reach,
+    stamp: MaterializedFileStamp,
+}
+
+async fn load_materialized_output_rows(
+    connection: &sqlx::SqlitePool,
+    identities: &[(String, String)],
+) -> stow_types::error::Result<BTreeMap<String, RecordedMaterializedRow>> {
+    // One round trip for the whole extern set — this runs inside every
+    // rustc invocation, so per-extern queries are not an option.
+    let placeholders = identities
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT output_path, c_metadata, instance, reach, file_size, mtime_secs, mtime_nanos, file_id \
+         FROM materialized_outputs \
+         WHERE output_path IN ({placeholders})"
+    );
+    let mut rows = sqlx::query_as::<_, (String, String, String, i64, i64, i64, i64, String)>(
+        sqlx::AssertSqlSafe(sql),
+    );
+    for output_path in identities.iter().map(|(_, output_path)| output_path) {
+        rows = rows.bind(output_path);
+    }
+    let rows = rows.fetch_all(connection).await?;
+    let mut metadata_by_path = BTreeMap::new();
+    for (path, c_metadata, instance, row_reach, file_size, mtime_secs, mtime_nanos, file_id) in rows
+    {
+        // A reach value the table cannot decode is an inconsistent
+        // schema — fail fast rather than misclassify a local-only dep
+        // as public.
+        let reach = stow_types::public_cache::Reach::from_int(row_reach).ok_or_else(|| {
+            stow_types::stow_error!("materialized_outputs.reach has unknown value {row_reach}")
+        })?;
+        metadata_by_path.insert(
+            path,
+            RecordedMaterializedRow {
+                c_metadata,
+                instance,
+                reach,
+                stamp: MaterializedFileStamp {
+                    file_size,
+                    mtime_secs,
+                    mtime_nanos,
+                    file_id,
+                },
+            },
+        );
+    }
+    Ok(metadata_by_path)
+}
+
 pub async fn resolve_dependency_c_metadata_json(
     config: &StowConfig,
     parsed: &ParsedRustcArgs,
@@ -2844,48 +2930,53 @@ pub async fn resolve_dependency_c_metadata_json(
         ));
     }
 
-    // One round trip for the whole extern set — this runs inside every
-    // rustc invocation, so per-extern queries are not an option.
-    let placeholders = identities
+    let metadata_by_path = load_materialized_output_rows(&connection, &identities).await?;
+    for (_, output_path) in &identities {
+        if !metadata_by_path.contains_key(output_path) {
+            return Ok(DependencyCMetadataResolution::Unrecorded(
+                output_path.clone(),
+            ));
+        }
+    }
+    let stat_paths: Vec<PathBuf> = identities
         .iter()
-        .map(|_| "?")
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT output_path, c_metadata, instance, reach FROM materialized_outputs \
-         WHERE output_path IN ({placeholders})"
-    );
-    let mut rows = sqlx::query_as::<_, (String, String, String, i64)>(sqlx::AssertSqlSafe(sql));
-    for output_path in identities.iter().map(|(_, output_path)| output_path) {
-        rows = rows.bind(output_path);
-    }
-    let rows = rows.fetch_all(&connection).await?;
+        .map(|(_, output_path)| PathBuf::from(output_path))
+        .collect();
+    let live_stamps = tokio::task::spawn_blocking(move || {
+        stat_paths
+            .into_iter()
+            .map(|path| materialized_file_stamp(&path))
+            .collect::<stow_types::error::Result<Vec<_>>>()
+    })
+    .await
+    .wrap_err("join materialized output stamp verification task")??;
+
     let mut reach = stow_types::public_cache::Reach::Public;
-    let mut metadata_by_path = BTreeMap::new();
-    for (path, c_metadata, instance, row_reach) in rows {
-        // A reach value the table cannot decode is an inconsistent
-        // schema — fail fast rather than misclassify a local-only dep
-        // as public.
-        let row_reach = stow_types::public_cache::Reach::from_int(row_reach).ok_or_else(|| {
-            stow_types::stow_error!("materialized_outputs.reach has unknown value {row_reach}")
-        })?;
-        reach = reach.fold(row_reach);
-        metadata_by_path.insert(path, (c_metadata, instance));
-    }
     let mut resolved = Vec::with_capacity(identities.len());
     let mut externs = Vec::with_capacity(identities.len());
-    for (crate_name, output_path) in identities {
-        let Some((c_metadata, instance)) = metadata_by_path.get(&output_path) else {
+    for ((crate_name, output_path), live_stamp) in identities.into_iter().zip(live_stamps) {
+        let Some(recorded) = metadata_by_path.get(&output_path) else {
             return Ok(DependencyCMetadataResolution::Unrecorded(output_path));
         };
+        if live_stamp.as_ref() != Some(&recorded.stamp) {
+            tracing::debug!(
+                crate_name = %crate_name,
+                output_path = %output_path,
+                recorded = ?recorded.stamp,
+                live = ?live_stamp,
+                "materialized_outputs file stamp changed on disk; treating dependency as unrecorded"
+            );
+            return Ok(DependencyCMetadataResolution::Unrecorded(output_path));
+        }
+        reach = reach.fold(recorded.reach);
         resolved.push(DependencyCMetadataIdentity {
             crate_name: crate_name.clone(),
-            c_metadata: c_metadata.clone(),
+            c_metadata: recorded.c_metadata.clone(),
         });
         externs.push(MaterializedDependency {
             crate_name,
-            c_metadata: c_metadata.clone(),
-            instance: instance.clone(),
+            c_metadata: recorded.c_metadata.clone(),
+            instance: recorded.instance.clone(),
         });
     }
 
@@ -2896,6 +2987,76 @@ pub async fn resolve_dependency_c_metadata_json(
             reach,
         },
     ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MaterializedFileStamp {
+    file_size: i64,
+    mtime_secs: i64,
+    mtime_nanos: i64,
+    file_id: String,
+}
+
+fn materialized_file_stamp(
+    path: &Path,
+) -> stow_types::error::Result<Option<MaterializedFileStamp>> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .wrap_err_with(|| format!("stat materialized output {}", path.display()));
+        }
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let file_size = i64::try_from(metadata.len()).map_err(|_| {
+        stow_types::stow_error!("materialized output {} size exceeds i64", path.display())
+    })?;
+    let (mtime_secs, mtime_nanos) = metadata.modified().map_or((0, 0), |modified| {
+        match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => (
+                i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+                i64::from(duration.subsec_nanos()),
+            ),
+            Err(error) => {
+                let before = error.duration();
+                let secs = i64::try_from(before.as_secs()).unwrap_or(i64::MAX);
+                (-secs, -i64::from(before.subsec_nanos()))
+            }
+        }
+    });
+    #[cfg(unix)]
+    let file_id = {
+        use std::os::unix::fs::MetadataExt as _;
+        format!(
+            "{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
+    };
+    #[cfg(windows)]
+    let file_id = {
+        use std::os::windows::fs::MetadataExt as _;
+        format!(
+            "{}:{}:{}",
+            metadata.creation_time(),
+            metadata.last_write_time(),
+            metadata.file_size()
+        )
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file_id = format!("{file_size}:{mtime_secs}:{mtime_nanos}");
+
+    Ok(Some(MaterializedFileStamp {
+        file_size,
+        mtime_secs,
+        mtime_nanos,
+        file_id,
+    }))
 }
 
 const MATERIALIZED_OUTPUT_BATCH_SIZE: usize = 100;
@@ -2916,11 +3077,25 @@ async fn record_materialized_outputs(
         unique.insert(path_to_string(path)?);
     }
     let unique: Vec<String> = unique.into_iter().collect();
+    let stamped = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(unique.len());
+        for path_str in unique {
+            if let Some(stamp) = materialized_file_stamp(Path::new(&path_str))? {
+                out.push((path_str, stamp));
+            }
+        }
+        Ok::<_, stow_types::error::Error>(out)
+    })
+    .await
+    .wrap_err("join materialized output stamp capture task")??;
+    if stamped.is_empty() {
+        return Ok(());
+    }
     let reach_int = reach.to_int();
-    if unique.len() <= MATERIALIZED_OUTPUT_BATCH_SIZE {
+    if stamped.len() <= MATERIALIZED_OUTPUT_BATCH_SIZE {
         return execute_materialized_output_batch(
             connection,
-            &unique,
+            &stamped,
             c_metadata,
             instance,
             reach_int,
@@ -2929,7 +3104,7 @@ async fn record_materialized_outputs(
         .await;
     }
     let mut tx = connection.begin().await?;
-    for chunk in unique.chunks(MATERIALIZED_OUTPUT_BATCH_SIZE) {
+    for chunk in stamped.chunks(MATERIALIZED_OUTPUT_BATCH_SIZE) {
         execute_materialized_output_batch(
             &mut *tx,
             chunk,
@@ -2946,7 +3121,7 @@ async fn record_materialized_outputs(
 
 async fn execute_materialized_output_batch<'e, E>(
     executor: E,
-    paths: &[String],
+    rows: &[(String, MaterializedFileStamp)],
     c_metadata: &str,
     instance: &str,
     reach: i64,
@@ -2955,25 +3130,34 @@ async fn execute_materialized_output_batch<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?)", paths.len())
+    let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, ?)", rows.len())
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "INSERT INTO materialized_outputs (output_path, c_metadata, instance, reach, updated_at_ms) \
+        "INSERT INTO materialized_outputs \
+             (output_path, c_metadata, instance, reach, file_size, mtime_secs, mtime_nanos, file_id, updated_at_ms) \
          VALUES {placeholders} \
          ON CONFLICT(output_path) DO UPDATE SET \
              c_metadata = excluded.c_metadata, \
              instance = excluded.instance, \
              reach = excluded.reach, \
+             file_size = excluded.file_size, \
+             mtime_secs = excluded.mtime_secs, \
+             mtime_nanos = excluded.mtime_nanos, \
+             file_id = excluded.file_id, \
              updated_at_ms = excluded.updated_at_ms"
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-    for path in paths {
+    for (path, stamp) in rows {
         query = query
             .bind(path)
             .bind(c_metadata)
             .bind(instance)
             .bind(reach)
+            .bind(stamp.file_size)
+            .bind(stamp.mtime_secs)
+            .bind(stamp.mtime_nanos)
+            .bind(&stamp.file_id)
             .bind(updated_at_ms);
     }
     query.execute(executor).await?;
@@ -4880,18 +5064,38 @@ fn cache_key_owned(request: &OwnedFetchRequest) -> String {
     )
 }
 
-fn entry_relative_dir(request: &FetchRequest<'_>) -> PathBuf {
-    PathBuf::from(BUNDLES_DIR)
-        .join(ARTIFACT_CACHE_LAYOUT_VERSION)
-        .join(request.target)
-        .join(request.c_metadata)
+fn validate_cache_path_component(value: &str, label: &str) -> stow_types::error::Result<()> {
+    let mut components = Path::new(value).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None)
+            if !value.contains('/') && !value.contains('\\') =>
+        {
+            Ok(())
+        }
+        _ => Err(stow_types::stow_error!(
+            "invalid artifact cache {label} `{value}`: must be a single path component"
+        )),
+    }
 }
 
-fn entry_relative_dir_owned(request: &OwnedFetchRequest) -> PathBuf {
-    PathBuf::from(BUNDLES_DIR)
+fn validated_entry_relative_dir(
+    target: &str,
+    entry_key: &str,
+) -> stow_types::error::Result<PathBuf> {
+    validate_cache_path_component(target, "target")?;
+    validate_cache_path_component(entry_key, "entry key")?;
+    Ok(PathBuf::from(BUNDLES_DIR)
         .join(ARTIFACT_CACHE_LAYOUT_VERSION)
-        .join(&request.target)
-        .join(&request.c_metadata)
+        .join(target)
+        .join(entry_key))
+}
+
+fn entry_relative_dir(request: &FetchRequest<'_>) -> stow_types::error::Result<PathBuf> {
+    validated_entry_relative_dir(request.target, request.c_metadata)
+}
+
+fn entry_relative_dir_owned(request: &OwnedFetchRequest) -> stow_types::error::Result<PathBuf> {
+    validated_entry_relative_dir(&request.target, &request.c_metadata)
 }
 
 pub fn path_to_string(path: &Path) -> stow_types::error::Result<String> {
@@ -5442,7 +5646,7 @@ struct CacheEntryMetadata<'a> {
     dependency_c_metadata_json: String,
     dependency_compile_keys_json: &'a str,
     dependency_instances_json: &'a str,
-    env_deps_json: &'a str,
+    env_deps_json: String,
     unused_externs_json: Option<&'a str>,
     /// `Public` for remote bundles; the local build's folded reach for
     /// self-produced entries.
@@ -5473,7 +5677,8 @@ impl<'a> CacheEntryMetadata<'a> {
             dependency_c_metadata_json: bundle.manifest.config.dependency_c_metadata_json.raw(),
             dependency_compile_keys_json: &bundle.manifest.config.dependency_compile_keys_json,
             dependency_instances_json: "[]",
-            env_deps_json: "[]",
+            env_deps_json: serde_json::to_string(&bundle.manifest.config.env_deps)
+                .unwrap_or_else(|_| "[]".to_owned()),
             unused_externs_json: None,
             reach: stow_types::public_cache::Reach::Public,
             compile_millis: bundle.manifest.config.compile_millis,
@@ -5595,7 +5800,7 @@ async fn insert_artifact_cache_entry(
     .bind(&metadata.dependency_c_metadata_json)
     .bind(metadata.dependency_compile_keys_json)
     .bind(metadata.dependency_instances_json)
-    .bind(metadata.env_deps_json)
+    .bind(&metadata.env_deps_json)
     .bind(metadata.unused_externs_json)
     .bind(db_int::<_, i64>(
         metadata.compile_millis,
@@ -7088,6 +7293,7 @@ pub mod tests {
             dependency_compile_keys_json: "[]".to_owned(),
             dependency_instances_json: "[]".to_owned(),
             env_deps: Vec::new(),
+            native: None,
             unused_externs: None,
             compile_millis: 0,
             size_bytes: 0,
@@ -7165,6 +7371,13 @@ pub mod tests {
             Vec::new(),
             vec!["lib".to_owned()],
         );
+        std::fs::write(
+            dependency
+                .output_rmeta_path()
+                .expect("dependency rmeta path"),
+            b"colorchoice-rmeta",
+        )
+        .expect("write dependency rmeta");
 
         run_async(async {
             super::record_materialized_local_build_outputs(
@@ -7211,6 +7424,13 @@ pub mod tests {
             Vec::new(),
             vec!["lib".to_owned()],
         );
+        std::fs::write(
+            dependency
+                .output_rmeta_path()
+                .expect("dependency rmeta path"),
+            b"colorchoice-rmeta",
+        )
+        .expect("write dependency rmeta");
         let mut artifact_bundle =
             sample_bundle(stable_c_metadata, "libcolorchoice-0123456789abcdef.rmeta");
         artifact_bundle.manifest.config.compile_key =
@@ -7265,6 +7485,11 @@ pub mod tests {
             Vec::new(),
             vec!["lib".to_owned()],
         );
+        std::fs::write(
+            built.output_rmeta_path().expect("built rmeta path"),
+            b"built-rmeta",
+        )
+        .expect("write built rmeta");
         let mut local_build = local_build_artifact(&built, "stable-colorchoice");
         local_build.reach = Reach::LocalOnly;
         let served = parsed_rustc_args(
@@ -7274,6 +7499,11 @@ pub mod tests {
             Vec::new(),
             vec!["lib".to_owned()],
         );
+        std::fs::write(
+            served.output_rmeta_path().expect("served rmeta path"),
+            b"served-rmeta",
+        )
+        .expect("write served rmeta");
         let mut artifact_bundle =
             sample_bundle("0123456789abcdef", "libanstyle-0123456789abcdef.rmeta");
         artifact_bundle.manifest.config.compile_key =
@@ -9540,6 +9770,7 @@ pub mod tests {
                         sha256: hex::encode(sha2::Sha256::digest(&file_contents)),
                     }],
                     native: None,
+                    env_deps: Vec::new(),
                     native_archive: None,
                 },
                 sigstore_signatures: vec![SigstoreSignature {
@@ -9589,15 +9820,20 @@ pub mod tests {
         ParsedRustcArgs {
             crate_name: crate_name.to_owned(),
             crate_types,
+            edition: None,
             features: BTreeSet::default(),
             cfgs: BTreeSet::default(),
             cfg_args: Vec::new(),
+            check_cfgs: Vec::new(),
             emit: BTreeSet::default(),
             json: BTreeSet::default(),
             unused_externs_lint_flags: Vec::new(),
+            cap_lints: Vec::new(),
+            lint_flags: Vec::new(),
             input_path: Some(out_dir.join(format!("{crate_name}.rs"))),
             target: Some("aarch64-apple-darwin".to_owned()),
             c_metadata: Some(c_metadata.to_owned()),
+            c_metadata_values: vec![c_metadata.to_owned()],
             out_dir: Some(out_dir),
             extra_filename: format!("-{c_metadata}"),
             opt_level: Some("0".to_owned()),
@@ -9607,9 +9843,15 @@ pub mod tests {
             overflow_checks: Some(true),
             strip: None,
             native_search_paths: Vec::new(),
+            library_search_paths: Vec::new(),
+            link_libs: Vec::new(),
+            bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
             extern_crates,
+            bare_externs: Vec::new(),
+            uncacheable_flags: Vec::new(),
+            unrecognized_flags: Vec::new(),
             embed_metadata: None,
             embed_bitcode: false,
             extra_codegen: Vec::new(),
@@ -9700,15 +9942,20 @@ pub mod tests {
         ParsedRustcArgs {
             crate_name: "demo".to_owned(),
             crate_types: vec!["lib".to_owned()],
+            edition: None,
             features: BTreeSet::default(),
             cfgs: BTreeSet::default(),
             cfg_args: Vec::new(),
+            check_cfgs: Vec::new(),
             emit: BTreeSet::default(),
             json: BTreeSet::default(),
             unused_externs_lint_flags: Vec::new(),
+            cap_lints: Vec::new(),
+            lint_flags: Vec::new(),
             input_path: None,
             target: Some("aarch64-apple-darwin".to_owned()),
             c_metadata: Some("consumer".to_owned()),
+            c_metadata_values: vec!["consumer".to_owned()],
             out_dir: Some(temp_dir.join("consumer")),
             extra_filename: "-consumer".to_owned(),
             opt_level: None,
@@ -9718,12 +9965,18 @@ pub mod tests {
             overflow_checks: None,
             strip: None,
             native_search_paths: Vec::new(),
+            library_search_paths: Vec::new(),
+            link_libs: Vec::new(),
+            bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
             extern_crates: vec![ParsedExternCrate {
                 crate_name: "colorchoice".to_owned(),
                 path: dependency_rmeta,
             }],
+            bare_externs: Vec::new(),
+            uncacheable_flags: Vec::new(),
+            unrecognized_flags: Vec::new(),
             embed_metadata: None,
             embed_bitcode: false,
             extra_codegen: Vec::new(),
@@ -9770,7 +10023,8 @@ pub mod tests {
                 .dependency_compile_keys_json
                 .clone(),
             dependency_instances_json: "[]".to_owned(),
-            env_deps: Vec::new(),
+            env_deps: artifact_bundle.manifest.config.env_deps.clone(),
+            native: artifact_bundle.manifest.config.native.clone(),
             unused_externs: None,
             compile_millis: artifact_bundle.manifest.config.compile_millis,
             size_bytes: 0,
@@ -10201,6 +10455,119 @@ pub mod tests {
                     .await
                     .expect("idempotent store");
             assert!(idempotent.is_none());
+        });
+    }
+
+    #[test]
+    fn validated_entry_relative_dir_rejects_path_traversal() {
+        for bad_target in [
+            "/abs/custom.json",
+            "../escape",
+            "foo/bar",
+            r"foo\bar",
+            ".",
+            "..",
+            "",
+        ] {
+            assert!(
+                super::validated_entry_relative_dir(bad_target, "0123456789abcdef").is_err(),
+                "expected target `{bad_target}` to be rejected"
+            );
+        }
+        assert!(
+            super::validated_entry_relative_dir("x86_64-unknown-linux-gnu", "../evil").is_err()
+        );
+        assert!(
+            super::validated_entry_relative_dir("x86_64-unknown-linux-gnu", "0123456789abcdef")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn materialized_outputs_detects_external_overwrite_and_deletion() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tempdir.path());
+        let out_dir = tempdir.path().join("deps");
+        std::fs::create_dir_all(&out_dir).expect("create deps dir");
+
+        let dependency = parsed_rustc_args(
+            "colorchoice",
+            "abc123",
+            out_dir,
+            Vec::new(),
+            vec!["lib".to_owned()],
+        );
+        let rmeta_path = dependency
+            .output_rmeta_path()
+            .expect("dependency rmeta path");
+        std::fs::write(&rmeta_path, b"stow-materialized-bytes").expect("write original rmeta");
+        let build = local_build_artifact(&dependency, "stable-colorchoice");
+        let consumer = consumer_parsed_args(tempdir.path(), rmeta_path.clone());
+
+        run_async(async {
+            super::record_materialized_local_build_outputs(
+                &config,
+                &dependency,
+                &build,
+                "aarch64-apple-darwin",
+            )
+            .await
+            .expect("record outputs");
+
+            assert!(matches!(
+                super::resolve_dependency_c_metadata_json(&config, &consumer)
+                    .await
+                    .expect("resolve untouched"),
+                super::DependencyCMetadataResolution::Resolved(_)
+            ));
+
+            // External overwrite (e.g. plain `cargo` or `rust-analyzer` writing
+            // different bytes or replacing the file via rename) invalidates the row.
+            let replacement = rmeta_path.with_extension("rmeta.tmp");
+            std::fs::write(&replacement, b"plain-cargo-rewritten-artifact-bytes")
+                .expect("write replacement");
+            std::fs::rename(&replacement, &rmeta_path).expect("replace rmeta");
+
+            let after_overwrite = super::resolve_dependency_c_metadata_json(&config, &consumer)
+                .await
+                .expect("resolve after overwrite");
+            assert!(
+                matches!(
+                    after_overwrite,
+                    super::DependencyCMetadataResolution::Unrecorded(ref path)
+                        if path == rmeta_path.to_str().expect("utf8 path")
+                ),
+                "external overwrite must return Unrecorded"
+            );
+
+            // Re-record at the new stamp, then delete the file -> Unrecorded.
+            super::record_materialized_local_build_outputs(
+                &config,
+                &dependency,
+                &build,
+                "aarch64-apple-darwin",
+            )
+            .await
+            .expect("re-record outputs");
+            assert!(matches!(
+                super::resolve_dependency_c_metadata_json(&config, &consumer)
+                    .await
+                    .expect("resolve re-recorded"),
+                super::DependencyCMetadataResolution::Resolved(_)
+            ));
+
+            std::fs::remove_file(&rmeta_path).expect("delete rmeta");
+            let after_delete = super::resolve_dependency_c_metadata_json(&config, &consumer)
+                .await
+                .expect("resolve after delete");
+            assert!(
+                matches!(
+                    after_delete,
+                    super::DependencyCMetadataResolution::Unrecorded(ref path)
+                        if path == rmeta_path.to_str().expect("utf8 path")
+                ),
+                "deleted materialized output must return Unrecorded"
+            );
         });
     }
 

@@ -80,6 +80,10 @@ pub struct BuildToolchain {
     host_target: String,
     /// The rustc's `release:` version.
     release: String,
+    /// The full first line of `rustc -vV` (matching `rustc --version` and
+    /// `ArtifactIndexHeader.rustc_full_version`, e.g.
+    /// `"rustc 1.99.0 (a1b2c3d4e 2026-08-17)"`).
+    full_version: String,
     /// The concrete CPU `native` resolves to, probed on first use.
     native_cpu: tokio::sync::OnceCell<Option<String>>,
 }
@@ -145,6 +149,7 @@ impl BuildToolchain {
     ) -> Result<Self, String> {
         let host_target = rustc_args::vv_host(vv)?;
         let release = rustc_args::vv_release(vv)?;
+        let full_version = rustc_args::vv_full_version(vv)?;
         let env = env.clone();
         let (files, env) = tokio::task::spawn_blocking(move || {
             let (rustc, rustc_file) = resolve_file(&spelling, &env, env.cwd())?;
@@ -185,6 +190,7 @@ impl BuildToolchain {
             env,
             host_target,
             release,
+            full_version,
             native_cpu: tokio::sync::OnceCell::new(),
         })
     }
@@ -199,6 +205,12 @@ impl BuildToolchain {
     #[must_use]
     pub fn release(&self) -> &str {
         &self.release
+    }
+
+    /// The compiling rustc's full first version line (`rustc <release> (<commit> <date>)`).
+    #[must_use]
+    pub fn full_version(&self) -> &str {
+        &self.full_version
     }
 
     /// The rustc this toolchain is.
@@ -271,6 +283,7 @@ impl BuildToolchain {
                 .map(|(path, _)| path.clone()),
             host_target: self.host_target.clone(),
             release: self.release.clone(),
+            full_version: self.full_version.clone(),
         }
     }
 
@@ -312,6 +325,7 @@ impl BuildToolchain {
                 env,
                 host_target: facts.host_target,
                 release: facts.release,
+                full_version: facts.full_version,
                 native_cpu: tokio::sync::OnceCell::new(),
             })
         })
@@ -336,6 +350,8 @@ pub struct ToolchainFacts {
     pub host_target: String,
     /// The rustc's `release:` version.
     pub release: String,
+    /// The full first line of `rustc -vV`.
+    pub full_version: String,
 }
 
 #[cfg(test)]
@@ -374,6 +390,20 @@ impl BuildToolchain {
         let mut toolchain = Self::of_the_test_rustc().await;
         host_target.clone_into(&mut toolchain.host_target);
         release.clone_into(&mut toolchain.release);
+        std::sync::Arc::new(toolchain)
+    }
+
+    /// [`Self::for_tests_with_facts`] also pinning the full `rustc -vV`
+    /// header line.
+    pub async fn for_tests_with_full_version(
+        host_target: &str,
+        release: &str,
+        full_version: &str,
+    ) -> std::sync::Arc<Self> {
+        let mut toolchain = Self::of_the_test_rustc().await;
+        host_target.clone_into(&mut toolchain.host_target);
+        release.clone_into(&mut toolchain.release);
+        full_version.clone_into(&mut toolchain.full_version);
         std::sync::Arc::new(toolchain)
     }
 }
@@ -511,6 +541,7 @@ mod tests {
         }
         assert_eq!(rebuilt.host_target(), original.host_target());
         assert_eq!(rebuilt.release(), original.release());
+        assert_eq!(rebuilt.full_version(), original.full_version());
         assert!(rebuilt.is_workspace_wrapper(wrapper.as_os_str(), cwd));
         assert!(!rebuilt.is_workspace_wrapper(other.as_os_str(), cwd));
     }

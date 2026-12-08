@@ -444,6 +444,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
         crate_types: serde_json::from_str(&unit.crate_types_json).expect("crate types"),
         outputs: outputs.clone(),
         native: None,
+        env_deps: Vec::new(),
         native_archive: None,
     };
     let oci_config_bytes = serde_json::to_vec(&config).expect("config bytes");
@@ -782,6 +783,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
             crate_types: serde_json::from_str(&oc_unit.crate_types_json).expect("crate types"),
             outputs: oc_outputs,
             native: None,
+            env_deps: Vec::new(),
             native_archive: None,
         };
         let superset_config_bytes =

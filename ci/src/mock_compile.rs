@@ -196,7 +196,8 @@ pub fn compile(args: &[OsString]) -> stow_types::error::Result<Option<Vec<u8>>> 
     if !enabled() {
         return Ok(None);
     }
-    let Ok(mut parsed) = ParsedRustcArgs::parse(args) else {
+    let cwd = std::env::current_dir().ok();
+    let Ok(mut parsed) = ParsedRustcArgs::parse_in(args, cwd.as_deref()) else {
         return Ok(None);
     };
     parsed.cargo_bin_name = std::env::var_os("CARGO_BIN_NAME").is_some();

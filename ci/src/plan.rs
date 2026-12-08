@@ -93,6 +93,7 @@ pub async fn build_upload_plan(
             unit_shape: artifact.unit_shape,
             shared_invocations: artifact.shared_invocations,
             native: artifact.native.clone(),
+            env_deps: artifact.env_deps.clone(),
         };
         let dedup_key = (
             plan.compile_key.clone(),
@@ -198,6 +199,7 @@ fn ensure_reconcilable_duplicate_compile_key(
         || existing.emit != candidate.emit
         || existing.kind != candidate.kind
         || existing.crate_types != candidate.crate_types
+        || existing.env_deps != candidate.env_deps
     {
         return Err(stow_types::stow_error!(
             "captured compile key {} is claimed by incompatible artifacts {} and {}",
@@ -319,6 +321,7 @@ fn ensure_duplicate_plan_identity(
         || existing.oci_reference != candidate.oci_reference
         || existing.kind != candidate.kind
         || existing.crate_types != candidate.crate_types
+        || existing.env_deps != candidate.env_deps
         || !native_artifacts_match(existing.native.as_ref(), candidate.native.as_ref())
     {
         return Err(stow_types::stow_error!(
@@ -704,6 +707,7 @@ mod tests {
             cargo_alias_paths: Vec::new(),
             build_script_out_dir: None,
             native: None,
+            env_deps: Vec::new(),
         }
     }
 
