@@ -235,7 +235,7 @@ fn hash_file_if_present(hasher: &mut Hasher, path: &Path) -> stow_types::error::
 ///
 /// Returns an error if the state database cannot be queried.
 pub async fn inserted_at(config: &StowConfig, key: &str) -> stow_types::error::Result<Option<i64>> {
-    let pool = config.state_db_pool().await?;
+    let pool = config.state_db_read_pool().await?;
     let now_ms: i64 = db_int(now_millis(), "lockfile graph cache current time")?;
     let ttl_ms: i64 = db_int(duration_millis(CACHE_TTL), "lockfile graph cache TTL")?;
     let row: Option<(i64,)> = sqlx::query_as(
@@ -257,19 +257,18 @@ pub async fn load(
     config: &StowConfig,
     key: &str,
 ) -> stow_types::error::Result<Option<ExpandedDependencyGraph>> {
-    let pool = config.state_db_pool().await?;
+    let pool = config.state_db_read_pool().await?;
     let now_ms: i64 = db_int(now_millis(), "lockfile graph cache current time")?;
     let ttl_ms: i64 = db_int(duration_millis(CACHE_TTL), "lockfile graph cache TTL")?;
-    sqlx::query("DELETE FROM lockfile_graph_cache WHERE ? - inserted_at_ms >= ?")
-        .bind(now_ms)
-        .bind(ttl_ms)
-        .execute(&pool)
-        .await?;
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT expanded_json FROM lockfile_graph_cache WHERE cache_key = ?")
-            .bind(key)
-            .fetch_optional(&pool)
-            .await?;
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT expanded_json FROM lockfile_graph_cache \
+         WHERE cache_key = ? AND ? - inserted_at_ms < ?",
+    )
+    .bind(key)
+    .bind(now_ms)
+    .bind(ttl_ms)
+    .fetch_optional(&pool)
+    .await?;
     let Some((json,)) = row else {
         return Ok(None);
     };
@@ -306,6 +305,12 @@ pub async fn store(
         .await
         .wrap_err("encode lockfile graph")?;
     let now_ms: i64 = db_int(now_millis(), "lockfile graph cache current time")?;
+    let ttl_ms: i64 = db_int(duration_millis(CACHE_TTL), "lockfile graph cache TTL")?;
+    sqlx::query("DELETE FROM lockfile_graph_cache WHERE ? - inserted_at_ms >= ?")
+        .bind(now_ms)
+        .bind(ttl_ms)
+        .execute(&pool)
+        .await?;
     sqlx::query(
         "INSERT OR REPLACE INTO lockfile_graph_cache (cache_key, inserted_at_ms, expanded_json) \
          VALUES (?, ?, ?)",

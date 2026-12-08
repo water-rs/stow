@@ -129,7 +129,7 @@ const fn merge_reports(pending: &mut BuildReport, carried: &BuildReport) {
 
 /// The stored watermark, or the default when the row does not exist.
 async fn read_watermark(config: &StowConfig) -> stow_types::error::Result<Watermark> {
-    let connection = config.state_db_pool().await?;
+    let connection = config.state_db_read_pool().await?;
     let row = sqlx::query_as::<_, (String,)>("SELECT value FROM metadata_values WHERE key = ?")
         .bind(WATERMARK_KEY)
         .fetch_optional(&connection)
@@ -170,7 +170,7 @@ pub async fn bump_build(config: &StowConfig) {
 
 /// The cumulative builds counter — `0` until the first increment.
 async fn builds_total(config: &StowConfig) -> stow_types::error::Result<u64> {
-    let connection = config.state_db_pool().await?;
+    let connection = config.state_db_read_pool().await?;
     let row = sqlx::query_as::<_, (i64,)>(
         "SELECT CAST(value AS INTEGER) FROM metadata_values WHERE key = ?",
     )
@@ -184,7 +184,7 @@ async fn builds_total(config: &StowConfig) -> stow_types::error::Result<u64> {
 /// per-crate misses summed; `cc:` keys are C-toolchain misses, not
 /// artifacts.
 async fn misses_total(config: &StowConfig) -> stow_types::error::Result<u64> {
-    let connection = config.state_db_pool().await?;
+    let connection = config.state_db_read_pool().await?;
     let (misses,): (i64,) = sqlx::query_as(
         "SELECT COALESCE(SUM(misses), 0) FROM crate_stats \
          WHERE crate_name NOT LIKE 'cc:%'",

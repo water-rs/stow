@@ -17,7 +17,7 @@
 //! registry's answer; no cached slice and no reachable registry is a hard
 //! error naming the tag — resolution then proceeds only from signed bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ use futures_lite::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use stow_types::error::Context;
 use stow_types::identity::{TargetTriple, WireRustcVersion};
-use stow_types::index::{ArtifactIndex, IndexChannel, STOW_INDEX_MEDIA_TYPE};
+use stow_types::index::{ArtifactIndex, ArtifactIndexRow, IndexChannel, STOW_INDEX_MEDIA_TYPE};
 use stow_types::registry::{CacheRepository, cache_repository};
 
 use crate::config::StowConfig;
@@ -113,6 +113,118 @@ pub struct IndexSlice {
     pub index: Arc<ArtifactIndex>,
 }
 
+/// One decoded index slice plus the lookup tables the per-invocation exact,
+/// semantic, and closure lookups need — built once per verified generation
+/// and shared across sessions through [`HeldSlices`].
+#[derive(Debug)]
+pub struct SliceIndex {
+    /// The decoded slice rows.
+    pub(crate) slice: IndexSlice,
+    /// `c_metadata` → row position inside `slice.index.rows` followed by
+    /// `slice.index.build_scripts`: a build script is an output of its
+    /// crate's node, so only this exact lookup reads those.
+    exact: HashMap<String, usize>,
+    /// `(crate_name, version)` → row positions inside `slice.index.rows`,
+    /// eliminating full-slice scans on semantic lookup and glibc refusal
+    /// checks (stow#650).
+    by_crate_version: HashMap<(String, semver::Version), Vec<usize>>,
+    /// `compile_key` → row position inside `slice.index.rows`, eliminating
+    /// full-slice scans and disk re-decodes during closure resolution
+    /// (stow#650).
+    by_compile_key: HashMap<String, usize>,
+}
+
+impl SliceIndex {
+    pub(crate) fn new(slice: IndexSlice) -> Self {
+        let rows_len = slice.index.rows.len();
+        let total = rows_len + slice.index.build_scripts.len();
+        let mut exact = HashMap::with_capacity(total);
+        let mut by_crate_version = HashMap::<(String, semver::Version), Vec<usize>>::new();
+        let mut by_compile_key = HashMap::with_capacity(rows_len);
+        for (position, row) in slice.index.rows.iter().enumerate() {
+            exact.insert(row.c_metadata.to_string(), position);
+            by_crate_version
+                .entry((
+                    row.crate_name.as_str().to_owned(),
+                    row.version.as_semver().clone(),
+                ))
+                .or_default()
+                .push(position);
+            by_compile_key.insert(row.compile_key.clone(), position);
+        }
+        for (offset, row) in slice.index.build_scripts.iter().enumerate() {
+            exact.insert(row.c_metadata.to_string(), rows_len + offset);
+        }
+        Self {
+            slice,
+            exact,
+            by_crate_version,
+            by_compile_key,
+        }
+    }
+
+    /// The row at `c_metadata`, if the slice carries one.
+    pub(crate) fn exact_row(&self, c_metadata: &str) -> Option<&ArtifactIndexRow> {
+        self.exact.get(c_metadata).map(|position| {
+            let rows = &self.slice.index.rows;
+            rows.get(*position)
+                .unwrap_or_else(|| &self.slice.index.build_scripts[*position - rows.len()])
+        })
+    }
+
+    /// Rows in `slice.index.rows` matching `(crate_name, version)` (stow#650).
+    pub(crate) fn semantic_rows(
+        &self,
+        crate_name: &str,
+        version: &semver::Version,
+    ) -> impl Iterator<Item = &ArtifactIndexRow> {
+        // Look up via a short-lived key — only called per-unit on semantic fallback.
+        let positions = self
+            .by_crate_version
+            .get(&(crate_name.to_owned(), version.clone()))
+            .map_or(&[][..], Vec::as_slice);
+        positions
+            .iter()
+            .map(|&position| &self.slice.index.rows[position])
+    }
+
+    /// The row in `slice.index.rows` carrying `compile_key`, if present
+    /// (stow#650).
+    pub(crate) fn row_by_compile_key(&self, compile_key: &str) -> Option<&ArtifactIndexRow> {
+        self.by_compile_key
+            .get(compile_key)
+            .map(|&position| &self.slice.index.rows[position])
+    }
+
+    /// Whether this verified public index slice's `rustc_full_version` (when
+    /// present) matches `local_full_version` (`stow#1878`).
+    pub(crate) fn matches_toolchain(&self, local_full_version: &str) -> bool {
+        crate::index_slice_matches_toolchain(&self.slice.index.header, local_full_version)
+    }
+}
+
+/// Drop `arc`'s inner value on a blocking thread if `arc` was the last strong
+/// reference: a full target slice carries hundreds of thousands of rows and
+/// freeing it on a Tokio worker thread stalls concurrent wrapper requests and
+/// heartbeats.
+pub fn drop_arc_off_worker<T: Send + Sync + 'static>(arc: Arc<T>) {
+    let Some(inner) = Arc::into_inner(arc) else {
+        return;
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(move || drop(inner)));
+    } else {
+        drop(inner);
+    }
+}
+
+fn drop_held_entry_off_worker(entry: HeldEntry) {
+    if let Some(indexed) = entry.indexed {
+        drop_arc_off_worker(indexed);
+    }
+    drop_arc_off_worker(entry.slice.index);
+}
+
 /// One cached slice's status, surfaced by `stow index status`.
 #[derive(Debug, Clone)]
 pub struct CachedSliceStatus {
@@ -156,6 +268,7 @@ pub async fn ensure_slice(
         None,
         Revalidation::PastInterval,
         false,
+        None,
     )
     .await
 }
@@ -180,6 +293,7 @@ pub async fn ensure_slice_patient(
         None,
         Revalidation::PastInterval,
         true,
+        None,
     )
     .await
 }
@@ -205,28 +319,37 @@ pub struct SliceFetches {
 /// One slice's fetch, shared by every caller that asks for it.
 type SliceCell = Arc<tokio::sync::OnceCell<IndexSlice>>;
 
+type SliceLoaderMap = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
 /// The verified slices a long-lived process holds across builds of one
 /// cache directory, by `(target, rustc_version)`.
 ///
 /// A held slice serves a later build as long as the on-disk slice pointer's
-/// `manifest_digest` still matches what this process holds AND that pointer's
-/// `fetched_at` is still inside `index_refresh_interval` — the same freshness
-/// rule [`fetch_slice`] uses — avoiding re-reading and decoding the slice blob
-/// when nothing changed, picking up an out-of-process `stow index refresh`,
-/// `stow setup`, or `stow clean` on the very next build, and never extending a
-/// disk-loaded slice's freshness past its pointer's validation time. An empty
-/// slice with no on-disk pointer is bounded by when this process observed it.
+/// `manifest_digest` still matches what this process holds AND — on the
+/// driver's refresh path — that pointer's `fetched_at` is still inside
+/// `index_refresh_interval` (the same freshness rule [`fetch_slice`] uses).
+/// The wrapper lookup path ([`Self::cached_slice_index`]) reuses the built
+/// [`SliceIndex`] whenever the on-disk `manifest_digest` matches, coalescing
+/// concurrent cold decodes per `(target, rustc_version)` and dropping replaced
+/// slices off Tokio worker threads.
 #[derive(Debug, Clone, Default)]
 pub struct HeldSlices {
-    slices: Arc<std::sync::Mutex<BTreeMap<(String, String), HeldSlice>>>,
+    slices: Arc<std::sync::Mutex<BTreeMap<(String, String), HeldEntry>>>,
+    loaders: Arc<std::sync::Mutex<SliceLoaderMap>>,
 }
 
-/// A slice and when this process observed it (used only when no on-disk
-/// pointer exists, i.e. an empty slice for an unindexed target).
-type HeldSlice = (std::time::Instant, IndexSlice);
+/// A held slice, when this process observed it (used only when no on-disk
+/// pointer exists, i.e. an empty slice for an unindexed target), and the
+/// lazily built wrapper lookup table over the same decoded rows.
+#[derive(Debug, Clone)]
+struct HeldEntry {
+    obtained: std::time::Instant,
+    slice: IndexSlice,
+    indexed: Option<Arc<SliceIndex>>,
+}
 
 impl HeldSlices {
-    fn get(&self, key: &(String, String)) -> Option<HeldSlice> {
+    fn get(&self, key: &(String, String)) -> Option<HeldEntry> {
         let slices = self
             .slices
             .lock()
@@ -234,11 +357,109 @@ impl HeldSlices {
         slices.get(key).cloned()
     }
 
-    fn hold(&self, key: (String, String), slice: IndexSlice) {
-        self.slices
+    fn loader(&self, key: &(String, String)) -> Arc<tokio::sync::Mutex<()>> {
+        let mut loaders = self
+            .loaders
             .lock()
-            .expect("the held slices' lock is never held across a panic")
-            .insert(key, (std::time::Instant::now(), slice));
+            .expect("the held slice loaders' lock is never held across a panic");
+        Arc::clone(loaders.entry(key.clone()).or_default())
+    }
+
+    fn hold(&self, key: (String, String), slice: IndexSlice) {
+        let replaced = {
+            let mut slices = self
+                .slices
+                .lock()
+                .expect("the held slices' lock is never held across a panic");
+            let preserved_index = slices.get(&key).and_then(|existing| {
+                (existing.slice.manifest_digest == slice.manifest_digest
+                    && Arc::ptr_eq(&existing.slice.index, &slice.index))
+                .then(|| existing.indexed.clone())
+                .flatten()
+            });
+            slices.insert(
+                key,
+                HeldEntry {
+                    obtained: std::time::Instant::now(),
+                    slice,
+                    indexed: preserved_index,
+                },
+            )
+        };
+        if let Some(old) = replaced {
+            drop_held_entry_off_worker(old);
+        }
+    }
+
+    fn hold_indexed(&self, key: (String, String), indexed: Arc<SliceIndex>) {
+        let replaced = {
+            let mut slices = self
+                .slices
+                .lock()
+                .expect("the held slices' lock is never held across a panic");
+            let slice = indexed.slice.clone();
+            slices.insert(
+                key,
+                HeldEntry {
+                    obtained: std::time::Instant::now(),
+                    slice,
+                    indexed: Some(indexed),
+                },
+            )
+        };
+        if let Some(old) = replaced {
+            drop_held_entry_off_worker(old);
+        }
+    }
+
+    /// Return the built [`SliceIndex`] for the slice currently committed on
+    /// disk under `(target, rustc_version)`, reusing the daemon-held table
+    /// whenever the on-disk `current.json` pointer's `manifest_digest` still
+    /// matches and coalescing concurrent decodes per `(target, rustc_version)`.
+    pub(crate) async fn cached_slice_index(
+        &self,
+        config: &StowConfig,
+        target: &str,
+        rustc_version: &str,
+    ) -> stow_types::error::Result<Option<Arc<SliceIndex>>> {
+        let dir = slice_dir_in(config, target, rustc_version, IndexChannel::Live)?;
+        let Some(pointer) = read_pointer(&dir).await? else {
+            return Ok(None);
+        };
+        let key = (target.to_owned(), rustc_version.to_owned());
+        if let Some(entry) = self.get(&key)
+            && entry.slice.manifest_digest.as_deref() == Some(pointer.manifest_digest.as_str())
+            && entry.slice.index.rows.len() as u64 == pointer.row_count
+            && let Some(indexed) = entry.indexed
+        {
+            return Ok(Some(indexed));
+        }
+
+        let loader = self.loader(&key);
+        let _guard = loader.lock().await;
+
+        let Some(pointer) = read_pointer(&dir).await? else {
+            return Ok(None);
+        };
+        if let Some(entry) = self.get(&key)
+            && entry.slice.manifest_digest.as_deref() == Some(pointer.manifest_digest.as_str())
+            && entry.slice.index.rows.len() as u64 == pointer.row_count
+        {
+            if let Some(indexed) = entry.indexed {
+                return Ok(Some(indexed));
+            }
+            let slice = entry.slice;
+            let built = Arc::new(smol::unblock(move || SliceIndex::new(slice)).await);
+            self.hold_indexed(key, Arc::clone(&built));
+            return Ok(Some(built));
+        }
+
+        let Some(slice) = load_cached(&dir, IndexChannel::Live, None).await? else {
+            return Ok(None);
+        };
+        let built = Arc::new(smol::unblock(move || SliceIndex::new(slice)).await);
+        self.hold_indexed(key, Arc::clone(&built));
+        Ok(Some(built))
     }
 }
 
@@ -273,23 +494,38 @@ impl SliceFetches {
             Arc::clone(cells.entry(key.clone()).or_default())
         };
         cell.get_or_try_init(|| async {
+            let mut reusable_for_confirm = None;
             if let Some(held) = &self.held
-                && let Some((obtained, slice)) = held.get(&key)
+                && let Some(entry) = held.get(&key)
             {
                 let pointer = read_pointer(&slice_dir(config, target, rustc_version)?).await?;
-                let reusable = match (&slice.manifest_digest, pointer.as_ref()) {
+                let reusable = match (&entry.slice.manifest_digest, pointer.as_ref()) {
                     (Some(held_digest), Some(pointer)) => {
-                        pointer.manifest_digest == *held_digest
-                            && pointer_is_fresh(pointer, config.index_refresh_interval)
+                        let same_digest = pointer.manifest_digest == *held_digest
+                            && entry.slice.index.rows.len() as u64 == pointer.row_count;
+                        if same_digest && !config.index_refresh_interval.is_zero() {
+                            reusable_for_confirm = Some(entry.slice.clone());
+                        }
+                        same_digest && pointer_is_fresh(pointer, config.index_refresh_interval)
                     }
-                    (None, None) => obtained.elapsed() < config.index_refresh_interval,
+                    (None, None) => entry.obtained.elapsed() < config.index_refresh_interval,
                     _ => false,
                 };
                 if reusable {
-                    return Ok(slice);
+                    return Ok(entry.slice);
                 }
             }
-            let slice = ensure_slice(config, target, rustc_version).await?;
+            let slice = fetch_slice(
+                config,
+                target,
+                rustc_version,
+                IndexChannel::Live,
+                None,
+                Revalidation::PastInterval,
+                false,
+                reusable_for_confirm.as_ref(),
+            )
+            .await?;
             if let Some(held) = &self.held {
                 held.hold(key.clone(), slice.clone());
             }
@@ -361,6 +597,7 @@ pub async fn refresh_slice(
         None,
         Revalidation::Always,
         true,
+        None,
     )
     .await
 }
@@ -389,6 +626,7 @@ pub async fn confirmed_slice(
         None,
         Revalidation::Required,
         false,
+        None,
     )
     .await
 }
@@ -420,6 +658,7 @@ pub async fn confirmed_provisional_slice(
         Some(expected_rustc_full_version),
         Revalidation::Required,
         false,
+        None,
     )
     .await
 }
@@ -503,6 +742,7 @@ pub async fn cached_slices(
     Ok(slices)
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal slice fetch parameters")]
 async fn fetch_slice(
     config: &StowConfig,
     target: &str,
@@ -511,6 +751,7 @@ async fn fetch_slice(
     expected_rustc_full_version: Option<&str>,
     revalidation: Revalidation,
     patient: bool,
+    held_slice: Option<&IndexSlice>,
 ) -> Result<IndexSlice, SliceFetchError> {
     let dir = slice_dir_in(config, target, rustc_version, channel)?;
     let pointer = read_pointer(&dir).await?;
@@ -555,6 +796,18 @@ async fn fetch_slice(
                     .map_err(Into::into);
             }
             Ok(remote_digest) => {
+                if let Some(held) = held_slice
+                    && held.manifest_digest.as_deref() == Some(remote_digest.as_str())
+                {
+                    let confirmed = write_slice(&dir, {
+                        let remote_digest = remote_digest.clone();
+                        move |slice| slice.confirm_held(&remote_digest)
+                    })
+                    .await?;
+                    if confirmed {
+                        return Ok(held.clone());
+                    }
+                }
                 if let Some((pointer, blob)) =
                     write_slice(&dir, move |slice| slice.confirm(&remote_digest)).await?
                     && let Some(slice) = decode_cached(
@@ -1029,6 +1282,26 @@ impl LockedSlice<Exclusive> {
         Ok(())
     }
 
+    /// Re-stamp `fetched_at` without re-reading the blob when the on-disk
+    /// pointer still names `remote_digest` and its blob is still present.
+    fn confirm_held(&self, remote_digest: &str) -> stow_types::error::Result<bool> {
+        let Some(pointer) = self.pointer() else {
+            return Ok(false);
+        };
+        if pointer.manifest_digest != remote_digest {
+            return Ok(false);
+        }
+        if !self.dir.join(blob_name(&pointer.manifest_digest)).is_file() {
+            return Ok(false);
+        }
+        let pointer = SlicePointer {
+            fetched_at: now_secs(),
+            ..pointer
+        };
+        self.write_pointer(&pointer)?;
+        Ok(true)
+    }
+
     /// Re-stamp the pointer as confirmed when it still names
     /// `remote_digest`, returning it with its blob. `None` when it names
     /// another generation — a sibling committed one since the caller's
@@ -1173,7 +1446,10 @@ pub async fn write_cached_test_slice(
     let dir = slice_dir(config, target, rustc_version)?;
     let blob = stow_shim::encode_index(index)
         .map_err(|error| stow_types::stow_error!("encode test index slice: {error}"))?;
-    let digest = "sha256:test-slice-manifest".to_owned();
+    let digest = format!(
+        "sha256:{}",
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&blob))
+    );
     commit_slice(&dir, &digest, blob, index.rows.len() as u64).await?;
     Ok(digest)
 }
@@ -2168,5 +2444,54 @@ mod tests {
             );
         }
         assert!(slice_dir(&config, TARGET, "../1.91.1").is_err());
+    }
+
+    /// Daemon-shared `HeldSlices::cached_slice_index` reuses the exact built
+    /// `Arc<SliceIndex>` across sessions while `current.json`'s digest is
+    /// unchanged, and reloads immediately when a new generation commits.
+    #[tokio::test]
+    async fn held_slices_cached_slice_index_reuses_and_reloads_on_digest_change() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tempdir.path());
+        let held = HeldSlices::default();
+
+        let mut index_v1 = test_index(vec![test_row("1111111111111111")]);
+        index_v1.header.row_count = 1;
+        write_cached_test_slice(&config, TARGET, RUSTC, &index_v1)
+            .await
+            .expect("commit v1");
+
+        let first = held
+            .cached_slice_index(&config, TARGET, RUSTC)
+            .await
+            .expect("load v1")
+            .expect("v1 slice");
+        let second = held
+            .cached_slice_index(&config, TARGET, RUSTC)
+            .await
+            .expect("reuse v1")
+            .expect("v1 slice reused");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged digest must reuse the built SliceIndex Arc without re-decoding"
+        );
+        assert!(first.exact_row("1111111111111111").is_some());
+
+        let mut index_v2 = test_index(vec![
+            test_row("1111111111111111"),
+            test_row("2222222222222222"),
+        ]);
+        index_v2.header.row_count = 2;
+        write_cached_test_slice(&config, TARGET, RUSTC, &index_v2)
+            .await
+            .expect("commit v2");
+
+        let reloaded = held
+            .cached_slice_index(&config, TARGET, RUSTC)
+            .await
+            .expect("load v2")
+            .expect("v2 slice");
+        assert!(!Arc::ptr_eq(&first, &reloaded));
+        assert!(reloaded.exact_row("2222222222222222").is_some());
     }
 }

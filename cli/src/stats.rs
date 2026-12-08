@@ -417,6 +417,11 @@ pub async fn record_unit_error(
 /// line for its latest errored unit.
 const SERVE_FAILURE_KEY_PREFIX: &str = "serve_failure:";
 
+/// Exclusive ASCII upper bound for `SERVE_FAILURE_KEY_PREFIX` (`';'` is `':' + 1`),
+/// letting `metadata_values` range scans use the primary key index instead of
+/// full-table `substr(...)` scans.
+const SERVE_FAILURE_KEY_UPPER: &str = "serve_failure;";
+
 /// One line per crate that errored during the build, naming the stage that
 /// failed and why. A crate with no recorded failure gets none.
 #[must_use]
@@ -479,7 +484,7 @@ pub async fn record_profile_divergence(
 pub async fn read_profile_divergence(
     config: &StowConfig,
 ) -> stow_types::error::Result<Option<ProfileDivergence>> {
-    let connection = config.state_db_pool().await?;
+    let connection = config.state_db_read_pool().await?;
     let row = sqlx::query_as::<_, (String,)>("SELECT value FROM metadata_values WHERE key = ?")
         .bind(PROFILE_DIVERGENCE_KEY)
         .fetch_optional(&connection)
@@ -543,7 +548,7 @@ pub struct CrateCounters {
 }
 
 pub async fn read_counters(config: &StowConfig) -> stow_types::error::Result<CrateCounters> {
-    let connection = config.state_db_pool().await?;
+    let connection = config.state_db_read_pool().await?;
     let (rows, failure_rows) = tokio::try_join!(
         sqlx::query_as::<_, (String, i64, i64, i64, i64, i64)>(
             "SELECT crate_name, hits, misses, errors, glibc_refusals, local_dependency_builds \
@@ -551,11 +556,11 @@ pub async fn read_counters(config: &StowConfig) -> stow_types::error::Result<Cra
         )
         .fetch_all(&connection),
         sqlx::query_as::<_, (String, String)>(
-            "SELECT substr(key, ?), value FROM metadata_values WHERE substr(key, 1, ?) = ?",
+            "SELECT substr(key, ?), value FROM metadata_values WHERE key >= ? AND key < ?",
         )
         .bind(i64::try_from(SERVE_FAILURE_KEY_PREFIX.len() + 1).expect("prefix length"))
-        .bind(i64::try_from(SERVE_FAILURE_KEY_PREFIX.len()).expect("prefix length"))
         .bind(SERVE_FAILURE_KEY_PREFIX)
+        .bind(SERVE_FAILURE_KEY_UPPER)
         .fetch_all(&connection),
     )?;
     let failures: BTreeMap<String, String> = failure_rows.into_iter().collect();

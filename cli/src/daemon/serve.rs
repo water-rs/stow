@@ -1477,7 +1477,7 @@ where
         &mut stream,
         at,
         &session,
-        daemon.settings.answer / 2,
+        heartbeat_interval(daemon.settings.answer),
         None,
         None,
         span,
@@ -1535,7 +1535,7 @@ where
         stream,
         at,
         session,
-        daemon.settings.answer / 2,
+        heartbeat_interval(daemon.settings.answer),
         Some(first),
         Some(&mut events),
         span,
@@ -1595,6 +1595,12 @@ where
     .await
 }
 
+/// Send `Response::Working` four times per wrapper answer timeout so one
+/// delayed tick cannot push a wrapper past its `SO_RCVTIMEO`.
+fn heartbeat_interval(answer: Duration) -> Duration {
+    (answer / 4).max(Duration::from_millis(1))
+}
+
 /// Await `work`, telling the wrapper every `every` that it is still being
 /// done: a wrapper bounds its wait for a frame, and a decision that
 /// fetches from the network, like the opening of a session, legitimately
@@ -1610,10 +1616,12 @@ where
 {
     tokio::pin!(work);
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            done = &mut work => return Ok(done),
+            biased;
             _ = tick.tick() => write_frame_async(stream, at, &Response::Working).await?,
+            done = &mut work => return Ok(done),
         }
     }
 }
@@ -1663,15 +1671,16 @@ where
     if is_probe(&first) {
         return serve_probe(stream, at, first, request).await;
     }
-    let owner = match owner_of(daemon, peer, cargo).await {
-        Ok(owner) => owner,
-        Err(reason) => {
-            tracing::warn!(%reason, "a wrapper's cargo could not be found");
-            return reject(&mut stream, at, reason).await;
-        }
-    };
-    let every = daemon.settings.answer / 2;
-    let slot = daemon.table.cargo_slot(owner).await;
+    let every = heartbeat_interval(daemon.settings.answer);
+    let owner =
+        match working_meanwhile(&mut stream, at, every, owner_of(daemon, peer, cargo)).await? {
+            Ok(owner) => owner,
+            Err(reason) => {
+                tracing::warn!(%reason, "a wrapper's cargo could not be found");
+                return reject(&mut stream, at, reason).await;
+            }
+        };
+    let slot = working_meanwhile(&mut stream, at, every, daemon.table.cargo_slot(owner)).await?;
     if slot.is_outlived_daemon() {
         return reject(
             &mut stream,
@@ -1689,7 +1698,7 @@ where
     // A cargo with no session is about to open one, which a daemon that
     // must give way leaves to its successor: nothing of the request is
     // acted on, so the wrapper replays it.
-    match daemon.give_way(client).await {
+    match working_meanwhile(&mut stream, at, every, daemon.give_way(client)).await? {
         Ok(Some(retiring)) => return write_frame_async(&mut stream, at, &retiring).await,
         Ok(None) => {}
         Err(reason) => return reject(&mut stream, at, reason).await,
