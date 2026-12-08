@@ -1037,7 +1037,10 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
     // slice) and the only way `cfg-if` lands there is the wrapper
     // downloading the slice row's bundle — a downloaded entry carries the
     // verified bundle manifest a local store never writes.
-    let served = entry_dir(cache.path(), &unit.relative_dir);
+    // Remote `crates-io/` entries are keyed by the public `c_metadata` alone
+    // (decoupled from the fingerprinted `local-crates-io/` entry key).
+    let remote_relative_dir = format!("bundles/v3/{}/{}", unit.target, unit.c_metadata);
+    let served = entry_dir(cache.path(), &remote_relative_dir);
     assert!(
         served.starts_with(cache.path().join("crates-io")),
         "remote download must land under crates-io/: {}",
@@ -1097,6 +1100,6 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
         !entry.exists(),
         "transitional local-crates-io/ entry must be retired once crates-io/ serves it"
     );
-    let promoted = entry_dir(&fill_cache.path().join("crates-io"), &unit.relative_dir);
+    let promoted = entry_dir(&fill_cache.path().join("crates-io"), &remote_relative_dir);
     assert!(promoted.join("manifest.json").is_file());
 }
