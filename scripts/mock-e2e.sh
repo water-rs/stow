@@ -1465,9 +1465,10 @@ index_rows="$(awk '/^rows: /{print $2}' "$LOG_DIR/index-status.log" | head -1)"
 # list in-process and submits one tree per source to the scheduler's
 # operations lane (stow#880) — the scheduler then claims and dispatches
 # to the local CI server, exactly as the stow-admin submit wave did.
-# walkdir carries one unix dep (same-file), so each of the dev and
-# release graphs holds two tasks. `--json` puts the submitted plan, task ids
-# included, on stdout: the wait below follows exactly those ids.
+# walkdir carries unix deps (including same-file; walkdir 3.0+ also pulls
+# libc), so each of the dev and release graphs holds multiple layered tasks.
+# `--json` puts the submitted plan, task ids included, on stdout: the wait
+# below follows exactly those ids.
 printf 'walkdir\n' >"$WORK_DIR/manual-crates.txt"
 fg isolated_env STOW_EDGE_URL="$EDGE_URL" GH_TOKEN="$(oidc operations.yml)" \
     STOW_MOCK_PRIVATE_KEY_PATH="$WORK_DIR/keys/private.pem" \
@@ -1482,9 +1483,15 @@ fg isolated_env STOW_EDGE_URL="$EDGE_URL" GH_TOKEN="$(oidc operations.yml)" \
 manual_ids="$(jq -c '[.plan[].nodes[].task_id] | unique' "$WORK_DIR/preheat-manual.json")" \
     || die "preheat manual printed no plan — see $WORK_DIR/preheat-manual.json"
 manual_total="$(jq 'length' <<<"$manual_ids")"
-jq -e '[.plan[].nodes[] | [.crate_name, (.profile // "dev")]] | sort ==
-    [["same-file", "dev"], ["same-file", "release"], ["walkdir", "dev"], ["walkdir", "release"]]' \
-    "$WORK_DIR/preheat-manual.json" >/dev/null \
+jq -e '
+    ([.plan[].nodes[] | [.crate_name, (.profile // "dev")]] | unique) as $pairs
+    | (["walkdir", "dev"] | IN($pairs[]))
+      and (["walkdir", "release"] | IN($pairs[]))
+      and (["same-file", "dev"] | IN($pairs[]))
+      and (["same-file", "release"] | IN($pairs[]))
+      and ([$pairs[] | select(.[1] == "dev") | .[0]] | sort)
+          == ([$pairs[] | select(.[1] == "release") | .[0]] | sort)
+' "$WORK_DIR/preheat-manual.json" >/dev/null \
     || die "manual wave must contain walkdir and same-file in both dev and release: $manual_ids"
 
 # How the scheduler releases this wave, layer by layer:
