@@ -386,7 +386,7 @@ fn cc_direct_mode_skips_version_and_preprocess_on_warm_hit() {
         "cold compile must store C/C++ object"
     );
     let cold_calls = fx.calls();
-    assert_eq!(cold_calls.len(), 3, "cold calls: {cold_calls:?}");
+    assert_eq!(cold_calls.len(), 4, "cold calls: {cold_calls:?}");
 
     // 2) Warm rebuild after deleting outputs: DIRECT HIT with ZERO cc spawns.
     std::fs::remove_dir_all(&fx.out_dir).expect("clean out_dir");
@@ -421,7 +421,11 @@ fn cc_direct_mode_skips_version_and_preprocess_on_warm_hit() {
     );
     let edit_calls = &fx.calls()[after_hit.len()..];
     assert_eq!(edit_calls.len(), 2, "edit calls: {edit_calls:?}");
-    assert!(!edit_calls.iter().any(|call| call.contains("--version")));
+    assert!(
+        !edit_calls
+            .iter()
+            .any(|call| call.contains("--version") || call.contains("-dumpmachine"))
+    );
 
     // 4) Source using `__DATE__` skips direct mode safely (runs -E, no --version).
     let date_src = fx.dir.path().join("dated.c");
@@ -441,7 +445,11 @@ fn cc_direct_mode_skips_version_and_preprocess_on_warm_hit() {
     assert!(date_obj.exists());
     let dated_second = &fx.calls()[after_dated_first..];
     assert!(dated_second.iter().any(|call| call.contains("-E")));
-    assert!(!dated_second.iter().any(|call| call.contains("--version")));
+    assert!(
+        !dated_second
+            .iter()
+            .any(|call| call.contains("--version") || call.contains("-dumpmachine"))
+    );
 }
 
 /// The rustc host triple, the same answer `stow setup` scopes `CC`/`CXX`

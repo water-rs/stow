@@ -84,7 +84,6 @@ cargo-lock = "11"
 glob = "0.3"
 reflink-copy = { version = "0.1.32", default-features = false }
 walkdir = "2"
-shell-words = "1.1"
 heel = { git = "https://github.com/May-Agent/heel", branch = "main", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio", "tls-rustls", "macros"] }
 axoupdater = "0.10"
@@ -150,6 +149,7 @@ tokio = { version = "1", features = ["test-util"] }
 process-wrap = { version = "10.0.1", default-features = false, features = ["std", "process-group", "job-object"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 skyzen-test = { git = "https://github.com/zen-rs/skyzen", branch = "main", default-features = false }
+shell-words = "1.1"
 stow-types.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]

@@ -645,7 +645,7 @@ fn open_served_output(
 /// carry; it is asked for without write access to the data, which a
 /// running executable refuses. Unix checks the caller's ownership of the
 /// file, not the descriptor's mode, for an explicit `futimens`.
-fn open_to_read_and_stamp(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub fn open_to_read_and_stamp(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -762,7 +762,7 @@ const fn refused_open(_error: &std::io::Error) -> bool {
 /// files cargo's other units wrote this build, which cargo's
 /// dependency-mtime check reads as "a dependency was rebuilt" and
 /// rebuilds the unit forever (stow#634).
-fn stamp_materialized_mtime(
+pub fn stamp_materialized_mtime(
     file: &std::fs::File,
     path: &std::path::Path,
 ) -> stow_types::error::Result<()> {

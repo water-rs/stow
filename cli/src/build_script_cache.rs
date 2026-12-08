@@ -1315,18 +1315,21 @@ fn lookup_or_probe_cc_fingerprint(
             }
         })?;
     let path_env = lookup_env(invocation_env, "PATH");
-    let key =
-        crate::cc::resolve_compiler_fingerprint_key(cc_raw, &[], invocation_env, path_env, cwd)?;
+    let key = crate::cc::resolve_compiler_fingerprint_key_in_cache(
+        Some(cc_cache),
+        cc_raw,
+        &[],
+        invocation_env,
+        path_env,
+        cwd,
+    )?;
     if let Some(cached) = cc_cache.get_fingerprint(&key) {
         return Some(cached);
     }
-    let output = std::process::Command::new(key.invoked_path())
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())?;
-    cc_cache.insert_fingerprint(key, output.stdout.clone());
-    Some(output.stdout)
+    let fingerprint =
+        crate::cc::probe_compiler_fingerprint_blocking(&key, cc_raw, &[], invocation_env).ok()?;
+    cc_cache.insert_fingerprint(key, fingerprint.clone());
+    Some(fingerprint)
 }
 
 fn lookup_env<'a>(env: &'a [(OsString, OsString)], key: &str) -> Option<&'a OsStr> {

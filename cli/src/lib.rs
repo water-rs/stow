@@ -3761,6 +3761,7 @@ async fn decide_local_only(
 /// What `stow cc`'s executable argument asks for: an explicitly recorded
 /// compiler execed verbatim, or the platform toolchain resolved per
 /// invocation for the compilation's `TARGET`.
+#[derive(Debug, PartialEq, Eq)]
 enum CcResolution {
     Explicit(OsString),
     Resolve(cc::CcKind),
@@ -3768,27 +3769,29 @@ enum CcResolution {
 
 /// Classify `stow cc`'s executable argument. The compiler shims emit the
 /// resolve markers when no `STOW_REAL_CC`/`STOW_REAL_CXX` was recorded.
-/// A bare `cl`/`clang-cl` also resolves rather than execing verbatim: the
-/// `CMake` launcher role hands the compiler cmake picked as argv[1], and
-/// `cl.exe` cannot run without the toolchain env `find_msvc_tools`
-/// computes.
+/// A bare `cl` also resolves rather than execing verbatim: the `CMake`
+/// launcher role hands the compiler cmake picked as argv[1], and `cl.exe`
+/// cannot run without the toolchain env `find_msvc_tools` computes.
+/// `clang-cl` is kept explicit so it is never silently rewritten to `cl.exe`.
 fn classify_cc_executable(executable: &OsString, target: Option<&str>) -> CcResolution {
     let msvc_target = target.map_or(cfg!(all(windows, target_env = "msvc")), |t| {
         t.contains("msvc")
     });
     let stem = || {
-        Path::new(executable)
-            .file_stem()
-            .and_then(std::ffi::OsStr::to_str)
+        executable
+            .to_str()
+            .and_then(|raw| raw.rsplit(['/', '\\']).next())
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                name.strip_suffix(".exe")
+                    .or_else(|| name.strip_suffix(".EXE"))
+                    .unwrap_or(name)
+            })
     };
     match executable.to_str() {
         Some(wrapper_shim::RESOLVE_CC) => CcResolution::Resolve(cc::CcKind::C),
         Some(wrapper_shim::RESOLVE_CXX) => CcResolution::Resolve(cc::CcKind::Cxx),
-        _ if msvc_target
-            && stem().is_some_and(|stem| {
-                stem.eq_ignore_ascii_case("cl") || stem.contains("clang-cl")
-            }) =>
-        {
+        _ if msvc_target && stem().is_some_and(|stem| stem.eq_ignore_ascii_case("cl")) => {
             CcResolution::Resolve(cc::CcKind::C)
         }
         _ => CcResolution::Explicit(executable.clone()),
@@ -3919,10 +3922,123 @@ fn run_build_script_capturing_stdout(
     Ok((status, captured))
 }
 
+fn replay_cc_diagnostics(
+    diagnostics: &daemon::wrapper::CcDiagnostics,
+) -> stow_types::error::Result<()> {
+    if !diagnostics.stdout.is_empty() {
+        let mut out = io::stdout().lock();
+        out.write_all(&diagnostics.stdout)
+            .and_then(|()| out.flush())
+            .wrap_err("replay cached C/C++ stdout diagnostics")?;
+    }
+    if !diagnostics.stderr.is_empty() {
+        let mut err = io::stderr().lock();
+        err.write_all(&diagnostics.stderr)
+            .and_then(|()| err.flush())
+            .wrap_err("replay cached C/C++ stderr diagnostics")?;
+    }
+    Ok(())
+}
+
+fn pipe_and_capture_stream<R: io::Read, W: io::Write>(
+    mut reader: R,
+    mut writer: W,
+    limit: usize,
+) -> io::Result<(Vec<u8>, bool)> {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let chunk = &buf[..read];
+        writer.write_all(chunk)?;
+        writer.flush()?;
+        if !truncated {
+            if captured.len().saturating_add(chunk.len()) <= limit {
+                captured.extend_from_slice(chunk);
+            } else {
+                captured.clear();
+                truncated = true;
+            }
+        }
+    }
+    Ok((captured, truncated))
+}
+
+fn run_cc_capturing_output(
+    executable: &OsString,
+    env: &[(OsString, OsString)],
+    wrapped_args: &[OsString],
+) -> stow_types::error::Result<(
+    std::process::ExitStatus,
+    daemon::wrapper::CcDiagnostics,
+    bool,
+)> {
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new(executable)
+        .args(wrapped_args)
+        .envs(env.iter().cloned())
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .wrap_err("failed to spawn wrapped compiler")?;
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+
+    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+        let stdout_handle = scope.spawn(move || {
+            child_stdout.map_or_else(
+                || Ok((Vec::new(), false)),
+                |reader| {
+                    pipe_and_capture_stream(
+                        reader,
+                        io::stdout().lock(),
+                        cc::MAX_CACHED_CC_DIAGNOSTIC_BYTES,
+                    )
+                },
+            )
+        });
+        let stderr_res = child_stderr.map_or_else(
+            || Ok((Vec::new(), false)),
+            |reader| {
+                pipe_and_capture_stream(
+                    reader,
+                    io::stderr().lock(),
+                    cc::MAX_CACHED_CC_DIAGNOSTIC_BYTES,
+                )
+            },
+        );
+        let stdout_res = stdout_handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stdout capture thread panicked")));
+        (stdout_res, stderr_res)
+    });
+
+    let status = child
+        .wait()
+        .wrap_err("failed to wait for wrapped compiler")?;
+    let (stdout, stdout_truncated) =
+        stdout_res.wrap_err("capture wrapped C/C++ compiler stdout")?;
+    let (stderr, stderr_truncated) =
+        stderr_res.wrap_err("capture wrapped C/C++ compiler stderr")?;
+    Ok((
+        status,
+        daemon::wrapper::CcDiagnostics { stdout, stderr },
+        stdout_truncated || stderr_truncated,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_cc_preprocessed_step(
     connection: &mut daemon::client::WrapperConnection,
     compiler: &cc::ResolvedCompiler,
     ambient_env: &[(OsString, OsString)],
+    path_env: Option<&std::ffi::OsStr>,
     compiler_args: &[OsString],
     cwd: &Path,
     out_dir: Option<&std::ffi::OsStr>,
@@ -3931,6 +4047,7 @@ fn run_cc_preprocessed_step(
     let prepared = match futures_lite::future::block_on(cc::preprocess_for_daemon(
         compiler,
         ambient_env,
+        path_env,
         compiler_args,
         cwd,
         out_dir,
@@ -3951,32 +4068,49 @@ fn run_cc_preprocessed_step(
         cache_key: cache_key.clone(),
         learned_fingerprint: prepared.learned_fingerprint,
         direct: prepared.direct,
+        included_paths: daemon::wrapper::CcPreprocessedRequest::encode_included_paths(
+            &prepared.included_paths,
+        ),
+        start_of_compilation_ns: Some(prepared.start_of_compilation_ns),
+        source_sha256: Some(prepared.source_sha256),
+        bucket_portable: prepared.bucket_portable,
     };
     let decision = connection
         .cc_preprocessed(prep_request)
         .map_err(|error| stow_types::stow_error!("{error}"))?;
     match decision {
-        daemon::client::CcDecision::Hit(object) => {
-            match futures_lite::future::block_on(cc::serve_cached_object(&object, &output_path)) {
-                Ok(()) => Ok(std::process::ExitStatus::default()),
-                Err(error) => {
-                    tracing::warn!(error = %error, "stow C/C++ cache failed, bypassing cache");
-                    run_passthrough_status(&compiler.program, &compiler.env, compiler_args)
-                }
+        daemon::client::CcDecision::Hit {
+            object,
+            diagnostics,
+        } => match futures_lite::future::block_on(cc::serve_cached_object(&object, &output_path)) {
+            Ok(()) => {
+                replay_cc_diagnostics(&diagnostics)?;
+                Ok(std::process::ExitStatus::default())
             }
-        }
+            Err(error) => {
+                tracing::warn!(error = %error, "stow C/C++ cache failed, bypassing cache");
+                run_passthrough_status(&compiler.program, &compiler.env, compiler_args)
+            }
+        },
         daemon::client::CcDecision::Bypass(reason) => {
             tracing::warn!(%reason, "stow C/C++ cache failed, bypassing cache");
             run_passthrough_status(&compiler.program, &compiler.env, compiler_args)
         }
         daemon::client::CcDecision::Miss => {
-            let status = run_passthrough_status(&compiler.program, &compiler.env, compiler_args)?;
+            let (status, diagnostics, diagnostics_truncated) =
+                run_cc_capturing_output(&compiler.program, &compiler.env, compiler_args)?;
             // The compiler resolved its output against this process's
             // working directory, which is not the daemon's.
             let reported = std::path::absolute(&output_path)
                 .wrap_err_with(|| format!("resolve C output path {}", output_path.display()))?;
             if let Some(reason) = connection
-                .cc_report(&cache_key, &reported, status.success())
+                .cc_report(
+                    &cache_key,
+                    &reported,
+                    status.success(),
+                    diagnostics,
+                    diagnostics_truncated,
+                )
                 .map_err(|error| stow_types::stow_error!("{error}"))?
             {
                 tracing::warn!(%reason, "the build's session did not take the C/C++ object");
@@ -3990,7 +4124,7 @@ fn run_cc_preprocessed_step(
 /// hit the daemon reuses its cached compiler fingerprint and verifies the
 /// source and included headers against its manifest, so this process spawns
 /// neither `cc --version` nor `cc -E`. Only on a miss does the wrapper run
-/// the preprocessor (skipping `--version` whenever the daemon already cached
+/// the preprocessor (skipping fingerprinting whenever the daemon already cached
 /// it) and, if the object itself is absent, the real compiler.
 fn run_cc_session(
     link: &daemon::client::SessionLink,
@@ -4030,6 +4164,7 @@ fn run_cc_session(
             object,
             output_path,
             depfile,
+            diagnostics,
         } => {
             let served = futures_lite::future::block_on(async {
                 if let Some((dep_path, dep_bytes)) = depfile {
@@ -4038,7 +4173,10 @@ fn run_cc_session(
                 cc::serve_cached_object(&object, &output_path).await
             });
             match served {
-                Ok(()) => std::process::ExitStatus::default(),
+                Ok(()) => {
+                    replay_cc_diagnostics(&diagnostics)?;
+                    std::process::ExitStatus::default()
+                }
                 Err(error) => {
                     tracing::warn!(error = %error, "stow C/C++ direct cache failed, bypassing cache");
                     run_passthrough_status(&compiler.program, &compiler.env, compiler_args)?
@@ -4051,6 +4189,7 @@ fn run_cc_session(
             &mut connection,
             compiler,
             &ambient_env,
+            path_env.as_deref(),
             compiler_args,
             &cwd,
             out_dir.as_deref(),
@@ -11399,5 +11538,98 @@ mod tests {
             digest_v1, digest_v2,
             "cargo:rustc-env change in Layout::BuildUnit run/stdout must change path source digest"
         );
+    }
+
+    #[test]
+    fn classify_cc_executable_keeps_clang_cl_explicit_and_resolves_cl() {
+        assert_eq!(
+            super::classify_cc_executable(
+                &OsString::from(crate::wrapper_shim::RESOLVE_CC),
+                Some("x86_64-pc-windows-msvc"),
+            ),
+            super::CcResolution::Resolve(crate::cc::CcKind::C)
+        );
+        assert_eq!(
+            super::classify_cc_executable(
+                &OsString::from(crate::wrapper_shim::RESOLVE_CXX),
+                Some("x86_64-pc-windows-msvc"),
+            ),
+            super::CcResolution::Resolve(crate::cc::CcKind::Cxx)
+        );
+        for cl_name in ["cl", "cl.exe", "CL.EXE", r"C:\VS\bin\cl.exe"] {
+            assert_eq!(
+                super::classify_cc_executable(
+                    &OsString::from(cl_name),
+                    Some("x86_64-pc-windows-msvc"),
+                ),
+                super::CcResolution::Resolve(crate::cc::CcKind::C),
+                "{cl_name} on msvc target should resolve via MSVC toolchain lookup"
+            );
+        }
+        for clang_cl in [
+            "clang-cl",
+            "clang-cl.exe",
+            r"C:\LLVM\bin\clang-cl.exe",
+            "/usr/bin/clang-cl",
+        ] {
+            let exe = OsString::from(clang_cl);
+            assert_eq!(
+                super::classify_cc_executable(&exe, Some("x86_64-pc-windows-msvc")),
+                super::CcResolution::Explicit(exe.clone()),
+                "{clang_cl} must NOT be rewritten to cl.exe"
+            );
+        }
+        let cl = OsString::from("cl");
+        assert_eq!(
+            super::classify_cc_executable(&cl, Some("x86_64-unknown-linux-gnu")),
+            super::CcResolution::Explicit(cl)
+        );
+    }
+
+    #[test]
+    fn pipe_and_capture_stream_forwards_all_bytes_and_flags_truncation() {
+        let mut out = Vec::new();
+        let (captured, truncated) =
+            super::pipe_and_capture_stream(&b"warning: unused\n"[..], &mut out, 64)
+                .expect("capture");
+        assert!(!truncated);
+        assert_eq!(out, b"warning: unused\n");
+        assert_eq!(captured, b"warning: unused\n");
+
+        let mut out_large = Vec::new();
+        let payload = b"0123456789abcdef0123456789abcdef";
+        let (captured_large, truncated_large) =
+            super::pipe_and_capture_stream(&payload[..], &mut out_large, 16)
+                .expect("capture over limit");
+        assert!(truncated_large);
+        assert_eq!(captured_large, [] as [u8; 0]);
+        assert_eq!(
+            out_large, payload,
+            "live forwarding must still deliver every byte even when capture truncates"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cc_capturing_output_captures_both_stdout_and_stderr() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("emit-diag.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'stdout-line\\n'\nprintf 'stderr-warning\\n' >&2\nexit 0\n",
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+
+        let (status, diagnostics, truncated) =
+            super::run_cc_capturing_output(&script.into_os_string(), &[], &[])
+                .expect("run capturing output");
+        assert!(status.success());
+        assert!(!truncated);
+        assert_eq!(diagnostics.stdout, b"stdout-line\n");
+        assert_eq!(diagnostics.stderr, b"stderr-warning\n");
     }
 }
