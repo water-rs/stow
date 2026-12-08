@@ -41,7 +41,7 @@ use crate::{
     AnalysisFacts, BuildContext, Outcome, PostCompile, ResolutionDone, UnitOutcome,
     WrapperEnvCache, artifact_cache, classify_invocation, classify_or_log,
     classify_with_invocation_env, decide_rustc_invocation, describes_compile_unit,
-    detect_unit_source, finish_rustc_compile, miss_journal, record_local_build_mark,
+    detect_unit_source_post_compile, finish_rustc_compile, miss_journal, record_local_build_mark,
     record_unit_outcome, registry_unit_identity, resolve_native_target_cpu, rustc_args,
 };
 use handler::{CONNECTION_DRAIN_BUDGET, Decision, Handler, InFlightUnits, Reports};
@@ -334,6 +334,7 @@ impl<O: Origin> Session<O> {
             analysis_ready: channels.analysis_ready,
             in_flight: InFlightUnits::default(),
             registry_sources: build.registry_sources.clone(),
+            cargo_home: env.cargo_home().map(Path::to_path_buf),
         };
         spawn_build_dir_bookkeeping(&span, config.as_ref(), &build.roots, origin.manifests());
         let env_cache = WrapperEnvCache::for_session(
@@ -687,14 +688,23 @@ impl<O: Origin> Session<O> {
             parsed.build_script_out_dir = Some(out_dir);
         }
         let source = match (post.env.manifest_dir(), post.env.cwd()) {
-            (Ok(manifest_dir), Ok(cwd)) => detect_unit_source(
+            (Ok(manifest_dir), Ok(cwd)) => detect_unit_source_post_compile(
                 &parsed,
                 manifest_dir.as_deref(),
                 cwd.as_deref(),
                 &self.env_cache,
                 &self.ctx,
+                &post.env,
+                success,
+                post.discovered.as_ref(),
             )
             .await
+            .map(|(source, discovered)| {
+                if post.discovered.is_none() {
+                    post.discovered = discovered;
+                }
+                source
+            })
             .map_err(|error| error.to_string()),
             (Err(error), _) | (_, Err(error)) => Err(error),
         };
@@ -937,6 +947,7 @@ impl<O: Origin> Handler for Session<O> {
                 diagnostics_truncated: false,
                 capture_diagnostics,
                 owes_miss: true,
+                discovered: None,
             }));
         }
         // Every lookup the decision makes reads the `--extern`

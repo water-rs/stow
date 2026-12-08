@@ -199,39 +199,42 @@ pub fn detect_registry_crate_version(
     Ok(detect_registry_package_slot(parsed)?.map(|slot| (slot.package, slot.version)))
 }
 
-/// The remote git checkout an invocation's input path sits under.
+/// The remote git checkout an invocation's input path sits under, anchored
+/// strictly to `$CARGO_HOME/git/checkouts/<ident>/<short id>` (`stow#1880`).
 ///
-/// Finds the checkout root at `<…>/git/checkouts/<ident>/<short id>` and
-/// reads the `<short id>` directory name — a prefix of the commit the
-/// checkout must resolve to. `None` when no ancestor sits at cargo's
-/// checkout slot. Pure path math: the manifest directory's path inside
-/// the repository comes from the invocation's `CARGO_MANIFEST_DIR`,
-/// which cargo sets on every rustc call.
+/// Both `<cargo_home>/git/checkouts` and the resolved `input_path` are
+/// canonicalized so symlinks and platform path spellings match without ever
+/// treating arbitrary `.../git/checkouts/...` paths outside `$CARGO_HOME` as
+/// Cargo git checkouts. Returns `None` when the checkouts root does not exist,
+/// the input path cannot be resolved/canonicalized, or the input does not sit
+/// strictly inside `$CARGO_HOME/git/checkouts/<ident>/<short id>/...`.
 #[must_use]
-pub fn detect_git_checkout(parsed: &ParsedRustcArgs) -> Option<GitCheckout> {
-    let input_path = parsed.input_path.as_ref()?;
-    for checkout_root in input_path.ancestors() {
-        let is_checkout_slot = checkout_root
-            .parent()
-            .and_then(|ident| ident.parent())
-            .is_some_and(|checkouts| {
-                checkouts.file_name() == Some(std::ffi::OsStr::new("checkouts"))
-            })
-            && checkout_root
-                .parent()
-                .and_then(|ident| ident.parent())
-                .and_then(|checkouts| checkouts.parent())
-                .is_some_and(|git| git.file_name() == Some(std::ffi::OsStr::new("git")));
-        if !is_checkout_slot {
-            continue;
-        }
-        let short_id = checkout_root.file_name()?.to_str()?.to_owned();
-        return Some(GitCheckout {
-            root: checkout_root.to_path_buf(),
-            short_id,
-        });
-    }
-    None
+pub fn detect_git_checkout(
+    parsed: &ParsedRustcArgs,
+    cargo_home: &std::path::Path,
+    cwd: Option<&std::path::Path>,
+) -> Option<GitCheckout> {
+    let raw_input = parsed.input_path.as_ref()?;
+    let resolved_input = if raw_input.is_relative() {
+        cwd?.join(raw_input)
+    } else {
+        raw_input.clone()
+    };
+    let checkouts_root = std::fs::canonicalize(cargo_home.join("git").join("checkouts")).ok()?;
+    let canonical_input = std::fs::canonicalize(&resolved_input).ok()?;
+    let rel = canonical_input.strip_prefix(&checkouts_root).ok()?;
+    let mut comps = rel.components();
+    let std::path::Component::Normal(ident) = comps.next()? else {
+        return None;
+    };
+    let std::path::Component::Normal(short_id_os) = comps.next()? else {
+        return None;
+    };
+    // Input file must sit inside the checkout directory, not be the checkout root itself.
+    comps.next()?;
+    let short_id = short_id_os.to_str()?.to_owned();
+    let root = checkouts_root.join(ident).join(short_id_os);
+    Some(GitCheckout { root, short_id })
 }
 
 /// A cargo git checkout slot found on an invocation's input path.
@@ -1735,12 +1738,22 @@ mod tests {
             input.to_str().expect("utf8 path"),
         ]))
         .expect("parse");
-        let found = detect_git_checkout(&parsed).expect("checkout slot detected");
+        let found =
+            detect_git_checkout(&parsed, temp.path(), None).expect("checkout slot detected");
         assert_eq!(found.short_id, "1a2b3c4d");
         assert!(
             found.root.ends_with("git/checkouts/demo-9f9f9f/1a2b3c4d"),
             "checkout root names the commit slot: {}",
             found.root.display()
+        );
+
+        // A `git/checkouts/...` path outside `$CARGO_HOME` must NOT match.
+        let other_cargo_home = tempfile::tempdir().expect("other cargo home");
+        std::fs::create_dir_all(other_cargo_home.path().join("git/checkouts"))
+            .expect("other checkouts dir");
+        assert!(
+            detect_git_checkout(&parsed, other_cargo_home.path(), None).is_none(),
+            "path outside CARGO_HOME must not match as a git checkout"
         );
 
         // A path under neither slot is no source at all.
@@ -1763,7 +1776,7 @@ mod tests {
             local_input.to_str().expect("utf8 path"),
         ]))
         .expect("parse");
-        assert!(detect_git_checkout(&parsed).is_none());
+        assert!(detect_git_checkout(&parsed, temp.path(), None).is_none());
         assert!(
             detect_registry_package_slot(&parsed)
                 .expect("slot")
