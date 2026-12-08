@@ -348,6 +348,8 @@ pub struct BuildToolchain {
     vv: String,
     /// The concrete CPU `native` resolves to, probed on first use.
     native_cpu: tokio::sync::OnceCell<Option<String>>,
+    /// Resolved `rustc --print sysroot` directory, probed lazily once per toolchain.
+    sysroot_dir: tokio::sync::OnceCell<Result<PathBuf, String>>,
     /// Portable BLAKE3 digest of `rustc` and its sysroot shared libraries,
     /// computed lazily on first local/bucket fingerprint lookup or store.
     sysroot_digest: tokio::sync::OnceCell<Result<String, String>>,
@@ -478,6 +480,7 @@ impl BuildToolchain {
             full_version,
             vv: vv.to_owned(),
             native_cpu: tokio::sync::OnceCell::new(),
+            sysroot_dir: tokio::sync::OnceCell::new(),
             sysroot_digest: tokio::sync::OnceCell::new(),
         })
     }
@@ -512,6 +515,42 @@ impl BuildToolchain {
         &self.rustc
     }
 
+    /// The file the build's rustc launcher resolves to (may be a rustup proxy).
+    #[must_use]
+    pub fn launcher(&self) -> &Path {
+        &self.launcher
+    }
+
+    /// The session environment this toolchain was resolved in.
+    #[must_use]
+    pub const fn env(&self) -> &SessionEnv {
+        &self.env
+    }
+
+    /// Rustup home directory for this toolchain's session environment, if any.
+    #[must_use]
+    pub fn rustup_home(&self) -> Option<PathBuf> {
+        self.env.rustup_home()
+    }
+
+    /// Resolved `rustc --print sysroot` directory, probed lazily once per toolchain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `rustc --print sysroot` fails.
+    pub async fn sysroot(&self) -> Result<&Path, String> {
+        let result = self
+            .sysroot_dir
+            .get_or_init(|| async {
+                rustc_args::rustc_sysroot(self.rustc.as_os_str(), &self.env).await
+            })
+            .await;
+        match result {
+            Ok(dir) => Ok(dir.as_path()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
     /// Portable BLAKE3 digest of this toolchain's `rustc` binary and sysroot
     /// shared libraries, computed lazily on first call and cached for the
     /// lifetime of this [`BuildToolchain`].
@@ -527,7 +566,7 @@ impl BuildToolchain {
         let result = self
             .sysroot_digest
             .get_or_init(|| async {
-                let sysroot = rustc_args::rustc_sysroot(self.rustc.as_os_str(), &self.env).await?;
+                let sysroot = self.sysroot().await?.to_path_buf();
                 let fallback_rustc = self.rustc.clone();
                 let file_hashes = file_hashes.clone();
                 tokio::task::spawn_blocking(move || {
@@ -732,6 +771,7 @@ impl BuildToolchain {
                 full_version: facts.full_version,
                 vv: facts.vv,
                 native_cpu: tokio::sync::OnceCell::new(),
+                sysroot_dir: tokio::sync::OnceCell::new(),
                 sysroot_digest: tokio::sync::OnceCell::new(),
             })
         })

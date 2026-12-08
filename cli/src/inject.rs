@@ -1203,6 +1203,7 @@ mod tests {
             embed_bitcode: false,
             extra_codegen: Vec::new(),
             link_options: Vec::new(),
+            virtual_path_remaps: Vec::new(),
         }
     }
 
@@ -1285,6 +1286,8 @@ mod tests {
             env_deps: Vec::new(),
             native: None,
             local_fingerprint: String::new(),
+            rustc_vv: String::new(),
+            min_glibc: None,
             diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
             compile_millis: manifest.config.compile_millis,
             size_bytes: 0,

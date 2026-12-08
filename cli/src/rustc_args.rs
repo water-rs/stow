@@ -391,6 +391,125 @@ fn configured_text(env: &SessionEnv, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Strip Windows verbatim prefix (`\\?\`) when comparing/formatting canonical
+/// paths for `--remap-path-prefix`.
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str()
+            && let Some(stripped) = text.strip_prefix(r"\\?\")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Build the complete deterministic `--remap-path-prefix` argument list shared
+/// by both `stow` driver sessions (`cargo_cmd.rs`) and implicit plain `cargo`
+/// sessions (`daemon/session/cargo.rs`) (`stow#1881`).
+///
+/// Broader directories always precede narrower subdirectories (sorted by path
+/// component count ascending) because `rustc` applies the last matching
+/// `--remap-path-prefix`. Both raw and canonicalized spellings are emitted
+/// when a root crosses a symlink (such as macOS `/var` -> `/private/var`).
+///
+/// # Errors
+///
+/// Returns an error if any provided root path is not valid UTF-8.
+pub fn build_rustc_remap_args(
+    workspace_root: Option<&Path>,
+    cargo_home: Option<&Path>,
+    target_dir: Option<&Path>,
+    build_dir: Option<&Path>,
+    rustup_home: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let distinct_build_dir = build_dir.filter(|dir| {
+        target_dir.is_none_or(|target| {
+            *dir != target && std::fs::canonicalize(dir).ok() != std::fs::canonicalize(target).ok()
+        })
+    });
+    let raw_roots: &[(u8, Option<&Path>, &str, &str)] = &[
+        (
+            0,
+            rustup_home,
+            stow_types::rustc::STOW_VIRTUAL_RUSTUP,
+            "rustup home",
+        ),
+        (
+            1,
+            cargo_home,
+            stow_types::rustc::STOW_VIRTUAL_CARGO_HOME,
+            "cargo home",
+        ),
+        (
+            2,
+            workspace_root,
+            stow_types::rustc::STOW_VIRTUAL_WORKSPACE,
+            "workspace root",
+        ),
+        (
+            3,
+            target_dir,
+            stow_types::rustc::STOW_VIRTUAL_TARGET,
+            "target directory",
+        ),
+        (
+            4,
+            distinct_build_dir,
+            stow_types::rustc::STOW_VIRTUAL_BUILD_DIR,
+            "build directory",
+        ),
+    ];
+
+    let mut mappings: Vec<(usize, u8, String, &str)> = Vec::new();
+    for &(priority, maybe_path, virtual_root, label) in raw_roots {
+        let Some(path) = maybe_path else {
+            continue;
+        };
+        let raw_str = path
+            .to_str()
+            .ok_or_else(|| format!("{label} {} is not UTF-8", path.display()))?;
+        if !raw_str.is_empty() {
+            mappings.push((
+                path.components().count(),
+                priority,
+                raw_str.to_owned(),
+                virtual_root,
+            ));
+        }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            let clean = strip_windows_verbatim(&canon);
+            if let Some(canon_str) = clean.to_str()
+                && !canon_str.is_empty()
+                && canon_str != raw_str
+            {
+                mappings.push((
+                    clean.components().count(),
+                    priority,
+                    canon_str.to_owned(),
+                    virtual_root,
+                ));
+            }
+        }
+    }
+
+    mappings.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+
+    let mut args = Vec::with_capacity(mappings.len());
+    for (_, _, from, to) in mappings {
+        let flag = format!("--remap-path-prefix={from}={to}");
+        args.retain(|existing| existing != &flag);
+        args.push(flag);
+    }
+    Ok(args)
+}
+
 /// Conservative UTF-16 command-line ceiling before spilling `rustc` /
 /// `clippy-driver` arguments into a `@response_file` on Windows.
 ///
@@ -764,7 +883,7 @@ mod response_file_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::{
@@ -899,5 +1018,111 @@ mod tests {
             2,
             "changed rustc binary must re-probe"
         );
+    }
+
+    #[test]
+    fn build_rustc_remap_args_emits_ordered_complete_roots_and_skips_identical_build_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rustup = dir.path().join("rustup");
+        let cargo_home = dir.path().join("cargo");
+        let workspace = dir.path().join("ws");
+        let target_dir = workspace.join("target");
+        let distinct_build_dir = dir.path().join("shared-build-dir");
+        for path in [
+            &rustup,
+            &cargo_home,
+            &workspace,
+            &target_dir,
+            &distinct_build_dir,
+        ] {
+            std::fs::create_dir_all(path).expect("create root dir");
+        }
+
+        // Distinct build_dir emits all 5 virtual prefixes, with broader workspace
+        // preceding nested target_dir (rustc applies the last matching remap).
+        let with_distinct = super::build_rustc_remap_args(
+            Some(&workspace),
+            Some(&cargo_home),
+            Some(&target_dir),
+            Some(&distinct_build_dir),
+            Some(&rustup),
+        )
+        .expect("remap args with distinct build dir");
+        let ws_idx = with_distinct
+            .iter()
+            .position(|flag| flag.ends_with(stow_types::rustc::STOW_VIRTUAL_WORKSPACE))
+            .expect("workspace remap");
+        let target_idx = with_distinct
+            .iter()
+            .position(|flag| flag.ends_with(stow_types::rustc::STOW_VIRTUAL_TARGET))
+            .expect("target remap");
+        assert!(
+            ws_idx < target_idx,
+            "workspace remap must precede nested target remap: {with_distinct:?}"
+        );
+        assert!(
+            with_distinct
+                .iter()
+                .any(|flag| flag.ends_with(stow_types::rustc::STOW_VIRTUAL_BUILD_DIR)),
+            "distinct build_dir must be remapped: {with_distinct:?}"
+        );
+
+        let mut argv: Vec<OsString> = vec![
+            OsString::from("--crate-name"),
+            OsString::from("demo"),
+            OsString::from("--crate-type"),
+            OsString::from("lib"),
+            OsString::from("--emit=metadata,link"),
+            OsString::from("-C"),
+            OsString::from("metadata=abc123"),
+            OsString::from("--out-dir"),
+            target_dir.join("debug/deps").into_os_string(),
+        ];
+        argv.extend(with_distinct.iter().map(OsString::from));
+        argv.push(workspace.join("src/lib.rs").into_os_string());
+        let parsed = super::ParsedRustcArgs::parse(&argv).expect("parse remapped argv");
+        assert!(parsed.has_complete_bucket_remaps(true));
+
+        // Identical build_dir == target_dir omits redundant STOW_VIRTUAL_BUILD_DIR.
+        let with_same = super::build_rustc_remap_args(
+            Some(&workspace),
+            Some(&cargo_home),
+            Some(&target_dir),
+            Some(&target_dir),
+            Some(&rustup),
+        )
+        .expect("remap args with identical build dir");
+        assert!(
+            !with_same
+                .iter()
+                .any(|flag| flag.ends_with(stow_types::rustc::STOW_VIRTUAL_BUILD_DIR)),
+            "identical build_dir must not emit redundant build-dir remap: {with_same:?}"
+        );
+
+        // Missing workspace or target remap fails completeness check.
+        let incomplete = super::build_rustc_remap_args(
+            None,
+            Some(&cargo_home),
+            Some(&target_dir),
+            None,
+            Some(&rustup),
+        )
+        .expect("incomplete remap args");
+        let mut incomplete_argv: Vec<OsString> = vec![
+            OsString::from("--crate-name"),
+            OsString::from("demo"),
+            OsString::from("--crate-type"),
+            OsString::from("lib"),
+            OsString::from("--emit=metadata,link"),
+            OsString::from("-C"),
+            OsString::from("metadata=abc123"),
+            OsString::from("--out-dir"),
+            target_dir.join("debug/deps").into_os_string(),
+        ];
+        incomplete_argv.extend(incomplete.iter().map(OsString::from));
+        incomplete_argv.push(workspace.join("src/lib.rs").into_os_string());
+        let parsed_incomplete =
+            super::ParsedRustcArgs::parse(&incomplete_argv).expect("parse incomplete argv");
+        assert!(!parsed_incomplete.has_complete_bucket_remaps(true));
     }
 }

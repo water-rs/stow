@@ -4439,34 +4439,62 @@ pub fn probe_compiler_fingerprint_blocking(
     compiler: &OsStr,
     compiler_env: &[(OsString, OsString)],
     ambient_env: &[(OsString, OsString)],
+    cwd: &Path,
 ) -> stow_types::error::Result<Vec<u8>> {
     let (role, driver_name) = driver_identity(compiler);
-    let version_output = std::process::Command::new(key.invoked_path())
-        .arg("--version")
-        .envs(ambient_env.iter().cloned())
-        .envs(compiler_env.iter().cloned())
-        .output()
-        .wrap_err("spawn compiler --version")?;
-    if !version_output.status.success() {
-        return Err(stow_types::stow_error!(
-            "compiler --version failed: {}",
-            String::from_utf8_lossy(&version_output.stderr)
-        ));
-    }
-    let dumpmachine = std::process::Command::new(key.invoked_path())
-        .arg("-dumpmachine")
-        .envs(ambient_env.iter().cloned())
-        .envs(compiler_env.iter().cloned())
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| trim_ascii_bytes(&out.stdout).to_vec())
-        .filter(|bytes| !bytes.is_empty());
+    let is_msvc_cl = role == DriverRole::Msvc && !driver_name.contains("clang-cl");
+    let (version_bytes, dumpmachine) = if is_msvc_cl {
+        // MSVC `cl.exe` rejects `--version` and emits its version banner on
+        // stderr when invoked without source arguments.
+        let banner = std::process::Command::new(key.invoked_path())
+            .env_clear()
+            .envs(ambient_env.iter().cloned())
+            .envs(compiler_env.iter().cloned())
+            .current_dir(cwd)
+            .output()
+            .wrap_err("spawn MSVC cl.exe banner probe")?;
+        let mut combined = banner.stdout;
+        combined.extend_from_slice(&banner.stderr);
+        if combined.is_empty() && !banner.status.success() {
+            return Err(stow_types::stow_error!(
+                "MSVC cl.exe version probe failed with status {}",
+                banner.status
+            ));
+        }
+        (combined, None)
+    } else {
+        let version_output = std::process::Command::new(key.invoked_path())
+            .arg("--version")
+            .env_clear()
+            .envs(ambient_env.iter().cloned())
+            .envs(compiler_env.iter().cloned())
+            .current_dir(cwd)
+            .output()
+            .wrap_err("spawn compiler --version")?;
+        if !version_output.status.success() {
+            return Err(stow_types::stow_error!(
+                "compiler --version failed: {}",
+                String::from_utf8_lossy(&version_output.stderr)
+            ));
+        }
+        let dumpmachine = std::process::Command::new(key.invoked_path())
+            .arg("-dumpmachine")
+            .env_clear()
+            .envs(ambient_env.iter().cloned())
+            .envs(compiler_env.iter().cloned())
+            .current_dir(cwd)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| trim_ascii_bytes(&out.stdout).to_vec())
+            .filter(|bytes| !bytes.is_empty());
+        (version_output.stdout, dumpmachine)
+    };
     let binary_digest = hash_compiler_binary(key.real_path())?;
     Ok(encode_compiler_fingerprint(
         role,
         &driver_name,
-        &version_output.stdout,
+        &version_bytes,
         dumpmachine.as_deref(),
         Some(&binary_digest),
         key.apple_sdk_path.as_deref(),

@@ -890,7 +890,14 @@ impl<O: Origin> Handler for Session<O> {
                 .map(std::ffi::OsString::from),
         );
         let out_dir = env.out_dir()?;
-        stow_types::rustc::remap_build_output(&mut args, out_dir.as_deref().map(Path::as_os_str));
+        if let Some(out_dir) = out_dir.as_deref() {
+            stow_types::rustc::remap_build_output(&mut args, Some(out_dir.as_os_str()));
+            if let Ok(canonical) = std::fs::canonicalize(out_dir)
+                && canonical != out_dir
+            {
+                stow_types::rustc::remap_build_output(&mut args, Some(canonical.as_os_str()));
+            }
+        }
         Ok(args)
     }
 
@@ -947,6 +954,7 @@ impl<O: Origin> Handler for Session<O> {
                 diagnostics_truncated: false,
                 capture_diagnostics,
                 owes_miss: true,
+                local_store_mode: crate::LocalStoreMode::KeepExisting,
                 discovered: None,
             }));
         }

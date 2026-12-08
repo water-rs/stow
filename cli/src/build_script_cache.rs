@@ -11,31 +11,43 @@
 //! - Only crates.io registry crates (verified against `RegistrySources`, never
 //!   workspace/path/git crates or `CARGO_PRIMARY_PACKAGE`) are cached, and only
 //!   when `config.cache.local_crates_io` is enabled.
-//! - The cache key covers the real compiled build-script binary's SHA-256,
-//!   package identity, `rustc -vV`, cached host C compiler fingerprint when
-//!   available, and all sorted invocation environment variables excluding only
-//!   known per-invocation ephemeral variables (`OUT_DIR`, `NUM_JOBS`,
-//!   `CARGO_MAKEFLAGS`, `MAKEFLAGS`, `STOW_*` except `STOW_REAL_CC`/
-//!   `STOW_REAL_CXX`, `PWD`, `OLDPWD`, `SHLVL`, `_`, `TMPDIR`, `TEMP`, `TMP`,
-//!   `CARGO_TARGET_TMPDIR`, `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`), and
-//!   stripping session-specific build-output entries from `PATH` /
-//!   `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `DYLD_FALLBACK_LIBRARY_PATH`.
-//! - On miss (after exit status 0), every `cargo:rerun-if-changed` /
-//!   `cargo::rerun-if-changed` and `cargo:rerun-if-env-changed` /
-//!   `cargo::rerun-if-env-changed` directive is parsed from stdout and recorded
-//!   in `manifest.json`; any unreadable, missing, or directory external
-//!   `rerun-if-changed` path causes the execution to be skipped safely.
-//! - `OUT_DIR` relocation safety: occurrences of `OUT_DIR` in stdout are
-//!   rewritten to `__STOW_BS_OUT_DIR__` and expanded on hit. Every file and
-//!   symlink created in `OUT_DIR` is scanned for literal `OUT_DIR` bytes:
-//!   relocatable outputs are stored under `<key>/portable/` and hit across all
-//!   workspaces, while `OUT_DIR`-embedding outputs are stored under
-//!   `<key>/pinned-<hash>/` and only ever hit when `current_out_dir ==
-//!   recorded_out_dir`.
+//! - The cache key covers the real compiled build-script binary's BLAKE3
+//!   digest, package identity, `rustc -vV` (using `toolchain.vv()` or probing
+//!   strictly under `invocation_env`), all applicable native toolchain
+//!   fingerprints (C/C++ compilers, Windows MSVC `cl.exe`, `cmake`,
+//!   `pkg-config`, `protoc`, `CLANG_PATH`/`LIBCLANG_PATH`, and Apple SDKs via
+//!   `xcrun`) probed strictly under `invocation_env`, deterministic content
+//!   hashes of all existing `DEP_*` files and directories, and all sorted
+//!   invocation environment variables excluding only known per-invocation
+//!   ephemeral variables (`OUT_DIR`, `NUM_JOBS`, `CARGO_MAKEFLAGS`,
+//!   `MAKELEVEL`, `STOW_*` except `STOW_REAL_CC`/`STOW_REAL_CXX`, `HEEL_*`,
+//!   `PWD`, `OLDPWD`, `SHLVL`, `_`, `TMPDIR`, `TEMPDIR`, `TEMP`, `TMP`,
+//!   `CARGO_TARGET_TMPDIR`, `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`;
+//!   `MAKEFLAGS` and `MFLAGS` are intentionally preserved).
+//! - On a cache miss of an eligible crates.io build script, the daemon runs
+//!   the real binary inside a tightly confined `heel::Sandbox<heel::DenyAll>`
+//!   with `DenialRecorder` active (`audit_file_read_denials = true`):
+//!   - If the confined execution exits 0 with zero denials and neither
+//!     `stdout` nor `stderr` exceeds the 8 MiB capture cap, the daemon records
+//!     the result (`stdout`, `stderr`, `OUT_DIR`, `rerun-if-changed`,
+//!     `rerun-if-env-changed`) under a per-slot exclusive file lock and returns
+//!     `Hit { stdout, stderr }` directly to the thin-client wrapper.
+//!   - If any external access is denied, the confined run fails, or output is
+//!     truncated, the daemon wipes `OUT_DIR` cleanly without caching and
+//!     returns `Passthrough` so the wrapper runs the real binary normally.
+//!   - On platforms or environments where `heel` denial recording is
+//!     unavailable (e.g. Windows), the daemon fails closed to `Passthrough`.
+//! - `OUT_DIR` relocation safety: occurrences of `OUT_DIR` (raw and canonical)
+//!   in `stdout` and `stderr` are rewritten to `__STOW_BS_OUT_DIR__` and
+//!   expanded on hit. Every regular file and symlink created in `OUT_DIR` is
+//!   scanned for raw, canonical, forward-slash, double-backslash, and UTF-16LE
+//!   spellings of `OUT_DIR`, and relative symlinks escaping `OUT_DIR` mark the
+//!   entry `out_dir_pinned = true` so only genuinely relocatable outputs land
+//!   in `<key>/portable/`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -43,6 +55,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use stow_types::env_name;
 use stow_types::error::Context as _;
 use stow_types::public_cache::detect_registry_package_slot_of_path;
 
@@ -51,29 +64,36 @@ use crate::artifact_cache::BUILD_SCRIPTS_DIR;
 use crate::cc::CcDaemonCache;
 use crate::config::StowConfig;
 use crate::daemon::session::invocation::OutputRoots;
+use crate::file_lock::FileLock;
 use crate::state_db::CacheTier;
 use crate::toolchain::BuildToolchain;
 
 /// Current on-disk format version for build-script execution cache manifests.
-/// Entries carrying any other version are rejected immediately.
-const BUILD_SCRIPT_CACHE_FORMAT_VERSION: u32 = 2;
+/// Entries carrying any other version are rejected immediately (`stow#1881`).
+const BUILD_SCRIPT_CACHE_FORMAT_VERSION: u32 = 3;
 
-/// Domain tag mixed into every build-script execution cache key.
-const CACHE_KEY_DOMAIN: &[u8] = b"stow-build-script-exec-v2\0";
+/// Domain tag mixed into every build-script execution cache key (`stow#1881`).
+const CACHE_KEY_DOMAIN: &[u8] = b"stow-build-script-exec-v3\0";
 
-/// Sentinel replacing literal `OUT_DIR` occurrences inside stored stdout bytes.
+/// Sentinel replacing literal `OUT_DIR` occurrences inside stored stdout/stderr bytes.
 const OUT_DIR_SENTINEL: &[u8] = b"__STOW_BS_OUT_DIR__";
+
+/// Maximum captured bytes per output stream (`stdout` and `stderr` independently).
+/// Streams exceeding this cap mark the execution truncated and fail closed without caching.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_CAPTURED_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 const MANIFEST_FILE_NAME: &str = "manifest.json";
 const OUT_SUBDIR_NAME: &str = "out";
 const STAGING_SUBDIR_NAME: &str = ".staging";
+const LOCKS_SUBDIR_NAME: &str = ".locks";
 const PORTABLE_SLOT_NAME: &str = "portable";
 /// Only memoize file SHA-256 digests once the file's mtime is older than this
 /// margin so same-second edits cannot collide with filesystem mtime granularity.
 const SETTLED_MTIME_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// File stat stamp used to memoize SHA-256 hashes and `rustc -vV` probes in
-/// the daemon without holding open file descriptors.
+/// File stat stamp used to memoize SHA-256 hashes and toolchain probes in the
+/// daemon without holding open file descriptors.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct StatKey {
     path: PathBuf,
@@ -119,14 +139,29 @@ impl StatKey {
     }
 }
 
-/// Daemon-shared in-memory memo for build-script binary SHA-256 digests,
-/// external `rerun-if-changed` file digests, and `rustc -vV` verbose output.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AppleSdkProbeKey {
+    xcrun_stat: StatKey,
+    sdkroot: Option<Vec<u8>>,
+    developer_dir: Option<Vec<u8>>,
+    toolchains: Option<Vec<u8>>,
+    sdk_arg: Option<String>,
+}
+
+type RustcVerboseMemo = HashMap<(StatKey, [u8; 32]), Vec<u8>>;
+type ToolProbeMemo = HashMap<(String, StatKey), Vec<u8>>;
+type AppleSdkProbeMemo = HashMap<AppleSdkProbeKey, (Vec<u8>, Vec<u8>)>;
+
+/// Daemon-shared in-memory memo for build-script binary digests, external file
+/// digests, `rustc -vV`, native build tools, and Apple SDK probes.
 /// Held inside `CacheDirHandles` (no global state).
 #[derive(Debug, Clone, Default)]
 pub struct BuildScriptDaemonCache {
     binary_hashes: Arc<Mutex<HashMap<StatKey, String>>>,
     file_hashes: Arc<Mutex<HashMap<StatKey, String>>>,
-    rustc_verbose: Arc<Mutex<HashMap<StatKey, Vec<u8>>>>,
+    rustc_verbose: Arc<Mutex<RustcVerboseMemo>>,
+    tool_probes: Arc<Mutex<ToolProbeMemo>>,
+    apple_sdk_probes: Arc<Mutex<AppleSdkProbeMemo>>,
 }
 
 impl BuildScriptDaemonCache {
@@ -194,67 +229,193 @@ impl BuildScriptDaemonCache {
         Ok(digest)
     }
 
-    /// Return cached `rustc -vV` stdout for `rustc`, running it at most once
-    /// per `StatKey`.
-    fn rustc_verbose_version(&self, rustc: &Path, fallback_release: &str, host: &str) -> Vec<u8> {
-        let stat_key = fs::metadata(rustc)
-            .ok()
-            .map(|meta| StatKey::of_metadata(rustc.to_path_buf(), &meta));
-        if let Some(key) = &stat_key
-            && let Some(cached) = self
-                .rustc_verbose
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(key)
-                .cloned()
-        {
-            return cached;
+    /// Run `rustc -vV` strictly under `invocation_env` in `cwd`, memoized by
+    /// `(StatKey, rustup_env_hash)`. Never inherits the daemon's environment.
+    fn rustc_verbose_under_env(
+        &self,
+        rustc: &Path,
+        invocation_env: &[(OsString, OsString)],
+        cwd: &Path,
+    ) -> Option<Vec<u8>> {
+        let meta = fs::metadata(rustc).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let env_hash = rustup_selection_hash(invocation_env);
+        let cache_key = (StatKey::of_metadata(rustc.to_path_buf(), &meta), env_hash);
+        let cached = self
+            .rustc_verbose
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+            .cloned();
+        if let Some(cached) = cached {
+            return Some(cached);
         }
         let output = std::process::Command::new(rustc)
             .arg("-vV")
+            .env_clear()
+            .envs(invocation_env.iter().cloned())
+            .current_dir(cwd)
             .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map_or_else(
-                || format!("rustc {fallback_release}\nhost: {host}\n").into_bytes(),
-                |out| out.stdout,
-            );
-        if let Some(key) = stat_key {
-            self.rustc_verbose
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, output.clone());
+            .ok()?;
+        if !output.status.success() {
+            return None;
         }
-        output
+        self.rustc_verbose
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cache_key, output.stdout.clone());
+        Some(output.stdout)
+    }
+
+    /// Run `<tool> --version` strictly under `invocation_env` in `cwd`,
+    /// memoized by `(tool_label, StatKey)`. Never inherits the daemon's env.
+    fn probe_tool_version_under_env(
+        &self,
+        label: &str,
+        program: &Path,
+        invocation_env: &[(OsString, OsString)],
+        cwd: &Path,
+    ) -> Option<Vec<u8>> {
+        let canonical = fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+        let meta = fs::metadata(&canonical).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let cache_key = (label.to_owned(), StatKey::of_metadata(canonical, &meta));
+        let cached = self
+            .tool_probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+            .cloned();
+        if let Some(cached) = cached {
+            return Some(cached);
+        }
+        let output = std::process::Command::new(program)
+            .arg("--version")
+            .env_clear()
+            .envs(invocation_env.iter().cloned())
+            .current_dir(cwd)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let mut combined = output.stdout;
+        if combined.is_empty() {
+            combined = output.stderr;
+        }
+        self.tool_probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cache_key, combined.clone());
+        Some(combined)
+    }
+
+    /// Run `xcrun [--sdk <name>] --show-sdk-version` and `--show-sdk-path`
+    /// strictly under `invocation_env` in `cwd`, memoized by `AppleSdkProbeKey`.
+    fn probe_apple_sdk_under_env(
+        &self,
+        xcrun: &Path,
+        sdk_arg: Option<&str>,
+        invocation_env: &[(OsString, OsString)],
+        cwd: &Path,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let canonical = fs::canonicalize(xcrun).unwrap_or_else(|_| xcrun.to_path_buf());
+        let meta = fs::metadata(&canonical).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let cache_key = AppleSdkProbeKey {
+            xcrun_stat: StatKey::of_metadata(canonical, &meta),
+            sdkroot: lookup_env(invocation_env, "SDKROOT").map(os_to_bytes),
+            developer_dir: lookup_env(invocation_env, "DEVELOPER_DIR").map(os_to_bytes),
+            toolchains: lookup_env(invocation_env, "TOOLCHAINS").map(os_to_bytes),
+            sdk_arg: sdk_arg.map(str::to_owned),
+        };
+        let cached = self
+            .apple_sdk_probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+            .cloned();
+        if let Some(cached) = cached {
+            return Some(cached);
+        }
+        let run_xcrun = |flag: &str| -> Option<Vec<u8>> {
+            let mut cmd = std::process::Command::new(xcrun);
+            if let Some(sdk) = sdk_arg {
+                cmd.arg("--sdk").arg(sdk);
+            }
+            let out = cmd
+                .arg(flag)
+                .env_clear()
+                .envs(invocation_env.iter().cloned())
+                .current_dir(cwd)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            Some(trim_ascii_bytes(&out.stdout).to_vec())
+        };
+        let sdk_version = run_xcrun("--show-sdk-version")?;
+        let sdk_path = run_xcrun("--show-sdk-path")?;
+        let result = (sdk_version, sdk_path);
+        self.apple_sdk_probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cache_key, result.clone());
+        Some(result)
     }
 }
 
 /// Decision produced by the daemon for one build-script invocation.
 #[derive(Debug)]
 pub enum BuildScriptPlanDecision {
-    /// Cached outputs have been materialized into `OUT_DIR`; the wrapper writes
-    /// `stdout` verbatim and exits 0.
-    Hit { stdout: Vec<u8> },
-    /// Cache miss on an eligible crates.io build script; the wrapper executes
-    /// the real binary, captures stdout, and reports back with
-    /// `BuildScriptRecord`.
-    Run(Box<PendingBuildScript>),
-    /// Ineligible invocation (or `local_crates_io` disabled); run the real
+    /// Cached (or sandbox-verified) outputs are materialized in `OUT_DIR`; the
+    /// wrapper writes `stdout` and `stderr` verbatim and exits 0.
+    Hit { stdout: Vec<u8>, stderr: Vec<u8> },
+    /// Ineligible invocation, caching disabled, platform unable to record
+    /// sandbox denials, or confined execution failed/had denials: run the real
     /// binary directly with inherited stdio and no follow-up report.
     Passthrough,
 }
 
-/// State held in the daemon connection flight between `BuildScriptPlan` (miss)
-/// and `BuildScriptRecord`.
+/// Internal lookup outcome before deciding whether to run the real binary
+/// inside a confined `heel` sandbox.
+#[derive(Debug)]
+enum LookupOutcome {
+    Hit { stdout: Vec<u8>, stderr: Vec<u8> },
+    Miss(Box<PreparedBuildScript>),
+    Passthrough,
+}
+
+/// All verified metadata and probed paths for an eligible crates.io build
+/// script that missed the execution cache.
 #[derive(Debug, Clone)]
-pub struct PendingBuildScript {
+struct PreparedBuildScript {
     cache_key: String,
     pkg_name: String,
     pkg_version: String,
     real_binary_sha256: String,
     manifest_dir: PathBuf,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    real_exe: PathBuf,
     out_dir: PathBuf,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    cwd: PathBuf,
     invocation_env: Vec<(OsString, OsString)>,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    dep_paths: Vec<PathBuf>,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    resolved_rustc: Option<PathBuf>,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    compiler_grant_paths: Vec<PathBuf>,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    apple_sdk_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -314,6 +475,7 @@ struct BuildScriptCacheManifest {
     pkg_version: String,
     real_binary_sha256: String,
     stdout_template: Vec<u8>,
+    stderr_template: Vec<u8>,
     out_dir_pinned: bool,
     recorded_out_dir: String,
     external_rerun_files: Vec<RecordedExternalFile>,
@@ -392,82 +554,163 @@ fn resolve_eligible_inputs(
     })
 }
 
-/// Plan a build-script execution inside the daemon: validate eligibility and
-/// output containment, compute the cache key, verify any cached entry, and
-/// materialize `OUT_DIR` on hit.
+/// Handle one `BuildScriptPlan` request inside the daemon:
+/// 1. Check eligibility, probe toolchains strictly under `invocation_env`,
+///    hash `DEP_*` paths, and serve a cached entry if present and valid.
+/// 2. On cache miss, execute the build script inside a tightly confined
+///    `heel::Sandbox<heel::DenyAll>` with `DenialRecorder` enabled:
+///    - Exit 0, zero denials, not truncated -> record into cache and return
+///      `Hit { stdout, stderr }` directly (no double execution).
+///    - Denials non-empty, non-zero exit, or truncated -> clean `OUT_DIR`, do
+///      not cache, and return `Passthrough`.
+///    - Platform/environment cannot track denials safely -> fail closed to
+///      `Passthrough`.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_build_script_blocking(
-    config: &StowConfig,
-    bs_cache: &BuildScriptDaemonCache,
-    cc_cache: &CcDaemonCache,
-    toolchain: &BuildToolchain,
-    registry_sources: &RegistrySources,
-    output_roots: &OutputRoots,
-    real_executable: &Path,
-    args: &[OsString],
+pub async fn handle_build_script_plan(
+    config: StowConfig,
+    bs_cache: BuildScriptDaemonCache,
+    cc_cache: CcDaemonCache,
+    toolchain: Arc<BuildToolchain>,
+    registry_sources: RegistrySources,
+    output_roots: OutputRoots,
+    real_executable: PathBuf,
+    args: Vec<OsString>,
     invocation_env: Vec<(OsString, OsString)>,
-    cwd: &Path,
+    cwd: PathBuf,
 ) -> BuildScriptPlanDecision {
-    let Some(eligible) = resolve_eligible_inputs(
-        config,
-        registry_sources,
-        output_roots,
-        real_executable,
-        args,
-        &invocation_env,
-        cwd,
-    ) else {
-        return BuildScriptPlanDecision::Passthrough;
+    let config_for_lookup = config.clone();
+    let bs_for_lookup = bs_cache.clone();
+    let cc_for_lookup = cc_cache.clone();
+    let toolchain_for_lookup = Arc::clone(&toolchain);
+    let output_roots_for_lookup = output_roots.clone();
+    let lookup_span = tracing::Span::current();
+    let lookup = smol::unblock(move || {
+        lookup_span.in_scope(|| {
+            lookup_build_script_blocking(
+                &config_for_lookup,
+                &bs_for_lookup,
+                &cc_for_lookup,
+                &toolchain_for_lookup,
+                &registry_sources,
+                &output_roots_for_lookup,
+                &real_executable,
+                &args,
+                invocation_env,
+                &cwd,
+            )
+        })
+    })
+    .await;
+
+    let prepared = match lookup {
+        LookupOutcome::Hit { stdout, stderr } => {
+            return BuildScriptPlanDecision::Hit { stdout, stderr };
+        }
+        LookupOutcome::Passthrough => return BuildScriptPlanDecision::Passthrough,
+        LookupOutcome::Miss(prepared) => *prepared,
     };
 
-    let Ok(real_binary_sha256) = bs_cache.hash_immutable_binary(&eligible.real_exe) else {
-        return BuildScriptPlanDecision::Passthrough;
-    };
+    match run_confined_build_script(&prepared, &toolchain, &output_roots).await {
+        ConfinedRunResult::Executed {
+            status,
+            stdout,
+            stderr,
+            truncated,
+            denials,
+        } if status.success() && denials.is_empty() && !truncated => {
+            let stdout_for_record = stdout.clone();
+            let stderr_for_record = stderr.clone();
+            let prepared_for_record = prepared.clone();
+            let record_span = tracing::Span::current();
+            smol::unblock(move || {
+                record_span.in_scope(|| {
+                    record_build_script_blocking(
+                        &config,
+                        &bs_cache,
+                        &prepared_for_record,
+                        &stdout_for_record,
+                        &stderr_for_record,
+                    );
+                });
+            })
+            .await;
+            BuildScriptPlanDecision::Hit { stdout, stderr }
+        }
+        ConfinedRunResult::Executed {
+            status,
+            stderr,
+            truncated,
+            denials,
+            ..
+        } => {
+            tracing::debug!(
+                pkg_name = %prepared.pkg_name,
+                pkg_version = %prepared.pkg_version,
+                status = %status,
+                denial_count = denials.len(),
+                denials = ?denials,
+                stderr = %String::from_utf8_lossy(&stderr),
+                truncated,
+                "confined crates.io build-script execution fell back to uncached passthrough"
+            );
+            let out_dir = prepared.out_dir.clone();
+            let _ = smol::unblock(move || clear_dir_contents(&out_dir)).await;
+            BuildScriptPlanDecision::Passthrough
+        }
+        ConfinedRunResult::Unavailable { reason } => {
+            tracing::debug!(
+                pkg_name = %prepared.pkg_name,
+                pkg_version = %prepared.pkg_version,
+                reason = %reason,
+                "build-script confinement unavailable; falling back to uncached passthrough"
+            );
+            let out_dir = prepared.out_dir.clone();
+            let _ = smol::unblock(move || clear_dir_contents(&out_dir)).await;
+            BuildScriptPlanDecision::Passthrough
+        }
+    }
+}
 
-    let rustc_verbose = bs_cache.rustc_verbose_version(
-        toolchain.rustc(),
-        toolchain.release(),
-        toolchain.host_target(),
-    );
-    let cc_fingerprint = lookup_or_probe_cc_fingerprint(cc_cache, &invocation_env, cwd);
-    let cache_key = compute_cache_key(
-        &real_binary_sha256,
-        &eligible.pkg_name,
-        &eligible.pkg_version,
-        &eligible.slot.package,
-        &eligible.slot.version,
-        &eligible.slot.index_dir,
-        &rustc_verbose,
-        cc_fingerprint.as_deref(),
-        &invocation_env,
-        output_roots,
-    );
-
-    let root = build_scripts_cache_dir(config);
+fn try_serve_cached_build_script(
+    key_dir: &Path,
+    locks_dir: &Path,
+    cache_key: &str,
+    bs_cache: &BuildScriptDaemonCache,
+    real_binary_sha256: &str,
+    eligible: &EligibleBuildScript,
+    invocation_env: &[(OsString, OsString)],
+) -> Option<LookupOutcome> {
+    if !key_dir.exists() {
+        return None;
+    }
     let out_dir_str = eligible.out_dir.to_string_lossy().into_owned();
+    let pinned_slot = pinned_slot_name(&out_dir_str);
     let candidate_slots = [
-        root.join(&cache_key).join(PORTABLE_SLOT_NAME),
-        root.join(&cache_key).join(pinned_slot_name(&out_dir_str)),
+        (PORTABLE_SLOT_NAME, key_dir.join(PORTABLE_SLOT_NAME)),
+        (pinned_slot.as_str(), key_dir.join(&pinned_slot)),
     ];
 
-    for slot_dir in candidate_slots {
+    for (slot_name, slot_dir) in candidate_slots {
         match try_materialize_hit(
+            locks_dir,
+            cache_key,
+            slot_name,
             &slot_dir,
             bs_cache,
-            &real_binary_sha256,
+            real_binary_sha256,
             &eligible.manifest_dir,
             &eligible.out_dir,
             &out_dir_str,
-            &invocation_env,
+            invocation_env,
         ) {
-            Ok(Some(stdout)) => {
+            Ok(Some((stdout, stderr))) => {
                 tracing::debug!(
                     pkg_name = %eligible.pkg_name,
                     pkg_version = %eligible.pkg_version,
                     cache_key,
                     "served cached crates.io build-script execution"
                 );
-                return BuildScriptPlanDecision::Hit { stdout };
+                return Some(LookupOutcome::Hit { stdout, stderr });
             }
             Ok(None) => {}
             Err(error) => {
@@ -481,36 +724,144 @@ pub fn plan_build_script_blocking(
             }
         }
     }
+    None
+}
 
-    BuildScriptPlanDecision::Run(Box::new(PendingBuildScript {
+/// Blocking lookup phase: verify eligibility, probe toolchains strictly under
+/// `invocation_env`, hash `DEP_*` contents, compute the v3 cache key, and
+/// materialize a valid hit (cleaning `OUT_DIR` and stamping fresh `mtime`
+/// under a shared per-slot lock).
+#[allow(clippy::too_many_arguments)]
+fn lookup_build_script_blocking(
+    config: &StowConfig,
+    bs_cache: &BuildScriptDaemonCache,
+    cc_cache: &CcDaemonCache,
+    toolchain: &BuildToolchain,
+    registry_sources: &RegistrySources,
+    output_roots: &OutputRoots,
+    real_executable: &Path,
+    args: &[OsString],
+    invocation_env: Vec<(OsString, OsString)>,
+    cwd: &Path,
+) -> LookupOutcome {
+    let Some(eligible) = resolve_eligible_inputs(
+        config,
+        registry_sources,
+        output_roots,
+        real_executable,
+        args,
+        &invocation_env,
+        cwd,
+    ) else {
+        return LookupOutcome::Passthrough;
+    };
+
+    let real_binary_sha256 = match bs_cache.hash_immutable_binary(&eligible.real_exe) {
+        Ok(sha) => sha,
+        Err(error) => {
+            tracing::debug!(
+                pkg_name = %eligible.pkg_name,
+                pkg_version = %eligible.pkg_version,
+                real_exe = %eligible.real_exe.display(),
+                error = %error,
+                "failed to hash build-script binary; bypassing build-script cache"
+            );
+            return LookupOutcome::Passthrough;
+        }
+    };
+
+    let Some((rustc_verbose, resolved_rustc)) =
+        probe_rustc_verbose_under_env(bs_cache, toolchain, &invocation_env, cwd)
+    else {
+        tracing::debug!(
+            pkg_name = %eligible.pkg_name,
+            pkg_version = %eligible.pkg_version,
+            "failed to probe rustc under build-script env; bypassing build-script cache"
+        );
+        return LookupOutcome::Passthrough;
+    };
+
+    let native_probes = probe_native_toolchains_under_env(bs_cache, cc_cache, &invocation_env, cwd);
+
+    let hashed_deps = match collect_and_hash_dep_paths(bs_cache, &invocation_env, cwd) {
+        Ok(deps) => deps,
+        Err(error) => {
+            tracing::debug!(
+                pkg_name = %eligible.pkg_name,
+                pkg_version = %eligible.pkg_version,
+                error = %error,
+                "failed to hash DEP_* paths; bypassing build-script cache"
+            );
+            return LookupOutcome::Passthrough;
+        }
+    };
+
+    let cache_key = compute_cache_key(
+        &real_binary_sha256,
+        &eligible.pkg_name,
+        &eligible.pkg_version,
+        &eligible.slot.package,
+        &eligible.slot.version,
+        &eligible.slot.index_dir,
+        &rustc_verbose,
+        &native_probes,
+        &hashed_deps.hashes,
+        &invocation_env,
+        output_roots,
+    );
+
+    let root = build_scripts_cache_dir(config);
+    let key_dir = root.join(&cache_key);
+    let locks_dir = root.join(LOCKS_SUBDIR_NAME);
+
+    if let Some(outcome) = try_serve_cached_build_script(
+        &key_dir,
+        &locks_dir,
+        &cache_key,
+        bs_cache,
+        &real_binary_sha256,
+        &eligible,
+        &invocation_env,
+    ) {
+        return outcome;
+    }
+
+    LookupOutcome::Miss(Box::new(PreparedBuildScript {
         cache_key,
         pkg_name: eligible.pkg_name,
         pkg_version: eligible.pkg_version,
         real_binary_sha256,
         manifest_dir: eligible.manifest_dir,
+        real_exe: eligible.real_exe,
         out_dir: eligible.out_dir,
+        cwd: cwd.to_path_buf(),
         invocation_env,
+        dep_paths: hashed_deps.granted_paths,
+        resolved_rustc,
+        compiler_grant_paths: native_probes.compiler_grant_paths,
+        apple_sdk_path: native_probes.apple_sdk_path,
     }))
 }
 
-/// Record a completed crates.io build-script execution into
-/// `<cache_dir>/local-crates-io/build-scripts/<key>/`. Non-zero exits and
-/// executions with uncacheable external dependencies are skipped safely.
-pub fn record_build_script_blocking(
+/// Record a sandbox-proven build-script execution into
+/// `<cache_dir>/local-crates-io/build-scripts/<key>/`. Executions with
+/// uncacheable external `rerun-if-changed` dependencies or special files are
+/// skipped safely.
+fn record_build_script_blocking(
     config: &StowConfig,
     bs_cache: &BuildScriptDaemonCache,
-    pending: &PendingBuildScript,
-    success: bool,
+    prepared: &PreparedBuildScript,
     stdout: &[u8],
+    stderr: &[u8],
 ) {
-    if !success || !config.cache.local_crates_io {
+    if !config.cache.local_crates_io {
         return;
     }
-    if let Err(error) = try_record_build_script(config, bs_cache, pending, stdout) {
+    if let Err(error) = try_record_build_script(config, bs_cache, prepared, stdout, stderr) {
         tracing::debug!(
-            pkg_name = %pending.pkg_name,
-            pkg_version = %pending.pkg_version,
-            cache_key = %pending.cache_key,
+            pkg_name = %prepared.pkg_name,
+            pkg_version = %prepared.pkg_version,
+            cache_key = %prepared.cache_key,
             error = %error,
             "skipped caching build-script execution"
         );
@@ -520,21 +871,23 @@ pub fn record_build_script_blocking(
 fn try_record_build_script(
     config: &StowConfig,
     bs_cache: &BuildScriptDaemonCache,
-    pending: &PendingBuildScript,
+    prepared: &PreparedBuildScript,
     stdout: &[u8],
+    stderr: &[u8],
 ) -> stow_types::error::Result<()> {
     let directives = parse_rerun_directives(stdout);
     let external_rerun_files = collect_external_rerun_files(
         bs_cache,
         &directives.rerun_if_changed,
-        &pending.manifest_dir,
-        &pending.out_dir,
+        &prepared.manifest_dir,
+        &prepared.out_dir,
     )?;
     let rerun_env_vars =
-        collect_rerun_env_vars(&directives.rerun_if_env_changed, &pending.invocation_env);
+        collect_rerun_env_vars(&directives.rerun_if_env_changed, &prepared.invocation_env);
 
     let root = build_scripts_cache_dir(config);
     let staging_root = root.join(STAGING_SUBDIR_NAME);
+    let locks_dir = root.join(LOCKS_SUBDIR_NAME);
     fs::create_dir_all(&staging_root).wrap_err_with(|| {
         format!(
             "create build-script cache staging dir {}",
@@ -542,23 +895,26 @@ fn try_record_build_script(
         )
     })?;
     let staging = tempfile::Builder::new()
-        .prefix(&format!("{}-", pending.cache_key))
+        .prefix(&format!("{}-", prepared.cache_key))
         .tempdir_in(&staging_root)
         .wrap_err("create temp dir for build-script cache entry")?;
     let staged_out = staging.path().join(OUT_SUBDIR_NAME);
     fs::create_dir_all(&staged_out).wrap_err("create staged build-script out dir")?;
 
-    let out_dir_str = pending.out_dir.to_string_lossy().into_owned();
-    let out_dir_bytes = out_dir_str.as_bytes();
-    let (entries, out_dir_pinned) = snapshot_out_dir(&pending.out_dir, &staged_out, out_dir_bytes)?;
-    let stdout_template = replace_bytes(stdout, out_dir_bytes, OUT_DIR_SENTINEL);
+    let out_dir_str = prepared.out_dir.to_string_lossy().into_owned();
+    let out_dir_spellings = out_dir_stream_spellings(&prepared.out_dir);
+    let needles = out_dir_needles(&prepared.out_dir);
+    let (entries, out_dir_pinned) = snapshot_out_dir(&prepared.out_dir, &staged_out, &needles)?;
+    let stdout_template = rewrite_out_dir_in_stream(stdout, &out_dir_spellings);
+    let stderr_template = rewrite_out_dir_in_stream(stderr, &out_dir_spellings);
 
     let manifest = BuildScriptCacheManifest {
         format_version: BUILD_SCRIPT_CACHE_FORMAT_VERSION,
-        pkg_name: pending.pkg_name.clone(),
-        pkg_version: pending.pkg_version.clone(),
-        real_binary_sha256: pending.real_binary_sha256.clone(),
+        pkg_name: prepared.pkg_name.clone(),
+        pkg_version: prepared.pkg_version.clone(),
+        real_binary_sha256: prepared.real_binary_sha256.clone(),
         stdout_template,
+        stderr_template,
         out_dir_pinned,
         recorded_out_dir: out_dir_str.clone(),
         external_rerun_files,
@@ -570,7 +926,7 @@ fn try_record_build_script(
     fs::write(staging.path().join(MANIFEST_FILE_NAME), manifest_bytes)
         .wrap_err("write build-script cache manifest")?;
 
-    let key_dir = root.join(&pending.cache_key);
+    let key_dir = root.join(&prepared.cache_key);
     fs::create_dir_all(&key_dir)
         .wrap_err_with(|| format!("create build-script key dir {}", key_dir.display()))?;
     let slot_name = if out_dir_pinned {
@@ -578,9 +934,52 @@ fn try_record_build_script(
     } else {
         PORTABLE_SLOT_NAME.to_owned()
     };
-    let target_dir = key_dir.join(slot_name);
+    let target_dir = key_dir.join(&slot_name);
+    let _write_lock = acquire_slot_exclusive_lock(&locks_dir, &prepared.cache_key, &slot_name)?;
     let staged_path = staging.keep();
     install_staged_entry_dir(&staged_path, &target_dir, &staging_root)
+}
+
+fn slot_lock_path(locks_dir: &Path, cache_key: &str, slot_name: &str) -> PathBuf {
+    locks_dir.join(format!("{cache_key}-{slot_name}.lock"))
+}
+
+fn acquire_slot_shared_lock(
+    locks_dir: &Path,
+    cache_key: &str,
+    slot_name: &str,
+) -> stow_types::error::Result<FileLock> {
+    fs::create_dir_all(locks_dir)
+        .wrap_err_with(|| format!("create build-script lock dir {}", locks_dir.display()))?;
+    let lock_path = slot_lock_path(locks_dir, cache_key, slot_name);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .wrap_err_with(|| format!("open build-script read lock {}", lock_path.display()))?;
+    FileLock::shared(file)
+        .wrap_err_with(|| format!("lock build-script slot reader {}", lock_path.display()))
+}
+
+fn acquire_slot_exclusive_lock(
+    locks_dir: &Path,
+    cache_key: &str,
+    slot_name: &str,
+) -> stow_types::error::Result<FileLock> {
+    fs::create_dir_all(locks_dir)
+        .wrap_err_with(|| format!("create build-script lock dir {}", locks_dir.display()))?;
+    let lock_path = slot_lock_path(locks_dir, cache_key, slot_name);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .wrap_err_with(|| format!("open build-script write lock {}", lock_path.display()))?;
+    FileLock::exclusive(file)
+        .wrap_err_with(|| format!("lock build-script slot writer {}", lock_path.display()))
 }
 
 fn install_staged_entry_dir(
@@ -589,21 +988,32 @@ fn install_staged_entry_dir(
     staging_root: &Path,
 ) -> stow_types::error::Result<()> {
     if target_dir.exists() {
-        let trash = staging_root.join(format!(
-            "old-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        if fs::rename(target_dir, &trash).is_ok() {
-            let _ = fs::remove_dir_all(&trash);
-        } else {
-            let _ = fs::remove_dir_all(target_dir);
+        let trash_holder = tempfile::Builder::new()
+            .prefix("old-")
+            .tempdir_in(staging_root)
+            .wrap_err("create temp holder for replaced build-script slot")?;
+        let trash_dir = trash_holder.path().join("old");
+        if fs::rename(target_dir, &trash_dir).is_err() {
+            let _ = stow_types::fs::remove_dir_all(target_dir);
         }
+        if let Err(error) = fs::rename(staged_path, target_dir) {
+            if trash_dir.exists() {
+                let _ = fs::rename(&trash_dir, target_dir);
+            }
+            let _ = stow_types::fs::remove_dir_all(staged_path);
+            return Err(error).wrap_err_with(|| {
+                format!(
+                    "replace build-script entry {} with {}",
+                    target_dir.display(),
+                    staged_path.display()
+                )
+            });
+        }
+        drop(trash_holder);
+        return Ok(());
     }
     if let Err(error) = fs::rename(staged_path, target_dir) {
-        let _ = fs::remove_dir_all(staged_path);
+        let _ = stow_types::fs::remove_dir_all(staged_path);
         return Err(error).wrap_err_with(|| {
             format!(
                 "move staged build-script entry {} into {}",
@@ -615,7 +1025,39 @@ fn install_staged_entry_dir(
     Ok(())
 }
 
+/// Remove every entry inside `dir` without removing `dir` itself, creating
+/// `dir` if it does not yet exist.
+fn clear_dir_contents(dir: &Path) -> stow_types::error::Result<()> {
+    if !dir.exists() {
+        fs::create_dir_all(dir)
+            .wrap_err_with(|| format!("create build-script OUT_DIR {}", dir.display()))?;
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)
+        .wrap_err_with(|| format!("read build-script OUT_DIR {}", dir.display()))?
+    {
+        let entry = entry
+            .wrap_err_with(|| format!("read entry in build-script OUT_DIR {}", dir.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .wrap_err_with(|| format!("stat entry {} in OUT_DIR", path.display()))?;
+        if file_type.is_dir() {
+            stow_types::fs::remove_dir_all(&path)
+                .wrap_err_with(|| format!("remove stale OUT_DIR subdir {}", path.display()))?;
+        } else {
+            fs::remove_file(&path)
+                .wrap_err_with(|| format!("remove stale OUT_DIR entry {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_materialize_hit(
+    locks_dir: &Path,
+    cache_key: &str,
+    slot_name: &str,
     slot_dir: &Path,
     bs_cache: &BuildScriptDaemonCache,
     expected_binary_sha256: &str,
@@ -623,7 +1065,10 @@ fn try_materialize_hit(
     current_out_dir: &Path,
     current_out_dir_str: &str,
     invocation_env: &[(OsString, OsString)],
-) -> stow_types::error::Result<Option<Vec<u8>>> {
+) -> stow_types::error::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    // Acquire the per-slot shared lock BEFORE checking `slot_dir` so a reader
+    // never observes the transient gap while a concurrent writer swaps slots.
+    let _read_lock = acquire_slot_shared_lock(locks_dir, cache_key, slot_name)?;
     let manifest_path = slot_dir.join(MANIFEST_FILE_NAME);
     let manifest_bytes = match fs::read(&manifest_path) {
         Ok(bytes) => bytes,
@@ -684,7 +1129,12 @@ fn try_materialize_hit(
         OUT_DIR_SENTINEL,
         current_out_dir_str.as_bytes(),
     );
-    Ok(Some(stdout))
+    let stderr = replace_bytes(
+        &manifest.stderr_template,
+        OUT_DIR_SENTINEL,
+        current_out_dir_str.as_bytes(),
+    );
+    Ok(Some((stdout, stderr)))
 }
 
 fn materialize_out_dir(
@@ -692,8 +1142,7 @@ fn materialize_out_dir(
     current_out_dir: &Path,
     entries: &[RecordedOutDirEntry],
 ) -> stow_types::error::Result<()> {
-    fs::create_dir_all(current_out_dir)
-        .wrap_err_with(|| format!("create OUT_DIR {}", current_out_dir.display()))?;
+    clear_dir_contents(current_out_dir)?;
     let mut files: Vec<(&Path, bool)> = Vec::new();
     let mut symlinks: Vec<(&Path, &Path)> = Vec::new();
     for entry in entries {
@@ -852,6 +1301,15 @@ fn materialize_single_file(
     }
     #[cfg(not(unix))]
     let _ = executable;
+    // Stamp fresh mtime so reflinked files never carry stale cached timestamps
+    // that confuse Cargo or downstream build steps (`stow#1881`).
+    let stamped = crate::inject::open_to_read_and_stamp(dest).wrap_err_with(|| {
+        format!(
+            "open materialized build-script output {} to stamp mtime",
+            dest.display()
+        )
+    })?;
+    crate::inject::stamp_materialized_mtime(&stamped, dest)?;
     Ok(())
 }
 
@@ -880,7 +1338,7 @@ fn materialize_symlink(target: &Path, dest: &Path) -> stow_types::error::Result<
 fn snapshot_out_dir(
     out_dir: &Path,
     staged_out: &Path,
-    out_dir_bytes: &[u8],
+    out_dir_needles: &[Vec<u8>],
 ) -> stow_types::error::Result<(Vec<RecordedOutDirEntry>, bool)> {
     if !out_dir.is_dir() {
         return Ok((Vec::new(), false));
@@ -909,7 +1367,10 @@ fn snapshot_out_dir(
             let target =
                 fs::read_link(path).wrap_err_with(|| format!("read symlink {}", path.display()))?;
             let target_bytes = target.as_os_str().as_encoded_bytes();
-            if target.is_absolute() || contains_bytes(target_bytes, out_dir_bytes) {
+            if target.is_absolute()
+                || relative_symlink_escapes_out_dir(&rel, &target)
+                || contains_any_bytes(target_bytes, out_dir_needles)
+            {
                 out_dir_pinned = true;
             }
             #[cfg(not(unix))]
@@ -925,7 +1386,7 @@ fn snapshot_out_dir(
                 kind: RecordedOutDirKind::Symlink { target },
             });
         } else if file_type.is_file() {
-            if !out_dir_pinned && file_contains_bytes(path, out_dir_bytes)? {
+            if !out_dir_pinned && file_contains_any_bytes(path, out_dir_needles)? {
                 out_dir_pinned = true;
             }
             let dest = staged_out.join(&rel);
@@ -956,6 +1417,100 @@ fn snapshot_out_dir(
         }
     }
     Ok((entries, out_dir_pinned))
+}
+
+/// Whether resolving a symlink at `rel_link` (relative to `OUT_DIR`) pointing
+/// at `target` ever traverses above `OUT_DIR` (`stow#1881`).
+fn relative_symlink_escapes_out_dir(rel_link: &Path, target: &Path) -> bool {
+    if target.is_absolute() {
+        return true;
+    }
+    let parent = rel_link.parent().unwrap_or_else(|| Path::new(""));
+    let joined = parent.join(target);
+    let mut depth: isize = 0;
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
+}
+
+/// Distinct UTF-8 spellings of `out_dir` (raw and canonical, plus verbatim
+/// prefix stripped) ordered longest-first for rewriting `stdout` / `stderr`.
+fn out_dir_stream_spellings(out_dir: &Path) -> Vec<String> {
+    let raw = out_dir.to_string_lossy().into_owned();
+    let canonical = resolve_lenient(out_dir).to_string_lossy().into_owned();
+    let mut spellings = Vec::new();
+    for candidate in [raw, canonical] {
+        push_unique_nonempty(&mut spellings, candidate.clone());
+        if let Some(stripped) = candidate.strip_prefix(r"\\?\") {
+            push_unique_nonempty(&mut spellings, stripped.to_owned());
+        }
+    }
+    spellings.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    spellings
+}
+
+fn push_unique_nonempty(list: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !list.contains(&value) {
+        list.push(value);
+    }
+}
+
+/// All byte-level encodings of `out_dir` scanned inside `OUT_DIR` files and
+/// symlinks: raw, canonicalized, verbatim-stripped, forward-slash,
+/// double-backslash escaped, and UTF-16LE (`stow#1881`).
+fn out_dir_needles(out_dir: &Path) -> Vec<Vec<u8>> {
+    let raw = out_dir.to_string_lossy().into_owned();
+    let canonical = resolve_lenient(out_dir).to_string_lossy().into_owned();
+    out_dir_needles_for_strings(&[raw, canonical])
+}
+
+fn out_dir_needles_for_strings(candidates: &[String]) -> Vec<Vec<u8>> {
+    let mut variants = Vec::new();
+    for candidate in candidates {
+        push_unique_nonempty(&mut variants, candidate.clone());
+        if let Some(stripped) = candidate.strip_prefix(r"\\?\") {
+            push_unique_nonempty(&mut variants, stripped.to_owned());
+        }
+    }
+    let mut all_strings = Vec::new();
+    for variant in variants {
+        push_unique_nonempty(&mut all_strings, variant.clone());
+        if variant.contains('\\') {
+            push_unique_nonempty(&mut all_strings, variant.replace('\\', "/"));
+            push_unique_nonempty(&mut all_strings, variant.replace('\\', r"\\"));
+        }
+    }
+    let mut needles = Vec::with_capacity(all_strings.len() * 2);
+    for text in all_strings {
+        let utf8 = text.as_bytes().to_vec();
+        if !needles.contains(&utf8) {
+            needles.push(utf8);
+        }
+        let utf16le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        if !utf16le.is_empty() && !needles.contains(&utf16le) {
+            needles.push(utf16le);
+        }
+    }
+    needles
+}
+
+fn rewrite_out_dir_in_stream(bytes: &[u8], spellings: &[String]) -> Vec<u8> {
+    let mut current = bytes.to_vec();
+    for spelling in spellings {
+        current = replace_bytes(&current, spelling.as_bytes(), OUT_DIR_SENTINEL);
+    }
+    current
 }
 
 #[cfg(unix)]
@@ -1112,6 +1667,550 @@ fn collect_rerun_env_vars(
         .collect()
 }
 
+/// Probed native compiler, build-tool, and Apple SDK fingerprints collected
+/// strictly under `invocation_env`.
+#[derive(Debug, Default)]
+struct NativeToolchainProbes {
+    compiler_fingerprints: Vec<(String, Vec<u8>)>,
+    tool_fingerprints: Vec<(String, Vec<u8>)>,
+    apple_sdk: Option<(Vec<u8>, Vec<u8>)>,
+    compiler_grant_paths: Vec<PathBuf>,
+    apple_sdk_path: Option<PathBuf>,
+}
+
+fn rustup_selection_hash(invocation_env: &[(OsString, OsString)]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for name in ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"] {
+        hasher.update(name.as_bytes());
+        hasher.update(&[0]);
+        if let Some(val) = lookup_env(invocation_env, name) {
+            hasher.update(&[1]);
+            hasher.update(val.as_encoded_bytes());
+        } else {
+            hasher.update(&[0]);
+        }
+        hasher.update(&[0]);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Determine `rustc -vV` strictly for `invocation_env`: reuse `toolchain.vv()`
+/// directly when `RUSTC` and rustup selection match `toolchain`, otherwise
+/// probe the resolved `RUSTC` under `.env_clear().envs(invocation_env)`.
+fn probe_rustc_verbose_under_env(
+    bs_cache: &BuildScriptDaemonCache,
+    toolchain: &BuildToolchain,
+    invocation_env: &[(OsString, OsString)],
+    cwd: &Path,
+) -> Option<(Vec<u8>, Option<PathBuf>)> {
+    let rustup_matches = ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"]
+        .into_iter()
+        .all(|key| lookup_env(invocation_env, key) == toolchain.env().var_os(key));
+    let Some(raw_rustc) = lookup_env(invocation_env, "RUSTC").filter(|v| !v.is_empty()) else {
+        if rustup_matches {
+            return Some((toolchain.vv().as_bytes().to_vec(), None));
+        }
+        let path_env = lookup_env(invocation_env, "PATH");
+        let resolved = which::which_in("rustc", path_env, cwd)
+            .ok()
+            .unwrap_or_else(|| toolchain.rustc().to_path_buf());
+        let vv = bs_cache.rustc_verbose_under_env(&resolved, invocation_env, cwd)?;
+        return Some((vv, Some(resolved)));
+    };
+    let path_env = lookup_env(invocation_env, "PATH");
+    let resolved = resolve_program_in_env(raw_rustc, path_env, cwd)?;
+    let canon_resolved = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    let canon_tc_rustc =
+        fs::canonicalize(toolchain.rustc()).unwrap_or_else(|_| toolchain.rustc().to_path_buf());
+    let canon_tc_launcher = fs::canonicalize(toolchain.launcher())
+        .unwrap_or_else(|_| toolchain.launcher().to_path_buf());
+    if rustup_matches && (canon_resolved == canon_tc_rustc || canon_resolved == canon_tc_launcher) {
+        return Some((toolchain.vv().as_bytes().to_vec(), Some(resolved)));
+    }
+    let vv = bs_cache.rustc_verbose_under_env(&resolved, invocation_env, cwd)?;
+    Some((vv, Some(resolved)))
+}
+
+fn resolve_program_in_env(raw: &OsStr, path_env: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
+    let as_path = Path::new(raw);
+    if as_path.components().count() > 1 {
+        let resolved = resolve_against_cwd(as_path, cwd);
+        if resolved.is_file() {
+            return Some(resolved);
+        }
+    }
+    which::which_in(raw, path_env, cwd).ok()
+}
+
+fn extract_executable_token(raw: &OsStr, cwd: &Path) -> Option<OsString> {
+    if raw.is_empty() {
+        return None;
+    }
+    let direct = resolve_against_cwd(Path::new(raw), cwd);
+    if direct.is_file() {
+        return Some(raw.to_os_string());
+    }
+    let Some(text) = raw.to_str() else {
+        return Some(raw.to_os_string());
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = trimmed.split_whitespace().next()?;
+    Some(OsString::from(token))
+}
+
+fn probe_native_toolchains_under_env(
+    bs_cache: &BuildScriptDaemonCache,
+    cc_cache: &CcDaemonCache,
+    invocation_env: &[(OsString, OsString)],
+    cwd: &Path,
+) -> NativeToolchainProbes {
+    let mut probes = NativeToolchainProbes::default();
+    let path_env = lookup_env(invocation_env, "PATH");
+    let target_str = lookup_env(invocation_env, "TARGET").and_then(OsStr::to_str);
+    let host_str = lookup_env(invocation_env, "HOST").and_then(OsStr::to_str);
+
+    probe_c_compilers_under_env(
+        cc_cache,
+        invocation_env,
+        path_env,
+        target_str,
+        host_str,
+        cwd,
+        &mut probes,
+    );
+    probe_build_tools_under_env(bs_cache, invocation_env, path_env, cwd, &mut probes);
+    probe_apple_sdk_under_env(
+        bs_cache,
+        invocation_env,
+        path_env,
+        target_str,
+        cwd,
+        &mut probes,
+    );
+    probes
+}
+
+fn collect_c_compiler_candidates(
+    invocation_env: &[(OsString, OsString)],
+    target_str: Option<&str>,
+    host_str: Option<&str>,
+    cwd: &Path,
+) -> Vec<(String, OsString)> {
+    let mut cc_candidates: Vec<(String, OsString)> = Vec::new();
+    let mut found_c_var = false;
+    let mut found_cxx_var = false;
+
+    let mut push_compiler_var = |var_name: &str, is_cxx: bool| {
+        if let Some(raw) = lookup_env(invocation_env, var_name)
+            && !raw.is_empty()
+            && !is_stow_cc_shim(raw)
+            && let Some(prog) = extract_executable_token(raw, cwd)
+            && !is_stow_cc_shim(&prog)
+        {
+            if is_cxx {
+                found_cxx_var = true;
+            } else {
+                found_c_var = true;
+            }
+            cc_candidates.push((var_name.to_owned(), prog));
+        }
+    };
+
+    push_compiler_var("STOW_REAL_CC", false);
+    push_compiler_var("STOW_REAL_CXX", true);
+    if let Some(target) = target_str {
+        let target_u = target.replace(['-', '.'], "_");
+        push_compiler_var(&format!("CC_{target_u}"), false);
+        push_compiler_var(&format!("CC_{target}"), false);
+        push_compiler_var(&format!("CXX_{target_u}"), true);
+        push_compiler_var(&format!("CXX_{target}"), true);
+    }
+    if let Some(host) = host_str
+        && host_str != target_str
+    {
+        let host_u = host.replace(['-', '.'], "_");
+        push_compiler_var(&format!("CC_{host_u}"), false);
+        push_compiler_var(&format!("CC_{host}"), false);
+        push_compiler_var(&format!("CXX_{host_u}"), true);
+        push_compiler_var(&format!("CXX_{host}"), true);
+    }
+    push_compiler_var("TARGET_CC", false);
+    push_compiler_var("HOST_CC", false);
+    push_compiler_var("TARGET_CXX", true);
+    push_compiler_var("HOST_CXX", true);
+    push_compiler_var("CC", false);
+    push_compiler_var("CXX", true);
+
+    #[cfg(unix)]
+    {
+        if !found_c_var {
+            cc_candidates.push(("default_cc".to_owned(), OsString::from("cc")));
+        }
+        if !found_cxx_var {
+            cc_candidates.push(("default_cxx".to_owned(), OsString::from("c++")));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (found_c_var, found_cxx_var);
+
+    cc_candidates
+}
+
+fn probe_c_compilers_under_env(
+    cc_cache: &CcDaemonCache,
+    invocation_env: &[(OsString, OsString)],
+    path_env: Option<&OsStr>,
+    target_str: Option<&str>,
+    host_str: Option<&str>,
+    cwd: &Path,
+    probes: &mut NativeToolchainProbes,
+) {
+    let cc_candidates = collect_c_compiler_candidates(invocation_env, target_str, host_str, cwd);
+
+    for (label, prog) in cc_candidates {
+        if let Some(key) = crate::cc::resolve_compiler_fingerprint_key_in_cache(
+            Some(cc_cache),
+            &prog,
+            &[],
+            invocation_env,
+            path_env,
+            cwd,
+        ) {
+            let fp = cc_cache.get_fingerprint(&key).or_else(|| {
+                crate::cc::probe_compiler_fingerprint_blocking(
+                    &key,
+                    &prog,
+                    &[],
+                    invocation_env,
+                    cwd,
+                )
+                .ok()
+                .inspect(|fp| cc_cache.insert_fingerprint(key.clone(), fp.clone()))
+            });
+            if let Some(fp) = fp {
+                probes.compiler_fingerprints.push((label, fp));
+                probes
+                    .compiler_grant_paths
+                    .push(key.real_path().to_path_buf());
+                probes
+                    .compiler_grant_paths
+                    .push(key.invoked_path().to_path_buf());
+            }
+        }
+    }
+
+    // Windows MSVC `cl.exe` probe via `find_msvc_tools` when TARGET/HOST is msvc.
+    #[cfg(windows)]
+    if target_str.is_some_and(|t| t.to_ascii_lowercase().contains("msvc"))
+        || host_str.is_some_and(|h| h.to_ascii_lowercase().contains("msvc"))
+    {
+        if let Ok(resolved) = crate::cc::resolve_compiler(crate::cc::CcKind::C, target_str)
+            && let Some(key) = crate::cc::resolve_compiler_fingerprint_key_in_cache(
+                Some(cc_cache),
+                &resolved.program,
+                &resolved.env,
+                invocation_env,
+                path_env,
+                cwd,
+            )
+        {
+            let fp = cc_cache.get_fingerprint(&key).or_else(|| {
+                crate::cc::probe_compiler_fingerprint_blocking(
+                    &key,
+                    &resolved.program,
+                    &resolved.env,
+                    invocation_env,
+                    cwd,
+                )
+                .ok()
+                .inspect(|fp| cc_cache.insert_fingerprint(key.clone(), fp.clone()))
+            });
+            if let Some(fp) = fp {
+                probes
+                    .compiler_fingerprints
+                    .push(("msvc_cl".to_owned(), fp));
+            }
+        }
+    }
+}
+
+fn probe_build_tools_under_env(
+    bs_cache: &BuildScriptDaemonCache,
+    invocation_env: &[(OsString, OsString)],
+    path_env: Option<&OsStr>,
+    cwd: &Path,
+    probes: &mut NativeToolchainProbes,
+) {
+    for tool in ["cmake", "pkg-config", "protoc"] {
+        if let Ok(resolved) = which::which_in(tool, path_env, cwd)
+            && let Some(version) =
+                bs_cache.probe_tool_version_under_env(tool, &resolved, invocation_env, cwd)
+        {
+            probes.tool_fingerprints.push((tool.to_owned(), version));
+        }
+    }
+    if let Some(clang_path) = lookup_env(invocation_env, "CLANG_PATH").filter(|v| !v.is_empty()) {
+        if let Some(resolved) = resolve_program_in_env(clang_path, path_env, cwd)
+            && let Some(version) =
+                bs_cache.probe_tool_version_under_env("CLANG_PATH", &resolved, invocation_env, cwd)
+        {
+            probes
+                .tool_fingerprints
+                .push(("CLANG_PATH".to_owned(), version));
+        }
+    } else if let Ok(resolved) = which::which_in("clang", path_env, cwd)
+        && let Some(version) =
+            bs_cache.probe_tool_version_under_env("clang", &resolved, invocation_env, cwd)
+    {
+        probes.tool_fingerprints.push(("clang".to_owned(), version));
+    }
+    if let Some(libclang_raw) =
+        lookup_env(invocation_env, "LIBCLANG_PATH").filter(|v| !v.is_empty())
+    {
+        let libclang_path = resolve_against_cwd(Path::new(libclang_raw), cwd);
+        if let Some(digest) = hash_libclang_path(bs_cache, &libclang_path) {
+            probes
+                .tool_fingerprints
+                .push(("LIBCLANG_PATH".to_owned(), digest));
+        }
+    }
+}
+
+fn probe_apple_sdk_under_env(
+    bs_cache: &BuildScriptDaemonCache,
+    invocation_env: &[(OsString, OsString)],
+    path_env: Option<&OsStr>,
+    target_str: Option<&str>,
+    cwd: &Path,
+    probes: &mut NativeToolchainProbes,
+) {
+    let apple_applicable = cfg!(target_os = "macos")
+        || lookup_env(invocation_env, "SDKROOT").is_some()
+        || lookup_env(invocation_env, "DEVELOPER_DIR").is_some()
+        || target_str.is_some_and(|t| t.contains("apple"));
+    if !apple_applicable {
+        return;
+    }
+    let xcrun = which::which_in("xcrun", path_env, cwd).ok().or_else(|| {
+        let sys_xcrun = PathBuf::from("/usr/bin/xcrun");
+        sys_xcrun.is_file().then_some(sys_xcrun)
+    });
+    if let Some(xcrun) = xcrun {
+        let sdk_arg = if lookup_env(invocation_env, "SDKROOT").is_some() {
+            None
+        } else {
+            target_str.and_then(apple_sdk_name_for_target)
+        };
+        if let Some((sdk_ver, sdk_path)) =
+            bs_cache.probe_apple_sdk_under_env(&xcrun, sdk_arg, invocation_env, cwd)
+        {
+            if let Ok(path_str) = std::str::from_utf8(&sdk_path) {
+                let candidate = PathBuf::from(path_str);
+                if candidate.exists() {
+                    probes.apple_sdk_path = Some(candidate);
+                }
+            }
+            probes.apple_sdk = Some((sdk_ver, sdk_path));
+        }
+    }
+}
+
+fn apple_sdk_name_for_target(target: &str) -> Option<&'static str> {
+    if target.contains("-apple-ios-sim") || target == "x86_64-apple-ios" {
+        Some("iphonesimulator")
+    } else if target.contains("-apple-ios") {
+        Some("iphoneos")
+    } else if target.contains("-apple-tvos-sim") || target == "x86_64-apple-tvos" {
+        Some("appletvsimulator")
+    } else if target.contains("-apple-tvos") {
+        Some("appletvos")
+    } else if target.contains("-apple-watchos-sim") || target == "x86_64-apple-watchos-sim" {
+        Some("watchsimulator")
+    } else if target.contains("-apple-watchos") {
+        Some("watchos")
+    } else if target.contains("-apple-visionos-sim") {
+        Some("xrsimulator")
+    } else if target.contains("-apple-visionos") {
+        Some("xros")
+    } else {
+        None
+    }
+}
+
+fn hash_libclang_path(bs_cache: &BuildScriptDaemonCache, path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    if meta.is_file() {
+        let digest = bs_cache.sha256_file(path).ok()?;
+        hash_field(&mut hasher, b"file", digest.as_bytes());
+        return Some(hasher.finalize().as_bytes().to_vec());
+    }
+    if meta.is_dir() {
+        let mut entries: Vec<(String, PathBuf)> = fs::read_dir(path)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let lower = name.to_ascii_lowercase();
+                if lower.contains("clang") {
+                    Some((name, entry.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, child) in entries {
+            if let Ok(child_meta) = fs::metadata(&child)
+                && child_meta.is_file()
+                && let Ok(digest) = bs_cache.sha256_file(&child)
+            {
+                hash_field(&mut hasher, b"lib_name", name.as_bytes());
+                hash_field(&mut hasher, b"lib_sha256", digest.as_bytes());
+            }
+        }
+        return Some(hasher.finalize().as_bytes().to_vec());
+    }
+    None
+}
+
+struct HashedDepPaths {
+    hashes: Vec<(String, Vec<u8>)>,
+    granted_paths: Vec<PathBuf>,
+}
+
+/// Deterministically hash the contents of every `DEP_*` environment variable in
+/// `invocation_env` whose value points to an existing file or directory on disk
+/// (`stow#1881`).
+fn collect_and_hash_dep_paths(
+    bs_cache: &BuildScriptDaemonCache,
+    invocation_env: &[(OsString, OsString)],
+    cwd: &Path,
+) -> stow_types::error::Result<HashedDepPaths> {
+    let mut dep_vars: Vec<(String, &OsStr)> = invocation_env
+        .iter()
+        .filter_map(|(k, v)| {
+            let name = k.to_str()?;
+            if env_name::starts_with(name, "DEP_") && !v.is_empty() {
+                Some((env_name::canonical(name), v.as_os_str()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    dep_vars.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hashes = Vec::new();
+    let mut granted_paths = Vec::new();
+    for (name, val) in dep_vars {
+        let raw = Path::new(val);
+        if !raw.is_absolute() && raw.components().count() <= 1 {
+            continue;
+        }
+        let resolved = resolve_against_cwd(raw, cwd);
+        match fs::symlink_metadata(&resolved) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        }
+        let canonical = fs::canonicalize(&resolved)
+            .wrap_err_with(|| format!("canonicalize DEP_* path {}", resolved.display()))?;
+        let digest = hash_dep_path_contents(bs_cache, &canonical)?;
+        hashes.push((name, digest));
+        if !granted_paths.contains(&canonical) {
+            granted_paths.push(canonical);
+        }
+    }
+    Ok(HashedDepPaths {
+        hashes,
+        granted_paths,
+    })
+}
+
+fn hash_dep_path_contents(
+    bs_cache: &BuildScriptDaemonCache,
+    canonical: &Path,
+) -> stow_types::error::Result<Vec<u8>> {
+    let meta = fs::metadata(canonical)
+        .wrap_err_with(|| format!("stat DEP_* path {}", canonical.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    if meta.is_file() {
+        let sha = bs_cache
+            .sha256_file(canonical)
+            .wrap_err_with(|| format!("hash DEP_* file {}", canonical.display()))?;
+        hash_field(&mut hasher, b"dep_file", sha.as_bytes());
+        return Ok(hasher.finalize().as_bytes().to_vec());
+    }
+    if !meta.is_dir() {
+        return Err(stow_types::stow_error!(
+            "DEP_* path {} is neither a regular file nor a directory",
+            canonical.display()
+        ));
+    }
+    let mut entries: Vec<(Vec<u8>, u8, Vec<u8>)> = Vec::new();
+    for entry in walkdir::WalkDir::new(canonical).follow_links(false) {
+        let entry = entry.wrap_err_with(|| format!("walk DEP_* dir {}", canonical.display()))?;
+        let path = entry.path();
+        if path == canonical {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(canonical)
+            .wrap_err("strip DEP_* root prefix")?;
+        let rel_bytes = canonical_relative_path_bytes(rel);
+        let ft = entry.file_type();
+        if ft.is_dir() {
+            entries.push((rel_bytes, 1, Vec::new()));
+        } else if ft.is_file() {
+            let sha = bs_cache
+                .sha256_file(path)
+                .wrap_err_with(|| format!("hash DEP_* file {}", path.display()))?;
+            entries.push((rel_bytes, 2, sha.into_bytes()));
+        } else if ft.is_symlink() {
+            let target = fs::read_link(path)
+                .wrap_err_with(|| format!("read DEP_* symlink {}", path.display()))?;
+            let mut payload = target.as_os_str().as_encoded_bytes().to_vec();
+            if let Ok(resolved_meta) = fs::metadata(path)
+                && resolved_meta.is_file()
+            {
+                let sha = bs_cache
+                    .sha256_file(path)
+                    .wrap_err_with(|| format!("hash DEP_* symlink target {}", path.display()))?;
+                payload.push(0);
+                payload.extend_from_slice(sha.as_bytes());
+            }
+            entries.push((rel_bytes, 3, payload));
+        } else {
+            return Err(stow_types::stow_error!(
+                "DEP_* entry {} is a special filesystem entry",
+                path.display()
+            ));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    hasher.update(b"dep_dir\0");
+    for (rel_bytes, kind, payload) in entries {
+        hash_field(&mut hasher, b"rel", &rel_bytes);
+        hasher.update(&[kind]);
+        hash_field(&mut hasher, b"val", &payload);
+    }
+    Ok(hasher.finalize().as_bytes().to_vec())
+}
+
+fn canonical_relative_path_bytes(rel: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (idx, comp) in rel.components().enumerate() {
+        if idx > 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(comp.as_os_str().as_encoded_bytes());
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_cache_key(
     real_binary_sha256: &str,
@@ -1121,7 +2220,8 @@ fn compute_cache_key(
     slot_version: &str,
     slot_index_dir: &str,
     rustc_verbose: &[u8],
-    cc_fingerprint: Option<&[u8]>,
+    native_probes: &NativeToolchainProbes,
+    dep_hashes: &[(String, Vec<u8>)],
     invocation_env: &[(OsString, OsString)],
     output_roots: &OutputRoots,
 ) -> String {
@@ -1134,8 +2234,21 @@ fn compute_cache_key(
     hash_field(&mut hasher, b"slot_ver", slot_version.as_bytes());
     hash_field(&mut hasher, b"slot_idx", slot_index_dir.as_bytes());
     hash_field(&mut hasher, b"rustc", rustc_verbose);
-    if let Some(fp) = cc_fingerprint {
+    for (label, fp) in &native_probes.compiler_fingerprints {
+        hash_field(&mut hasher, b"cc_label", label.as_bytes());
         hash_field(&mut hasher, b"cc_fp", fp);
+    }
+    for (label, version) in &native_probes.tool_fingerprints {
+        hash_field(&mut hasher, b"tool_label", label.as_bytes());
+        hash_field(&mut hasher, b"tool_ver", version);
+    }
+    if let Some((sdk_ver, sdk_path)) = &native_probes.apple_sdk {
+        hash_field(&mut hasher, b"apple_sdk_ver", sdk_ver);
+        hash_field(&mut hasher, b"apple_sdk_path", sdk_path);
+    }
+    for (name, digest) in dep_hashes {
+        hash_field(&mut hasher, b"dep_name", name.as_bytes());
+        hash_field(&mut hasher, b"dep_digest", digest);
     }
     let heel_sandboxed = lookup_env(invocation_env, "HEEL_IPC_ENDPOINT").is_some();
     let mut sorted_env: Vec<(&[u8], std::borrow::Cow<'_, [u8]>)> = invocation_env
@@ -1211,11 +2324,15 @@ fn normalize_env_value_for_key<'a>(
         return std::borrow::Cow::Borrowed(HEEL_LOOPBACK_PROXY_SENTINEL);
     }
     let is_loader_path = name.to_str().is_some_and(|s| {
-        s.eq_ignore_ascii_case("PATH")
-            || matches!(
-                s,
-                "LD_LIBRARY_PATH" | "DYLD_LIBRARY_PATH" | "DYLD_FALLBACK_LIBRARY_PATH"
-            )
+        env_name::eq_any(
+            s,
+            &[
+                "PATH",
+                "LD_LIBRARY_PATH",
+                "DYLD_LIBRARY_PATH",
+                "DYLD_FALLBACK_LIBRARY_PATH",
+            ],
+        )
     });
     if !is_loader_path {
         return std::borrow::Cow::Borrowed(value.as_encoded_bytes());
@@ -1242,17 +2359,47 @@ fn normalize_env_value_for_key<'a>(
     std::borrow::Cow::Owned(joined)
 }
 
+const EXCLUDED_ENV_VAR_NAMES: &[&str] = &[
+    "OUT_DIR",
+    "NUM_JOBS",
+    "CARGO_MAKEFLAGS",
+    "MAKELEVEL",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+    "TMPDIR",
+    "TEMPDIR",
+    "TEMP",
+    "TMP",
+    "CARGO_TARGET_TMPDIR",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_BUILD_DIR",
+];
+
 /// Environment variables that vary per invocation without changing a crates.io
-/// build script's semantics. Everything else (all `CARGO_FEATURE_*`,
+/// build script's semantics. Everything else — including `MAKEFLAGS` and
+/// `MFLAGS` (which steer child `make` invocations), `CARGO_FEATURE_*`,
 /// `CARGO_CFG_*`, `DEP_*`, `OPT_LEVEL`, `DEBUG`, `PROFILE`, `TARGET`, `HOST`,
 /// `RUSTFLAGS`, `CC*`, `CXX*`, `CFLAGS*`, `PKG_CONFIG*`, `CMAKE*`,
 /// `JEMALLOC_*`, `LIBGIT2_*`, `OPENSSL_*`, `RUSTONIG_*`, `PATH`,
-/// `STOW_REAL_CC`, `STOW_REAL_CXX`, etc.) IS hashed into the key.
+/// `STOW_REAL_CC`, `STOW_REAL_CXX` — IS hashed into the key (`stow#1881`).
 fn is_excluded_env_var(name: &OsStr) -> bool {
     let Some(s) = name.to_str() else {
         return false;
     };
-    if s.eq_ignore_ascii_case("STOW_REAL_CC") || s.eq_ignore_ascii_case("STOW_REAL_CXX") {
+    is_excluded_env_var_name(s, cfg!(windows))
+}
+
+fn is_excluded_env_var_name(s: &str, case_insensitive: bool) -> bool {
+    let eq = |a: &str, b: &str| {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if eq(s, "STOW_REAL_CC") || eq(s, "STOW_REAL_CXX") {
         return false;
     }
     if s.len() >= 5 && s[..5].eq_ignore_ascii_case("STOW_") {
@@ -1261,26 +2408,9 @@ fn is_excluded_env_var(name: &OsStr) -> bool {
     if s.len() >= 5 && s[..5].eq_ignore_ascii_case("HEEL_") {
         return true;
     }
-    matches!(
-        s,
-        "OUT_DIR"
-            | "NUM_JOBS"
-            | "CARGO_MAKEFLAGS"
-            | "MAKEFLAGS"
-            | "MFLAGS"
-            | "MAKELEVEL"
-            | "PWD"
-            | "OLDPWD"
-            | "SHLVL"
-            | "_"
-            | "TMPDIR"
-            | "TEMPDIR"
-            | "TEMP"
-            | "TMP"
-            | "CARGO_TARGET_TMPDIR"
-            | "CARGO_TARGET_DIR"
-            | "CARGO_BUILD_BUILD_DIR"
-    )
+    EXCLUDED_ENV_VAR_NAMES
+        .iter()
+        .any(|&excluded| eq(s, excluded))
 }
 
 fn is_stow_cc_shim(raw: &OsStr) -> bool {
@@ -1294,48 +2424,551 @@ fn is_stow_cc_shim(raw: &OsStr) -> bool {
         })
 }
 
-fn lookup_or_probe_cc_fingerprint(
-    cc_cache: &CcDaemonCache,
-    invocation_env: &[(OsString, OsString)],
-    cwd: &Path,
-) -> Option<Vec<u8>> {
-    let cc_raw = lookup_env(invocation_env, "STOW_REAL_CC")
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            lookup_env(invocation_env, "CC").filter(|v| !v.is_empty() && !is_stow_cc_shim(v))
-        })
-        .or_else(|| {
-            #[cfg(unix)]
-            {
-                Some(OsStr::new("cc"))
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
-        })?;
-    let path_env = lookup_env(invocation_env, "PATH");
-    let key = crate::cc::resolve_compiler_fingerprint_key_in_cache(
-        Some(cc_cache),
-        cc_raw,
-        &[],
-        invocation_env,
-        path_env,
-        cwd,
-    )?;
-    if let Some(cached) = cc_cache.get_fingerprint(&key) {
-        return Some(cached);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_stow_rustc_wrapper(raw: &OsStr) -> bool {
+    Path::new(raw)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("stow-rustc-wrapper"))
+}
+
+enum ConfinedRunResult {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    Executed {
+        status: std::process::ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        truncated: bool,
+        denials: Vec<String>,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_ambient_pkg_bin_dir(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/opt/homebrew/bin" | "/usr/local/bin" | "/opt/homebrew/sbin" | "/usr/local/sbin")
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn push_existing_grant(
+    raw_grants: &mut Vec<(PathBuf, heel::Access)>,
+    path: PathBuf,
+    access: heel::Access,
+) {
+    if path.exists() {
+        raw_grants.push((path, access));
     }
-    let fingerprint =
-        crate::cc::probe_compiler_fingerprint_blocking(&key, cc_raw, &[], invocation_env).ok()?;
-    cc_cache.insert_fingerprint(key, fingerprint.clone());
-    Some(fingerprint)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn push_toolchain_exe_grants(raw_grants: &mut Vec<(PathBuf, heel::Access)>, exe: &Path) {
+    use heel::Access;
+
+    push_existing_grant(raw_grants, exe.to_path_buf(), Access::READ | Access::EXEC);
+    if let Some(parent) = exe.parent()
+        && !is_ambient_pkg_bin_dir(parent)
+    {
+        push_existing_grant(
+            raw_grants,
+            parent.to_path_buf(),
+            Access::READ | Access::EXEC,
+        );
+    }
+    if let Ok(canon) = fs::canonicalize(exe) {
+        push_existing_grant(raw_grants, canon.clone(), Access::READ | Access::EXEC);
+        if let Some(parent) = canon.parent()
+            && !is_ambient_pkg_bin_dir(parent)
+        {
+            push_existing_grant(
+                raw_grants,
+                parent.to_path_buf(),
+                Access::READ | Access::EXEC,
+            );
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn collect_confinement_grants(
+    prepared: &PreparedBuildScript,
+    toolchain: &BuildToolchain,
+) -> Result<Vec<(heel::ResolvedPath, heel::Access)>, String> {
+    use heel::{Access, PathRequest};
+
+    let mut raw_grants: Vec<(PathBuf, Access)> = Vec::new();
+    push_existing_grant(&mut raw_grants, prepared.manifest_dir.clone(), Access::READ);
+    for dep in &prepared.dep_paths {
+        push_existing_grant(&mut raw_grants, dep.clone(), Access::READ);
+    }
+    if let Some(sdk) = &prepared.apple_sdk_path {
+        push_existing_grant(&mut raw_grants, sdk.clone(), Access::READ);
+    }
+    push_existing_grant(
+        &mut raw_grants,
+        prepared.real_exe.clone(),
+        Access::READ | Access::EXEC,
+    );
+    if let Some(exe_parent) = prepared.real_exe.parent() {
+        push_existing_grant(
+            &mut raw_grants,
+            exe_parent.to_path_buf(),
+            Access::READ | Access::EXEC,
+        );
+    }
+    if let Ok(sysroot) = toolchain.sysroot().await {
+        push_existing_grant(
+            &mut raw_grants,
+            sysroot.to_path_buf(),
+            Access::READ | Access::EXEC,
+        );
+    }
+    push_toolchain_exe_grants(&mut raw_grants, toolchain.rustc());
+    push_toolchain_exe_grants(&mut raw_grants, toolchain.launcher());
+    if let Some(rustup_home) = toolchain.rustup_home() {
+        push_existing_grant(&mut raw_grants, rustup_home, Access::READ | Access::EXEC);
+    }
+    if let Some(resolved_rustc) = &prepared.resolved_rustc {
+        push_toolchain_exe_grants(&mut raw_grants, resolved_rustc);
+    }
+    for compiler_path in &prepared.compiler_grant_paths {
+        let canon = fs::canonicalize(compiler_path).unwrap_or_else(|_| compiler_path.clone());
+        if canon.starts_with("/opt/homebrew") || canon.starts_with("/usr/local") {
+            push_existing_grant(&mut raw_grants, canon, Access::READ | Access::EXEC);
+        } else if let Some(parent) = canon.parent() {
+            push_existing_grant(
+                &mut raw_grants,
+                parent.to_path_buf(),
+                Access::READ | Access::EXEC,
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Standard immutable OS runtime data outside `heel`'s `/usr/{bin,lib,libexec}`
+        // rules: Ubuntu 26.04's `uutils` coreutils reads Fluent `.ftl` catalogs under
+        // `/usr/share/coreutils` or `/usr/share/locales`, and POSIX tools consult
+        // locale/timezone/terminfo tables. `/usr/share/pkgconfig` and `/usr/share/cmake`
+        // remain strictly denied.
+        for runtime_dir in [
+            "/usr/share/coreutils",
+            "/usr/share/locales",
+            "/usr/share/locale",
+            "/usr/share/zoneinfo",
+            "/usr/share/terminfo",
+        ] {
+            push_existing_grant(&mut raw_grants, PathBuf::from(runtime_dir), Access::READ);
+        }
+        // When `/usr/bin/ld` symlinks into `/usr/local/bin/mold` (e.g. Linux mold
+        // installations), grant only that canonical linker binary so C link probes
+        // inside confinement succeed while `/usr/local/{include,lib}` stay denied.
+        if let Ok(canon_ld) = fs::canonicalize("/usr/bin/ld")
+            && canon_ld.starts_with("/usr/local")
+        {
+            push_existing_grant(&mut raw_grants, canon_ld, Access::READ | Access::EXEC);
+        }
+    }
+    push_existing_grant(
+        &mut raw_grants,
+        prepared.out_dir.clone(),
+        Access::WRITE | Access::EXEC,
+    );
+
+    smol::unblock(move || {
+        let requests = raw_grants.into_iter().map(|(path, access)| {
+            let req = if access.can_write() {
+                PathRequest::writable(path)
+            } else {
+                PathRequest::readable(path)
+            };
+            (req, access)
+        });
+        heel::resolve_paths(requests)
+    })
+    .await
+    .map_err(|error| format!("resolve confinement grants: {error}"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn build_confinement_denylist(
+    resolved_grants: &[(heel::ResolvedPath, heel::Access)],
+) -> heel::ReadDenylist {
+    let mut denylist = heel::ReadDenylist::credentials();
+    for pkg_prefix in ["/opt/homebrew", "/usr/local"] {
+        let prefix_path = Path::new(pkg_prefix);
+        if !prefix_path.exists() {
+            continue;
+        }
+        let canon_prefix =
+            fs::canonicalize(prefix_path).unwrap_or_else(|_| prefix_path.to_path_buf());
+        let grant_under_prefix = resolved_grants
+            .iter()
+            .any(|(resolved, _)| resolved.as_path().starts_with(&canon_prefix));
+        if grant_under_prefix {
+            for sub in ["include", "lib", "share/pkgconfig", "share/cmake"] {
+                let sub_path = canon_prefix.join(sub);
+                if sub_path.exists()
+                    && !resolved_grants
+                        .iter()
+                        .any(|(resolved, _)| resolved.as_path().starts_with(&sub_path))
+                {
+                    denylist = denylist.deny(sub_path);
+                }
+            }
+        } else {
+            denylist = denylist.deny(&canon_prefix);
+        }
+    }
+    denylist
+}
+
+/// Execute an eligible crates.io build script inside a tightly confined
+/// `heel::Sandbox<heel::DenyAll>` with `DenialRecorder` active (`stow#1881`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn run_confined_build_script(
+    prepared: &PreparedBuildScript,
+    toolchain: &BuildToolchain,
+    output_roots: &OutputRoots,
+) -> ConfinedRunResult {
+    use heel::{
+        DenyAll, ProcessIsolation, Sandbox, SandboxConfigBuilder, SecurityConfig, StdioConfig,
+    };
+
+    let Some(real_exe_str) = prepared.real_exe.to_str().map(str::to_owned) else {
+        return ConfinedRunResult::Unavailable {
+            reason: "build-script path is not valid UTF-8".to_owned(),
+        };
+    };
+
+    let out_dir_for_clean = prepared.out_dir.clone();
+    if let Err(error) = smol::unblock(move || clear_dir_contents(&out_dir_for_clean)).await {
+        return ConfinedRunResult::Unavailable {
+            reason: format!("prepare OUT_DIR: {error}"),
+        };
+    }
+
+    let resolved_grants = match collect_confinement_grants(prepared, toolchain).await {
+        Ok(grants) => grants,
+        Err(reason) => return ConfinedRunResult::Unavailable { reason },
+    };
+    let denylist = build_confinement_denylist(&resolved_grants);
+
+    let mut builder = SandboxConfigBuilder::<DenyAll>::default()
+        .process_isolation(ProcessIsolation::Subreaper)
+        .broker_sync_wake_up(false)
+        .audit_file_read_denials(true)
+        .filesystem_strict(true)
+        .writable_file_system(false)
+        .security(SecurityConfig::strict())
+        .allow_loopback_outbound(false)
+        .read_denylist(denylist);
+    for (path, access) in resolved_grants {
+        builder = builder.grant(path, access);
+    }
+
+    let sandbox = match Sandbox::with_config(builder.build()).await {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
+            return ConfinedRunResult::Unavailable {
+                reason: format!("start confinement sandbox: {error}"),
+            };
+        }
+    };
+    let recorder = match sandbox.record_denials().await {
+        Ok(recorder) => recorder,
+        Err(error) => {
+            return ConfinedRunResult::Unavailable {
+                reason: format!("start sandbox denial recorder: {error}"),
+            };
+        }
+    };
+    let Some(sanitized_env) = sanitize_sandbox_env(
+        &prepared.invocation_env,
+        sandbox.working_dir(),
+        output_roots,
+    ) else {
+        return ConfinedRunResult::Unavailable {
+            reason: "build-script environment contains non-UTF-8 entries".to_owned(),
+        };
+    };
+
+    let mut child = match sandbox
+        .command(real_exe_str)
+        .envs(sanitized_env)
+        .current_dir(&prepared.cwd)
+        .stdin(StdioConfig::Null)
+        .stdout(StdioConfig::Piped)
+        .stderr(StdioConfig::Piped)
+        .spawn()
+        .await
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return ConfinedRunResult::Unavailable {
+                reason: format!("spawn build script in confinement sandbox: {error}"),
+            };
+        }
+    };
+    collect_confined_child_output(&mut child, recorder).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn collect_confined_child_output(
+    child: &mut heel::Child,
+    recorder: heel::DenialRecorder,
+) -> ConfinedRunResult {
+    let child_stdout = child.take_stdout();
+    let child_stderr = child.take_stderr();
+    let (stdout_res, stderr_res, status_res) = futures_util::future::join3(
+        smol::unblock(move || read_bounded_stream(child_stdout, MAX_CAPTURED_STREAM_BYTES)),
+        smol::unblock(move || read_bounded_stream(child_stderr, MAX_CAPTURED_STREAM_BYTES)),
+        child.wait(),
+    )
+    .await;
+
+    let denials = match recorder.finish().await {
+        Ok(denials) => denials,
+        Err(error) => {
+            return ConfinedRunResult::Unavailable {
+                reason: format!("collect sandbox denials: {error}"),
+            };
+        }
+    };
+    let status = match status_res {
+        Ok(status) => status,
+        Err(error) => {
+            return ConfinedRunResult::Unavailable {
+                reason: format!("wait for confined build script: {error}"),
+            };
+        }
+    };
+    let (stdout, stdout_truncated) = match stdout_res {
+        Ok(pair) => pair,
+        Err(error) => {
+            return ConfinedRunResult::Unavailable {
+                reason: format!("read confined build-script stdout: {error}"),
+            };
+        }
+    };
+    let (stderr, stderr_truncated) = match stderr_res {
+        Ok(pair) => pair,
+        Err(error) => {
+            return ConfinedRunResult::Unavailable {
+                reason: format!("read confined build-script stderr: {error}"),
+            };
+        }
+    };
+    let denials: Vec<String> = denials
+        .iter()
+        .filter(|d| !is_benign_os_runtime_denial(d))
+        .map(|d| format!("{} {} ({})", d.operation, d.target, d.process))
+        .collect();
+    ConfinedRunResult::Executed {
+        status,
+        stdout,
+        stderr,
+        truncated: stdout_truncated || stderr_truncated,
+        denials,
+    }
+}
+
+/// macOS Seatbelt `(deny default ...)` logs benign OS runtime telemetry probes
+/// emitted unconditionally by `dyld` / `libSystem` / `CoreFoundation` / `bash`
+/// / `rustc` / `rustup` on process startup or `statfs` (`/dev/dtracehelper`
+/// USDT registration, `com.apple.logd`/`diagnosticd` Mach lookups, `system-info
+/// vfs.disk-space`, and `user-preference-read kCFPreferencesAnyApplication`
+/// global locale initialization) even for completely pure binaries that never
+/// read or write outside their grants. Filter only these exact runtime probes
+/// so every filesystem, exec, network, app-specific preference, and other
+/// denial still disqualifies caching (`stow#1881`).
+#[cfg(target_os = "macos")]
+fn is_benign_os_runtime_denial(denial: &heel::Denial) -> bool {
+    (denial.operation == "file-write-data" && denial.target == "/dev/dtracehelper")
+        || (denial.operation == "system-info" && denial.target == "vfs.disk-space")
+        || (denial.operation == "mach-lookup"
+            && matches!(
+                denial.target.as_str(),
+                "com.apple.logd" | "com.apple.diagnosticd"
+            ))
+        || (denial.operation == "user-preference-read"
+            && denial
+                .target
+                .eq_ignore_ascii_case("kcfpreferencesanyapplication"))
+}
+
+#[cfg(target_os = "linux")]
+const fn is_benign_os_runtime_denial(_denial: &heel::Denial) -> bool {
+    false
+}
+
+/// Platforms without sandbox file-read denial tracking (e.g. Windows) fail
+/// closed cleanly to uncached passthrough (`stow#1881`).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+async fn run_confined_build_script(
+    _prepared: &PreparedBuildScript,
+    _toolchain: &BuildToolchain,
+    _output_roots: &OutputRoots,
+) -> ConfinedRunResult {
+    ConfinedRunResult::Unavailable {
+        reason: "sandbox denial recording is unsupported on this platform".to_owned(),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sanitize_sandbox_env(
+    invocation_env: &[(OsString, OsString)],
+    sandbox_tmp_dir: &Path,
+    output_roots: &OutputRoots,
+) -> Option<Vec<(String, String)>> {
+    let tmp_str = sandbox_tmp_dir.to_str()?.to_owned();
+    let heel_sandboxed = lookup_env(invocation_env, "HEEL_IPC_ENDPOINT").is_some();
+    let real_cc = lookup_env(invocation_env, "STOW_REAL_CC")
+        .and_then(OsStr::to_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let real_cxx = lookup_env(invocation_env, "STOW_REAL_CXX")
+        .and_then(OsStr::to_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut out = Vec::with_capacity(invocation_env.len() + 4);
+    for (k, v) in invocation_env {
+        let key = k.to_str()?;
+        let val = v.to_str()?;
+
+        if env_name::eq_any(
+            key,
+            &["TMPDIR", "TEMP", "TMP", "TEMPDIR", "CARGO_TARGET_TMPDIR"],
+        ) {
+            continue;
+        }
+        if key.len() >= 5 && key[..5].eq_ignore_ascii_case("HEEL_") {
+            continue;
+        }
+        if key.len() >= 5
+            && key[..5].eq_ignore_ascii_case("STOW_")
+            && !env_name::eq(key, "STOW_REAL_CC")
+            && !env_name::eq(key, "STOW_REAL_CXX")
+        {
+            continue;
+        }
+        if heel_sandboxed && is_proxy_env_var(key) && is_loopback_http_proxy(v) {
+            continue;
+        }
+        if env_name::eq(key, "RUSTC_WRAPPER") && is_stow_rustc_wrapper(v) {
+            continue;
+        }
+        if env_name::eq_any(
+            key,
+            &["CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"],
+        ) && is_stow_cc_shim(v)
+        {
+            continue;
+        }
+        if is_stow_cc_shim(v) {
+            let is_cxx_key = key.to_ascii_uppercase().contains("CXX");
+            if is_cxx_key {
+                if let Some(real) = &real_cxx {
+                    out.push((key.to_owned(), real.clone()));
+                }
+            } else if let Some(real) = &real_cc {
+                out.push((key.to_owned(), real.clone()));
+            }
+            continue;
+        }
+        if env_name::eq_any(
+            key,
+            &[
+                "LD_LIBRARY_PATH",
+                "DYLD_LIBRARY_PATH",
+                "DYLD_FALLBACK_LIBRARY_PATH",
+            ],
+        ) {
+            let kept: Vec<PathBuf> = std::env::split_paths(v)
+                .filter(|entry| {
+                    !entry.as_os_str().is_empty() && !path_within_output_roots(entry, output_roots)
+                })
+                .collect();
+            if !kept.is_empty()
+                && let Ok(joined) = std::env::join_paths(kept)
+                && let Some(joined_str) = joined.to_str()
+            {
+                out.push((key.to_owned(), joined_str.to_owned()));
+            }
+            continue;
+        }
+        if env_name::eq(key, "PATH") {
+            let kept: Vec<PathBuf> = std::env::split_paths(v)
+                .filter(|entry| {
+                    !entry.as_os_str().is_empty()
+                        && !path_within_output_roots(entry, output_roots)
+                        && (!heel_sandboxed || !is_heel_shim_path_entry(entry))
+                })
+                .collect();
+            if let Ok(joined) = std::env::join_paths(kept)
+                && let Some(joined_str) = joined.to_str()
+            {
+                out.push((key.to_owned(), joined_str.to_owned()));
+                continue;
+            }
+        }
+        out.push((key.to_owned(), val.to_owned()));
+    }
+    for tmp_key in ["TMPDIR", "TEMP", "TMP", "TEMPDIR"] {
+        out.push((tmp_key.to_owned(), tmp_str.clone()));
+    }
+    Some(out)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_bounded_stream(stream: Option<fs::File>, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let Some(mut reader) = stream else {
+        return Ok((Vec::new(), false));
+    };
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        if !truncated {
+            if captured.len().saturating_add(read) <= limit {
+                captured.extend_from_slice(&buf[..read]);
+            } else {
+                captured.clear();
+                truncated = true;
+            }
+        }
+    }
+    Ok((captured, truncated))
 }
 
 fn lookup_env<'a>(env: &'a [(OsString, OsString)], key: &str) -> Option<&'a OsStr> {
     env.iter()
-        .find(|(name, _)| stow_types::env_name::eq(name, key))
+        .find(|(name, _)| env_name::eq(name, key))
         .map(|(_, value)| value.as_os_str())
+}
+
+fn os_to_bytes(os: &OsStr) -> Vec<u8> {
+    os.as_encoded_bytes().to_vec()
+}
+
+fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
 }
 
 fn resolve_against_cwd(path: &Path, cwd: &Path) -> PathBuf {
@@ -1427,14 +3060,20 @@ fn sha256_file_uncached(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn file_contains_bytes(path: &Path, needle: &[u8]) -> stow_types::error::Result<bool> {
-    if needle.is_empty() {
+fn file_contains_any_bytes(path: &Path, needles: &[Vec<u8>]) -> stow_types::error::Result<bool> {
+    let max_len = needles
+        .iter()
+        .map(Vec::len)
+        .filter(|&len| len > 0)
+        .max()
+        .unwrap_or(0);
+    if max_len == 0 {
         return Ok(false);
     }
     let mut file = fs::File::open(path)
         .wrap_err_with(|| format!("open {} to scan for OUT_DIR", path.display()))?;
-    let overlap = needle.len().saturating_sub(1);
-    let chunk_size = (64 * 1024).max(needle.len() * 2);
+    let overlap = max_len.saturating_sub(1);
+    let chunk_size = (64 * 1024).max(max_len * 2);
     let mut buf = vec![0u8; chunk_size + overlap];
     let mut valid = 0usize;
     loop {
@@ -1445,7 +3084,7 @@ fn file_contains_bytes(path: &Path, needle: &[u8]) -> stow_types::error::Result<
             return Ok(false);
         }
         let total = valid + read;
-        if contains_bytes(&buf[..total], needle) {
+        if contains_any_bytes(&buf[..total], needles) {
             return Ok(true);
         }
         if total > overlap {
@@ -1455,6 +3094,12 @@ fn file_contains_bytes(path: &Path, needle: &[u8]) -> stow_types::error::Result<
             valid = total;
         }
     }
+}
+
+fn contains_any_bytes(haystack: &[u8], needles: &[Vec<u8>]) -> bool {
+    needles
+        .iter()
+        .any(|needle| !needle.is_empty() && contains_bytes(haystack, needle))
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1500,12 +3145,13 @@ fn replace_bytes(input: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 mod tests {
     use std::collections::BTreeSet;
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::{
-        BuildScriptDaemonCache, BuildScriptPlanDecision, OUT_DIR_SENTINEL, contains_bytes,
-        is_excluded_env_var, parse_rerun_directives, plan_build_script_blocking,
-        record_build_script_blocking, replace_bytes,
+        BuildScriptDaemonCache, BuildScriptPlanDecision, LookupOutcome, NativeToolchainProbes,
+        OUT_DIR_SENTINEL, contains_bytes, is_excluded_env_var, is_excluded_env_var_name,
+        lookup_build_script_blocking, out_dir_needles_for_strings, parse_rerun_directives,
+        record_build_script_blocking, relative_symlink_escapes_out_dir, replace_bytes,
     };
     use crate::RegistrySources;
     use crate::cc::CcDaemonCache;
@@ -1513,8 +3159,18 @@ mod tests {
     use crate::daemon::session::invocation::OutputRoots;
     use crate::toolchain::{BuildToolchain, ToolchainFacts};
 
-    fn test_toolchain(dir: &std::path::Path) -> BuildToolchain {
-        let fake_rustc = dir.join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    fn test_toolchain(dir: &Path) -> BuildToolchain {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(test_toolchain_async(dir))
+    }
+
+    async fn test_toolchain_async(dir: &Path) -> BuildToolchain {
+        let bin_dir = dir.join("fake-toolchain-bin");
+        std::fs::create_dir_all(&bin_dir).expect("create fake toolchain dir");
+        let fake_rustc = bin_dir.join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&fake_rustc, b"fake").expect("write fake rustc");
         let facts = ToolchainFacts {
             rustc: fake_rustc.clone(),
@@ -1525,18 +3181,12 @@ mod tests {
             full_version: "rustc 1.91.1 (000000000 2026-01-01)".to_owned(),
             vv: "rustc 1.91.1 (000000000 2026-01-01)\nbinary: rustc\ncommit-hash: 000000000\ncommit-date: 2026-01-01\nhost: x86_64-unknown-linux-gnu\nrelease: 1.91.1\n".to_owned(),
         };
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        rt.block_on(BuildToolchain::from_facts(
-            facts,
-            &crate::session_env::SessionEnv::for_tests([]),
-        ))
-        .expect("toolchain")
+        BuildToolchain::from_facts(facts, &crate::session_env::SessionEnv::for_tests([]))
+            .await
+            .expect("toolchain")
     }
 
-    fn test_config(cache_dir: &std::path::Path, local_crates_io: bool) -> StowConfig {
+    fn test_config(cache_dir: &Path, local_crates_io: bool) -> StowConfig {
         StowConfig {
             cache: crate::config::CacheLayers {
                 local_crates_io,
@@ -1576,10 +3226,7 @@ mod tests {
         RegistrySources::CargoConfig(hosts)
     }
 
-    fn base_env(
-        manifest_dir: &std::path::Path,
-        out_dir: &std::path::Path,
-    ) -> Vec<(OsString, OsString)> {
+    fn base_env(manifest_dir: &Path, out_dir: &Path) -> Vec<(OsString, OsString)> {
         vec![
             (
                 OsString::from("CARGO_MANIFEST_DIR"),
@@ -1604,7 +3251,7 @@ mod tests {
     }
 
     #[test]
-    fn bytes_helpers_and_directive_parser_handle_both_syntaxes() {
+    fn bytes_helpers_env_exclusion_and_symlink_escape_checks() {
         assert!(contains_bytes(b"hello /tmp/out/lib.a world", b"/tmp/out"));
         assert!(!contains_bytes(b"hello world", b"/tmp/out"));
         let replaced = replace_bytes(b"a=/tmp/out/x b=/tmp/out/y", b"/tmp/out", OUT_DIR_SENTINEL);
@@ -1625,10 +3272,46 @@ mod tests {
         assert!(!is_excluded_env_var(std::ffi::OsStr::new(
             "CARGO_FEATURE_STD"
         )));
+        // MAKEFLAGS and MFLAGS steer child make invocations and MUST NOT be excluded.
+        assert!(!is_excluded_env_var(std::ffi::OsStr::new("MAKEFLAGS")));
+        assert!(!is_excluded_env_var(std::ffi::OsStr::new("MFLAGS")));
+
+        // Windows case-insensitive env exclusion matching.
+        assert!(is_excluded_env_var_name("Out_Dir", true));
+        assert!(is_excluded_env_var_name("Temp", true));
+        assert!(is_excluded_env_var_name("Tmp", true));
+        assert!(!is_excluded_env_var_name("Stow_Real_Cc", true));
+        assert!(is_excluded_env_var_name("Stow_Session", true));
+        assert!(!is_excluded_env_var_name("MakeFlags", true));
+
+        // Relative symlink containment.
+        assert!(!relative_symlink_escapes_out_dir(
+            Path::new("sub/link.a"),
+            Path::new("../lib.a")
+        ));
+        assert!(relative_symlink_escapes_out_dir(
+            Path::new("sub/link.a"),
+            Path::new("../../outside.a")
+        ));
+        assert!(relative_symlink_escapes_out_dir(
+            Path::new("link.a"),
+            Path::new("../sub/back_in.a")
+        ));
+
+        // Windows forward-slash, double-backslash, and UTF-16LE OUT_DIR needles.
+        let needles = out_dir_needles_for_strings(&[r"C:\work\target\out".to_owned()]);
+        assert!(needles.iter().any(|n| n == b"C:\\work\\target\\out"));
+        assert!(needles.iter().any(|n| n == b"C:/work/target/out"));
+        assert!(needles.iter().any(|n| n == b"C:\\\\work\\\\target\\\\out"));
+        let utf16: Vec<u8> = r"C:\work\target\out"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(needles.iter().any(|n| n == &utf16));
     }
 
     #[test]
-    fn portable_entry_hits_across_different_out_dirs_and_expands_stdout() {
+    fn portable_entry_hits_cleans_stale_out_dir_stamps_mtime_and_replays_stderr() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cache_dir = tmp.path().join("cache");
         let target_dir = tmp.path().join("target");
@@ -1650,7 +3333,7 @@ mod tests {
         let sources = registry_sources();
         let roots = OutputRoots::new(target_dir, None);
 
-        let plan1 = plan_build_script_blocking(
+        let LookupOutcome::Miss(prepared) = lookup_build_script_blocking(
             &config,
             &bs_cache,
             &cc_cache,
@@ -1661,19 +3344,37 @@ mod tests {
             &[],
             base_env(&manifest_dir, &out1),
             tmp.path(),
-        );
-        let BuildScriptPlanDecision::Run(pending) = plan1 else {
+        ) else {
             panic!("first run must miss");
         };
-        std::fs::write(out1.join("generated.rs"), b"pub const X: u32 = 42;").expect("write out");
+        let gen_file = out1.join("generated.rs");
+        std::fs::write(&gen_file, b"pub const X: u32 = 42;").expect("write out");
+        // Set an old mtime on the recorded file so we can verify mtime stamping on restore.
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&gen_file)
+            .expect("open gen_file");
+        file.set_modified(old_time).expect("set old mtime");
+        drop(file);
+
         let stdout1 = format!(
             "cargo:rustc-link-search=native={}\ncargo:rerun-if-changed=build.rs\n",
             out1.display()
         );
-        record_build_script_blocking(&config, &bs_cache, &pending, true, stdout1.as_bytes());
+        let stderr1 = format!("warning: built in {}\n", out1.display());
+        record_build_script_blocking(
+            &config,
+            &bs_cache,
+            &prepared,
+            stdout1.as_bytes(),
+            stderr1.as_bytes(),
+        );
 
-        // Second run with a DIFFERENT OUT_DIR must hit because output is portable.
-        let plan2 = plan_build_script_blocking(
+        // Plant a stale file in out2 BEFORE hit to verify OUT_DIR cleanup.
+        std::fs::write(out2.join("stale.txt"), b"must-be-removed").expect("write stale");
+
+        let LookupOutcome::Hit { stdout, stderr } = lookup_build_script_blocking(
             &config,
             &bs_cache,
             &cc_cache,
@@ -1684,8 +3385,7 @@ mod tests {
             &[],
             base_env(&manifest_dir, &out2),
             tmp.path(),
-        );
-        let BuildScriptPlanDecision::Hit { stdout } = plan2 else {
+        ) else {
             panic!("second run with portable output must hit across OUT_DIR");
         };
         assert_eq!(
@@ -1696,13 +3396,30 @@ mod tests {
             )
         );
         assert_eq!(
-            std::fs::read(out2.join("generated.rs")).expect("materialized file"),
+            String::from_utf8_lossy(&stderr),
+            format!("warning: built in {}\n", out2.display())
+        );
+        assert!(
+            !out2.join("stale.txt").exists(),
+            "stale files in OUT_DIR must be cleaned before materializing a hit"
+        );
+        let restored = out2.join("generated.rs");
+        assert_eq!(
+            std::fs::read(&restored).expect("materialized file"),
             b"pub const X: u32 = 42;"
+        );
+        let restored_mtime = std::fs::metadata(&restored)
+            .expect("stat restored")
+            .modified()
+            .expect("mtime");
+        assert!(
+            restored_mtime > old_time + std::time::Duration::from_secs(60),
+            "materialized output must carry a freshly stamped mtime"
         );
     }
 
     #[test]
-    fn out_dir_pinned_entry_hits_same_out_dir_and_misses_different_out_dir() {
+    fn out_dir_pinned_entry_detects_utf16_and_escaping_symlinks() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cache_dir = tmp.path().join("cache");
         let target_dir = tmp.path().join("target");
@@ -1724,7 +3441,7 @@ mod tests {
         let sources = registry_sources();
         let roots = OutputRoots::new(target_dir, None);
 
-        let BuildScriptPlanDecision::Run(pending) = plan_build_script_blocking(
+        let LookupOutcome::Miss(prepared) = lookup_build_script_blocking(
             &config,
             &bs_cache,
             &cc_cache,
@@ -1738,33 +3455,75 @@ mod tests {
         ) else {
             panic!("first run must miss");
         };
-        // Output embeds literal OUT_DIR path bytes.
-        let embedded = format!("prefix={}\n", out1.display());
-        std::fs::write(out1.join("libdemo.pc"), embedded.as_bytes()).expect("write pc");
-        record_build_script_blocking(&config, &bs_cache, &pending, true, b"cargo:rustc-cfg=ok\n");
+        // Output embeds OUT_DIR as UTF-16LE bytes only (no UTF-8 match).
+        let utf16_embedded: Vec<u8> = out1
+            .to_string_lossy()
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(out1.join("wide.bin"), &utf16_embedded).expect("write utf16");
+        record_build_script_blocking(&config, &bs_cache, &prepared, b"cargo:rustc-cfg=ok\n", b"");
 
-        // Different OUT_DIR must MISS safely!
-        let plan_other = plan_build_script_blocking(
-            &config,
-            &bs_cache,
-            &cc_cache,
-            &toolchain,
-            &sources,
-            &roots,
-            &real_exe,
-            &[],
-            base_env(&manifest_dir, &out2),
-            tmp.path(),
-        );
-        assert!(
-            matches!(plan_other, BuildScriptPlanDecision::Run(_)),
-            "pinned OUT_DIR entry must miss on a different OUT_DIR"
-        );
+        // Different OUT_DIR must MISS safely because UTF-16LE OUT_DIR pinned the entry.
+        assert!(matches!(
+            lookup_build_script_blocking(
+                &config,
+                &bs_cache,
+                &cc_cache,
+                &toolchain,
+                &sources,
+                &roots,
+                &real_exe,
+                &[],
+                base_env(&manifest_dir, &out2),
+                tmp.path(),
+            ),
+            LookupOutcome::Miss(_)
+        ));
 
-        // Clean out1 and re-run with the SAME OUT_DIR -> MUST HIT!
-        std::fs::remove_dir_all(&out1).expect("clean out1");
-        std::fs::create_dir_all(&out1).expect("recreate out1");
-        let plan_same = plan_build_script_blocking(
+        // Same OUT_DIR MUST HIT.
+        assert!(matches!(
+            lookup_build_script_blocking(
+                &config,
+                &bs_cache,
+                &cc_cache,
+                &toolchain,
+                &sources,
+                &roots,
+                &real_exe,
+                &[],
+                base_env(&manifest_dir, &out1),
+                tmp.path(),
+            ),
+            LookupOutcome::Hit { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaping_relative_symlink_pins_out_dir_slot() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let manifest_dir = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let out1 = target_dir.join("build/ws1/out");
+        let out2 = target_dir.join("build/ws2/out");
+        let real_exe = target_dir.join("build/ws1/build_script_build.stow-real");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        std::fs::create_dir_all(&out1).expect("out1");
+        std::fs::create_dir_all(&out2).expect("out2");
+        std::fs::write(&real_exe, b"binary-v1").expect("real exe");
+
+        let config = test_config(&cache_dir, true);
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = test_toolchain(tmp.path());
+        let sources = registry_sources();
+        let roots = OutputRoots::new(target_dir, None);
+
+        let LookupOutcome::Miss(prepared) = lookup_build_script_blocking(
             &config,
             &bs_cache,
             &cc_cache,
@@ -1775,19 +3534,208 @@ mod tests {
             &[],
             base_env(&manifest_dir, &out1),
             tmp.path(),
-        );
+        ) else {
+            panic!("first run must miss");
+        };
+        std::os::unix::fs::symlink(Path::new("../../outside.txt"), out1.join("escape.link"))
+            .expect("create escaping symlink");
+        record_build_script_blocking(&config, &bs_cache, &prepared, b"cargo:rustc-cfg=ok\n", b"");
+
         assert!(
-            matches!(plan_same, BuildScriptPlanDecision::Hit { .. }),
-            "pinned OUT_DIR entry must hit on identical OUT_DIR"
-        );
-        assert_eq!(
-            std::fs::read_to_string(out1.join("libdemo.pc")).expect("restored pc"),
-            embedded
+            matches!(
+                lookup_build_script_blocking(
+                    &config,
+                    &bs_cache,
+                    &cc_cache,
+                    &toolchain,
+                    &sources,
+                    &roots,
+                    &real_exe,
+                    &[],
+                    base_env(&manifest_dir, &out2),
+                    tmp.path(),
+                ),
+                LookupOutcome::Miss(_)
+            ),
+            "escaping relative symlink must pin entry and miss a different OUT_DIR"
         );
     }
 
     #[test]
-    fn rerun_if_changed_and_rerun_if_env_changed_invalidate_cache_and_nonzero_never_caches() {
+    fn dep_dir_content_and_makeflags_changes_invalidate_cache_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let manifest_dir = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let dep_inc = tmp.path().join("dep-openssl/include");
+        let out_dir = target_dir.join("build/demo/out");
+        let real_exe = target_dir.join("build/demo/build_script_build.stow-real");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        std::fs::create_dir_all(&dep_inc).expect("dep_inc");
+        std::fs::create_dir_all(&out_dir).expect("out dir");
+        std::fs::write(&real_exe, b"binary-v1").expect("real exe");
+        std::fs::write(dep_inc.join("ssl.h"), b"#define SSL_V 1\n").expect("write ssl.h v1");
+
+        let config = test_config(&cache_dir, true);
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = test_toolchain(tmp.path());
+        let sources = registry_sources();
+        let roots = OutputRoots::new(target_dir, None);
+
+        let mut env1 = base_env(&manifest_dir, &out_dir);
+        env1.push((
+            OsString::from("DEP_OPENSSL_INCLUDE"),
+            dep_inc.as_os_str().to_os_string(),
+        ));
+        env1.push((OsString::from("MAKEFLAGS"), OsString::from("-rR")));
+
+        let LookupOutcome::Miss(prepared1) = lookup_build_script_blocking(
+            &config,
+            &bs_cache,
+            &cc_cache,
+            &toolchain,
+            &sources,
+            &roots,
+            &real_exe,
+            &[],
+            env1.clone(),
+            tmp.path(),
+        ) else {
+            panic!("first run must miss");
+        };
+        record_build_script_blocking(&config, &bs_cache, &prepared1, b"cargo:rustc-cfg=v1\n", b"");
+
+        assert!(matches!(
+            lookup_build_script_blocking(
+                &config,
+                &bs_cache,
+                &cc_cache,
+                &toolchain,
+                &sources,
+                &roots,
+                &real_exe,
+                &[],
+                env1.clone(),
+                tmp.path(),
+            ),
+            LookupOutcome::Hit { .. }
+        ));
+
+        // Changing MAKEFLAGS changes the cache key.
+        let mut env_make = env1.clone();
+        env_make.retain(|(k, _)| k != "MAKEFLAGS");
+        env_make.push((OsString::from("MAKEFLAGS"), OsString::from("-s")));
+        assert!(matches!(
+            lookup_build_script_blocking(
+                &config,
+                &bs_cache,
+                &cc_cache,
+                &toolchain,
+                &sources,
+                &roots,
+                &real_exe,
+                &[],
+                env_make,
+                tmp.path(),
+            ),
+            LookupOutcome::Miss(_)
+        ));
+
+        // Editing a file inside DEP_OPENSSL_INCLUDE invalidates the cache key!
+        std::fs::write(dep_inc.join("ssl.h"), b"#define SSL_V 2\n").expect("write ssl.h v2");
+        assert!(matches!(
+            lookup_build_script_blocking(
+                &config,
+                &bs_cache,
+                &cc_cache,
+                &toolchain,
+                &sources,
+                &roots,
+                &real_exe,
+                &[],
+                env1,
+                tmp.path(),
+            ),
+            LookupOutcome::Miss(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_run_strictly_under_invocation_env_not_daemon_env() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let fake_rustc = bin_dir.join("custom-rustc");
+        std::fs::write(
+            &fake_rustc,
+            "#!/bin/sh\necho \"rustc 1.91.1 ($PROBE_TAG)\"\n",
+        )
+        .expect("write fake rustc");
+        let mut perms = std::fs::metadata(&fake_rustc).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_rustc, perms).expect("chmod");
+
+        let fake_cc = bin_dir.join("custom-cc");
+        std::fs::write(
+            &fake_cc,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"custom-cc $SDKROOT\"; else echo \"x86_64-test\"; fi\n",
+        )
+        .expect("write fake cc");
+        let mut perms = std::fs::metadata(&fake_cc).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_cc, perms).expect("chmod");
+
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = test_toolchain(tmp.path());
+
+        let env_a = vec![
+            (
+                OsString::from("RUSTC"),
+                fake_rustc.as_os_str().to_os_string(),
+            ),
+            (OsString::from("CC"), fake_cc.as_os_str().to_os_string()),
+            (OsString::from("PROBE_TAG"), OsString::from("alpha")),
+            (OsString::from("SDKROOT"), OsString::from("/sdk/v1")),
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        ];
+        let env_b = vec![
+            (
+                OsString::from("RUSTC"),
+                fake_rustc.as_os_str().to_os_string(),
+            ),
+            (OsString::from("CC"), fake_cc.as_os_str().to_os_string()),
+            (OsString::from("PROBE_TAG"), OsString::from("alpha")),
+            (OsString::from("SDKROOT"), OsString::from("/sdk/v2")),
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        ];
+
+        let (vv_a, _) =
+            super::probe_rustc_verbose_under_env(&bs_cache, &toolchain, &env_a, tmp.path())
+                .expect("probe rustc");
+        assert!(
+            String::from_utf8_lossy(&vv_a).contains("alpha"),
+            "rustc probe must observe invocation_env variables"
+        );
+
+        let probes_a =
+            super::probe_native_toolchains_under_env(&bs_cache, &cc_cache, &env_a, tmp.path());
+        let probes_b =
+            super::probe_native_toolchains_under_env(&bs_cache, &cc_cache, &env_b, tmp.path());
+        assert_ne!(
+            probes_a.compiler_fingerprints, probes_b.compiler_fingerprints,
+            "CC probe must run under invocation_env and reflect its SDKROOT differences"
+        );
+    }
+
+    #[test]
+    fn rerun_if_changed_and_rerun_if_env_changed_invalidate_cache() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cache_dir = tmp.path().join("cache");
         let target_dir = tmp.path().join("target");
@@ -1810,8 +3758,8 @@ mod tests {
         let sources = registry_sources();
         let roots = OutputRoots::new(target_dir, None);
 
-        let plan_with = |env: Vec<(OsString, OsString)>| {
-            plan_build_script_blocking(
+        let lookup_with = |env: Vec<(OsString, OsString)>| {
+            lookup_build_script_blocking(
                 &config,
                 &bs_cache,
                 &cc_cache,
@@ -1826,42 +3774,28 @@ mod tests {
         };
 
         let mut env1 = base_env(&manifest_dir, &out_dir);
-        // Excluded from primary key (`TMPDIR`), but explicitly tracked by rerun-if-env-changed!
         env1.push((OsString::from("TMPDIR"), OsString::from("/tmp/a")));
 
-        let BuildScriptPlanDecision::Run(pending) = plan_with(env1.clone()) else {
+        let LookupOutcome::Miss(prepared) = lookup_with(env1.clone()) else {
             panic!("first run must miss");
         };
 
-        // Non-zero exit must NOT cache.
         let stdout = format!(
             "cargo:rerun-if-changed={}\ncargo:rerun-if-env-changed=TMPDIR\n",
             external_hdr.display()
         );
-        record_build_script_blocking(&config, &bs_cache, &pending, false, stdout.as_bytes());
+        record_build_script_blocking(&config, &bs_cache, &prepared, stdout.as_bytes(), b"");
         assert!(matches!(
-            plan_with(env1.clone()),
-            BuildScriptPlanDecision::Run(_)
+            lookup_with(env1.clone()),
+            LookupOutcome::Hit { .. }
         ));
 
-        // Now record success=true -> hits with identical env + external header.
-        record_build_script_blocking(&config, &bs_cache, &pending, true, stdout.as_bytes());
-        assert!(matches!(
-            plan_with(env1.clone()),
-            BuildScriptPlanDecision::Hit { .. }
-        ));
-
-        // Changing rerun-if-env-changed var invalidates hit.
         let mut env_changed = base_env(&manifest_dir, &out_dir);
         env_changed.push((OsString::from("TMPDIR"), OsString::from("/tmp/b")));
-        assert!(matches!(
-            plan_with(env_changed),
-            BuildScriptPlanDecision::Run(_)
-        ));
+        assert!(matches!(lookup_with(env_changed), LookupOutcome::Miss(_)));
 
-        // Changing external rerun-if-changed file invalidates hit.
         std::fs::write(&external_hdr, b"#define V 2\n").expect("hdr v2");
-        assert!(matches!(plan_with(env1), BuildScriptPlanDecision::Run(_)));
+        assert!(matches!(lookup_with(env1), LookupOutcome::Miss(_)));
     }
 
     #[test]
@@ -1887,7 +3821,7 @@ mod tests {
         let roots = OutputRoots::new(target_dir, None);
 
         assert!(matches!(
-            plan_build_script_blocking(
+            lookup_build_script_blocking(
                 &disabled,
                 &bs_cache,
                 &cc_cache,
@@ -1899,13 +3833,13 @@ mod tests {
                 base_env(&manifest_dir, &out_dir),
                 tmp.path(),
             ),
-            BuildScriptPlanDecision::Passthrough
+            LookupOutcome::Passthrough
         ));
 
         let ws_manifest = PathBuf::from(tmp.path()).join("workspace/my-crate");
         std::fs::create_dir_all(&ws_manifest).expect("ws dir");
         assert!(matches!(
-            plan_build_script_blocking(
+            lookup_build_script_blocking(
                 &config,
                 &bs_cache,
                 &cc_cache,
@@ -1917,7 +3851,7 @@ mod tests {
                 base_env(&ws_manifest, &out_dir),
                 tmp.path(),
             ),
-            BuildScriptPlanDecision::Passthrough
+            LookupOutcome::Passthrough
         ));
     }
 
@@ -1961,6 +3895,7 @@ mod tests {
                 target_b.into_os_string(),
             ),
         ];
+        let probes = NativeToolchainProbes::default();
 
         let key_a = super::compute_cache_key(
             "binsha",
@@ -1970,7 +3905,8 @@ mod tests {
             "1.0.0",
             "index.crates.io-0123abcd",
             b"rustc 1.91.1",
-            None,
+            &probes,
+            &[],
             &env_a,
             &roots_a,
         );
@@ -1982,7 +3918,8 @@ mod tests {
             "1.0.0",
             "index.crates.io-0123abcd",
             b"rustc 1.91.1",
-            None,
+            &probes,
+            &[],
             &env_b,
             &roots_b,
         );
@@ -1994,7 +3931,8 @@ mod tests {
             "1.0.0",
             "index.crates.io-0123abcd",
             b"rustc 1.91.1",
-            None,
+            &probes,
+            &[],
             &env_custom,
             &roots_b,
         );
@@ -2013,6 +3951,10 @@ mod tests {
     fn cache_key_normalizes_heel_ephemeral_endpoint_proxy_and_path() {
         let dir = tempfile::tempdir().expect("tempdir");
         let roots = OutputRoots::new(dir.path().to_path_buf(), None);
+        let probes = NativeToolchainProbes {
+            compiler_fingerprints: vec![("CC".to_owned(), b"gcc 13".to_vec())],
+            ..Default::default()
+        };
         let key_for = |sandbox: &str, http_proxy: &str, https_proxy: &str| {
             let path = std::env::join_paths([
                 dir.path().join(format!("{sandbox}/.heel/wrappers")),
@@ -2036,7 +3978,8 @@ mod tests {
                 "0.5.4",
                 "index.crates.io-0123abcd",
                 b"rustc 1.100.0",
-                Some(b"gcc 13"),
+                &probes,
+                &[],
                 &env,
                 &roots,
             )
@@ -2067,7 +4010,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn set_file_mtime(path: &std::path::Path, mtime: std::time::SystemTime) {
+    fn set_file_mtime(path: &Path, mtime: std::time::SystemTime) {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(path)
@@ -2076,7 +4019,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn retarget_symlink(target: &std::path::Path, link: &std::path::Path) {
+    fn retarget_symlink(target: &Path, link: &Path) {
         let _ = std::fs::remove_file(link);
         std::os::unix::fs::symlink(target, link).expect("create symlink");
     }
@@ -2113,8 +4056,8 @@ mod tests {
         let env = base_env(&manifest_dir, &out_dir);
         let stdout = format!("cargo:rerun-if-changed={}\n", current.display());
 
-        let plan = || {
-            plan_build_script_blocking(
+        let lookup = || {
+            lookup_build_script_blocking(
                 &config,
                 &bs_cache,
                 &cc_cache,
@@ -2128,35 +4071,26 @@ mod tests {
             )
         };
 
-        let BuildScriptPlanDecision::Run(pending1) = plan() else {
+        let LookupOutcome::Miss(prepared1) = lookup() else {
             panic!("first run must miss");
         };
         std::fs::write(out_dir.join("ver.rs"), b"pub const VER: u32 = 1;").expect("write v1 out");
-        record_build_script_blocking(&config, &bs_cache, &pending1, true, stdout.as_bytes());
+        record_build_script_blocking(&config, &bs_cache, &prepared1, stdout.as_bytes(), b"");
 
-        std::fs::remove_dir_all(&out_dir).expect("clean out");
-        std::fs::create_dir_all(&out_dir).expect("recreate out");
-        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+        assert!(matches!(lookup(), LookupOutcome::Hit { .. }));
         assert_eq!(
             std::fs::read(out_dir.join("ver.rs")).expect("read v1 out"),
             b"pub const VER: u32 = 1;"
         );
 
-        // Retarget symlink from v1.h to v2.h while v1.h stays untouched on disk.
         retarget_symlink(&v2, &current);
-        assert_eq!(
-            std::fs::read(&v1).expect("v1 still untouched"),
-            b"#define VERSION 1\n"
-        );
-        let BuildScriptPlanDecision::Run(pending2) = plan() else {
+        let LookupOutcome::Miss(prepared2) = lookup() else {
             panic!("retargeted rerun-if-changed symlink must invalidate cache");
         };
         std::fs::write(out_dir.join("ver.rs"), b"pub const VER: u32 = 2;").expect("write v2 out");
-        record_build_script_blocking(&config, &bs_cache, &pending2, true, stdout.as_bytes());
+        record_build_script_blocking(&config, &bs_cache, &prepared2, stdout.as_bytes(), b"");
 
-        std::fs::remove_dir_all(&out_dir).expect("clean out");
-        std::fs::create_dir_all(&out_dir).expect("recreate out");
-        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+        assert!(matches!(lookup(), LookupOutcome::Hit { .. }));
         assert_eq!(
             std::fs::read(out_dir.join("ver.rs")).expect("read v2 out"),
             b"pub const VER: u32 = 2;"
@@ -2211,8 +4145,8 @@ mod tests {
             direct.display()
         );
 
-        let plan = || {
-            plan_build_script_blocking(
+        let lookup = || {
+            lookup_build_script_blocking(
                 &config,
                 &bs_cache,
                 &cc_cache,
@@ -2226,27 +4160,24 @@ mod tests {
             )
         };
 
-        // First run caches settled files into bs_cache.file_hashes.
-        let BuildScriptPlanDecision::Run(pending1) = plan() else {
+        let LookupOutcome::Miss(prepared1) = lookup() else {
             panic!("first run must miss");
         };
-        record_build_script_blocking(&config, &bs_cache, &pending1, true, stdout.as_bytes());
-        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+        record_build_script_blocking(&config, &bs_cache, &prepared1, stdout.as_bytes(), b"");
+        assert!(matches!(lookup(), LookupOutcome::Hit { .. }));
 
-        // Retarget symlink to v2.h with identical length and identical settled mtime.
         retarget_symlink(&v2, &current);
-        let BuildScriptPlanDecision::Run(pending2) = plan() else {
+        let LookupOutcome::Miss(prepared2) = lookup() else {
             panic!("symlink retarget with identical len and settled mtime must miss");
         };
-        record_build_script_blocking(&config, &bs_cache, &pending2, true, stdout.as_bytes());
-        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+        record_build_script_blocking(&config, &bs_cache, &prepared2, stdout.as_bytes(), b"");
+        assert!(matches!(lookup(), LookupOutcome::Hit { .. }));
 
-        // Atomically replace direct.h with a new inode carrying identical length and settled mtime.
         std::fs::write(&direct_tmp, bytes_v2).expect("write direct tmp");
         set_file_mtime(&direct_tmp, settled);
         std::fs::rename(&direct_tmp, &direct).expect("replace direct.h");
         assert!(
-            matches!(plan(), BuildScriptPlanDecision::Run(_)),
+            matches!(lookup(), LookupOutcome::Miss(_)),
             "file replacement with identical path, len, and settled mtime must invalidate StatKey memo"
         );
     }
@@ -2284,8 +4215,8 @@ mod tests {
         let env = base_env(&manifest_dir, &out_dir);
         let stdout = b"cargo:rerun-if-changed=../external/current.h\n";
 
-        let plan = || {
-            plan_build_script_blocking(
+        let lookup = || {
+            lookup_build_script_blocking(
                 &config,
                 &bs_cache,
                 &cc_cache,
@@ -2299,23 +4230,21 @@ mod tests {
             )
         };
 
-        let BuildScriptPlanDecision::Run(pending1) = plan() else {
+        let LookupOutcome::Miss(prepared1) = lookup() else {
             panic!("first run must miss");
         };
         std::fs::write(out_dir.join("rel.rs"), b"pub const REL: u32 = 1;").expect("write rel v1");
-        record_build_script_blocking(&config, &bs_cache, &pending1, true, stdout);
-        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+        record_build_script_blocking(&config, &bs_cache, &prepared1, stdout, b"");
+        assert!(matches!(lookup(), LookupOutcome::Hit { .. }));
 
         retarget_symlink(&v2, &current);
-        let BuildScriptPlanDecision::Run(pending2) = plan() else {
+        let LookupOutcome::Miss(prepared2) = lookup() else {
             panic!("retargeted relative rerun-if-changed symlink must miss");
         };
         std::fs::write(out_dir.join("rel.rs"), b"pub const REL: u32 = 2;").expect("write rel v2");
-        record_build_script_blocking(&config, &bs_cache, &pending2, true, stdout);
+        record_build_script_blocking(&config, &bs_cache, &prepared2, stdout, b"");
 
-        std::fs::remove_dir_all(&out_dir).expect("clean out");
-        std::fs::create_dir_all(&out_dir).expect("recreate out");
-        assert!(matches!(plan(), BuildScriptPlanDecision::Hit { .. }));
+        assert!(matches!(lookup(), LookupOutcome::Hit { .. }));
         assert_eq!(
             std::fs::read(out_dir.join("rel.rs")).expect("read rel v2"),
             b"pub const REL: u32 = 2;"
@@ -2344,7 +4273,7 @@ mod tests {
         let roots = OutputRoots::new(target_dir, None);
         let env = base_env(&manifest_dir, &out_dir);
 
-        let BuildScriptPlanDecision::Run(pending) = plan_build_script_blocking(
+        let LookupOutcome::Miss(prepared) = lookup_build_script_blocking(
             &config,
             &bs_cache,
             &cc_cache,
@@ -2358,25 +4287,25 @@ mod tests {
         ) else {
             panic!("first run must miss");
         };
-        record_build_script_blocking(&config, &bs_cache, &pending, true, b"cargo:rustc-cfg=ok\n");
+        record_build_script_blocking(&config, &bs_cache, &prepared, b"cargo:rustc-cfg=ok\n", b"");
 
         let manifest_path = super::build_scripts_cache_dir(&config)
-            .join(&pending.cache_key)
+            .join(&prepared.cache_key)
             .join(super::PORTABLE_SLOT_NAME)
             .join(super::MANIFEST_FILE_NAME);
         let mut raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&manifest_path).expect("read manifest"))
                 .expect("parse manifest");
-        raw["format_version"] = serde_json::json!(1);
+        raw["format_version"] = serde_json::json!(2);
         std::fs::write(
             &manifest_path,
-            serde_json::to_vec(&raw).expect("serialize v1 manifest"),
+            serde_json::to_vec(&raw).expect("serialize v2 manifest"),
         )
-        .expect("write v1 manifest");
+        .expect("write v2 manifest");
 
         assert!(
             matches!(
-                plan_build_script_blocking(
+                lookup_build_script_blocking(
                     &config,
                     &bs_cache,
                     &cc_cache,
@@ -2388,9 +4317,292 @@ mod tests {
                     env,
                     tmp.path(),
                 ),
-                BuildScriptPlanDecision::Run(_)
+                LookupOutcome::Miss(_)
             ),
-            "format_version=1 manifest must be rejected with no fallback"
+            "format_version=2 manifest must be rejected with no fallback"
         );
+    }
+
+    #[test]
+    fn concurrent_slot_readers_and_writers_serialize_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let manifest_dir = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let out_seed = target_dir.join("build/seed/out");
+        let real_exe = target_dir.join("build/seed/build_script_build.stow-real");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        std::fs::create_dir_all(&out_seed).expect("out_seed");
+        std::fs::write(&real_exe, b"binary-v1").expect("real exe");
+        std::fs::write(out_seed.join("a.rs"), b"const A: u32 = 1;").expect("write a.rs");
+
+        let config = test_config(&cache_dir, true);
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = test_toolchain(tmp.path());
+        let sources = registry_sources();
+        let roots = OutputRoots::new(target_dir.clone(), None);
+
+        let LookupOutcome::Miss(prepared) = lookup_build_script_blocking(
+            &config,
+            &bs_cache,
+            &cc_cache,
+            &toolchain,
+            &sources,
+            &roots,
+            &real_exe,
+            &[],
+            base_env(&manifest_dir, &out_seed),
+            tmp.path(),
+        ) else {
+            panic!("seed miss");
+        };
+        record_build_script_blocking(&config, &bs_cache, &prepared, b"cargo:rustc-cfg=ok\n", b"");
+
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let config = config.clone();
+                let bs_cache = bs_cache.clone();
+                let cc_cache = cc_cache.clone();
+                let toolchain = &toolchain;
+                let sources = &sources;
+                let roots = &roots;
+                let prepared = prepared.clone();
+                let real_exe = real_exe.clone();
+                let manifest_dir = manifest_dir.clone();
+                let out_worker = target_dir.join(format!("build/w-{worker}/out"));
+                let cwd = tmp.path();
+                scope.spawn(move || {
+                    for iter in 0..5 {
+                        if (worker + iter) % 2 == 0 {
+                            record_build_script_blocking(
+                                &config,
+                                &bs_cache,
+                                &prepared,
+                                b"cargo:rustc-cfg=ok\n",
+                                b"err-line\n",
+                            );
+                        } else {
+                            let res = lookup_build_script_blocking(
+                                &config,
+                                &bs_cache,
+                                &cc_cache,
+                                toolchain,
+                                sources,
+                                roots,
+                                &real_exe,
+                                &[],
+                                base_env(&manifest_dir, &out_worker),
+                                cwd,
+                            );
+                            assert!(
+                                matches!(res, LookupOutcome::Hit { .. }),
+                                "concurrent reader must never observe half-replaced slot"
+                            );
+                            assert_eq!(
+                                std::fs::read(out_worker.join("a.rs")).expect("read a.rs"),
+                                b"const A: u32 = 1;"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn write_executable_shell_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, body).expect("write shell script");
+        let mut perms = std::fs::metadata(path).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).expect("chmod script");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn diagnose_confined_passthrough(
+        config: &StowConfig,
+        bs_cache: &BuildScriptDaemonCache,
+        cc_cache: &CcDaemonCache,
+        toolchain: &BuildToolchain,
+        sources: &RegistrySources,
+        roots: &OutputRoots,
+        pure_exe: &Path,
+        manifest_dir: &Path,
+        out_pure_1: &Path,
+    ) -> String {
+        let mut diag_env = base_env(manifest_dir, out_pure_1);
+        diag_env.push((OsString::from("PATH"), OsString::from("/usr/bin:/bin")));
+        match lookup_build_script_blocking(
+            config,
+            bs_cache,
+            cc_cache,
+            toolchain,
+            sources,
+            roots,
+            pure_exe,
+            &[],
+            diag_env,
+            manifest_dir,
+        ) {
+            LookupOutcome::Miss(prepared) => {
+                match super::run_confined_build_script(&prepared, toolchain, roots).await {
+                    super::ConfinedRunResult::Executed {
+                        status,
+                        stdout,
+                        stderr,
+                        truncated,
+                        denials,
+                    } => format!(
+                        "Executed(status={status}, truncated={truncated}, denials={denials:?}, stdout={:?}, stderr={:?})",
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr),
+                    ),
+                    super::ConfinedRunResult::Unavailable { reason } => {
+                        format!("Unavailable({reason})")
+                    }
+                }
+            }
+            other => format!("lookup={other:?}"),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn heel_confinement_caches_pure_script_and_passthroughs_untracked_external_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let manifest_dir = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let out_pure_1 = target_dir.join("build/pure-1/out");
+        let out_pure_2 = target_dir.join("build/pure-2/out");
+        let out_dirty = target_dir.join("build/dirty/out");
+        let pure_exe = target_dir.join("build/pure-1/build_script_build.stow-real");
+        let dirty_exe = target_dir.join("build/dirty/build_script_build.stow-real");
+        let secret_file = tmp.path().join("untracked-secret.txt");
+        for dir in [&manifest_dir, &out_pure_1, &out_pure_2, &out_dirty] {
+            std::fs::create_dir_all(dir).expect("create test dir");
+        }
+        std::fs::write(manifest_dir.join("input.txt"), b"manifest-data\n").expect("manifest file");
+        std::fs::write(&secret_file, b"secret-v1\n").expect("secret");
+        write_executable_shell_script(
+            &pure_exe,
+            "#!/bin/sh\nset -e\ncat input.txt > \"$OUT_DIR/out.txt\"\necho \"cargo:rustc-cfg=pure\"\necho \"pure-stderr-marker\" >&2\n",
+        );
+        write_executable_shell_script(
+            &dirty_exe,
+            &format!(
+                "#!/bin/sh\necho partial > \"$OUT_DIR/partial.txt\"\ncat \"{}\" > \"$OUT_DIR/leaked.txt\"\necho \"cargo:rustc-cfg=dirty\"\n",
+                secret_file.display()
+            ),
+        );
+
+        let config = test_config(&cache_dir, true);
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = std::sync::Arc::new(test_toolchain_async(tmp.path()).await);
+        let sources = registry_sources();
+        let roots = OutputRoots::new(target_dir, None);
+        let run_plan = |exe: &Path, out_dir: &Path| {
+            let mut env = base_env(&manifest_dir, out_dir);
+            env.push((OsString::from("PATH"), OsString::from("/usr/bin:/bin")));
+            super::handle_build_script_plan(
+                config.clone(),
+                bs_cache.clone(),
+                cc_cache.clone(),
+                std::sync::Arc::clone(&toolchain),
+                sources.clone(),
+                roots.clone(),
+                exe.to_path_buf(),
+                Vec::new(),
+                env,
+                manifest_dir.clone(),
+            )
+        };
+
+        match run_plan(&pure_exe, &out_pure_1).await {
+            BuildScriptPlanDecision::Hit { stdout, stderr } => {
+                assert_eq!(stdout, b"cargo:rustc-cfg=pure\n");
+                assert_eq!(stderr, b"pure-stderr-marker\n");
+                assert_eq!(
+                    std::fs::read(out_pure_1.join("out.txt")).expect("out_pure_1"),
+                    b"manifest-data\n"
+                );
+                let BuildScriptPlanDecision::Hit { stdout, stderr } =
+                    run_plan(&pure_exe, &out_pure_2).await
+                else {
+                    panic!("second pure build-script invocation must hit cache");
+                };
+                assert_eq!(stdout, b"cargo:rustc-cfg=pure\n");
+                assert_eq!(stderr, b"pure-stderr-marker\n");
+                assert_eq!(
+                    std::fs::read(out_pure_2.join("out.txt")).expect("out_pure_2"),
+                    b"manifest-data\n"
+                );
+            }
+            BuildScriptPlanDecision::Passthrough => {
+                let diag = diagnose_confined_passthrough(
+                    &config,
+                    &bs_cache,
+                    &cc_cache,
+                    &toolchain,
+                    &sources,
+                    &roots,
+                    &pure_exe,
+                    &manifest_dir,
+                    &out_pure_1,
+                )
+                .await;
+                panic!(
+                    "pure build-script confinement unexpectedly fell back to Passthrough: {diag}"
+                );
+            }
+        }
+
+        assert!(
+            matches!(
+                run_plan(&dirty_exe, &out_dirty).await,
+                BuildScriptPlanDecision::Passthrough
+            ),
+            "untracked external file read must fall back to uncached Passthrough"
+        );
+        assert!(
+            !out_dirty.join("partial.txt").exists(),
+            "partial OUT_DIR files from a denied confined run must be cleaned before Passthrough"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_benign_runtime_denial_filter_allows_corefoundation_global_probe_only() {
+        let denial = |operation: &str, target: &str| heel::Denial {
+            timestamp: String::new(),
+            process: "rustup".to_owned(),
+            pid: 1,
+            operation: operation.to_owned(),
+            target: target.to_owned(),
+            repeats: 1,
+        };
+        assert!(super::is_benign_os_runtime_denial(&denial(
+            "user-preference-read",
+            "kcfpreferencesanyapplication",
+        )));
+        assert!(super::is_benign_os_runtime_denial(&denial(
+            "user-preference-read",
+            "kCFPreferencesAnyApplication",
+        )));
+        assert!(!super::is_benign_os_runtime_denial(&denial(
+            "user-preference-read",
+            "com.example.secret",
+        )));
+        assert!(!super::is_benign_os_runtime_denial(&denial(
+            "file-read-data",
+            "/Users/example/secret.txt",
+        )));
     }
 }

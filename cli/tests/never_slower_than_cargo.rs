@@ -816,7 +816,7 @@ fn serve_stub_connection(mut stream: std::os::unix::net::UnixStream, stub: &Stub
             Request::CcPlan(_) => Answer::CcPassthrough,
             Request::CcPreprocessed(_) | Request::CcLookup(_) => Answer::CcMiss,
             Request::BuildScriptPlan(_) => Answer::BuildScriptPassthrough,
-            Request::CcCompiled(_) | Request::BuildScriptRecord(_) => Answer::Received,
+            Request::CcCompiled(_) => Answer::Received,
         };
         let frame = stow_cli::protocol::encode(&stow_cli::protocol::Response::Answer(answer))
             .expect("encode answer");
