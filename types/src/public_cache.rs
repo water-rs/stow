@@ -2325,4 +2325,25 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn explicit_level_one_debuginfo_does_not_collide_with_omitted_debuginfo_on_linked_builds() {
+        assert_keys_apart(&[], &["-C", "debuginfo=1"]);
+        assert_keys_apart(&[], &["-C", "debuginfo=limited"]);
+        assert_keys_apart(&[], &["-C", "debuginfo=line-tables-only"]);
+        assert_keys_apart(&[], &["-C", "debuginfo=line-directives-only"]);
+        assert_keys_apart(
+            &["-C", "debuginfo=1"],
+            &["-C", "debuginfo=line-tables-only"],
+        );
+        assert_keys_apart(
+            &["-C", "debuginfo=line-tables-only"],
+            &["-C", "debuginfo=line-directives-only"],
+        );
+        assert_keys_equal(&["-C", "debuginfo=1"], &["-C", "debuginfo=limited"]);
+
+        // Additional `-C metadata=` tags also produce distinct compile keys.
+        assert_keys_apart(&[], &["-C", "metadata=tag_a"]);
+        assert_keys_apart(&["-C", "metadata=tag_a"], &["-C", "metadata=tag_b"]);
+    }
 }

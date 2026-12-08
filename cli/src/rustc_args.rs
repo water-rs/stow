@@ -238,6 +238,18 @@ pub fn vv_release(vv: &str) -> Result<String, String> {
         .ok_or_else(|| "rustc -vV output missing release".to_owned())
 }
 
+/// The full first line of `rustc -vV` output (e.g.
+/// `"rustc 1.99.0 (a1b2c3d4e 2026-08-17)"`), matching `rustc --version` and
+/// `ArtifactIndexHeader.rustc_full_version` (`stow#1878`).
+pub fn vv_full_version(vv: &str) -> Result<String, String> {
+    vv.lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| line.starts_with("rustc "))
+        .map(str::to_owned)
+        .ok_or_else(|| "rustc -vV output missing version header".to_owned())
+}
+
 /// The rustc a build compiles with, as cargo resolves it: the
 /// configured `RUSTC`/`build.rustc` when one is set — cargo hands its
 /// rustc wrapper that spelling verbatim — else the toolchain's own

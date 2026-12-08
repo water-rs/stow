@@ -70,6 +70,10 @@ pub struct PlannedArtifact {
     pub shared_invocations: bool,
     /// Optional build-script directives recorded for semantic superset checks.
     pub native: Option<NativeArtifacts>,
+    /// All `# env-dep:` environment-variable dependencies recorded in rustc's
+    /// `.d` dep-info (excluding ephemeral `OUT_DIR`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_deps: Vec<crate::rustc::EnvDep>,
 }
 
 impl PlannedArtifact {
@@ -376,6 +380,17 @@ pub struct BuildScriptInputs {
 }
 
 impl BuildScriptInputs {
+    /// Whether a published artifact's build-script outputs (`self`) match the
+    /// consumer's local build script (`request`) on an exact compile-key serve:
+    /// link arguments, native link libraries, and `rustc-env` directives must
+    /// match identically (`stow#1878`).
+    #[must_use]
+    pub fn exact_matches(&self, request: &Self) -> bool {
+        self.link_args == request.link_args
+            && self.link_libs == request.link_libs
+            && self.rustc_envs == request.rustc_envs
+    }
+
     /// Whether a feature-superset candidate's build-script outputs (`self`)
     /// preserve everything the consumer's local build script (`request`)
     /// required: link arguments, native link libraries, and `rustc-env`
@@ -384,10 +399,7 @@ impl BuildScriptInputs {
     /// `request.cfgs` (`stow#881`, `stow#1668`, `stow#1857`).
     #[must_use]
     pub fn superset_honours(&self, request: &Self) -> bool {
-        self.link_args == request.link_args
-            && self.link_libs == request.link_libs
-            && self.rustc_envs == request.rustc_envs
-            && without_each(&request.cfgs, &self.cfgs).is_empty()
+        self.exact_matches(request) && without_each(&request.cfgs, &self.cfgs).is_empty()
     }
 
     /// Read the inputs from a build script's captured `cargo:` lines.

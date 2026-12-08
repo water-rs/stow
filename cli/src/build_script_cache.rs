@@ -1519,6 +1519,7 @@ mod tests {
             workspace_wrapper: None,
             host_target: "x86_64-unknown-linux-gnu".to_owned(),
             release: "1.91.1".to_owned(),
+            full_version: "rustc 1.91.1 (000000000 2026-01-01)".to_owned(),
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

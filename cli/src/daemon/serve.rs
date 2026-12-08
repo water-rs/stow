@@ -1754,7 +1754,8 @@ fn is_probe(request: &WrapperRequest) -> bool {
         return false;
     };
     plan.args().ok().is_none_or(|args| {
-        crate::classify_invocation(&args, plan.env.cargo_bin_name)
+        let cwd = plan.env.cwd().ok().flatten();
+        crate::classify_invocation(&args, cwd.as_deref(), plan.env.cargo_bin_name)
             .map_or(true, |parsed| !crate::is_compile_unit(&parsed))
     })
 }

@@ -130,6 +130,7 @@ impl SessionFacts {
             target_given: false,
             host_target: toolchain.host_target.clone(),
             rustc_version: toolchain.release.clone(),
+            rustc_full_version: toolchain.full_version.clone(),
         };
         Self {
             build: BuildFacts {

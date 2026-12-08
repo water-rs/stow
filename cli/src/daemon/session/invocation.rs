@@ -250,7 +250,9 @@ impl VerifiedInvocation {
                         ),
                     ));
                 }
-                let named = out_dir_args(&args)
+                let expanded = stow_types::rustc::expand_response_files(&args, Some(&cwd));
+                let scan_args = expanded.as_deref().unwrap_or(&args);
+                let named = out_dir_args(scan_args)
                     .into_iter()
                     .map(PathBuf::from)
                     .chain(out_dir);
@@ -628,5 +630,31 @@ mod tests {
                 resolved.display()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn response_file_carrying_out_dir_outside_roots_is_refused() {
+        let toolchain = BuildToolchain::for_tests().await;
+        let target = tempfile::tempdir().expect("target dir");
+        let outside = tempfile::tempdir().expect("outside dir");
+        let work = tempfile::tempdir().expect("work dir");
+        let rsp = work.path().join("args.rsp");
+        std::fs::write(&rsp, format!("--out-dir\n{}\n", outside.path().display()))
+            .expect("write rsp");
+        let roots = OutputRoots::new(target.path().to_path_buf(), None);
+        let env = InvocationEnv::in_dir(work.path());
+        let refusal = VerifiedInvocation::verify(
+            &toolchain,
+            Some(&roots),
+            OsString::from("rustc"),
+            vec![OsString::from("@args.rsp")],
+            &env,
+        )
+        .await
+        .expect_err("an --out-dir inside @rsp outside the target root must be refused");
+        assert!(
+            refusal.to_string().contains("out-dir"),
+            "unexpected refusal: {refusal}"
+        );
     }
 }

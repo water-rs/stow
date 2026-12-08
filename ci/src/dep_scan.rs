@@ -1346,6 +1346,7 @@ async fn build_scanned_artifact(
         shared_invocations: artifact.shared_invocations,
         build_script_out_dir: artifact.captured.build_script_out_dir.clone(),
         native: None,
+        env_deps: artifact.captured.env_deps.clone(),
     })
 }
 
@@ -2049,6 +2050,9 @@ pub struct ScannedArtifact {
     /// has a build script.
     pub build_script_out_dir: Option<PathBuf>,
     pub native: Option<NativeArtifacts>,
+    /// All `# env-dep:` environment-variable dependencies recorded in rustc's
+    /// `.d` dep-info (excluding ephemeral `OUT_DIR`).
+    pub env_deps: Vec<stow_types::rustc::EnvDep>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2313,6 +2317,7 @@ mod tests {
             compile_millis: 0,
             package: None,
             reads_manifest_dir: false,
+            env_deps: Vec::new(),
             cargo_bin_name: None,
         }
     }
@@ -3631,6 +3636,7 @@ mod tests {
             compile_millis: 0,
             package: None,
             reads_manifest_dir: false,
+            env_deps: Vec::new(),
             cargo_bin_name: None,
         }
     }
@@ -3924,6 +3930,7 @@ mod tests {
             compile_millis: 0,
             package: None,
             reads_manifest_dir: false,
+            env_deps: Vec::new(),
             cargo_bin_name: None,
         }
     }
@@ -3971,6 +3978,7 @@ mod tests {
                 compile_millis: 0,
                 package: None,
                 reads_manifest_dir: false,
+                env_deps: Vec::new(),
                 cargo_bin_name: None,
             },
             dependency_aliases: Vec::new(),

@@ -942,7 +942,14 @@ async fn store_local_build(
     build: &mut artifact_cache::LocalBuildArtifact,
     host: &str,
 ) -> stow_types::error::Result<()> {
-    build.env_deps = read_tracked_env_deps(parsed).await?;
+    let Some(env_deps) = read_tracked_env_deps(parsed).await? else {
+        tracing::debug!(
+            crate_name = %parsed.crate_name,
+            "skipping local cache store because invocation did not emit dep-info"
+        );
+        return Ok(());
+    };
+    build.env_deps = env_deps;
     let stored = artifact_cache::store_local_build_outputs(config, parsed, build, host).await?;
     if let Some(stored) = stored
         && stored.bucket_portable
@@ -963,11 +970,15 @@ async fn store_local_build(
 /// Every tracked `# env-dep:` recorded by rustc in this compile's `.d`
 /// dep-info file, excluding Cargo's ephemeral per-target-dir `OUT_DIR`
 /// (`include!(concat!(env!("OUT_DIR"), ...))`).
+///
+/// Returns `Ok(None)` when the invocation did not emit `dep-info`: without
+/// `.d`, stow cannot prove which environment variables the compile read, so
+/// callers must refuse storing the outputs into the local cache (`stow#1878`).
 async fn read_tracked_env_deps(
     parsed: &rustc_args::ParsedRustcArgs,
-) -> stow_types::error::Result<Vec<stow_types::rustc::EnvDep>> {
+) -> stow_types::error::Result<Option<Vec<stow_types::rustc::EnvDep>>> {
     if !parsed.emit.contains("dep-info") {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let path = parsed.output_dep_info_path().ok_or_else(|| {
         stow_types::stow_error!("`{}` has no dep-info path to read", parsed.crate_name)
@@ -975,10 +986,7 @@ async fn read_tracked_env_deps(
     let dep_info = async_fs::read_to_string(&path)
         .await
         .wrap_err_with(|| format!("read dep-info {}", path.display()))?;
-    Ok(stow_types::rustc::parse_dep_info_env_deps(&dep_info)
-        .into_iter()
-        .filter(|dep| !stow_types::rustc::is_ephemeral_out_dir_env(&dep.name))
-        .collect())
+    Ok(Some(stow_types::rustc::parse_tracked_env_deps(&dep_info)))
 }
 
 /// A compiled build script must leave its binary behind for cargo's run
@@ -1027,9 +1035,10 @@ enum UnparseableInvocation {
 
 fn classify_invocation(
     args: &[OsString],
+    cwd: Option<&Path>,
     cargo_bin_name: bool,
 ) -> Result<rustc_args::ParsedRustcArgs, UnparseableInvocation> {
-    match rustc_args::ParsedRustcArgs::parse(args) {
+    match rustc_args::ParsedRustcArgs::parse_in(args, cwd) {
         Ok(mut parsed) => {
             parsed.cargo_bin_name = cargo_bin_name;
             Ok(parsed)
@@ -1750,6 +1759,28 @@ async fn decide_rustc_invocation(
     }
 }
 
+/// Classify `parsed` folding invocation-environment gates (such as explicit
+/// non-empty rustc-altering platform env vars) into `local_only` (`stow#1878`).
+pub(crate) fn classify_with_invocation_env(
+    parsed: &rustc_args::ParsedRustcArgs,
+    source: Result<UnitSource, stow_types::rustc::UncachedReason>,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+    target: &str,
+) -> UnitClass {
+    match parsed.unit_class(source, invocation_env.primary_package, target) {
+        UnitClass::Keyed {
+            source,
+            extra_codegen,
+            local_only,
+        } => UnitClass::Keyed {
+            source,
+            extra_codegen,
+            local_only: local_only || invocation_env.has_non_canonical_platform_env(),
+        },
+        uncached @ UnitClass::Uncached(_) => uncached,
+    }
+}
+
 /// Classify one invocation (stow#1006): the invocation's own
 /// `CARGO_MANIFEST_DIR` and `CARGO_PRIMARY_PACKAGE` facts, the
 /// `native`-CPU resolution, and
@@ -1792,7 +1823,7 @@ async fn classify_unit_invocation(
         .target
         .clone()
         .unwrap_or_else(|| env_cache.toolchain.host_target().to_owned());
-    let class = parsed.unit_class(source, invocation_env.primary_package, &target);
+    let class = classify_with_invocation_env(parsed, source, invocation_env, &target);
     tracing::Span::current().record("crate_name", parsed.crate_name.as_str());
     tracing::debug!(
         crate_name = %parsed.crate_name,
@@ -1861,14 +1892,14 @@ async fn serve_or_compile(
     // The stages only note what they saw; the one outcome the invocation
     // contributes is recorded here, where the chain ends (stow#696).
     let mut tally = LookupTally::default();
-    let (served, refused) = match lookup_chain(
+    let (served, refused) = match Box::pin(lookup_chain(
         parsed,
         env,
         ctx,
         exact_public_cache_allowed,
         invocation_env,
         &mut tally,
-    )
+    ))
     .await
     {
         RemoteServe::Served(notifications) => (Some(notifications), false),
@@ -1940,25 +1971,20 @@ async fn try_serve_tier_exact_or_semantic(
     None
 }
 
-async fn lookup_chain(
+async fn try_serve_local_public_crates_io_tier(
     parsed: &rustc_args::ParsedRustcArgs,
     env: &WrapperEnvironment<'_>,
     ctx: &BuildContext,
-    exact_public_cache_allowed: bool,
+    request: &FetchRequest<'_>,
     invocation_env: &daemon::wrapper::InvocationEnv,
+    closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
-) -> RemoteServe {
-    let closure = ClosureMemo::session(env.env_cache, &ctx.serve_map_ready);
-    let request = FetchRequest {
-        target: &env.target,
-        rustc_version: &env.rustc_version,
-        c_metadata: env.request_c_metadata.as_str(),
-    };
+) -> Option<ArtifactNotifications> {
     if let Some(notifications) = try_serve_local_invocation_in_tiers(
         &env.env_base.config,
         parsed,
         &env.source,
-        &request,
+        request,
         invocation_env,
         &[state_db::CacheTier::CratesIo],
         closure,
@@ -1966,7 +1992,7 @@ async fn lookup_chain(
     )
     .await
     {
-        return RemoteServe::Served(notifications);
+        return Some(notifications);
     }
     if env.env_base.config.cache.remote
         && let Some(notifications) = try_serve_local_prefetched_graph_bundle(
@@ -1982,7 +2008,7 @@ async fn lookup_chain(
         )
         .await
     {
-        return RemoteServe::Served(notifications);
+        return Some(notifications);
     }
     if env.env_base.config.cache.remote
         && let Some(semantic_request) = env.semantic_request(parsed, ctx).await
@@ -1997,6 +2023,54 @@ async fn lookup_chain(
             tally,
         )
         .await
+    {
+        return Some(notifications);
+    }
+    None
+}
+
+async fn lookup_chain(
+    parsed: &rustc_args::ParsedRustcArgs,
+    env: &WrapperEnvironment<'_>,
+    ctx: &BuildContext,
+    exact_public_cache_allowed: bool,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+    tally: &mut LookupTally,
+) -> RemoteServe {
+    let closure = ClosureMemo::session(env.env_cache, &ctx.serve_map_ready);
+    let request = FetchRequest {
+        target: &env.target,
+        rustc_version: &env.rustc_version,
+        c_metadata: env.request_c_metadata.as_str(),
+    };
+    if env.env_base.config.cache.remote
+        && env
+            .env_cache
+            .public_slice_mismatches_toolchain(
+                &env.env_base.config,
+                &env.target,
+                &env.rustc_version,
+            )
+            .await
+    {
+        if env.env_base.config.cache.local_crates_io
+            && let Some(notifications) =
+                try_serve_local_crates_io(parsed, env, ctx, &request, invocation_env, tally).await
+        {
+            return RemoteServe::Served(notifications);
+        }
+        return RemoteServe::Bypass;
+    }
+    if let Some(notifications) = try_serve_local_public_crates_io_tier(
+        parsed,
+        env,
+        ctx,
+        &request,
+        invocation_env,
+        closure,
+        tally,
+    )
+    .await
     {
         return RemoteServe::Served(notifications);
     }
@@ -2021,6 +2095,7 @@ async fn lookup_chain(
         &request,
         ctx,
         exact_public_cache_allowed,
+        invocation_env,
         tally,
     )
     .await;
@@ -2235,6 +2310,39 @@ impl SliceIndex {
         self.by_compile_key
             .get(compile_key)
             .map(|&position| &self.slice.index.rows[position])
+    }
+
+    /// Whether this verified public index slice's `rustc_full_version` (when
+    /// present) matches `local_full_version` (`stow#1878`).
+    fn matches_toolchain(&self, local_full_version: &str) -> bool {
+        index_slice_matches_toolchain(&self.slice.index.header, local_full_version)
+    }
+}
+
+/// Whether a verified public GHCR index slice's `header.rustc_full_version`
+/// allows serving on a toolchain reporting `local_full_version` (`stow#1878`).
+///
+/// Slices published without `rustc_full_version` continue to serve unchanged;
+/// slices recording `Some(expected)` must match `local_full_version` exactly
+/// so distro-patched or custom-built toolchains sharing a `release:` string
+/// never receive mismatched public artifacts.
+pub(crate) fn index_slice_matches_toolchain(
+    header: &stow_types::index::ArtifactIndexHeader,
+    local_full_version: &str,
+) -> bool {
+    match header.rustc_full_version.as_deref() {
+        None => true,
+        Some(expected) if expected == local_full_version => true,
+        Some(expected) => {
+            tracing::info!(
+                target = %header.target,
+                rustc_version = %header.rustc_version,
+                slice_rustc_full_version = %expected,
+                local_rustc_full_version = %local_full_version,
+                "refusing public GHCR index slice whose rustc_full_version disagrees with local toolchain; degrading to local cache/build"
+            );
+            false
+        }
     }
 }
 
@@ -2564,6 +2672,37 @@ impl WrapperEnvCache {
         .cloned()
     }
 
+    /// Whether a cached public index slice for `(target, rustc_version)` is
+    /// already present on disk or memoized and carries a `rustc_full_version`
+    /// disagreeing with this build's toolchain (`stow#1878`). Never blocks on
+    /// `serve_map_ready`.
+    async fn public_slice_mismatches_toolchain(
+        &self,
+        config: &StowConfig,
+        target: &str,
+        rustc_version: &str,
+    ) -> bool {
+        let local_full_version = self.toolchain.full_version();
+        let memoized = self
+            .slices
+            .lock()
+            .expect("slice cache mutex")
+            .get(&(target.to_owned(), rustc_version.to_owned()))
+            .and_then(|cell| cell.get().cloned());
+        if let Some(memo) = memoized {
+            return memo
+                .read()
+                .0
+                .is_some_and(|slice| !slice.matches_toolchain(local_full_version));
+        }
+        match index::cached_slice(config, target, rustc_version).await {
+            Ok(Some(slice)) => {
+                !index_slice_matches_toolchain(&slice.index.header, local_full_version)
+            }
+            Ok(None) | Err(_) => false,
+        }
+    }
+
     /// The circuit's tripped state for this build, read once — the
     /// per-invocation state-db query was the session's busiest query,
     /// and the breaker guards transport that has already been decided
@@ -2821,6 +2960,7 @@ async fn try_remote_serves(
     request: &FetchRequest<'_>,
     ctx: &BuildContext,
     exact_public_cache_allowed: bool,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
 ) -> RemoteServe {
     if env.circuit_tripped {
@@ -2872,6 +3012,7 @@ async fn try_remote_serves(
             exact_public_cache_allowed,
             fetch_pending,
         },
+        invocation_env,
         tally,
     )
     .await;
@@ -2906,6 +3047,7 @@ async fn try_remote_serves(
                     exact_public_cache_allowed,
                     fetch_pending: false,
                 },
+                invocation_env,
                 tally,
             )
             .await
@@ -2940,8 +3082,15 @@ async fn serves_against_slice(
     request: &FetchRequest<'_>,
     ctx: &BuildContext,
     lookup: SliceLookup<'_>,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
 ) -> RemoteServe {
+    if !lookup
+        .slice
+        .matches_toolchain(env.env_base.toolchain.full_version())
+    {
+        return RemoteServe::Bypass;
+    }
     // A refusal does not end the lookup: the exact row may be unservable
     // while a differently-shaped semantic candidate still loads. Either
     // way, one refusal anywhere means no build should be enqueued —
@@ -2954,6 +3103,7 @@ async fn serves_against_slice(
             request,
             lookup.slice,
             lookup.fetch_pending,
+            invocation_env,
             tally,
         )
         .await
@@ -2983,6 +3133,7 @@ async fn serves_against_slice(
             semantic_request,
             allowed_supersets,
             lookup.slice,
+            invocation_env,
             tally,
         )
         .await
@@ -3224,8 +3375,12 @@ async fn try_remote_exact_serve(
     request: &FetchRequest<'_>,
     slice: &SliceIndex,
     fetch_pending: bool,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
 ) -> RemoteServe {
+    if !slice.matches_toolchain(env.env_base.toolchain.full_version()) {
+        return RemoteServe::Bypass;
+    }
     let negative_cache_hit = match circuit::negative_cache_contains(
         &env.env_base.config,
         &env.cache_key,
@@ -3268,13 +3423,12 @@ async fn try_remote_exact_serve(
     let guard = match claim_inflight_slot(env, &parsed.crate_name, row, RemoteServe::Miss).await {
         InflightClaim::Owner(guard) => guard,
         InflightClaim::CoalescedStored => {
-            let empty_env = daemon::wrapper::InvocationEnv::default();
             return try_serve_local_cached_bundle_in_tiers(
                 &env.env_base.config,
                 parsed,
                 &env.source,
                 request,
-                &empty_env,
+                invocation_env,
                 &[state_db::CacheTier::CratesIo],
                 ClosureMemo::with_slice(env.env_cache, slice),
                 tally,
@@ -3298,7 +3452,7 @@ async fn try_remote_exact_serve(
     .await;
     match outcome {
         Ok((bundle, guard)) => {
-            try_serve_downloaded_bundle(env, parsed, request, &bundle, slice, tally)
+            try_serve_downloaded_bundle(env, parsed, request, &bundle, slice, invocation_env, tally)
                 .await
                 .map_or(RemoteServe::Bypass, |notifications| {
                     guard.mark_stored();
@@ -3380,8 +3534,12 @@ async fn try_remote_semantic_serve(
     semantic_request: &fetch::SemanticFetchRequest,
     allowed_supersets: Option<&std::collections::BTreeSet<String>>,
     slice: &SliceIndex,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
 ) -> RemoteServe {
+    if !slice.matches_toolchain(env.env_base.toolchain.full_version()) {
+        return RemoteServe::Bypass;
+    }
     // Published nodes are built without a consumer's cfgs, extra codegen or
     // `embed-metadata`, so none can answer a request that carries them; the
     // download-and-reject round trip is skipped (stow#1047).
@@ -3448,11 +3606,13 @@ async fn try_remote_semantic_serve(
         row,
         allow_superset,
         slice,
+        invocation_env,
         tally,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_and_serve_semantic_row(
     env: &WrapperEnvironment<'_>,
     parsed: &rustc_args::ParsedRustcArgs,
@@ -3460,18 +3620,18 @@ async fn download_and_serve_semantic_row(
     row: &stow_types::index::ArtifactIndexRow,
     allow_superset: bool,
     slice: &SliceIndex,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
 ) -> RemoteServe {
     let guard = match claim_inflight_slot(env, &parsed.crate_name, row, RemoteServe::Bypass).await {
         InflightClaim::Owner(guard) => guard,
         InflightClaim::CoalescedStored => {
-            let empty_env = daemon::wrapper::InvocationEnv::default();
             return try_serve_local_semantic_cached_bundle_in_tiers(
                 &env.env_base.config,
                 parsed,
                 &env.source,
                 semantic_request,
-                &empty_env,
+                invocation_env,
                 &[state_db::CacheTier::CratesIo],
                 ClosureMemo::with_slice(env.env_cache, slice),
                 tally,
@@ -3499,6 +3659,7 @@ async fn download_and_serve_semantic_row(
             allow_superset,
             &bundle,
             slice,
+            invocation_env,
             tally,
         )
         .await
@@ -4331,6 +4492,9 @@ async fn remote_slice_covers_unit(
     let (Some(slice), _) = memo.read() else {
         return false;
     };
+    if !slice.matches_toolchain(env.env_base.toolchain.full_version()) {
+        return false;
+    }
     if exact_public_cache_allowed && slice.exact_row(request.c_metadata).is_some() {
         return true;
     }
@@ -4534,6 +4698,11 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
             cache_key = %cached_bundle.cache_key,
             "skipping local cache entry whose recorded env-deps do not match this invocation"
         );
+        return None;
+    }
+    if cached_bundle.provenance == artifact_cache::ArtifactProvenance::Remote
+        && !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_ref()).await
+    {
         return None;
     }
     if !unused_externs_satisfies_serve(
@@ -4839,7 +5008,9 @@ impl<'a> ClosureMemo<'a> {
             let memo = env_cache
                 .slice(config, target, rustc_version, signal)
                 .await?;
-            memo.read().0
+            memo.read()
+                .0
+                .filter(|slice| slice.matches_toolchain(env_cache.toolchain.full_version()))
         } else {
             match index::cached_slice(config, target, rustc_version).await? {
                 Some(slice) => {
@@ -5550,12 +5721,76 @@ fn validate_prefetched_graph_bundle(
     Ok(())
 }
 
+/// Whether a public GHCR bundle's captured build-script directives
+/// (`link_args`, `link_libs`, `rustc_envs`) match this local invocation's
+/// build-script output (`OUT_DIR/../output`), failing closed if the local
+/// directives cannot be read (`stow#1878`).
+async fn exact_public_native_matches(
+    parsed: &rustc_args::ParsedRustcArgs,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+    bundle_native: Option<&stow_types::artifact::NativeArtifacts>,
+) -> bool {
+    let out_dir = match parsed.build_script_out_dir.clone() {
+        Some(dir) => Some(dir),
+        None => match invocation_env.out_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    crate_name = %parsed.crate_name,
+                    "refusing public bundle serve: failed to decode invocation OUT_DIR"
+                );
+                return false;
+            }
+        },
+    };
+    if out_dir.is_none() && bundle_native.is_none() {
+        return true;
+    }
+    let local_inputs = if let Some(out_dir) = out_dir {
+        let crate_name = parsed.crate_name.clone();
+        match smol::unblock(move || {
+            stow_types::upload_plan::BuildScriptInputs::of_out_dir(&crate_name, Some(&out_dir))
+        })
+        .await
+        {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    crate_name = %parsed.crate_name,
+                    "refusing public bundle serve: failed to read local build-script directives"
+                );
+                return false;
+            }
+        }
+    } else {
+        stow_types::upload_plan::BuildScriptInputs::default()
+    };
+    let bundle_inputs = stow_types::upload_plan::BuildScriptInputs::of(bundle_native);
+    if bundle_inputs.exact_matches(&local_inputs) {
+        return true;
+    }
+    tracing::debug!(
+        crate_name = %parsed.crate_name,
+        bundle_link_args = ?bundle_inputs.link_args,
+        local_link_args = ?local_inputs.link_args,
+        bundle_link_libs = ?bundle_inputs.link_libs,
+        local_link_libs = ?local_inputs.link_libs,
+        bundle_rustc_envs = ?bundle_inputs.rustc_envs,
+        local_rustc_envs = ?local_inputs.rustc_envs,
+        "refusing public bundle serve whose build-script native directives differ from local OUT_DIR"
+    );
+    false
+}
+
 async fn try_serve_downloaded_bundle(
     env: &WrapperEnvironment<'_>,
     parsed: &rustc_args::ParsedRustcArgs,
     request: &FetchRequest<'_>,
     bundle: &fetch::ArtifactBundle,
     slice: &SliceIndex,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
 ) -> Option<ArtifactNotifications> {
     let config = &env.env_base.config;
@@ -5611,7 +5846,17 @@ async fn try_serve_downloaded_bundle(
         // failures say the cache path itself is unhealthy.
         return None;
     }
-    try_serve_verified_downloaded_bundle(env, parsed, request, bundle, slice, tally).await
+    if !exact_public_native_matches(
+        parsed,
+        invocation_env,
+        bundle.manifest.config.native.as_ref(),
+    )
+    .await
+    {
+        return None;
+    }
+    try_serve_verified_downloaded_bundle(env, parsed, request, bundle, slice, invocation_env, tally)
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5860,6 +6105,7 @@ async fn materialize_semantic_cached_bundle(
     Some(notifications)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_serve_semantic_downloaded_bundle(
     env: &WrapperEnvironment<'_>,
     parsed: &rustc_args::ParsedRustcArgs,
@@ -5867,6 +6113,7 @@ async fn try_serve_semantic_downloaded_bundle(
     allow_superset: bool,
     bundle: &fetch::ArtifactBundle,
     slice: &SliceIndex,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
 ) -> Option<ArtifactNotifications> {
     if let Err(error) =
@@ -5896,7 +6143,16 @@ async fn try_serve_semantic_downloaded_bundle(
         rustc_version: bundle.manifest.config.rustc_version.as_str(),
         c_metadata: bundle.manifest.config.c_metadata.as_str(),
     };
-    try_serve_verified_downloaded_bundle(env, parsed, &request, bundle, slice, tally).await
+    try_serve_verified_downloaded_bundle(
+        env,
+        parsed,
+        &request,
+        bundle,
+        slice,
+        invocation_env,
+        tally,
+    )
+    .await
 }
 
 async fn try_serve_verified_downloaded_bundle(
@@ -5905,6 +6161,7 @@ async fn try_serve_verified_downloaded_bundle(
     request: &FetchRequest<'_>,
     bundle: &fetch::ArtifactBundle,
     slice: &SliceIndex,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
 ) -> Option<ArtifactNotifications> {
     let config = &env.env_base.config;
@@ -5924,6 +6181,27 @@ async fn try_serve_verified_downloaded_bundle(
             return None;
         }
     };
+
+    if !invocation_env.matches_env_deps(&cached_bundle.env_deps) {
+        tracing::debug!(
+            crate_name = %parsed.crate_name,
+            cache_key = %cached_bundle.cache_key,
+            "skipping downloaded stow bundle whose recorded env-deps do not match this invocation"
+        );
+        return None;
+    }
+    if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_ref()).await {
+        return None;
+    }
+    if !unused_externs_satisfies_serve(
+        parsed,
+        cached_bundle.provenance,
+        cached_bundle.unused_externs.as_ref(),
+        &env.source,
+        &cached_bundle.cache_key,
+    ) {
+        return None;
+    }
 
     let cached_bundle = match prune_materialized_aliases_for_cached_closure_with_memo(
         config,
@@ -5964,16 +6242,6 @@ async fn try_serve_verified_downloaded_bundle(
             return None;
         }
     };
-
-    if !unused_externs_satisfies_serve(
-        parsed,
-        cached_bundle.provenance,
-        cached_bundle.unused_externs.as_ref(),
-        &env.source,
-        &cached_bundle.cache_key,
-    ) {
-        return None;
-    }
 
     materialize_downloaded_bundle(env, parsed, request, cached_bundle, tally).await
 }
@@ -6447,7 +6715,7 @@ async fn resolve_local_build_artifact(
         ctx,
     )
     .await?;
-    let class = parsed.unit_class(source, invocation_env.primary_package, &target);
+    let class = classify_with_invocation_env(parsed, source, invocation_env, &target);
     let local_only = class.source_local_only();
     let UnitClass::Keyed { ref source, .. } = class else {
         if let UnitClass::Uncached(reason) = &class {
@@ -7431,10 +7699,30 @@ fn resolve_served_unused_externs<'a>(
     if requested.silent
         && matches!(source, UnitSource::CratesIo { .. })
         && provenance == artifact_cache::ArtifactProvenance::Remote
+        && remote_silent_unused_externs_allowed(&requested)
     {
         return Some(&[]);
     }
     None
+}
+
+/// Whether a silent `--json=…unused-externs-silent…` request on a remote
+/// crates.io bundle carries only Cargo's canonical dependency lint flags
+/// (`--cap-lints=allow`, `-A`, or `--force-warn=unused_crate_dependencies`),
+/// with no consumer override such as `-D unused_crate_dependencies` or
+/// `-D warnings` that could change compilation outcome (`stow#1878`).
+fn remote_silent_unused_externs_allowed(
+    requested: &stow_types::rustc::UnusedExternsRequest,
+) -> bool {
+    requested.lint_flags.iter().all(|flag| {
+        matches!(
+            flag.as_str(),
+            "--cap-lints=allow"
+                | "--force-warn=unused_crate_dependencies"
+                | "-A=unused_crate_dependencies"
+                | "-A=warnings"
+        )
+    })
 }
 
 /// The JSON stderr notification lines a served invocation owes cargo, in
@@ -8046,6 +8334,7 @@ mod tests {
         // invocation goes to the real rustc verbatim.
         let invocation = classify_invocation(
             &args(&["--crate-name", "itoa", "-Z", "embed-metadata=banana"]),
+            None,
             false,
         );
 
@@ -8058,7 +8347,7 @@ mod tests {
     #[test]
     fn crate_name_less_probe_stays_a_quiet_passthrough() {
         assert!(matches!(
-            classify_invocation(&args(&["-vV"]), false),
+            classify_invocation(&args(&["-vV"]), None, false),
             Err(UnparseableInvocation::Probe(_))
         ));
     }
@@ -8075,11 +8364,11 @@ mod tests {
             "--out-dir",
             "/tmp/out",
         ]);
-        let script = classify_invocation(&argv, false).expect("parse custom build script");
+        let script = classify_invocation(&argv, None, false).expect("parse custom build script");
         assert!(script.is_build_script());
         assert!(script.is_restorable_artifact());
 
-        let bin = classify_invocation(&argv, true).expect("parse bin target");
+        let bin = classify_invocation(&argv, None, true).expect("parse bin target");
         assert!(!bin.is_build_script());
         assert!(!bin.is_restorable_artifact());
     }
@@ -9119,8 +9408,18 @@ mod tests {
             rustc_version: RUSTC,
             c_metadata: C_METADATA,
         };
+        let invocation_env = crate::daemon::wrapper::InvocationEnv::default();
         let mut tally = super::LookupTally::default();
-        super::try_remote_serves(&env, &parsed, &request, &ctx, true, &mut tally).await;
+        Box::pin(super::try_remote_serves(
+            &env,
+            &parsed,
+            &request,
+            &ctx,
+            true,
+            &invocation_env,
+            &mut tally,
+        ))
+        .await;
         let pool = config.state_db_pool().await.expect("state db");
         let failures = sqlx::query_scalar::<_, i64>(
             "SELECT consecutive_failures FROM circuit_state WHERE singleton = 1",
@@ -9226,9 +9525,16 @@ mod tests {
         // flight — the miss must wait for it, not answer. The block
         // scopes the pinned future so its `tally` borrow ends before
         // the tally is checked.
+        let invocation_env = crate::daemon::wrapper::InvocationEnv::default();
         let outcome = {
             let mut serve = std::pin::pin!(super::try_remote_serves(
-                &env, &parsed, &request, &ctx, true, &mut tally,
+                &env,
+                &parsed,
+                &request,
+                &ctx,
+                true,
+                &invocation_env,
+                &mut tally,
             ));
             tokio::select! {
                 biased;
@@ -9313,9 +9619,18 @@ mod tests {
         };
         let mut tally = super::LookupTally::default();
 
+        let invocation_env = crate::daemon::wrapper::InvocationEnv::default();
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            super::try_remote_serves(&env, &parsed, &request, &ctx, true, &mut tally),
+            super::try_remote_serves(
+                &env,
+                &parsed,
+                &request,
+                &ctx,
+                true,
+                &invocation_env,
+                &mut tally,
+            ),
         )
         .await
         .expect("a miss on a settled slice must not wait on serve_map_ready");
@@ -10815,22 +11130,7 @@ mod tests {
             package: "demo".to_owned(),
             version: "1.0.0".to_owned(),
         };
-        let parsed = ParsedRustcArgs::parse(&args(&[
-            "--crate-name",
-            "demo",
-            "--crate-type",
-            "lib",
-            "--emit",
-            "metadata",
-            "--out-dir",
-            out_dir.to_str().expect("out_dir"),
-            "-C",
-            "metadata=0123456789abcdef",
-            "-C",
-            "extra-filename=-0123456789abcdef",
-            "/root/.cargo/registry/src/index.crates.io-0123abcd/demo-1.0.0/src/lib.rs",
-        ]))
-        .expect("parse rustc args");
+        let parsed = demo_registry_parsed(&out_dir, "demo", "1.0.0", c_metadata, &[]);
         bundle.manifest.config.profile =
             stow_types::public_cache::normalized_cache_profile(&parsed).expect("profile");
 
@@ -10875,9 +11175,18 @@ mod tests {
             rustc_version,
             c_metadata,
         };
+        let invocation_env = crate::daemon::wrapper::InvocationEnv::default();
         let mut tally = super::LookupTally::default();
-        let outcome =
-            super::try_remote_exact_serve(&env, &parsed, &req, &slice, false, &mut tally).await;
+        let outcome = super::try_remote_exact_serve(
+            &env,
+            &parsed,
+            &req,
+            &slice,
+            false,
+            &invocation_env,
+            &mut tally,
+        )
+        .await;
         store_task.await.expect("store task joins");
 
         assert!(
@@ -10909,32 +11218,15 @@ mod tests {
         let target = "aarch64-apple-darwin";
         let rustc_version = "1.91.1";
         let c_metadata = "fedcba9876543210";
-
-        let mut row = crate::index::index_test_row(c_metadata);
-        row.crate_name = stow_types::identity::CrateName::parse("tiny").expect("crate name");
-        row.version = stow_types::identity::CrateVersion::new(semver::Version::new(0, 1, 0));
         // 50ms compile cost -> 500ms floor deadline (well below 4s stall & 15s request_timeout).
-        row.compile_millis = 50;
-        let index = stow_types::index::ArtifactIndex {
-            header: stow_types::index::ArtifactIndexHeader {
-                format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
-                target: stow_types::identity::TargetTriple::parse(target).expect("target"),
-                rustc_version: stow_types::identity::WireRustcVersion::parse(rustc_version)
-                    .expect("rustc"),
-                generated_at: "2026-09-24T12:00:00Z".to_owned(),
-                generation: 1,
-                row_count: 1,
-                provisional: false,
-                rustc_full_version: None,
-            },
-            rows: vec![row],
-            build_scripts: Vec::new(),
-            local_programs: Vec::new(),
-        };
-        let slice = super::SliceIndex::new(crate::index::IndexSlice {
-            manifest_digest: Some("sha256:deadline".to_owned()),
-            index: std::sync::Arc::new(index),
-        });
+        let slice = single_row_slice(
+            target,
+            rustc_version,
+            "tiny",
+            semver::Version::new(0, 1, 0),
+            c_metadata,
+            50,
+        );
 
         let env_cache = test_cache().await;
         let mut env = serve_env(&config, &env_cache, target, rustc_version, c_metadata).await;
@@ -10942,22 +11234,7 @@ mod tests {
             package: "tiny".to_owned(),
             version: "0.1.0".to_owned(),
         };
-        let parsed = ParsedRustcArgs::parse(&args(&[
-            "--crate-name",
-            "tiny",
-            "--crate-type",
-            "lib",
-            "--emit",
-            "metadata",
-            "--out-dir",
-            out_dir.to_str().expect("out_dir"),
-            "-C",
-            "metadata=fedcba9876543210",
-            "-C",
-            "extra-filename=-fedcba9876543210",
-            "/root/.cargo/registry/src/index.crates.io-0123abcd/tiny-0.1.0/src/lib.rs",
-        ]))
-        .expect("parse rustc args");
+        let parsed = demo_registry_parsed(&out_dir, "tiny", "0.1.0", c_metadata, &[]);
 
         let started = std::time::Instant::now();
         let request = crate::fetch::FetchRequest {
@@ -10965,9 +11242,18 @@ mod tests {
             rustc_version,
             c_metadata,
         };
+        let invocation_env = crate::daemon::wrapper::InvocationEnv::default();
         let mut tally = super::LookupTally::default();
-        let outcome =
-            super::try_remote_exact_serve(&env, &parsed, &request, &slice, false, &mut tally).await;
+        let outcome = super::try_remote_exact_serve(
+            &env,
+            &parsed,
+            &request,
+            &slice,
+            false,
+            &invocation_env,
+            &mut tally,
+        )
+        .await;
         let elapsed = started.elapsed();
 
         assert!(
@@ -11332,6 +11618,707 @@ mod tests {
         assert_ne!(
             digest_v1, digest_v2,
             "cargo:rustc-env change in Layout::BuildUnit run/stdout must change path source digest"
+        );
+    }
+
+    #[test]
+    fn platform_env_vars_route_public_unit_to_local_only() {
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "itoa",
+            "--crate-type",
+            "lib",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+        ]))
+        .expect("parse");
+        let source = super::UnitSource::CratesIo {
+            package: "itoa".to_owned(),
+            version: "1.0.15".to_owned(),
+        };
+
+        let clean = crate::daemon::wrapper::InvocationEnv::default();
+        assert!(
+            !super::classify_with_invocation_env(
+                &parsed,
+                Ok(source.clone()),
+                &clean,
+                "aarch64-apple-darwin",
+            )
+            .source_local_only()
+        );
+
+        // Empty value is treated as unset (canonical).
+        let empty =
+            crate::daemon::wrapper::InvocationEnv::default().with_var("RUSTC_BOOTSTRAP", "");
+        assert!(
+            !super::classify_with_invocation_env(
+                &parsed,
+                Ok(source.clone()),
+                &empty,
+                "aarch64-apple-darwin",
+            )
+            .source_local_only()
+        );
+
+        for (name, value) in [
+            ("RUSTC_BOOTSTRAP", "1"),
+            ("MACOSX_DEPLOYMENT_TARGET", "13.0"),
+            ("IPHONEOS_DEPLOYMENT_TARGET", "16.0"),
+            (
+                "SDKROOT",
+                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            ),
+            ("SOURCE_DATE_EPOCH", "1700000000"),
+        ] {
+            let env = crate::daemon::wrapper::InvocationEnv::default().with_var(name, value);
+            assert!(
+                super::classify_with_invocation_env(
+                    &parsed,
+                    Ok(source.clone()),
+                    &env,
+                    "aarch64-apple-darwin",
+                )
+                .source_local_only(),
+                "{name}={value} must route unit to LocalOnly"
+            );
+        }
+    }
+
+    fn demo_registry_parsed(
+        out_dir: &std::path::Path,
+        crate_name: &str,
+        version: &str,
+        c_metadata: &str,
+        extra: &[&str],
+    ) -> ParsedRustcArgs {
+        let meta = format!("metadata={c_metadata}");
+        let extra_fn = format!("extra-filename=-{c_metadata}");
+        let src = format!(
+            "/root/.cargo/registry/src/index.crates.io-0123abcd/{crate_name}-{version}/src/lib.rs"
+        );
+        let mut argv = vec![
+            "--crate-name",
+            crate_name,
+            "--crate-type",
+            "lib",
+            "--emit",
+            "metadata",
+            "--out-dir",
+            out_dir.to_str().expect("out_dir"),
+            "-C",
+            meta.as_str(),
+            "-C",
+            extra_fn.as_str(),
+            src.as_str(),
+        ];
+        argv.extend_from_slice(extra);
+        ParsedRustcArgs::parse(&args(&argv)).expect("parse registry args")
+    }
+
+    fn demo_bundle_for(parsed: &ParsedRustcArgs, c_metadata: &str) -> crate::fetch::ArtifactBundle {
+        let mut bundle = crate::artifact_cache::tests::sample_bundle(
+            c_metadata,
+            &format!("lib{}-{c_metadata}.rmeta", parsed.crate_name),
+        );
+        bundle.manifest.config.compile_key =
+            format!("{c_metadata}{c_metadata}{c_metadata}{c_metadata}");
+        bundle.manifest.config.profile =
+            stow_types::public_cache::normalized_cache_profile(parsed).expect("profile");
+        bundle
+    }
+
+    fn native_directives(directives: &[&str]) -> stow_types::artifact::NativeArtifacts {
+        stow_types::artifact::NativeArtifacts {
+            static_libs: Vec::new(),
+            cargo_directives: directives.iter().map(|line| (*line).to_owned()).collect(),
+            dep_env_vars: std::collections::BTreeMap::new(),
+            out_dir_files: Vec::new(),
+            original_out_dir: PathBuf::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rustc_full_version_mismatch_refuses_public_ghcr_serving() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("deps");
+        std::fs::create_dir_all(&out_dir).expect("create deps");
+        let stub = crate::test_edge::serve(Vec::new());
+        let mut config = env_base_test_config(&dir);
+        stub.configure(&mut config);
+        config.artifact_cache_max_bytes = u64::MAX;
+
+        let (target, rustc_version, c_metadata) =
+            ("aarch64-apple-darwin", "1.91.1", "0123456789abcdef");
+        let official_full = "rustc 1.91.1 (ed61e7d7e 2025-11-07)";
+        let distro_full = "rustc 1.91.1 (distro-patched 2025-11-08)";
+
+        let mut row = crate::index::index_test_row(c_metadata);
+        row.crate_name = stow_types::identity::CrateName::parse("demo").expect("crate");
+        row.version = stow_types::identity::CrateVersion::new(semver::Version::new(1, 0, 0));
+        row.compile_key = format!("{c_metadata}{c_metadata}{c_metadata}{c_metadata}");
+        let index = stow_types::index::ArtifactIndex {
+            header: stow_types::index::ArtifactIndexHeader {
+                format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
+                target: stow_types::identity::TargetTriple::parse(target).expect("target"),
+                rustc_version: stow_types::identity::WireRustcVersion::parse(rustc_version)
+                    .expect("rustc"),
+                generated_at: "2026-09-24T12:00:00Z".to_owned(),
+                generation: 1,
+                row_count: 1,
+                provisional: false,
+                rustc_full_version: Some(official_full.to_owned()),
+            },
+            rows: vec![row],
+            build_scripts: Vec::new(),
+            local_programs: Vec::new(),
+        };
+        crate::index::write_cached_test_slice(&config, target, rustc_version, &index)
+            .await
+            .expect("write cached slice");
+
+        let parsed = demo_registry_parsed(&out_dir, "demo", "1.0.0", c_metadata, &[]);
+        let bundle = demo_bundle_for(&parsed, c_metadata);
+        let req = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata,
+        };
+        crate::verify::store_downloaded_bundle_with_trust_marker(&config, &req, &bundle)
+            .await
+            .expect("store crates-io bundle");
+
+        let settled = std::sync::Arc::new(crate::facade::ServeMapSignal::settled());
+        let ctx = serve_ctx(&settled);
+        let inv_env = crate::daemon::wrapper::InvocationEnv::default();
+        let source = super::UnitSource::CratesIo {
+            package: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+
+        let matching_tc = crate::toolchain::BuildToolchain::for_tests_with_full_version(
+            target,
+            rustc_version,
+            official_full,
+        )
+        .await;
+        let matching_cache = super::WrapperEnvCache::for_session(Some(config.clone()), matching_tc);
+        let mut matching_env =
+            serve_env(&config, &matching_cache, target, rustc_version, c_metadata).await;
+        matching_env.source = source.clone();
+        let mut tally = super::LookupTally::default();
+        let matched =
+            super::lookup_chain(&parsed, &matching_env, &ctx, true, &inv_env, &mut tally).await;
+        assert!(
+            matches!(matched, super::RemoteServe::Served(_)),
+            "got {matched:?}"
+        );
+
+        let distro_tc = crate::toolchain::BuildToolchain::for_tests_with_full_version(
+            target,
+            rustc_version,
+            distro_full,
+        )
+        .await;
+        let distro_cache = super::WrapperEnvCache::for_session(Some(config.clone()), distro_tc);
+        let mut distro_env =
+            serve_env(&config, &distro_cache, target, rustc_version, c_metadata).await;
+        distro_env.source = source;
+        let mut distro_tally = super::LookupTally::default();
+        let refused = super::lookup_chain(
+            &parsed,
+            &distro_env,
+            &ctx,
+            true,
+            &inv_env,
+            &mut distro_tally,
+        )
+        .await;
+        assert!(
+            matches!(refused, super::RemoteServe::Bypass),
+            "got {refused:?}"
+        );
+        assert!(stub.requests().is_empty(), "saw {:?}", stub.requests());
+    }
+
+    async fn store_and_try_serve_cached_public(
+        parsed: &ParsedRustcArgs,
+        source: &super::UnitSource,
+        req: &crate::fetch::FetchRequest<'_>,
+        bundle: &crate::fetch::ArtifactBundle,
+        inv_env: &crate::daemon::wrapper::InvocationEnv,
+        tally: &mut super::LookupTally,
+    ) -> bool {
+        let cache_dir = tempfile::tempdir().expect("cache tempdir");
+        let mut config = env_base_test_config(&cache_dir);
+        config.artifact_cache_max_bytes = u64::MAX;
+        drop(
+            crate::verify::store_downloaded_bundle_with_trust_marker(&config, req, bundle)
+                .await
+                .expect("store remote bundle"),
+        );
+        let loaded = crate::artifact_cache::load_cached_bundle_in_tiers(
+            &config,
+            req,
+            &[crate::state_db::CacheTier::CratesIo],
+        )
+        .await
+        .expect("load cached")
+        .expect("cached entry present");
+        super::try_serve_loaded_local_cached_bundle_with_memo(
+            &config,
+            parsed,
+            source,
+            req,
+            inv_env,
+            super::EntryOrigin::ExactKey,
+            loaded,
+            super::ClosureMemo::default(),
+            tally,
+        )
+        .await
+        .is_some()
+    }
+
+    #[tokio::test]
+    async fn exact_public_serve_rejects_mismatched_native_build_script_directives() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("debug/deps");
+        let build_out = dir.path().join("debug/build/demo-0123456789abcdef/out");
+        std::fs::create_dir_all(&out_dir).expect("create deps");
+        std::fs::create_dir_all(&build_out).expect("create build out");
+        std::fs::write(
+            build_out.parent().expect("build dir").join("output"),
+            "cargo:rustc-env=SYS_VERSION=local-2.0\ncargo:rustc-link-lib=dylib=localfoo\n",
+        )
+        .expect("write local build-script output");
+
+        let (target, rustc_version, c_metadata) =
+            ("aarch64-apple-darwin", "1.91.1", "0123456789abcdef");
+        let mut parsed = demo_registry_parsed(&out_dir, "demo", "1.0.0", c_metadata, &[]);
+        parsed.build_script_out_dir = Some(build_out);
+
+        let mut mismatched = demo_bundle_for(&parsed, c_metadata);
+        mismatched.manifest.config.native = Some(native_directives(&[
+            "cargo:rustc-env=SYS_VERSION=ci-1.0",
+            "cargo:rustc-link-lib=dylib=localfoo",
+        ]));
+
+        let req = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata,
+        };
+        let source = super::UnitSource::CratesIo {
+            package: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+        let inv_env = crate::daemon::wrapper::InvocationEnv::default();
+        let mut tally = super::LookupTally::default();
+        assert!(
+            !store_and_try_serve_cached_public(
+                &parsed,
+                &source,
+                &req,
+                &mismatched,
+                &inv_env,
+                &mut tally,
+            )
+            .await
+        );
+
+        let mut config = env_base_test_config(&dir);
+        config.artifact_cache_max_bytes = u64::MAX;
+        let env_cache = test_cache().await;
+        let mut env = serve_env(&config, &env_cache, target, rustc_version, c_metadata).await;
+        env.source = source.clone();
+        let slice = single_row_slice(
+            target,
+            rustc_version,
+            "demo",
+            semver::Version::new(1, 0, 0),
+            c_metadata,
+            2_000,
+        );
+        let downloaded = super::try_serve_downloaded_bundle(
+            &env,
+            &parsed,
+            &req,
+            &mismatched,
+            &slice,
+            &inv_env,
+            &mut tally,
+        )
+        .await;
+        assert!(downloaded.is_none());
+        assert!(
+            tally.failures.is_empty(),
+            "mismatched native directives must reject before signature verification: {:?}",
+            tally.failures
+        );
+
+        let mut matching = mismatched;
+        matching.manifest.config.native = Some(native_directives(&[
+            "cargo:rustc-env=SYS_VERSION=local-2.0",
+            "cargo:rustc-link-lib=dylib=localfoo",
+        ]));
+        assert!(
+            store_and_try_serve_cached_public(
+                &parsed, &source, &req, &matching, &inv_env, &mut tally,
+            )
+            .await
+        );
+    }
+
+    async fn store_prefetched_test_bundle(
+        config: &crate::StowConfig,
+        req: &crate::fetch::FetchRequest<'_>,
+        bundle: crate::fetch::ArtifactBundle,
+    ) {
+        let (ver, policy) = crate::verify::trust_marker_for(config);
+        let staged =
+            crate::artifact_cache::stage_prefetched_bundle_files(config, req, bundle, ver, policy)
+                .await
+                .expect("stage prefetched bundle");
+        let outcomes =
+            crate::artifact_cache::commit_staged_prefetched_bundles(config, vec![staged]).await;
+        assert!(outcomes.len() == 1 && outcomes[0].1.is_ok());
+    }
+
+    #[tokio::test]
+    async fn coalesced_inflight_remote_serve_enforces_real_invocation_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("deps");
+        std::fs::create_dir_all(&out_dir).expect("create deps");
+        let stub = crate::test_edge::serve(Vec::new());
+        let mut config = env_base_test_config(&dir);
+        stub.configure(&mut config);
+        config.artifact_cache_max_bytes = u64::MAX;
+
+        let (target, rustc_version, c_metadata) =
+            ("aarch64-apple-darwin", "1.91.1", "0123456789abcdef");
+        let parsed = demo_registry_parsed(&out_dir, "demo", "1.0.0", c_metadata, &[]);
+        let mut bundle = demo_bundle_for(&parsed, c_metadata);
+        bundle.manifest.config.env_deps = vec![stow_types::rustc::EnvDep {
+            name: "BUILD_MODE".to_owned(),
+            value: Some("expected".to_owned()),
+        }];
+
+        let slice = single_row_slice(
+            target,
+            rustc_version,
+            "demo",
+            semver::Version::new(1, 0, 0),
+            c_metadata,
+            2_000,
+        );
+        let env_cache = test_cache().await;
+        let mut env = serve_env(&config, &env_cache, target, rustc_version, c_metadata).await;
+        env.source = super::UnitSource::CratesIo {
+            package: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+
+        let inflight_key =
+            crate::prefetch::InflightPrefetchKey::new(target, rustc_version, c_metadata);
+        let crate::prefetch::InflightSlot::Owner(guard) =
+            config.inflight_prefetches.try_begin(inflight_key)
+        else {
+            panic!("test owns the initial inflight slot");
+        };
+        let store_config = config.clone();
+        let store_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let req = crate::fetch::FetchRequest {
+                target,
+                rustc_version,
+                c_metadata,
+            };
+            store_prefetched_test_bundle(&store_config, &req, bundle).await;
+            guard.mark_stored();
+        });
+
+        let req = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata,
+        };
+        let wrong_env =
+            crate::daemon::wrapper::InvocationEnv::default().with_var("BUILD_MODE", "different");
+        let mut tally = super::LookupTally::default();
+        let outcome = super::try_remote_exact_serve(
+            &env, &parsed, &req, &slice, false, &wrong_env, &mut tally,
+        )
+        .await;
+        store_task.await.expect("store task joins");
+        assert!(
+            matches!(outcome, super::RemoteServe::Bypass),
+            "got {outcome:?}"
+        );
+
+        let right_env =
+            crate::daemon::wrapper::InvocationEnv::default().with_var("BUILD_MODE", "expected");
+        let loaded = crate::artifact_cache::load_cached_bundle_in_tiers(
+            &config,
+            &req,
+            &[crate::state_db::CacheTier::CratesIo],
+        )
+        .await
+        .expect("load stored")
+        .expect("stored entry present");
+        let served = super::try_serve_loaded_local_cached_bundle_with_memo(
+            &config,
+            &parsed,
+            &env.source,
+            &req,
+            &right_env,
+            super::EntryOrigin::ExactKey,
+            loaded,
+            super::ClosureMemo::default(),
+            &mut tally,
+        )
+        .await;
+        assert!(served.is_some());
+    }
+
+    #[test]
+    fn unused_externs_remote_silent_respects_lint_flags() {
+        let source = super::UnitSource::CratesIo {
+            package: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+        for extra in [
+            ["-D", "unused_crate_dependencies"],
+            ["-D", "rustc::unused_crate_dependencies"],
+            ["-D", "warnings"],
+            ["-W", "unused_crate_dependencies"],
+            ["--cap-lints", "warn"],
+        ] {
+            let parsed = ParsedRustcArgs::parse(&args(&[
+                "--crate-name",
+                "demo",
+                "--json=artifacts,unused-externs-silent",
+                extra[0],
+                extra[1],
+            ]))
+            .expect("parse");
+            assert_eq!(
+                super::resolve_served_unused_externs(
+                    &parsed,
+                    crate::artifact_cache::ArtifactProvenance::Remote,
+                    None,
+                    &source,
+                ),
+                None,
+                "remote silent bypass must refuse {extra:?}"
+            );
+        }
+
+        let canonical = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--json=artifacts,unused-externs-silent",
+            "--cap-lints",
+            "allow",
+            "--force-warn=unused_crate_dependencies",
+        ]))
+        .expect("parse canonical");
+        assert_eq!(
+            super::resolve_served_unused_externs(
+                &canonical,
+                crate::artifact_cache::ArtifactProvenance::Remote,
+                None,
+                &source,
+            ),
+            Some(&[][..])
+        );
+    }
+
+    #[tokio::test]
+    async fn unused_externs_rejection_precedes_closure_alias_materialization() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("deps");
+        std::fs::create_dir_all(&out_dir).expect("create deps");
+        let mut config = env_base_test_config(&dir);
+        config.artifact_cache_max_bytes = u64::MAX;
+
+        let (target, rustc_version) = ("aarch64-apple-darwin", "1.91.1");
+        let dep_meta = "1111222233334444";
+        let dep_compile_key = format!("{dep_meta}{dep_meta}{dep_meta}{dep_meta}");
+        let dep_bundle_file = format!("libdep_leaf-{dep_meta}.rmeta");
+        let mut dep_bundle =
+            crate::artifact_cache::tests::sample_bundle(dep_meta, &dep_bundle_file);
+        dep_bundle.manifest.config.crate_name =
+            stow_types::identity::CrateName::parse("dep_leaf").expect("crate");
+        dep_bundle.manifest.config.compile_key = dep_compile_key.clone();
+        crate::verify::store_downloaded_bundle_with_trust_marker(
+            &config,
+            &crate::fetch::FetchRequest {
+                target,
+                rustc_version,
+                c_metadata: dep_meta,
+            },
+            &dep_bundle,
+        )
+        .await
+        .expect("store dep bundle");
+
+        let main_meta = "5555666677778888";
+        let parsed = demo_registry_parsed(
+            &out_dir,
+            "demo",
+            "1.0.0",
+            main_meta,
+            &[
+                "--json=artifacts,unused-externs-silent",
+                "-D",
+                "rustc::unused_crate_dependencies",
+            ],
+        );
+        let mut main_bundle = demo_bundle_for(&parsed, main_meta);
+        main_bundle.manifest.config.dependency_compile_keys_json =
+            serde_json::to_string(&[stow_types::identity::DependencyCompileKeyIdentity {
+                crate_name: stow_types::identity::CrateName::parse("dep_leaf").expect("crate"),
+                compile_key: dep_compile_key,
+            }])
+            .expect("serialize deps");
+
+        let env_cache = test_cache().await;
+        let mut env = serve_env(&config, &env_cache, target, rustc_version, main_meta).await;
+        env.source = super::UnitSource::CratesIo {
+            package: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+        let slice = single_row_slice(
+            target,
+            rustc_version,
+            "demo",
+            semver::Version::new(1, 0, 0),
+            main_meta,
+            2_000,
+        );
+        let req = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata: main_meta,
+        };
+        let inv_env = crate::daemon::wrapper::InvocationEnv::default();
+        let mut tally = super::LookupTally::default();
+        assert!(
+            super::try_serve_verified_downloaded_bundle(
+                &env,
+                &parsed,
+                &req,
+                &main_bundle,
+                &slice,
+                &inv_env,
+                &mut tally,
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            !out_dir.join(&dep_bundle_file).exists(),
+            "rejected downloaded bundle must not materialize dependency closure aliases into out_dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_tracked_env_deps_and_store_local_build_refuse_units_without_dep_info() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("deps");
+        std::fs::create_dir_all(&out_dir).expect("create deps");
+        let config = env_base_test_config(&dir);
+
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "rlib",
+            "--emit",
+            "metadata",
+            "--target",
+            "aarch64-apple-darwin",
+            "--out-dir",
+            out_dir.to_str().expect("out_dir"),
+            "-C",
+            "metadata=cargo1234567890",
+            "-C",
+            "extra-filename=-cargo1234567890",
+        ]))
+        .expect("parse");
+        let rmeta = parsed.output_rmeta_path().expect("rmeta");
+        std::fs::write(&rmeta, b"demo-rmeta").expect("write rmeta");
+
+        assert!(
+            super::read_tracked_env_deps(&parsed)
+                .await
+                .expect("read_tracked_env_deps")
+                .is_none(),
+            "without --emit=dep-info, read_tracked_env_deps must return None"
+        );
+
+        let stable_meta = "0123456789abcdef";
+        let identity = stow_types::public_cache::StableUnitIdentity {
+            compile_key: format!("{stable_meta}{stable_meta}"),
+            c_metadata: stable_meta.to_owned(),
+            extra_filename: format!("-{stable_meta}"),
+            crate_name: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+            source: super::UnitSource::CratesIo {
+                package: "demo".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            reach: stow_types::public_cache::Reach::LocalOnly,
+        };
+        let stable_parsed = crate::inject::parsed_with_stable_identity(
+            &parsed,
+            stable_meta,
+            &identity.extra_filename,
+        );
+        let mut outputs = crate::artifact_cache::local_build_output_specs(
+            &parsed,
+            &stable_parsed,
+            "aarch64-apple-darwin",
+        )
+        .expect("specs");
+        crate::artifact_cache::hash_local_build_outputs_sync(&mut outputs).expect("hash");
+        let mut build = crate::artifact_cache::LocalBuildArtifact {
+            target: "aarch64-apple-darwin".to_owned(),
+            rustc_version: "1.91.1".to_owned(),
+            identity,
+            reach: stow_types::public_cache::Reach::LocalOnly,
+            features_json: "[]".to_owned(),
+            dependencies: crate::artifact_cache::ResolvedDependencies {
+                c_metadata_json: "[]".to_owned(),
+                externs: Vec::new(),
+                reach: stow_types::public_cache::Reach::LocalOnly,
+            },
+            outputs,
+            env_deps: Vec::new(),
+            unused_externs: None,
+            compile_millis: 10,
+        };
+
+        super::store_local_build(&config, &parsed, &mut build, "aarch64-apple-darwin")
+            .await
+            .expect("store_local_build skips cleanly without dep-info");
+        let loaded = crate::artifact_cache::load_cached_bundle_in_tiers(
+            &config,
+            &crate::fetch::FetchRequest {
+                target: "aarch64-apple-darwin",
+                rustc_version: "1.91.1",
+                c_metadata: stable_meta,
+            },
+            &[crate::state_db::CacheTier::Local],
+        )
+        .await
+        .expect("check local tier");
+        assert!(
+            loaded.is_none(),
+            "unit without dep-info must not be stored into the local cache"
         );
     }
 }

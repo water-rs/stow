@@ -39,10 +39,10 @@ use crate::state_db::now_millis;
 use crate::toolchain::BuildToolchain;
 use crate::{
     AnalysisFacts, BuildContext, Outcome, PostCompile, ResolutionDone, UnitOutcome,
-    WrapperEnvCache, artifact_cache, classify_invocation, classify_or_log, decide_rustc_invocation,
-    describes_compile_unit, detect_unit_source, finish_rustc_compile, miss_journal,
-    record_local_build_mark, record_unit_outcome, registry_unit_identity,
-    resolve_native_target_cpu, rustc_args,
+    WrapperEnvCache, artifact_cache, classify_invocation, classify_or_log,
+    classify_with_invocation_env, decide_rustc_invocation, describes_compile_unit,
+    detect_unit_source, finish_rustc_compile, miss_journal, record_local_build_mark,
+    record_unit_outcome, registry_unit_identity, resolve_native_target_cpu, rustc_args,
 };
 use handler::{CONNECTION_DRAIN_BUDGET, Decision, Handler, InFlightUnits, Reports};
 use invocation::{OutputRoots, Refusal, VerifiedInvocation};
@@ -695,7 +695,7 @@ impl<O: Origin> Session<O> {
         };
         match source {
             Ok(source) => {
-                let class = parsed.unit_class(source, post.env.primary_package, &target);
+                let class = classify_with_invocation_env(&parsed, source, &post.env, &target);
                 // Only a publicly-missable unit counts: a git source or
                 // extra codegen could never have been served remotely,
                 // so its local compile is not a cache miss (stow#1006).
@@ -882,7 +882,8 @@ impl<O: Origin> Handler for Session<O> {
     ) -> Decision<Self::Pending> {
         self.origin.planned(&invocation_env);
         let args = invocation.into_args();
-        let classified = classify_invocation(&args, invocation_env.cargo_bin_name);
+        let cwd = invocation_env.cwd().ok().flatten();
+        let classified = classify_invocation(&args, cwd.as_deref(), invocation_env.cargo_bin_name);
         if !self.resolution_done.has_completed() && describes_compile_unit(&classified) {
             self.resolution_done.complete();
         }
@@ -919,7 +920,14 @@ impl<O: Origin> Handler for Session<O> {
         // reads from the dependent's plan.
         self.ctx.in_flight.wait_for_exited_externs(&parsed).await;
         let wrap_build_script_exe = self.eligible_build_script_exe(&parsed, &invocation_env);
-        match decide_rustc_invocation(parsed, &self.env_cache, &self.ctx, &invocation_env).await {
+        match Box::pin(decide_rustc_invocation(
+            parsed,
+            &self.env_cache,
+            &self.ctx,
+            &invocation_env,
+        ))
+        .await
+        {
             Outcome::Served(notifications) => {
                 if let Some(exe_path) = wrap_build_script_exe.as_deref() {
                     Self::wrap_build_script_exe(exe_path);

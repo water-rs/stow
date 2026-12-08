@@ -341,6 +341,7 @@ mod tests {
             target_given: false,
             host_target: "x86_64-unknown-linux-gnu".to_owned(),
             rustc_version: "1.99.0".to_owned(),
+            rustc_full_version: "rustc 1.99.0 (000000000 2026-01-01)".to_owned(),
         }
     }
 

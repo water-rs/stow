@@ -238,6 +238,11 @@ pub fn parsed_with_stable_identity(
 ) -> ParsedRustcArgs {
     let mut stable = parsed.clone();
     stable.c_metadata = Some(c_metadata.to_owned());
+    if let Some(first) = stable.c_metadata_values.first_mut() {
+        c_metadata.clone_into(first);
+    } else {
+        stable.c_metadata_values.push(c_metadata.to_owned());
+    }
     stable.extra_filename.clone_from(&extra_filename.to_owned());
     stable
 }
@@ -1071,17 +1076,22 @@ mod tests {
         ParsedRustcArgs {
             crate_name: "itoa".to_owned(),
             crate_types: vec!["lib".to_owned()],
+            edition: None,
             features: BTreeSet::default(),
             cfgs: BTreeSet::default(),
             cfg_args: Vec::new(),
+            check_cfgs: Vec::new(),
             emit: BTreeSet::default(),
             json: BTreeSet::default(),
             unused_externs_lint_flags: Vec::new(),
+            cap_lints: Vec::new(),
+            lint_flags: Vec::new(),
             input_path: Some(PathBuf::from(
                 "/root/.cargo/registry/src/index.crates.io-0123abcd/itoa-1.0.18/src/lib.rs",
             )),
             target: Some("aarch64-apple-darwin".to_owned()),
             c_metadata: Some("expected".to_owned()),
+            c_metadata_values: vec!["expected".to_owned()],
             out_dir: Some(out_dir.to_path_buf()),
             extra_filename: "-expected".to_owned(),
             opt_level: Some("0".to_owned()),
@@ -1091,9 +1101,15 @@ mod tests {
             overflow_checks: None,
             strip: None,
             native_search_paths: Vec::new(),
+            library_search_paths: Vec::new(),
+            link_libs: Vec::new(),
+            bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
             extern_crates: Vec::new(),
+            bare_externs: Vec::new(),
+            uncacheable_flags: Vec::new(),
+            unrecognized_flags: Vec::new(),
             embed_metadata: None,
             embed_bitcode: false,
             extra_codegen: Vec::new(),
@@ -1155,6 +1171,7 @@ mod tests {
                     sha256: "deadbeef".to_owned(),
                 }],
                 native: None,
+                env_deps: Vec::new(),
                 native_archive: None,
             },
             sigstore_signatures: Vec::new(),
@@ -1177,6 +1194,7 @@ mod tests {
             dependency_compile_keys_json: manifest.config.dependency_compile_keys_json.clone(),
             dependency_instances_json: "[]".to_owned(),
             env_deps: Vec::new(),
+            native: None,
             unused_externs: None,
             compile_millis: manifest.config.compile_millis,
             size_bytes: 0,

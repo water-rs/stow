@@ -444,7 +444,9 @@ async fn analyze_or_warn(
 /// with no index before anyone noticed.
 async fn warn_when_no_index_covers_the_toolchain(config: &StowConfig, project: &ProjectFacts) {
     let cached = index::cached_slice(config, &project.target, &project.rustc_version).await;
-    if matches!(cached, Ok(Some(_))) {
+    if let Ok(Some(slice)) = cached
+        && crate::index_slice_matches_toolchain(&slice.index.header, &project.rustc_full_version)
+    {
         return;
     }
     log_nonfatal_result(
@@ -664,6 +666,7 @@ fn build_mirror_project_facts(
         target_given: project.target_given,
         host_target: project.host_target.clone(),
         rustc_version: project.rustc_version.clone(),
+        rustc_full_version: project.rustc_full_version.clone(),
     })
 }
 
@@ -877,6 +880,10 @@ pub struct ProjectFacts {
     /// a `--target` build (stow#317) and not a target-to-runner mapping.
     pub host_target: String,
     pub rustc_version: String,
+    /// Full first line of `rustc -vV` (`rustc <release> (<commit> <date>)`),
+    /// compared against `ArtifactIndexHeader.rustc_full_version` before serving
+    /// public GHCR slices (`stow#1878`).
+    pub rustc_full_version: String,
 }
 
 impl ProjectFacts {
@@ -1159,9 +1166,11 @@ impl PendingProjectContext {
         // The compiling rustc's own `host:` — build scripts and proc
         // macros compile for it — out of the shared `-vV` the build's
         // other facts already came from (stow#317).
-        let host_target = host_vv
-            .and_then(|vv| crate::rustc_args::vv_host(&vv))
+        let vv = host_vv.map_err(|error| stow_types::stow_error!("detect rustc -vV: {error}"))?;
+        let host_target = crate::rustc_args::vv_host(&vv)
             .map_err(|error| stow_types::stow_error!("detect rustc host target: {error}"))?;
+        let rustc_full_version = crate::rustc_args::vv_full_version(&vv)
+            .map_err(|error| stow_types::stow_error!("detect rustc full version: {error}"))?;
         let foreground = foreground?;
         Ok(ProjectContext {
             facts: ProjectFacts {
@@ -1176,6 +1185,7 @@ impl PendingProjectContext {
                 target_given: self.resolved_target.is_some(),
                 host_target,
                 rustc_version,
+                rustc_full_version,
             },
             env: self.env,
             mold,
@@ -2332,7 +2342,9 @@ async fn ensure_consumer_slices(
         host_fetch,
     );
     let host_slice = match host {
-        Ok(host_slice) => host_slice,
+        Ok(host_slice) => host_slice.filter(|slice| {
+            crate::index_slice_matches_toolchain(&slice.index.header, &project.rustc_full_version)
+        }),
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -2341,7 +2353,16 @@ async fn ensure_consumer_slices(
             None
         }
     };
-    Ok((slice?, host_slice))
+    let mut slice = slice?;
+    if !crate::index_slice_matches_toolchain(&slice.index.header, &project.rustc_full_version) {
+        slice.index = std::sync::Arc::new(stow_types::index::ArtifactIndex {
+            header: slice.index.header.clone(),
+            rows: Vec::new(),
+            build_scripts: Vec::new(),
+            local_programs: Vec::new(),
+        });
+    }
+    Ok((slice, host_slice))
 }
 
 /// The filesystem half of [`ensure_consumer_slices`]: the verified cached
@@ -2369,7 +2390,9 @@ async fn cached_consumer_slices(
         host_fetch,
     );
     let host_slice = match host {
-        Ok(host_slice) => host_slice,
+        Ok(host_slice) => host_slice.filter(|slice| {
+            crate::index_slice_matches_toolchain(&slice.index.header, &project.rustc_full_version)
+        }),
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -2378,7 +2401,9 @@ async fn cached_consumer_slices(
             None
         }
     };
-    let slice = slice?;
+    let slice = slice?.filter(|slice| {
+        crate::index_slice_matches_toolchain(&slice.index.header, &project.rustc_full_version)
+    });
     // "Pending" is a fetch fact, not an absence fact: the enrichment's
     // `ensure_slice` consults the registry whenever the pointer is
     // missing, stale past `index_refresh_interval`, or the interval is
@@ -6054,6 +6079,7 @@ mod tests {
             target_given: false,
             host_target: "aarch64-apple-darwin".to_owned(),
             rustc_version: "1.91.1".to_owned(),
+            rustc_full_version: "rustc 1.91.1 (000000000 2026-01-01)".to_owned(),
         }
     }
 

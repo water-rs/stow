@@ -570,6 +570,7 @@ fn artifact_config(plan: &PlannedArtifact) -> ArtifactBlobConfig {
             .map(|output| output.bundle_file.clone())
             .collect(),
         native: plan.native.clone(),
+        env_deps: plan.env_deps.clone(),
         native_archive: None,
     }
 }

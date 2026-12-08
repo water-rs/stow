@@ -218,6 +218,29 @@ impl InvocationEnv {
             })
     }
 
+    /// Whether this invocation carries any explicit non-empty rustc-altering
+    /// platform environment variable (`RUSTC_BOOTSTRAP`,
+    /// `MACOSX_DEPLOYMENT_TARGET`, `IPHONEOS_DEPLOYMENT_TARGET`, `SDKROOT`,
+    /// `SOURCE_DATE_EPOCH`) that prevents serving from the canonical public
+    /// GHCR cache (`stow#1878`).
+    #[must_use]
+    pub fn has_non_canonical_platform_env(&self) -> bool {
+        const PLATFORM_ENV_VARS: [&str; 5] = [
+            "RUSTC_BOOTSTRAP",
+            "MACOSX_DEPLOYMENT_TARGET",
+            "IPHONEOS_DEPLOYMENT_TARGET",
+            "SDKROOT",
+            "SOURCE_DATE_EPOCH",
+        ];
+        PLATFORM_ENV_VARS
+            .iter()
+            .any(|name| match self.lookup_var(name) {
+                None => false,
+                Some(Some(value)) => !value.is_empty(),
+                Some(None) => true,
+            })
+    }
+
     /// Return a copy with `(name, value)` added or replaced in `vars`.
     #[cfg(test)]
     #[must_use]
