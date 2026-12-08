@@ -46,6 +46,20 @@ pub async fn write_artifacts(
     host: &str,
     writers: OutputDirWriters,
 ) -> stow_types::error::Result<()> {
+    write_artifacts_with_tracked_files(parsed, bundle, host, writers, None).await
+}
+
+/// Materialize a cached bundle's outputs, per-entry-key stable aliases, and
+/// `.d` dep-info file (populating `tracked_files` when supplied from a single
+/// compiler-driven discovery pass, failing closed if `.d` cannot be written)
+/// (`stow#1880`).
+pub async fn write_artifacts_with_tracked_files(
+    parsed: &ParsedRustcArgs,
+    bundle: &CachedArtifactBundle,
+    host: &str,
+    writers: OutputDirWriters,
+    tracked_files: Option<&[std::path::PathBuf]>,
+) -> stow_types::error::Result<()> {
     let out_dir = parsed
         .out_dir
         .as_ref()
@@ -62,7 +76,7 @@ pub async fn write_artifacts(
         }
     }
     materialize_cached_bundle_stable_aliases(parsed, bundle, host, writers).await?;
-    write_dep_info(parsed, &bundle.env_deps).await?;
+    write_dep_info(parsed, tracked_files, &bundle.env_deps).await?;
     Ok(())
 }
 
@@ -128,7 +142,7 @@ pub async fn materialize_original_outputs(
                 source_path.display()
             ));
         }
-        let original_path = original_output_path(out_dir, file)?;
+        let original_path = closure_output_path(out_dir, bundle, file)?;
         materialize_bundle_output_paths(
             &source_path,
             &original_path,
@@ -145,31 +159,48 @@ pub async fn materialize_original_outputs(
 pub async fn materialize_local_build_stable_aliases(
     parsed: &ParsedRustcArgs,
     identity: &StableUnitIdentity,
+    alias_extra_filename: &str,
     host: &str,
     writers: OutputDirWriters,
 ) -> stow_types::error::Result<()> {
     let stable_parsed =
-        parsed_with_stable_identity(parsed, &identity.c_metadata, &identity.extra_filename);
+        parsed_with_stable_identity(parsed, &identity.c_metadata, alias_extra_filename);
 
     materialize_optional_local_alias(
         parsed.output_rlib_path(),
         stable_parsed.output_rlib_path(),
+        false,
         writers,
     )
     .await?;
     materialize_optional_local_alias(
         parsed.output_rmeta_path(),
         stable_parsed.output_rmeta_path(),
+        false,
         writers,
     )
     .await?;
+    // When `before_compile_receipt` wrapped a freshly compiled build-script
+    // binary into `<exe>.stow-real`, clone the real compiled binary rather
+    // than the stow thin-client launcher (`stow#1880`).
+    let linked_source = parsed
+        .output_linked_image_path(host)
+        .map_err(stow_types::error::Error::msg)?
+        .map(|source| {
+            if parsed.is_build_script() {
+                let real_path = crate::wrapper_shim::build_script_real_path(&source);
+                if real_path.is_file() {
+                    return real_path;
+                }
+            }
+            source
+        });
     materialize_optional_local_alias(
-        parsed
-            .output_linked_image_path(host)
-            .map_err(stow_types::error::Error::msg)?,
+        linked_source,
         stable_parsed
             .output_linked_image_path(host)
             .map_err(stow_types::error::Error::msg)?,
+        parsed.is_build_script(),
         writers,
     )
     .await?;
@@ -180,6 +211,7 @@ pub async fn materialize_local_build_stable_aliases(
         stable_parsed
             .output_staticlib_path(host)
             .map_err(stow_types::error::Error::msg)?,
+        false,
         writers,
     )
     .await?;
@@ -193,18 +225,21 @@ async fn materialize_cached_bundle_stable_aliases(
     writers: OutputDirWriters,
 ) -> stow_types::error::Result<()> {
     let stable_c_metadata = stable_c_metadata_for_compile_key(&bundle.compile_key)?;
+    let alias_id = bundle.stable_alias_identity()?;
     let stable_parsed =
-        parsed_with_stable_identity(parsed, &stable_c_metadata, &format!("-{stable_c_metadata}"));
+        parsed_with_stable_identity(parsed, &stable_c_metadata, &format!("-{alias_id}"));
 
     materialize_optional_local_alias(
         parsed.output_rlib_path(),
         stable_parsed.output_rlib_path(),
+        false,
         writers,
     )
     .await?;
     materialize_optional_local_alias(
         parsed.output_rmeta_path(),
         stable_parsed.output_rmeta_path(),
+        false,
         writers,
     )
     .await?;
@@ -215,6 +250,7 @@ async fn materialize_cached_bundle_stable_aliases(
         stable_parsed
             .output_linked_image_path(host)
             .map_err(stow_types::error::Error::msg)?,
+        parsed.is_build_script(),
         writers,
     )
     .await?;
@@ -225,6 +261,7 @@ async fn materialize_cached_bundle_stable_aliases(
         stable_parsed
             .output_staticlib_path(host)
             .map_err(stow_types::error::Error::msg)?,
+        false,
         writers,
     )
     .await?;
@@ -250,6 +287,7 @@ pub fn parsed_with_stable_identity(
 async fn materialize_optional_local_alias(
     source_path: Option<std::path::PathBuf>,
     alias_path: Option<std::path::PathBuf>,
+    executable: bool,
     writers: OutputDirWriters,
 ) -> stow_types::error::Result<()> {
     let (Some(source_path), Some(alias_path)) = (source_path, alias_path) else {
@@ -261,8 +299,7 @@ async fn materialize_optional_local_alias(
     if !source_path.exists() {
         return Ok(());
     }
-    // The alias is a clone of this build's own output and keeps its mode.
-    write_cached_output(&source_path, &alias_path, None, false, writers).await
+    write_cached_output(&source_path, &alias_path, None, executable, writers).await
 }
 
 pub fn expected_output_path(
@@ -322,6 +359,38 @@ pub fn original_output_path(
         ));
     }
     Ok(out_dir.join(file_name))
+}
+
+/// Output path used when materializing a closure dependency (or recording its
+/// materialized alias) in `out_dir`: remote bundles keep their published CI
+/// filename, while local entries substitute their full per-entry-key alias
+/// suffix (`-{entry_key}`) so fingerprinted/env-scoped variants sharing one
+/// `c_metadata` never overwrite each other in `deps/` (`stow#1880`).
+pub fn closure_output_path(
+    out_dir: &std::path::Path,
+    bundle: &CachedArtifactBundle,
+    file: &ArtifactBundleFile,
+) -> stow_types::error::Result<std::path::PathBuf> {
+    let original = original_output_path(out_dir, file)?;
+    if bundle.provenance != crate::artifact_cache::ArtifactProvenance::Local {
+        return Ok(original);
+    }
+    let alias_id = bundle.stable_alias_identity()?;
+    if alias_id == bundle.c_metadata {
+        return Ok(original);
+    }
+    let old_suffix = format!("-{}", bundle.c_metadata);
+    let aliased_name = file.file_name.rsplit_once(&old_suffix).map_or_else(
+        || file.file_name.clone(),
+        |(prefix, ext)| format!("{prefix}-{alias_id}{ext}"),
+    );
+    let aliased = std::path::Path::new(&aliased_name);
+    if aliased.components().count() != 1 {
+        return Err(stow_types::stow_error!(
+            "aliased artifact file name {aliased_name} is not a single path component"
+        ));
+    }
+    Ok(out_dir.join(aliased))
 }
 
 pub async fn write_cached_output(
@@ -420,6 +489,7 @@ async fn materialize_bundle_output_paths(
 /// rebuild even without `cargo clean` (stow#1857).
 async fn write_dep_info(
     parsed: &ParsedRustcArgs,
+    tracked_files: Option<&[std::path::PathBuf]>,
     env_deps: &[stow_types::rustc::EnvDep],
 ) -> stow_types::error::Result<()> {
     let dep_info_path = parsed.output_dep_info_path().ok_or_else(|| {
@@ -440,7 +510,20 @@ async fn write_dep_info(
     async_fs::create_dir_all(out_dir)
         .await
         .wrap_err_with(|| format!("create dep-info dir {}", out_dir.display()))?;
-    let mut contents = format!("{stem}:\n");
+    let mut contents = format!("{stem}:");
+    if let Some(files) = tracked_files {
+        for path in files {
+            let escaped = crate::dep_info::escape_dep_info_path(path).ok_or_else(|| {
+                stow_types::stow_error!(
+                    "dep-info tracked path {} is not representable in UTF-8 dep-info",
+                    path.display()
+                )
+            })?;
+            contents.push(' ');
+            contents.push_str(&escaped);
+        }
+    }
+    contents.push('\n');
     for dep in env_deps {
         contents.push_str(&stow_types::rustc::format_dep_info_env_dep(dep));
         contents.push('\n');
@@ -1105,12 +1188,14 @@ mod tests {
             overflow_checks: None,
             strip: None,
             native_search_paths: Vec::new(),
+            native_link_search_dirs: Vec::new(),
             library_search_paths: Vec::new(),
             link_libs: Vec::new(),
             bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
             extern_crates: Vec::new(),
+            extern_proc_macro: false,
             bare_externs: Vec::new(),
             uncacheable_flags: Vec::new(),
             unrecognized_flags: Vec::new(),
@@ -1765,5 +1850,92 @@ mod tests {
             assert!(super::replace_in_flight(&os(ERROR_ACCESS_DENIED)));
             assert!(!super::replace_in_flight(&os(ERROR_DISK_FULL)));
         }
+    }
+
+    /// Issue #1880: after `before_compile_receipt` wraps a compiled build-script
+    /// binary into `<exe>.stow-real`, `materialize_local_build_stable_aliases`
+    /// must clone the real compiled binary (`.stow-real`) rather than the stow
+    /// wrapper launcher.
+    #[test]
+    fn materialize_local_build_stable_aliases_clones_real_build_script_binary_over_wrapper() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let out_dir = dir.path().join("build/demo-abc/out");
+            std::fs::create_dir_all(&out_dir).expect("create out_dir");
+            let host = if cfg!(windows) {
+                "x86_64-pc-windows-msvc"
+            } else {
+                "aarch64-apple-darwin"
+            };
+            let parsed = ParsedRustcArgs::parse(&[
+                std::ffi::OsString::from("--crate-name"),
+                std::ffi::OsString::from("build_script_build"),
+                std::ffi::OsString::from("--crate-type"),
+                std::ffi::OsString::from("bin"),
+                std::ffi::OsString::from("--emit=dep-info,link"),
+                std::ffi::OsString::from("-C"),
+                std::ffi::OsString::from("metadata=cargo1111"),
+                std::ffi::OsString::from("-C"),
+                std::ffi::OsString::from("extra-filename=-cargo1111"),
+                std::ffi::OsString::from("--out-dir"),
+                out_dir.as_os_str().to_os_string(),
+                std::ffi::OsString::from("build.rs"),
+            ])
+            .expect("parse build script");
+            let exe_path = parsed
+                .output_linked_image_path(host)
+                .expect("exe path")
+                .expect("some exe path");
+            let real_path = crate::wrapper_shim::build_script_real_path(&exe_path);
+            std::fs::write(&exe_path, b"STOW_WRAPPER_LAUNCHER_BYTES").expect("write wrapper");
+            std::fs::write(&real_path, b"REAL_BUILD_SCRIPT_BINARY_BYTES").expect("write real");
+
+            let identity = stow_types::public_cache::StableUnitIdentity {
+                compile_key: "0123456789abcdef0123456789abcdef".to_owned(),
+                c_metadata: "0123456789abcdef".to_owned(),
+                extra_filename: "-0123456789abcdef".to_owned(),
+                crate_name: "build_script_build".to_owned(),
+                version: "1.0.0".to_owned(),
+                source: stow_types::public_cache::UnitSource::CratesIo {
+                    package: "demo".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                reach: stow_types::public_cache::Reach::LocalOnly,
+            };
+            let alias_extra = "-0123456789abcdef-f1122334455667788";
+            super::materialize_local_build_stable_aliases(
+                &parsed,
+                &identity,
+                alias_extra,
+                host,
+                super::OutputDirWriters::StowOnly,
+            )
+            .await
+            .expect("materialize stable aliases");
+
+            let expected_alias =
+                super::parsed_with_stable_identity(&parsed, &identity.c_metadata, alias_extra)
+                    .output_linked_image_path(host)
+                    .expect("alias path")
+                    .expect("some alias path");
+            assert_eq!(
+                std::fs::read(&expected_alias).expect("read alias"),
+                b"REAL_BUILD_SCRIPT_BINARY_BYTES",
+                "stable alias must contain the real build-script binary, not the wrapper shim"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(&expected_alias)
+                    .expect("alias meta")
+                    .permissions()
+                    .mode();
+                assert_ne!(
+                    mode & 0o111,
+                    0,
+                    "build-script stable alias must preserve executable bit"
+                );
+            }
+        });
     }
 }

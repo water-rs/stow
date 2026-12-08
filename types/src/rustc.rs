@@ -80,6 +80,7 @@ pub fn strip_artifact_notification_lines(stderr: &[u8]) -> Vec<u8> {
 /// Populated by [`ParsedRustcArgs::parse`]; fields are `Option` where the
 /// corresponding flag may be absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ParsedRustcArgs {
     /// `--crate-name` value; a parse without one fails.
     pub crate_name: String,
@@ -151,6 +152,10 @@ pub struct ParsedRustcArgs {
     pub strip: Option<String>,
     /// `-L native=…` search paths.
     pub native_search_paths: Vec<PathBuf>,
+    /// All `-L` directories that rustc searches for native static libraries
+    /// (`-L native=…`, `-L all=…`, and bare `-L …`), preserved in argv order
+    /// so bundled `-l static` archives resolve identically to rustc (`stow#1880`).
+    pub native_link_search_dirs: Vec<PathBuf>,
     /// Non-`native=` `-L` search path specifications (`dependency=`, `crate=`,
     /// `framework=`, `all=`, or bare path).
     pub library_search_paths: Vec<String>,
@@ -174,6 +179,9 @@ pub struct ParsedRustcArgs {
     pub cargo_bin_name: bool,
     /// `--extern` pairs, sorted by crate name then path.
     pub extern_crates: Vec<ParsedExternCrate>,
+    /// Whether bare `--extern proc_macro` was passed on argv (preserved when
+    /// running `rustc --emit=dep-info`, `stow#1880`).
+    pub extern_proc_macro: bool,
     /// Bare `--extern <name>` arguments (without `=path`, excluding rustc's
     /// sysroot `proc_macro`) that resolve implicitly through `-L` search paths.
     pub bare_externs: Vec<String>,
@@ -282,12 +290,14 @@ impl ParsedRustcArgs {
             overflow_checks: None,
             strip: None,
             native_search_paths: Vec::new(),
+            native_link_search_dirs: Vec::new(),
             library_search_paths: Vec::new(),
             link_libs: Vec::new(),
             bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
             extern_crates: Vec::new(),
+            extern_proc_macro: false,
             bare_externs: Vec::new(),
             uncacheable_flags: Vec::new(),
             unrecognized_flags: Vec::new(),
@@ -320,10 +330,17 @@ impl ParsedRustcArgs {
     /// from ever being cached or restored, if any.
     #[must_use]
     pub fn uncacheable_arg_reason(&self) -> Option<UncachedReason> {
-        if let Some(target) = self.target.as_deref()
-            && is_custom_target_spec(target)
-        {
-            return Some(UncachedReason::CustomTargetJson(target.to_owned()));
+        if let Some(target) = self.target.as_deref() {
+            if is_unsafe_target_triple(target) {
+                return Some(UncachedReason::CustomTargetJson(target.to_owned()));
+            }
+            if is_custom_target_json(target)
+                && (self.produces_dynamic_library()
+                    || self.produces_staticlib()
+                    || self.is_build_script())
+            {
+                return Some(UncachedReason::CustomTargetJson(target.to_owned()));
+            }
         }
         if let Some(flag) = self.uncacheable_flags.first() {
             return Some(UncachedReason::UncacheableFlag(flag.clone()));
@@ -415,10 +432,24 @@ impl ParsedRustcArgs {
         primary_package: bool,
         target: &str,
     ) -> UnitClass {
-        if is_custom_target_spec(target) {
+        if is_unsafe_target_triple(target) {
             return UnitClass::Uncached(UncachedReason::CustomTargetJson(target.to_owned()));
         }
+        let custom_target = is_custom_target_json(target)
+            || self.target.as_deref().is_some_and(is_custom_target_json);
+        if custom_target
+            && (self.produces_dynamic_library()
+                || self.produces_staticlib()
+                || self.is_build_script())
+        {
+            return UnitClass::Uncached(UncachedReason::CustomTargetJson(
+                self.target.clone().unwrap_or_else(|| target.to_owned()),
+            ));
+        }
         if let Some(reason) = self.uncacheable_arg_reason() {
+            return UnitClass::Uncached(reason);
+        }
+        if let Some(reason) = self.uncacheable_sidecar_reason(target) {
             return UnitClass::Uncached(reason);
         }
         let extra_codegen = self.extra_codegen_for(target);
@@ -447,11 +478,15 @@ impl ParsedRustcArgs {
         match source {
             Err(reason) => UnitClass::Uncached(reason),
             Ok(source) => {
+                let effective_target = self.target.as_deref().unwrap_or(target);
+                let apple_dylib = effective_target.contains("-apple-") && self.produces_dylib();
                 let local_only = !extra_codegen.is_empty()
                     || primary_package
                     || self.produces_staticlib()
                     || self.has_bundled_static_lib()
                     || self.has_consumer_lint_override()
+                    || custom_target
+                    || apple_dylib
                     || matches!(
                         source,
                         crate::public_cache::UnitSource::Git { .. }
@@ -519,9 +554,135 @@ impl ParsedRustcArgs {
             && self.c_metadata.is_some()
             && self.out_dir.is_some()
             && self.uncacheable_arg_reason().is_none()
+            && self
+                .target
+                .as_deref()
+                .is_none_or(|target| self.uncacheable_sidecar_reason(target).is_none())
             && !self.extra_codegen.iter().any(|option| {
                 option.starts_with("-C incremental") || is_unfoldable_codegen_option(option)
             })
+    }
+
+    /// Whether any `--crate-type` is `dylib` (excluding `proc-macro`).
+    #[must_use]
+    pub fn produces_dylib(&self) -> bool {
+        self.crate_types.iter().any(|kind| kind == "dylib")
+    }
+
+    /// Whether debuginfo emission is active (neither omitted/`0`/`none` nor
+    /// stripped via `-C strip=debuginfo` or `-C strip=symbols`).
+    #[must_use]
+    pub fn debuginfo_enabled(&self) -> bool {
+        let enabled = !matches!(self.debuginfo.as_deref(), None | Some("0" | "none"));
+        let stripped = matches!(self.strip.as_deref(), Some("debuginfo" | "symbols"));
+        enabled && !stripped
+    }
+
+    /// Effective `-C split-debuginfo` value for `target`: the last explicit
+    /// `-C split-debuginfo=…` on argv, else rustc's own default (`packed` on
+    /// Apple and Windows MSVC targets, `off` elsewhere).
+    #[must_use]
+    pub fn effective_split_debuginfo(&self, target: &str) -> &str {
+        if let Some(explicit) = self
+            .extra_codegen
+            .iter()
+            .rev()
+            .find_map(|opt| opt.strip_prefix(SPLIT_DEBUGINFO_OPTION))
+        {
+            return explicit;
+        }
+        if target.contains("-apple-") || target.ends_with("-msvc") {
+            "packed"
+        } else {
+            "off"
+        }
+    }
+
+    /// Whether `-C rpath` is enabled or an explicit `-install_name` linker flag
+    /// is present, meaning an Apple `dylib`'s `LC_ID_DYLIB` does not bake the
+    /// raw `--out-dir` path (`stow#1880`).
+    #[must_use]
+    pub fn has_rpath_or_install_name(&self) -> bool {
+        let rpath_enabled = self
+            .extra_codegen
+            .iter()
+            .rev()
+            .find_map(|opt| {
+                let rest = opt.strip_prefix("-C ")?;
+                if rest == "rpath" {
+                    return Some(true);
+                }
+                let value = rest.strip_prefix("rpath=")?;
+                Some(!matches!(value, "no" | "n" | "off" | "false"))
+            })
+            .unwrap_or(false);
+        if rpath_enabled {
+            return true;
+        }
+        self.link_options
+            .iter()
+            .any(|opt| opt.contains("-install_name"))
+    }
+
+    /// Whether this invocation produces sibling sidecar artifacts that stow
+    /// does not capture and materialize (`.dwo`/`.dwp` on Linux/ELF, loose
+    /// `.rcgu.o` or `.dSYM` for linked Apple images with debuginfo, Windows
+    /// `dylib` import libraries `.dll.lib`/`.dll.exp`/`.dll.a`, or MSVC `.pdb`
+    /// files for linked images with debuginfo) (`stow#1880`).
+    #[must_use]
+    pub fn uncacheable_sidecar_reason(&self, target: &str) -> Option<UncachedReason> {
+        let emits_link = self.emit.is_empty() || self.emit.contains("link");
+        if !emits_link {
+            return None;
+        }
+        let effective_target = self.target.as_deref().unwrap_or(target);
+        let split = self.effective_split_debuginfo(effective_target);
+        let is_apple = effective_target.contains("-apple-");
+        let is_windows = effective_target.contains("-windows-");
+        let is_msvc = effective_target.ends_with("-msvc");
+
+        if is_windows {
+            if self.produces_dylib() {
+                return Some(UncachedReason::UncapturedSidecar(
+                    "windows-dylib-import-lib".to_owned(),
+                ));
+            }
+            if is_msvc
+                && self.invokes_the_linker()
+                && self.debuginfo_enabled()
+                && matches!(split, "packed" | "unpacked")
+            {
+                return Some(UncachedReason::UncapturedSidecar("msvc-pdb".to_owned()));
+            }
+            if !is_msvc && self.debuginfo_enabled() && matches!(split, "packed" | "unpacked") {
+                return Some(UncachedReason::UncapturedSidecar(format!(
+                    "split-debuginfo={split}"
+                )));
+            }
+            return None;
+        }
+
+        if is_apple {
+            if self.invokes_the_linker()
+                && self.debuginfo_enabled()
+                && matches!(split, "packed" | "unpacked")
+            {
+                let label = if split == "packed" {
+                    "apple-dsym"
+                } else {
+                    "apple-split-debuginfo-unpacked"
+                };
+                return Some(UncachedReason::UncapturedSidecar(label.to_owned()));
+            }
+            return None;
+        }
+
+        if matches!(split, "unpacked" | "packed") {
+            return Some(UncachedReason::UncapturedSidecar(format!(
+                "split-debuginfo={split}"
+            )));
+        }
+        None
     }
 
     /// Whether any `--crate-type` is `proc-macro`.
@@ -1022,6 +1183,10 @@ pub enum UncachedReason {
     /// An unrecognized flag or unexpected positional argument (fail-closed:
     /// never silently dropped while caching).
     UnrecognizedFlag(String),
+    /// The invocation emits sibling sidecar files (`.dwo`/`.dwp`, Apple
+    /// `.dSYM`/loose `.rcgu.o`, Windows `dylib` import libraries, or MSVC
+    /// `.pdb`) that stow does not capture (`stow#1880`).
+    UncapturedSidecar(String),
 }
 
 /// Expand `@response_file` arguments using rustc's own rules: split on
@@ -1093,18 +1258,32 @@ fn is_wrapped_rustc_arg(arg: &OsStr) -> bool {
         })
 }
 
+/// Whether `target` names a custom `.json` target specification file.
+#[must_use]
+pub fn is_custom_target_json(target: &str) -> bool {
+    !target.is_empty()
+        && target != "."
+        && target != ".."
+        && Path::new(target)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+/// Whether `target` is an unsafe non-`.json` target spelling (empty, `.`, `..`,
+/// or carrying path separators) that can never be cached safely.
+#[must_use]
+pub fn is_unsafe_target_triple(target: &str) -> bool {
+    target.is_empty()
+        || target == "."
+        || target == ".."
+        || (!is_custom_target_json(target) && (target.contains('/') || target.contains('\\')))
+}
+
 /// Whether `target` names a custom `.json` target specification or a
 /// non-single-component path instead of a built-in target triple.
 #[must_use]
 pub fn is_custom_target_spec(target: &str) -> bool {
-    target.is_empty()
-        || target == "."
-        || target == ".."
-        || Path::new(target)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        || target.contains('/')
-        || target.contains('\\')
+    is_custom_target_json(target) || is_unsafe_target_triple(target)
 }
 
 /// Normalize a rustc lint name: hyphens become underscores and a leading
@@ -1700,15 +1879,80 @@ fn parse_unstable_option(option: &str, parsed: &mut ParsedRustcArgs) -> Result<(
 fn parse_library_search(option: &str, parsed: &mut ParsedRustcArgs) {
     if let Some((kind, path)) = option.split_once('=') {
         match kind {
-            "native" => parsed.native_search_paths.push(PathBuf::from(path)),
-            "dependency" | "crate" | "framework" | "all" => {
+            "native" => {
+                let dir = PathBuf::from(path);
+                parsed.native_search_paths.push(dir.clone());
+                parsed.native_link_search_dirs.push(dir);
+            }
+            "all" => {
+                parsed.library_search_paths.push(option.to_owned());
+                parsed.native_link_search_dirs.push(PathBuf::from(path));
+            }
+            "dependency" | "crate" | "framework" => {
                 parsed.library_search_paths.push(option.to_owned());
             }
             _ => parsed.unrecognized_flags.push(format!("-L{option}")),
         }
     } else {
         parsed.library_search_paths.push(option.to_owned());
+        parsed.native_link_search_dirs.push(PathBuf::from(option));
     }
+}
+
+/// Parsed `-l static…` archive lookup parameters (`stow#1880`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundledStaticLibSpec<'a> {
+    /// Library name as searched on disk (the `RENAME` side of `NAME:RENAME`
+    /// when renamed, else `NAME`).
+    pub disk_name: &'a str,
+    /// Whether `+verbatim` is enabled (exact filename on disk without platform
+    /// `lib*.a` / `*.lib` decoration).
+    pub verbatim: bool,
+}
+
+/// Parse one bundled `-l static…` specification into its on-disk archive name
+/// and `+verbatim` modifier (`stow#1880`).
+#[must_use]
+pub fn parse_bundled_static_lib_spec(spec: &str) -> Option<BundledStaticLibSpec<'_>> {
+    let (kind_and_mods, name_and_rename) = spec.split_once('=')?;
+    let (kind, modifiers) = match kind_and_mods.split_once(':') {
+        Some((kind, mods)) => (kind, Some(mods)),
+        None => (kind_and_mods, None),
+    };
+    if kind != "static" {
+        return None;
+    }
+    let mut bundle = true;
+    let mut verbatim = false;
+    if let Some(modifiers) = modifiers {
+        for modifier in modifiers.split(',') {
+            match modifier {
+                "+bundle" => bundle = true,
+                "-bundle" => bundle = false,
+                "+verbatim" => verbatim = true,
+                "-verbatim" => verbatim = false,
+                _ => {}
+            }
+        }
+    }
+    if !bundle {
+        return None;
+    }
+    let disk_name = if let Some((logical, renamed)) = name_and_rename.split_once(':') {
+        if logical.is_empty() || renamed.is_empty() {
+            return None;
+        }
+        renamed
+    } else {
+        if name_and_rename.is_empty() {
+            return None;
+        }
+        name_and_rename
+    };
+    Some(BundledStaticLibSpec {
+        disk_name,
+        verbatim,
+    })
 }
 
 fn parse_link_lib(option: &str, parsed: &mut ParsedRustcArgs) {
@@ -1782,6 +2026,7 @@ fn parse_extern_crate(arg: OsString, parsed: &mut ParsedRustcArgs) -> Result<(),
     // resolve the built-in sysroot `proc_macro`. Any other bare `--extern`
     // resolves implicitly via `-L` search paths and cannot be keyed safely.
     if arg == "proc_macro" {
+        parsed.extern_proc_macro = true;
         return Ok(());
     }
     if arg.is_empty() {
@@ -3819,13 +4064,25 @@ src/lib.rs:\n\
         );
         assert!(!lib_bin.is_restorable_artifact());
 
-        for bad_target in [
-            "/abs/custom.json",
-            "custom.json",
-            "../escape",
-            "dir/triple",
-            r"dir\triple",
-        ] {
+        for custom_json in ["/abs/custom.json", "custom.json"] {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(&["--target", custom_json]);
+            let parsed = ParsedRustcArgs::parse(&args(&argv)).expect("parse");
+            let class = parsed.unit_class(Ok(test_source()), false, custom_json);
+            assert!(
+                matches!(
+                    class,
+                    UnitClass::Keyed {
+                        local_only: true,
+                        ..
+                    }
+                ),
+                "expected local-only Keyed for rlib custom json {custom_json}, got {class:?}"
+            );
+            assert!(parsed.is_restorable_artifact());
+        }
+
+        for bad_target in ["../escape", "dir/triple", r"dir\triple", ".", "..", ""] {
             let mut argv = base.to_vec();
             argv.extend_from_slice(&["--target", bad_target]);
             let parsed = ParsedRustcArgs::parse(&args(&argv)).expect("parse");
@@ -3984,5 +4241,211 @@ src/lib.rs:\n\
                 .unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu")
                 .source_local_only()
         );
+    }
+
+    #[test]
+    fn parse_bundled_static_lib_spec_and_native_search_order() {
+        use super::{BundledStaticLibSpec, parse_bundled_static_lib_spec};
+        assert_eq!(
+            parse_bundled_static_lib_spec("static=foo"),
+            Some(BundledStaticLibSpec {
+                disk_name: "foo",
+                verbatim: false,
+            })
+        );
+        assert_eq!(
+            parse_bundled_static_lib_spec("static:+bundle=foo"),
+            Some(BundledStaticLibSpec {
+                disk_name: "foo",
+                verbatim: false,
+            })
+        );
+        assert_eq!(
+            parse_bundled_static_lib_spec("static:+whole-archive=foo"),
+            Some(BundledStaticLibSpec {
+                disk_name: "foo",
+                verbatim: false,
+            })
+        );
+        assert_eq!(
+            parse_bundled_static_lib_spec("static:+bundle,+verbatim=libfoo.a"),
+            Some(BundledStaticLibSpec {
+                disk_name: "libfoo.a",
+                verbatim: true,
+            })
+        );
+        assert_eq!(
+            parse_bundled_static_lib_spec("static:+bundle=logical:realname"),
+            Some(BundledStaticLibSpec {
+                disk_name: "realname",
+                verbatim: false,
+            })
+        );
+        assert_eq!(parse_bundled_static_lib_spec("static:-bundle=foo"), None);
+        assert_eq!(parse_bundled_static_lib_spec("dylib=foo"), None);
+        assert_eq!(parse_bundled_static_lib_spec("static="), None);
+        assert_eq!(parse_bundled_static_lib_spec("static=logical:"), None);
+
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "-L",
+            "/bare/first",
+            "-L",
+            "dependency=/ignored/dep",
+            "-L",
+            "native=/native/second",
+            "-L",
+            "all=/all/third",
+            "--extern",
+            "proc_macro",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+        ]))
+        .expect("parse");
+        assert_eq!(
+            parsed.native_link_search_dirs,
+            vec![
+                PathBuf::from("/bare/first"),
+                PathBuf::from("/native/second"),
+                PathBuf::from("/all/third"),
+            ]
+        );
+        assert!(parsed.extern_proc_macro);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sidecar_rejection_and_apple_dylib_gates() {
+        let parse_with = |extra: &[&str]| {
+            let mut argv = vec![
+                "--crate-name",
+                "demo",
+                "-C",
+                "metadata=0123456789abcdef",
+                "--out-dir",
+                "/tmp/out",
+                "--emit=dep-info,metadata,link",
+            ];
+            argv.extend_from_slice(extra);
+            ParsedRustcArgs::parse(&args(&argv)).expect("parse")
+        };
+
+        // Linux: -C split-debuginfo=unpacked / packed produces uncaptured .dwo/.dwp.
+        for mode in ["unpacked", "packed"] {
+            let parsed = parse_with(&[
+                "--crate-type",
+                "lib",
+                "-C",
+                "debuginfo=2",
+                "-C",
+                &format!("split-debuginfo={mode}"),
+            ]);
+            assert_eq!(
+                parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+                UnitClass::Uncached(UncachedReason::UncapturedSidecar(format!(
+                    "split-debuginfo={mode}"
+                )))
+            );
+        }
+
+        // macOS: rlib with -C debuginfo=2 -C split-debuginfo=unpacked archives objects
+        // inside the .rlib itself and stays cacheable.
+        let mac_rlib = parse_with(&[
+            "--crate-type",
+            "lib",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "split-debuginfo=unpacked",
+        ]);
+        assert!(matches!(
+            mac_rlib.unit_class(Ok(test_source()), false, "aarch64-apple-darwin"),
+            UnitClass::Keyed { .. }
+        ));
+
+        // macOS: linked dylib/proc-macro with debuginfo + unpacked/packed fails closed.
+        for (mode, expected) in [
+            ("unpacked", "apple-split-debuginfo-unpacked"),
+            ("packed", "apple-dsym"),
+        ] {
+            let mac_dylib_dbg = parse_with(&[
+                "--crate-type",
+                "dylib",
+                "-C",
+                "debuginfo=2",
+                "-C",
+                &format!("split-debuginfo={mode}"),
+            ]);
+            assert_eq!(
+                mac_dylib_dbg.unit_class(Ok(test_source()), false, "aarch64-apple-darwin"),
+                UnitClass::Uncached(UncachedReason::UncapturedSidecar(expected.to_owned()))
+            );
+        }
+
+        // macOS: dylib without debuginfo (e.g. --release) or with split-debuginfo=off
+        // is local-only (never public GHCR).
+        let mac_dylib_rel = parse_with(&["--crate-type", "dylib"]);
+        assert!(matches!(
+            mac_dylib_rel.unit_class(Ok(test_source()), false, "aarch64-apple-darwin"),
+            UnitClass::Keyed {
+                local_only: true,
+                ..
+            }
+        ));
+        assert!(!mac_dylib_rel.has_rpath_or_install_name());
+        let mac_dylib_rpath = parse_with(&["--crate-type", "dylib", "-C", "rpath"]);
+        assert!(mac_dylib_rpath.has_rpath_or_install_name());
+
+        // Windows: dylib always emits import libraries (.dll.lib/.dll.exp/.dll.a) -> refused.
+        let win_dylib = parse_with(&["--crate-type", "dylib"]);
+        for triple in ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"] {
+            assert_eq!(
+                win_dylib.unit_class(Ok(test_source()), false, triple),
+                UnitClass::Uncached(UncachedReason::UncapturedSidecar(
+                    "windows-dylib-import-lib".to_owned()
+                ))
+            );
+        }
+
+        // Windows MSVC: proc-macro with debuginfo=2 emits .pdb -> refused;
+        // without debuginfo (Cargo's default) -> cacheable; lib/rlib with debuginfo=2 -> cacheable.
+        let win_pm_dbg = parse_with(&["--crate-type", "proc-macro", "-C", "debuginfo=2"]);
+        assert_eq!(
+            win_pm_dbg.unit_class(Ok(test_source()), false, "x86_64-pc-windows-msvc"),
+            UnitClass::Uncached(UncachedReason::UncapturedSidecar("msvc-pdb".to_owned()))
+        );
+        let win_pm_nodebug = parse_with(&["--crate-type", "proc-macro"]);
+        assert!(matches!(
+            win_pm_nodebug.unit_class(Ok(test_source()), false, "x86_64-pc-windows-msvc"),
+            UnitClass::Keyed { .. }
+        ));
+        let win_rlib_dbg = parse_with(&["--crate-type", "lib", "-C", "debuginfo=2"]);
+        assert!(matches!(
+            win_rlib_dbg.unit_class(Ok(test_source()), false, "x86_64-pc-windows-msvc"),
+            UnitClass::Keyed { .. }
+        ));
+
+        // Metadata-only check (`cargo check`) emits no link sidecars even on Windows dylib.
+        let win_dylib_check = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "dylib",
+            "--emit=dep-info,metadata",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+        ]))
+        .expect("parse");
+        assert!(matches!(
+            win_dylib_check.unit_class(Ok(test_source()), false, "x86_64-pc-windows-msvc"),
+            UnitClass::Keyed { .. }
+        ));
     }
 }

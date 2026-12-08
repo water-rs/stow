@@ -847,6 +847,10 @@ async fn upload_rust_entry(
     if bundle.provenance != ArtifactProvenance::Local
         || bundle.tier == CacheTier::CratesIo
         || !env_deps_are_bucket_portable(&bundle.env_deps)
+        || (target.contains("-apple-")
+            && bundle
+                .crate_types
+                .contains(&stow_types::artifact::RustCrateType::Dylib))
     {
         return;
     }
@@ -1738,12 +1742,14 @@ mod tests {
             overflow_checks: Some(true),
             strip: None,
             native_search_paths: Vec::new(),
+            native_link_search_dirs: Vec::new(),
             library_search_paths: Vec::new(),
             link_libs: Vec::new(),
             bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
             extern_crates,
+            extern_proc_macro: false,
             bare_externs: Vec::new(),
             uncacheable_flags: Vec::new(),
             unrecognized_flags: Vec::new(),
@@ -1802,6 +1808,7 @@ mod tests {
             diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
             bucket_eligible: true,
             compile_millis: 42,
+            resolved_entry_key: None,
         }
     }
 
@@ -2872,6 +2879,7 @@ mod tests {
             diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
             bucket_eligible: true,
             compile_millis: 10,
+            resolved_entry_key: None,
         };
         (parsed, build)
     }
