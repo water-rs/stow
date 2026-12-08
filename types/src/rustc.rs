@@ -399,13 +399,18 @@ impl ParsedRustcArgs {
     }
 
     /// Whether this invocation carries lint overrides beyond Cargo's canonical
-    /// dependency flags (`--cap-lints allow`, `-A`/`--allow`, and Cargo 1.100's
+    /// dependency flags (`--cap-lints allow`, `--cap-lints warn` emitted under
+    /// `cargo -vv`, `-A`/`--allow`, and Cargo 1.100's
     /// `--force-warn=unused_crate_dependencies` paired with
     /// `--json=…unused-externs-silent…`) that can turn a clean compile into an
     /// error or alter emitted warnings.
     #[must_use]
     pub fn has_consumer_lint_override(&self) -> bool {
-        if self.cap_lints.iter().any(|level| level != "allow") {
+        if self
+            .cap_lints
+            .iter()
+            .any(|level| !matches!(level.as_str(), "allow" | "warn"))
+        {
             return true;
         }
         let silent_unused_externs = self.json.contains("unused-externs-silent");
@@ -4274,13 +4279,28 @@ src/lib.rs:\n\
             );
         }
 
+        // Cargo `-vv` passes `--cap-lints warn` for registry dependencies; it
+        // caps all lints at `warn`, never failing compilation or changing
+        // artifacts, so public cache serving remains sound.
+        let mut verbose_argv = base.to_vec();
+        verbose_argv.extend_from_slice(&["--cap-lints", "warn"]);
+        let verbose_parsed = ParsedRustcArgs::parse(&args(&verbose_argv)).expect("parse -vv");
+        assert!(!verbose_parsed.has_consumer_lint_override());
+        assert!(
+            !verbose_parsed
+                .unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu")
+                .source_local_only(),
+            "--cap-lints warn must remain eligible for public cache serving"
+        );
+
         for lint in [
             &["-D", "warnings"][..],
             &["-D", "rustc::unused_crate_dependencies"][..],
             &["-F", "unsafe_code"][..],
             &["-W", "dead_code"][..],
             &["--force-warn=dead_code"][..],
-            &["--cap-lints", "warn"][..],
+            &["--cap-lints", "deny"][..],
+            &["--cap-lints", "forbid"][..],
         ] {
             let mut argv = base.to_vec();
             argv.extend_from_slice(lint);
