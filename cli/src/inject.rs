@@ -1076,6 +1076,7 @@ mod tests {
             cfg_args: Vec::new(),
             emit: BTreeSet::default(),
             json: BTreeSet::default(),
+            unused_externs_lint_flags: Vec::new(),
             input_path: Some(PathBuf::from(
                 "/root/.cargo/registry/src/index.crates.io-0123abcd/itoa-1.0.18/src/lib.rs",
             )),
@@ -1176,6 +1177,7 @@ mod tests {
             dependency_compile_keys_json: manifest.config.dependency_compile_keys_json.clone(),
             dependency_instances_json: "[]".to_owned(),
             env_deps: Vec::new(),
+            unused_externs: None,
             compile_millis: manifest.config.compile_millis,
             size_bytes: 0,
             profile,

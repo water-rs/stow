@@ -29,6 +29,11 @@ CREATE TABLE artifact_cache_entries (
     -- invocation's environment before serving and write them back to `.d`
     -- on hit (stow#1857).
     env_deps_json TEXT NOT NULL DEFAULT '[]',
+    -- `{"request":{"silent":true,"lint_flags":[...]},"lines":[...]}` or NULL:
+    -- rustc's `--json=…unused-externs…` stderr notifications captured when
+    -- this unit compiled locally, replayed on cache hits whose request
+    -- matches (stow#1871).
+    unused_externs_json TEXT,
     compile_millis INTEGER NOT NULL DEFAULT 0,
     target TEXT NOT NULL DEFAULT '',
     profile_json TEXT NOT NULL DEFAULT '{}',

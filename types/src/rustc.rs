@@ -19,6 +19,51 @@ pub struct ParsedExternCrate {
     pub path: PathBuf,
 }
 
+/// The `--json=…unused-externs…` query parameters a rustc invocation carries,
+/// used to match cached `unused_extern` JSON notifications against the exact
+/// lint configuration that produced them (stow#1871).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnusedExternsRequest {
+    /// `true` for `unused-externs-silent` (which also takes precedence when
+    /// both `unused-externs` and `unused-externs-silent` are passed); `false`
+    /// for non-silent `unused-externs`.
+    pub silent: bool,
+    /// Canonicalized lint flags affecting `unused_crate_dependencies`
+    /// (`--cap-lints` and lint-level flags targeting `unused_crate_dependencies`
+    /// or `warnings`), in argv order.
+    pub lint_flags: Vec<String>,
+}
+
+/// Captured `{"$message_type":"unused_extern",…}` stderr notifications from a
+/// real rustc invocation together with the request flags that produced them
+/// (stow#1871).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnusedExternsRecord {
+    /// The `--json=…unused-externs…` mode and relevant lint flags active when
+    /// rustc ran.
+    pub request: UnusedExternsRequest,
+    /// Complete JSON lines emitted on stderr whose `"$message_type"` is
+    /// `"unused_extern"` (empty when the lint was effectively allowed).
+    pub lines: Vec<String>,
+}
+
+/// Whether `line` is a complete rustc JSON stderr message with
+/// `"$message_type": "unused_extern"`.
+#[must_use]
+pub fn is_unused_extern_json_line(line: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "$message_type")]
+        message_type: &'a str,
+    }
+
+    if !line.contains("\"unused_extern\"") {
+        return false;
+    }
+    serde_json::from_str::<Envelope<'_>>(line)
+        .is_ok_and(|envelope| envelope.message_type == "unused_extern")
+}
+
 /// The subset of a rustc command line that determines cache identity and
 /// output layout.
 ///
@@ -46,6 +91,10 @@ pub struct ParsedRustcArgs {
     pub emit: BTreeSet<String>,
     /// `--json` kinds, deduplicated.
     pub json: BTreeSet<String>,
+    /// Canonicalized lint flags affecting `unused_crate_dependencies`
+    /// (`--cap-lints` and lint-level flags targeting `unused_crate_dependencies`
+    /// or `warnings`), in argv order (stow#1871).
+    pub unused_externs_lint_flags: Vec<String>,
     /// The `.rs` input file, when one was passed.
     pub input_path: Option<PathBuf>,
     /// `--target` triple, or `None` for an implicit host target.
@@ -139,6 +188,7 @@ impl ParsedRustcArgs {
             cfg_args: Vec::new(),
             emit: BTreeSet::new(),
             json: BTreeSet::new(),
+            unused_externs_lint_flags: Vec::new(),
             input_path: None,
             target: None,
             c_metadata: None,
@@ -345,6 +395,24 @@ impl ParsedRustcArgs {
     #[must_use]
     pub fn requests_json_artifact_notifications(&self) -> bool {
         self.json.contains("artifacts")
+    }
+
+    /// The `--json=…unused-externs…` request parameters for this invocation,
+    /// or `None` when `--json` asked for neither `unused-externs` nor
+    /// `unused-externs-silent` (stow#1871).
+    #[must_use]
+    pub fn unused_externs_request(&self) -> Option<UnusedExternsRequest> {
+        let silent = if self.json.contains("unused-externs-silent") {
+            true
+        } else if self.json.contains("unused-externs") {
+            false
+        } else {
+            return None;
+        };
+        Some(UnusedExternsRequest {
+            silent,
+            lint_flags: self.unused_externs_lint_flags.clone(),
+        })
     }
 
     /// Path of the emitted `.rlib` under `--out-dir`
@@ -792,6 +860,24 @@ fn apply_rustc_arg<'a>(
         "--json" => {
             parse_json_kinds(next_str(iter, "--json")?, parsed);
         }
+        "--cap-lints" => {
+            apply_cap_lints(next_str(iter, "--cap-lints")?, parsed);
+        }
+        "-A" | "--allow" => {
+            apply_lint_flag("-A", next_str(iter, arg)?, parsed);
+        }
+        "-W" | "--warn" => {
+            apply_lint_flag("-W", next_str(iter, arg)?, parsed);
+        }
+        "-D" | "--deny" => {
+            apply_lint_flag("-D", next_str(iter, arg)?, parsed);
+        }
+        "-F" | "--forbid" => {
+            apply_lint_flag("-F", next_str(iter, arg)?, parsed);
+        }
+        "--force-warn" => {
+            apply_lint_flag("--force-warn", next_str(iter, "--force-warn")?, parsed);
+        }
         "-C" | "--codegen" => {
             parse_codegen_option(next_str(iter, arg)?, parsed)?;
         }
@@ -851,6 +937,9 @@ fn apply_attached_arg<'a>(
     }
     if let Some(value) = arg.strip_prefix("--json=") {
         parse_json_kinds(value, parsed);
+        return Ok(());
+    }
+    if apply_attached_lint_arg(arg, parsed) {
         return Ok(());
     }
     if let Some(value) = arg.strip_prefix("--remap-path-prefix=") {
@@ -1244,6 +1333,52 @@ fn parse_json_kinds(value: &str, parsed: &mut ParsedRustcArgs) {
     );
 }
 
+fn apply_attached_lint_arg(arg: &str, parsed: &mut ParsedRustcArgs) -> bool {
+    if let Some(value) = arg.strip_prefix("--cap-lints=") {
+        apply_cap_lints(value, parsed);
+        return true;
+    }
+    for (prefix, canonical) in [
+        ("--allow=", "-A"),
+        ("--warn=", "-W"),
+        ("--deny=", "-D"),
+        ("--forbid=", "-F"),
+        ("--force-warn=", "--force-warn"),
+    ] {
+        if let Some(value) = arg.strip_prefix(prefix) {
+            apply_lint_flag(canonical, value, parsed);
+            return true;
+        }
+    }
+    if !arg.starts_with("--") {
+        for flag in ["-A", "-W", "-D", "-F"] {
+            if let Some(value) = arg.strip_prefix(flag) {
+                apply_lint_flag(flag, value, parsed);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn apply_cap_lints(value: &str, parsed: &mut ParsedRustcArgs) {
+    parsed
+        .unused_externs_lint_flags
+        .push(format!("--cap-lints={value}"));
+}
+
+fn apply_lint_flag(flag: &str, raw_lint: &str, parsed: &mut ParsedRustcArgs) {
+    let normalized = raw_lint.replace('-', "_");
+    if matches!(
+        normalized.as_str(),
+        "unused_crate_dependencies" | "warnings"
+    ) {
+        parsed
+            .unused_externs_lint_flags
+            .push(format!("{flag}={normalized}"));
+    }
+}
+
 fn parse_bool(value: &str) -> Result<bool, String> {
     match value {
         "yes" | "true" | "on" => Ok(true),
@@ -1427,7 +1562,10 @@ src/lib.rs:\n\
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
-    use super::{ParsedRustcArgs, UncachedReason, UnitClass};
+    use super::{
+        ParsedRustcArgs, UncachedReason, UnitClass, UnusedExternsRequest,
+        is_unused_extern_json_line,
+    };
     use crate::platform::StripLevel;
 
     fn args(parts: &[&str]) -> Vec<std::ffi::OsString> {
@@ -2773,5 +2911,92 @@ src/lib.rs:\n\
             .profile()
             .expect_err("unknown strip level must fail");
         assert!(error.contains("strip"), "{error}");
+    }
+
+    #[test]
+    fn parses_unused_externs_request_and_relevant_lint_flags() {
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "repro",
+            "--crate-type",
+            "lib",
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent",
+            "--cap-lints",
+            "warn",
+            "-W",
+            "dead_code",
+            "--force-warn=unused-crate-dependencies",
+            "-Dwarnings",
+        ]))
+        .expect("parse rustc args");
+
+        assert_eq!(
+            parsed.unused_externs_request(),
+            Some(UnusedExternsRequest {
+                silent: true,
+                lint_flags: vec![
+                    "--cap-lints=warn".to_owned(),
+                    "--force-warn=unused_crate_dependencies".to_owned(),
+                    "-D=warnings".to_owned(),
+                ],
+            })
+        );
+
+        let non_silent = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "repro",
+            "--json",
+            "unused-externs",
+            "-W",
+            "unused_crate_dependencies",
+        ]))
+        .expect("parse non-silent unused-externs");
+        assert_eq!(
+            non_silent.unused_externs_request(),
+            Some(UnusedExternsRequest {
+                silent: false,
+                lint_flags: vec!["-W=unused_crate_dependencies".to_owned()],
+            })
+        );
+
+        let both = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "repro",
+            "--json=unused-externs,unused-externs-silent",
+        ]))
+        .expect("parse both unused-externs modes");
+        assert_eq!(
+            both.unused_externs_request(),
+            Some(UnusedExternsRequest {
+                silent: true,
+                lint_flags: Vec::new(),
+            })
+        );
+
+        let absent = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "repro",
+            "--json=artifacts",
+            "--force-warn=unused_crate_dependencies",
+        ]))
+        .expect("parse without unused-externs");
+        assert_eq!(absent.unused_externs_request(), None);
+    }
+
+    #[test]
+    fn detects_only_unused_extern_json_lines() {
+        assert!(is_unused_extern_json_line(
+            r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#
+        ));
+        assert!(is_unused_extern_json_line(
+            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":["dep_b"]}"#
+        ));
+        assert!(!is_unused_extern_json_line(
+            r#"{"$message_type":"artifact","artifact":"/tmp/a.rlib","emit":"link"}"#
+        ));
+        assert!(!is_unused_extern_json_line(
+            r#"{"$message_type":"diagnostic","message":"mentions \"unused_extern\" in text"}"#
+        ));
+        assert!(!is_unused_extern_json_line("warning: unused_extern"));
     }
 }

@@ -1277,3 +1277,179 @@ fn git_dependency_option_env_partitions_local_cache() {
         stderr_of(&run3)
     );
 }
+
+/// A locally cached library unit replays its recorded `unused_extern` JSON
+/// notification on cache hits so Cargo 1.100 `lints.cargo.unused_dependencies`
+/// neither reports false-positive unused dependencies across multi-target test
+/// builds nor suppresses genuine unused-dependency warnings (stow#1871).
+#[test]
+fn cached_lib_replays_unused_extern_json_for_cargo_unused_dependencies() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("repro");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(project.join("dep_a/src")).unwrap();
+    std::fs::create_dir_all(project.join("dep_b/src")).unwrap();
+
+    std::fs::write(
+        project.join("dep_a/Cargo.toml"),
+        "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("dep_a/src/lib.rs"),
+        "pub fn a() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        project.join("dep_b/Cargo.toml"),
+        "[package]\nname = \"dep_b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("dep_b/src/lib.rs"),
+        "pub fn b() -> i32 { 2 }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\n\
+         name = \"repro\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2024\"\n\n\
+         [dependencies]\n\
+         dep_a = { path = \"dep_a\" }\n\n\
+         [dev-dependencies]\n\
+         dep_b = { path = \"dep_b\" }\n\n\
+         [lints.cargo]\n\
+         unused_dependencies = \"deny\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/lib.rs"),
+        "pub fn use_a() -> i32 { dep_a::a() }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn t() { assert_eq!(dep_b::b(), 2); }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/main.rs"),
+        "fn main() { println!(\"{}\", repro::use_a()); }\n",
+    )
+    .unwrap();
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    // Step 1: populate the local cache with `repro` (lib) while compiling the bin.
+    let (run1, _) = scenario.build(
+        &project,
+        &["build", "--offline", "--bin", "repro"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    assert!(
+        !logged(&stderr_of(&run1), SERVED_LOCALLY, "repro"),
+        "first build compiles repro locally:\n{}",
+        stderr_of(&run1)
+    );
+
+    // Step 2: clean target dir — `repro` (lib) must be served from the local
+    // cache while `--lib --bins` test targets run real rustc, and Cargo 1.100
+    // must finalize without false `unused dependency` errors.
+    let (run2, _) = scenario.build(
+        &project,
+        &["test", "--offline", "--no-run", "--lib", "--bins"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    let stderr2 = stderr_of(&run2);
+    assert!(
+        logged(&stderr2, SERVED_LOCALLY, "repro"),
+        "repro (lib) must be served from the local cache on step 2:\n{stderr2}"
+    );
+    assert!(
+        !stderr2.contains("unused dependency"),
+        "served repro (lib) must not trigger false unused dependency lints:\n{stderr2}"
+    );
+}
+
+/// Serving a library from the local cache must preserve genuine unused
+/// dependency diagnostics reported by Cargo 1.100 `lints.cargo.unused_dependencies`
+/// (stow#1871).
+#[test]
+fn cached_lib_preserves_real_unused_dependency_warning() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("repro-warn");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(project.join("dep_used/src")).unwrap();
+    std::fs::create_dir_all(project.join("dep_unused/src")).unwrap();
+
+    std::fs::write(
+        project.join("dep_used/Cargo.toml"),
+        "[package]\nname = \"dep_used\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("dep_used/src/lib.rs"),
+        "pub fn u() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        project.join("dep_unused/Cargo.toml"),
+        "[package]\nname = \"dep_unused\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("dep_unused/src/lib.rs"),
+        "pub fn n() -> i32 { 2 }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\n\
+         name = \"repro_warn\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2024\"\n\n\
+         [dependencies]\n\
+         dep_used = { path = \"dep_used\" }\n\
+         dep_unused = { path = \"dep_unused\" }\n\n\
+         [lints.cargo]\n\
+         unused_dependencies = \"warn\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/lib.rs"),
+        "pub fn use_dep() -> i32 { dep_used::u() }\n",
+    )
+    .unwrap();
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    let (run1, _) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    let stderr1 = stderr_of(&run1);
+    assert!(
+        stderr1.contains("unused dependency `dep_unused`"),
+        "first build should warn about genuinely unused dep_unused:\n{stderr1}"
+    );
+
+    let (run2, _) = scenario.build(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0")],
+    );
+    let stderr2 = stderr_of(&run2);
+    assert!(
+        logged(&stderr2, SERVED_LOCALLY, "repro_warn"),
+        "second build must serve repro_warn (lib) from the local cache:\n{stderr2}"
+    );
+    assert!(
+        stderr2.contains("unused dependency `dep_unused`"),
+        "served repro_warn (lib) must replay unused_extern so Cargo still warns about dep_unused:\n{stderr2}"
+    );
+}

@@ -308,6 +308,11 @@ pub struct Compiled {
     /// How long rustc ran, in milliseconds: the compile time a later local
     /// hit on this unit saves.
     pub compile_millis: u64,
+    /// Complete `{"$message_type":"unused_extern",…}` JSON lines rustc wrote
+    /// to stderr when [`CompileCommand::capture_unused_externs`] was set;
+    /// `None` when stderr capture was not requested (stow#1871).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_extern_lines: Option<Vec<String>>,
 }
 
 /// One keyed C/C++ compile as the wrapper computed it: the key covers
@@ -683,6 +688,11 @@ pub struct CompileCommand {
     pub executable: Vec<u8>,
     /// Everything after the executable, in order.
     pub args: Vec<Vec<u8>>,
+    /// When `true`, the wrapper forwards rustc's stderr live while extracting
+    /// complete `{"$message_type":"unused_extern",…}` JSON lines to return in
+    /// [`Compiled::unused_extern_lines`] (stow#1871).
+    #[serde(default)]
+    pub capture_unused_externs: bool,
 }
 
 impl CompileCommand {
@@ -692,6 +702,7 @@ impl CompileCommand {
         Self {
             executable: os_bytes::encode(executable),
             args: args.iter().map(|arg| os_bytes::encode(arg)).collect(),
+            capture_unused_externs: false,
         }
     }
 

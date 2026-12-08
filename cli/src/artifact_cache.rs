@@ -17,7 +17,7 @@ use stow_types::platform::Profile;
 use stow_types::public_cache::{
     StableUnitIdentity, normalized_cache_profile, stable_c_metadata_for_compile_key,
 };
-use stow_types::rustc::{EnvDep, env_deps_are_bucket_portable};
+use stow_types::rustc::{EnvDep, UnusedExternsRecord, env_deps_are_bucket_portable};
 
 use crate::config::StowConfig;
 use crate::daemon::wrapper::InvocationEnv;
@@ -175,6 +175,10 @@ pub struct LocalBuildArtifact {
     /// of this compile's `.d` dep-info (excluding `OUT_DIR`), sorted and
     /// deduplicated (stow#1857).
     pub env_deps: Vec<EnvDep>,
+    /// Captured `{"$message_type":"unused_extern",…}` stderr notifications from
+    /// this compile together with the request flags that produced them
+    /// (stow#1871).
+    pub unused_externs: Option<UnusedExternsRecord>,
     /// How long rustc took to build the outputs, in milliseconds: the compile
     /// time a later local hit on this entry reports as saved.
     pub compile_millis: u64,
@@ -288,6 +292,10 @@ pub struct CachedArtifactBundle {
     /// `InvocationEnv` before serving and written back to `.d` on hit
     /// (stow#1857).
     pub env_deps: Vec<EnvDep>,
+    /// Captured `{"$message_type":"unused_extern",…}` stderr notifications
+    /// recorded when this entry was compiled locally, replayed on cache hits
+    /// whose request flags match (stow#1871).
+    pub unused_externs: Option<UnusedExternsRecord>,
     /// How far this entry's identity may travel — recorded at store
     /// time, so a served local-only bundle keeps marking its outputs
     /// (and therefore its consumers) `LocalOnly` (stow#1006).
@@ -518,6 +526,11 @@ pub async fn load_cached_bundle_in_tier(
         load_sigstore_signatures(&connection, &rustc_version, &cache_key).await?;
     let shape = EntryShape::parse(&entry, &rustc_version, &cache_key)?;
     let env_deps = parse_env_deps_json(&entry.env_deps_json, &rustc_version, &cache_key)?;
+    let unused_externs = parse_unused_externs_json(
+        entry.unused_externs_json.as_deref(),
+        &rustc_version,
+        &cache_key,
+    )?;
     Ok(Some(CachedArtifactBundle {
         provenance: ArtifactProvenance::from_column(&entry.provenance)?,
         reach: stow_types::public_cache::Reach::from_int(entry.reach).ok_or_else(|| {
@@ -537,6 +550,7 @@ pub async fn load_cached_bundle_in_tier(
         dependency_compile_keys_json: entry.dependency_compile_keys_json,
         dependency_instances_json: entry.dependency_instances_json,
         env_deps,
+        unused_externs,
         compile_millis: db_int(entry.compile_millis, "artifact cache entry compile_millis")?,
         size_bytes: db_int(entry.size_bytes, "artifact cache entry size_bytes")?,
         profile: shape.profile,
@@ -627,6 +641,21 @@ fn parse_env_deps_json(
             "parse artifact cache env_deps_json for rustc {rustc_version} cache key {cache_key}"
         )
     })
+}
+
+fn parse_unused_externs_json(
+    raw: Option<&str>,
+    rustc_version: &str,
+    cache_key: &str,
+) -> stow_types::error::Result<Option<UnusedExternsRecord>> {
+    raw.map(|value| {
+        serde_json::from_str::<UnusedExternsRecord>(value).wrap_err_with(|| {
+            format!(
+                "parse artifact cache unused_externs_json for rustc {rustc_version} cache key {cache_key}"
+            )
+        })
+    })
+    .transpose()
 }
 
 /// Find every scoped local cache entry sharing the base `(rustc_version, target, c_metadata)`
@@ -792,6 +821,7 @@ pub fn load_bundle_entry_dir(
         // construction.
         dependency_instances_json: "[]".to_owned(),
         env_deps: Vec::new(),
+        unused_externs: None,
         compile_millis: manifest.config.compile_millis,
         size_bytes: directory_size(entry_dir)?,
         profile: manifest.config.profile,
@@ -1512,6 +1542,7 @@ fn cached_bundle_for_entry(
         // construction; the column records '[]'.
         dependency_instances_json: "[]".to_owned(),
         env_deps: Vec::new(),
+        unused_externs: None,
         compile_millis: bundle.manifest.config.compile_millis,
         size_bytes,
         profile: bundle.manifest.config.profile.clone(),
@@ -2016,6 +2047,29 @@ pub async fn store_local_build_outputs(
     if let Some(entry) = existing.as_ref() {
         let _ = ArtifactProvenance::from_column(&entry.provenance)?;
         if entry_dir.exists() {
+            let new_unused_externs_json = build
+                .unused_externs
+                .as_ref()
+                .map(|record| {
+                    serde_json::to_string(record).wrap_err("serialize local entry unused_externs")
+                })
+                .transpose()?;
+            if new_unused_externs_json.is_some()
+                && entry.unused_externs_json != new_unused_externs_json
+            {
+                update_artifact_cache_unused_externs(
+                    &connection,
+                    &build.rustc_version,
+                    &cache_key,
+                    new_unused_externs_json.as_deref(),
+                )
+                .await?;
+                drop(write_lease);
+                return Ok(Some(StoredLocalEntry {
+                    entry_key,
+                    bucket_portable,
+                }));
+            }
             return Ok(None);
         }
     }
@@ -2160,6 +2214,7 @@ pub struct BucketInstallInput<'a> {
     pub dependency_compile_keys_json: &'a str,
     pub dependency_instances_json: &'a str,
     pub env_deps: &'a [EnvDep],
+    pub unused_externs: Option<&'a UnusedExternsRecord>,
     pub reach: stow_types::public_cache::Reach,
     pub compile_millis: u64,
     pub profile: &'a Profile,
@@ -2178,6 +2233,12 @@ async fn record_bucket_entry_metadata(
 ) -> stow_types::error::Result<()> {
     let env_deps_json =
         serde_json::to_string(input.env_deps).wrap_err("serialize bucket entry env_deps")?;
+    let unused_externs_json = input
+        .unused_externs
+        .map(|record| {
+            serde_json::to_string(record).wrap_err("serialize bucket entry unused_externs")
+        })
+        .transpose()?;
     replace_artifact_cache_metadata(
         connection,
         input.rustc_version,
@@ -2198,6 +2259,7 @@ async fn record_bucket_entry_metadata(
             dependency_compile_keys_json: input.dependency_compile_keys_json,
             dependency_instances_json: input.dependency_instances_json,
             env_deps_json: &env_deps_json,
+            unused_externs_json: unused_externs_json.as_deref(),
             reach: input.reach,
             compile_millis: input.compile_millis,
             target: input.target,
@@ -2403,6 +2465,13 @@ async fn record_local_entry_metadata(
     let emit = parsed.emit.iter().cloned().collect::<Vec<_>>();
     let env_deps_json =
         serde_json::to_string(&build.env_deps).wrap_err("serialize local entry env_deps")?;
+    let unused_externs_json = build
+        .unused_externs
+        .as_ref()
+        .map(|record| {
+            serde_json::to_string(record).wrap_err("serialize local entry unused_externs")
+        })
+        .transpose()?;
     replace_artifact_cache_metadata(
         connection,
         &build.rustc_version,
@@ -2423,6 +2492,7 @@ async fn record_local_entry_metadata(
             dependency_compile_keys_json: &binding.compile_keys_json,
             dependency_instances_json: &binding.instances_json,
             env_deps_json: &env_deps_json,
+            unused_externs_json: unused_externs_json.as_deref(),
             reach: build.reach,
             compile_millis: build.compile_millis,
             target: &build.target,
@@ -5009,6 +5079,7 @@ struct ArtifactCacheEntryRow {
     dependency_compile_keys_json: String,
     dependency_instances_json: String,
     env_deps_json: String,
+    unused_externs_json: Option<String>,
     compile_millis: i64,
     size_bytes: i64,
     profile_json: String,
@@ -5076,7 +5147,7 @@ async fn load_artifact_cache_entry(
 ) -> stow_types::error::Result<Option<ArtifactCacheEntryRow>> {
     sqlx::query_as::<_, ArtifactCacheEntryRow>(
         "SELECT relative_dir, last_accessed_ms, oci_reference, oci_digest, \
-                compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, \
+                compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, unused_externs_json, \
                 compile_millis, size_bytes, \
                 profile_json, emit_json, kind_json, crate_types_json, \
                 verified_marker_version, verified_marker_policy, provenance, reach \
@@ -5088,6 +5159,25 @@ async fn load_artifact_cache_entry(
     .fetch_optional(connection)
     .await
     .map_err(Into::into)
+}
+
+async fn update_artifact_cache_unused_externs(
+    connection: &sqlx::SqlitePool,
+    rustc_version: &str,
+    cache_key: &str,
+    unused_externs_json: Option<&str>,
+) -> stow_types::error::Result<()> {
+    sqlx::query(
+        "UPDATE artifact_cache_entries \
+         SET unused_externs_json = ? \
+         WHERE rustc_version = ? AND cache_key = ?",
+    )
+    .bind(unused_externs_json)
+    .bind(rustc_version)
+    .bind(cache_key)
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5256,6 +5346,7 @@ struct CacheEntryMetadata<'a> {
     dependency_compile_keys_json: &'a str,
     dependency_instances_json: &'a str,
     env_deps_json: &'a str,
+    unused_externs_json: Option<&'a str>,
     /// `Public` for remote bundles; the local build's folded reach for
     /// self-produced entries.
     reach: stow_types::public_cache::Reach,
@@ -5286,6 +5377,7 @@ impl<'a> CacheEntryMetadata<'a> {
             dependency_compile_keys_json: &bundle.manifest.config.dependency_compile_keys_json,
             dependency_instances_json: "[]",
             env_deps_json: "[]",
+            unused_externs_json: None,
             reach: stow_types::public_cache::Reach::Public,
             compile_millis: bundle.manifest.config.compile_millis,
             target: bundle.manifest.config.target.as_str(),
@@ -5385,8 +5477,8 @@ async fn insert_artifact_cache_entry(
         .await?;
     sqlx::query(
         "INSERT INTO artifact_cache_entries \
-         (rustc_version, cache_key, relative_dir, size_bytes, last_accessed_ms, oci_reference, oci_digest, compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, compile_millis, target, profile_json, emit_json, kind_json, crate_types_json, verified_marker_version, verified_marker_policy, provenance, reach) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (rustc_version, cache_key, relative_dir, size_bytes, last_accessed_ms, oci_reference, oci_digest, compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, unused_externs_json, compile_millis, target, profile_json, emit_json, kind_json, crate_types_json, verified_marker_version, verified_marker_policy, provenance, reach) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(rustc_version)
     .bind(cache_key)
@@ -5407,6 +5499,7 @@ async fn insert_artifact_cache_entry(
     .bind(metadata.dependency_compile_keys_json)
     .bind(metadata.dependency_instances_json)
     .bind(metadata.env_deps_json)
+    .bind(metadata.unused_externs_json)
     .bind(db_int::<_, i64>(
         metadata.compile_millis,
         "artifact cache entry compile_millis",
@@ -6895,6 +6988,7 @@ pub mod tests {
             dependency_compile_keys_json: "[]".to_owned(),
             dependency_instances_json: "[]".to_owned(),
             env_deps: Vec::new(),
+            unused_externs: None,
             compile_millis: 0,
             size_bytes: 0,
             profile: stow_types::platform::Profile {
@@ -9400,6 +9494,7 @@ pub mod tests {
             cfg_args: Vec::new(),
             emit: BTreeSet::default(),
             json: BTreeSet::default(),
+            unused_externs_lint_flags: Vec::new(),
             input_path: Some(out_dir.join(format!("{crate_name}.rs"))),
             target: Some("aarch64-apple-darwin".to_owned()),
             c_metadata: Some(c_metadata.to_owned()),
@@ -9494,6 +9589,7 @@ pub mod tests {
             },
             outputs,
             env_deps: Vec::new(),
+            unused_externs: None,
         }
     }
 
@@ -9509,6 +9605,7 @@ pub mod tests {
             cfg_args: Vec::new(),
             emit: BTreeSet::default(),
             json: BTreeSet::default(),
+            unused_externs_lint_flags: Vec::new(),
             input_path: None,
             target: Some("aarch64-apple-darwin".to_owned()),
             c_metadata: Some("consumer".to_owned()),
@@ -9574,6 +9671,7 @@ pub mod tests {
                 .clone(),
             dependency_instances_json: "[]".to_owned(),
             env_deps: Vec::new(),
+            unused_externs: None,
             compile_millis: artifact_bundle.manifest.config.compile_millis,
             size_bytes: 0,
             profile: artifact_bundle.manifest.config.profile.clone(),
@@ -9927,6 +10025,82 @@ pub mod tests {
                     .expect("lookup absent crates-io/")
                     .is_none()
             );
+        });
+    }
+
+    #[test]
+    fn store_local_build_outputs_persists_and_backfills_unused_externs() {
+        let tempdir = tempfile::tempdir().expect("temp dir");
+        let config = test_config(tempdir.path());
+        let out_dir = tempdir.path().join("out");
+        std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+        let parsed = local_build_parsed("demo", "cargo123", out_dir.clone(), &["metadata", "link"]);
+        std::fs::write(out_dir.join("libdemo-cargo123.rlib"), b"rlib-bytes").expect("write rlib");
+        std::fs::write(out_dir.join("libdemo-cargo123.rmeta"), b"rmeta-bytes")
+            .expect("write rmeta");
+
+        let mut build = local_build_artifact(&parsed, "stable0000000001");
+        let record = stow_types::rustc::UnusedExternsRecord {
+            request: stow_types::rustc::UnusedExternsRequest {
+                silent: true,
+                lint_flags: vec!["--force-warn=unused_crate_dependencies".to_owned()],
+            },
+            lines: vec![
+                r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#
+                    .to_owned(),
+            ],
+        };
+
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        rt.block_on(async {
+            // Initial store without unused_externs.
+            let stored =
+                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
+                    .await
+                    .expect("initial store");
+            assert!(stored.is_some());
+            let loaded = super::load_cached_bundle(
+                &config,
+                &FetchRequest {
+                    target: "aarch64-apple-darwin",
+                    rustc_version: "1.91.1",
+                    c_metadata: "stable0000000001",
+                },
+            )
+            .await
+            .expect("load")
+            .expect("present");
+            assert_eq!(loaded.unused_externs, None);
+            drop(loaded);
+
+            // Re-storing with captured unused_externs updates the column in place.
+            build.unused_externs = Some(record.clone());
+            let updated =
+                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
+                    .await
+                    .expect("update unused_externs");
+            assert!(updated.is_some());
+            let loaded = super::load_cached_bundle(
+                &config,
+                &FetchRequest {
+                    target: "aarch64-apple-darwin",
+                    rustc_version: "1.91.1",
+                    c_metadata: "stable0000000001",
+                },
+            )
+            .await
+            .expect("load updated")
+            .expect("present");
+            assert_eq!(loaded.unused_externs.as_ref(), Some(&record));
+            drop(loaded);
+
+            // Storing the identical unused_externs again remains idempotent.
+            let idempotent =
+                super::store_local_build_outputs(&config, &parsed, &build, "aarch64-apple-darwin")
+                    .await
+                    .expect("idempotent store");
+            assert!(idempotent.is_none());
         });
     }
 

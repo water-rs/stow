@@ -1785,6 +1785,7 @@ where
             WrapperRequest::Plan(plan) => Answer::Compile(CompileCommand {
                 executable: plan.executable,
                 args: plan.args,
+                capture_unused_externs: false,
             }),
             WrapperRequest::Compiled(_) => Answer::Received,
             other => Answer::Failed {
@@ -2217,7 +2218,14 @@ mod tests {
             Decision::Compile(())
         }
 
-        async fn compiled(self: &Arc<Self>, (): (), _success: bool, _time: Duration) {}
+        async fn compiled(
+            self: &Arc<Self>,
+            (): (),
+            _success: bool,
+            _time: Duration,
+            _unused_extern_lines: Option<Vec<String>>,
+        ) {
+        }
 
         fn toolchain(self: &Arc<Self>) -> &Arc<BuildToolchain> {
             &self.toolchain
@@ -3074,6 +3082,7 @@ mod tests {
             &WrapperRequest::Compiled(crate::daemon::wrapper::Compiled {
                 success: true,
                 compile_millis: 1,
+                unused_extern_lines: None,
             }),
         )
         .await;

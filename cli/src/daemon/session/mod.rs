@@ -904,6 +904,7 @@ impl<O: Origin> Handler for Session<O> {
                 parsed: Some(parsed),
                 env: invocation_env,
                 compile_time: std::time::Duration::ZERO,
+                unused_extern_lines: None,
                 owes_miss: true,
             }));
         }
@@ -939,8 +940,10 @@ impl<O: Origin> Handler for Session<O> {
         mut pending: Self::Pending,
         success: bool,
         compile_time: std::time::Duration,
+        unused_extern_lines: Option<Vec<String>>,
     ) {
         pending.compile_time = compile_time;
+        pending.unused_extern_lines = unused_extern_lines;
         if pending.owes_miss {
             self.report_uncovered(pending, success).await;
             return;
