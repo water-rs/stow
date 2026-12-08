@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.10](https://github.com/water-rs/stow/compare/stow-cli/v0.22.9...stow-cli/v0.22.10) - 2026-12-08
+
+### Fixed
+
+- *(types,cli)* allow Cargo -vv --cap-lints warn for public cache serving
+- *(cli)* ignore CoreFoundation kCFPreferencesAnyApplication Seatbelt probe
+- *(cli)* propagate tracing span across build-script blocking tasks
+- *(cli)* align confinement grants and fingerprint test with #1881
+- *(cli)* harden remote bucket portability, multi-tier consistency, and confined build-script caching
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into fix/1881-bucket-portability-and-build-script-cache
+- *(cli)* check remote crates-io entry dir under public c_metadata in setup_fetches_slice
+- decouple local/bucket rustc fingerprints, isolate clippy-driver cache, and replay full stderr
+- Merge remote-tracking branch 'origin/main' into fix/1878-rustc-fail-closed-public-gates
+- Merge remote-tracking branch 'origin/main' into fix/1878-rustc-fail-closed-public-gates
+- make rustc arg parsing fail-closed and harden public serve gates
+
 ## [0.22.9](https://github.com/water-rs/stow/compare/stow-cli/v0.22.8...stow-cli/v0.22.9) - 2026-12-08
 
 ### Fixed
