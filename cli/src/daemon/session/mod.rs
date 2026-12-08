@@ -1754,4 +1754,405 @@ mod tests {
             "a build targeting ./target/ (--no-build-dir) must never create <cache_dir>/build-dir-backing"
         );
     }
+
+    #[cfg(unix)]
+    async fn cc_available() -> bool {
+        match async_process::Command::new("cc")
+            .arg("--version")
+            .output()
+            .await
+        {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("spawn cc --version: {error}"),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn plan_and_preprocess_cc(
+        session: &Arc<Session>,
+        in_flight: &crate::daemon::session::handler::InFlightUnits,
+        flight: &mut Option<
+            crate::daemon::session::handler::Flight<
+                <Session as crate::daemon::session::handler::Handler>::Pending,
+            >,
+        >,
+        compiler: &crate::cc::ResolvedCompiler,
+        compile_args: &[OsString],
+        work: &Path,
+    ) -> (
+        crate::cc::PreprocessedForDaemon,
+        crate::daemon::wrapper::Answer,
+    ) {
+        use crate::daemon::session::handler::answer_request;
+        use crate::daemon::wrapper::{Answer, CcPlanRequest, CcPreprocessedRequest, Request};
+
+        let path_env = std::env::var_os("PATH");
+        let (plan_answer, _) = answer_request(
+            session,
+            in_flight,
+            flight,
+            Request::CcPlan(CcPlanRequest::new(
+                &compiler.program,
+                &compiler.env,
+                &[],
+                path_env.as_deref(),
+                compile_args,
+                work,
+                None,
+            )),
+        )
+        .await
+        .split();
+        let Answer::CcPreprocess {
+            compiler_fingerprint,
+        } = plan_answer
+        else {
+            panic!("expected CcPreprocess, got {plan_answer:?}");
+        };
+        let prep = crate::cc::preprocess_for_daemon(
+            compiler,
+            &[],
+            path_env.as_deref(),
+            compile_args,
+            work,
+            None,
+            compiler_fingerprint,
+        )
+        .await
+        .expect("preprocess")
+        .expect("cacheable");
+        let (prep_answer, _) = answer_request(
+            session,
+            in_flight,
+            flight,
+            Request::CcPreprocessed(CcPreprocessedRequest {
+                cache_key: prep.cache_key.clone(),
+                learned_fingerprint: prep.learned_fingerprint.clone(),
+                direct: prep.direct.clone(),
+                included_paths: CcPreprocessedRequest::encode_included_paths(&prep.included_paths),
+                start_of_compilation_ns: Some(prep.start_of_compilation_ns),
+                source_sha256: Some(prep.source_sha256),
+                bucket_portable: prep.bucket_portable,
+            }),
+        )
+        .await
+        .split();
+        (prep, prep_answer)
+    }
+
+    #[cfg(unix)]
+    struct CcTestSession {
+        _sessions: tempfile::TempDir,
+        _cache: tempfile::TempDir,
+        _target: tempfile::TempDir,
+        config: StowConfig,
+        session: Arc<Session>,
+        work: PathBuf,
+        compiler: crate::cc::ResolvedCompiler,
+        in_flight: crate::daemon::session::handler::InFlightUnits,
+    }
+
+    #[cfg(unix)]
+    impl CcTestSession {
+        async fn open_with_work_setup(setup: impl FnOnce(&Path)) -> Option<Self> {
+            if !cc_available().await {
+                return None;
+            }
+            let sessions = tempfile::tempdir().expect("sessions directory");
+            let cache = tempfile::tempdir().expect("cache dir");
+            let target = tempfile::tempdir().expect("target directory");
+            let work = target.path().join("work");
+            std::fs::create_dir_all(&work).expect("mkdir work");
+            setup(&work);
+
+            let handles = CacheDirHandles::default();
+            let config = config_in(cache.path());
+            let session = Session::open(
+                SessionId::mint(),
+                facts(target.path(), Some(config.clone())).await,
+                &handles,
+                sessions.path(),
+            )
+            .await
+            .expect("open session");
+
+            Some(Self {
+                _sessions: sessions,
+                _cache: cache,
+                _target: target,
+                config,
+                session,
+                work,
+                compiler: crate::cc::ResolvedCompiler::explicit(OsString::from("cc")),
+                in_flight: crate::daemon::session::handler::InFlightUnits::default(),
+            })
+        }
+
+        async fn plan_only(
+            &self,
+            flight: &mut Option<
+                crate::daemon::session::handler::Flight<
+                    <Session as crate::daemon::session::handler::Handler>::Pending,
+                >,
+            >,
+            compile_args: &[OsString],
+        ) -> crate::daemon::wrapper::Answer {
+            use crate::daemon::session::handler::answer_request;
+            use crate::daemon::wrapper::{CcPlanRequest, Request};
+            let path_env = std::env::var_os("PATH");
+            answer_request(
+                &self.session,
+                &self.in_flight,
+                flight,
+                Request::CcPlan(CcPlanRequest::new(
+                    &self.compiler.program,
+                    &self.compiler.env,
+                    &[],
+                    path_env.as_deref(),
+                    compile_args,
+                    &self.work,
+                    None,
+                )),
+            )
+            .await
+            .split()
+            .0
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cc_daemon_replays_stderr_warnings_on_direct_and_preprocessed_hits() {
+        use crate::daemon::session::handler::{answer_request, finish_report};
+        use crate::daemon::wrapper::{Answer, CcCompiled, CcDiagnostics, Request};
+
+        let Some(ctx) = CcTestSession::open_with_work_setup(|work| {
+            std::fs::write(work.join("warn.h"), "#define NUM 1\n").expect("write warn.h");
+            std::fs::write(
+                work.join("warn.c"),
+                "#include \"warn.h\"\nint warn_fn(void) { int unused_var = NUM; return 0; }\n",
+            )
+            .expect("write warn.c");
+        })
+        .await
+        else {
+            return;
+        };
+
+        let object = ctx.work.join("warn.o");
+        let compile_args = vec![
+            OsString::from("-Wall"),
+            OsString::from("-c"),
+            ctx.work.join("warn.c").into_os_string(),
+            OsString::from("-o"),
+            object.clone().into_os_string(),
+        ];
+
+        // 1. Cold miss: compile and store object + captured stderr warning + stdout.
+        let mut flight = None;
+        let (prep, prep_answer) = plan_and_preprocess_cc(
+            &ctx.session,
+            &ctx.in_flight,
+            &mut flight,
+            &ctx.compiler,
+            &compile_args,
+            &ctx.work,
+        )
+        .await;
+        assert_eq!(prep_answer, Answer::CcMiss);
+
+        let output = async_process::Command::new(&ctx.compiler.program)
+            .args(&compile_args)
+            .current_dir(&ctx.work)
+            .output()
+            .await
+            .expect("run cc");
+        assert!(output.status.success());
+        assert!(
+            !output.stderr.is_empty(),
+            "expected -Wall warning on stderr"
+        );
+        let expected_diag = CcDiagnostics {
+            stdout: b"synthetic-stdout-note\n".to_vec(),
+            stderr: output.stderr.clone(),
+        };
+
+        let (compiled_answer, compiled_work) = answer_request(
+            &ctx.session,
+            &ctx.in_flight,
+            &mut flight,
+            Request::CcCompiled(CcCompiled::new(
+                prep.cache_key.clone(),
+                &object,
+                true,
+                expected_diag.clone(),
+                false,
+            )),
+        )
+        .await
+        .split();
+        assert_eq!(compiled_answer, Answer::Received);
+        if let Some(work_item) = compiled_work {
+            finish_report(&ctx.session, work_item).await;
+        }
+
+        // 2. Warm direct hit replays exact diagnostics.
+        let mut flight_direct = None;
+        match ctx.plan_only(&mut flight_direct, &compile_args).await {
+            Answer::CcDirectHit { diagnostics, .. } => assert_eq!(diagnostics, expected_diag),
+            other => panic!("expected CcDirectHit with diagnostics, got {other:?}"),
+        }
+
+        // 3. Preprocessed hit (with direct manifests cleared) replays exact diagnostics.
+        std::fs::remove_dir_all(crate::cc::cc_manifests_dir(&ctx.config)).expect("clear manifests");
+        let mut flight_prep = None;
+        let (_, hit_answer) = plan_and_preprocess_cc(
+            &ctx.session,
+            &ctx.in_flight,
+            &mut flight_prep,
+            &ctx.compiler,
+            &compile_args,
+            &ctx.work,
+        )
+        .await;
+        match hit_answer {
+            Answer::CcHit { diagnostics, .. } => assert_eq!(diagnostics, expected_diag),
+            other => panic!("expected CcHit with diagnostics, got {other:?}"),
+        }
+
+        ctx.session.end().await.expect("end session");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cc_daemon_refuses_caching_on_header_toctou_race() {
+        use crate::daemon::session::handler::answer_request;
+        use crate::daemon::wrapper::{Answer, CcCompiled, CcDiagnostics, Request};
+
+        let Some(ctx) = CcTestSession::open_with_work_setup(|work| {
+            std::fs::write(work.join("race.h"), "#define RVAL 1\n").expect("write race.h");
+            std::fs::write(
+                work.join("race.c"),
+                "#include \"race.h\"\nint r(void) { return RVAL; }\n",
+            )
+            .expect("write race.c");
+        })
+        .await
+        else {
+            return;
+        };
+
+        let race_hdr = ctx.work.join("race.h");
+        let race_obj = ctx.work.join("race.o");
+        let race_args = vec![
+            OsString::from("-c"),
+            ctx.work.join("race.c").into_os_string(),
+            OsString::from("-o"),
+            race_obj.clone().into_os_string(),
+        ];
+        let mut flight_race = None;
+        let (race_prep, race_answer) = plan_and_preprocess_cc(
+            &ctx.session,
+            &ctx.in_flight,
+            &mut flight_race,
+            &ctx.compiler,
+            &race_args,
+            &ctx.work,
+        )
+        .await;
+        assert_eq!(race_answer, Answer::CcMiss);
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        std::fs::write(&race_hdr, "#define RVAL 999\n").expect("race edit header");
+        let status = async_process::Command::new(&ctx.compiler.program)
+            .args(&race_args)
+            .current_dir(&ctx.work)
+            .status()
+            .await
+            .expect("compile race");
+        assert!(status.success());
+
+        let (answer, work) = answer_request(
+            &ctx.session,
+            &ctx.in_flight,
+            &mut flight_race,
+            Request::CcCompiled(CcCompiled::new(
+                race_prep.cache_key.clone(),
+                &race_obj,
+                true,
+                CcDiagnostics::default(),
+                false,
+            )),
+        )
+        .await
+        .split();
+        assert_eq!(answer, Answer::Received);
+        assert!(work.is_none());
+        assert!(
+            crate::cc::locate_cached_object(&ctx.config, &race_prep.cache_key)
+                .await
+                .expect("locate raced key")
+                .is_none()
+        );
+        ctx.session.end().await.expect("end session");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cc_daemon_refuses_caching_on_truncated_diagnostics() {
+        use crate::daemon::session::handler::answer_request;
+        use crate::daemon::wrapper::{Answer, CcCompiled, CcDiagnostics, Request};
+
+        let Some(ctx) = CcTestSession::open_with_work_setup(|work| {
+            std::fs::write(work.join("trunc.c"), "int t(void) { return 7; }\n")
+                .expect("write trunc.c");
+        })
+        .await
+        else {
+            return;
+        };
+
+        let trunc_obj = ctx.work.join("trunc.o");
+        let trunc_args = vec![
+            OsString::from("-c"),
+            ctx.work.join("trunc.c").into_os_string(),
+            OsString::from("-o"),
+            trunc_obj.clone().into_os_string(),
+        ];
+        let mut flight_trunc = None;
+        let (trunc_prep, _) = plan_and_preprocess_cc(
+            &ctx.session,
+            &ctx.in_flight,
+            &mut flight_trunc,
+            &ctx.compiler,
+            &trunc_args,
+            &ctx.work,
+        )
+        .await;
+        std::fs::write(&trunc_obj, b"obj").expect("write trunc.o");
+        let (answer, work) = answer_request(
+            &ctx.session,
+            &ctx.in_flight,
+            &mut flight_trunc,
+            Request::CcCompiled(CcCompiled::new(
+                trunc_prep.cache_key.clone(),
+                &trunc_obj,
+                true,
+                CcDiagnostics::default(),
+                true,
+            )),
+        )
+        .await
+        .split();
+        assert_eq!(answer, Answer::Received);
+        assert!(work.is_none());
+        assert!(
+            crate::cc::locate_cached_object(&ctx.config, &trunc_prep.cache_key)
+                .await
+                .expect("locate trunc key")
+                .is_none()
+        );
+        ctx.session.end().await.expect("end session");
+    }
 }

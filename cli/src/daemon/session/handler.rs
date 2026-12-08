@@ -586,11 +586,12 @@ pub async fn answer_request<H: Handler>(
     }
 }
 
-/// Locate a cached C/C++ object locally or via the optional remote bucket.
+/// Locate a cached C/C++ object and its persisted diagnostics locally or via
+/// the optional remote bucket.
 async fn locate_or_pull_cc_object(
     config: &crate::config::StowConfig,
     cache_key: &str,
-) -> stow_types::error::Result<Option<std::path::PathBuf>> {
+) -> stow_types::error::Result<Option<crate::cc::CachedCcObject>> {
     match crate::cc::locate_cached_object(config, cache_key).await {
         Ok(Some(object)) => Ok(Some(object)),
         Ok(None) => match Box::pin(crate::bucket_cache::pull_cc_object(config, cache_key)).await {
@@ -667,16 +668,17 @@ async fn answer_cc_plan<H: Handler>(
             matched,
             flight: cc_flight,
         } => match locate_or_pull_cc_object(config, &matched.cache_key).await {
-            Ok(Some(object)) => {
+            Ok(Some(cached)) => {
                 let output_path = super::os_bytes::encode(cc_flight.parsed.output_path.as_os_str());
                 let depfile = matched
                     .depfile
                     .map(|(path, contents)| CcDepfileWrite::new(&path, contents));
                 Reply {
                     answer: Answer::CcDirectHit {
-                        object: super::os_bytes::encode(object.as_os_str()),
+                        object: super::os_bytes::encode(cached.object_path.as_os_str()),
                         output_path,
                         depfile,
+                        diagnostics: cached.diagnostics,
                     },
                     work: Some(ReportWork {
                         completion: None,
@@ -729,6 +731,10 @@ async fn answer_cc_preprocessed<H: Handler>(
     let Some(Flight(FlightKind::Cc(mut cc_flight))) = flight.take() else {
         return Reply::failed("the connection has no C/C++ plan awaiting preprocessing");
     };
+    let included_paths = match prep.included_paths() {
+        Ok(paths) => paths,
+        Err(error) => return Reply::failed(error),
+    };
     if let Some(learned) = prep.learned_fingerprint {
         if let Some(ref key) = cc_flight.fingerprint_key
             && let Some(cc_cache) = handler.cc_cache()
@@ -737,35 +743,39 @@ async fn answer_cc_preprocessed<H: Handler>(
         }
         cc_flight.compiler_fingerprint = Some(learned);
     }
+    cc_flight.start_of_compilation_ns = prep.start_of_compilation_ns;
+    cc_flight.source_sha256 = prep.source_sha256;
+    cc_flight.included_paths.clone_from(&included_paths);
+    cc_flight.bucket_portable = prep.bucket_portable;
 
     let pending_manifest = if cc_flight.parsed.direct_eligible
         && let Some(ref compiler_fingerprint) = cc_flight.compiler_fingerprint
         && let Some(direct) = prep.direct
+        && let Some(start_of_compilation_ns) = prep.start_of_compilation_ns
     {
-        match direct.included_paths() {
-            Ok(included_paths) => Some(Box::new(crate::cc::PendingDirectManifest {
-                cache_key: prep.cache_key.clone(),
-                compiler_fingerprint: compiler_fingerprint.clone(),
-                compiler_env: cc_flight.compiler_env.clone(),
-                ambient_env: cc_flight.ambient_env.clone(),
-                parsed: cc_flight.parsed.clone(),
-                cwd: cc_flight.cwd.clone(),
-                out_dir: cc_flight.out_dir.clone(),
-                out_dir_prefixes: cc_flight.out_dir_prefixes.clone(),
-                included_paths,
-                embeds_out_dir: direct.embeds_out_dir,
-                depfile_bytes: direct.depfile_bytes,
-            })),
-            Err(error) => return Reply::failed(error),
-        }
+        Some(Box::new(crate::cc::PendingDirectManifest {
+            cache_key: prep.cache_key.clone(),
+            compiler_fingerprint: compiler_fingerprint.clone(),
+            compiler_env: cc_flight.compiler_env.clone(),
+            ambient_env: cc_flight.ambient_env.clone(),
+            parsed: cc_flight.parsed.clone(),
+            cwd: cc_flight.cwd.clone(),
+            out_dir: cc_flight.out_dir.clone(),
+            out_dir_prefixes: cc_flight.out_dir_prefixes.clone(),
+            included_paths,
+            embeds_out_dir: direct.embeds_out_dir,
+            depfile_bytes: direct.depfile_bytes,
+            start_of_compilation_ns,
+        }))
     } else {
         None
     };
 
     match locate_or_pull_cc_object(config, &prep.cache_key).await {
-        Ok(Some(object)) => Reply {
+        Ok(Some(cached)) => Reply {
             answer: Answer::CcHit {
-                object: super::os_bytes::encode(object.as_os_str()),
+                object: super::os_bytes::encode(cached.object_path.as_os_str()),
+                diagnostics: cached.diagnostics,
             },
             work: Some(ReportWork {
                 completion: None,
@@ -800,9 +810,10 @@ async fn answer_cc_lookup<H: Handler>(handler: &Arc<H>, lookup: CcLookup) -> Rep
         return Reply::failed("malformed C/C++ cache key");
     }
     match locate_or_pull_cc_object(config, &lookup.cache_key).await {
-        Ok(Some(object)) => Reply {
+        Ok(Some(cached)) => Reply {
             answer: Answer::CcHit {
-                object: super::os_bytes::encode(object.as_os_str()),
+                object: super::os_bytes::encode(cached.object_path.as_os_str()),
+                diagnostics: cached.diagnostics,
             },
             work: Some(ReportWork {
                 completion: None,
@@ -828,11 +839,8 @@ async fn answer_cc_compiled<H: Handler>(
     flight: &mut Option<Flight<H::Pending>>,
     report: CcCompiled,
 ) -> Reply<H::Pending> {
-    let direct_manifest = match flight.take() {
-        Some(Flight(FlightKind::Cc(cc_flight))) => cc_flight
-            .pending_manifest
-            .filter(|pending| pending.cache_key == report.cache_key)
-            .map(Box::new),
+    let cc_flight = match flight.take() {
+        Some(Flight(FlightKind::Cc(cc_flight))) => Some(cc_flight),
         Some(other) => {
             *flight = Some(other);
             None
@@ -850,6 +858,35 @@ async fn answer_cc_compiled<H: Handler>(
         Err(error) => return Reply::failed(error),
     };
     let record = if report.success {
+        if report.diagnostics_truncated {
+            tracing::warn!(
+                cache_key = %report.cache_key,
+                output_path = %output_path.display(),
+                "C/C++ compiler diagnostics exceeded capture limit; skipping cache store"
+            );
+            return Reply::answer(Answer::Received);
+        }
+        let (direct_manifest, bucket_portable) = if let Some(mut cc_flight) = cc_flight {
+            let direct_manifest = cc_flight
+                .pending_manifest
+                .take()
+                .filter(|pending| pending.cache_key == report.cache_key)
+                .map(Box::new);
+            let bucket_portable = cc_flight.bucket_portable;
+            let inputs_stable =
+                smol::unblock(move || crate::cc::inputs_stable_after_compile(&cc_flight)).await;
+            if !inputs_stable {
+                tracing::warn!(
+                    cache_key = %report.cache_key,
+                    output_path = %output_path.display(),
+                    "C/C++ source or included header changed during compilation; skipping cache store"
+                );
+                return Reply::answer(Answer::Received);
+            }
+            (direct_manifest, bucket_portable)
+        } else {
+            (None, false)
+        };
         // The path is the wrapper's word and this process is not
         // sandboxed: the file is opened and checked as one descriptor,
         // and staged from it, so a refused path is never read.
@@ -865,7 +902,14 @@ async fn answer_cc_compiled<H: Handler>(
             Err(message) => return refuse_cc_output(&output_path, &message),
         };
         let cache_path = crate::cc::cached_object_path(config, &report.cache_key);
-        let staged = match crate::cc::stage_opened_object(&cache_path, source, &output_path).await {
+        let staged = match crate::cc::stage_opened_object(
+            &cache_path,
+            source,
+            &output_path,
+            report.diagnostics,
+        )
+        .await
+        {
             Ok(staged) => Some(staged),
             Err(error) => {
                 tracing::warn!(
@@ -881,6 +925,7 @@ async fn answer_cc_compiled<H: Handler>(
             cache_key: report.cache_key,
             staged,
             direct_manifest,
+            bucket_portable,
         }
     } else {
         crate::cc::CcRecord::Failed {

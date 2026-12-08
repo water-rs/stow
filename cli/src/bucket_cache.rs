@@ -13,7 +13,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::{Read as _, Write as _};
 use std::num::NonZeroUsize;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,16 +34,20 @@ use crate::artifact_cache::{
     install_staged_bucket_entry, load_cached_bundle_in_tier,
 };
 use crate::config::{BucketCacheConfig, StowConfig};
-use crate::daemon::wrapper::InvocationEnv;
+use crate::daemon::wrapper::{CcDiagnostics, InvocationEnv};
 use crate::fetch::FetchRequest;
 use crate::state_db::{CacheTier, now_millis};
 
 /// Current manifest schema version stored inside `<entry_key>.tar.zst`.
 const BUCKET_MANIFEST_SCHEMA_VERSION: u32 = 3;
-/// Manifest file name inside every Rust archive.
+/// Current manifest schema version stored inside `v2/cc/<cache_key>.tar.zst`.
+const BUCKET_CC_MANIFEST_SCHEMA_VERSION: u32 = 2;
+/// Manifest file name inside every Rust and C/C++ bucket archive.
 const BUCKET_MANIFEST_PATH: &str = "manifest.json";
 /// Subdirectory holding artifact output files inside every Rust archive.
 const BUCKET_FILES_DIR: &str = "files";
+/// Object file entry name inside every C/C++ bucket archive.
+const BUCKET_CC_OBJECT_PATH: &str = "object.o";
 /// Fast zstd compression level for local write-behind uploads: trades a small
 /// amount of compression ratio relative to level 19 for fast packing on
 /// developer machines.
@@ -556,11 +560,23 @@ pub fn rust_object_key(
     )
 }
 
-/// Object key for a C/C++ object:
-/// `<prefix>v1/cc/<cache_key>.o.zst`.
+/// Metadata stored as `manifest.json` inside every C/C++ bucket archive
+/// (`<prefix>v2/cc/<cache_key>.tar.zst`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BucketCcManifest {
+    schema_version: u32,
+    cache_key: String,
+    object_sha256: String,
+    object_size: u64,
+    #[serde(default, skip_serializing_if = "CcDiagnostics::is_empty")]
+    diagnostics: CcDiagnostics,
+}
+
+/// Object key for a C/C++ archive:
+/// `<prefix>v2/cc/<cache_key>.tar.zst`.
 #[must_use]
 pub fn cc_object_key(prefix: &str, cache_key: &str) -> String {
-    format!("{prefix}v1/cc/{cache_key}.o.zst")
+    format!("{prefix}v2/cc/{cache_key}.tar.zst")
 }
 
 /// Read-through a Rust artifact from the remote bucket into `tier`'s L1 cache
@@ -855,15 +871,17 @@ async fn upload_rust_entry(
     }
 }
 
-/// Read-through a C/C++ object (`<prefix>v1/cc/<cache_key>.o.zst`) from the
-/// remote bucket into `local/cc/<cache_key>.o` + `cc_cache_entries`.
+/// Read-through a C/C++ archive (`<prefix>v2/cc/<cache_key>.tar.zst`) from the
+/// remote bucket into `local/cc/<cache_key>.o` + `<cache_key>.diag.json` +
+/// `cc_cache_entries`.
 ///
 /// Returns `Ok(None)` when no bucket is configured, the local C/C++ cache is
-/// disabled, the circuit is open, the object is absent, or decompression fails.
+/// disabled, the circuit is open, the object is absent, or archive integrity
+/// verification fails.
 pub async fn pull_cc_object(
     config: &StowConfig,
     cache_key: &str,
-) -> stow_types::error::Result<Option<PathBuf>> {
+) -> stow_types::error::Result<Option<crate::cc::CachedCcObject>> {
     if !config.cache.uses_cc_cache() || !config.bucket_syncs_tier(CacheTier::Local) {
         return Ok(None);
     }
@@ -882,6 +900,7 @@ pub async fn pull_cc_object(
     };
 
     let cache_path = crate::cc::cached_object_path(config, cache_key);
+    let diag_path = crate::cc::cached_diagnostics_path(config, cache_key);
     if let Some(parent) = cache_path.parent() {
         async_fs::create_dir_all(parent)
             .await
@@ -889,19 +908,20 @@ pub async fn pull_cc_object(
     }
 
     let dest_path = cache_path.clone();
-    let written = tokio::task::spawn_blocking(move || {
-        decompress_and_install_cc_blocking(&compressed, &dest_path)
+    let expected_key = cache_key.to_owned();
+    let unpacked = tokio::task::spawn_blocking(move || {
+        unpack_and_install_cc_blocking(&compressed, &expected_key, &dest_path, &diag_path)
     })
     .await
     .wrap_err("join bucket C/C++ object unpack task")?;
 
-    let size_bytes = match written {
-        Ok(size) => size,
+    let (size_bytes, diagnostics) = match unpacked {
+        Ok(result) => result,
         Err(error) => {
             tracing::warn!(
                 key = object_key,
                 error = %error,
-                "discarding invalid or corrupted remote bucket C/C++ object"
+                "discarding invalid or corrupted remote bucket C/C++ archive"
             );
             return Ok(None);
         }
@@ -915,7 +935,10 @@ pub async fn pull_cc_object(
         cache_key,
         "hydrated L1 C/C++ object from remote bucket"
     );
-    Ok(Some(cache_path))
+    Ok(Some(crate::cc::CachedCcObject {
+        object_path: cache_path,
+        diagnostics,
+    }))
 }
 
 /// Enqueue a write-behind upload of a freshly published C/C++ object.
@@ -950,30 +973,21 @@ async fn upload_cc_object(config: &StowConfig, cache_key: &str, object_key: &str
         return;
     }
     let cache_path = crate::cc::cached_object_path(config, cache_key);
-    let compressed =
-        tokio::task::spawn_blocking(move || -> stow_types::error::Result<Option<Vec<u8>>> {
-            let raw = match std::fs::read(&cache_path) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => {
-                    return Err(error)
-                        .wrap_err_with(|| format!("read C/C++ object {}", cache_path.display()));
-                }
-            };
-            let encoded =
-                compress_zstd(&raw).wrap_err("compress C/C++ object for remote bucket")?;
-            Ok(Some(encoded))
-        })
-        .await;
+    let diag_path = crate::cc::cached_diagnostics_path(config, cache_key);
+    let cache_key_owned = cache_key.to_owned();
+    let packed = tokio::task::spawn_blocking(move || {
+        pack_cc_entry_blocking(&cache_key_owned, &cache_path, &diag_path)
+    })
+    .await;
 
-    let body = match compressed {
+    let body = match packed {
         Ok(Ok(Some(body))) => body,
         Ok(Ok(None)) => return,
         Ok(Err(error)) => {
             tracing::warn!(
                 key = object_key,
                 error = %error,
-                "failed to compress C/C++ object for remote bucket upload"
+                "failed to pack C/C++ archive for remote bucket upload"
             );
             return;
         }
@@ -981,14 +995,14 @@ async fn upload_cc_object(config: &StowConfig, cache_key: &str, object_key: &str
             tracing::warn!(
                 key = object_key,
                 error = %error,
-                "bucket C/C++ compress task panicked"
+                "bucket C/C++ pack task panicked"
             );
             return;
         }
     };
 
     if client.put_if_not_exists(object_key, body).await {
-        tracing::debug!(key = object_key, "uploaded C/C++ object to remote bucket");
+        tracing::debug!(key = object_key, "uploaded C/C++ archive to remote bucket");
     }
 }
 
@@ -999,44 +1013,254 @@ fn compress_zstd(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-fn decompress_zstd(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut decoder = zstd::stream::Decoder::new(bytes)?;
-    decoder.window_log_max(stow_shim::STOW_ZSTD_WINDOW_LOG)?;
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
-    Ok(out)
+fn pack_cc_entry_blocking(
+    cache_key: &str,
+    cache_path: &Path,
+    diag_path: &Path,
+) -> stow_types::error::Result<Option<Vec<u8>>> {
+    let raw = match std::fs::read(cache_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .wrap_err_with(|| format!("read C/C++ object {}", cache_path.display()));
+        }
+    };
+    let Some(diagnostics) = crate::cc::read_cc_diagnostics_blocking(diag_path)? else {
+        return Ok(None);
+    };
+    let object_sha256 = hex::encode(Sha256::digest(&raw));
+    let manifest = BucketCcManifest {
+        schema_version: BUCKET_CC_MANIFEST_SCHEMA_VERSION,
+        cache_key: cache_key.to_owned(),
+        object_sha256,
+        object_size: raw.len() as u64,
+        diagnostics,
+    };
+    let manifest_bytes =
+        serde_json::to_vec(&manifest).wrap_err("serialize remote bucket C/C++ manifest")?;
+
+    let mut tar = tar::Builder::new(Vec::new());
+    append_tar_file(&mut tar, BUCKET_MANIFEST_PATH, &manifest_bytes)?;
+    append_tar_file(&mut tar, BUCKET_CC_OBJECT_PATH, &raw)?;
+    let tar_bytes = tar
+        .into_inner()
+        .wrap_err("finish remote bucket C/C++ tar")?;
+    let encoded = compress_zstd(&tar_bytes).wrap_err("compress C/C++ archive for remote bucket")?;
+    Ok(Some(encoded))
 }
 
-fn decompress_and_install_cc_blocking(
-    compressed: &[u8],
-    cache_path: &Path,
-) -> stow_types::error::Result<u64> {
-    let raw = decompress_zstd(compressed).wrap_err("decompress remote bucket C/C++ object")?;
-    let cache_dir = cache_path.parent().ok_or_else(|| {
-        stow_types::stow_error!("C object cache path {} has no parent", cache_path.display())
+enum CcArchiveEntryPath {
+    Manifest,
+    Object,
+}
+
+fn parse_cc_archive_path(path: &Path) -> stow_types::error::Result<CcArchiveEntryPath> {
+    let raw = path.to_str().ok_or_else(|| {
+        stow_types::stow_error!(
+            "non-UTF-8 path in remote bucket C/C++ archive: {}",
+            path.display()
+        )
     })?;
+    if raw.contains('\\') || raw.contains('\0') {
+        return Err(stow_types::stow_error!(
+            "rejected path `{raw}` in remote bucket C/C++ archive"
+        ));
+    }
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(first)), None) if first == BUCKET_MANIFEST_PATH => {
+            Ok(CcArchiveEntryPath::Manifest)
+        }
+        (Some(Component::Normal(first)), None) if first == BUCKET_CC_OBJECT_PATH => {
+            Ok(CcArchiveEntryPath::Object)
+        }
+        _ => Err(stow_types::stow_error!(
+            "rejected disallowed path `{raw}` in remote bucket C/C++ archive"
+        )),
+    }
+}
+
+struct ExtractedBucketCcArchive {
+    manifest: BucketCcManifest,
+    staged_object: tempfile::NamedTempFile,
+    actual_sha256: String,
+    actual_size: u64,
+}
+
+fn extract_cc_archive_blocking(
+    archive_bytes: &[u8],
+    cache_dir: &Path,
+) -> stow_types::error::Result<ExtractedBucketCcArchive> {
+    let mut decoder = zstd::stream::Decoder::new(archive_bytes)
+        .wrap_err("open remote bucket C/C++ zstd stream")?;
+    decoder
+        .window_log_max(stow_shim::STOW_ZSTD_WINDOW_LOG)
+        .wrap_err("bound remote bucket C/C++ zstd decoder window")?;
+    let mut archive = tar::Archive::new(decoder);
+
+    let mut manifest: Option<BucketCcManifest> = None;
+    let mut staged_object: Option<(tempfile::NamedTempFile, String, u64)> = None;
+    let mut copy_buf = vec![0u8; 64 * 1024];
+
+    for entry in archive
+        .entries()
+        .wrap_err("read remote bucket C/C++ tar entries")?
+    {
+        let mut entry = entry.wrap_err("read remote bucket C/C++ tar entry")?;
+        if !entry.header().entry_type().is_file() {
+            return Err(stow_types::stow_error!(
+                "remote bucket C/C++ archive contains non-regular entry `{}`",
+                entry
+                    .path()
+                    .map_or_else(|_| "<invalid>".to_owned(), |p| p.display().to_string())
+            ));
+        }
+        let path = entry
+            .path()
+            .wrap_err("read remote bucket C/C++ tar entry path")?;
+        match parse_cc_archive_path(&path)? {
+            CcArchiveEntryPath::Manifest => {
+                if manifest.is_some() {
+                    return Err(stow_types::stow_error!(
+                        "remote bucket C/C++ archive contains duplicate manifest.json"
+                    ));
+                }
+                let mut bytes = Vec::new();
+                entry
+                    .read_to_end(&mut bytes)
+                    .wrap_err("read manifest.json from remote bucket C/C++ archive")?;
+                manifest = Some(
+                    serde_json::from_slice(&bytes)
+                        .wrap_err("parse manifest.json from remote bucket C/C++ archive")?,
+                );
+            }
+            CcArchiveEntryPath::Object => {
+                if staged_object.is_some() {
+                    return Err(stow_types::stow_error!(
+                        "remote bucket C/C++ archive contains duplicate object.o"
+                    ));
+                }
+                let staged = stage_cc_archive_object(&mut entry, cache_dir, &mut copy_buf)?;
+                staged_object = Some(staged);
+            }
+        }
+    }
+
+    let manifest = manifest.ok_or_else(|| {
+        stow_types::stow_error!("remote bucket C/C++ archive is missing manifest.json")
+    })?;
+    let (staged_object, actual_sha256, actual_size) = staged_object.ok_or_else(|| {
+        stow_types::stow_error!("remote bucket C/C++ archive is missing object.o")
+    })?;
+    Ok(ExtractedBucketCcArchive {
+        manifest,
+        staged_object,
+        actual_sha256,
+        actual_size,
+    })
+}
+
+fn stage_cc_archive_object<R: std::io::Read>(
+    entry: &mut R,
+    cache_dir: &Path,
+    copy_buf: &mut [u8],
+) -> stow_types::error::Result<(tempfile::NamedTempFile, String, u64)> {
     let mut staged = tempfile::Builder::new()
         .prefix(".bucket-cc-")
         .suffix(".o")
         .tempfile_in(cache_dir)
         .wrap_err_with(|| format!("create temp C/C++ object in {}", cache_dir.display()))?;
-    staged
-        .write_all(&raw)
-        .wrap_err("write decompressed C/C++ object")?;
-    staged.flush().wrap_err("flush decompressed C/C++ object")?;
-    let size_bytes = raw.len() as u64;
-    match staged.persist_noclobber(cache_path) {
-        Ok(_) => Ok(size_bytes),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(std::fs::metadata(cache_path).map_or(size_bytes, |meta| meta.len()))
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let read = entry
+            .read(copy_buf)
+            .wrap_err("read object.o from remote bucket C/C++ archive")?;
+        if read == 0 {
+            break;
         }
-        Err(error) => Err(
-            stow_types::error::Error::from(error.error).wrap_err(format!(
-                "move bucket C/C++ object into cache at {}",
-                cache_path.display()
-            )),
-        ),
+        let chunk = &copy_buf[..read];
+        staged
+            .write_all(chunk)
+            .wrap_err("write staged bucket C/C++ object")?;
+        hasher.update(chunk);
+        total = total.saturating_add(read as u64);
     }
+    staged
+        .flush()
+        .wrap_err("flush staged bucket C/C++ object")?;
+    Ok((staged, hex::encode(hasher.finalize()), total))
+}
+
+fn validate_bucket_cc_manifest(
+    manifest: &BucketCcManifest,
+    expected_cache_key: &str,
+    actual_size: u64,
+    actual_sha256: &str,
+) -> stow_types::error::Result<()> {
+    if manifest.schema_version != BUCKET_CC_MANIFEST_SCHEMA_VERSION {
+        return Err(stow_types::stow_error!(
+            "unsupported remote bucket C/C++ manifest schema version {}",
+            manifest.schema_version
+        ));
+    }
+    if manifest.cache_key != expected_cache_key {
+        return Err(stow_types::stow_error!(
+            "remote bucket C/C++ manifest cache key `{}` does not match requested `{expected_cache_key}`",
+            manifest.cache_key
+        ));
+    }
+    if actual_size != manifest.object_size {
+        return Err(stow_types::stow_error!(
+            "remote bucket C/C++ object size mismatch: expected {}, got {actual_size}",
+            manifest.object_size
+        ));
+    }
+    if actual_sha256 != manifest.object_sha256 {
+        return Err(stow_types::stow_error!(
+            "remote bucket C/C++ object sha256 mismatch: expected {}, got {actual_sha256}",
+            manifest.object_sha256
+        ));
+    }
+    Ok(())
+}
+
+fn unpack_and_install_cc_blocking(
+    archive_bytes: &[u8],
+    expected_cache_key: &str,
+    cache_path: &Path,
+    diag_path: &Path,
+) -> stow_types::error::Result<(u64, CcDiagnostics)> {
+    let cache_dir = cache_path.parent().ok_or_else(|| {
+        stow_types::stow_error!("C object cache path {} has no parent", cache_path.display())
+    })?;
+    let ExtractedBucketCcArchive {
+        manifest,
+        staged_object,
+        actual_sha256,
+        actual_size,
+    } = extract_cc_archive_blocking(archive_bytes, cache_dir)?;
+    validate_bucket_cc_manifest(&manifest, expected_cache_key, actual_size, &actual_sha256)?;
+
+    // Write diagnostics sidecar before moving `.o` into place so any reader
+    // that observes `.o` also observes its diagnostics sidecar.
+    crate::cc::write_cc_diagnostics_blocking(diag_path, &manifest.diagnostics)?;
+    let installed_size = match staged_object.persist_noclobber(cache_path) {
+        Ok(_) => actual_size,
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::metadata(cache_path).map_or(actual_size, |meta| meta.len())
+        }
+        Err(error) => {
+            return Err(
+                stow_types::error::Error::from(error.error).wrap_err(format!(
+                    "move bucket C/C++ object into cache at {}",
+                    cache_path.display()
+                )),
+            );
+        }
+    };
+    Ok((installed_size, manifest.diagnostics))
 }
 
 fn validate_output_file_name(name: &str) -> stow_types::error::Result<()> {
@@ -1833,9 +2057,14 @@ mod tests {
         std::fs::write(&src_path, obj_bytes).expect("write foo.o");
         let src_file = std::fs::File::open(&src_path).expect("open foo.o");
         let cache_path_a = crate::cc::cached_object_path(&cfg_a, &cache_key);
-        let staged = crate::cc::stage_opened_object(&cache_path_a, src_file, &src_path)
-            .await
-            .expect("stage cc object");
+        let diagnostics = CcDiagnostics {
+            stdout: b"note: from stdout\n".to_vec(),
+            stderr: b"foo.c:1:5: warning: unused variable 'x' [-Wunused-variable]\n".to_vec(),
+        };
+        let staged =
+            crate::cc::stage_opened_object(&cache_path_a, src_file, &src_path, diagnostics.clone())
+                .await
+                .expect("stage cc object");
         crate::cc::write_record(
             &cfg_a,
             &crate::cc::CcDaemonCache::default(),
@@ -1843,12 +2072,14 @@ mod tests {
                 cache_key: cache_key.clone(),
                 staged: Some(staged),
                 direct_manifest: None,
+                bucket_portable: true,
             },
         )
         .await;
         cfg_a.bucket_handles.flush().await;
 
         let expected_key = cc_object_key("stow/", &cache_key);
+        assert!(expected_key.starts_with("stow/v2/cc/"));
         assert!(
             Storage::new(storage.clone())
                 .head(&expected_key)
@@ -1868,7 +2099,17 @@ mod tests {
             .await
             .expect("pull cc")
             .expect("cc bucket hit");
-        assert_eq!(std::fs::read(&hydrated).expect("read hydrated"), obj_bytes);
+        assert_eq!(
+            std::fs::read(&hydrated.object_path).expect("read hydrated"),
+            obj_bytes
+        );
+        assert_eq!(hydrated.diagnostics, diagnostics);
+        // Subsequent local lookup on Machine B also returns the hydrated diagnostics.
+        let local_b = crate::cc::locate_cached_object(&cfg_b, &cache_key)
+            .await
+            .expect("locate local B after pull")
+            .expect("local hit after pull");
+        assert_eq!(local_b.diagnostics, diagnostics);
 
         // Verify cc_cache_entries catalog row exists on Machine B.
         let pool_b = cfg_b.tier_db_pool(CacheTier::Local).await.expect("pool b");
@@ -1889,6 +2130,7 @@ mod tests {
             &crate::cc::cached_object_path(cfg, cache_key),
             std::fs::File::open(&src_o).expect("open"),
             &src_o,
+            CcDiagnostics::default(),
         )
         .await
         .expect("stage");
@@ -1899,6 +2141,7 @@ mod tests {
                 cache_key: cache_key.to_owned(),
                 staged: Some(staged),
                 direct_manifest: None,
+                bucket_portable: true,
             },
         )
         .await;
@@ -2027,18 +2270,18 @@ mod tests {
 
         assert!(
             client
-                .put_if_not_exists("stow/v1/cc/test.o.zst", b"first".to_vec())
+                .put_if_not_exists("stow/v2/cc/test.tar.zst", b"first".to_vec())
                 .await
         );
         // Second put hits StorageError::Conflict -> treated as already present, circuit stays closed.
         assert!(
             client
-                .put_if_not_exists("stow/v1/cc/test.o.zst", b"second".to_vec())
+                .put_if_not_exists("stow/v2/cc/test.tar.zst", b"second".to_vec())
                 .await
         );
         assert!(!circuit.is_tripped());
         assert_eq!(
-            client.get("stow/v1/cc/test.o.zst").await.as_deref(),
+            client.get("stow/v2/cc/test.tar.zst").await.as_deref(),
             Some(b"first".as_slice())
         );
     }
@@ -2891,12 +3134,12 @@ mod tests {
         let gate_task = Arc::clone(&gate);
         let storage_task = Storage::new(storage.clone());
         assert!(cfg.bucket_handles.uploader().enqueue(
-            "shared::stow/v1/cc/drain-test.o.zst".to_owned(),
+            "shared::stow/v2/cc/drain-test.tar.zst".to_owned(),
             async move {
                 gate_task.notified().await;
                 storage_task
                     .put(
-                        "stow/v1/cc/drain-test.o.zst",
+                        "stow/v2/cc/drain-test.tar.zst",
                         b"uploaded-before-stop".to_vec(),
                     )
                     .await
@@ -2916,7 +3159,7 @@ mod tests {
         shutdown.await.expect("checkpoint_and_close_all finished");
 
         let stored = Storage::new(storage.clone())
-            .get("stow/v1/cc/drain-test.o.zst")
+            .get("stow/v2/cc/drain-test.tar.zst")
             .await
             .expect("get")
             .expect("upload finished before daemon shutdown");
@@ -3000,5 +3243,159 @@ mod tests {
         .expect("entry hydrated on B");
 
         assert_eq!(pulled.unused_externs, Some(expected_record));
+    }
+
+    #[tokio::test]
+    async fn non_portable_cc_object_is_cached_locally_but_never_uploaded_to_bucket() {
+        let storage = InMemoryStorage::new();
+        let dir = tempfile::tempdir().expect("dir");
+        let cfg = machine_config(
+            dir.path(),
+            &storage,
+            BucketCacheConfig::for_bucket("shared"),
+            3,
+            Duration::from_secs(60),
+        );
+
+        let cache_key = "b".repeat(64);
+        std::fs::create_dir_all(cfg.cc_cache_dir()).expect("mkdir cc");
+        let src_path = dir.path().join("native.o");
+        std::fs::write(&src_path, b"native-cpu-object").expect("write native.o");
+        let staged = crate::cc::stage_opened_object(
+            &crate::cc::cached_object_path(&cfg, &cache_key),
+            std::fs::File::open(&src_path).expect("open"),
+            &src_path,
+            CcDiagnostics::default(),
+        )
+        .await
+        .expect("stage");
+
+        crate::cc::write_record(
+            &cfg,
+            &crate::cc::CcDaemonCache::default(),
+            crate::cc::CcRecord::Compiled {
+                cache_key: cache_key.clone(),
+                staged: Some(staged),
+                direct_manifest: None,
+                bucket_portable: false,
+            },
+        )
+        .await;
+        cfg.bucket_handles.flush().await;
+
+        assert!(
+            crate::cc::locate_cached_object(&cfg, &cache_key)
+                .await
+                .expect("locate local")
+                .is_some(),
+            "non-portable CC object must still be cached locally"
+        );
+        let expected_key = cc_object_key("stow/", &cache_key);
+        assert!(
+            Storage::new(storage.clone())
+                .head(&expected_key)
+                .await
+                .expect("head")
+                .is_none(),
+            "non-portable CC object must NOT be uploaded to the remote bucket"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupted_bucket_cc_archive_is_rejected_and_not_installed() {
+        let storage = InMemoryStorage::new();
+        let dir = tempfile::tempdir().expect("dir");
+        let cfg = machine_config(
+            dir.path(),
+            &storage,
+            BucketCacheConfig::for_bucket("shared"),
+            3,
+            Duration::from_secs(60),
+        );
+
+        let build_archive = |manifest: &BucketCcManifest, obj_bytes: &[u8]| {
+            let mut tar = tar::Builder::new(Vec::new());
+            let manifest_bytes = serde_json::to_vec(manifest).expect("encode manifest");
+            append_tar_file(&mut tar, BUCKET_MANIFEST_PATH, &manifest_bytes).expect("append json");
+            append_tar_file(&mut tar, BUCKET_CC_OBJECT_PATH, obj_bytes).expect("append obj");
+            let tar_bytes = tar.into_inner().expect("finish tar");
+            compress_zstd(&tar_bytes).expect("zstd")
+        };
+
+        let store = Storage::new(storage.clone());
+
+        // Case 1: sha256 mismatch
+        let key_bad_hash = "c".repeat(64);
+        let bad_hash_archive = build_archive(
+            &BucketCcManifest {
+                schema_version: BUCKET_CC_MANIFEST_SCHEMA_VERSION,
+                cache_key: key_bad_hash.clone(),
+                object_sha256: "0".repeat(64),
+                object_size: 8,
+                diagnostics: CcDiagnostics::default(),
+            },
+            b"tampered",
+        );
+        store
+            .put(&cc_object_key("stow/", &key_bad_hash), bad_hash_archive)
+            .await
+            .expect("put bad hash");
+        assert!(
+            pull_cc_object(&cfg, &key_bad_hash)
+                .await
+                .expect("pull bad hash")
+                .is_none(),
+            "sha256 mismatch must be discarded"
+        );
+        assert!(!crate::cc::cached_object_path(&cfg, &key_bad_hash).exists());
+
+        // Case 2: cache_key mismatch
+        let key_mismatch = "d".repeat(64);
+        let obj = b"real-obj";
+        let mismatch_archive = build_archive(
+            &BucketCcManifest {
+                schema_version: BUCKET_CC_MANIFEST_SCHEMA_VERSION,
+                cache_key: "e".repeat(64),
+                object_sha256: hex::encode(Sha256::digest(obj)),
+                object_size: obj.len() as u64,
+                diagnostics: CcDiagnostics::default(),
+            },
+            obj,
+        );
+        store
+            .put(&cc_object_key("stow/", &key_mismatch), mismatch_archive)
+            .await
+            .expect("put key mismatch");
+        assert!(
+            pull_cc_object(&cfg, &key_mismatch)
+                .await
+                .expect("pull key mismatch")
+                .is_none(),
+            "cache_key mismatch must be discarded"
+        );
+
+        // Case 3: unsupported schema_version
+        let key_old_ver = "f".repeat(64);
+        let old_ver_archive = build_archive(
+            &BucketCcManifest {
+                schema_version: 1,
+                cache_key: key_old_ver.clone(),
+                object_sha256: hex::encode(Sha256::digest(obj)),
+                object_size: obj.len() as u64,
+                diagnostics: CcDiagnostics::default(),
+            },
+            obj,
+        );
+        store
+            .put(&cc_object_key("stow/", &key_old_ver), old_ver_archive)
+            .await
+            .expect("put old schema");
+        assert!(
+            pull_cc_object(&cfg, &key_old_ver)
+                .await
+                .expect("pull old schema")
+                .is_none(),
+            "unsupported schema_version must be discarded"
+        );
     }
 }
