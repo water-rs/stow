@@ -1711,6 +1711,7 @@ mod tests {
             embed_bitcode: false,
             extra_codegen: Vec::new(),
             link_options: Vec::new(),
+            virtual_path_remaps: Vec::new(),
         }
     }
 
@@ -2000,6 +2001,7 @@ mod tests {
             embed_bitcode: false,
             extra_codegen: Vec::new(),
             link_options: Vec::new(),
+            virtual_path_remaps: Vec::new(),
         }
     }
 

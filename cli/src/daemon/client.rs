@@ -25,9 +25,8 @@ use super::{RunDir, Settings};
 use crate::daemon::session::handler::CONNECTION_DRAIN_BUDGET;
 use crate::daemon::session::os_bytes;
 use crate::daemon::wrapper::{
-    Answer, BuildEnvironment, BuildScriptPlanRequest, BuildScriptRecordRequest, CcCompiled,
-    CcDiagnostics, CcPlanRequest, CcPreprocessedRequest, Compiled, Plan, RustcDiagnostics,
-    ServedOutput,
+    Answer, BuildEnvironment, BuildScriptPlanRequest, CcCompiled, CcDiagnostics, CcPlanRequest,
+    CcPreprocessedRequest, Compiled, Plan, RustcDiagnostics, ServedOutput,
 };
 
 /// The variable a build's driver exports so its wrappers find the build's
@@ -1220,37 +1219,14 @@ impl WrapperConnection {
             .exchange(&WrapperRequest::BuildScriptPlan(request))?
             .ok_or_else(no_answer)?
         {
-            Answer::BuildScriptHit { stdout } => Ok(BuildScriptDecision::Hit(stdout)),
-            Answer::BuildScriptRun => Ok(BuildScriptDecision::Run),
+            Answer::BuildScriptHit { stdout, stderr } => {
+                Ok(BuildScriptDecision::Hit { stdout, stderr })
+            }
             Answer::BuildScriptPassthrough | Answer::Failed { .. } => {
                 Ok(BuildScriptDecision::Passthrough)
             }
             other => Err(format!(
                 "the daemon answered a build-script plan with {other:?}"
-            )),
-        }
-    }
-
-    /// Report the completed crates.io build-script run after
-    /// [`BuildScriptDecision::Run`] and wait for the daemon's receipt.
-    ///
-    /// # Errors
-    ///
-    /// Transport failures and unexpected answer variants.
-    pub fn build_script_record(
-        &mut self,
-        success: bool,
-        stdout: Vec<u8>,
-    ) -> std::result::Result<(), String> {
-        let request = BuildScriptRecordRequest { success, stdout };
-        match self
-            .exchange(&WrapperRequest::BuildScriptRecord(request))?
-            .ok_or_else(no_answer)?
-        {
-            Answer::Received => Ok(()),
-            Answer::Failed { message } => Err(message),
-            other => Err(format!(
-                "the daemon answered a build-script record with {other:?}"
             )),
         }
     }
@@ -1386,11 +1362,11 @@ impl Conversation for WrapperConnection {
 /// What the daemon told a build-script thin-client wrapper to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BuildScriptDecision {
-    /// Cached `OUT_DIR` has already been materialized; write `stdout` and exit 0.
-    Hit(Vec<u8>),
-    /// Cache miss on an eligible crates.io build script; run real binary and report back.
-    Run,
-    /// Ineligible or caching disabled; run real binary directly without reporting.
+    /// Cached (or sandbox-verified) `OUT_DIR` has already been materialized;
+    /// write `stdout` and `stderr` and exit 0.
+    Hit { stdout: Vec<u8>, stderr: Vec<u8> },
+    /// Ineligible, caching disabled, or confined execution fell back; run real
+    /// binary directly without reporting.
     Passthrough,
 }
 

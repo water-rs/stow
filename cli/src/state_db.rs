@@ -40,6 +40,17 @@ impl CacheTier {
         }
     }
 
+    /// Parse a serialized [`Self::dir_name`] value.
+    #[must_use]
+    pub fn from_dir_name(name: &str) -> Option<Self> {
+        match name {
+            "crates-io" => Some(Self::CratesIo),
+            "local-crates-io" => Some(Self::LocalCratesIo),
+            "local" => Some(Self::Local),
+            _ => None,
+        }
+    }
+
     /// Dense array slot (`0..3`) matching [`Self::ALL`].
     #[must_use]
     pub const fn index(self) -> usize {

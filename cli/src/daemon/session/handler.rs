@@ -20,9 +20,8 @@ use tracing::Instrument as _;
 
 use super::invocation::{Refusal, RefusalPolicy, VerifiedInvocation};
 use crate::daemon::wrapper::{
-    Answer, BuildScriptPlanRequest, BuildScriptRecordRequest, CcCompiled, CcDepfileWrite, CcLookup,
-    CcPlanRequest, CcPreprocessedRequest, CompileCommand, Compiled, Plan, Request,
-    RustcDiagnostics, ServedOutput,
+    Answer, BuildScriptPlanRequest, CcCompiled, CcDepfileWrite, CcLookup, CcPlanRequest,
+    CcPreprocessedRequest, CompileCommand, Compiled, Plan, Request, RustcDiagnostics, ServedOutput,
 };
 use crate::toolchain::{BuildToolchain, InvocationDriver};
 
@@ -431,9 +430,6 @@ enum FlightKind<P> {
     /// An in-flight C/C++ compile between [`Request::CcPlan`],
     /// [`Request::CcPreprocessed`], and [`Request::CcCompiled`].
     Cc(Box<crate::cc::CcFlight>),
-    /// An in-flight crates.io build-script execution between
-    /// [`Request::BuildScriptPlan`] and [`Request::BuildScriptRecord`].
-    BuildScript(Box<crate::build_script_cache::PendingBuildScript>),
 }
 
 /// The output paths a locally-compiled unit's bookkeeping records in
@@ -589,10 +585,7 @@ pub async fn answer_request<H: Handler>(
         Request::CcLookup(lookup) => answer_cc_lookup(handler, lookup).await,
         Request::CcCompiled(report) => answer_cc_compiled(handler, flight, report).await,
         Request::BuildScriptPlan(plan) => {
-            Box::pin(answer_build_script_plan(handler, flight, plan)).await
-        }
-        Request::BuildScriptRecord(record) => {
-            Box::pin(answer_build_script_record(handler, flight, record)).await
+            Box::pin(answer_build_script_plan(handler, flight.is_some(), plan)).await
         }
         Request::Describe(_) => {
             Reply::failed("the build's session is open, so the daemon asked nothing to describe")
@@ -1100,10 +1093,10 @@ fn settle_refusal<H: Handler>(handler: &Arc<H>, refusal: Refusal, request: &str)
 
 async fn answer_build_script_plan<H: Handler>(
     handler: &Arc<H>,
-    flight: &mut Option<Flight<H::Pending>>,
+    has_flight: bool,
     plan: BuildScriptPlanRequest,
 ) -> Reply<H::Pending> {
-    if flight.is_some() {
+    if has_flight {
         return Reply::failed(
             "a build-script plan arrived on a connection whose invocation is unreported",
         );
@@ -1132,58 +1125,28 @@ async fn answer_build_script_plan<H: Handler>(
     let toolchain = Arc::clone(handler.toolchain());
     let registry_sources = registry_sources.clone();
     let output_roots = output_roots.clone();
-    let decision = smol::unblock(move || {
-        crate::build_script_cache::plan_build_script_blocking(
-            &config_owned,
-            &bs_cache,
-            &cc_cache,
-            &toolchain,
-            &registry_sources,
-            &output_roots,
-            &real_executable,
-            &args,
-            env,
-            &cwd,
-        )
-    })
+    let decision = crate::build_script_cache::handle_build_script_plan(
+        config_owned,
+        bs_cache,
+        cc_cache,
+        toolchain,
+        registry_sources,
+        output_roots,
+        real_executable,
+        args,
+        env,
+        cwd,
+    )
     .await;
 
     match decision {
-        crate::build_script_cache::BuildScriptPlanDecision::Hit { stdout } => {
-            Reply::answer(Answer::BuildScriptHit { stdout })
-        }
-        crate::build_script_cache::BuildScriptPlanDecision::Run(pending) => {
-            *flight = Some(Flight(FlightKind::BuildScript(pending)));
-            Reply::answer(Answer::BuildScriptRun)
+        crate::build_script_cache::BuildScriptPlanDecision::Hit { stdout, stderr } => {
+            Reply::answer(Answer::BuildScriptHit { stdout, stderr })
         }
         crate::build_script_cache::BuildScriptPlanDecision::Passthrough => {
             Reply::answer(Answer::BuildScriptPassthrough)
         }
     }
-}
-
-async fn answer_build_script_record<H: Handler>(
-    handler: &Arc<H>,
-    flight: &mut Option<Flight<H::Pending>>,
-    record: BuildScriptRecordRequest,
-) -> Reply<H::Pending> {
-    let Some(Flight(FlightKind::BuildScript(pending))) = flight.take() else {
-        return Reply::failed("the connection has no build-script run awaiting a record");
-    };
-    if let Some(config) = handler.cc_config().cloned() {
-        let bs_cache = handler.build_script_cache().cloned().unwrap_or_default();
-        smol::unblock(move || {
-            crate::build_script_cache::record_build_script_blocking(
-                &config,
-                &bs_cache,
-                &pending,
-                record.success,
-                &record.stdout,
-            );
-        })
-        .await;
-    }
-    Reply::answer(Answer::Received)
 }
 
 /// Accept the report of the compile the connection was told to run: fire

@@ -45,14 +45,10 @@ pub enum Request {
     /// [`Answer::CcMiss`].
     CcPreprocessed(CcPreprocessedRequest),
     /// One crates.io build-script execution the thin-client launcher asks the
-    /// daemon to serve from cache or allow to run. Answered with
-    /// [`Answer::BuildScriptHit`], [`Answer::BuildScriptRun`], or
+    /// daemon to serve from cache or execute inside a confined sandbox.
+    /// Answered with [`Answer::BuildScriptHit`] or
     /// [`Answer::BuildScriptPassthrough`].
     BuildScriptPlan(BuildScriptPlanRequest),
-    /// The result of running a crates.io build script after
-    /// [`Answer::BuildScriptRun`]. Answered with [`Answer::Received`] once
-    /// `OUT_DIR` has been snapshotted into the local build-script cache.
-    BuildScriptRecord(BuildScriptRecordRequest),
     /// The environment the wrapper runs in, sent once because the daemon
     /// asked for it with [`Answer::Describe`]. The daemon opens the build's
     /// session from it and then answers the request it was holding.
@@ -771,16 +767,6 @@ impl BuildScriptPlanRequest {
     }
 }
 
-/// The thin-client launcher reporting a completed crates.io build-script run
-/// after [`Answer::BuildScriptRun`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BuildScriptRecordRequest {
-    /// Whether the build script exited with status 0.
-    pub success: bool,
-    /// Raw stdout bytes emitted by the build script.
-    pub stdout: Vec<u8>,
-}
-
 /// The `stdout` and `stderr` bytes a served `rustc` / `clippy-driver`
 /// invocation owes cargo.
 ///
@@ -907,18 +893,18 @@ pub enum Answer {
     /// The C/C++ invocation is not cacheable or CC caching is disabled: run
     /// the real compiler directly.
     CcPassthrough,
-    /// Cached crates.io build-script execution hit: the daemon has already
-    /// materialized `OUT_DIR`, so the wrapper writes `stdout` verbatim and
-    /// exits 0.
+    /// Cached (or sandbox-verified) crates.io build-script execution hit: the
+    /// daemon has already materialized `OUT_DIR`, so the wrapper writes
+    /// `stdout` and `stderr` verbatim and exits 0.
     BuildScriptHit {
         /// Expanded build-script stdout bytes for the current `OUT_DIR`.
         stdout: Vec<u8>,
+        /// Expanded build-script stderr bytes for the current `OUT_DIR`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stderr: Vec<u8>,
     },
-    /// Cache miss on an eligible crates.io build script: run the real binary,
-    /// capture stdout while forwarding stderr, then report via
-    /// [`Request::BuildScriptRecord`].
-    BuildScriptRun,
-    /// Build-script execution caching does not apply: run the real binary
+    /// Build-script execution caching does not apply (or the confined run
+    /// failed / triggered external access denials): run the real binary
     /// directly without reporting back.
     BuildScriptPassthrough,
     /// No session exists for this build yet: the wrapper answers with

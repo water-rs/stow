@@ -4891,6 +4891,14 @@ fn session_facts(
         .map_or_else(|| project.facts.clone(), Clone::clone);
     let real_workspace_root = (driver_project.workspace_root != project.facts.workspace_root)
         .then(|| project.facts.workspace_root.clone());
+    let roots = resolved_output_roots(
+        &project.facts,
+        &project.env,
+        plan.cargo_args,
+        plan.current_dir,
+        build_dir,
+    );
+    let rustc_extra_args = rustc_wrapper_extra_args(plan.source_root, &project.env, &roots)?;
     Ok(crate::daemon::session::SessionFacts {
         build: crate::daemon::session::BuildFacts {
             environ: project.env.environ().to_vec(),
@@ -4899,16 +4907,10 @@ fn session_facts(
             config: plan.config.cloned(),
             public_cache_disabled: !plan.public_cache_mode.is_enabled(),
             public_cache_target: Some(project.facts.target.clone()),
-            roots: resolved_output_roots(
-                &project.facts,
-                &project.env,
-                plan.cargo_args,
-                plan.current_dir,
-                build_dir,
-            ),
+            roots,
             refusal_policy: crate::daemon::session::invocation::RefusalPolicy::of_this_build(),
             registry_sources,
-            rustc_extra_args: rustc_wrapper_extra_args(plan.source_root)?,
+            rustc_extra_args,
         },
         driver: crate::daemon::session::DriverFacts {
             project: driver_project,
@@ -5993,17 +5995,26 @@ fn unsupported_public_cache_reason(rustc_version: &str) -> Option<&'static str> 
     }
 }
 
-/// The rustc argument the session appends to every unit: the workspace
-/// path remap. It travels in the session's facts rather than `RUSTFLAGS`,
-/// where cargo's precedence rules would discard the user's
-/// `.cargo/config.toml` `target.*.rustflags` for the whole build.
-fn rustc_wrapper_extra_args(source_root: &Path) -> stow_types::error::Result<Vec<String>> {
-    let source_root = source_root.to_str().ok_or_else(|| {
-        stow_types::stow_error!("workspace root {} is not UTF-8", source_root.display())
-    })?;
-    Ok(vec![format!(
-        "--remap-path-prefix={source_root}=stow-ci://workspace"
-    )])
+/// The rustc arguments the session appends to every unit: complete
+/// deterministic `--remap-path-prefix` mappings for workspace, `$CARGO_HOME`,
+/// `CARGO_TARGET_DIR` (and distinct `build.build-dir`), and `$RUSTUP_HOME`.
+/// They travel in the session's facts rather than `RUSTFLAGS`, where cargo's
+/// precedence rules would discard the user's `.cargo/config.toml`
+/// `target.*.rustflags` for the whole build.
+fn rustc_wrapper_extra_args(
+    source_root: &Path,
+    env: &SessionEnv,
+    roots: &crate::daemon::session::invocation::OutputRoots,
+) -> stow_types::error::Result<Vec<String>> {
+    let rustup_home = env.rustup_home();
+    rustc_args::build_rustc_remap_args(
+        Some(source_root),
+        env.cargo_home(),
+        roots.dirs().first().map(PathBuf::as_path),
+        roots.dirs().get(1).map(PathBuf::as_path),
+        rustup_home.as_deref(),
+    )
+    .map_err(stow_types::error::Error::msg)
 }
 
 #[cfg(unix)]

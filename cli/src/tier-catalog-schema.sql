@@ -35,6 +35,13 @@ CREATE TABLE artifact_cache_entries (
     -- `clippy-driver`) driver binary, config, and `CLIPPY_*` env vars. Empty
     -- for remote `crates-io/` entries (`stow#1879`).
     local_fingerprint TEXT NOT NULL DEFAULT '',
+    -- Full verbatim `rustc -vV` recorded on local/bucket entries so remote
+    -- bucket manifests always carry exact toolchain identity (`stow#1881`).
+    rustc_vv TEXT NOT NULL DEFAULT '',
+    -- Highest `GLIBC_x.y[.z]` version needed by any Linux ELF linked output
+    -- (`proc-macro`, `dylib`, `build-script`) in this entry, formatted as
+    -- `GlibcVersion::Display`, or NULL when inapplicable (`stow#1881`).
+    min_glibc TEXT,
     compile_millis INTEGER NOT NULL DEFAULT 0,
     target TEXT NOT NULL DEFAULT '',
     profile_json TEXT NOT NULL DEFAULT '{}',

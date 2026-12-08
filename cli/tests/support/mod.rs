@@ -99,6 +99,12 @@ pub fn hermetic_stow_env(command: &mut Command, edge_url: &str, cache_dir: &Path
         .env_remove("STOW_REAL_CC")
         .env_remove("STOW_REAL_CXX")
         .env_remove("STOW_TEST_SANDBOX")
+        // Outer `cargo test` prepends the host workspace's own `target/debug/build/*`
+        // directories to the dynamic loader path; strip them so nested `stow`
+        // invocations run in a clean user-like environment (`stow#1881`).
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost");
 }

@@ -215,6 +215,12 @@ pub struct ParsedRustcArgs {
     /// artifact linked with mold and one linked with lld are different
     /// bytes, so they are different keys rather than both being refused.
     pub link_options: Vec<String>,
+    /// Identity-neutral `--remap-path-prefix FROM=TO` mappings whose target
+    /// starts with [`STOW_VIRTUAL_ROOT_PREFIX`] (`stow-ci://`), stored as
+    /// `(from, to)` pairs. Never enters `extra_codegen` or compile keys; used
+    /// to verify that a local build carried complete deterministic path
+    /// remapping before uploading to a remote bucket (`stow#1881`).
+    pub virtual_path_remaps: Vec<(String, String)>,
 }
 
 impl ParsedRustcArgs {
@@ -295,6 +301,7 @@ impl ParsedRustcArgs {
             embed_bitcode: true,
             extra_codegen: Vec::new(),
             link_options: Vec::new(),
+            virtual_path_remaps: Vec::new(),
         };
 
         let mut iter = expanded.iter();
@@ -898,15 +905,39 @@ pub fn parse_tracked_env_deps(dep_info: &str) -> Vec<EnvDep> {
         .collect()
 }
 
+/// Portable Cargo package-metadata environment variables folded into
+/// `local_fingerprint` (`stow#1881`).
+///
+/// Because their values are already part of the pre-compile fingerprint, a
+/// crate reading only these via `env!()` / `option_env!()` never collides
+/// across workspace-inherited version bumps and stays bucket-portable under
+/// its exact fingerprinted entry key.
+pub const FINGERPRINTED_PORTABLE_ENV_VARS: [&str; 15] = [
+    "CARGO_CRATE_NAME",
+    "CARGO_PKG_VERSION",
+    "CARGO_PKG_VERSION_MAJOR",
+    "CARGO_PKG_VERSION_MINOR",
+    "CARGO_PKG_VERSION_PATCH",
+    "CARGO_PKG_VERSION_PRE",
+    "CARGO_PKG_NAME",
+    "CARGO_PKG_AUTHORS",
+    "CARGO_PKG_DESCRIPTION",
+    "CARGO_PKG_HOMEPAGE",
+    "CARGO_PKG_REPOSITORY",
+    "CARGO_PKG_LICENSE",
+    "CARGO_PKG_LICENSE_FILE",
+    "CARGO_PKG_RUST_VERSION",
+    "CARGO_PKG_README",
+];
+
 /// Whether an environment-variable dependency is portable package metadata.
 ///
-/// (`CARGO_PKG_*` or `CARGO_CRATE_NAME`) that carries no machine paths or
-/// caller secrets and may therefore travel to a shared remote bucket alongside
-/// its recorded [`EnvDep`] list.
+/// Covered variables in [`FINGERPRINTED_PORTABLE_ENV_VARS`] carry no machine
+/// paths or caller secrets and may therefore travel to a shared remote bucket
+/// alongside their recorded [`EnvDep`] list.
 #[must_use]
 pub fn is_bucket_portable_env_dep(name: &str) -> bool {
-    crate::env_name::eq(name, "CARGO_CRATE_NAME")
-        || crate::env_name::starts_with(name, "CARGO_PKG_")
+    crate::env_name::eq_any(name, &FINGERPRINTED_PORTABLE_ENV_VARS)
 }
 
 /// Whether every recorded [`EnvDep`] is safe to upload to a shared remote
@@ -1450,6 +1481,18 @@ fn executable_suffix(target: &str) -> Result<&'static str, String> {
 /// node is — identity-neutral by construction — and never enters the
 /// key. Any other remap changes the paths embedded in the output.
 pub const STOW_VIRTUAL_ROOT_PREFIX: &str = "stow-ci://";
+/// Canonical virtual root for the workspace source tree.
+pub const STOW_VIRTUAL_WORKSPACE: &str = "stow-ci://workspace";
+/// Canonical virtual root for `$CARGO_HOME`.
+pub const STOW_VIRTUAL_CARGO_HOME: &str = "stow-ci://cargo-home";
+/// Canonical virtual root for `CARGO_TARGET_DIR`.
+pub const STOW_VIRTUAL_TARGET: &str = "stow-ci://target";
+/// Canonical virtual root for a distinct `build.build-dir`.
+pub const STOW_VIRTUAL_BUILD_DIR: &str = "stow-ci://build-dir";
+/// Canonical virtual root for `$RUSTUP_HOME`.
+pub const STOW_VIRTUAL_RUSTUP: &str = "stow-ci://rustup";
+/// Canonical virtual root for a unit's build-script `OUT_DIR`.
+pub const STOW_VIRTUAL_BUILD_OUTPUT: &str = "stow-ci://build-output";
 
 /// Give generated sources the same paths across Cargo invocation spellings.
 /// Append after broader workspace and target mappings: rustc uses the last match.
@@ -1457,7 +1500,8 @@ pub fn remap_build_output(args: &mut Vec<OsString>, out_dir: Option<&std::ffi::O
     if let Some(out_dir) = out_dir {
         let mut mapping = OsString::from("--remap-path-prefix=");
         mapping.push(out_dir);
-        mapping.push("=stow-ci://build-output");
+        mapping.push("=");
+        mapping.push(STOW_VIRTUAL_BUILD_OUTPUT);
         args.push(mapping);
     }
 }
@@ -1471,12 +1515,15 @@ const REMAP_PATH_SCOPE: &str = "--remap-path-scope=";
 /// the same remapping is redundant (the later copy wins wherever it
 /// would) and is dropped so spelling a remap twice keys like once.
 fn apply_remap_path_prefix(value: &str, parsed: &mut ParsedRustcArgs) -> Result<(), String> {
-    let Some((_, to)) = value.rsplit_once('=') else {
+    let Some((from, to)) = value.rsplit_once('=') else {
         return Err(format!(
             "invalid --remap-path-prefix `{value}`: expected FROM=TO"
         ));
     };
     if to.starts_with(STOW_VIRTUAL_ROOT_PREFIX) {
+        parsed
+            .virtual_path_remaps
+            .push((from.to_owned(), to.to_owned()));
         return Ok(());
     }
     let option = format!("{REMAP_PATH_PREFIX}{value}");
@@ -1605,6 +1652,49 @@ impl ParsedRustcArgs {
 }
 
 impl ParsedRustcArgs {
+    /// Whether this invocation carries a non-empty virtual `--remap-path-prefix`
+    /// targeting `virtual_root` (e.g. [`STOW_VIRTUAL_WORKSPACE`]).
+    #[must_use]
+    pub fn has_virtual_remap(&self, virtual_root: &str) -> bool {
+        self.virtual_path_remaps
+            .iter()
+            .any(|(from, to)| !from.is_empty() && to == virtual_root)
+    }
+
+    /// Whether this invocation still carries an unresolved `-C target-cpu=native`
+    /// flag that would make its output host-CPU-dependent.
+    #[must_use]
+    pub fn has_unresolved_native_target_cpu(&self) -> bool {
+        self.extra_codegen
+            .iter()
+            .any(|option| option == "-C target-cpu=native")
+    }
+
+    /// Whether this invocation carried complete deterministic `--remap-path-prefix`
+    /// coverage for remote-bucket portability (`stow#1881`): workspace, cargo home,
+    /// target directory, `$RUSTUP_HOME` (when `require_rustup` is `true`),
+    /// build-script `OUT_DIR` (when present), and no unresolved `-C target-cpu=native`.
+    #[must_use]
+    pub fn has_complete_bucket_remaps(&self, require_rustup: bool) -> bool {
+        if self.has_unresolved_native_target_cpu() {
+            return false;
+        }
+        if !self.has_virtual_remap(STOW_VIRTUAL_WORKSPACE)
+            || !self.has_virtual_remap(STOW_VIRTUAL_CARGO_HOME)
+            || !self.has_virtual_remap(STOW_VIRTUAL_TARGET)
+        {
+            return false;
+        }
+        if require_rustup && !self.has_virtual_remap(STOW_VIRTUAL_RUSTUP) {
+            return false;
+        }
+        if self.build_script_out_dir.is_some() && !self.has_virtual_remap(STOW_VIRTUAL_BUILD_OUTPUT)
+        {
+            return false;
+        }
+        true
+    }
+
     /// Drop `-C prefer-dynamic` from a unit it cannot affect. Cargo adds it
     /// to every proc-macro itself (a proc-macro is a dylib the compiler
     /// loads, and the crate type is already in the key); it has no effect

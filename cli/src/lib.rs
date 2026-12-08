@@ -696,6 +696,15 @@ enum Outcome {
     Compile(Box<PostCompile>),
 }
 
+/// Whether a locally compiled artifact keeps an existing L1 entry for the same
+/// cache key or atomically replaces it (when `must_build_locally` forced a
+/// local rebuild because an upstream dependency rebuilt locally, `stow#1881`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalStoreMode {
+    KeepExisting,
+    ReplaceExisting,
+}
+
 /// The bookkeeping that only exists once a real compiler has run: the stable
 /// aliases, the output metadata, and the local cache entry this build's
 /// own outputs become for the next one.
@@ -726,6 +735,9 @@ pub struct PostCompile {
     /// compile still owes the miss outcome the lookup would have
     /// recorded.
     owes_miss: bool,
+    /// Whether storing this compile's outputs replaces a stale L1 entry for
+    /// the same cache key (`stow#1881`).
+    local_store_mode: LocalStoreMode,
 }
 
 impl Default for PostCompile {
@@ -746,6 +758,7 @@ impl PostCompile {
             diagnostics_truncated: false,
             capture_diagnostics: false,
             owes_miss: false,
+            local_store_mode: LocalStoreMode::KeepExisting,
         }
     }
 }
@@ -802,7 +815,30 @@ fn compile(
         diagnostics_truncated: false,
         capture_diagnostics,
         owes_miss: false,
+        local_store_mode: LocalStoreMode::KeepExisting,
     }))
+}
+
+fn compile_replacing_stale(
+    parsed: &rustc_args::ParsedRustcArgs,
+    driver: toolchain::InvocationDriver,
+    capture_diagnostics: bool,
+    mark_target: Option<&str>,
+    local_marks: Option<&provenance::LocalBuildMarks>,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+) -> Outcome {
+    let mut outcome = compile(
+        parsed,
+        driver,
+        capture_diagnostics,
+        mark_target,
+        local_marks,
+        invocation_env,
+    );
+    if let Outcome::Compile(post) = &mut outcome {
+        post.local_store_mode = LocalStoreMode::ReplaceExisting;
+    }
+    outcome
 }
 
 /// Finish the work a real compile leaves behind, and return the identity
@@ -847,6 +883,8 @@ async fn finish_rustc_compile(
                 Ok(LocalBuildResolution::Resolved(build)) => {
                     let mut build = *build;
                     build.compile_millis = duration_millis(post.compile_time);
+                    build.replace_existing =
+                        post.local_store_mode == LocalStoreMode::ReplaceExisting;
                     log_nonfatal_result(
                         "failed to materialize stable local build aliases after successful rustc build",
                         inject::materialize_local_build_stable_aliases(
@@ -954,17 +992,12 @@ async fn store_local_build(
         && stored.bucket_portable
     {
         let tier = state_db::CacheTier::for_local_reach(build.reach);
-        let bucket_key = artifact_cache::LocalEntryKey::fingerprinted(
-            build.identity.c_metadata.as_str(),
-            build.local_fingerprint.as_str(),
-        );
         bucket_cache::enqueue_rust_upload(
             config,
             tier,
             &build.rustc_version,
             &build.target,
             stored.entry_key.as_str(),
-            bucket_key.as_str(),
         );
     }
     Ok(())
@@ -1700,7 +1733,7 @@ async fn decide_public_unit(
             true,
         )
         .await;
-        return compile(
+        return compile_replacing_stale(
             parsed,
             driver,
             parsed.is_restorable_artifact(),
@@ -2189,17 +2222,19 @@ async fn try_serve_local_crates_io(
     {
         return Some(output);
     }
-    try_serve_bucket_rust_artifact(
+    Box::pin(try_serve_bucket_rust_artifact(
         &env.env_base.config,
         parsed,
         &env.source,
         request,
         local_fingerprint,
+        env.env_base.toolchain.vv(),
+        env.host_glibc,
         invocation_env,
         state_db::CacheTier::LocalCratesIo,
         closure,
         tally,
-    )
+    ))
     .await
 }
 
@@ -3093,9 +3128,14 @@ pub(crate) async fn compute_local_fingerprint(
     // path flags and Cargo's primary `-C metadata=` hash).
     hash_normalized_rustc_argv(&mut hasher, parsed);
 
-    // 4. Rustc-consumed platform env vars (distinguishing unset vs empty vs
-    // UTF-8 value vs non-UTF-8).
-    for name in daemon::wrapper::RUSTC_PLATFORM_ENV_VARS {
+    // 4. Rustc-consumed platform env vars and portable Cargo package-metadata
+    // env vars (`CARGO_PKG_*`, `CARGO_CRATE_NAME`) so workspace-inherited
+    // metadata changes (e.g. `version.workspace = true`) isolate entries
+    // before compile and lookup (`stow#1881`).
+    for name in daemon::wrapper::RUSTC_PLATFORM_ENV_VARS
+        .into_iter()
+        .chain(stow_types::rustc::FINGERPRINTED_PORTABLE_ENV_VARS)
+    {
         hash_len_str(&mut hasher, name);
         match invocation_env.lookup_var(name) {
             None => {
@@ -4249,6 +4289,25 @@ async fn evict_cached_bundle(
 /// local entry covers all of these in the decoupled fingerprinted namespace;
 /// on a miss the compile stores this build's outputs and diagnostics for the
 /// next worktree (`stow#1879`).
+fn local_only_lookup_tiers(
+    config: &StowConfig,
+    source: &UnitSource,
+    is_clippy: bool,
+) -> Vec<state_db::CacheTier> {
+    if is_clippy {
+        if config.cache.local(source) {
+            vec![state_db::CacheTier::Local]
+        } else {
+            Vec::new()
+        }
+    } else {
+        artifact_cache::enabled_lookup_tiers(config)
+            .into_iter()
+            .filter(|&tier| tier != state_db::CacheTier::CratesIo)
+            .collect()
+    }
+}
+
 async fn decide_local_only(
     parsed: &rustc_args::ParsedRustcArgs,
     driver: toolchain::InvocationDriver,
@@ -4275,7 +4334,7 @@ async fn decide_local_only(
             class.remote_missable(),
         )
         .await;
-        return compile(
+        return compile_replacing_stale(
             parsed,
             driver,
             parsed.is_restorable_artifact(),
@@ -4292,22 +4351,11 @@ async fn decide_local_only(
             c_metadata: identity.c_metadata.as_str(),
         };
         let mut tally = LookupTally::default();
-        let tiers: Vec<state_db::CacheTier> = if is_clippy {
-            if prep.env_base.config.cache.local(source) {
-                vec![state_db::CacheTier::Local]
-            } else {
-                Vec::new()
-            }
-        } else {
-            artifact_cache::enabled_lookup_tiers(&prep.env_base.config)
-                .into_iter()
-                .filter(|&tier| tier != state_db::CacheTier::CratesIo)
-                .collect()
-        };
+        let tiers = local_only_lookup_tiers(&prep.env_base.config, source, is_clippy);
         let mut served = if tiers.is_empty() {
             None
         } else {
-            try_serve_fingerprinted_local_in_tiers(
+            Box::pin(try_serve_fingerprinted_local_in_tiers(
                 &prep.env_base.config,
                 parsed,
                 source,
@@ -4317,22 +4365,25 @@ async fn decide_local_only(
                 &tiers,
                 closure,
                 &mut tally,
-            )
+            ))
             .await
         };
         if served.is_none() && !is_clippy {
             let tier = state_db::CacheTier::for_local_reach(reach);
-            served = try_serve_bucket_rust_artifact(
+            let host_glibc = env_cache.host_glibc().await;
+            served = Box::pin(try_serve_bucket_rust_artifact(
                 &prep.env_base.config,
                 parsed,
                 source,
                 &request,
                 &prep.local_fingerprint,
+                prep.env_base.toolchain.vv(),
+                host_glibc,
                 invocation_env,
                 tier,
                 closure,
                 &mut tally,
-            )
+            ))
             .await;
         }
         // A miss is never counted here: this path serves units the
@@ -4447,9 +4498,10 @@ fn run_cc_wrapper(
 }
 
 /// Thin-client wrapper for crates.io build-script executions: asks the daemon
-/// whether the invocation hits the local build-script execution cache, serves
-/// stdout on hit, or executes the real binary while teeing stdout and reports
-/// back on miss. Pure std sync fast path (zero Tokio/rustls overhead).
+/// whether the invocation hits (or succeeds inside a confined sandbox in) the
+/// local build-script execution cache, replays `stdout` and `stderr` verbatim
+/// on hit, or executes the real binary directly on passthrough. Pure std sync
+/// fast path (zero Tokio/heel overhead in the wrapper).
 fn run_build_script_wrapper(
     command: &WrapperCommandArgs,
 ) -> stow_types::error::Result<std::process::ExitStatus> {
@@ -4469,11 +4521,19 @@ fn run_build_script_wrapper(
         .build_script_plan(request)
         .map_err(|error| stow_types::stow_error!("{error}"))?;
     match decision {
-        daemon::client::BuildScriptDecision::Hit(stdout) => {
-            let mut out = io::stdout().lock();
-            out.write_all(&stdout)
-                .wrap_err("write cached build-script stdout")?;
-            out.flush().wrap_err("flush cached build-script stdout")?;
+        daemon::client::BuildScriptDecision::Hit { stdout, stderr } => {
+            if !stdout.is_empty() {
+                let mut out = io::stdout().lock();
+                out.write_all(&stdout)
+                    .wrap_err("write cached build-script stdout")?;
+                out.flush().wrap_err("flush cached build-script stdout")?;
+            }
+            if !stderr.is_empty() {
+                let mut err = io::stderr().lock();
+                err.write_all(&stderr)
+                    .wrap_err("write cached build-script stderr")?;
+                err.flush().wrap_err("flush cached build-script stderr")?;
+            }
             let _ = connection.close();
             Ok(std::process::ExitStatus::default())
         }
@@ -4481,51 +4541,7 @@ fn run_build_script_wrapper(
             let _ = connection.close();
             run_passthrough_status(&command.executable, &[], &command.wrapped_args)
         }
-        daemon::client::BuildScriptDecision::Run => {
-            let (status, stdout) =
-                run_build_script_capturing_stdout(&command.executable, &command.wrapped_args)?;
-            if let Err(error) = connection.build_script_record(status.success(), stdout) {
-                tracing::warn!(%error, "the build's session did not record the build-script run");
-            }
-            let _ = connection.close();
-            Ok(status)
-        }
     }
-}
-
-fn run_build_script_capturing_stdout(
-    executable: &OsStr,
-    args: &[OsString],
-) -> stow_types::error::Result<(std::process::ExitStatus, Vec<u8>)> {
-    use std::io::Read as _;
-    use std::process::Stdio;
-
-    let mut child = std::process::Command::new(executable)
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .wrap_err_with(|| format!("execute build script {}", Path::new(executable).display()))?;
-    let mut captured = Vec::new();
-    if let Some(mut child_stdout) = child.stdout.take() {
-        let mut out = io::stdout().lock();
-        let mut buf = [0u8; 8192];
-        loop {
-            let read = child_stdout
-                .read(&mut buf)
-                .wrap_err("read build-script stdout")?;
-            if read == 0 {
-                break;
-            }
-            out.write_all(&buf[..read])
-                .wrap_err("forward build-script stdout")?;
-            captured.extend_from_slice(&buf[..read]);
-        }
-        out.flush().wrap_err("flush build-script stdout")?;
-    }
-    let status = child.wait().wrap_err("wait for build script")?;
-    Ok((status, captured))
 }
 
 fn replay_cc_diagnostics(
@@ -4947,10 +4963,10 @@ async fn try_serve_local_cached_bundle_in_tiers(
 }
 
 /// Read-through a local-tier Rust artifact from the optional remote bucket
-/// into L1, then serve it through [`try_serve_loaded_local_cached_bundle_with_memo`]
-/// so `local_fingerprint`, semantic, closure, env-dep, and
-/// `dependency_instances` SVH checks apply identically to any locally stored
-/// entry (`stow#1879`).
+/// Pull a remote-bucket Rust artifact into staging, validate toolchain,
+/// `min_glibc`, `local_fingerprint`, `env_deps`, `reach`, semantic shape,
+/// externs, closure, and `dependency_instances` SVH bindings BEFORE installing
+/// into L1 and running L1 eviction (`stow#1881`).
 #[allow(clippy::too_many_arguments)]
 async fn try_serve_bucket_rust_artifact(
     config: &StowConfig,
@@ -4958,22 +4974,32 @@ async fn try_serve_bucket_rust_artifact(
     source: &UnitSource,
     request: &FetchRequest<'_>,
     local_fingerprint: &str,
+    expected_rustc_vv: &str,
+    host_glibc: Option<stow_types::glibc::GlibcVersion>,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tier: state_db::CacheTier,
     closure: ClosureMemo<'_>,
     tally: &mut LookupTally,
 ) -> Option<ServedOutput> {
-    let cached_bundle = match Box::pin(bucket_cache::pull_rust_artifact(
+    if !config
+        .cache
+        .serves(artifact_cache::ArtifactProvenance::Local, source)
+    {
+        return None;
+    }
+    let staged = match Box::pin(bucket_cache::stage_rust_artifact(
         config,
         tier,
         source,
         request,
         local_fingerprint,
+        expected_rustc_vv,
+        host_glibc,
         invocation_env,
     ))
     .await
     {
-        Ok(Some(bundle)) => bundle,
+        Ok(Some(staged)) => staged,
         Ok(None) => return None,
         Err(error) => {
             tracing::warn!(
@@ -4987,6 +5013,28 @@ async fn try_serve_bucket_rust_artifact(
             return None;
         }
     };
+
+    let manifest = staged.manifest();
+    if let Some(mismatch) = bundle_mismatch(
+        parsed,
+        &manifest.profile,
+        &manifest.emit,
+        &manifest.kind,
+        &manifest.crate_types,
+        &manifest.crate_version,
+    ) {
+        record_profile_divergence(config, &mismatch).await;
+        tracing::warn!(
+            error = %mismatch,
+            crate_name = %parsed.crate_name,
+            target = %request.target,
+            rustc_version = %request.rustc_version,
+            "discarding staged remote bucket Rust artifact whose shape mismatches this invocation"
+        );
+        // Never installed into L1: dropping `staged` leaves L1 untouched.
+        return None;
+    }
+
     let fingerprinted_key =
         artifact_cache::LocalEntryKey::fingerprinted(request.c_metadata, local_fingerprint);
     let entry_request = FetchRequest {
@@ -4994,16 +5042,38 @@ async fn try_serve_bucket_rust_artifact(
         rustc_version: request.rustc_version,
         c_metadata: fingerprinted_key.as_str(),
     };
-    try_serve_loaded_local_cached_bundle_with_memo(
+    let closure = closure.with_bucket_fallback(expected_rustc_vv, host_glibc);
+    let cached_bundle = match prune_materialized_aliases_for_closure_bundle(
+        config,
+        parsed,
+        &entry_request,
+        ClosureBundle::Staged(staged),
+        closure,
+    )
+    .await
+    {
+        Ok(Some(bundle)) => bundle,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                crate_name = %parsed.crate_name,
+                target = %request.target,
+                rustc_version = %request.rustc_version,
+                "failed to validate or install remote bucket Rust artifact closure"
+            );
+            tally.fail(ServeSource::LocalEntry, ServeStage::ClosureAliases, &error);
+            return None;
+        }
+    };
+
+    materialize_local_cached_bundle(
         config,
         parsed,
         source,
-        &entry_request,
-        Some(local_fingerprint),
         invocation_env,
-        EntryOrigin::ExactKey,
+        &entry_request,
         cached_bundle,
-        closure,
         tally,
     )
     .await
@@ -5532,6 +5602,13 @@ async fn finish_local_serve(
     Some(served_output)
 }
 
+#[derive(Default, Clone, Copy)]
+enum HostGlibcOverride {
+    #[default]
+    Unset,
+    Fixed(Option<stow_types::glibc::GlibcVersion>),
+}
+
 /// Session-scoped caches threaded into closure dependency resolution so
 /// missing closure deps reuse the session's already-decoded [`SliceIndex`]
 /// and memoized parsed `dependency_compile_keys_json` instead of re-reading
@@ -5541,6 +5618,8 @@ struct ClosureMemo<'a> {
     env_cache: Option<&'a WrapperEnvCache>,
     serve_map_ready: Option<&'a crate::facade::ServeMapSignal>,
     slice: Option<&'a SliceIndex>,
+    rustc_vv_override: Option<&'a str>,
+    host_glibc_override: HostGlibcOverride,
 }
 
 #[derive(Default)]
@@ -5559,6 +5638,8 @@ impl<'a> ClosureMemo<'a> {
             env_cache: Some(env_cache),
             serve_map_ready: Some(serve_map_ready),
             slice: None,
+            rustc_vv_override: None,
+            host_glibc_override: HostGlibcOverride::Unset,
         }
     }
 
@@ -5567,7 +5648,38 @@ impl<'a> ClosureMemo<'a> {
             env_cache: Some(env_cache),
             serve_map_ready: None,
             slice: Some(slice),
+            rustc_vv_override: None,
+            host_glibc_override: HostGlibcOverride::Unset,
         }
+    }
+
+    const fn with_bucket_fallback(
+        mut self,
+        rustc_vv: &'a str,
+        host_glibc: Option<stow_types::glibc::GlibcVersion>,
+    ) -> Self {
+        self.rustc_vv_override = Some(rustc_vv);
+        self.host_glibc_override = HostGlibcOverride::Fixed(host_glibc);
+        self
+    }
+
+    fn rustc_vv<'b>(&'a self, fallback: &'b str) -> Option<&'b str>
+    where
+        'a: 'b,
+    {
+        self.rustc_vv_override
+            .or_else(|| self.env_cache.map(|cache| cache.toolchain.vv()))
+            .or_else(|| (!fallback.is_empty()).then_some(fallback))
+    }
+
+    async fn host_glibc(&self) -> Option<stow_types::glibc::GlibcVersion> {
+        if let HostGlibcOverride::Fixed(overridden) = self.host_glibc_override {
+            return overridden;
+        }
+        if let Some(env_cache) = self.env_cache {
+            return env_cache.host_glibc().await;
+        }
+        resolve::host_glibc()
     }
 
     async fn resolve_slice(
@@ -5640,6 +5752,93 @@ impl<'a> ParsedDepsMemo<'a> {
     }
 }
 
+/// Either an already-installed L1 cache bundle (holding its shared lease lock)
+/// or a freshly pulled remote-bucket bundle still sitting in staging so
+/// validation runs before any L1 mutation or eviction (`stow#1881`).
+enum ClosureBundle {
+    Installed(artifact_cache::CachedArtifactBundle),
+    Staged(bucket_cache::StagedBucketRustArtifact),
+}
+
+impl ClosureBundle {
+    const fn is_installed(&self) -> bool {
+        matches!(self, Self::Installed(_))
+    }
+
+    const fn provenance(&self) -> artifact_cache::ArtifactProvenance {
+        match self {
+            Self::Installed(bundle) => bundle.provenance,
+            Self::Staged(_) => artifact_cache::ArtifactProvenance::Local,
+        }
+    }
+
+    const fn compile_key(&self) -> &str {
+        match self {
+            Self::Installed(bundle) => bundle.compile_key.as_str(),
+            Self::Staged(staged) => staged.manifest().compile_key.as_str(),
+        }
+    }
+
+    const fn crate_name(&self) -> &str {
+        match self {
+            Self::Installed(bundle) => bundle.crate_name.as_str(),
+            Self::Staged(staged) => staged.manifest().crate_name.as_str(),
+        }
+    }
+
+    const fn c_metadata(&self) -> &str {
+        match self {
+            Self::Installed(bundle) => bundle.c_metadata.as_str(),
+            Self::Staged(staged) => staged.manifest().c_metadata.as_str(),
+        }
+    }
+
+    fn cache_key(&self) -> String {
+        match self {
+            Self::Installed(bundle) => bundle.cache_key.clone(),
+            Self::Staged(staged) => staged.cache_key(),
+        }
+    }
+
+    const fn rustc_vv(&self) -> &str {
+        match self {
+            Self::Installed(bundle) => bundle.rustc_vv.as_str(),
+            Self::Staged(staged) => staged.manifest().rustc_vv.as_str(),
+        }
+    }
+
+    const fn dependency_compile_keys_json(&self) -> &str {
+        match self {
+            Self::Installed(bundle) => bundle.dependency_compile_keys_json.as_str(),
+            Self::Staged(staged) => staged.manifest().dependency_compile_keys_json.as_str(),
+        }
+    }
+
+    const fn dependency_instances_json(&self) -> &str {
+        match self {
+            Self::Installed(bundle) => bundle.dependency_instances_json.as_str(),
+            Self::Staged(staged) => staged.manifest().dependency_instances_json.as_str(),
+        }
+    }
+
+    fn instance(&self) -> String {
+        match self {
+            Self::Installed(bundle) => bundle.instance(),
+            Self::Staged(staged) => staged.instance(),
+        }
+    }
+
+    async fn into_installed(
+        self,
+        config: &StowConfig,
+    ) -> stow_types::error::Result<Option<artifact_cache::CachedArtifactBundle>> {
+        match self {
+            Self::Installed(bundle) => Ok(Some(bundle)),
+            Self::Staged(staged) => staged.install(config).await,
+        }
+    }
+}
+
 /// Materialize the dependency closure of the cached bundle a serve path is
 /// about to hand rustc — and first verify every entry the serve would hand
 /// out is still bound to the exact dependency instances it was compiled
@@ -5650,52 +5849,68 @@ impl<'a> ParsedDepsMemo<'a> {
 /// evicted so a later local compile can store a consistent replacement;
 /// `Err` is a failure of the cache path itself.
 fn local_entry_expected_instances(
-    entry: &artifact_cache::CachedArtifactBundle,
-) -> stow_types::error::Result<BTreeMap<String, String>> {
-    if entry.provenance != artifact_cache::ArtifactProvenance::Local {
+    entry: &ClosureBundle,
+) -> stow_types::error::Result<
+    BTreeMap<String, (String, Option<artifact_cache::DependencyBucketRef>)>,
+> {
+    if entry.provenance() != artifact_cache::ArtifactProvenance::Local {
         return Ok(BTreeMap::new());
     }
     let bound =
-        serde_json::from_str::<Vec<DependencyInstanceIdentity>>(&entry.dependency_instances_json)?;
+        serde_json::from_str::<Vec<DependencyInstanceIdentity>>(entry.dependency_instances_json())?;
     Ok(bound
         .into_iter()
-        .map(|identity| (identity.compile_key, identity.instance))
+        .map(|identity| {
+            (
+                identity.compile_key,
+                (identity.instance, identity.bucket_ref),
+            )
+        })
         .collect())
+}
+
+type PendingClosureDep = (
+    stow_types::identity::DependencyCompileKeyIdentity,
+    Option<String>,
+    Option<artifact_cache::DependencyBucketRef>,
+);
+
+fn enqueue_closure_deps(
+    bundle: &ClosureBundle,
+    deps_memo: &mut ParsedDepsMemo<'_>,
+    pending: &mut Vec<PendingClosureDep>,
+) -> stow_types::error::Result<()> {
+    let expected_map = local_entry_expected_instances(bundle)?;
+    let deps = deps_memo.get(bundle.compile_key(), bundle.dependency_compile_keys_json())?;
+    pending.extend(deps.iter().cloned().map(|dep| {
+        let (expected, bucket_ref) = expected_map
+            .get(&dep.compile_key)
+            .map_or((None, None), |(instance, bucket_ref)| {
+                (Some(instance.clone()), bucket_ref.clone())
+            });
+        (dep, expected, bucket_ref)
+    }));
+    Ok(())
 }
 
 async fn resolve_closure_dependency_bundles(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
     request: &FetchRequest<'_>,
-    cached_bundle: artifact_cache::CachedArtifactBundle,
+    cached_bundle: ClosureBundle,
     closure: ClosureMemo<'_>,
     deps_memo: &mut ParsedDepsMemo<'_>,
-) -> stow_types::error::Result<
-    Option<(
-        artifact_cache::CachedArtifactBundle,
-        BTreeMap<String, artifact_cache::CachedArtifactBundle>,
-    )>,
-> {
-    let mut bundles_by_compile_key = BTreeMap::new();
-    let root_expected = local_entry_expected_instances(&cached_bundle)?;
-    let mut pending: Vec<(
-        stow_types::identity::DependencyCompileKeyIdentity,
-        Option<String>,
-    )> = deps_memo
-        .get(
-            &cached_bundle.compile_key,
-            &cached_bundle.dependency_compile_keys_json,
-        )?
-        .iter()
-        .cloned()
-        .map(|dep| {
-            let expected = root_expected.get(&dep.compile_key).cloned();
-            (dep, expected)
-        })
-        .collect();
+) -> stow_types::error::Result<Option<(ClosureBundle, BTreeMap<String, ClosureBundle>)>> {
+    let mut bundles_by_compile_key: BTreeMap<String, ClosureBundle> = BTreeMap::new();
+    let mut pending: Vec<PendingClosureDep> = Vec::new();
+    enqueue_closure_deps(&cached_bundle, deps_memo, &mut pending)?;
     let mut visited = BTreeSet::new();
     let mut lazy_slice = LazySlice::Unresolved;
-    while let Some((dependency, expected_instance)) = pending.pop() {
+    let expected_rustc_vv = closure
+        .rustc_vv(cached_bundle.rustc_vv())
+        .map(str::to_owned);
+    let mut cached_host_glibc = HostGlibcOverride::Unset;
+    while let Some((dependency, expected_instance, bucket_ref)) = pending.pop() {
         if !visited.insert(dependency.compile_key.clone()) {
             continue;
         }
@@ -5708,9 +5923,22 @@ async fn resolve_closure_dependency_bundles(
             )
             .await?
         {
-            bundle
+            ClosureBundle::Installed(bundle)
+        } else if let Some(staged_dep) = try_stage_missing_closure_dep_from_bucket(
+            config,
+            bucket_ref.as_ref(),
+            request.rustc_version,
+            &dependency,
+            expected_instance.as_deref(),
+            expected_rustc_vv.as_deref(),
+            closure,
+            &mut cached_host_glibc,
+        )
+        .await
+        {
+            ClosureBundle::Staged(staged_dep)
         } else {
-            if cached_bundle.provenance == artifact_cache::ArtifactProvenance::Local
+            if cached_bundle.provenance() == artifact_cache::ArtifactProvenance::Local
                 && (!config.cache.reaches_network()
                     || !remote_slice_has_compile_key(
                         config,
@@ -5722,44 +5950,108 @@ async fn resolve_closure_dependency_bundles(
                     )
                     .await)
             {
-                tracing::debug!(
-                    crate_name = %parsed.crate_name,
-                    dependency = %dependency.crate_name,
-                    dependency_compile_key = %dependency.compile_key,
-                    "evicting local cached entry whose unindexed closure dependency is absent"
-                );
-                if let Err(error) =
-                    artifact_cache::remove_loaded_bundle_entry(config, cached_bundle).await
-                {
-                    tracing::debug!(
-                        %error,
-                        "deferred evicting local cached entry missing closure dependency"
-                    );
-                }
+                discard_incomplete_local_closure_bundle(
+                    config,
+                    &parsed.crate_name,
+                    &dependency,
+                    cached_bundle,
+                )
+                .await;
                 return Ok(None);
             }
-            download_closure_dependency_bundle(
-                config,
-                request.target,
-                request.rustc_version,
-                &dependency,
-                closure,
-                &mut lazy_slice,
+            ClosureBundle::Installed(
+                download_closure_dependency_bundle(
+                    config,
+                    request.target,
+                    request.rustc_version,
+                    &dependency,
+                    closure,
+                    &mut lazy_slice,
+                )
+                .await?,
             )
-            .await?
         };
-        let nested_expected = local_entry_expected_instances(&dependency_bundle)?;
-        let nested = deps_memo.get(
-            &dependency_bundle.compile_key,
-            &dependency_bundle.dependency_compile_keys_json,
-        )?;
-        pending.extend(nested.iter().cloned().map(|dep| {
-            let expected = nested_expected.get(&dep.compile_key).cloned();
-            (dep, expected)
-        }));
+        enqueue_closure_deps(&dependency_bundle, deps_memo, &mut pending)?;
         bundles_by_compile_key.insert(dependency.compile_key, dependency_bundle);
     }
     Ok(Some((cached_bundle, bundles_by_compile_key)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_stage_missing_closure_dep_from_bucket(
+    config: &StowConfig,
+    bucket_ref: Option<&artifact_cache::DependencyBucketRef>,
+    rustc_version: &str,
+    dependency: &stow_types::identity::DependencyCompileKeyIdentity,
+    expected_instance: Option<&str>,
+    expected_rustc_vv: Option<&str>,
+    closure: ClosureMemo<'_>,
+    cached_host_glibc: &mut HostGlibcOverride,
+) -> Option<bucket_cache::StagedBucketRustArtifact> {
+    let (Some(bucket_ref), Some(rustc_vv)) = (bucket_ref, expected_rustc_vv) else {
+        return None;
+    };
+    config.bucket.as_ref()?;
+    let host_glibc = if let HostGlibcOverride::Fixed(glibc) = *cached_host_glibc {
+        glibc
+    } else {
+        let glibc = closure.host_glibc().await;
+        *cached_host_glibc = HostGlibcOverride::Fixed(glibc);
+        glibc
+    };
+    match Box::pin(bucket_cache::stage_closure_dependency_artifact(
+        config,
+        bucket_ref,
+        rustc_version,
+        &dependency.compile_key,
+        expected_instance,
+        rustc_vv,
+        host_glibc,
+    ))
+    .await
+    {
+        Ok(staged) => staged,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                dependency = %dependency.crate_name,
+                dependency_compile_key = %dependency.compile_key,
+                "failed to pull missing closure dependency from remote bucket"
+            );
+            None
+        }
+    }
+}
+
+async fn discard_incomplete_local_closure_bundle(
+    config: &StowConfig,
+    crate_name: &str,
+    dependency: &stow_types::identity::DependencyCompileKeyIdentity,
+    cached_bundle: ClosureBundle,
+) {
+    if let ClosureBundle::Installed(installed_bundle) = cached_bundle {
+        tracing::debug!(
+            crate_name,
+            dependency = %dependency.crate_name,
+            dependency_compile_key = %dependency.compile_key,
+            "evicting local cached entry whose unindexed closure dependency is absent"
+        );
+        if let Err(error) =
+            artifact_cache::remove_loaded_bundle_entry(config, installed_bundle).await
+        {
+            tracing::debug!(
+                %error,
+                "deferred evicting local cached entry missing closure dependency"
+            );
+        }
+    } else {
+        tracing::debug!(
+            crate_name,
+            dependency = %dependency.crate_name,
+            dependency_compile_key = %dependency.compile_key,
+            "discarding staged remote bucket entry whose closure dependency is absent"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5786,8 +6078,25 @@ async fn prune_materialized_aliases_for_cached_closure_with_memo(
     cached_bundle: artifact_cache::CachedArtifactBundle,
     closure: ClosureMemo<'_>,
 ) -> stow_types::error::Result<Option<artifact_cache::CachedArtifactBundle>> {
+    prune_materialized_aliases_for_closure_bundle(
+        config,
+        parsed,
+        request,
+        ClosureBundle::Installed(cached_bundle),
+        closure,
+    )
+    .await
+}
+
+async fn prune_materialized_aliases_for_closure_bundle(
+    config: &StowConfig,
+    parsed: &rustc_args::ParsedRustcArgs,
+    request: &FetchRequest<'_>,
+    cached_bundle: ClosureBundle,
+    closure: ClosureMemo<'_>,
+) -> stow_types::error::Result<Option<artifact_cache::CachedArtifactBundle>> {
     let Some(out_dir) = parsed.out_dir.as_ref() else {
-        return Ok(Some(cached_bundle));
+        return cached_bundle.into_installed(config).await;
     };
 
     // The instances this build's --extern files carry — what the served
@@ -5827,26 +6136,47 @@ async fn prune_materialized_aliases_for_cached_closure_with_memo(
         &mut deps_memo,
     )?;
     if binding.unbound || !binding.stale.is_empty() {
-        evict_closure_entries(
-            config,
-            cached_bundle,
-            bundles_by_compile_key,
-            &binding.stale,
-        )
-        .await;
+        // Only evict already-installed L1 entries when the root itself was
+        // already in L1. When the root is a staged remote-bucket candidate,
+        // failing validation leaves L1 completely untouched with zero
+        // evictions (`stow#1881`).
+        if cached_bundle.is_installed() {
+            evict_closure_entries(
+                config,
+                cached_bundle,
+                bundles_by_compile_key,
+                &binding.stale,
+            )
+            .await;
+        }
         return Ok(None);
     }
+
+    // All semantic, closure, and SVH binding checks passed: commit any staged
+    // remote-bucket closure dependencies into L1 first (each returns holding
+    // its shared lease lock so subsequent evictions cannot drop it), then
+    // commit the staged root bundle into L1 (`stow#1881`).
+    let mut installed_deps = BTreeMap::new();
+    for (compile_key, dep_bundle) in bundles_by_compile_key {
+        let Some(installed) = dep_bundle.into_installed(config).await? else {
+            return Ok(None);
+        };
+        installed_deps.insert(compile_key, installed);
+    }
+    let Some(cached_bundle) = cached_bundle.into_installed(config).await? else {
+        return Ok(None);
+    };
 
     let mut closure_compile_keys = BTreeSet::new();
     collect_dependency_closure_compile_keys(
         &cached_bundle,
-        &bundles_by_compile_key,
+        &installed_deps,
         &mut closure_compile_keys,
         &mut deps_memo,
     )?;
 
     for compile_key in &closure_compile_keys {
-        let dependency_bundle = bundles_by_compile_key.get(compile_key).ok_or_else(|| {
+        let dependency_bundle = installed_deps.get(compile_key).ok_or_else(|| {
             stow_types::stow_error!(
                 "missing prefetched cached bundle for compile key {compile_key}"
             )
@@ -5874,26 +6204,29 @@ async fn prune_materialized_aliases_for_cached_closure_with_memo(
 /// invocation that finds the same binding.
 async fn evict_closure_entries(
     config: &StowConfig,
-    cached_bundle: artifact_cache::CachedArtifactBundle,
-    mut bundles_by_compile_key: BTreeMap<String, artifact_cache::CachedArtifactBundle>,
+    cached_bundle: ClosureBundle,
+    mut bundles_by_compile_key: BTreeMap<String, ClosureBundle>,
     stale: &[String],
 ) {
     let mut served = Some(cached_bundle);
     for cache_key in stale {
         let bundle = if served
             .as_ref()
-            .is_some_and(|bundle| bundle.cache_key == *cache_key)
+            .is_some_and(|bundle| bundle.cache_key() == *cache_key)
         {
             served.take().expect("the served bundle is evicted once")
         } else if let Some(compile_key) = bundles_by_compile_key
             .iter()
-            .find(|(_, bundle)| bundle.cache_key == *cache_key)
+            .find(|(_, bundle)| bundle.cache_key() == *cache_key)
             .map(|(compile_key, _)| compile_key.clone())
         {
             bundles_by_compile_key
                 .remove(&compile_key)
                 .expect("the found key is present")
         } else {
+            continue;
+        };
+        let ClosureBundle::Installed(bundle) = bundle else {
             continue;
         };
         if let Err(error) = remove_loaded_bundle_entry(config, bundle).await {
@@ -5951,19 +6284,19 @@ fn missing_closure_dep(dep: &DependencyCompileKeyIdentity) -> stow_types::error:
 /// resolved are the only bytes this invocation can pair with it.
 fn check_served_closure_binding(
     parsed: &rustc_args::ParsedRustcArgs,
-    cached_bundle: &artifact_cache::CachedArtifactBundle,
+    cached_bundle: &ClosureBundle,
     externs: &[artifact_cache::MaterializedDependency],
-    bundles_by_compile_key: &BTreeMap<String, artifact_cache::CachedArtifactBundle>,
+    bundles_by_compile_key: &BTreeMap<String, ClosureBundle>,
     deps_memo: &mut ParsedDepsMemo<'_>,
 ) -> stow_types::error::Result<ClosureBinding> {
     let mut stale = Vec::new();
     let mut unbound = false;
     for entry in std::iter::once(cached_bundle).chain(bundles_by_compile_key.values()) {
-        let deps = deps_memo.get(&entry.compile_key, &entry.dependency_compile_keys_json)?;
-        match entry.provenance {
+        let deps = deps_memo.get(entry.compile_key(), entry.dependency_compile_keys_json())?;
+        match entry.provenance() {
             artifact_cache::ArtifactProvenance::Local => {
                 let bound = serde_json::from_str::<Vec<DependencyInstanceIdentity>>(
-                    &entry.dependency_instances_json,
+                    entry.dependency_instances_json(),
                 )?;
                 let bound_by_key: BTreeMap<&str, &str> = bound
                     .iter()
@@ -5983,7 +6316,7 @@ fn check_served_closure_binding(
                     let current = dep_bundle.instance();
                     if recorded != Some(current.as_str()) {
                         tracing::debug!(
-                            crate_name = %entry.crate_name,
+                            crate_name = %entry.crate_name(),
                             dependency = %dep.crate_name,
                             bound_instance = recorded.unwrap_or("<unbound>"),
                             entry_instance = %current,
@@ -5993,7 +6326,7 @@ fn check_served_closure_binding(
                     }
                 }
                 if entry_stale {
-                    stale.push(entry.cache_key.clone());
+                    stale.push(entry.cache_key());
                 }
             }
             artifact_cache::ArtifactProvenance::Remote => {
@@ -6001,15 +6334,15 @@ fn check_served_closure_binding(
                     let dep_bundle = bundles_by_compile_key
                         .get(&dep.compile_key)
                         .ok_or_else(|| missing_closure_dep(dep))?;
-                    if dep_bundle.provenance != artifact_cache::ArtifactProvenance::Remote {
+                    if dep_bundle.provenance() != artifact_cache::ArtifactProvenance::Remote {
                         tracing::debug!(
-                            crate_name = %entry.crate_name,
+                            crate_name = %entry.crate_name(),
                             dependency = %dep.crate_name,
                             dep_instance = %dep_bundle.instance(),
-                            dep_provenance = dep_bundle.provenance.as_column(),
+                            dep_provenance = dep_bundle.provenance().as_column(),
                             "not serving remote cached entry: a dependency's cache entry is a local instance; evicting it"
                         );
-                        stale.push(dep_bundle.cache_key.clone());
+                        stale.push(dep_bundle.cache_key());
                         unbound = true;
                     }
                 }
@@ -6038,15 +6371,15 @@ fn check_served_closure_binding(
 /// a rename or a `[lib] name` rewrites it.
 fn served_binding_matches_externs(
     parsed: &rustc_args::ParsedRustcArgs,
-    cached_bundle: &artifact_cache::CachedArtifactBundle,
+    cached_bundle: &ClosureBundle,
     externs: &[artifact_cache::MaterializedDependency],
-    bundles_by_compile_key: &BTreeMap<String, artifact_cache::CachedArtifactBundle>,
+    bundles_by_compile_key: &BTreeMap<String, ClosureBundle>,
     deps_memo: &mut ParsedDepsMemo<'_>,
 ) -> stow_types::error::Result<bool> {
     let mut matches = true;
     let served_deps = deps_memo.get(
-        &cached_bundle.compile_key,
-        &cached_bundle.dependency_compile_keys_json,
+        cached_bundle.compile_key(),
+        cached_bundle.dependency_compile_keys_json(),
     )?;
     let mut served_dep_bundles = Vec::with_capacity(served_deps.len());
     for dep in served_deps.iter() {
@@ -6056,10 +6389,10 @@ fn served_binding_matches_externs(
                 .ok_or_else(|| missing_closure_dep(dep))?,
         );
     }
-    let served_bound: BTreeMap<String, String> = match cached_bundle.provenance {
+    let served_bound: BTreeMap<String, String> = match cached_bundle.provenance() {
         artifact_cache::ArtifactProvenance::Local => {
             serde_json::from_str::<Vec<DependencyInstanceIdentity>>(
-                &cached_bundle.dependency_instances_json,
+                cached_bundle.dependency_instances_json(),
             )?
             .into_iter()
             .map(|identity| (identity.compile_key, identity.instance))
@@ -6070,7 +6403,7 @@ fn served_binding_matches_externs(
     for extern_dep in externs {
         let Some(dep_bundle) = served_dep_bundles
             .iter()
-            .find(|bundle| bundle.c_metadata == extern_dep.c_metadata)
+            .find(|bundle| bundle.c_metadata() == extern_dep.c_metadata)
         else {
             tracing::debug!(
                 crate_name = %parsed.crate_name,
@@ -6081,10 +6414,10 @@ fn served_binding_matches_externs(
             matches = false;
             continue;
         };
-        match cached_bundle.provenance {
+        match cached_bundle.provenance() {
             artifact_cache::ArtifactProvenance::Local => {
                 let bound_instance = served_bound
-                    .get(dep_bundle.compile_key.as_str())
+                    .get(dep_bundle.compile_key())
                     .map(String::as_str);
                 if bound_instance != Some(extern_dep.instance.as_str()) {
                     tracing::debug!(
@@ -6099,7 +6432,7 @@ fn served_binding_matches_externs(
             }
             artifact_cache::ArtifactProvenance::Remote => {
                 let entry_instance = dep_bundle.instance();
-                if dep_bundle.provenance != artifact_cache::ArtifactProvenance::Remote
+                if dep_bundle.provenance() != artifact_cache::ArtifactProvenance::Remote
                     || entry_instance != extern_dep.instance
                 {
                     tracing::debug!(
@@ -6107,7 +6440,7 @@ fn served_binding_matches_externs(
                         dependency = %extern_dep.crate_name,
                         extern_instance = %extern_dep.instance,
                         entry_instance = %entry_instance,
-                        dep_provenance = dep_bundle.provenance.as_column(),
+                        dep_provenance = dep_bundle.provenance().as_column(),
                         "not serving remote cached entry: a direct dependency's instance is not the published one"
                     );
                     matches = false;
@@ -7383,19 +7716,15 @@ async fn resolve_local_build_artifact(
             )
         })
         .unwrap_or(scan_features_json);
-    // Hash the unit's outputs once here — the materialized-output rows
-    // record the instance digest, and the local store reuses the per-file
-    // sha256s instead of re-reading the staged copy (stow#836).
-    let stable_parsed =
-        inject::parsed_with_stable_identity(parsed, &identity.c_metadata, &identity.extra_filename);
-    let outputs =
-        artifact_cache::local_build_output_specs(parsed, &stable_parsed, base.host_target())?;
-    let outputs = artifact_cache::hash_local_build_outputs(outputs).await?;
+    let (outputs, min_glibc, bucket_eligible) =
+        finalize_local_build_outputs(base, parsed, &identity, is_clippy).await?;
     Ok(LocalBuildResolution::Resolved(Box::new(
         artifact_cache::LocalBuildArtifact {
             compile_millis: 0,
             target,
             rustc_version,
+            rustc_vv: base.toolchain.vv().to_owned(),
+            min_glibc,
             identity,
             reach,
             features_json,
@@ -7404,9 +7733,32 @@ async fn resolve_local_build_artifact(
             env_deps: Vec::new(),
             local_fingerprint,
             diagnostics: RustcDiagnostics::default(),
-            bucket_eligible: !is_clippy,
+            bucket_eligible,
+            replace_existing: false,
         },
     )))
+}
+
+async fn finalize_local_build_outputs(
+    base: &WrapperEnvBase,
+    parsed: &rustc_args::ParsedRustcArgs,
+    identity: &stow_types::public_cache::StableUnitIdentity,
+    is_clippy: bool,
+) -> stow_types::error::Result<(
+    Vec<artifact_cache::LocalBuildOutput>,
+    Option<stow_types::glibc::GlibcVersion>,
+    bool,
+)> {
+    let stable_parsed =
+        inject::parsed_with_stable_identity(parsed, &identity.c_metadata, &identity.extra_filename);
+    let specs =
+        artifact_cache::local_build_output_specs(parsed, &stable_parsed, base.host_target())?;
+    let outputs = artifact_cache::hash_local_build_outputs(specs).await?;
+    let min_glibc = artifact_cache::min_glibc_of_outputs(&outputs);
+    let bucket_eligible = !is_clippy
+        && parsed.has_complete_bucket_remaps(base.toolchain.rustup_home().is_some())
+        && !parsed.has_unresolved_native_target_cpu();
+    Ok((outputs, min_glibc, bucket_eligible))
 }
 
 fn parsed_with_invocation_out_dir(
@@ -12995,6 +13347,8 @@ mod tests {
         let mut build = crate::artifact_cache::LocalBuildArtifact {
             target: "aarch64-apple-darwin".to_owned(),
             rustc_version: "1.91.1".to_owned(),
+            rustc_vv: "rustc 1.91.1 (test)\n".to_owned(),
+            min_glibc: None,
             identity,
             reach: stow_types::public_cache::Reach::LocalOnly,
             features_json: "[]".to_owned(),
@@ -13009,6 +13363,7 @@ mod tests {
                 .to_owned(),
             diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
             bucket_eligible: true,
+            replace_existing: false,
             compile_millis: 10,
         };
 
@@ -13771,6 +14126,7 @@ mod tests {
             diagnostics_truncated: true,
             capture_diagnostics: true,
             owes_miss: false,
+            local_store_mode: super::LocalStoreMode::KeepExisting,
         };
         let base = env_cache.base().await.expect("base");
         let built = super::finish_rustc_compile(&post, true, Some(&base), &env_cache, &ctx)
@@ -13796,5 +14152,42 @@ mod tests {
             loaded.is_none(),
             "truncated diagnostics must fail closed and refuse storing into local cache"
         );
+    }
+
+    /// Issue #1881: portable Cargo package-metadata env vars (`CARGO_PKG_*` and
+    /// `CARGO_CRATE_NAME`) fold into `local_fingerprint` so workspace-inherited
+    /// metadata edits (e.g. `version.workspace = true`) isolate entries before
+    /// compile and lookup.
+    #[tokio::test]
+    async fn local_fingerprint_distinguishes_workspace_inherited_cargo_pkg_metadata() {
+        let tc = crate::toolchain::BuildToolchain::for_tests_with_facts(
+            "aarch64-apple-darwin",
+            "1.91.1",
+        )
+        .await;
+        let hashes = crate::toolchain::ToolchainFileHashCache::default();
+        let base_env = crate::daemon::wrapper::InvocationEnv::default();
+        let base_fp = demo_local_fingerprint(&tc, &hashes, &[], &base_env).await;
+
+        for name in stow_types::rustc::FINGERPRINTED_PORTABLE_ENV_VARS {
+            let env_v1 = crate::daemon::wrapper::InvocationEnv {
+                vars: vec![(name.to_owned(), Some("value-one".to_owned()))],
+                ..crate::daemon::wrapper::InvocationEnv::default()
+            };
+            let env_v2 = crate::daemon::wrapper::InvocationEnv {
+                vars: vec![(name.to_owned(), Some("value-two".to_owned()))],
+                ..crate::daemon::wrapper::InvocationEnv::default()
+            };
+            let fp_v1 = demo_local_fingerprint(&tc, &hashes, &[], &env_v1).await;
+            let fp_v2 = demo_local_fingerprint(&tc, &hashes, &[], &env_v2).await;
+            assert_ne!(
+                fp_v1, base_fp,
+                "setting {name} must perturb local_fingerprint"
+            );
+            assert_ne!(
+                fp_v1, fp_v2,
+                "changing {name} must produce distinct local_fingerprint"
+            );
+        }
     }
 }

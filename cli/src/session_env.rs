@@ -88,6 +88,23 @@ impl SessionEnv {
         crate::config::home_dir_with(|key| self.var_os(key).map(OsStr::to_owned))
     }
 
+    /// Rustup's home directory in this environment: explicit non-empty
+    /// `$RUSTUP_HOME`, else `<home>/.rustup` when that directory exists.
+    #[must_use]
+    pub fn rustup_home(&self) -> Option<PathBuf> {
+        if let Some(explicit) = self.var_os("RUSTUP_HOME").filter(|value| !value.is_empty()) {
+            let path = PathBuf::from(explicit);
+            return Some(if path.is_absolute() {
+                path
+            } else {
+                self.cwd.join(path)
+            });
+        }
+        self.home_dir()
+            .map(|home| home.join(".rustup"))
+            .filter(|path| path.exists())
+    }
+
     /// The file `program`, written in a process running in `cwd`, names
     /// in this environment: a bare name through this environment's `PATH`
     /// — and on Windows its `PATHEXT` — a relative path against `cwd`.

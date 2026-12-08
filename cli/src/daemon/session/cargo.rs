@@ -251,7 +251,7 @@ impl Opener {
             | Request::CcLookup(_)
             | Request::CcCompiled(_)
             | Request::BuildScriptPlan(_) => Ok(Self::Cc),
-            Request::Compiled(_) | Request::BuildScriptRecord(_) | Request::Describe(_) => {
+            Request::Compiled(_) | Request::Describe(_) => {
                 Err("a wrapper's first request must ask for a decision, not report one".to_owned())
             }
         }
@@ -276,16 +276,35 @@ pub async fn open_facts(
     let roots = output_roots(opener, &opener_env)?;
     let env = SessionEnv::new(session_variables(environ.clone()), cwd.clone());
     let blocking_env = env.clone();
-    let (config, wrapper, registry_sources) = tokio::task::spawn_blocking(move || {
-        let config = StowConfig::load_in(&blocking_env, StateDb::default())
-            .map_err(|error| format!("load the build's configuration: {error:#}"))?;
-        let wrapper = workspace_wrapper(&blocking_env)?;
-        let registry_sources = crate::RegistrySources::from_cargo_config(&blocking_env)
-            .map_err(|error| format!("read the build's registry sources: {error:#}"))?;
-        Ok::<_, String>((config, wrapper, registry_sources))
-    })
-    .await
-    .map_err(|error| format!("join the build's configuration load: {error}"))??;
+    let opener_manifest_dir = opener_env.var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    let root_dirs = roots.dirs().to_vec();
+    let (config, wrapper, registry_sources, rustc_extra_args) =
+        tokio::task::spawn_blocking(move || {
+            let config = StowConfig::load_in(&blocking_env, StateDb::default())
+                .map_err(|error| format!("load the build's configuration: {error:#}"))?;
+            let cargo_config = load_cargo_config(&blocking_env)?;
+            let wrapper = cargo_config.build.rustc_workspace_wrapper.clone();
+            let registry_sources = crate::RegistrySources::from_cargo_config(&blocking_env)
+                .map_err(|error| format!("read the build's registry sources: {error:#}"))?;
+            let workspace_root = infer_workspace_root(
+                &blocking_env,
+                opener_manifest_dir.as_deref(),
+                root_dirs.first().map(PathBuf::as_path),
+            );
+            let (target_dir, build_dir) =
+                infer_remap_output_dirs(&blocking_env, &cargo_config, &root_dirs);
+            let rustup_home = blocking_env.rustup_home();
+            let rustc_extra_args = rustc_args::build_rustc_remap_args(
+                Some(workspace_root.as_path()),
+                blocking_env.cargo_home(),
+                target_dir.as_deref(),
+                build_dir.as_deref(),
+                rustup_home.as_deref(),
+            )?;
+            Ok::<_, String>((config, wrapper, registry_sources, rustc_extra_args))
+        })
+        .await
+        .map_err(|error| format!("join the build's configuration load: {error}"))??;
     let rustc = rustc_of(opener, &opener_env, wrapper.as_deref())?;
     let toolchain = probe_toolchain(&rustc, wrapper, &env, table).await?;
     let public_cache_disabled =
@@ -303,20 +322,107 @@ pub async fn open_facts(
         // no driver is needed for that.
         refusal_policy: RefusalPolicy::of_this_build(),
         registry_sources,
-        // No driver adds any: the session applies the output remap itself.
-        rustc_extra_args: Vec::new(),
+        rustc_extra_args,
     })
 }
 
-/// The `RUSTC_WORKSPACE_WRAPPER` the build's cargo configuration names,
-/// from the same chain cargo reads it from.
-fn workspace_wrapper(env: &SessionEnv) -> Result<Option<PathBuf>, String> {
+/// Load the build's Cargo configuration from the same chain Cargo reads it from.
+fn load_cargo_config(env: &SessionEnv) -> Result<cargo_config2::Config, String> {
     let options = cargo_config2::ResolveOptions::default()
         .cargo_home(env.cargo_home().map(Path::to_path_buf))
         .env(env.environ().iter().cloned());
     cargo_config2::Config::load_with_options(env.cwd(), options)
-        .map(|config| config.build.rustc_workspace_wrapper)
         .map_err(|error| format!("load the build's cargo configuration: {error}"))
+}
+
+/// Infer the workspace root of an implicit plain `cargo` session from its
+/// local manifest directory, working directory, or target parent directory.
+fn infer_workspace_root(
+    env: &SessionEnv,
+    opener_manifest_dir: Option<&Path>,
+    target_dir: Option<&Path>,
+) -> PathBuf {
+    let cargo_home = env.cargo_home();
+    let is_local = |dir: &Path| {
+        cargo_home.is_none_or(|home| {
+            !dir.starts_with(home.join("registry")) && !dir.starts_with(home.join("git"))
+        })
+    };
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(manifest_dir) = opener_manifest_dir {
+        let resolved = if manifest_dir.is_absolute() {
+            manifest_dir.to_path_buf()
+        } else {
+            env.cwd().join(manifest_dir)
+        };
+        if is_local(&resolved) {
+            candidates.push(resolved);
+        }
+    }
+    if is_local(env.cwd()) {
+        candidates.push(env.cwd().to_path_buf());
+    }
+    if let Some(parent) = target_dir.and_then(Path::parent)
+        && is_local(parent)
+    {
+        candidates.push(parent.to_path_buf());
+    }
+
+    for candidate in candidates {
+        let mut nearest_manifest_dir = None;
+        let mut workspace_dir = None;
+        for dir in candidate.ancestors() {
+            if !is_local(dir) {
+                break;
+            }
+            let manifest_path = dir.join("Cargo.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            if nearest_manifest_dir.is_none() {
+                nearest_manifest_dir = Some(dir.to_path_buf());
+            }
+            if let Ok(text) = std::fs::read_to_string(&manifest_path)
+                && let Ok(parsed) = text.parse::<toml::Table>()
+                && parsed.contains_key("workspace")
+            {
+                workspace_dir = Some(dir.to_path_buf());
+                break;
+            }
+        }
+        if let Some(root) = workspace_dir.or(nearest_manifest_dir) {
+            return root;
+        }
+    }
+    env.cwd().to_path_buf()
+}
+
+/// Resolve the target directory and optional distinct build directory to remap
+/// in an implicit plain `cargo` session.
+fn infer_remap_output_dirs(
+    env: &SessionEnv,
+    cargo_config: &cargo_config2::Config,
+    root_dirs: &[PathBuf],
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let observed = root_dirs.first().cloned();
+    let configured_target = env
+        .var_os("CARGO_TARGET_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                env.cwd().join(path)
+            }
+        })
+        .or_else(|| cargo_config.build.target_dir.clone());
+    match (configured_target, observed) {
+        (Some(target), Some(obs)) if target != obs => (Some(target), Some(obs)),
+        (Some(target), _) => (Some(target), root_dirs.get(1).cloned()),
+        (None, Some(obs)) => (Some(obs), root_dirs.get(1).cloned()),
+        (None, None) => (None, None),
+    }
 }
 
 /// The rustc the build compiles with: the executable cargo ran the
