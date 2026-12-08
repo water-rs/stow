@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.9](https://github.com/water-rs/stow/compare/stow-cli/v0.22.8...stow-cli/v0.22.9) - 2026-12-08
+
+### Fixed
+
+- *(cli)* capture and replay rustc unused_extern JSON on cache hits
+
 ## [0.22.8](https://github.com/water-rs/stow/compare/stow-cli/v0.22.7...stow-cli/v0.22.8) - 2026-12-07
 
 ### Fixed
