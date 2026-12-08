@@ -2777,13 +2777,14 @@ async fn collect_confined_child_output(
 }
 
 /// macOS Seatbelt `(deny default ...)` logs benign OS runtime telemetry probes
-/// emitted unconditionally by `dyld` / `libSystem` / `bash` / `rustc` on
-/// process startup or `statfs` (`/dev/dtracehelper` USDT registration,
-/// `com.apple.logd`/`diagnosticd` Mach lookups, and `system-info
-/// vfs.disk-space`) even for completely pure binaries that never read or write
-/// outside their grants. Filter only these exact runtime telemetry events so
-/// every filesystem, exec, network, and other denial still disqualifies caching
-/// (`stow#1881`).
+/// emitted unconditionally by `dyld` / `libSystem` / `CoreFoundation` / `bash`
+/// / `rustc` / `rustup` on process startup or `statfs` (`/dev/dtracehelper`
+/// USDT registration, `com.apple.logd`/`diagnosticd` Mach lookups, `system-info
+/// vfs.disk-space`, and `user-preference-read kCFPreferencesAnyApplication`
+/// global locale initialization) even for completely pure binaries that never
+/// read or write outside their grants. Filter only these exact runtime probes
+/// so every filesystem, exec, network, app-specific preference, and other
+/// denial still disqualifies caching (`stow#1881`).
 #[cfg(target_os = "macos")]
 fn is_benign_os_runtime_denial(denial: &heel::Denial) -> bool {
     (denial.operation == "file-write-data" && denial.target == "/dev/dtracehelper")
@@ -2793,6 +2794,10 @@ fn is_benign_os_runtime_denial(denial: &heel::Denial) -> bool {
                 denial.target.as_str(),
                 "com.apple.logd" | "com.apple.diagnosticd"
             ))
+        || (denial.operation == "user-preference-read"
+            && denial
+                .target
+                .eq_ignore_ascii_case("kcfpreferencesanyapplication"))
 }
 
 #[cfg(target_os = "linux")]
@@ -4570,5 +4575,34 @@ mod tests {
             !out_dirty.join("partial.txt").exists(),
             "partial OUT_DIR files from a denied confined run must be cleaned before Passthrough"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_benign_runtime_denial_filter_allows_corefoundation_global_probe_only() {
+        let denial = |operation: &str, target: &str| heel::Denial {
+            timestamp: String::new(),
+            process: "rustup".to_owned(),
+            pid: 1,
+            operation: operation.to_owned(),
+            target: target.to_owned(),
+            repeats: 1,
+        };
+        assert!(super::is_benign_os_runtime_denial(&denial(
+            "user-preference-read",
+            "kcfpreferencesanyapplication",
+        )));
+        assert!(super::is_benign_os_runtime_denial(&denial(
+            "user-preference-read",
+            "kCFPreferencesAnyApplication",
+        )));
+        assert!(!super::is_benign_os_runtime_denial(&denial(
+            "user-preference-read",
+            "com.example.secret",
+        )));
+        assert!(!super::is_benign_os_runtime_denial(&denial(
+            "file-read-data",
+            "/Users/example/secret.txt",
+        )));
     }
 }
