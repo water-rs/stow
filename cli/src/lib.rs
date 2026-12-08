@@ -2150,93 +2150,7 @@ impl WrapperEnvironment<'_> {
     }
 }
 
-/// One decoded index slice plus the lookup tables the per-invocation exact,
-/// semantic, and closure lookups need — built once when the session first
-/// loads the slice (stow#650).
-#[derive(Debug)]
-struct SliceIndex {
-    /// The decoded slice rows.
-    slice: index::IndexSlice,
-    /// `c_metadata` → row position inside `slice.index.rows` followed by
-    /// `slice.index.build_scripts`: a build script is an output of its
-    /// crate's node, so only this exact lookup reads those.
-    exact: std::collections::HashMap<String, usize>,
-    /// `(crate_name, version)` → row positions inside `slice.index.rows`,
-    /// eliminating full-slice scans on semantic lookup and glibc refusal
-    /// checks (stow#650).
-    by_crate_version: std::collections::HashMap<(String, semver::Version), Vec<usize>>,
-    /// `compile_key` → row position inside `slice.index.rows`, eliminating
-    /// full-slice scans and disk re-decodes during closure resolution
-    /// (stow#650).
-    by_compile_key: std::collections::HashMap<String, usize>,
-}
-
-impl SliceIndex {
-    fn new(slice: index::IndexSlice) -> Self {
-        let rows_len = slice.index.rows.len();
-        let total = rows_len + slice.index.build_scripts.len();
-        let mut exact = std::collections::HashMap::with_capacity(total);
-        let mut by_crate_version =
-            std::collections::HashMap::<(String, semver::Version), Vec<usize>>::new();
-        let mut by_compile_key = std::collections::HashMap::with_capacity(rows_len);
-        for (position, row) in slice.index.rows.iter().enumerate() {
-            exact.insert(row.c_metadata.to_string(), position);
-            by_crate_version
-                .entry((
-                    row.crate_name.as_str().to_owned(),
-                    row.version.as_semver().clone(),
-                ))
-                .or_default()
-                .push(position);
-            by_compile_key.insert(row.compile_key.clone(), position);
-        }
-        for (offset, row) in slice.index.build_scripts.iter().enumerate() {
-            exact.insert(row.c_metadata.to_string(), rows_len + offset);
-        }
-        Self {
-            slice,
-            exact,
-            by_crate_version,
-            by_compile_key,
-        }
-    }
-
-    /// The row at `c_metadata`, if the slice carries one.
-    fn exact_row(&self, c_metadata: &str) -> Option<&stow_types::index::ArtifactIndexRow> {
-        self.exact.get(c_metadata).map(|position| {
-            let rows = &self.slice.index.rows;
-            rows.get(*position)
-                .unwrap_or_else(|| &self.slice.index.build_scripts[*position - rows.len()])
-        })
-    }
-
-    /// Rows in `slice.index.rows` matching `(crate_name, version)` (stow#650).
-    fn semantic_rows(
-        &self,
-        crate_name: &str,
-        version: &semver::Version,
-    ) -> impl Iterator<Item = &stow_types::index::ArtifactIndexRow> {
-        // Look up via a short-lived key — only called per-unit on semantic fallback.
-        let positions = self
-            .by_crate_version
-            .get(&(crate_name.to_owned(), version.clone()))
-            .map_or(&[][..], Vec::as_slice);
-        positions
-            .iter()
-            .map(|&position| &self.slice.index.rows[position])
-    }
-
-    /// The row in `slice.index.rows` carrying `compile_key`, if present
-    /// (stow#650).
-    fn row_by_compile_key(
-        &self,
-        compile_key: &str,
-    ) -> Option<&stow_types::index::ArtifactIndexRow> {
-        self.by_compile_key
-            .get(compile_key)
-            .map(|&position| &self.slice.index.rows[position])
-    }
-}
+use crate::index::SliceIndex;
 
 /// The pieces of a wrapper environment that cannot change inside one
 /// build — the loaded config (whose pooled state-db handle makes every
@@ -2284,8 +2198,13 @@ pub(crate) struct WrapperEnvCache {
     /// and a stale-but-readable slice memoizes with a `fetch_pending`
     /// flag that lets a later miss wait, refresh, and retry once
     /// (stow#797); each slice is decoded and keyed once per
-    /// `(target, rustc)` instead of once per rustc invocation (stow#347).
+    /// `(target, rustc, manifest_digest)` and shared across sessions via
+    /// [`Self::held_slices`].
     slices: MemoizedSliceMap,
+    /// Daemon-shared verified slices and lookup tables for this cache
+    /// directory, so plain `cargo` sessions and subsequent builds reuse
+    /// decoded slices in memory without re-decoding from disk.
+    held_slices: index::HeldSlices,
     /// The circuit's tripped state, read once for the build and kept in
     /// step by the build's own recordings — plus the open broadcast an
     /// in-flight download abandons on (stow#977).
@@ -2324,6 +2243,20 @@ type MemoizedSliceMap = std::sync::Mutex<
 #[derive(Debug)]
 struct SliceMemo {
     inner: std::sync::Mutex<SliceMemoState>,
+    /// Coalesces concurrent [`Self::refresh`] callers after `serve_map_ready`
+    /// settles so simultaneous misses never launch parallel decodes of the
+    /// same index slice.
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl Drop for SliceMemo {
+    fn drop(&mut self) {
+        if let Ok(state) = self.inner.get_mut()
+            && let Some(slice) = state.slice.take()
+        {
+            index::drop_arc_off_worker(slice);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2339,12 +2272,13 @@ struct SliceMemoState {
 }
 
 impl SliceMemo {
-    fn new(slice: Option<SliceIndex>, fetch_pending: bool) -> Self {
+    fn new(slice: Option<std::sync::Arc<SliceIndex>>, fetch_pending: bool) -> Self {
         Self {
             inner: std::sync::Mutex::new(SliceMemoState {
-                slice: slice.map(std::sync::Arc::new),
+                slice,
                 fetch_pending,
             }),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -2358,15 +2292,15 @@ impl SliceMemo {
 
     /// A pending miss's second answer: the fetch `serve_map_ready`
     /// gated has settled, so read the cache once more and make its
-    /// answer the build's — every later lookup sees this slice. The
-    /// flag clears with the swap: a settled fetch cannot be waited out
-    /// again, and a sibling that already refreshed short-circuits the
-    /// re-read.
+    /// answer the build's — every later lookup sees this slice. Concurrent
+    /// misses coalesce behind `refresh_lock`, and an unchanged on-disk digest
+    /// reuses the already-built [`SliceIndex`] through `held_slices`.
     async fn refresh(
         &self,
         config: &StowConfig,
         target: &str,
         rustc_version: &str,
+        held_slices: &index::HeldSlices,
     ) -> stow_types::error::Result<Option<std::sync::Arc<SliceIndex>>> {
         {
             let state = self.inner.lock().expect("slice memo mutex");
@@ -2374,14 +2308,26 @@ impl SliceMemo {
                 return Ok(state.slice.clone());
             }
         }
-        let slice = match index::cached_slice(config, target, rustc_version).await? {
-            Some(slice) => Some(smol::unblock(move || SliceIndex::new(slice)).await),
-            None => None,
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let state = self.inner.lock().expect("slice memo mutex");
+            if !state.fetch_pending {
+                return Ok(state.slice.clone());
+            }
+        }
+        let slice = held_slices
+            .cached_slice_index(config, target, rustc_version)
+            .await?;
+        let (old, current) = {
+            let mut state = self.inner.lock().expect("slice memo mutex");
+            let old = std::mem::replace(&mut state.slice, slice);
+            state.fetch_pending = false;
+            (old, state.slice.clone())
         };
-        let mut state = self.inner.lock().expect("slice memo mutex");
-        state.slice = slice.map(std::sync::Arc::new);
-        state.fetch_pending = false;
-        Ok(state.slice.clone())
+        if let Some(old) = old {
+            index::drop_arc_off_worker(old);
+        }
+        Ok(current)
     }
 }
 
@@ -2393,12 +2339,14 @@ impl WrapperEnvCache {
     pub(crate) fn for_session(
         config: Option<StowConfig>,
         toolchain: std::sync::Arc<toolchain::BuildToolchain>,
+        held_slices: index::HeldSlices,
     ) -> Self {
         Self {
             toolchain,
             config,
             base: tokio::sync::OnceCell::new(),
             slices: MemoizedSliceMap::default(),
+            held_slices,
             circuit: circuit::BuildCircuit::new(),
             git_commits: std::sync::Mutex::new(std::collections::HashMap::new()),
             parsed_dep_compile_keys: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2530,9 +2478,16 @@ impl WrapperEnvCache {
             // a fresh memo pending — one redundant retry a miss pays —
             // where the other order can flag a stale memo settled,
             // which is the stow#797 miss this flag exists to catch.
-            let fetch_pending = index::slice_fetch_pending(config, target, rustc_version).await?;
-            if let Some(slice) = index::cached_slice(config, target, rustc_version).await? {
-                let index = smol::unblock(move || SliceIndex::new(slice)).await;
+            // A session whose `serve_map_ready` has already completed
+            // (including plain `cargo` sessions, which run no background
+            // fetch) never marks a stale cached slice pending.
+            let fetch_pending = !serve_map_ready.has_completed()
+                && index::slice_fetch_pending(config, target, rustc_version).await?;
+            if let Some(index) = self
+                .held_slices
+                .cached_slice_index(config, target, rustc_version)
+                .await?
+            {
                 return Ok(std::sync::Arc::new(SliceMemo::new(
                     Some(index),
                     fetch_pending,
@@ -2551,13 +2506,10 @@ impl WrapperEnvCache {
                 waited_ms = waited.elapsed().as_millis(),
                 "index slice lookup waited for the build's fetch to settle"
             );
-            let index = match index::cached_slice(config, target, rustc_version).await? {
-                // The lookup table is one entry per row the slice
-                // publishes, so it is built on a blocking thread like
-                // the decode behind it (stow#624).
-                Some(slice) => Some(smol::unblock(move || SliceIndex::new(slice)).await),
-                None => None,
-            };
+            let index = self
+                .held_slices
+                .cached_slice_index(config, target, rustc_version)
+                .await?;
             Ok::<_, stow_types::error::Error>(std::sync::Arc::new(SliceMemo::new(index, false)))
         })
         .await
@@ -2892,7 +2844,12 @@ async fn try_remote_serves(
         "index slice miss waited for the build's fetch, retrying on its answer"
     );
     match memo
-        .refresh(&env.env_base.config, &env.target, &env.rustc_version)
+        .refresh(
+            &env.env_base.config,
+            &env.target,
+            &env.rustc_version,
+            &env.env_cache.held_slices,
+        )
         .await
     {
         Ok(Some(slice)) => {
@@ -7694,6 +7651,7 @@ mod tests {
                 env_cache: super::WrapperEnvCache::for_session(
                     None,
                     crate::toolchain::BuildToolchain::for_tests().await,
+                    crate::index::HeldSlices::default(),
                 ),
                 roots: crate::daemon::session::invocation::OutputRoots::new(
                     sessions.path().to_path_buf(),
@@ -8746,6 +8704,7 @@ mod tests {
         super::WrapperEnvCache::for_session(
             None,
             crate::toolchain::BuildToolchain::for_tests().await,
+            crate::index::HeldSlices::default(),
         )
     }
 
@@ -9329,6 +9288,104 @@ mod tests {
         );
     }
 
+    /// Plain `cargo` sessions have an already-settled `serve_map_ready` with
+    /// no background fetch in flight, so even a stale on-disk slice must never
+    /// mark `fetch_pending = true` and trigger redundant refresh decodes.
+    #[tokio::test]
+    async fn settled_serve_map_never_marks_stale_slice_pending() {
+        const TARGET: &str = "x86_64-unknown-linux-gnu";
+        const RUSTC: &str = "1.91.1";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = env_base_test_config(&dir);
+        config.index_refresh_interval = std::time::Duration::ZERO;
+        crate::index::write_cached_test_slice(
+            &config,
+            TARGET,
+            RUSTC,
+            &empty_test_index(TARGET, RUSTC),
+        )
+        .await
+        .expect("write stale slice");
+
+        let env_cache = test_cache().await;
+        let settled = crate::facade::ServeMapSignal::settled();
+        let memo = env_cache
+            .slice(&config, TARGET, RUSTC, &settled)
+            .await
+            .expect("load stale slice with settled signal");
+        let (slice, fetch_pending) = memo.read();
+        assert!(slice.is_some());
+        assert!(
+            !fetch_pending,
+            "an already-settled serve_map_ready has no in-flight fetch to wait for"
+        );
+    }
+
+    /// Concurrent misses racing into `SliceMemo::refresh` after a pending
+    /// fetch settles must coalesce to a single load and return the same
+    /// shared `Arc<SliceIndex>`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_slice_memo_refresh_coalesces_to_one_slice() {
+        const TARGET: &str = "x86_64-unknown-linux-gnu";
+        const RUSTC: &str = "1.91.1";
+        const C_METADATA: &str = "abcdef0123456789";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = env_base_test_config(&dir);
+        config.index_refresh_interval = std::time::Duration::ZERO;
+        crate::index::write_cached_test_slice(
+            &config,
+            TARGET,
+            RUSTC,
+            &empty_test_index(TARGET, RUSTC),
+        )
+        .await
+        .expect("write initial stale slice");
+
+        let held = crate::index::HeldSlices::default();
+        let env_cache = super::WrapperEnvCache::for_session(
+            Some(config.clone()),
+            crate::toolchain::BuildToolchain::for_tests().await,
+            held.clone(),
+        );
+        let signal = std::sync::Arc::new(crate::facade::ServeMapSignal::pending());
+        let memo = env_cache
+            .slice(&config, TARGET, RUSTC, &signal)
+            .await
+            .expect("load pending slice");
+        assert!(
+            memo.read().1,
+            "pending signal with stale slice marks pending"
+        );
+
+        let mut updated = empty_test_index(TARGET, RUSTC);
+        updated.rows.push(crate::index::index_test_row(C_METADATA));
+        updated.header.row_count = 1;
+        crate::index::write_cached_test_slice(&config, TARGET, RUSTC, &updated)
+            .await
+            .expect("commit updated slice");
+        signal.complete();
+
+        let results = futures_util::future::try_join_all((0..8).map(|_| {
+            let memo = std::sync::Arc::clone(&memo);
+            let config = config.clone();
+            let held = held.clone();
+            async move { memo.refresh(&config, TARGET, RUSTC, &held).await }
+        }))
+        .await
+        .expect("all concurrent refreshes succeed");
+
+        let first = results[0].as_ref().expect("refreshed slice");
+        assert!(first.exact_row(C_METADATA).is_some());
+        for other in &results[1..] {
+            let other = other.as_ref().expect("sibling refreshed slice");
+            assert!(
+                std::sync::Arc::ptr_eq(first, other),
+                "concurrent refreshes must coalesce onto the same Arc<SliceIndex>"
+            );
+        }
+        assert!(!memo.read().1, "fetch_pending must clear after refresh");
+    }
+
     /// stow#615: the consumer's compile key is computed over the command
     /// line's `--cfg feature="…"` scan — the same bytes the builder's
     /// capture hands
@@ -9708,7 +9765,11 @@ mod tests {
                 crate::toolchain::BuildToolchain::for_tests_with_facts(HOST_TARGET, RUSTC_VERSION)
                     .await;
             let in_flight = server::InFlightUnits::default();
-            let env_cache = crate::WrapperEnvCache::for_session(Some(config.clone()), toolchain);
+            let env_cache = crate::WrapperEnvCache::for_session(
+                Some(config.clone()),
+                toolchain,
+                crate::index::HeldSlices::default(),
+            );
             let handler = crate::daemon::session::Session::from_parts_for_tests(
                 crate::daemon::session::TestParts {
                     env_cache,
@@ -11157,6 +11218,7 @@ mod tests {
         let env_cache = super::WrapperEnvCache::for_session(
             Some(config.clone()),
             std::sync::Arc::clone(&toolchain),
+            crate::index::HeldSlices::default(),
         );
         let ctx1 = unnamed_profile_test_ctx(&host_target, config.cache);
         let outcome1 =
@@ -11182,7 +11244,11 @@ mod tests {
         let warm_args = unnamed_profile_test_args(&src_file, &warm_out, "fedcba9876543210");
         let warm_parsed =
             crate::rustc_args::ParsedRustcArgs::parse(&warm_args).expect("parse warm args");
-        let env_cache2 = super::WrapperEnvCache::for_session(Some(config.clone()), toolchain);
+        let env_cache2 = super::WrapperEnvCache::for_session(
+            Some(config.clone()),
+            toolchain,
+            crate::index::HeldSlices::default(),
+        );
         let ctx2 = unnamed_profile_test_ctx(&host_target, config.cache);
         let outcome2 =
             super::decide_rustc_invocation(warm_parsed, &env_cache2, &ctx2, &inv_env).await;

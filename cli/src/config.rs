@@ -417,7 +417,7 @@ pub fn default_tier_staging() -> TierStaging {
 }
 
 impl StowConfig {
-    /// Get (lazily opening) the process's host `SQLite` pool for this config.
+    /// Get (lazily opening) the process's host `SQLite` writer pool for this config.
     ///
     /// # Errors
     ///
@@ -427,7 +427,17 @@ impl StowConfig {
         self.state_db.pool(&self.cache_dir).await
     }
 
-    /// Get (lazily opening or creating) `tier`'s self-contained catalog pool.
+    /// Get (lazily opening) the process's host concurrent WAL read pool.
+    ///
+    /// # Errors
+    ///
+    /// Whatever opening the database fails with, and any use after the
+    /// process closed its handle.
+    pub async fn state_db_read_pool(&self) -> stow_types::error::Result<SqlitePool> {
+        self.state_db.read_pool(&self.cache_dir).await
+    }
+
+    /// Get (lazily opening or creating) `tier`'s self-contained catalog writer pool.
     ///
     /// # Errors
     ///
@@ -437,7 +447,7 @@ impl StowConfig {
         self.state_db.tier_pool(&self.cache_dir, tier).await
     }
 
-    /// Open `tier`'s catalog pool only when its file already exists on disk.
+    /// Open `tier`'s catalog writer pool only when its file already exists on disk.
     ///
     /// # Errors
     ///
@@ -448,6 +458,20 @@ impl StowConfig {
     ) -> stow_types::error::Result<Option<SqlitePool>> {
         self.state_db
             .existing_tier_pool(&self.cache_dir, tier)
+            .await
+    }
+
+    /// Open `tier`'s concurrent WAL read pool only when its file already exists on disk.
+    ///
+    /// # Errors
+    ///
+    /// Stat/open failures, schema mismatches, and any use after close.
+    pub async fn existing_tier_db_read_pool(
+        &self,
+        tier: CacheTier,
+    ) -> stow_types::error::Result<Option<SqlitePool>> {
+        self.state_db
+            .existing_tier_read_pool(&self.cache_dir, tier)
             .await
     }
 

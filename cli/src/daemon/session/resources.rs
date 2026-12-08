@@ -136,6 +136,14 @@ impl CacheDirHandles {
         SliceFetches::backed_by(self.slices.clone())
     }
 
+    /// The daemon-shared verified index slices and built lookup tables for
+    /// this cache directory, reused across sessions as long as `current.json`
+    /// still names the same manifest digest.
+    #[must_use]
+    pub fn held_slices(&self) -> HeldSlices {
+        self.slices.clone()
+    }
+
     /// Daemon-shared C/C++ compiler fingerprint cache and header-hash memo for
     /// this cache directory.
     #[must_use]
