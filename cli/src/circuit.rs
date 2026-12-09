@@ -109,13 +109,7 @@ pub async fn is_tripped(config: &StowConfig) -> stow_types::error::Result<bool> 
         return Ok(true);
     }
 
-    sqlx::query(
-        "INSERT INTO circuit_state (singleton, consecutive_failures, tripped_at_ms) \
-         VALUES (1, 0, NULL) \
-         ON CONFLICT(singleton) DO UPDATE SET consecutive_failures = 0, tripped_at_ms = NULL",
-    )
-    .execute(&connection)
-    .await?;
+    record_success(config).await?;
     Ok(false)
 }
 
@@ -232,4 +226,50 @@ pub async fn record_negative_cache(
     .execute(&connection)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::time::Duration;
+
+    use crate::config::StowConfig;
+    use crate::session_env::SessionEnv;
+    use crate::state_db::StateDb;
+
+    #[tokio::test]
+    async fn expired_tripped_circuit_resets_via_write_pool() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let env = SessionEnv::new(
+            vec![
+                (
+                    OsString::from("HOME"),
+                    tempdir.path().as_os_str().to_os_string(),
+                ),
+                (
+                    OsString::from("STOW_CACHE_DIR"),
+                    tempdir.path().join(".stow").into_os_string(),
+                ),
+            ],
+            tempdir.path().to_path_buf(),
+        );
+        let mut config =
+            StowConfig::load_in(&env, StateDb::default()).expect("load test stow config");
+        config.circuit_reset_after = Duration::ZERO;
+
+        super::trip(&config).await.expect("trip circuit");
+        assert!(
+            !super::is_tripped(&config)
+                .await
+                .expect("expired circuit reset must use the write pool, not the read pool")
+        );
+
+        let mut check_config = config.clone();
+        check_config.circuit_reset_after = Duration::from_secs(60);
+        assert!(
+            !super::is_tripped(&check_config)
+                .await
+                .expect("reset circuit remains untripped")
+        );
+    }
 }

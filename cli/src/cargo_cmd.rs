@@ -359,6 +359,7 @@ async fn run_inner(
             &project,
             &invocation,
             &public_cache_mode,
+            maybe_analysis,
             &selected,
             &slices,
         ))
@@ -549,54 +550,90 @@ async fn run_original_workspace_build(
     .await
 }
 
+async fn analyze_upgraded_mirror(
+    config: Option<&StowConfig>,
+    mirror_project: &ProjectFacts,
+    env: &SessionEnv,
+    slices: &index::SliceFetches,
+) -> Option<WorkspacePrediction> {
+    let config = config?;
+    let scope = AnalysisScope {
+        project: mirror_project,
+        env,
+        slices,
+    };
+    match analyze_workspace_prediction(
+        scope,
+        mirror_project.current_dir(),
+        &mirror_project.manifest_path,
+        config,
+        None,
+    )
+    .await
+    {
+        Ok(analysis) => Some(analysis),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "post-upgrade mirror graph analysis failed; falling back to original workspace"
+            );
+            None
+        }
+    }
+}
+
 /// The upgrades path: apply the selected upgrades inside a mirror
-/// workspace, re-analyze the upgraded graph, then run cargo there while
-/// the daemon prefetches covered bundles asynchronously in the background.
+/// workspace, re-analyze the upgraded graph, and run cargo there only when
+/// closure-verified coverage strictly improves over the original workspace;
+/// otherwise fall back to the original workspace build.
 /// Returns cargo's own exit status.
 async fn run_mirrored_upgrade_build(
     config: Option<&StowConfig>,
     project: &ProjectContext,
     invocation: &CargoInvocation,
     public_cache_mode: &PublicCacheMode,
+    original_analysis: Option<WorkspacePrediction>,
     selected: &[CompatibleUpgrade],
     slices: &index::SliceFetches,
 ) -> stow_types::error::Result<ExitStatus> {
     let mirror = create_workspace_mirror(&project.facts, &project.facts.workspace_root).await?;
-    apply_selected_upgrades(&project.facts, &mirror, selected).await?;
-    let mirror_args = rewrite_args_for_mirror(&invocation.cargo_args, &project.facts, &mirror)?;
-
-    // After applying upgrades, re-analyze the mirror so the wrapper's exact +
-    // semantic paths get the post-upgrade transitive graph + prefetch list.
-    // Without this, the upgrade branch ran the mirror with no cache plumbing
-    // and saw 0 hits — the primary cause of the predict-vs-runtime gap
-    // reported on populated mocks.
-    let mirror_project = build_mirror_project_facts(&project.facts, &mirror)?;
-    let scope = AnalysisScope {
-        project: &mirror_project,
-        env: &project.env,
-        slices,
-    };
-    let mirror_analysis = match config {
-        Some(config) => match analyze_workspace_prediction(
-            scope,
-            mirror_project.current_dir(),
-            &mirror_project.manifest_path,
+    let applied = apply_selected_upgrades(&project.facts, &mirror, selected).await?;
+    if applied == 0 {
+        tracing::info!("no compatible upgrades were applied; falling back to original workspace");
+        drop(mirror);
+        return run_original_workspace_build(
             config,
-            None,
+            project,
+            invocation,
+            public_cache_mode,
+            original_analysis,
         )
-        .await
-        {
-            Ok(analysis) => Some(analysis),
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "post-upgrade mirror graph analysis failed; running cargo without prefetch"
-                );
-                None
-            }
-        },
-        None => None,
-    };
+        .await;
+    }
+    let mirror_args = rewrite_args_for_mirror(&invocation.cargo_args, &project.facts, &mirror)?;
+    let mirror_project = build_mirror_project_facts(&project.facts, &mirror)?;
+    let mirror_analysis =
+        analyze_upgraded_mirror(config, &mirror_project, &project.env, slices).await;
+    if !mirrored_upgrade_improves_coverage(original_analysis.as_ref(), mirror_analysis.as_ref()) {
+        tracing::info!(
+            original_verified = original_analysis.as_ref().map(verified_covered_units),
+            original_cached = original_analysis.as_ref().map(|a| a.expanded_cached),
+            original_total = original_analysis.as_ref().map(|a| a.expanded_total),
+            mirror_verified = mirror_analysis.as_ref().map(verified_covered_units),
+            mirror_cached = mirror_analysis.as_ref().map(|a| a.expanded_cached),
+            mirror_total = mirror_analysis.as_ref().map(|a| a.expanded_total),
+            "compatible upgrades did not improve verified cache coverage; falling back to original workspace"
+        );
+        drop(mirror);
+        return run_original_workspace_build(
+            config,
+            project,
+            invocation,
+            public_cache_mode,
+            original_analysis,
+        )
+        .await;
+    }
     let mirror_unit_nodes = mirror_analysis
         .as_ref()
         .and_then(|analysis| analysis.unit_nodes.clone());
@@ -746,7 +783,7 @@ async fn analyze_for_prediction(
             &lockfile_resolver::LockedVersionFloors::default(),
         )
         .await?
-        && analysis.expanded_cached > 0
+        && verified_covered_units(&analysis) > 0
     {
         return Ok(Some(analysis));
     }
@@ -800,10 +837,15 @@ async fn predict_with_stow_resolver(
         return Ok(None);
     }
     let _ = invocation;
-    Ok(
-        analyze_workspace_from_slices(config, &mirror_project, &project.env, slice, host_slice)
-            .await,
+    Ok(analyze_workspace_from_slices(
+        config,
+        &mirror_project,
+        &project.env,
+        slice,
+        host_slice,
+        false,
     )
+    .await)
 }
 
 #[derive(Debug, Clone)]
@@ -1356,7 +1398,7 @@ async fn analyze_workspace_prediction(
     // fetch's registry round trip does not wait on cargo's resolution
     // gate (stow#608).
     let (expanded, consumer_slices) = tokio::join!(
-        expanded_graph(config, project, env, manifest_path, resolution_done),
+        expanded_graph(config, project, env, manifest_path, resolution_done, true),
         // Boxed: the slice fetch's future, with the held-slice lookup in
         // it, is the largest part of this one.
         Box::pin(ensure_consumer_slices(config, project, slices)),
@@ -2655,28 +2697,32 @@ async fn query_admissions(
 }
 
 /// The expanded (transitive) dependency graph for this invocation: the
-/// on-disk cache entry when present, a live `cargo --unit-graph` query on
-/// miss or load error (with the result written back best-effort).
+/// on-disk cache entry when `use_graph_cache` is true and present, a live
+/// `cargo --unit-graph` query on miss or load error (with the result written
+/// back under the post-resolution lockfile key).
 async fn expanded_graph(
     config: &StowConfig,
     project: &ProjectFacts,
     env: &SessionEnv,
     manifest_path: &Path,
     resolution_done: Option<&crate::ResolutionDone>,
+    use_graph_cache: bool,
 ) -> stow_types::error::Result<ExpandedDependencyGraph> {
-    let expanded_cache_key = expanded_graph_cache_key(project, env).await?;
-    match crate::lockfile_graph_cache::load(config, &expanded_cache_key).await {
-        Ok(Some(graph)) => {
-            tracing::debug!(
-                cache_key = %expanded_cache_key,
-                entries = graph.entries.len(),
-                "lockfile_graph_cache hit"
-            );
-            return Ok(graph);
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(%error, "lockfile_graph_cache load failed; falling back to live resolve");
+    if use_graph_cache {
+        let expanded_cache_key = expanded_graph_cache_key(project, env).await?;
+        match crate::lockfile_graph_cache::load(config, &expanded_cache_key).await {
+            Ok(Some(graph)) => {
+                tracing::debug!(
+                    cache_key = %expanded_cache_key,
+                    entries = graph.entries.len(),
+                    "lockfile_graph_cache hit"
+                );
+                return Ok(graph);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "lockfile_graph_cache load failed; falling back to live resolve");
+            }
         }
     }
     // Host-side units mint at the runner family's host triple — the
@@ -2698,10 +2744,19 @@ async fn expanded_graph(
         ),
     )
     .await?;
-    if let Err(error) =
-        crate::lockfile_graph_cache::store(config, &expanded_cache_key, &graph).await
-    {
-        tracing::warn!(%error, "lockfile_graph_cache store failed; continuing");
+    // Recompute the cache key after `cargo --unit-graph` so any lockfile
+    // creation or augmentation Cargo performed in place is hashed into the
+    // stored key rather than poisoning the pre-augmentation key.
+    match expanded_graph_cache_key(project, env).await {
+        Ok(store_key) => {
+            if let Err(error) = crate::lockfile_graph_cache::store(config, &store_key, &graph).await
+            {
+                tracing::warn!(%error, "lockfile_graph_cache store failed; continuing");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "recompute lockfile_graph_cache key failed; continuing");
+        }
     }
     Ok(graph)
 }
@@ -2758,6 +2813,11 @@ async fn expanded_graph_cache_key(
     smol::unblock(move || crate::lockfile_graph_cache::cache_key(&project, &env)).await
 }
 
+/// Depth assigned to direct workspace registry dependencies in
+/// [`direct_unit_dependencies`] (workspace root is depth 0, direct deps are
+/// depth 1, transitive deps are depth > 1).
+const DIRECT_DEPENDENCY_DEPTH: usize = 1;
+
 /// The unit graph's direct registry dependencies as depth-1
 /// `ResolvedDependency` rows — cargo's own recorded feature sets and
 /// only the deps the wrapped target compiles (stow#551).
@@ -2786,7 +2846,7 @@ fn direct_unit_dependencies(
             crate_name: dependency.crate_name.clone(),
             version: dependency.version.clone(),
             features: dependency.features.clone(),
-            depth: 1,
+            depth: DIRECT_DEPENDENCY_DEPTH,
         })
         .collect()
 }
@@ -2959,26 +3019,71 @@ fn prediction_fetch_lists(
     (artifacts, cache_policy_entries)
 }
 
-const PINNED_RESOLVER_STAMP_VERSION: u32 = 3;
+const PINNED_RESOLVER_STAMP_VERSION: u32 = 4;
 
-/// Whether a workspace's existing `Cargo.lock` already has every dependency
-/// unit covered by the cache, leaving nothing for lockfile synthesis to improve.
-const fn workspace_already_fully_covered(analysis: &WorkspacePrediction) -> bool {
-    analysis.expanded_total > 0 && analysis.expanded_cached >= analysis.expanded_total
+/// Number of closure-verified, host-servable units proven by `analysis`.
+const fn verified_covered_units(analysis: &WorkspacePrediction) -> usize {
+    analysis.prefetch_artifacts.len()
 }
 
-/// Whether a synthesized lockfile mirror strictly reduces the number of
-/// uncached dependency units that must be compiled locally compared to the
-/// workspace's own `Cargo.lock` (stow#1760).
+/// Whether a workspace's existing `Cargo.lock` already has every dependency
+/// unit closure-verified and covered by the cache, leaving nothing for
+/// lockfile synthesis to improve.
+const fn workspace_already_fully_covered(analysis: &WorkspacePrediction) -> bool {
+    analysis.expanded_total > 0
+        && analysis.expanded_cached >= analysis.expanded_total
+        && verified_covered_units(analysis) >= analysis.expanded_total
+}
+
+/// Whether a mirror workspace strictly improves closure-verified cache
+/// coverage compared to the workspace's own `Cargo.lock` (stow#1760).
+///
+/// `expanded_cached` alone is an upper bound (it includes rows outside the
+/// root-anchored closure prefetch set, nonrelocatable local proc macros, and
+/// glibc-excluded rows); `prefetch_artifacts` holds the closure-verified,
+/// host-servable units. A mirror must prove at least one verified unit, must
+/// never regress verified covered units or increase verified uncovered units,
+/// and must strictly reduce verified uncovered units (or, when multi-variant
+/// prefetch entries saturate `expanded_total`, strictly increase verified
+/// units while strictly reducing uncovered packages).
 const fn pinned_mirror_improves_coverage(
     original: &WorkspacePrediction,
     mirror: &WorkspacePrediction,
 ) -> bool {
-    let original_uncovered = original
+    let original_verified = verified_covered_units(original);
+    let mirror_verified = verified_covered_units(mirror);
+    if mirror_verified == 0 || mirror_verified < original_verified {
+        return false;
+    }
+    let original_uncovered = original.expanded_total.saturating_sub(original_verified);
+    let mirror_uncovered = mirror.expanded_total.saturating_sub(mirror_verified);
+    if mirror_uncovered > original_uncovered {
+        return false;
+    }
+    if mirror_uncovered < original_uncovered {
+        return true;
+    }
+    let original_expanded_uncovered = original
         .expanded_total
         .saturating_sub(original.expanded_cached);
-    let mirror_uncovered = mirror.expanded_total.saturating_sub(mirror.expanded_cached);
-    mirror.expanded_cached > 0 && mirror_uncovered < original_uncovered
+    let mirror_expanded_uncovered = mirror.expanded_total.saturating_sub(mirror.expanded_cached);
+    mirror_verified > original_verified && mirror_expanded_uncovered < original_expanded_uncovered
+}
+
+/// Whether a post-upgrade mirror analysis strictly improves verified coverage
+/// over the original workspace analysis; a missing/failed mirror analysis is
+/// always rejected so the build falls back to the original workspace.
+const fn mirrored_upgrade_improves_coverage(
+    original: Option<&WorkspacePrediction>,
+    mirror: Option<&WorkspacePrediction>,
+) -> bool {
+    let Some(mirror) = mirror else {
+        return false;
+    };
+    match original {
+        Some(original) => pinned_mirror_improves_coverage(original, mirror),
+        None => verified_covered_units(mirror) > 0,
+    }
 }
 
 async fn workspace_locked_version_floors(
@@ -3139,7 +3244,18 @@ async fn evaluate_pinned_mirror(
         tracing::info!("no cached index slice; nothing for the resolver to pin to");
         return Ok(ResolverDecision::Skip);
     };
+    evaluate_pinned_mirror_with_slices(config, project, invocation, mirror_dir, slice, host_slice)
+        .await
+}
 
+async fn evaluate_pinned_mirror_with_slices(
+    config: &StowConfig,
+    project: &ProjectContext,
+    invocation: &CargoInvocation,
+    mirror_dir: &Path,
+    slice: index::IndexSlice,
+    host_slice: Option<index::IndexSlice>,
+) -> stow_types::error::Result<ResolverDecision> {
     let lockfile_path = project.facts.workspace_root.join("Cargo.lock");
     let (original_analysis, locked_floors) = if lockfile_path.exists() {
         let Some(original) = analyze_workspace_from_slices(
@@ -3148,6 +3264,7 @@ async fn evaluate_pinned_mirror(
             &project.env,
             slice.clone(),
             host_slice.clone(),
+            true,
         )
         .await
         else {
@@ -3155,6 +3272,7 @@ async fn evaluate_pinned_mirror(
         };
         if workspace_already_fully_covered(&original) {
             tracing::info!(
+                verified_covered = verified_covered_units(&original),
                 expanded_cached = original.expanded_cached,
                 expanded_total = original.expanded_total,
                 "workspace Cargo.lock is already fully covered; skipping stow resolver takeover"
@@ -3167,7 +3285,7 @@ async fn evaluate_pinned_mirror(
         (None, lockfile_resolver::LockedVersionFloors::default())
     };
 
-    let Some(lockfile_toml) = synthesize_lockfile_from_slices(
+    let Some(synthesized_lockfile_toml) = synthesize_lockfile_from_slices(
         &project.facts,
         slice.clone(),
         host_slice.clone(),
@@ -3178,14 +3296,25 @@ async fn evaluate_pinned_mirror(
         return Ok(ResolverDecision::Reject);
     };
 
-    let Some(pinned) =
-        prepare_pinned_mirror(&project.facts, invocation, mirror_dir, &lockfile_toml).await?
+    let Some(pinned) = prepare_pinned_mirror(
+        &project.facts,
+        invocation,
+        mirror_dir,
+        &synthesized_lockfile_toml,
+    )
+    .await?
     else {
         return Ok(ResolverDecision::Reject);
     };
-    let Some(mirror_analysis) =
-        analyze_workspace_from_slices(config, &pinned.project, &project.env, slice, host_slice)
-            .await
+    let Some(mirror_analysis) = analyze_workspace_from_slices(
+        config,
+        &pinned.project,
+        &project.env,
+        slice,
+        host_slice,
+        false,
+    )
+    .await
     else {
         return Ok(ResolverDecision::Reject);
     };
@@ -3195,20 +3324,37 @@ async fn evaluate_pinned_mirror(
             let improves = pinned_mirror_improves_coverage(original, &mirror_analysis);
             if !improves {
                 tracing::info!(
+                    original_verified = verified_covered_units(original),
                     original_cached = original.expanded_cached,
                     original_total = original.expanded_total,
+                    mirror_verified = verified_covered_units(&mirror_analysis),
                     mirror_cached = mirror_analysis.expanded_cached,
                     mirror_total = mirror_analysis.expanded_total,
-                    "synthesized lockfile does not reduce uncovered units over workspace Cargo.lock; keeping original workspace"
+                    "synthesized lockfile does not improve verified cache coverage over workspace Cargo.lock; keeping original workspace"
                 );
             }
             improves
         }
-        None => mirror_analysis.expanded_cached > 0,
+        None => verified_covered_units(&mirror_analysis) > 0,
     };
     if !accepted {
         return Ok(ResolverDecision::Reject);
     }
+
+    // `analyze_workspace_from_slices` runs `cargo --unit-graph` on the mirror,
+    // which augments the synthesized `Cargo.lock` in place with workspace
+    // members and dev/build/optional dependencies. Persist that finalized
+    // lockfile rather than `synthesized_lockfile_toml` so warm stamp hits keep
+    // the exact lockfile `mirror_analysis` was computed against.
+    let finalized_lockfile_path = pinned.mirror.root().join("Cargo.lock");
+    let lockfile_toml = async_fs::read_to_string(&finalized_lockfile_path)
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "read finalized mirror lockfile {}",
+                finalized_lockfile_path.display()
+            )
+        })?;
 
     Ok(ResolverDecision::Accept(Box::new(AcceptedPinnedMirror {
         pinned,
@@ -3531,6 +3677,7 @@ async fn analyze_workspace_from_slices(
     env: &SessionEnv,
     slice: index::IndexSlice,
     host_slice: Option<index::IndexSlice>,
+    use_graph_cache: bool,
 ) -> Option<WorkspacePrediction> {
     let expanded = match expanded_graph(
         config,
@@ -3538,6 +3685,7 @@ async fn analyze_workspace_from_slices(
         env,
         &workspace_project.manifest_path,
         None,
+        use_graph_cache,
     )
     .await
     {
@@ -4139,16 +4287,21 @@ fn read_confirmation() -> stow_types::error::Result<bool> {
 }
 
 fn predicted_cached_after_upgrades(analysis: &WorkspacePrediction) -> usize {
-    analysis
+    let newly_covered = analysis
         .candidates
         .iter()
-        .fold(analysis.current_cached, |cached, candidate| {
-            if candidate.upgraded_artifact_count > candidate.current_artifact_count {
-                cached.saturating_add(1)
-            } else {
-                cached
-            }
+        .filter(|candidate| {
+            candidate.depth == DIRECT_DEPENDENCY_DEPTH
+                && candidate.current_artifact_count == 0
+                && candidate.upgraded_artifact_count > 0
         })
+        .map(|candidate| &candidate.package_key)
+        .collect::<BTreeSet<_>>()
+        .len();
+    analysis
+        .current_cached
+        .saturating_add(newly_covered)
+        .min(analysis.current_total)
 }
 
 fn mark_root_candidates(
@@ -4230,7 +4383,7 @@ async fn create_workspace_mirror(
             let entry = entry?;
             let file_name = entry.file_name();
             let file_name_str = file_name.to_string_lossy();
-            if matches!(file_name_str.as_ref(), ".git" | "target") {
+            if file_name_str == "target" {
                 continue;
             }
 
@@ -4289,7 +4442,7 @@ async fn sync_persistent_workspace_mirror(
             let entry = entry?;
             let file_name = entry.file_name();
             let file_name_str = file_name.to_string_lossy();
-            if matches!(file_name_str.as_ref(), ".git" | "target" | "Cargo.lock") {
+            if matches!(file_name_str.as_ref(), "target" | "Cargo.lock") {
                 continue;
             }
             wanted.insert(file_name.clone());
@@ -4353,11 +4506,103 @@ fn remove_mirror_entry(path: &Path) -> stow_types::error::Result<()> {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct UpgradePassSummary {
+    applied: usize,
+    already_satisfied: usize,
+    source_absent: usize,
+    yanked: usize,
+    skipped_conflicts: usize,
+}
+
+trait UpgradeRunner {
+    fn attempt<'a>(
+        &'a mut self,
+        upgrade: &'a CompatibleUpgrade,
+    ) -> BoxFuture<'a, stow_types::error::Result<UpgradeAttempt>>;
+}
+
+struct MirrorUpgradeRunner<'a> {
+    mirror: &'a WorkspaceMirror,
+    manifest_path: PathBuf,
+    lockfile_path: PathBuf,
+    current_versions: BTreeMap<String, BTreeSet<semver::Version>>,
+}
+
+impl UpgradeRunner for MirrorUpgradeRunner<'_> {
+    fn attempt<'a>(
+        &'a mut self,
+        upgrade: &'a CompatibleUpgrade,
+    ) -> BoxFuture<'a, stow_types::error::Result<UpgradeAttempt>> {
+        async move {
+            let attempt = try_apply_upgrade(
+                self.mirror,
+                &self.manifest_path,
+                &self.current_versions,
+                upgrade,
+            )
+            .await?;
+            if matches!(attempt, UpgradeAttempt::Applied | UpgradeAttempt::Deferred) {
+                self.current_versions = load_current_lockfile_versions(&self.lockfile_path).await?;
+            }
+            Ok(attempt)
+        }
+        .boxed()
+    }
+}
+
+async fn run_upgrade_passes<R: UpgradeRunner>(
+    mut pending: Vec<CompatibleUpgrade>,
+    runner: &mut R,
+) -> stow_types::error::Result<UpgradePassSummary> {
+    let mut summary = UpgradePassSummary::default();
+    while !pending.is_empty() {
+        let mut made_progress = false;
+        let mut deferred = Vec::new();
+        for upgrade in pending {
+            match runner.attempt(&upgrade).await? {
+                UpgradeAttempt::Applied => {
+                    summary.applied = summary.applied.saturating_add(1);
+                    made_progress = true;
+                }
+                UpgradeAttempt::AlreadySatisfied => {
+                    summary.already_satisfied = summary.already_satisfied.saturating_add(1);
+                }
+                UpgradeAttempt::SourceAbsent => {
+                    summary.source_absent = summary.source_absent.saturating_add(1);
+                }
+                UpgradeAttempt::Yanked => {
+                    summary.yanked = summary.yanked.saturating_add(1);
+                }
+                UpgradeAttempt::Deferred => deferred.push(upgrade),
+            }
+        }
+
+        if deferred.is_empty() {
+            break;
+        }
+        if !made_progress {
+            summary.skipped_conflicts = summary.skipped_conflicts.saturating_add(deferred.len());
+            for upgrade in deferred {
+                tracing::warn!(
+                    crate_name = %upgrade.crate_name,
+                    from_version = %upgrade.from_version,
+                    to_version = %upgrade.to_version,
+                    "skipping compatible upgrade because cargo could not resolve it after retrying the remaining upgrade set"
+                );
+            }
+            break;
+        }
+        pending = deferred;
+    }
+    Ok(summary)
+}
+
 async fn apply_selected_upgrades(
     project: &ProjectFacts,
     mirror: &WorkspaceMirror,
     selected: &[CompatibleUpgrade],
-) -> stow_types::error::Result<()> {
+) -> stow_types::error::Result<usize> {
     let started = Instant::now();
     let mut ordered = selected.to_vec();
     ordered.sort_by(|left, right| {
@@ -4373,68 +4618,31 @@ async fn apply_selected_upgrades(
     });
     let manifest_path = mirror_manifest_path(project, mirror)?;
     let lockfile_path = mirror.root().join("Cargo.lock");
-    let mut current_versions = load_current_lockfile_versions(&lockfile_path).await?;
-    let mut applied = 0usize;
-    let mut already_satisfied = 0usize;
-    let mut source_absent = 0usize;
-    let mut skipped_conflicts = 0usize;
-    let mut pending = ordered;
-    while !pending.is_empty() {
-        let mut made_progress = false;
-        let mut deferred = Vec::new();
-        for upgrade in pending {
-            let attempt =
-                try_apply_upgrade(mirror, &manifest_path, &current_versions, &upgrade).await?;
-            match attempt {
-                UpgradeAttempt::Applied => {
-                    applied = applied.saturating_add(1);
-                    made_progress = true;
-                }
-                UpgradeAttempt::AlreadySatisfied => {
-                    already_satisfied = already_satisfied.saturating_add(1);
-                }
-                UpgradeAttempt::SourceAbsent => {
-                    source_absent = source_absent.saturating_add(1);
-                }
-                UpgradeAttempt::Deferred => deferred.push(upgrade),
-            }
-            if matches!(attempt, UpgradeAttempt::Applied | UpgradeAttempt::Deferred) {
-                current_versions = load_current_lockfile_versions(&lockfile_path).await?;
-            }
-        }
-
-        if deferred.is_empty() {
-            break;
-        }
-        if !made_progress {
-            skipped_conflicts = skipped_conflicts.saturating_add(deferred.len());
-            for upgrade in deferred {
-                tracing::warn!(
-                    crate_name = %upgrade.crate_name,
-                    from_version = %upgrade.from_version,
-                    to_version = %upgrade.to_version,
-                    "skipping compatible upgrade because cargo could not resolve it after retrying the remaining upgrade set"
-                );
-            }
-            break;
-        }
-        pending = deferred;
-    }
+    let current_versions = load_current_lockfile_versions(&lockfile_path).await?;
+    let mut runner = MirrorUpgradeRunner {
+        mirror,
+        manifest_path,
+        lockfile_path,
+        current_versions,
+    };
+    let summary = run_upgrade_passes(ordered, &mut runner).await?;
 
     tracing::info!(
         total_candidates = selected.len(),
-        applied,
-        already_satisfied,
-        source_absent,
-        skipped_conflicts,
+        applied = summary.applied,
+        already_satisfied = summary.already_satisfied,
+        source_absent = summary.source_absent,
+        yanked = summary.yanked,
+        skipped_conflicts = summary.skipped_conflicts,
         elapsed_ms = started.elapsed().as_millis(),
         "applied compatible dependency upgrades for this stow run"
     );
 
-    Ok(())
+    Ok(summary.applied)
 }
 
 /// The outcome of one `cargo update --precise` attempt against the mirror.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpgradeAttempt {
     /// The pin moved; the lockfile changed and progress was made.
     Applied,
@@ -4442,9 +4650,27 @@ enum UpgradeAttempt {
     AlreadySatisfied,
     /// The source version is gone from the lockfile entirely.
     SourceAbsent,
+    /// The target version was yanked on the registry; retrying cannot resolve it.
+    Yanked,
     /// Cargo could not resolve this pin in the current lockfile state;
     /// retry after the rest of the set makes progress.
     Deferred,
+}
+
+/// Classify a failed `cargo update --precise` invocation's stderr: a yanked
+/// target version can never resolve on retry and is skipped quietly rather
+/// than deferred and retried.
+fn classify_failed_upgrade_stderr(stderr: &str) -> UpgradeAttempt {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("was yanked")
+        || lower.contains("is yanked")
+        || lower.contains("has been yanked")
+        || lower.contains("yanked version")
+    {
+        UpgradeAttempt::Yanked
+    } else {
+        UpgradeAttempt::Deferred
+    }
 }
 
 /// One `cargo update --precise` attempt for `upgrade` against the mirror's
@@ -4497,15 +4723,30 @@ async fn try_apply_upgrade(
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    tracing::warn!(
-        crate_name = %upgrade.crate_name,
-        from_version = %upgrade.from_version,
-        to_version = %upgrade.to_version,
-        status = %output.status,
-        stderr,
-        "deferring compatible upgrade because cargo could not resolve it in the current lockfile state"
-    );
-    Ok(UpgradeAttempt::Deferred)
+    let attempt = classify_failed_upgrade_stderr(&stderr);
+    match attempt {
+        UpgradeAttempt::Yanked => {
+            tracing::debug!(
+                crate_name = %upgrade.crate_name,
+                from_version = %upgrade.from_version,
+                to_version = %upgrade.to_version,
+                status = %output.status,
+                stderr,
+                "skipping compatible upgrade because target version is yanked"
+            );
+        }
+        _ => {
+            tracing::warn!(
+                crate_name = %upgrade.crate_name,
+                from_version = %upgrade.from_version,
+                to_version = %upgrade.to_version,
+                status = %output.status,
+                stderr,
+                "deferring compatible upgrade because cargo could not resolve it in the current lockfile state"
+            );
+        }
+    }
+    Ok(attempt)
 }
 
 async fn load_current_lockfile_versions(
@@ -7459,7 +7700,7 @@ mod tests {
             unit_nodes: None,
             candidates: Vec::new(),
             missing_current: Vec::new(),
-            prefetch_artifacts: Vec::new(),
+            prefetch_artifacts: prefetch_ledger(cached),
             cache_policy_entries: Vec::new(),
             inexact_entries: Vec::new(),
             servable_units: None,
@@ -7811,5 +8052,580 @@ mod tests {
             assert!(!map.covers(target_given, "unrelated", "0.1.0"));
             assert!(!map.covers(false, "unrelated", "0.1.0"));
         }
+    }
+
+    fn setup_vendored_devdep_workspace(ws: &Path) {
+        std::fs::create_dir_all(ws.join("src")).expect("src");
+        std::fs::create_dir_all(ws.join("devhelper/src")).expect("devhelper src");
+        std::fs::create_dir_all(ws.join("vendor/tinydep/src")).expect("vendor src");
+        std::fs::create_dir_all(ws.join(".cargo")).expect(".cargo");
+
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\ntinydep = \"1.0.0\"\n\n\
+             [dev-dependencies]\ndevhelper = { path = \"devhelper\" }\n",
+        )
+        .expect("root manifest");
+        std::fs::write(
+            ws.join("src/main.rs"),
+            "fn main() { let _ = tinydep::value(); }\n",
+        )
+        .expect("main.rs");
+        std::fs::write(
+            ws.join("devhelper/Cargo.toml"),
+            "[package]\nname = \"devhelper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("devhelper manifest");
+        std::fs::write(ws.join("devhelper/src/lib.rs"), "pub fn help() {}\n")
+            .expect("devhelper lib");
+        std::fs::write(
+            ws.join("vendor/tinydep/Cargo.toml"),
+            "[package]\nname = \"tinydep\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        )
+        .expect("tinydep manifest");
+        std::fs::write(
+            ws.join("vendor/tinydep/src/lib.rs"),
+            "pub fn value() -> u32 { 1 }\n",
+        )
+        .expect("tinydep lib");
+        std::fs::write(
+            ws.join("vendor/tinydep/.cargo-checksum.json"),
+            "{\"files\":{}}\n",
+        )
+        .expect("tinydep checksum");
+        std::fs::write(
+            ws.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
+             [source.vendored-sources]\ndirectory = \"vendor\"\n",
+        )
+        .expect("cargo config");
+    }
+
+    fn offline_pinned_mirror_context(
+        ws: &Path,
+        cache: &Path,
+    ) -> (ProjectFacts, ProjectContext, super::CargoInvocation) {
+        let mut env_vars: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(name, _)| {
+                let key = name.to_string_lossy();
+                let upper = key.to_ascii_uppercase();
+                !matches!(
+                    upper.as_str(),
+                    "CARGO_HOME"
+                        | "CARGO_TARGET_DIR"
+                        | "RUSTC_WRAPPER"
+                        | "RUSTC_WORKSPACE_WRAPPER"
+                        | "RUSTFLAGS"
+                        | "CARGO_ENCODED_RUSTFLAGS"
+                ) && !upper.starts_with("STOW_")
+                    && !upper.starts_with("CARGO_BUILD_")
+            })
+            .collect();
+        env_vars.push((
+            OsString::from("CARGO_HOME"),
+            cache.join("cargo-home").into_os_string(),
+        ));
+        let facts = ProjectFacts {
+            action: "check".to_owned(),
+            cargo_args: vec![OsString::from("--offline")],
+            workspace_root: ws.to_path_buf(),
+            current_dir: ws.to_path_buf(),
+            current_dir_relative: PathBuf::new(),
+            manifest_path: ws.join("Cargo.toml"),
+            ..project_facts()
+        };
+        let project = ProjectContext {
+            facts: facts.clone(),
+            env: SessionEnv::new(env_vars, ws.to_path_buf()),
+            ..project_context()
+        };
+        let invocation = super::CargoInvocation {
+            action: "check".to_owned(),
+            cargo_args: vec![OsString::from("--offline")],
+            silent_compatible_upgrades: false,
+            use_stow_resolver: true,
+            isolation: crate::isolation::Isolation::off(),
+        };
+        (facts, project, invocation)
+    }
+
+    /// Regression test for pinned-mirror lockfile drift (observed on `sharkdp/bat`):
+    /// `synthesize_lockfile_from_slices` emits a partial `Cargo.lock` lacking
+    /// workspace members and dev-dependencies, which `cargo --unit-graph` inside
+    /// `analyze_workspace_from_slices` augments in place on disk. The persisted
+    /// `stamp.json` MUST store that finalized on-disk lockfile rather than the
+    /// stale pre-augmentation string so subsequent warm builds never overwrite
+    /// `mirror/Cargo.lock` back to the incomplete lockfile.
+    #[tokio::test]
+    async fn evaluate_pinned_mirror_persists_cargo_augmented_lockfile_in_stamp() {
+        let ws = tempfile::tempdir().expect("workspace");
+        let cache = tempfile::tempdir().expect("cache");
+        let slot = cache.path().join("pinned-mirrors").join("slot");
+        let mirror_dir = slot.join("mirror");
+        let stamp_path = slot.join("stamp.json");
+        setup_vendored_devdep_workspace(ws.path());
+
+        let mut row = index_row("tinydep", "1.0.0");
+        row.c_metadata =
+            stow_types::identity::CMetadata::parse("0123456789abcdef").expect("c_metadata");
+        row.compile_key = "0123456789abcdef0123456789abcdef".to_owned();
+        row.features_json = stow_types::identity::FeaturesJson::default();
+        let slice = slice_for(vec![row]);
+        let (facts, project, invocation) = offline_pinned_mirror_context(ws.path(), cache.path());
+        let config = test_config(cache.path());
+
+        let pre_augmented = super::synthesize_lockfile_from_slices(
+            &facts,
+            slice.clone(),
+            None,
+            crate::lockfile_resolver::LockedVersionFloors::default(),
+        )
+        .await
+        .expect("synthesize")
+        .expect("synthesized lockfile");
+        assert!(!pre_augmented.contains("name = \"probe\""));
+        assert!(!pre_augmented.contains("name = \"devhelper\""));
+
+        let decision = super::evaluate_pinned_mirror_with_slices(
+            &config,
+            &project,
+            &invocation,
+            &mirror_dir,
+            slice,
+            None,
+        )
+        .await
+        .expect("evaluate pinned mirror");
+        let super::ResolverDecision::Accept(accepted) = decision else {
+            panic!("expected pinned mirror to be accepted");
+        };
+        let on_disk = std::fs::read_to_string(mirror_dir.join("Cargo.lock"))
+            .expect("read finalized mirror Cargo.lock");
+        assert_eq!(accepted.lockfile_toml, on_disk);
+        assert_ne!(accepted.lockfile_toml, pre_augmented);
+        assert!(accepted.lockfile_toml.contains("name = \"probe\""));
+        assert!(accepted.lockfile_toml.contains("name = \"devhelper\""));
+
+        let (seed, covered_units) = super::seed_from_mirror_analysis(accepted.mirror_analysis);
+        assert!(covered_units > 0);
+        super::write_pinned_resolver_stamp(
+            &stamp_path,
+            "digest-1",
+            super::CachedResolverOutcome::Accepted {
+                lockfile_toml: accepted.lockfile_toml.clone(),
+                seed,
+                covered_units,
+            },
+        )
+        .await;
+        let hit = super::read_pinned_resolver_stamp(&stamp_path, "digest-1")
+            .await
+            .expect("stamp hit");
+        let super::CachedResolverOutcome::Accepted {
+            lockfile_toml: persisted_lockfile,
+            ..
+        } = hit.outcome
+        else {
+            panic!("expected Accepted stamp outcome");
+        };
+        assert_eq!(persisted_lockfile, on_disk);
+
+        let backdate = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::set_times(
+            mirror_dir.join("Cargo.lock"),
+            std::fs::FileTimes::new().set_modified(backdate),
+        )
+        .expect("backdate lockfile");
+        let _reused =
+            super::reuse_pinned_mirror(&facts, &invocation, &mirror_dir, &persisted_lockfile)
+                .await
+                .expect("reuse pinned mirror");
+        let mtime_after_reuse = std::fs::metadata(mirror_dir.join("Cargo.lock"))
+            .expect("lock metadata")
+            .modified()
+            .expect("lock mtime");
+        assert_eq!(mtime_after_reuse, backdate);
+    }
+
+    #[test]
+    fn pinned_mirror_rejects_higher_expanded_cached_when_verified_prefetch_regresses() {
+        let prediction = |expanded_cached, expanded_total, verified| super::WorkspacePrediction {
+            current_cached: 0,
+            current_total: 0,
+            expanded_cached,
+            expanded_total,
+            unit_nodes: None,
+            candidates: Vec::new(),
+            missing_current: Vec::new(),
+            prefetch_artifacts: prefetch_ledger(verified),
+            cache_policy_entries: Vec::new(),
+            inexact_entries: Vec::new(),
+            servable_units: None,
+        };
+
+        // Original (`ripgrep`-shaped): 39/41 verified; mirror raises loose
+        // `expanded_cached` to 40/41 while actual closure-verified
+        // `prefetch_artifacts` regresses to 34 -> MUST be rejected.
+        let original = prediction(39, 41, 39);
+        let regressed = prediction(40, 41, 34);
+        assert!(!super::pinned_mirror_improves_coverage(
+            &original, &regressed
+        ));
+
+        // Higher loose `expanded_cached` with unchanged verified coverage -> rejected.
+        let flat_verified = prediction(41, 41, 39);
+        assert!(!super::pinned_mirror_improves_coverage(
+            &original,
+            &flat_verified
+        ));
+
+        // More verified units but also MORE uncovered units (2 -> 10) -> rejected.
+        let more_uncovered = prediction(40, 50, 40);
+        assert!(!super::pinned_mirror_improves_coverage(
+            &original,
+            &more_uncovered
+        ));
+
+        // Already 100% verified covered: adding extra packages (41/41 -> 45/45) -> rejected.
+        let full_orig = prediction(41, 41, 41);
+        let full_larger = prediction(45, 45, 45);
+        assert!(super::workspace_already_fully_covered(&full_orig));
+        assert!(!super::pinned_mirror_improves_coverage(
+            &full_orig,
+            &full_larger
+        ));
+
+        // Loose `expanded_cached == expanded_total` is NOT fully covered when
+        // verified `prefetch_artifacts` is still below `expanded_total`.
+        let loose_full_unverified = prediction(41, 41, 34);
+        assert!(!super::workspace_already_fully_covered(
+            &loose_full_unverified
+        ));
+        assert!(super::pinned_mirror_improves_coverage(
+            &loose_full_unverified,
+            &prediction(41, 41, 39),
+        ));
+
+        // Strictly more verified covered units and fewer verified uncovered units -> accepted.
+        let improved = prediction(40, 41, 40);
+        assert!(super::pinned_mirror_improves_coverage(&original, &improved));
+
+        // `mirrored_upgrade_improves_coverage` rejects failed mirror analysis
+        // (`None`) and any non-improving mirror analysis so
+        // `run_mirrored_upgrade_build` falls back to the original workspace.
+        assert!(!super::mirrored_upgrade_improves_coverage(
+            Some(&original),
+            None
+        ));
+        assert!(!super::mirrored_upgrade_improves_coverage(
+            Some(&original),
+            Some(&regressed)
+        ));
+        assert!(!super::mirrored_upgrade_improves_coverage(
+            Some(&original),
+            Some(&flat_verified)
+        ));
+        assert!(super::mirrored_upgrade_improves_coverage(
+            Some(&original),
+            Some(&improved)
+        ));
+        assert!(!super::mirrored_upgrade_improves_coverage(
+            None,
+            Some(&prediction(5, 10, 0))
+        ));
+        assert!(super::mirrored_upgrade_improves_coverage(
+            None,
+            Some(&prediction(5, 10, 5))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_mirrors_symlink_git_and_exclude_target() {
+        for git_is_dir in [true, false] {
+            let ws = tempfile::tempdir().expect("workspace");
+            std::fs::write(
+                ws.path().join("Cargo.toml"),
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("manifest");
+            std::fs::write(ws.path().join("Cargo.lock"), "version = 4\n").expect("lock");
+            if git_is_dir {
+                std::fs::create_dir_all(ws.path().join(".git")).expect("create .git dir");
+                std::fs::write(ws.path().join(".git/HEAD"), "ref: refs/heads/main\n")
+                    .expect("write HEAD");
+            } else {
+                std::fs::write(ws.path().join(".git"), "gitdir: /repo/.git/worktrees/wt\n")
+                    .expect("write .git file");
+            }
+            std::fs::create_dir_all(ws.path().join("target/debug")).expect("create target");
+            std::fs::write(ws.path().join("target/debug/stamp"), "x").expect("write target file");
+
+            let facts = ProjectFacts {
+                workspace_root: ws.path().to_path_buf(),
+                current_dir: ws.path().to_path_buf(),
+                manifest_path: ws.path().join("Cargo.toml"),
+                ..project_facts()
+            };
+
+            let temp_mirror = create_workspace_mirror(&facts, ws.path())
+                .await
+                .expect("create temp mirror");
+            let temp_git = temp_mirror.root().join(".git");
+            assert!(
+                std::fs::symlink_metadata(&temp_git)
+                    .expect("temp .git metadata")
+                    .file_type()
+                    .is_symlink(),
+                "temp mirror must symlink .git (git_is_dir={git_is_dir})"
+            );
+            assert_eq!(
+                std::fs::read_link(&temp_git).expect("temp .git link"),
+                ws.path().join(".git")
+            );
+            assert!(
+                !temp_mirror.root().join("target").exists(),
+                "temp mirror must exclude target"
+            );
+            assert!(
+                !std::fs::symlink_metadata(temp_mirror.root().join("Cargo.lock"))
+                    .expect("temp Cargo.lock metadata")
+                    .file_type()
+                    .is_symlink(),
+                "temp mirror must own Cargo.lock as a regular file"
+            );
+
+            let pinned_parent = tempfile::tempdir().expect("pinned mirror parent");
+            let pinned_dir = pinned_parent.path().join("mirror");
+            let pinned_mirror = super::sync_persistent_workspace_mirror(
+                &facts,
+                ws.path(),
+                &pinned_dir,
+                "version = 4\n",
+            )
+            .await
+            .expect("sync pinned mirror");
+            let pinned_git = pinned_mirror.root().join(".git");
+            assert!(
+                std::fs::symlink_metadata(&pinned_git)
+                    .expect("pinned .git metadata")
+                    .file_type()
+                    .is_symlink(),
+                "pinned mirror must symlink .git (git_is_dir={git_is_dir})"
+            );
+            assert_eq!(
+                std::fs::read_link(&pinned_git).expect("pinned .git link"),
+                ws.path().join(".git")
+            );
+            assert!(
+                !pinned_mirror.root().join("target").exists(),
+                "pinned mirror must exclude target"
+            );
+            assert!(
+                !std::fs::symlink_metadata(pinned_mirror.root().join("Cargo.lock"))
+                    .expect("pinned Cargo.lock metadata")
+                    .file_type()
+                    .is_symlink(),
+                "pinned mirror must own Cargo.lock as a regular file"
+            );
+        }
+    }
+
+    fn test_upgrade_candidate(
+        name: &str,
+        from: &str,
+        to: &str,
+        depth: usize,
+        cur: u32,
+        up: u32,
+    ) -> super::CompatibleUpgrade {
+        super::CompatibleUpgrade {
+            package_key: crate::workspace_deps::PackageKey {
+                crate_name: name.to_owned(),
+                version: semver::Version::parse(from).expect("from"),
+                source: Some(crate::workspace_deps::CRATES_IO_SOURCE.to_owned()),
+            },
+            crate_name: name.to_owned(),
+            from_version: semver::Version::parse(from).expect("from"),
+            to_version: semver::Version::parse(to).expect("to"),
+            depth,
+            current_artifact_count: cur,
+            upgraded_artifact_count: up,
+            is_root_candidate: true,
+        }
+    }
+
+    fn test_prediction_with_candidates(
+        current_cached: usize,
+        current_total: usize,
+        candidates: Vec<super::CompatibleUpgrade>,
+    ) -> super::WorkspacePrediction {
+        super::WorkspacePrediction {
+            current_cached,
+            current_total,
+            expanded_cached: current_cached,
+            expanded_total: current_total,
+            unit_nodes: None,
+            candidates,
+            missing_current: Vec::new(),
+            prefetch_artifacts: Vec::new(),
+            cache_policy_entries: Vec::new(),
+            inexact_entries: Vec::new(),
+            servable_units: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn yanked_upgrade_stderr_maps_to_yanked_and_is_never_deferred_or_retried() {
+        struct MockRunner {
+            calls: std::collections::BTreeMap<String, usize>,
+        }
+        impl super::UpgradeRunner for MockRunner {
+            fn attempt<'a>(
+                &'a mut self,
+                upgrade: &'a super::CompatibleUpgrade,
+            ) -> futures_util::future::BoxFuture<'a, stow_types::error::Result<super::UpgradeAttempt>>
+            {
+                let count = self.calls.entry(upgrade.crate_name.clone()).or_insert(0);
+                *count += 1;
+                let attempt = match upgrade.crate_name.as_str() {
+                    "serde" => super::UpgradeAttempt::Yanked,
+                    "foo" if *count == 1 => super::UpgradeAttempt::Deferred,
+                    "foo" | "bar" => super::UpgradeAttempt::Applied,
+                    other => panic!("unexpected crate {other}"),
+                };
+                futures_util::future::FutureExt::boxed(futures_util::future::ready(Ok(attempt)))
+            }
+        }
+
+        for yanked_stderr in [
+            "error: failed to select a version for `serde`: version `1.0.229` was yanked by the author",
+            "error: package `serde v1.0.229` is yanked",
+            "error: cannot update `serde`, it has been yanked from crates.io",
+            "error: cannot select yanked version 1.0.229",
+        ] {
+            assert_eq!(
+                super::classify_failed_upgrade_stderr(yanked_stderr),
+                super::UpgradeAttempt::Yanked,
+                "stderr should classify as Yanked: {yanked_stderr}"
+            );
+        }
+        assert_eq!(
+            super::classify_failed_upgrade_stderr(
+                "error: failed to select a version for the requirement `serde = \"^1.0\"`"
+            ),
+            super::UpgradeAttempt::Deferred
+        );
+
+        let mut runner = MockRunner {
+            calls: std::collections::BTreeMap::new(),
+        };
+        let summary = super::run_upgrade_passes(
+            vec![
+                test_upgrade_candidate(
+                    "serde",
+                    "1.0.228",
+                    "1.0.229",
+                    super::DIRECT_DEPENDENCY_DEPTH,
+                    0,
+                    5,
+                ),
+                test_upgrade_candidate(
+                    "foo",
+                    "1.0.0",
+                    "1.0.1",
+                    super::DIRECT_DEPENDENCY_DEPTH,
+                    0,
+                    5,
+                ),
+                test_upgrade_candidate(
+                    "bar",
+                    "1.0.0",
+                    "1.0.1",
+                    super::DIRECT_DEPENDENCY_DEPTH,
+                    0,
+                    5,
+                ),
+            ],
+            &mut runner,
+        )
+        .await
+        .expect("run upgrade passes");
+
+        assert_eq!(runner.calls.get("serde").copied(), Some(1));
+        assert_eq!(runner.calls.get("foo").copied(), Some(2));
+        assert_eq!(runner.calls.get("bar").copied(), Some(1));
+        assert_eq!(
+            summary,
+            super::UpgradePassSummary {
+                applied: 2,
+                already_satisfied: 0,
+                source_absent: 0,
+                yanked: 1,
+                skipped_conflicts: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn predicted_cached_after_upgrades_counts_only_distinct_uncovered_direct_deps() {
+        let direct = super::DIRECT_DEPENDENCY_DEPTH;
+        let transitive = super::DIRECT_DEPENDENCY_DEPTH + 1;
+
+        // (a) Already-cached direct dep (`8 -> 37`, like `hyperfine`/`bat`)
+        // must NOT push predicted count above `current_total`.
+        let already_cached = test_prediction_with_candidates(
+            18,
+            18,
+            vec![test_upgrade_candidate(
+                "clap", "4.5.20", "4.5.30", direct, 8, 37,
+            )],
+        );
+        assert_eq!(super::predicted_cached_after_upgrades(&already_cached), 18);
+        let rendered = super::render_prediction_summary(&already_cached);
+        assert!(
+            rendered.contains("18 / 18 direct deps would gain cached artifacts (100.0%)"),
+            "rendered summary must never exceed 100%: {rendered}"
+        );
+
+        // (b) Transitive candidate (`depth > DIRECT_DEPENDENCY_DEPTH`) must NOT
+        // inflate the direct-dep count.
+        let transitive_only = test_prediction_with_candidates(
+            17,
+            18,
+            vec![test_upgrade_candidate(
+                "trans", "1.0.0", "1.0.1", transitive, 0, 6,
+            )],
+        );
+        assert_eq!(super::predicted_cached_after_upgrades(&transitive_only), 17);
+
+        // (c) Uncovered direct dep (`0 -> 6`) DOES increment the count by 1.
+        let uncovered_direct = test_prediction_with_candidates(
+            17,
+            18,
+            vec![test_upgrade_candidate(
+                "serde", "1.0.210", "1.0.219", direct, 0, 6,
+            )],
+        );
+        assert_eq!(
+            super::predicted_cached_after_upgrades(&uncovered_direct),
+            18
+        );
+
+        // Duplicate candidates for the same uncovered direct package_key count
+        // once, and mixed sets only count distinct uncovered direct deps.
+        let mixed = test_prediction_with_candidates(
+            30,
+            32,
+            vec![
+                test_upgrade_candidate("already", "1.0.0", "1.0.1", direct, 8, 37),
+                test_upgrade_candidate("trans", "1.0.0", "1.0.1", transitive, 0, 12),
+                test_upgrade_candidate("uncovered", "1.0.0", "1.0.1", direct, 0, 6),
+                test_upgrade_candidate("uncovered", "1.0.0", "1.0.2", direct, 0, 9),
+                test_upgrade_candidate("still-empty", "1.0.0", "1.0.1", direct, 0, 0),
+            ],
+        );
+        assert_eq!(super::predicted_cached_after_upgrades(&mixed), 31);
     }
 }
