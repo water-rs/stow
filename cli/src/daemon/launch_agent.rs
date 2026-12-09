@@ -57,8 +57,10 @@ pub fn render(runtime_executable: &Path) -> Result<String> {
 pub trait Launchctl {
     /// Whether `launchd` in `gui/<uid>` should manage plists written into
     /// `agents_dir`. Returns `false` when `HOME` is redirected away from the
-    /// user's login home so isolated runs never overwrite or boot out the
-    /// host user's live `LaunchAgents`.
+    /// user's login home (so isolated runs never overwrite or boot out the
+    /// host user's live `LaunchAgents`) or when no `gui/<uid>` launchd domain
+    /// exists (for example headless SSH or `sudo -u` sessions without an
+    /// active Aqua login).
     fn manages_agents_dir(&self, _agents_dir: &Path, _uid: u32) -> bool {
         true
     }
@@ -121,6 +123,31 @@ impl SystemLaunchctl {
 
     fn service(&self, uid: u32) -> OsString {
         OsString::from(format!("gui/{uid}/{}", self.label))
+    }
+    fn has_gui_domain(&self, uid: u32) -> bool {
+        let gui_domain = domain(uid);
+        match self.run(&[OsString::from("print"), gui_domain.clone()]) {
+            Ok(output) if output.status.success() => true,
+            Ok(output) => {
+                tracing::debug!(
+                    domain = %gui_domain.to_string_lossy(),
+                    status = %output.status,
+                    stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                    label = %self.label,
+                    "macOS GUI launchd domain is unavailable; skipping launchctl"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::debug!(
+                    domain = %gui_domain.to_string_lossy(),
+                    error = %error,
+                    label = %self.label,
+                    "failed to probe macOS GUI launchd domain; skipping launchctl"
+                );
+                false
+            }
+        }
     }
 }
 
@@ -197,19 +224,18 @@ impl Launchctl for SystemLaunchctl {
         if self.overridden {
             return true;
         }
-        let Some(real_home) = passwd_home_dir(uid) else {
-            return true;
-        };
-        let managed = agents_dir_matches_home(agents_dir, &real_home);
-        if !managed {
+        if let Some(real_home) = passwd_home_dir(uid)
+            && !agents_dir_matches_home(agents_dir, &real_home)
+        {
             tracing::debug!(
                 agents_dir = %agents_dir.display(),
                 real_home = %real_home.display(),
                 label = %self.label,
                 "LaunchAgents directory is outside the login home; skipping launchctl"
             );
+            return false;
         }
-        managed
+        self.has_gui_domain(uid)
     }
 
     fn is_loaded(&self, uid: u32) -> Result<bool> {
@@ -477,5 +503,22 @@ mod tests {
             &isolated_agents,
             real_home.path()
         ));
+    }
+
+    #[test]
+    fn missing_gui_domain_skips_launchctl() {
+        let launchctl = super::SystemLaunchctl {
+            program: std::ffi::OsString::from("/usr/bin/false"),
+            label: super::LABEL.to_owned(),
+            overridden: false,
+        };
+        assert!(!launchctl.has_gui_domain(501));
+
+        let present = super::SystemLaunchctl {
+            program: std::ffi::OsString::from("/usr/bin/true"),
+            label: super::LABEL.to_owned(),
+            overridden: false,
+        };
+        assert!(present.has_gui_domain(501));
     }
 }
