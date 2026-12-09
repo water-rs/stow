@@ -115,6 +115,7 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct SessionTable {
     commands: mpsc::UnboundedSender<Command>,
+    exec_write_gate: crate::wrapper_shim::ExecWriteGate,
 }
 
 impl SessionTable {
@@ -122,8 +123,10 @@ impl SessionTable {
     #[must_use]
     pub fn start() -> Self {
         let (commands, mut inbox) = mpsc::unbounded_channel();
+        let exec_write_gate = crate::wrapper_shim::ExecWriteGate::default();
+        let resources_gate = exec_write_gate.clone();
         tokio::spawn(async move {
-            let mut resources = Resources::default();
+            let mut resources = Resources::with_exec_write_gate(resources_gate);
             let mut sessions: HashMap<SessionId, Arc<Session>> = HashMap::new();
             let mut cargos: HashMap<CargoOwner, Arc<CargoSlot>> = HashMap::new();
             let mut probes: HashMap<ToolchainKey, Arc<String>> = HashMap::new();
@@ -164,7 +167,16 @@ impl SessionTable {
                 }
             }
         });
-        Self { commands }
+        Self {
+            commands,
+            exec_write_gate,
+        }
+    }
+
+    /// The daemon process's shared executable-write / process-spawn gate.
+    #[must_use]
+    pub fn exec_write_gate(&self) -> crate::wrapper_shim::ExecWriteGate {
+        self.exec_write_gate.clone()
     }
 
     /// The handles of `cache_dir`, created the first time it is asked for.

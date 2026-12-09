@@ -2854,7 +2854,7 @@ pub async fn record_materialized_bundle_outputs(
 
 /// Record `materialized_outputs` rows for a closure dependency's
 /// original-named outputs — the files
-/// `inject::materialize_original_outputs` writes into the served unit's
+/// `inject::materialize_original_outputs_gated` writes into the served unit's
 /// out dir. The closure walk is the one materialization that used to
 /// leave no rows behind; a later dependent resolving an `--extern` at one
 /// of these paths needs the instance the bytes carry (stow#836).
@@ -10228,6 +10228,7 @@ pub mod tests {
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         }
     }
 

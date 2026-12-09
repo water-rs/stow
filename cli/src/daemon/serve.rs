@@ -495,8 +495,11 @@ async fn mount_default_fuse<P: Processes>(daemon: &Daemon<P>) {
                 .await;
         } else {
             let cache_dir = default_config.cache_dir;
+            let gate = daemon.table.exec_write_gate();
             let _ = blocking(move || {
-                if let Err(error) = crate::fuse_cow::recover_stale_mount(&cache_dir) {
+                if let Err(error) =
+                    crate::fuse_cow::recover_stale_mount_with_gate(&cache_dir, &gate)
+                {
                     tracing::warn!(
                         %error,
                         cache_dir = %cache_dir.display(),

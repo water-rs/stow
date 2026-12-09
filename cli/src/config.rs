@@ -398,6 +398,11 @@ pub struct StowConfig {
     /// duplicate HTTP requests or compiling locally prematurely.
     #[serde(skip, default)]
     pub inflight_prefetches: crate::prefetch::InflightPrefetches,
+    /// Process-wide daemon gate coordinating executable writes (`O_WRONLY`)
+    /// with subprocess spawns (`fork` / `posix_spawn`) on Unix so child
+    /// processes never inherit writable executable descriptors (`ETXTBSY`).
+    #[serde(skip, default)]
+    pub exec_write_gate: crate::wrapper_shim::ExecWriteGate,
 }
 
 pub type NonAdditiveCache =
@@ -715,6 +720,7 @@ impl StowConfig {
             non_additive_cache: Arc::default(),
             stats_buffer: None,
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         })
     }
 

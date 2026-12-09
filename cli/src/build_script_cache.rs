@@ -162,9 +162,26 @@ pub struct BuildScriptDaemonCache {
     rustc_verbose: Arc<Mutex<RustcVerboseMemo>>,
     tool_probes: Arc<Mutex<ToolProbeMemo>>,
     apple_sdk_probes: Arc<Mutex<AppleSdkProbeMemo>>,
+    exec_write_gate: crate::wrapper_shim::ExecWriteGate,
 }
 
 impl BuildScriptDaemonCache {
+    /// Create a daemon cache sharing `exec_write_gate` so compiler/tool probes
+    /// cannot race with executable writes in the same daemon process on Unix.
+    #[must_use]
+    pub fn with_exec_write_gate(exec_write_gate: crate::wrapper_shim::ExecWriteGate) -> Self {
+        Self {
+            exec_write_gate,
+            ..Self::default()
+        }
+    }
+
+    /// Process-wide daemon gate coordinating executable writes with subprocess
+    /// spawns on Unix.
+    #[must_use]
+    pub const fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
+        &self.exec_write_gate
+    }
     /// Compute or reuse the BLAKE3 hex digest of an immutable build-script
     /// binary at `path` (`.stow-real`, atomically renamed once and never edited
     /// in place).
@@ -252,13 +269,12 @@ impl BuildScriptDaemonCache {
         if let Some(cached) = cached {
             return Some(cached);
         }
-        let output = std::process::Command::new(rustc)
-            .arg("-vV")
+        let mut cmd = std::process::Command::new(rustc);
+        cmd.arg("-vV")
             .env_clear()
             .envs(invocation_env.iter().cloned())
-            .current_dir(cwd)
-            .output()
-            .ok()?;
+            .current_dir(cwd);
+        let output = self.exec_write_gate.output_command(&mut cmd).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -293,13 +309,12 @@ impl BuildScriptDaemonCache {
         if let Some(cached) = cached {
             return Some(cached);
         }
-        let output = std::process::Command::new(program)
-            .arg("--version")
+        let mut cmd = std::process::Command::new(program);
+        cmd.arg("--version")
             .env_clear()
             .envs(invocation_env.iter().cloned())
-            .current_dir(cwd)
-            .output()
-            .ok()?;
+            .current_dir(cwd);
+        let output = self.exec_write_gate.output_command(&mut cmd).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -349,13 +364,11 @@ impl BuildScriptDaemonCache {
             if let Some(sdk) = sdk_arg {
                 cmd.arg("--sdk").arg(sdk);
             }
-            let out = cmd
-                .arg(flag)
+            cmd.arg(flag)
                 .env_clear()
                 .envs(invocation_env.iter().cloned())
-                .current_dir(cwd)
-                .output()
-                .ok()?;
+                .current_dir(cwd);
+            let out = self.exec_write_gate.output_command(&mut cmd).ok()?;
             if !out.status.success() {
                 return None;
             }
@@ -1123,7 +1136,12 @@ fn try_materialize_hit(
     }
 
     let cached_out = slot_dir.join(OUT_SUBDIR_NAME);
-    materialize_out_dir(&cached_out, current_out_dir, &manifest.entries)?;
+    materialize_out_dir(
+        &cached_out,
+        current_out_dir,
+        &manifest.entries,
+        bs_cache.exec_write_gate(),
+    )?;
     let stdout = replace_bytes(
         &manifest.stdout_template,
         OUT_DIR_SENTINEL,
@@ -1141,6 +1159,7 @@ fn materialize_out_dir(
     cached_out: &Path,
     current_out_dir: &Path,
     entries: &[RecordedOutDirEntry],
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     clear_dir_contents(current_out_dir)?;
     let mut files: Vec<(&Path, bool)> = Vec::new();
@@ -1179,7 +1198,7 @@ fn materialize_out_dir(
             }
         }
     }
-    materialize_regular_files(cached_out, current_out_dir, &files)?;
+    materialize_regular_files(cached_out, current_out_dir, &files, exec_write_gate)?;
     for (rel, target) in symlinks {
         materialize_symlink(target, &current_out_dir.join(rel))?;
     }
@@ -1194,6 +1213,7 @@ fn materialize_regular_files(
     cached_out: &Path,
     current_out_dir: &Path,
     files: &[(&Path, bool)],
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     if files.len() < PARALLEL_MATERIALIZE_THRESHOLD {
         for &(rel, executable) in files {
@@ -1201,6 +1221,7 @@ fn materialize_regular_files(
                 &cached_out.join(rel),
                 &current_out_dir.join(rel),
                 executable,
+                exec_write_gate,
             )?;
         }
         return Ok(());
@@ -1214,6 +1235,7 @@ fn materialize_regular_files(
                 &cached_out.join(rel),
                 &current_out_dir.join(rel),
                 executable,
+                exec_write_gate,
             )?;
         }
         return Ok(());
@@ -1239,6 +1261,7 @@ fn materialize_regular_files(
                         &cached_out.join(rel),
                         &current_out_dir.join(rel),
                         executable,
+                        exec_write_gate,
                     ) {
                         {
                             let mut guard = first_err
@@ -1267,25 +1290,34 @@ fn materialize_single_file(
     src: &Path,
     dest: &Path,
     executable: bool,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     if fs::symlink_metadata(dest).is_ok() {
         let _ = fs::remove_file(dest);
     }
-    if !crate::fuse_cow::try_virtual_clone(src, dest).wrap_err_with(|| {
-        format!(
-            "virtual-clone cached build-script output {} into {}",
-            src.display(),
-            dest.display()
-        )
-    })? && reflink_copy::reflink(src, dest).is_err()
-    {
-        fs::copy(src, dest).wrap_err_with(|| {
+    let write_dest = || -> stow_types::error::Result<()> {
+        if !crate::fuse_cow::try_virtual_clone(src, dest).wrap_err_with(|| {
             format!(
-                "copy cached build-script output {} into {}",
+                "virtual-clone cached build-script output {} into {}",
                 src.display(),
                 dest.display()
             )
-        })?;
+        })? && reflink_copy::reflink(src, dest).is_err()
+        {
+            fs::copy(src, dest).wrap_err_with(|| {
+                format!(
+                    "copy cached build-script output {} into {}",
+                    src.display(),
+                    dest.display()
+                )
+            })?;
+        }
+        Ok(())
+    };
+    if executable {
+        exec_write_gate.write_executable(write_dest)?;
+    } else {
+        write_dest()?;
     }
     #[cfg(unix)]
     if executable {
@@ -1886,6 +1918,7 @@ fn probe_c_compilers_under_env(
                     &[],
                     invocation_env,
                     cwd,
+                    cc_cache.exec_write_gate(),
                 )
                 .ok()
                 .inspect(|fp| cc_cache.insert_fingerprint(key.clone(), fp.clone()))
@@ -1924,6 +1957,7 @@ fn probe_c_compilers_under_env(
                     &resolved.env,
                     invocation_env,
                     cwd,
+                    cc_cache.exec_write_gate(),
                 )
                 .ok()
                 .inspect(|fp| cc_cache.insert_fingerprint(key.clone(), fp.clone()))
@@ -3217,6 +3251,7 @@ mod tests {
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         }
     }
 

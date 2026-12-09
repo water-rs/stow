@@ -384,7 +384,7 @@ pub fn spawn_drain_unconditional(target_dir: &Path, env: &SessionEnv) {
     // Untracked detached spawn: the long-lived daemon never waits on the
     // drain child, so double-forking prevents `<defunct>` zombies from
     // accumulating across builds (stow#1838).
-    if let Err(error) = command.spawn_untracked() {
+    if let Err(error) = command.spawn_untracked_with_gate(env.exec_write_gate()) {
         tracing::warn!(error = %error, "could not spawn the miss drain");
         if let Some(file) = log_file.as_mut() {
             let _ = writeln!(file, "stow: could not spawn the miss drain: {error}");
@@ -1352,6 +1352,7 @@ mod tests {
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         }
     }
 

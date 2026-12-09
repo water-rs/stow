@@ -966,6 +966,7 @@ async fn finish_rustc_compile(
                             &alias_extra_filename,
                             base.host_target(),
                             inject::OutputDirWriters::StowOnly,
+                            &base.config.exec_write_gate,
                         )
                         .await,
                     );
@@ -2379,6 +2380,7 @@ impl WrapperEnvironment<'_> {
                         self.env_cache.toolchain_file_hashes(),
                         manifest_dir.as_deref(),
                         cwd.as_deref(),
+                        &self.env_base.config.exec_write_gate,
                     )
                     .await
                     {
@@ -2706,10 +2708,21 @@ impl WrapperEnvCache {
         &self.toolchain_file_hashes
     }
 
+    pub(crate) fn exec_write_gate(&self) -> wrapper_shim::ExecWriteGate {
+        self.config
+            .as_ref()
+            .map_or_else(wrapper_shim::ExecWriteGate::default, |config| {
+                config.exec_write_gate.clone()
+            })
+    }
+
     async fn host_glibc(&self) -> Option<stow_types::glibc::GlibcVersion> {
         *self
             .host_glibc
-            .get_or_init(|| async { smol::unblock(resolve::host_glibc).await })
+            .get_or_init(|| async {
+                let gate = self.exec_write_gate();
+                smol::unblock(move || resolve::host_glibc_with_gate(&gate)).await
+            })
             .await
     }
 
@@ -3872,6 +3885,7 @@ async fn ensure_local_discovered_inputs(
     toolchain: &toolchain::BuildToolchain,
     file_hashes: &toolchain::ToolchainFileHashCache,
     invocation_env: &daemon::wrapper::InvocationEnv,
+    exec_write_gate: &wrapper_shim::ExecWriteGate,
 ) -> Result<Option<dep_info::DiscoveredInputs>, String> {
     if existing.is_some() {
         return Ok(existing);
@@ -3890,6 +3904,7 @@ async fn ensure_local_discovered_inputs(
         file_hashes,
         manifest_dir.as_deref(),
         cwd.as_deref(),
+        exec_write_gate,
     )
     .await?;
     Ok(Some(discovered))
@@ -4010,6 +4025,7 @@ async fn prepare_unit_environment<'a>(
             &env_base.toolchain,
             env_cache.toolchain_file_hashes(),
             invocation_env,
+            &env_base.config.exec_write_gate,
         )
         .await
         {
@@ -4119,6 +4135,7 @@ async fn prepare_local_only(
         &local_base.toolchain,
         env_cache.toolchain_file_hashes(),
         invocation_env,
+        &local_base.config.exec_write_gate,
     )
     .await
     {
@@ -6319,12 +6336,13 @@ async fn materialize_local_cached_bundle(
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
 ) -> Option<ServedOutput> {
-    match inject::write_artifacts_with_tracked_files(
+    match inject::write_artifacts_with_tracked_files_gated(
         parsed,
         &cached_bundle,
         request.target,
         inject::OutputDirWriters::StowOnly,
         tracked_files,
+        &config.exec_write_gate,
     )
     .await
     {
@@ -7002,10 +7020,11 @@ async fn prune_materialized_aliases_for_closure_bundle(
                 "missing prefetched cached bundle for compile key {compile_key}"
             )
         })?;
-        inject::materialize_original_outputs(
+        inject::materialize_original_outputs_gated(
             out_dir,
             dependency_bundle,
             inject::OutputDirWriters::StowOnly,
+            &config.exec_write_gate,
         )
         .await?;
         // The closure materialization wrote dep outputs without a row
@@ -7764,12 +7783,13 @@ async fn materialize_semantic_cached_bundle(
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
 ) -> Option<ServedOutput> {
-    if let Err(error) = inject::write_artifacts_with_tracked_files(
+    if let Err(error) = inject::write_artifacts_with_tracked_files_gated(
         parsed,
         &cached_bundle,
         &semantic_request.target,
         inject::OutputDirWriters::StowOnly,
         tracked_files,
+        &config.exec_write_gate,
     )
     .await
     {
@@ -8004,11 +8024,13 @@ async fn materialize_downloaded_bundle(
     tally: &mut LookupTally,
 ) -> Option<ServedOutput> {
     let config = &env.env_base.config;
-    match inject::write_artifacts(
+    match inject::write_artifacts_with_tracked_files_gated(
         parsed,
         &cached_bundle,
         request.target,
         inject::OutputDirWriters::StowOnly,
+        None,
+        &config.exec_write_gate,
     )
     .await
     {
@@ -9139,6 +9161,7 @@ async fn detect_unit_source_with_mode(
             .await
         }
         DepInfoDiscoveryMode::PreCompileProbe => {
+            let gate = env_cache.exec_write_gate();
             dep_info::discover_unit_inputs(
                 env_cache.toolchain.rustc(),
                 parsed,
@@ -9146,6 +9169,7 @@ async fn detect_unit_source_with_mode(
                 env_cache.toolchain_file_hashes(),
                 manifest_dir,
                 cwd,
+                &gate,
             )
             .await
         }
@@ -10804,6 +10828,7 @@ mod tests {
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         }
     }
 
@@ -11571,6 +11596,7 @@ mod tests {
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         };
         // A scan shaped like a build-script crate's: `default` resolved
         // plus `probe_from_build_script` the script printed itself.
@@ -11757,6 +11783,7 @@ mod tests {
                 non_additive_cache: std::sync::Arc::default(),
                 stats_buffer: None,
                 inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
+                exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
             }
         }
 
@@ -13213,6 +13240,7 @@ mod tests {
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         }
     }
 
@@ -13464,6 +13492,7 @@ mod tests {
             &hashes,
             Some(&manifest_dir),
             Some(&manifest_dir),
+            &crate::wrapper_shim::ExecWriteGate::default(),
         )
         .expect("discover v1");
 
@@ -13492,6 +13521,7 @@ mod tests {
             &hashes,
             Some(&manifest_dir),
             Some(&manifest_dir),
+            &crate::wrapper_shim::ExecWriteGate::default(),
         )
         .expect("discover v2");
         assert_ne!(first.source_digest, second.source_digest);
@@ -13566,6 +13596,7 @@ mod tests {
             &hashes,
             Some(&manifest_dir),
             Some(&manifest_dir),
+            &crate::wrapper_shim::ExecWriteGate::default(),
         )
         .expect("discover v1");
         assert!(
@@ -13596,6 +13627,7 @@ mod tests {
             &hashes,
             Some(&manifest_dir),
             Some(&manifest_dir),
+            &crate::wrapper_shim::ExecWriteGate::default(),
         )
         .expect("discover v2");
         assert_ne!(

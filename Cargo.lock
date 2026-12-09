@@ -9986,6 +9986,7 @@ dependencies = [
  "stow-types",
  "tar",
  "tempfile",
+ "windows-sys 0.60.2",
  "zstd",
 ]
 
