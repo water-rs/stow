@@ -311,6 +311,11 @@ pub async fn ensure_slice_patient(
 #[derive(Debug, Clone, Default)]
 pub struct SliceFetches {
     cells: Arc<std::sync::Mutex<BTreeMap<(String, String), SliceCell>>>,
+    /// Verified on-disk slices decoded by filesystem-only pre-Cargo paths
+    /// (`try_stow_resolver`, `analyze_workspace_prediction_lite`) so later
+    /// pre-Cargo stages and `ensure` never decompress the same slice twice in
+    /// one build.
+    cached_cells: Arc<std::sync::Mutex<BTreeMap<(String, String), CachedSliceCell>>>,
     /// The slices earlier builds on the same cache directory fetched, for a
     /// process that outlives builds.
     held: Option<HeldSlices>,
@@ -318,6 +323,9 @@ pub struct SliceFetches {
 
 /// One slice's fetch, shared by every caller that asks for it.
 type SliceCell = Arc<tokio::sync::OnceCell<IndexSlice>>;
+
+/// One slice's filesystem-only cached decode, shared across pre-Cargo stages.
+type CachedSliceCell = Arc<tokio::sync::OnceCell<Option<IndexSlice>>>;
 
 type SliceLoaderMap = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
@@ -521,6 +529,47 @@ impl SliceFetches {
         }
     }
 
+    /// [`cached_slice`], memoized for one build: reuses an already-ensured or
+    /// already-decoded on-disk slice without decompressing it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`cached_slice`] returns.
+    pub async fn cached(
+        &self,
+        config: &StowConfig,
+        target: &str,
+        rustc_version: &str,
+    ) -> stow_types::error::Result<Option<IndexSlice>> {
+        let key = (target.to_owned(), rustc_version.to_owned());
+        let ensured = {
+            let cells = self
+                .cells
+                .lock()
+                .expect("the slice memo's lock is never held across a panic");
+            cells.get(&key).and_then(|cell| cell.get().cloned())
+        };
+        if let Some(slice) = ensured {
+            return Ok(Some(slice));
+        }
+        let cell = {
+            let mut cached = self
+                .cached_cells
+                .lock()
+                .expect("the slice memo's lock is never held across a panic");
+            Arc::clone(cached.entry(key).or_default())
+        };
+        cell.get_or_try_init(|| async {
+            if let Some(held) = &self.held {
+                held.cached_slice(config, target, rustc_version).await
+            } else {
+                cached_slice(config, target, rustc_version).await
+            }
+        })
+        .await
+        .cloned()
+    }
+
     /// [`ensure_slice`], memoized: concurrent callers for one slice share
     /// the one fetch, and fetches of different slices run side by side.
     ///
@@ -543,6 +592,15 @@ impl SliceFetches {
         };
         cell.get_or_try_init(|| async {
             let mut reusable_for_confirm = None;
+            let predecoded = {
+                let cached = self
+                    .cached_cells
+                    .lock()
+                    .expect("the slice memo's lock is never held across a panic");
+                cached
+                    .get(&key)
+                    .and_then(|cell| cell.get().and_then(Clone::clone))
+            };
             if let Some(held) = &self.held
                 && let Some(entry) = held.get(&key)
             {
@@ -561,6 +619,24 @@ impl SliceFetches {
                 };
                 if reusable {
                     return Ok(entry.slice);
+                }
+            }
+            if let Some(decoded) = predecoded {
+                let pointer = read_pointer(&slice_dir(config, target, rustc_version)?).await?;
+                if let (Some(decoded_digest), Some(pointer)) =
+                    (&decoded.manifest_digest, pointer.as_ref())
+                    && pointer.manifest_digest == *decoded_digest
+                    && decoded.index.rows.len() as u64 == pointer.row_count
+                {
+                    if pointer_is_fresh(pointer, config.index_refresh_interval) {
+                        if let Some(held) = &self.held {
+                            held.hold(key.clone(), decoded.clone());
+                        }
+                        return Ok(decoded);
+                    }
+                    if reusable_for_confirm.is_none() && !config.index_refresh_interval.is_zero() {
+                        reusable_for_confirm = Some(decoded);
+                    }
                 }
             }
             let slice = fetch_slice(
@@ -2598,5 +2674,47 @@ mod tests {
             .expect("v2 slice");
         assert!(!Arc::ptr_eq(&first.index, &reloaded.index));
         assert_eq!(reloaded.index.rows.len(), 2);
+    }
+
+    /// `SliceFetches::cached` decodes a cached on-disk slice once per build
+    /// and shares that decoded `Arc<ArtifactIndex>` with both subsequent
+    /// `cached()` calls and `ensure()` while the pointer is fresh.
+    #[tokio::test]
+    async fn slice_fetches_cached_shares_decoded_slice_with_ensure_without_redecoding() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tempdir.path());
+        let slices = SliceFetches::default();
+
+        let mut index_v1 = test_index(vec![test_row("1111111111111111")]);
+        index_v1.header.row_count = 1;
+        write_cached_test_slice(&config, TARGET, RUSTC, &index_v1)
+            .await
+            .expect("commit v1");
+
+        let first = slices
+            .cached(&config, TARGET, RUSTC)
+            .await
+            .expect("cached load")
+            .expect("cached slice");
+        let digest = first.manifest_digest.clone().expect("digest");
+
+        // Corrupt the on-disk blob while keeping `current.json` fresh: both a
+        // repeat `cached()` call and `ensure()` must reuse the in-memory Arc
+        // rather than re-reading or re-decompressing the zstd blob.
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
+        std::fs::write(dir.join(blob_name(&digest)), b"corrupted-not-zstd")
+            .expect("corrupt cached blob");
+
+        let second = slices
+            .cached(&config, TARGET, RUSTC)
+            .await
+            .expect("cached reuse")
+            .expect("cached slice reused");
+        let ensured = slices
+            .ensure(&config, TARGET, RUSTC)
+            .await
+            .expect("ensure reuses predecoded fresh slice");
+        assert!(Arc::ptr_eq(&first.index, &second.index));
+        assert!(Arc::ptr_eq(&first.index, &ensured.index));
     }
 }

@@ -323,7 +323,7 @@ async fn run_inner(
         return Ok(status);
     }
 
-    let maybe_analysis = analyze_or_warn(config.as_ref(), &project, &public_cache_mode)
+    let maybe_analysis = analyze_or_warn(config.as_ref(), &project, &public_cache_mode, &slices)
         .instrument(tracing::debug_span!("stow.precargo.lite_analysis"))
         .await;
     if let Some(status) = run_uncovered_passthrough(
@@ -416,19 +416,20 @@ async fn analyze_or_warn(
     config: Option<&StowConfig>,
     project: &ProjectContext,
     public_cache_mode: &PublicCacheMode,
+    slices: &index::SliceFetches,
 ) -> Option<WorkspacePrediction> {
     if !public_cache_mode.is_enabled() {
         return None;
     }
     let config = config?;
-    match analyze_workspace_prediction_lite(&project.facts, &project.env, config).await {
+    match analyze_workspace_prediction_lite(&project.facts, &project.env, config, slices).await {
         Ok(analysis) => Some(analysis),
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 "compatible upgrade analysis failed, running original cargo command"
             );
-            warn_when_no_index_covers_the_toolchain(config, &project.facts).await;
+            warn_when_no_index_covers_the_toolchain(config, &project.facts, slices).await;
             None
         }
     }
@@ -443,8 +444,14 @@ async fn analyze_or_warn(
 /// had simply covered nothing, and the only way to tell the two apart was
 /// `RUST_LOG=stow_cli=debug`. A benchmark ran twice against a toolchain
 /// with no index before anyone noticed.
-async fn warn_when_no_index_covers_the_toolchain(config: &StowConfig, project: &ProjectFacts) {
-    let cached = index::cached_slice(config, &project.target, &project.rustc_version).await;
+async fn warn_when_no_index_covers_the_toolchain(
+    config: &StowConfig,
+    project: &ProjectFacts,
+    slices: &index::SliceFetches,
+) {
+    let cached = slices
+        .cached(config, &project.target, &project.rustc_version)
+        .await;
     if let Ok(Some(slice)) = cached
         && crate::index_slice_matches_toolchain(&slice.index.header, &project.rustc_full_version)
     {
@@ -550,42 +557,343 @@ async fn run_original_workspace_build(
     .await
 }
 
-async fn analyze_upgraded_mirror(
-    config: Option<&StowConfig>,
+/// Outcome of evaluating a mirrored workspace's unit graph (used by
+/// `try_stow_resolver`, `stow predict`, and `run_mirrored_upgrade_build`).
+enum MirrorGraphOutcome {
+    Graph(ExpandedDependencyGraph),
+    /// An online mirror needed `.crate` sources downloaded for a newly pinned
+    /// version and `cargo fetch` could not reach the network; fall back without
+    /// writing a permanent rejection stamp.
+    TransientFetchFailed,
+    Failed(stow_types::error::Error),
+}
+
+fn user_invoked_offline(project: &ProjectFacts, env: &SessionEnv) -> bool {
+    let arg_offline = project
+        .cargo_args
+        .iter()
+        .take_while(|arg| arg.as_encoded_bytes() != b"--")
+        .any(|arg| matches!(arg.as_encoded_bytes(), b"--offline" | b"--frozen"));
+    if arg_offline {
+        return true;
+    }
+    env.var_os("CARGO_NET_OFFLINE").is_some_and(|value| {
+        let lower = value.to_string_lossy().to_ascii_lowercase();
+        matches!(lower.as_str(), "true" | "1")
+    })
+}
+
+fn error_is_offline_download_miss(error: &stow_types::error::Error) -> bool {
+    let rendered = format!("{error:#}");
+    rendered.contains("attempting to make an HTTP request, but --offline was specified")
+        || (rendered.contains("failed to download") && rendered.contains("--offline"))
+}
+
+/// Fetch missing `.crate` tarballs pinned in a mirror workspace's rewritten
+/// `Cargo.lock` so `cargo --unit-graph --offline` can resolve the mirror graph
+/// without refreshing the crates.io index on normal builds.
+async fn hydrate_mirror_crate_sources(
     mirror_project: &ProjectFacts,
     env: &SessionEnv,
-    slices: &index::SliceFetches,
-) -> Option<WorkspacePrediction> {
-    let config = config?;
-    let scope = AnalysisScope {
-        project: mirror_project,
-        env,
-        slices,
-    };
-    match analyze_workspace_prediction(
-        scope,
-        mirror_project.current_dir(),
-        &mirror_project.manifest_path,
-        config,
-        None,
-    )
-    .await
-    {
-        Ok(analysis) => Some(analysis),
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "post-upgrade mirror graph analysis failed; falling back to original workspace"
+    locked: bool,
+) -> bool {
+    let mut command = async_process::Command::new("cargo");
+    command
+        .env_clear()
+        .envs(env.environ().iter().map(|(key, value)| (key, value)))
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+        .arg("fetch");
+    if locked {
+        command.arg("--locked");
+    }
+    command
+        .arg("--manifest-path")
+        .arg(&mirror_project.manifest_path)
+        .arg("--target")
+        .arg(&mirror_project.target);
+    if mirror_project.target_given && mirror_project.host_target != mirror_project.target {
+        command.arg("--target").arg(&mirror_project.host_target);
+    }
+    command
+        .current_dir(mirror_project.current_dir())
+        .stdin(async_process::Stdio::null())
+        .stdout(async_process::Stdio::null())
+        .stderr(async_process::Stdio::piped())
+        .kill_on_drop(true);
+    match command.output().await {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            tracing::debug!(
+                status = %output.status,
+                locked,
+                stderr,
+                "mirror cargo fetch failed; skipping mirror evaluation"
             );
-            None
+            false
+        }
+        Err(error) => {
+            tracing::debug!(%error, locked, "spawn cargo fetch for mirror failed");
+            false
         }
     }
 }
 
-/// The upgrades path: apply the selected upgrades inside a mirror
-/// workspace, re-analyze the upgraded graph, and run cargo there only when
-/// closure-verified coverage strictly improves over the original workspace;
-/// otherwise fall back to the original workspace build.
+async fn expanded_graph_for_mirror(
+    config: &StowConfig,
+    project: &ProjectFacts,
+    mirror_project: &ProjectFacts,
+    env: &SessionEnv,
+    locked: bool,
+) -> MirrorGraphOutcome {
+    let first = expanded_graph(
+        config,
+        mirror_project,
+        env,
+        &mirror_project.manifest_path,
+        None,
+        false,
+    )
+    .await;
+    match first {
+        Ok(graph) => MirrorGraphOutcome::Graph(graph),
+        Err(error) => {
+            if !error_is_offline_download_miss(&error) {
+                return MirrorGraphOutcome::Failed(error);
+            }
+            if !config.cache.reaches_network() || user_invoked_offline(project, env) {
+                return MirrorGraphOutcome::Failed(error);
+            }
+            tracing::debug!(
+                locked,
+                manifest = %mirror_project.manifest_path.display(),
+                "mirror unit-graph missed uncached crate sources offline; hydrating with cargo fetch"
+            );
+            if !hydrate_mirror_crate_sources(mirror_project, env, locked).await {
+                return MirrorGraphOutcome::TransientFetchFailed;
+            }
+            match expanded_graph(
+                config,
+                mirror_project,
+                env,
+                &mirror_project.manifest_path,
+                None,
+                false,
+            )
+            .await
+            {
+                Ok(graph) => MirrorGraphOutcome::Graph(graph),
+                Err(retry_error) => MirrorGraphOutcome::Failed(retry_error),
+            }
+        }
+    }
+}
+
+async fn analyze_upgraded_mirror(
+    config: Option<&StowConfig>,
+    project: &ProjectFacts,
+    mirror_project: &ProjectFacts,
+    env: &SessionEnv,
+    slices: &index::SliceFetches,
+) -> MirrorSliceAnalysis {
+    let Some(config) = config else {
+        return MirrorSliceAnalysis::Failed;
+    };
+    // Resolve the mirror's unit graph BEFORE decoding the multi-hundred-MiB
+    // index slice so a failing mirror never pays slice decompression only to
+    // discard it.
+    let expanded = match expanded_graph_for_mirror(config, project, mirror_project, env, true).await
+    {
+        MirrorGraphOutcome::Graph(expanded) => expanded,
+        MirrorGraphOutcome::TransientFetchFailed => {
+            tracing::info!(
+                "post-upgrade mirror crate source fetch failed; falling back to original workspace"
+            );
+            return MirrorSliceAnalysis::TransientFetchFailed;
+        }
+        MirrorGraphOutcome::Failed(error) => {
+            tracing::warn!(
+                %error,
+                "post-upgrade mirror graph analysis failed; falling back to original workspace"
+            );
+            return MirrorSliceAnalysis::Failed;
+        }
+    };
+    let (slice, host_slice) = match Box::pin(ensure_consumer_slices(config, mirror_project, slices))
+        .await
+    {
+        Ok(slices) => slices,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "post-upgrade mirror index slice load failed; falling back to original workspace"
+            );
+            return MirrorSliceAnalysis::TransientFetchFailed;
+        }
+    };
+    match analyze_workspace_prediction_from(
+        mirror_project,
+        config,
+        AnalysisInputs {
+            slice: Some(slice),
+            host_slice,
+            expanded: Some(expanded),
+            slice_pending: false,
+        },
+    )
+    .await
+    {
+        Ok(analysis) => MirrorSliceAnalysis::Analyzed(Box::new(analysis)),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "post-upgrade mirror prediction failed; falling back to original workspace"
+            );
+            MirrorSliceAnalysis::Failed
+        }
+    }
+}
+
+async fn run_cached_upgrade_stamp(
+    config: &StowConfig,
+    project: &ProjectContext,
+    invocation: &CargoInvocation,
+    public_cache_mode: &PublicCacheMode,
+    original_analysis: Option<WorkspacePrediction>,
+    mirror_dir: &Path,
+    outcome: CachedResolverOutcome,
+) -> stow_types::error::Result<ExitStatus> {
+    match outcome {
+        CachedResolverOutcome::Rejected => {
+            run_original_workspace_build(
+                Some(config),
+                project,
+                invocation,
+                public_cache_mode,
+                original_analysis,
+            )
+            .await
+        }
+        CachedResolverOutcome::Accepted {
+            lockfile_toml,
+            seed,
+            covered_units,
+        } => {
+            let pinned =
+                reuse_pinned_mirror(&project.facts, invocation, mirror_dir, &lockfile_toml).await?;
+            run_pinned_mirror_seed_build(
+                config,
+                project,
+                invocation,
+                &pinned,
+                public_cache_mode,
+                &seed,
+                covered_units,
+            )
+            .await
+        }
+    }
+}
+
+async fn evaluate_upgraded_mirror(
+    config: &StowConfig,
+    project: &ProjectContext,
+    invocation: &CargoInvocation,
+    mirror_dir: &Path,
+    original_analysis: Option<&WorkspacePrediction>,
+    selected: &[CompatibleUpgrade],
+    slices: &index::SliceFetches,
+) -> stow_types::error::Result<ResolverDecision> {
+    let original_lockfile_path = project.facts.workspace_root.join("Cargo.lock");
+    let mirror = if let Ok(orig_lockfile) = async_fs::read_to_string(&original_lockfile_path).await
+    {
+        sync_persistent_workspace_mirror(
+            &project.facts,
+            &project.facts.workspace_root,
+            mirror_dir,
+            &orig_lockfile,
+        )
+        .await?
+    } else {
+        create_workspace_mirror(&project.facts, &project.facts.workspace_root).await?
+    };
+
+    let allow_online =
+        config.cache.reaches_network() && !user_invoked_offline(&project.facts, &project.env);
+    let applied = apply_selected_upgrades(
+        &project.facts,
+        &project.env,
+        &mirror,
+        selected,
+        allow_online,
+    )
+    .await?;
+    if applied == 0 {
+        tracing::info!("no compatible upgrades were applied; falling back to original workspace");
+        return Ok(ResolverDecision::Reject);
+    }
+    let mirror_args = rewrite_args_for_mirror(&invocation.cargo_args, &project.facts, &mirror)?;
+    let mirror_project = build_mirror_project_facts(&project.facts, &mirror)?;
+    let mirror_analysis = match analyze_upgraded_mirror(
+        Some(config),
+        &project.facts,
+        &mirror_project,
+        &project.env,
+        slices,
+    )
+    .await
+    {
+        MirrorSliceAnalysis::Analyzed(analysis) => Some(*analysis),
+        MirrorSliceAnalysis::TransientFetchFailed => {
+            // Do not write a permanent rejection stamp on a transient fetch failure.
+            return Ok(ResolverDecision::Skip);
+        }
+        MirrorSliceAnalysis::Failed => None,
+    };
+    if !mirrored_upgrade_improves_coverage(original_analysis, mirror_analysis.as_ref()) {
+        tracing::info!(
+            original_verified = original_analysis.map(verified_covered_units),
+            original_cached = original_analysis.map(|a| a.expanded_cached),
+            original_total = original_analysis.map(|a| a.expanded_total),
+            mirror_verified = mirror_analysis.as_ref().map(verified_covered_units),
+            mirror_cached = mirror_analysis.as_ref().map(|a| a.expanded_cached),
+            mirror_total = mirror_analysis.as_ref().map(|a| a.expanded_total),
+            "compatible upgrades did not improve verified cache coverage; falling back to original workspace"
+        );
+        return Ok(ResolverDecision::Reject);
+    }
+    let Some(mirror_analysis) = mirror_analysis else {
+        unreachable!("mirrored_upgrade_improves_coverage returns false for None")
+    };
+    let finalized_lockfile_path = mirror.root().join("Cargo.lock");
+    let lockfile_toml = async_fs::read_to_string(&finalized_lockfile_path)
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "read finalized upgrade mirror lockfile {}",
+                finalized_lockfile_path.display()
+            )
+        })?;
+    Ok(ResolverDecision::Accept(Box::new(AcceptedPinnedMirror {
+        pinned: PinnedMirror {
+            mirror,
+            args: mirror_args,
+            project: mirror_project,
+        },
+        lockfile_toml,
+        mirror_analysis,
+    })))
+}
+
+/// The upgrades path: apply the selected upgrades inside a persistent mirror
+/// workspace, re-analyze the upgraded graph (hydrating missing `.crate`
+/// tarballs when online), persist the decision in a per-digest stamp so warm
+/// rebuilds never re-decompress the index slice or re-run `cargo update`, and
+/// run cargo there only when closure-verified coverage strictly improves over
+/// the original workspace; otherwise fall back to the original workspace build.
 /// Returns cargo's own exit status.
 async fn run_mirrored_upgrade_build(
     config: Option<&StowConfig>,
@@ -596,83 +904,93 @@ async fn run_mirrored_upgrade_build(
     selected: &[CompatibleUpgrade],
     slices: &index::SliceFetches,
 ) -> stow_types::error::Result<ExitStatus> {
-    let mirror = create_workspace_mirror(&project.facts, &project.facts.workspace_root).await?;
-    let applied = apply_selected_upgrades(&project.facts, &mirror, selected).await?;
-    if applied == 0 {
-        tracing::info!("no compatible upgrades were applied; falling back to original workspace");
-        drop(mirror);
+    let Some(config) = config else {
         return run_original_workspace_build(
-            config,
+            None,
             project,
             invocation,
             public_cache_mode,
             original_analysis,
         )
         .await;
-    }
-    let mirror_args = rewrite_args_for_mirror(&invocation.cargo_args, &project.facts, &mirror)?;
-    let mirror_project = build_mirror_project_facts(&project.facts, &mirror)?;
-    let mirror_analysis =
-        analyze_upgraded_mirror(config, &mirror_project, &project.env, slices).await;
-    if !mirrored_upgrade_improves_coverage(original_analysis.as_ref(), mirror_analysis.as_ref()) {
-        tracing::info!(
-            original_verified = original_analysis.as_ref().map(verified_covered_units),
-            original_cached = original_analysis.as_ref().map(|a| a.expanded_cached),
-            original_total = original_analysis.as_ref().map(|a| a.expanded_total),
-            mirror_verified = mirror_analysis.as_ref().map(verified_covered_units),
-            mirror_cached = mirror_analysis.as_ref().map(|a| a.expanded_cached),
-            mirror_total = mirror_analysis.as_ref().map(|a| a.expanded_total),
-            "compatible upgrades did not improve verified cache coverage; falling back to original workspace"
-        );
-        drop(mirror);
-        return run_original_workspace_build(
-            config,
-            project,
-            invocation,
-            public_cache_mode,
-            original_analysis,
-        )
-        .await;
-    }
-    let mirror_unit_nodes = mirror_analysis
-        .as_ref()
-        .and_then(|analysis| analysis.unit_nodes.clone());
-    let mirror_prefetch = mirror_analysis
-        .as_ref()
-        .map(|analysis| analysis.prefetch_artifacts.clone());
-    let mirror_semantic_fallback = mirror_unit_nodes
-        .as_ref()
-        .is_some_and(|table| !table.nodes.is_empty());
-    let mirror_servable = mirror_analysis
-        .as_ref()
-        .and_then(|analysis| analysis.servable_units.clone());
-    let mirror_inexact = mirror_analysis
-        .as_ref()
-        .map(|analysis| analysis.inexact_entries.clone());
-    let mirror_policy = mirror_analysis.and_then(|analysis| {
-        (!analysis.cache_policy_entries.is_empty()).then_some(analysis.cache_policy_entries)
-    });
-
-    let mirror_current_dir = mirror.current_dir();
-    run_cargo(&CargoRunPlan {
-        project,
-        analysis_facts: Some(&mirror_project),
+    };
+    let (consumer_digest, host_digest) =
+        consumer_slice_pointer_digests(config, &project.facts).await?;
+    let (mirror_base, input_digest) = upgrade_cache_slot(
         config,
-        action: &invocation.action,
-        cargo_args: &mirror_args,
-        source_root: mirror.root(),
-        current_dir: &mirror_current_dir,
-        cache_policy_entries: mirror_policy.as_deref(),
+        project,
+        invocation,
+        consumer_digest.as_deref(),
+        host_digest.as_deref(),
+        selected,
+    )
+    .await?;
+    let mirror_dir = mirror_base.join("upgrade-mirror");
+    let stamp_path = mirror_base
+        .join("upgrade-stamps")
+        .join(format!("{input_digest}.json"));
+    if let Some(stamp) = read_pinned_resolver_stamp(&stamp_path, &input_digest).await {
+        return run_cached_upgrade_stamp(
+            config,
+            project,
+            invocation,
+            public_cache_mode,
+            original_analysis,
+            &mirror_dir,
+            stamp.outcome,
+        )
+        .await;
+    }
+
+    let decision = evaluate_upgraded_mirror(
+        config,
+        project,
+        invocation,
+        &mirror_dir,
+        original_analysis.as_ref(),
+        selected,
+        slices,
+    )
+    .await?;
+    if let ResolverDecision::Accept(accepted) = decision {
+        let AcceptedPinnedMirror {
+            pinned,
+            lockfile_toml,
+            mirror_analysis,
+        } = *accepted;
+        let (seed, covered_units) = seed_from_mirror_analysis(mirror_analysis);
+        write_pinned_resolver_stamp(
+            &stamp_path,
+            &input_digest,
+            CachedResolverOutcome::Accepted {
+                lockfile_toml,
+                seed: seed.clone(),
+                covered_units,
+            },
+        )
+        .await;
+        return run_pinned_mirror_seed_build(
+            config,
+            project,
+            invocation,
+            &pinned,
+            public_cache_mode,
+            &seed,
+            covered_units,
+        )
+        .await;
+    }
+    if matches!(decision, ResolverDecision::Reject) {
+        write_pinned_resolver_stamp(&stamp_path, &input_digest, CachedResolverOutcome::Rejected)
+            .await;
+    }
+    run_original_workspace_build(
+        Some(config),
+        project,
+        invocation,
         public_cache_mode,
-        unit_nodes: mirror_unit_nodes.as_ref(),
-        prefetch_artifacts: mirror_prefetch.as_deref(),
-        servable_units: mirror_servable.as_ref(),
-        inexact_entries: mirror_inexact.as_deref(),
-        deferred_analysis: false,
-        semantic_fallback_enabled: mirror_semantic_fallback,
-        covered_units: mirror_prefetch.as_ref().map_or(0, Vec::len),
-        isolation: &invocation.isolation,
-    })
+        original_analysis,
+    )
     .await
 }
 
@@ -837,15 +1155,17 @@ async fn predict_with_stow_resolver(
         return Ok(None);
     }
     let _ = invocation;
-    Ok(analyze_workspace_from_slices(
+    Ok(analyze_mirror_from_slices(
         config,
+        &project.facts,
         &mirror_project,
         &project.env,
         slice,
         host_slice,
         false,
     )
-    .await)
+    .await
+    .into_prediction())
 }
 
 #[derive(Debug, Clone)]
@@ -1397,14 +1717,14 @@ async fn analyze_workspace_prediction(
     // The resolve and the slice fetch are independent — the slice
     // fetch's registry round trip does not wait on cargo's resolution
     // gate (stow#608).
-    let (expanded, consumer_slices) = tokio::join!(
+    let (expanded, (slice, host_slice)) = tokio::try_join!(
         expanded_graph(config, project, env, manifest_path, resolution_done, true),
-        // Boxed: the slice fetch's future, with the held-slice lookup in
-        // it, is the largest part of this one.
-        Box::pin(ensure_consumer_slices(config, project, slices)),
-    );
-    let expanded = expanded?;
-    let (slice, host_slice) = consumer_slices?;
+        async {
+            Box::pin(ensure_consumer_slices(config, project, slices))
+                .await
+                .map_err(stow_types::error::Error::from)
+        },
+    )?;
     let slice_digest = slice.manifest_digest.clone();
     let host_slice_digest = host_slice.as_ref().and_then(|s| s.manifest_digest.clone());
     let local_manifests = expanded.local_manifests.clone();
@@ -1535,6 +1855,7 @@ async fn analyze_workspace_prediction_lite(
     project: &ProjectFacts,
     env: &SessionEnv,
     config: &StowConfig,
+    slices: &index::SliceFetches,
 ) -> stow_types::error::Result<WorkspacePrediction> {
     let probe = probe_lite_prediction_inputs(project, env, config).await?;
     if let Some(pred_key) = probe.pred_key.as_deref()
@@ -1547,7 +1868,7 @@ async fn analyze_workspace_prediction_lite(
         return Ok(cached);
     }
 
-    let (expanded, slices) = tokio::join!(
+    let (expanded, cached_slices) = tokio::join!(
         async {
             match crate::lockfile_graph_cache::load(config, &probe.expanded_cache_key).await {
                 Ok(graph) => Ok::<_, stow_types::error::Error>(graph),
@@ -1558,7 +1879,7 @@ async fn analyze_workspace_prediction_lite(
             }
         }
         .instrument(tracing::debug_span!("stow.precargo.expanded_graph_load")),
-        cached_consumer_slices(config, project)
+        cached_consumer_slices(config, project, slices)
             .instrument(tracing::debug_span!("stow.precargo.cached_slices")),
     );
     let expanded = expanded?;
@@ -1566,7 +1887,7 @@ async fn analyze_workspace_prediction_lite(
     let local_manifests = expanded
         .as_ref()
         .map_or_default(|graph| graph.local_manifests.clone());
-    let (slice, host_slice, slice_pending) = slices?;
+    let (slice, host_slice, slice_pending) = cached_slices?;
     if !has_expanded {
         return analyze_workspace_prediction_from_units(
             project,
@@ -2416,6 +2737,7 @@ async fn ensure_consumer_slices(
 async fn cached_consumer_slices(
     config: &StowConfig,
     project: &ProjectFacts,
+    slices: &index::SliceFetches,
 ) -> stow_types::error::Result<(Option<index::IndexSlice>, Option<index::IndexSlice>, bool)> {
     let host_target = stow_types::api::runner_family(&project.target)
         .map(|family| family.host_triple().to_owned())
@@ -2423,12 +2745,12 @@ async fn cached_consumer_slices(
     let host_slice_expected = host_target.is_some();
     let host_fetch = async {
         match host_target.as_deref() {
-            Some(target) => index::cached_slice(config, target, &project.rustc_version).await,
+            Some(target) => slices.cached(config, target, &project.rustc_version).await,
             None => Ok(None),
         }
     };
     let (slice, host) = tokio::join!(
-        index::cached_slice(config, &project.target, &project.rustc_version),
+        slices.cached(config, &project.target, &project.rustc_version),
         host_fetch,
     );
     let host_slice = match host {
@@ -3019,7 +3341,8 @@ fn prediction_fetch_lists(
     (artifacts, cache_policy_entries)
 }
 
-const PINNED_RESOLVER_STAMP_VERSION: u32 = 4;
+const PINNED_RESOLVER_STAMP_VERSION: u32 = 5;
+const MAX_PINNED_STAMPS_PER_WORKSPACE: usize = 16;
 
 /// Number of closure-verified, host-servable units proven by `analysis`.
 const fn verified_covered_units(analysis: &WorkspacePrediction) -> usize {
@@ -3155,7 +3478,9 @@ async fn try_stow_resolver(
     )
     .await?;
     let mirror_dir = mirror_base.join("mirror");
-    let stamp_path = mirror_base.join("stamp.json");
+    let stamp_path = mirror_base
+        .join("stamps")
+        .join(format!("{input_digest}.json"));
 
     if let Some(stamp) = read_pinned_resolver_stamp(&stamp_path, &input_digest).await {
         return match stamp.outcome {
@@ -3185,8 +3510,7 @@ async fn try_stow_resolver(
         };
     }
 
-    let _ = slices;
-    match evaluate_pinned_mirror(config, project, invocation, &mirror_dir).await? {
+    match evaluate_pinned_mirror(config, project, invocation, &mirror_dir, slices).await? {
         ResolverDecision::Skip => Ok(None),
         ResolverDecision::Reject => {
             write_pinned_resolver_stamp(
@@ -3236,8 +3560,9 @@ async fn evaluate_pinned_mirror(
     project: &ProjectContext,
     invocation: &CargoInvocation,
     mirror_dir: &Path,
+    slices: &index::SliceFetches,
 ) -> stow_types::error::Result<ResolverDecision> {
-    let (slice, host_slice, _) = cached_consumer_slices(config, &project.facts)
+    let (slice, host_slice, _) = cached_consumer_slices(config, &project.facts, slices)
         .instrument(tracing::debug_span!("stow.precargo.cached_slices"))
         .await?;
     let Some(slice) = slice else {
@@ -3306,8 +3631,9 @@ async fn evaluate_pinned_mirror_with_slices(
     else {
         return Ok(ResolverDecision::Reject);
     };
-    let Some(mirror_analysis) = analyze_workspace_from_slices(
+    let mirror_analysis = match analyze_mirror_from_slices(
         config,
+        &project.facts,
         &pinned.project,
         &project.env,
         slice,
@@ -3315,8 +3641,10 @@ async fn evaluate_pinned_mirror_with_slices(
         false,
     )
     .await
-    else {
-        return Ok(ResolverDecision::Reject);
+    {
+        MirrorSliceAnalysis::Analyzed(analysis) => *analysis,
+        MirrorSliceAnalysis::TransientFetchFailed => return Ok(ResolverDecision::Skip),
+        MirrorSliceAnalysis::Failed => return Ok(ResolverDecision::Reject),
     };
 
     let accepted = match &original_analysis {
@@ -3505,6 +3833,83 @@ async fn read_pinned_resolver_stamp(
         .then_some(stamp)
 }
 
+async fn upgrade_cache_slot(
+    config: &StowConfig,
+    project: &ProjectContext,
+    invocation: &CargoInvocation,
+    consumer_digest: Option<&str>,
+    host_digest: Option<&str>,
+    selected: &[CompatibleUpgrade],
+) -> stow_types::error::Result<(PathBuf, String)> {
+    let canonical_root = workspace_deps::canonicalize_or_original(&project.facts.workspace_root);
+    let ws_key = blake3::hash(canonical_root.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    let mirror_base = config.cache_dir.join("pinned-mirrors").join(&ws_key[..32]);
+    let manifests =
+        workspace_manifest_files(&project.facts.workspace_root, &project.facts.manifest_path)
+            .await?;
+    let input_digest = compute_upgrade_stamp_digest(
+        &project.facts,
+        &invocation.action,
+        &invocation.cargo_args,
+        consumer_digest,
+        host_digest,
+        &manifests,
+        selected,
+        user_invoked_offline(&project.facts, &project.env),
+        config.cache.reaches_network(),
+    );
+    Ok((mirror_base, input_digest))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_upgrade_stamp_digest(
+    project: &ProjectFacts,
+    action: &str,
+    cargo_args: &[OsString],
+    consumer_digest: Option<&str>,
+    host_digest: Option<&str>,
+    manifests: &[(PathBuf, Vec<u8>)],
+    selected: &[CompatibleUpgrade],
+    offline: bool,
+    reaches_network: bool,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let base = compute_resolver_stamp_digest(
+        project,
+        action,
+        cargo_args,
+        consumer_digest,
+        host_digest,
+        manifests,
+    );
+    hasher.update(b"mirrored-upgrade-v1:");
+    hasher.update(base.as_bytes());
+    hasher.update(&[u8::from(offline), u8::from(reaches_network)]);
+    let mut sorted: Vec<(&str, String, String)> = selected
+        .iter()
+        .map(|u| {
+            (
+                u.crate_name.as_str(),
+                u.from_version.to_string(),
+                u.to_version.to_string(),
+            )
+        })
+        .collect();
+    sorted.sort();
+    let count = u64::try_from(sorted.len()).unwrap_or(u64::MAX);
+    hasher.update(&count.to_le_bytes());
+    for (name, from, to) in sorted {
+        for part in [name.as_bytes(), from.as_bytes(), to.as_bytes()] {
+            let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
+            hasher.update(&len.to_le_bytes());
+            hasher.update(part);
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 async fn write_pinned_resolver_stamp(
     stamp_path: &Path,
     input_digest: &str,
@@ -3524,9 +3929,37 @@ async fn write_pinned_resolver_stamp(
     let Ok(bytes) = serde_json::to_vec(&stamp) else {
         return;
     };
-    let tmp = parent.join(format!("stamp.{}.tmp", std::process::id()));
+    let tmp = parent.join(format!(
+        "stamp.{}.{}.tmp",
+        std::process::id(),
+        &input_digest[..input_digest.len().min(8)]
+    ));
     if async_fs::write(&tmp, bytes).await.is_ok() {
         let _ = async_fs::rename(&tmp, stamp_path).await;
+        let parent_dir = parent.to_path_buf();
+        smol::unblock(move || prune_stamp_dir(&parent_dir)).await;
+    }
+}
+
+fn prune_stamp_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    if files.len() <= MAX_PINNED_STAMPS_PER_WORKSPACE {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    let excess = files.len() - MAX_PINNED_STAMPS_PER_WORKSPACE;
+    for (_, path) in files.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -3564,6 +3997,7 @@ async fn synthesize_lockfile_from_slices(
         &project.manifest_path,
         &project.workspace_root,
         &project.metadata_args,
+        &project.cargo_args,
     )
     .await?;
     if direct.is_empty() {
@@ -3666,6 +4100,83 @@ async fn prepare_pinned_mirror(
     Ok(Some(pinned))
 }
 
+enum MirrorSliceAnalysis {
+    Analyzed(Box<WorkspacePrediction>),
+    TransientFetchFailed,
+    Failed,
+}
+
+impl MirrorSliceAnalysis {
+    fn into_prediction(self) -> Option<WorkspacePrediction> {
+        match self {
+            Self::Analyzed(prediction) => Some(*prediction),
+            Self::TransientFetchFailed | Self::Failed => None,
+        }
+    }
+}
+
+async fn analyze_mirror_from_slices(
+    config: &StowConfig,
+    original_project: &ProjectFacts,
+    mirror_project: &ProjectFacts,
+    env: &SessionEnv,
+    slice: index::IndexSlice,
+    host_slice: Option<index::IndexSlice>,
+    locked: bool,
+) -> MirrorSliceAnalysis {
+    let expanded = match expanded_graph_for_mirror(
+        config,
+        original_project,
+        mirror_project,
+        env,
+        locked,
+    )
+    .await
+    {
+        MirrorGraphOutcome::Graph(expanded) => expanded,
+        MirrorGraphOutcome::TransientFetchFailed => {
+            tracing::info!("mirror crate source fetch failed; falling back to original workspace");
+            return MirrorSliceAnalysis::TransientFetchFailed;
+        }
+        MirrorGraphOutcome::Failed(error) => {
+            tracing::info!(
+                %error,
+                "workspace graph analysis from cached slices failed; falling back"
+            );
+            return MirrorSliceAnalysis::Failed;
+        }
+    };
+    match analyze_workspace_prediction_from(
+        mirror_project,
+        config,
+        AnalysisInputs {
+            slice: Some(slice),
+            host_slice,
+            expanded: Some(expanded),
+            slice_pending: false,
+        },
+    )
+    .await
+    {
+        Ok(analysis) => {
+            tracing::info!(
+                expanded_cached = analysis.expanded_cached,
+                expanded_total = analysis.expanded_total,
+                prefetch_artifacts = analysis.prefetch_artifacts.len(),
+                "workspace graph analysis from cached slices succeeded"
+            );
+            MirrorSliceAnalysis::Analyzed(Box::new(analysis))
+        }
+        Err(error) => {
+            tracing::info!(
+                %error,
+                "workspace graph analysis from cached slices failed; falling back"
+            );
+            MirrorSliceAnalysis::Failed
+        }
+    }
+}
+
 /// Analyze a workspace's graph against already-decoded index slices —
 /// avoiding a second slice decode and keeping any registry revalidation off
 /// the pre-Cargo path (stow#1740). Returns `None` on failure: in mirror mode
@@ -3764,66 +4275,363 @@ async fn run_pinned_mirror_seed_build(
     .await
 }
 
+/// Inherited dependency specification declared in `[workspace.dependencies]`.
+#[derive(Debug, Clone)]
+struct WorkspaceDepSpec {
+    req: Option<String>,
+    package: Option<String>,
+    path: Option<PathBuf>,
+    is_git: bool,
+    is_custom_registry: bool,
+    default_features: bool,
+    features: Vec<String>,
+}
+
+/// Workspace-level metadata parsed once from `<workspace_root>/Cargo.toml`.
+#[derive(Debug, Default)]
+struct WorkspaceManifestMetadata {
+    root_has_package: bool,
+    workspace_deps: BTreeMap<String, WorkspaceDepSpec>,
+    member_manifests: Vec<PathBuf>,
+    default_member_manifests: Vec<PathBuf>,
+}
+
+async fn load_workspace_manifest_metadata(workspace_root: &Path) -> WorkspaceManifestMetadata {
+    let root_manifest = workspace_root.join("Cargo.toml");
+    let Ok(text) = async_fs::read_to_string(&root_manifest).await else {
+        return WorkspaceManifestMetadata::default();
+    };
+    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
+        return WorkspaceManifestMetadata::default();
+    };
+    let root_has_package = document.get("package").is_some();
+    let Some(workspace_table) = document
+        .get("workspace")
+        .and_then(toml_edit::Item::as_table_like)
+    else {
+        return WorkspaceManifestMetadata {
+            root_has_package,
+            ..WorkspaceManifestMetadata::default()
+        };
+    };
+
+    let mut workspace_deps = BTreeMap::new();
+    if let Some(deps_table) = workspace_table
+        .get("dependencies")
+        .and_then(toml_edit::Item::as_table_like)
+    {
+        for (dep_key, item) in deps_table.iter() {
+            let path = extract_dependency_str(item, "path")
+                .map(|raw| workspace_deps::canonicalize_or_original(&workspace_root.join(raw)));
+            let is_git = extract_dependency_str(item, "git").is_some();
+            let is_custom_registry = extract_dependency_str(item, "registry").is_some();
+            let req = extract_dependency_req(item);
+            let package = extract_dependency_str(item, "package");
+            let (default_features, features) = extract_dependency_feature_spec(item);
+            workspace_deps.insert(
+                dep_key.to_owned(),
+                WorkspaceDepSpec {
+                    req,
+                    package,
+                    path,
+                    is_git,
+                    is_custom_registry,
+                    default_features,
+                    features,
+                },
+            );
+        }
+    }
+
+    let excluded_dirs: BTreeSet<PathBuf> = workspace_table
+        .get("exclude")
+        .and_then(toml_edit::Item::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml_edit::Value::as_str)
+        .flat_map(|pattern| expand_member_pattern(workspace_root, pattern))
+        .map(|dir| workspace_deps::canonicalize_or_original(&dir))
+        .collect();
+
+    let collect_member_list = |key: &str| -> Vec<PathBuf> {
+        let mut manifests = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Some(array) = workspace_table.get(key).and_then(toml_edit::Item::as_array) {
+            for pattern in array.iter().filter_map(toml_edit::Value::as_str) {
+                for dir in expand_member_pattern(workspace_root, pattern) {
+                    let canonical_dir = workspace_deps::canonicalize_or_original(&dir);
+                    if excluded_dirs.contains(&canonical_dir) {
+                        continue;
+                    }
+                    let manifest = canonical_dir.join("Cargo.toml");
+                    if manifest.exists() && seen.insert(manifest.clone()) {
+                        manifests.push(manifest);
+                    }
+                }
+            }
+        }
+        manifests
+    };
+
+    let member_manifests = collect_member_list("members");
+    let default_member_manifests = collect_member_list("default-members");
+
+    WorkspaceManifestMetadata {
+        root_has_package,
+        workspace_deps,
+        member_manifests,
+        default_member_manifests,
+    }
+}
+
+/// Package selection flags extracted from user cargo args before `--`.
+struct CargoSelectionFlags {
+    workspace: bool,
+    packages: Vec<String>,
+}
+
+fn parse_cargo_selection_flags(cargo_args: &[OsString]) -> CargoSelectionFlags {
+    let mut flags = CargoSelectionFlags {
+        workspace: false,
+        packages: Vec::new(),
+    };
+    let mut iter = cargo_args
+        .iter()
+        .take_while(|arg| arg.as_encoded_bytes() != b"--");
+    while let Some(arg) = iter.next() {
+        let Some(arg_str) = arg.to_str() else {
+            continue;
+        };
+        if matches!(arg_str, "--workspace" | "--all") {
+            flags.workspace = true;
+            continue;
+        }
+        if let Some(pkg) = arg_str.strip_prefix("--package=") {
+            flags.packages.push(pkg.to_owned());
+            continue;
+        }
+        if matches!(arg_str, "-p" | "--package") {
+            if let Some(value) = iter.next().and_then(|v| v.to_str()) {
+                flags.packages.push(value.to_owned());
+            }
+            continue;
+        }
+        if let Some(pkg) = arg_str.strip_prefix("-p")
+            && !pkg.is_empty()
+        {
+            flags.packages.push(pkg.to_owned());
+        }
+    }
+    flags
+}
+
+async fn manifest_package_name(manifest_path: &Path) -> Option<String> {
+    let text = async_fs::read_to_string(manifest_path).await.ok()?;
+    let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+    doc.get("package")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|pkg| pkg.get("name"))
+        .and_then(toml_edit::Item::as_str)
+        .map(str::to_owned)
+}
+
+async fn select_seed_manifests(
+    manifest_path: &Path,
+    workspace_root: &Path,
+    ws: &WorkspaceManifestMetadata,
+    cargo_args: &[OsString],
+) -> Vec<PathBuf> {
+    let canonical_entry = workspace_deps::canonicalize_or_original(manifest_path);
+    let canonical_root_manifest =
+        workspace_deps::canonicalize_or_original(&workspace_root.join("Cargo.toml"));
+    let selection = parse_cargo_selection_flags(cargo_args);
+
+    let mut all_members = ws.member_manifests.clone();
+    if ws.root_has_package && !all_members.contains(&canonical_root_manifest) {
+        all_members.insert(0, canonical_root_manifest.clone());
+    }
+
+    if selection.workspace && !all_members.is_empty() {
+        return all_members;
+    }
+
+    if !selection.packages.is_empty() && !all_members.is_empty() {
+        let wanted: BTreeSet<&str> = selection
+            .packages
+            .iter()
+            .map(|spec| spec.split_once('@').map_or(spec.as_str(), |(name, _)| name))
+            .collect();
+        let mut matched = Vec::new();
+        for member in &all_members {
+            if let Some(name) = manifest_package_name(member).await
+                && wanted.contains(name.as_str())
+            {
+                matched.push(member.clone());
+            }
+        }
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+
+    if canonical_entry == canonical_root_manifest && !ws.default_member_manifests.is_empty() {
+        return ws.default_member_manifests.clone();
+    }
+    if manifest_package_name(&canonical_entry).await.is_some() {
+        return vec![canonical_entry];
+    }
+
+    if !ws.default_member_manifests.is_empty() {
+        return ws.default_member_manifests.clone();
+    }
+    if !all_members.is_empty() {
+        return all_members;
+    }
+    vec![canonical_entry]
+}
+
+#[derive(Debug, Clone)]
+struct ManifestVisit {
+    manifest_path: PathBuf,
+    is_entry: bool,
+    default_features: bool,
+    all_features: bool,
+    features: Vec<String>,
+}
+
+type SeenManifestState = BTreeMap<PathBuf, (bool, bool, BTreeSet<String>)>;
+
+fn merge_manifest_visit(
+    seen_state: &mut SeenManifestState,
+    canonical: &Path,
+    visit: ManifestVisit,
+) -> Option<(bool, bool, Vec<String>)> {
+    match seen_state.entry(canonical.to_path_buf()) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            let feats: BTreeSet<String> = visit.features.into_iter().collect();
+            slot.insert((visit.default_features, visit.all_features, feats.clone()));
+            Some((
+                visit.default_features,
+                visit.all_features,
+                feats.into_iter().collect(),
+            ))
+        }
+        std::collections::btree_map::Entry::Occupied(mut slot) => {
+            let (seen_default, seen_all, seen_feats) = slot.get_mut();
+            let mut changed =
+                (!*seen_default && visit.default_features) || (!*seen_all && visit.all_features);
+            *seen_default |= visit.default_features;
+            *seen_all |= visit.all_features;
+            for feature in visit.features {
+                if seen_feats.insert(feature) {
+                    changed = true;
+                }
+            }
+            changed.then(|| {
+                (
+                    *seen_default,
+                    *seen_all,
+                    seen_feats.iter().cloned().collect(),
+                )
+            })
+        }
+    }
+}
+
+/// Collect active external crates.io direct dependencies reachable from the
+/// selected manifest(s), walking active local/workspace `path` dependencies
+/// transitively without emitting path/git crates or inactive workspace
+/// members (such as optional-feature subcrates) as crates.io requirements.
 async fn collect_user_direct_dependencies(
     manifest_path: &Path,
     workspace_root: &Path,
     metadata_args: &MetadataArgs,
+    cargo_args: &[OsString],
 ) -> stow_types::error::Result<Vec<lockfile_resolver::DirectDependency>> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::<String>::new();
+    let ws = load_workspace_manifest_metadata(workspace_root).await;
+    let seed_manifests =
+        select_seed_manifests(manifest_path, workspace_root, &ws, cargo_args).await;
 
-    // Always read the project's selected manifest (the entry-point Cargo.toml).
-    collect_dependencies_from_manifest(manifest_path, metadata_args, &mut out, &mut seen).await?;
+    let mut out: Vec<lockfile_resolver::DirectDependency> = Vec::new();
+    let mut index_by_name = BTreeMap::<String, usize>::new();
 
-    // For workspace projects, every member contributes direct deps from the
-    // user's perspective — the root manifest typically only carries
-    // `[workspace]` and shared `[workspace.dependencies]`. Walk every
-    // `members` entry so we capture e.g. clap_builder/clap_derive deps when
-    // running `stow check` from the workspace root.
-    // Collect the member patterns into owned strings up front: the parsed
-    // toml document holds non-Send iterators, so it must be dropped before
-    // the per-member awaits below.
-    let workspace_root_manifest = workspace_root.join("Cargo.toml");
-    let member_patterns: Vec<String> = if let Ok(text) =
-        async_fs::read_to_string(&workspace_root_manifest).await
-        && let Ok(document) = text.parse::<toml_edit::DocumentMut>()
-        && let Some(workspace_table) = document
-            .get("workspace")
-            .and_then(toml_edit::Item::as_table_like)
-        && let Some(members_array) = workspace_table
-            .get("members")
-            .and_then(|item| item.as_array())
-    {
-        members_array
-            .iter()
-            .filter_map(|entry| entry.as_str().map(str::to_owned))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    for member_pattern in member_patterns {
-        let resolved_members = expand_member_pattern(workspace_root, &member_pattern);
-        for member_dir in resolved_members {
-            let manifest = member_dir.join("Cargo.toml");
-            if !manifest.exists() {
-                continue;
+    // BFS across active workspace/local `path` dependencies. Track the feature
+    // activation state already processed per manifest so a downstream path
+    // crate reached through a second edge with additional features re-runs
+    // cleanly and terminates.
+    let mut queue = std::collections::VecDeque::new();
+    let mut seen_state = SeenManifestState::new();
+
+    for seed in seed_manifests {
+        queue.push_back(ManifestVisit {
+            manifest_path: seed,
+            is_entry: true,
+            default_features: !metadata_args.no_default_features,
+            all_features: metadata_args.all_features,
+            features: metadata_args.features.clone(),
+        });
+    }
+
+    while let Some(visit) = queue.pop_front() {
+        let is_entry = visit.is_entry;
+        let canonical = workspace_deps::canonicalize_or_original(&visit.manifest_path);
+        let Some((effective_default, effective_all, effective_features)) =
+            merge_manifest_visit(&mut seen_state, &canonical, visit)
+        else {
+            continue;
+        };
+        let effective_args = MetadataArgs {
+            manifest_path: Some(canonical.clone()),
+            targets: metadata_args.targets.clone(),
+            features: effective_features,
+            all_features: effective_all,
+            no_default_features: !effective_default,
+        };
+        let child_visits = collect_dependencies_from_manifest(
+            &canonical,
+            &effective_args,
+            &ws.workspace_deps,
+            &mut out,
+            &mut index_by_name,
+        )
+        .await;
+        match child_visits {
+            Ok(children) => {
+                for (child_manifest, child_default_features, child_features) in children {
+                    if !child_manifest.exists() {
+                        continue;
+                    }
+                    let child_canonical = workspace_deps::canonicalize_or_original(&child_manifest);
+                    let adds_info = match seen_state.get(&child_canonical) {
+                        None => true,
+                        Some((seen_default, _, seen_feats)) => {
+                            (child_default_features && !*seen_default)
+                                || child_features.iter().any(|feat| !seen_feats.contains(feat))
+                        }
+                    };
+                    if adds_info {
+                        queue.push_back(ManifestVisit {
+                            manifest_path: child_canonical,
+                            is_entry: false,
+                            default_features: child_default_features,
+                            all_features: false,
+                            features: child_features,
+                        });
+                    }
+                }
             }
-            if let Err(error) =
-                collect_dependencies_from_manifest(&manifest, metadata_args, &mut out, &mut seen)
-                    .await
-            {
+            Err(error) => {
+                if is_entry && out.is_empty() && queue.is_empty() {
+                    return Err(error);
+                }
                 tracing::debug!(
-                    manifest = %manifest.display(),
+                    manifest = %canonical.display(),
                     %error,
                     "skipping workspace member with unreadable manifest"
                 );
             }
         }
     }
-    // Workspace-level [workspace.dependencies] is not directly the
-    // user's compile graph (members opt in via `dep = { workspace = true }`),
-    // so we don't unconditionally include it; the per-member walk above
-    // catches whatever members actually use.
 
     Ok(out)
 }
@@ -3831,9 +4639,10 @@ async fn collect_user_direct_dependencies(
 async fn collect_dependencies_from_manifest(
     manifest_path: &Path,
     metadata_args: &MetadataArgs,
+    workspace_deps: &BTreeMap<String, WorkspaceDepSpec>,
     out: &mut Vec<lockfile_resolver::DirectDependency>,
-    seen: &mut std::collections::BTreeSet<String>,
-) -> stow_types::error::Result<()> {
+    index_by_name: &mut BTreeMap<String, usize>,
+) -> stow_types::error::Result<Vec<(PathBuf, bool, Vec<String>)>> {
     let manifest_text = async_fs::read_to_string(manifest_path)
         .await
         .map_err(|error| {
@@ -3842,21 +4651,16 @@ async fn collect_dependencies_from_manifest(
     let document = manifest_text
         .parse::<toml_edit::DocumentMut>()
         .wrap_err_with(|| format!("parse manifest {}", manifest_path.display()))?;
-    // Optional deps: an optional dep is in cargo's lockfile iff it is
-    // activated by some feature in the active feature set. We resolve
-    // the manifest's feature graph (default features unless the user
-    // passed `--no-default-features`) once per manifest and use that to
-    // decide whether each optional ships to the resolver.
-    let enabled_optional_deps =
-        match workspace_deps::enabled_optional_dependency_names(manifest_path, metadata_args) {
-            Ok(set) => set,
+    let activated =
+        match workspace_deps::manifest_activated_dependencies(manifest_path, metadata_args) {
+            Ok(activated) => activated,
             Err(error) => {
                 tracing::debug!(
                     manifest = %manifest_path.display(),
                     %error,
                     "feature graph parse failed; skipping optional-dep activation check"
                 );
-                std::collections::BTreeSet::new()
+                workspace_deps::ManifestActivatedDependencies::default()
             }
         };
     // Only `[dependencies]` participate in the resolver's seed search.
@@ -3869,50 +4673,120 @@ async fn collect_dependencies_from_manifest(
         .get("dependencies")
         .and_then(toml_edit::Item::as_table_like)
     else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut path_children = Vec::new();
+
     for (name, item) in table.iter() {
-        let Some(req) = extract_dependency_req(item) else {
-            continue;
-        };
         // Optional dep that no active feature activates? cargo doesn't
         // pin it in `Cargo.lock`, so the resolver shouldn't seed-search
         // for a candidate either — its absence from the closure is
-        // intentional. Including it would reject every otherwise-valid
-        // seed (e.g., bat's `execute` is gated by the `lessopen`
-        // feature, which `default` does not activate; preheat closures
-        // skip it, and so should the resolver request).
-        if dependency_is_optional(item) && !enabled_optional_deps.contains(name) {
+        // intentional.
+        if dependency_is_optional(item) && !activated.enabled_optional_deps.contains(name) {
             continue;
         }
-        let Ok(crate_name) = stow_types::identity::CrateName::parse(name) else {
+
+        let inherited = dependency_uses_workspace(item)
+            .then(|| workspace_deps.get(name))
+            .flatten();
+
+        // Local or workspace `path` dependencies are compiled as workspace/path
+        // crates, never crates.io cache seeds — walk into their manifests so
+        // their active external crates.io dependencies participate instead.
+        let inline_path = extract_dependency_str(item, "path")
+            .map(|raw| workspace_deps::canonicalize_or_original(&manifest_dir.join(raw)));
+        if let Some(dep_dir) = inline_path.or_else(|| inherited.and_then(|w| w.path.clone())) {
+            let (default_features, mut features) = extract_merged_feature_spec(item, inherited);
+            if let Some(propagated) = activated.dep_features.get(name) {
+                features.extend(propagated.iter().cloned());
+            }
+            features.sort();
+            features.dedup();
+            path_children.push((dep_dir.join("Cargo.toml"), default_features, features));
+            continue;
+        }
+
+        // Git and alternative-registry dependencies never resolve from the
+        // crates.io public cache.
+        if extract_dependency_str(item, "git").is_some()
+            || extract_dependency_str(item, "registry").is_some()
+            || inherited.is_some_and(|spec| spec.is_git || spec.is_custom_registry)
+        {
+            continue;
+        }
+
+        let Some(req) =
+            extract_dependency_req(item).or_else(|| inherited.and_then(|spec| spec.req.clone()))
+        else {
             continue;
         };
-        if !seen.insert(crate_name.as_str().to_owned()) {
+        let package_name = extract_dependency_str(item, "package")
+            .or_else(|| inherited.and_then(|spec| spec.package.clone()))
+            .unwrap_or_else(|| name.to_owned());
+        let Ok(crate_name) = stow_types::identity::CrateName::parse(&package_name) else {
+            continue;
+        };
+        let (default_features, mut features) = extract_merged_feature_spec(item, inherited);
+        if default_features {
+            features.push("default".to_owned());
+        }
+        if let Some(propagated) = activated.dep_features.get(name) {
+            features.extend(propagated.iter().cloned());
+        }
+        features.sort();
+        features.dedup();
+
+        if let Some(&existing_index) = index_by_name.get(crate_name.as_str()) {
+            let existing = &mut out[existing_index];
+            existing.features.extend(features);
+            existing.features.sort();
+            existing.features.dedup();
             continue;
         }
-        let features = extract_dependency_features(item);
+        let idx = out.len();
+        index_by_name.insert(crate_name.as_str().to_owned(), idx);
         out.push(lockfile_resolver::DirectDependency {
             crate_name,
             req,
             features,
         });
     }
-    Ok(())
+    Ok(path_children)
+}
+
+fn dependency_bool_field(item: &toml_edit::Item, field: &str) -> Option<bool> {
+    match item {
+        toml_edit::Item::Value(toml_edit::Value::InlineTable(table)) => {
+            table.get(field).and_then(toml_edit::Value::as_bool)
+        }
+        toml_edit::Item::Table(table) => table
+            .get(field)
+            .and_then(toml_edit::Item::as_value)
+            .and_then(toml_edit::Value::as_bool),
+        _ => None,
+    }
 }
 
 fn dependency_is_optional(item: &toml_edit::Item) -> bool {
+    dependency_bool_field(item, "optional").unwrap_or(false)
+}
+
+fn dependency_uses_workspace(item: &toml_edit::Item) -> bool {
+    dependency_bool_field(item, "workspace").unwrap_or(false)
+}
+
+fn extract_dependency_str(item: &toml_edit::Item, field: &str) -> Option<String> {
     match item {
         toml_edit::Item::Value(toml_edit::Value::InlineTable(table)) => table
-            .get("optional")
-            .and_then(toml_edit::Value::as_bool)
-            .unwrap_or(false),
+            .get(field)
+            .and_then(toml_edit::Value::as_str)
+            .map(str::to_owned),
         toml_edit::Item::Table(table) => table
-            .get("optional")
-            .and_then(|item| item.as_value())
-            .and_then(toml_edit::Value::as_bool)
-            .unwrap_or(false),
-        _ => false,
+            .get(field)
+            .and_then(toml_edit::Item::as_str)
+            .map(str::to_owned),
+        _ => None,
     }
 }
 
@@ -3946,42 +4820,31 @@ fn expand_member_pattern(workspace_root: &Path, pattern: &str) -> Vec<PathBuf> {
 fn extract_dependency_req(item: &toml_edit::Item) -> Option<String> {
     match item {
         toml_edit::Item::Value(toml_edit::Value::String(value)) => Some(value.value().clone()),
-        toml_edit::Item::Value(toml_edit::Value::InlineTable(table)) => table
-            .get("version")
-            .and_then(|value| value.as_str())
-            .map(str::to_owned),
-        toml_edit::Item::Table(table) => table
-            .get("version")
-            .and_then(|item| item.as_str())
-            .map(str::to_owned),
-        _ => None,
+        _ => extract_dependency_str(item, "version"),
     }
 }
 
-fn extract_dependency_features(item: &toml_edit::Item) -> Vec<String> {
-    let (features_array, default_features_default) = match item {
-        toml_edit::Item::Value(toml_edit::Value::String(_)) => return vec!["default".to_owned()],
+fn extract_dependency_feature_spec(item: &toml_edit::Item) -> (bool, Vec<String>) {
+    let (features_array, default_features) = match item {
+        toml_edit::Item::Value(toml_edit::Value::String(_)) => return (true, Vec::new()),
         toml_edit::Item::Value(toml_edit::Value::InlineTable(table)) => (
-            table.get("features").and_then(|value| value.as_array()),
+            table.get("features").and_then(toml_edit::Value::as_array),
             table
                 .get("default-features")
                 .and_then(toml_edit::Value::as_bool)
                 .unwrap_or(true),
         ),
         toml_edit::Item::Table(table) => (
-            table.get("features").and_then(|item| item.as_array()),
+            table.get("features").and_then(toml_edit::Item::as_array),
             table
                 .get("default-features")
-                .and_then(|item| item.as_value())
+                .and_then(toml_edit::Item::as_value)
                 .and_then(toml_edit::Value::as_bool)
                 .unwrap_or(true),
         ),
-        _ => return Vec::new(),
+        _ => return (false, Vec::new()),
     };
     let mut features = Vec::new();
-    if default_features_default {
-        features.push("default".to_owned());
-    }
     if let Some(array) = features_array {
         for entry in array {
             if let Some(value) = entry.as_str() {
@@ -3991,7 +4854,30 @@ fn extract_dependency_features(item: &toml_edit::Item) -> Vec<String> {
     }
     features.sort();
     features.dedup();
-    features
+    (default_features, features)
+}
+
+fn extract_merged_feature_spec(
+    item: &toml_edit::Item,
+    inherited: Option<&WorkspaceDepSpec>,
+) -> (bool, Vec<String>) {
+    let (item_default_opt, item_features) = match item {
+        toml_edit::Item::Value(toml_edit::Value::String(_)) => (Some(true), Vec::new()),
+        _ => (
+            dependency_bool_field(item, "default-features"),
+            extract_dependency_feature_spec(item).1,
+        ),
+    };
+    let default_features = match (item_default_opt, inherited) {
+        (Some(explicit), _) => explicit,
+        (None, Some(spec)) => spec.default_features,
+        (None, None) => true,
+    };
+    let mut features = inherited.map_or_else(Vec::new, |spec| spec.features.clone());
+    features.extend(item_features);
+    features.sort();
+    features.dedup();
+    (default_features, features)
 }
 
 /// Run `cargo metadata --locked --no-deps --offline` against the pinned
@@ -4524,9 +5410,11 @@ trait UpgradeRunner {
 
 struct MirrorUpgradeRunner<'a> {
     mirror: &'a WorkspaceMirror,
+    env: &'a SessionEnv,
     manifest_path: PathBuf,
     lockfile_path: PathBuf,
     current_versions: BTreeMap<String, BTreeSet<semver::Version>>,
+    allow_online: bool,
 }
 
 impl UpgradeRunner for MirrorUpgradeRunner<'_> {
@@ -4537,9 +5425,11 @@ impl UpgradeRunner for MirrorUpgradeRunner<'_> {
         async move {
             let attempt = try_apply_upgrade(
                 self.mirror,
+                self.env,
                 &self.manifest_path,
                 &self.current_versions,
                 upgrade,
+                self.allow_online,
             )
             .await?;
             if matches!(attempt, UpgradeAttempt::Applied | UpgradeAttempt::Deferred) {
@@ -4600,8 +5490,10 @@ async fn run_upgrade_passes<R: UpgradeRunner>(
 
 async fn apply_selected_upgrades(
     project: &ProjectFacts,
+    env: &SessionEnv,
     mirror: &WorkspaceMirror,
     selected: &[CompatibleUpgrade],
+    allow_online: bool,
 ) -> stow_types::error::Result<usize> {
     let started = Instant::now();
     let mut ordered = selected.to_vec();
@@ -4621,9 +5513,11 @@ async fn apply_selected_upgrades(
     let current_versions = load_current_lockfile_versions(&lockfile_path).await?;
     let mut runner = MirrorUpgradeRunner {
         mirror,
+        env,
         manifest_path,
         lockfile_path,
         current_versions,
+        allow_online,
     };
     let summary = run_upgrade_passes(ordered, &mut runner).await?;
 
@@ -4673,13 +5567,58 @@ fn classify_failed_upgrade_stderr(stderr: &str) -> UpgradeAttempt {
     }
 }
 
+fn stderr_may_need_online_index_refresh(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("--offline")
+        || lower.contains("attempting to make an http request")
+        || lower.contains("failed to select a version")
+        || lower.contains("did not match any")
+        || lower.contains("no matching package")
+}
+
+async fn run_cargo_update_precise(
+    mirror: &WorkspaceMirror,
+    env: &SessionEnv,
+    manifest_path: &Path,
+    package_spec: &str,
+    precise: &str,
+    offline: bool,
+) -> stow_types::error::Result<std::process::Output> {
+    let mut command = Command::new("cargo");
+    command
+        .env_clear()
+        .envs(env.environ().iter().map(|(key, value)| (key, value)))
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+        .arg("update");
+    if offline {
+        command.arg("--offline");
+    }
+    command
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .arg("-p")
+        .arg(package_spec)
+        .arg("--precise")
+        .arg(precise)
+        .current_dir(mirror.current_dir())
+        .output()
+        .await
+        .wrap_err_with(|| format!("run cargo update for {package_spec}"))
+}
+
 /// One `cargo update --precise` attempt for `upgrade` against the mirror's
-/// current lockfile state.
+/// current lockfile state. Tries `--offline` first and retries once online
+/// when allowed and the local sparse index cache lacks the target version.
 async fn try_apply_upgrade(
     mirror: &WorkspaceMirror,
+    env: &SessionEnv,
     manifest_path: &Path,
     current_versions: &BTreeMap<String, BTreeSet<semver::Version>>,
     upgrade: &CompatibleUpgrade,
+    allow_online: bool,
 ) -> stow_types::error::Result<UpgradeAttempt> {
     let current = current_versions
         .get(&upgrade.crate_name)
@@ -4705,25 +5644,34 @@ async fn try_apply_upgrade(
     }
 
     let package_spec = format!("{}@{}", upgrade.crate_name, upgrade.from_version);
-    let output = Command::new("cargo")
-        .arg("update")
-        .arg("--offline")
-        .arg("--manifest-path")
-        .arg(manifest_path)
-        .arg("-p")
-        .arg(&package_spec)
-        .arg("--precise")
-        .arg(upgrade.to_version.to_string())
-        .current_dir(mirror.current_dir())
-        .output()
-        .await
-        .wrap_err_with(|| format!("run cargo update for {package_spec}"))?;
+    let precise = upgrade.to_version.to_string();
+    let mut output =
+        run_cargo_update_precise(mirror, env, manifest_path, &package_spec, &precise, true).await?;
     if output.status.success() {
         return Ok(UpgradeAttempt::Applied);
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    let attempt = classify_failed_upgrade_stderr(&stderr);
+    let mut stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let mut attempt = classify_failed_upgrade_stderr(&stderr);
+    if allow_online
+        && attempt != UpgradeAttempt::Yanked
+        && stderr_may_need_online_index_refresh(&stderr)
+    {
+        tracing::debug!(
+            crate_name = %upgrade.crate_name,
+            from_version = %upgrade.from_version,
+            to_version = %upgrade.to_version,
+            "offline cargo update missed target version; retrying with sparse index refresh"
+        );
+        output =
+            run_cargo_update_precise(mirror, env, manifest_path, &package_spec, &precise, false)
+                .await?;
+        if output.status.success() {
+            return Ok(UpgradeAttempt::Applied);
+        }
+        stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        attempt = classify_failed_upgrade_stderr(&stderr);
+    }
     match attempt {
         UpgradeAttempt::Yanked => {
             tracing::debug!(
@@ -5759,6 +6707,7 @@ async fn coarse_cache_policy_entries(
             &project.manifest_path,
             &project.workspace_root,
             &project.metadata_args,
+            &project.cargo_args,
         )
         .await?;
         let direct: std::collections::BTreeSet<String> = direct
@@ -8629,5 +9578,296 @@ mod tests {
             ],
         );
         assert_eq!(super::predicted_cached_after_upgrades(&mixed), 31);
+    }
+
+    fn setup_workspace_direct_deps_fixture() -> tempfile::TempDir {
+        let ws = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(ws.path().join("crates/core/src")).expect("core dir");
+        std::fs::create_dir_all(ws.path().join("crates/opt/src")).expect("opt dir");
+
+        std::fs::write(
+            ws.path().join("Cargo.toml"),
+            r#"
+[package]
+name = "root-app"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = ["crates/core", "crates/opt"]
+
+[workspace.dependencies]
+ws_serde = { version = "1.0", package = "serde", features = ["derive"] }
+ws_git = { git = "https://example.com/private.git" }
+ws_custom = { version = "1.0", registry = "corp" }
+
+[features]
+pcre2 = ["dep:opt-crate"]
+
+[dependencies]
+anyhow = "1.0"
+core-crate = { version = "0.1", path = "crates/core", features = ["extra"] }
+opt-crate = { version = "0.1", path = "crates/opt", optional = true }
+ws_serde = { workspace = true, features = ["rc"] }
+ws_git = { workspace = true }
+ws_custom = { workspace = true }
+renamed = { package = "memchr", version = "2.7", default-features = false }
+"#,
+        )
+        .expect("root manifest");
+        std::fs::write(
+            ws.path().join("crates/core/Cargo.toml"),
+            r#"
+[package]
+name = "core-crate"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+extra = ["dep:regex"]
+
+[dependencies]
+bstr = "1.9"
+regex = { version = "1.10", optional = true }
+"#,
+        )
+        .expect("core manifest");
+        std::fs::write(
+            ws.path().join("crates/opt/Cargo.toml"),
+            r#"
+[package]
+name = "opt-crate"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+pcre2 = "0.2"
+"#,
+        )
+        .expect("opt manifest");
+        ws
+    }
+
+    #[tokio::test]
+    async fn collect_user_direct_dependencies_filters_path_git_inactive_members_and_resolves_workspace_renames()
+     {
+        let ws = setup_workspace_direct_deps_fixture();
+        let root_manifest = ws.path().join("Cargo.toml");
+        let default_deps = super::collect_user_direct_dependencies(
+            &root_manifest,
+            ws.path(),
+            &super::MetadataArgs::default(),
+            &[],
+        )
+        .await
+        .expect("default direct deps");
+        let by_name: std::collections::BTreeMap<&str, &crate::lockfile_resolver::DirectDependency> =
+            default_deps
+                .iter()
+                .map(|dep| (dep.crate_name.as_str(), dep))
+                .collect();
+        let names: Vec<&str> = by_name.keys().copied().collect();
+        assert_eq!(names, vec!["anyhow", "bstr", "memchr", "regex", "serde"]);
+        assert_eq!(by_name["memchr"].features, Vec::<String>::new());
+        assert_eq!(
+            by_name["serde"].features,
+            vec!["default".to_owned(), "derive".to_owned(), "rc".to_owned()]
+        );
+
+        let with_pcre2_meta = super::MetadataArgs {
+            features: vec!["pcre2".to_owned()],
+            ..super::MetadataArgs::default()
+        };
+        let with_pcre2_deps = super::collect_user_direct_dependencies(
+            &root_manifest,
+            ws.path(),
+            &with_pcre2_meta,
+            &[OsString::from("--features"), OsString::from("pcre2")],
+        )
+        .await
+        .expect("pcre2 direct deps");
+        let mut with_pcre2_names: Vec<&str> = with_pcre2_deps
+            .iter()
+            .map(|dep| dep.crate_name.as_str())
+            .collect();
+        with_pcre2_names.sort_unstable();
+        assert_eq!(
+            with_pcre2_names,
+            vec!["anyhow", "bstr", "memchr", "pcre2", "regex", "serde"]
+        );
+
+        let workspace_deps = super::collect_user_direct_dependencies(
+            &root_manifest,
+            ws.path(),
+            &super::MetadataArgs::default(),
+            &[OsString::from("--workspace")],
+        )
+        .await
+        .expect("workspace direct deps");
+        let mut workspace_names: Vec<&str> = workspace_deps
+            .iter()
+            .map(|dep| dep.crate_name.as_str())
+            .collect();
+        workspace_names.sort_unstable();
+        assert_eq!(
+            workspace_names,
+            vec!["anyhow", "bstr", "memchr", "pcre2", "regex", "serde"]
+        );
+    }
+
+    #[test]
+    fn user_invoked_offline_and_offline_download_miss_detection() {
+        let env_online = crate::session_env::SessionEnv::new(Vec::new(), PathBuf::from("."));
+        let env_offline = crate::session_env::SessionEnv::new(
+            vec![(OsString::from("CARGO_NET_OFFLINE"), OsString::from("true"))],
+            PathBuf::from("."),
+        );
+        let env_offline_false = crate::session_env::SessionEnv::new(
+            vec![(OsString::from("CARGO_NET_OFFLINE"), OsString::from("false"))],
+            PathBuf::from("."),
+        );
+
+        let base = project_facts();
+        assert!(!super::user_invoked_offline(&base, &env_online));
+        assert!(super::user_invoked_offline(&base, &env_offline));
+        assert!(!super::user_invoked_offline(&base, &env_offline_false));
+
+        let with_offline = ProjectFacts {
+            cargo_args: vec![OsString::from("--offline")],
+            ..project_facts()
+        };
+        assert!(super::user_invoked_offline(&with_offline, &env_online));
+
+        let with_frozen = ProjectFacts {
+            cargo_args: vec![OsString::from("--frozen")],
+            ..project_facts()
+        };
+        assert!(super::user_invoked_offline(&with_frozen, &env_online));
+
+        let after_separator = ProjectFacts {
+            cargo_args: vec![OsString::from("--"), OsString::from("--offline")],
+            ..project_facts()
+        };
+        assert!(!super::user_invoked_offline(&after_separator, &env_online));
+
+        let offline_miss = stow_types::stow_error!(
+            "error: failed to download `anyhow v1.0.105`\nCaused by:\n  attempting to make an HTTP request, but --offline was specified"
+        );
+        assert!(super::error_is_offline_download_miss(&offline_miss));
+        let other_error = stow_types::stow_error!("error: failed to select a version for `serde`");
+        assert!(!super::error_is_offline_download_miss(&other_error));
+        assert!(super::stderr_may_need_online_index_refresh(
+            "error: failed to select a version for the requirement `anyhow = \"^1.0\"`"
+        ));
+        assert!(super::stderr_may_need_online_index_refresh(
+            "attempting to make an HTTP request, but --offline was specified"
+        ));
+        assert!(!super::stderr_may_need_online_index_refresh(
+            "error: manifest path does not exist"
+        ));
+    }
+
+    #[tokio::test]
+    async fn upgrade_stamp_digest_and_bounded_multi_digest_stamps() {
+        let project = project_facts();
+        let manifests = vec![(PathBuf::from("Cargo.toml"), b"name = \"app\"\n".to_vec())];
+        let up_a = test_upgrade_candidate(
+            "anyhow",
+            "1.0.104",
+            "1.0.105",
+            super::DIRECT_DEPENDENCY_DEPTH,
+            0,
+            1,
+        );
+        let up_b = test_upgrade_candidate(
+            "serde",
+            "1.0.210",
+            "1.0.219",
+            super::DIRECT_DEPENDENCY_DEPTH,
+            0,
+            4,
+        );
+
+        let base = super::compute_upgrade_stamp_digest(
+            &project,
+            "build",
+            &[],
+            Some("sha256:aaa"),
+            None,
+            &manifests,
+            &[up_a.clone(), up_b.clone()],
+            false,
+            true,
+        );
+        let reordered_and_display_flags = super::compute_upgrade_stamp_digest(
+            &project,
+            "build",
+            &[
+                OsString::from("--timings"),
+                OsString::from("-vv"),
+                OsString::from("-j"),
+                OsString::from("4"),
+                OsString::from("--color=always"),
+                OsString::from("--target-dir"),
+                OsString::from("/tmp/alt"),
+            ],
+            Some("sha256:aaa"),
+            None,
+            &manifests,
+            &[up_b.clone(), up_a.clone()],
+            false,
+            true,
+        );
+        assert_eq!(
+            base, reordered_and_display_flags,
+            "display/scheduling flags and selected upgrade order must not split upgrade stamps"
+        );
+
+        let different_slice = super::compute_upgrade_stamp_digest(
+            &project,
+            "build",
+            &[],
+            Some("sha256:bbb"),
+            None,
+            &manifests,
+            &[up_a.clone(), up_b.clone()],
+            false,
+            true,
+        );
+        assert_ne!(base, different_slice);
+
+        let offline = super::compute_upgrade_stamp_digest(
+            &project,
+            "build",
+            &[],
+            Some("sha256:aaa"),
+            None,
+            &manifests,
+            &[up_a, up_b],
+            true,
+            true,
+        );
+        assert_ne!(base, offline);
+
+        // Multiple per-digest stamp files coexist and `prune_stamp_dir` keeps
+        // at most `MAX_PINNED_STAMPS_PER_WORKSPACE`.
+        let dir = tempfile::tempdir().expect("stamp dir");
+        for i in 0..(super::MAX_PINNED_STAMPS_PER_WORKSPACE + 4) {
+            let digest = format!("digest-{i:04}");
+            let path = dir.path().join(format!("{digest}.json"));
+            super::write_pinned_resolver_stamp(
+                &path,
+                &digest,
+                super::CachedResolverOutcome::Rejected,
+            )
+            .await;
+        }
+        let remaining: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .expect("read stamp dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(remaining.len(), super::MAX_PINNED_STAMPS_PER_WORKSPACE);
     }
 }

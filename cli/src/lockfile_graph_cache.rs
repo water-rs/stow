@@ -58,14 +58,13 @@ pub fn normalized_args(action: &str, cargo_args: &[OsString]) -> Vec<Vec<u8>> {
         if (action == "test" || action == "bench") && !arg.starts_with(b"-") {
             continue;
         }
-        // The output directory picks where artifacts land, never which
-        // units the graph holds — a fresh `--target-dir` must not mint
-        // a fresh key, in either spelling (stow#617).
-        if arg == b"--target-dir" {
+        // Output, display, and scheduling flags never change which units or
+        // dependency versions Cargo resolves (stow#617).
+        if is_graph_invariant_valued_flag(arg) {
             index += 1;
             continue;
         }
-        if arg.starts_with(b"--target-dir=") {
+        if is_graph_invariant_inline_flag(arg) {
             continue;
         }
         normalized.push(arg.to_vec());
@@ -75,6 +74,33 @@ pub fn normalized_args(action: &str, cargo_args: &[OsString]) -> Vec<Vec<u8>> {
         }
     }
     normalized
+}
+
+const fn is_graph_invariant_valued_flag(arg: &[u8]) -> bool {
+    matches!(
+        arg,
+        b"--target-dir" | b"-j" | b"--jobs" | b"--color" | b"--message-format"
+    )
+}
+
+fn is_graph_invariant_inline_flag(arg: &[u8]) -> bool {
+    if matches!(
+        arg,
+        b"--timings" | b"--verbose" | b"-q" | b"--quiet" | b"--keep-going"
+    ) {
+        return true;
+    }
+    if arg.len() >= 2 && arg[0] == b'-' && arg[1..].iter().all(|&byte| byte == b'v') {
+        return true;
+    }
+    if arg.starts_with(b"-j") && arg.len() > 2 {
+        return true;
+    }
+    arg.starts_with(b"--target-dir=")
+        || arg.starts_with(b"--timings=")
+        || arg.starts_with(b"--jobs=")
+        || arg.starts_with(b"--color=")
+        || arg.starts_with(b"--message-format=")
 }
 
 /// Fingerprint key for one wrapped cargo invocation — every input the
@@ -448,6 +474,30 @@ mod tests {
             key(&[], &["--target-dir=/a"]),
             key(&[], &["--target-dir=/b"]),
         );
+        for args in [
+            &["--timings"][..],
+            &["--timings=html"][..],
+            &["-v"][..],
+            &["-vv"][..],
+            &["--verbose"][..],
+            &["-q"][..],
+            &["--quiet"][..],
+            &["--keep-going"][..],
+            &["-j", "4"][..],
+            &["-j4"][..],
+            &["--jobs", "8"][..],
+            &["--jobs=8"][..],
+            &["--color", "never"][..],
+            &["--color=always"][..],
+            &["--message-format", "short"][..],
+            &["--message-format=json"][..],
+        ] {
+            assert_eq!(
+                key(&[], &[]),
+                key(&[], args),
+                "display/scheduling args {args:?} must not split the graph cache key"
+            );
+        }
 
         // Graph inputs: different values, different keys.
         assert_ne!(
