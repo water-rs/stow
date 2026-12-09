@@ -22,6 +22,9 @@ pub struct SessionEnv {
     /// resolved from `environ` the way cargo does. `None` when neither
     /// `CARGO_HOME` nor a home directory is available.
     cargo_home: Option<PathBuf>,
+    /// Coordinates daemon-side child spawns against concurrent executable
+    /// writes on Unix (`ETXTBSY`).
+    exec_write_gate: crate::wrapper_shim::ExecWriteGate,
 }
 
 impl SessionEnv {
@@ -40,7 +43,22 @@ impl SessionEnv {
             environ,
             cwd,
             cargo_home,
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         }
+    }
+
+    /// Attach the daemon's process-wide executable-write / spawn gate to this
+    /// session environment.
+    #[must_use]
+    pub fn with_exec_write_gate(mut self, gate: crate::wrapper_shim::ExecWriteGate) -> Self {
+        self.exec_write_gate = gate;
+        self
+    }
+
+    /// The executable-write / spawn gate carried by this session environment.
+    #[must_use]
+    pub const fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
+        &self.exec_write_gate
     }
 
     /// The environment and working directory of this process: what a
@@ -145,6 +163,38 @@ impl SessionEnv {
             .current_dir(&self.cwd);
         Ok(command)
     }
+
+    /// Run `command` capturing `stdout` and `stderr`, holding this
+    /// environment's [`ExecWriteGate`](crate::wrapper_shim::ExecWriteGate)
+    /// only across `spawn()` and never while waiting for the child.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from spawning or collecting output from `command`.
+    pub async fn output_command(
+        &self,
+        command: &mut async_process::Command,
+    ) -> std::io::Result<std::process::Output> {
+        output_async_command(&self.exec_write_gate, command).await
+    }
+}
+
+/// Run an `async_process::Command` capturing `stdout` and `stderr`, holding
+/// `gate` only across `spawn()` and releasing it before awaiting child output.
+///
+/// # Errors
+///
+/// Propagates any error from spawning or collecting output from `command`.
+pub async fn output_async_command(
+    gate: &crate::wrapper_shim::ExecWriteGate,
+    command: &mut async_process::Command,
+) -> std::io::Result<std::process::Output> {
+    command
+        .stdin(async_process::Stdio::null())
+        .stdout(async_process::Stdio::piped())
+        .stderr(async_process::Stdio::piped());
+    let child = gate.spawn_process(|| command.spawn())?;
+    child.output().await
 }
 
 /// The system as a program lookup sees it from inside one build's

@@ -589,12 +589,10 @@ impl BuildToolchain {
     pub async fn native_cpu(&self) -> Option<&str> {
         self.native_cpu
             .get_or_init(|| async {
+                let mut cmd = self.env.command(&self.rustc).ok()?;
+                cmd.arg("--print").arg("target-cpus");
                 self.env
-                    .command(&self.rustc)
-                    .ok()?
-                    .arg("--print")
-                    .arg("target-cpus")
-                    .output()
+                    .output_command(&mut cmd)
                     .await
                     .ok()
                     .filter(|output| output.status.success())

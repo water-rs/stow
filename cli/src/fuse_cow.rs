@@ -47,8 +47,8 @@ pub const COW_INTERNAL_PREFIX: &str = ".stow-cow-";
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    FuseMount, ensure_mounted, gc_unreferenced_blobs, is_fuse_mount, recover_stale_mount,
-    try_virtual_clone,
+    FuseMount, ensure_mounted_with_gate, gc_unreferenced_blobs, is_fuse_mount, recover_stale_mount,
+    recover_stale_mount_with_gate, try_virtual_clone,
 };
 
 /// Handle to an active FUSE mount for one cache directory. Dropping it
@@ -57,11 +57,15 @@ pub use linux::{
 #[derive(Debug)]
 pub struct FuseMount;
 
-/// Mount `<cache_dir>/build-dir/` when `enabled` is true on a Linux
-/// non-copy-on-write filesystem. Inert on non-Linux platforms.
+/// Mount `<cache_dir>/build-dir/` coordinating helper spawns through `gate`.
+/// Inert on non-Linux platforms.
 #[cfg(not(target_os = "linux"))]
 #[must_use]
-pub const fn ensure_mounted(_cache_dir: &Path, _enabled: bool) -> Option<Arc<FuseMount>> {
+pub fn ensure_mounted_with_gate(
+    _cache_dir: &Path,
+    _enabled: bool,
+    _gate: crate::wrapper_shim::ExecWriteGate,
+) -> Option<Arc<FuseMount>> {
     None
 }
 
@@ -82,6 +86,21 @@ pub const fn is_fuse_mount(_path: &Path) -> bool {
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::unnecessary_wraps)]
 pub const fn recover_stale_mount(_cache_dir: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Like [`recover_stale_mount`], coordinating `fusermount` through `gate`.
+/// Inert on non-Linux platforms.
+///
+/// # Errors
+///
+/// Never fails on non-Linux platforms.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+pub const fn recover_stale_mount_with_gate(
+    _cache_dir: &Path,
+    _gate: &crate::wrapper_shim::ExecWriteGate,
+) -> io::Result<bool> {
     Ok(false)
 }
 
@@ -165,17 +184,24 @@ mod linux {
     pub struct FuseMount {
         mountpoint: PathBuf,
         session: Mutex<Option<BackgroundSession>>,
+        exec_write_gate: crate::wrapper_shim::ExecWriteGate,
     }
 
     impl FuseMount {
         /// Mount a FUSE virtual copy-on-write overlay at `mountpoint` backed by
-        /// `backing_dir`, allowing virtual clones from files under `cache_dir`.
+        /// `backing_dir`, allowing virtual clones from files under `cache_dir`,
+        /// coordinating `fusermount` spawns through `exec_write_gate`.
         ///
         /// # Errors
         ///
         /// Returns an I/O error if directories cannot be prepared or the FUSE
         /// session fails to mount.
-        pub fn mount(cache_dir: &Path, mountpoint: &Path, backing_dir: &Path) -> io::Result<Self> {
+        pub fn mount_with_gate(
+            cache_dir: &Path,
+            mountpoint: &Path,
+            backing_dir: &Path,
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+        ) -> io::Result<Self> {
             std::fs::create_dir_all(mountpoint)?;
             std::fs::create_dir_all(backing_dir.join(COW_BLOBS_DIR))?;
 
@@ -208,11 +234,13 @@ mod linux {
             config.n_threads = Some(threads);
             config.clone_fd = true;
 
-            let session = fuser::spawn_mount(fs, mountpoint, &config)?;
+            let session =
+                exec_write_gate.spawn_process(|| fuser::spawn_mount(fs, mountpoint, &config))?;
             let _ = notifier.set(session.notifier());
             Ok(Self {
                 mountpoint: mountpoint.to_path_buf(),
                 session: Mutex::new(Some(session)),
+                exec_write_gate,
             })
         }
 
@@ -229,7 +257,7 @@ mod linux {
                 drop(session);
             }
             if is_fuse_mount(&self.mountpoint) || is_stale_fuse_mount(&self.mountpoint) {
-                let _ = lazy_unmount(&self.mountpoint);
+                let _ = lazy_unmount(&self.mountpoint, &self.exec_write_gate);
             }
         }
     }
@@ -241,14 +269,19 @@ mod linux {
     }
 
     /// Ensure `<cache_dir>/build-dir/` is mounted with FUSE virtual copy-on-write when
-    /// `enabled` is true and the underlying filesystem lacks native reflinks.
+    /// `enabled` is true and the underlying filesystem lacks native reflinks,
+    /// coordinating `fusermount` helper spawns through `exec_write_gate`.
     ///
     /// Returns `None` when disabled, when the filesystem already supports
     /// native copy-on-write (`btrfs`/`xfs`), when a live `cargo` build already holds a
     /// lock on an unmounted `build-dir/`, or when `/dev/fuse` / `fusermount`
     /// is unavailable (logging a warning once and falling back to byte copies).
     #[must_use]
-    pub fn ensure_mounted(cache_dir: &Path, enabled: bool) -> Option<Arc<FuseMount>> {
+    pub fn ensure_mounted_with_gate(
+        cache_dir: &Path,
+        enabled: bool,
+        exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+    ) -> Option<Arc<FuseMount>> {
         if !enabled {
             return None;
         }
@@ -278,7 +311,7 @@ mod linux {
         let mountpoint = cache_dir.join(BUILD_DIR_PARENT);
         let backing_dir = cache_dir.join(BUILD_DIR_BACKING);
 
-        if let Err(error) = recover_stale_mount(cache_dir) {
+        if let Err(error) = recover_stale_mount_with_gate(cache_dir, &exec_write_gate) {
             tracing::warn!(
                 %error,
                 mountpoint = %mountpoint.display(),
@@ -325,7 +358,7 @@ mod linux {
             }
         }
 
-        match FuseMount::mount(cache_dir, &mountpoint, &backing_dir) {
+        match FuseMount::mount_with_gate(cache_dir, &mountpoint, &backing_dir, exec_write_gate) {
             Ok(mount) => {
                 tracing::info!(
                     mountpoint = %mountpoint.display(),
@@ -492,6 +525,19 @@ mod linux {
     /// Returns the unmount error if `fusermount3 -uz` / `fusermount -uz`
     /// cannot clear the stale mountpoint.
     pub fn recover_stale_mount(cache_dir: &Path) -> io::Result<bool> {
+        recover_stale_mount_with_gate(cache_dir, &crate::wrapper_shim::ExecWriteGate::default())
+    }
+
+    /// Like [`recover_stale_mount`], coordinating `fusermount` through `gate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unmount error if `fusermount3 -uz` / `fusermount -uz`
+    /// cannot clear the stale mountpoint.
+    pub fn recover_stale_mount_with_gate(
+        cache_dir: &Path,
+        gate: &crate::wrapper_shim::ExecWriteGate,
+    ) -> io::Result<bool> {
         let mountpoint = cache_dir.join(BUILD_DIR_PARENT);
         if !is_stale_fuse_mount(&mountpoint) {
             return Ok(false);
@@ -500,7 +546,7 @@ mod linux {
             mountpoint = %mountpoint.display(),
             "detected stale FUSE mount (ENOTCONN); unmounting"
         );
-        lazy_unmount(&mountpoint)?;
+        lazy_unmount(&mountpoint, gate)?;
         Ok(true)
     }
 
@@ -522,14 +568,19 @@ mod linux {
         Ok(unsafe { stat.assume_init() }.f_type as libc::c_long)
     }
 
-    fn lazy_unmount(mountpoint: &Path) -> io::Result<()> {
+    fn lazy_unmount(
+        mountpoint: &Path,
+        gate: &crate::wrapper_shim::ExecWriteGate,
+    ) -> io::Result<()> {
         let tool = find_fusermount().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "neither fusermount3 nor fusermount found",
             )
         })?;
-        let status = Command::new(tool).arg("-uz").arg(mountpoint).status()?;
+        let mut command = Command::new(tool);
+        command.arg("-uz").arg(mountpoint);
+        let status = gate.status_command(&mut command)?;
         if status.success() {
             Ok(())
         } else {
@@ -3830,8 +3881,13 @@ mod linux {
 
             let mountpoint = cache_dir.join(BUILD_DIR_PARENT);
             let backing_dir = cache_dir.join(BUILD_DIR_BACKING);
-            let mount =
-                FuseMount::mount(cache_dir, &mountpoint, &backing_dir).expect("mount FUSE CoW");
+            let mount = FuseMount::mount_with_gate(
+                cache_dir,
+                &mountpoint,
+                &backing_dir,
+                crate::wrapper_shim::ExecWriteGate::default(),
+            )
+            .expect("mount FUSE CoW");
             assert!(is_fuse_mount(&mountpoint));
 
             // Materialize the same cached artifact into two separate worktrees.
@@ -3896,8 +3952,13 @@ mod linux {
             // Daemon restart (unmount + remount) preserves wt2 and its mtime.
             mount.unmount();
             assert!(!is_fuse_mount(&mountpoint));
-            let remount =
-                FuseMount::mount(cache_dir, &mountpoint, &backing_dir).expect("remount FUSE CoW");
+            let remount = FuseMount::mount_with_gate(
+                cache_dir,
+                &mountpoint,
+                &backing_dir,
+                crate::wrapper_shim::ExecWriteGate::default(),
+            )
+            .expect("remount FUSE CoW");
             assert_eq!(std::fs::read(&wt2).expect("wt2 survives restart"), payload);
             assert_eq!(
                 std::fs::metadata(&wt2)

@@ -576,6 +576,7 @@ pub async fn discover_unit_inputs(
     file_hashes: &ToolchainFileHashCache,
     manifest_dir: Option<&Path>,
     cwd: Option<&Path>,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> Result<DiscoveredInputs, String> {
     let rustc = rustc.to_path_buf();
     let parsed = parsed.clone();
@@ -583,6 +584,7 @@ pub async fn discover_unit_inputs(
     let file_hashes = file_hashes.clone();
     let manifest_dir = manifest_dir.map(Path::to_path_buf);
     let cwd = cwd.map(Path::to_path_buf);
+    let exec_write_gate = exec_write_gate.clone();
 
     tokio::task::spawn_blocking(move || {
         discover_unit_inputs_blocking(
@@ -592,6 +594,7 @@ pub async fn discover_unit_inputs(
             &file_hashes,
             manifest_dir.as_deref(),
             cwd.as_deref(),
+            &exec_write_gate,
         )
     })
     .await
@@ -613,6 +616,7 @@ fn run_rustc_dep_info_probe(
     parsed: &ParsedRustcArgs,
     invocation_env: &InvocationEnv,
     cwd: Option<&Path>,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> Result<ParsedDepInfo, String> {
     let temp = tempfile::Builder::new()
         .prefix("stow-dep-info-")
@@ -652,9 +656,18 @@ fn run_rustc_dep_info_probe(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let output = command.output().map_err(|error| {
+    let child = exec_write_gate
+        .spawn_command(&mut command)
+        .map_err(|error| {
+            format!(
+                "spawn rustc dep-info probe `{}` for `{}`: {error}",
+                rustc.display(),
+                parsed.crate_name
+            )
+        })?;
+    let output = child.wait_with_output().map_err(|error| {
         format!(
-            "spawn rustc dep-info probe `{}` for `{}`: {error}",
+            "wait on rustc dep-info probe `{}` for `{}`: {error}",
             rustc.display(),
             parsed.crate_name
         )
@@ -733,8 +746,10 @@ pub fn discover_unit_inputs_blocking(
     file_hashes: &ToolchainFileHashCache,
     manifest_dir: Option<&Path>,
     cwd: Option<&Path>,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> Result<DiscoveredInputs, String> {
-    let parsed_dep_info = run_rustc_dep_info_probe(rustc, parsed, invocation_env, cwd)?;
+    let parsed_dep_info =
+        run_rustc_dep_info_probe(rustc, parsed, invocation_env, cwd, exec_write_gate)?;
     finalize_discovered_inputs(parsed_dep_info, parsed, file_hashes, manifest_dir, cwd)
 }
 
@@ -1173,9 +1188,17 @@ mod tests {
         .with_var("PORT", "33333");
 
         let hashes = ToolchainFileHashCache::default();
-        let d1 =
-            discover_unit_inputs_blocking(&rustc, &parsed, &env, &hashes, Some(&pkg), Some(&root))
-                .expect("discover v1");
+        let gate = crate::wrapper_shim::ExecWriteGate::default();
+        let d1 = discover_unit_inputs_blocking(
+            &rustc,
+            &parsed,
+            &env,
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+            &gate,
+        )
+        .expect("discover v1");
         assert!(
             d1.tracked_files.contains(&missing_file),
             "missing rerun-if-changed path must be tracked in .d: {:?}",
@@ -1191,31 +1214,59 @@ mod tests {
 
         // Creating the previously missing rerun-if-changed file changes the digest.
         std::fs::write(&missing_file, "now-exists").expect("create missing file");
-        let d2 =
-            discover_unit_inputs_blocking(&rustc, &parsed, &env, &hashes, Some(&pkg), Some(&root))
-                .expect("discover v2");
+        let d2 = discover_unit_inputs_blocking(
+            &rustc,
+            &parsed,
+            &env,
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+            &gate,
+        )
+        .expect("discover v2");
         assert_ne!(d1.source_digest, d2.source_digest);
 
         // Editing src/target/mod.rs changes the digest.
         std::fs::write(src_target.join("mod.rs"), "pub const T: u32 = 2;\n").expect("edit target");
-        let d3 =
-            discover_unit_inputs_blocking(&rustc, &parsed, &env, &hashes, Some(&pkg), Some(&root))
-                .expect("discover v3");
+        let d3 = discover_unit_inputs_blocking(
+            &rustc,
+            &parsed,
+            &env,
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+            &gate,
+        )
+        .expect("discover v3");
         assert_ne!(d2.source_digest, d3.source_digest);
 
         // Editing nested fixture crate changes the digest.
         std::fs::write(nested_fixture.join("lib.rs"), "pub fn f() -> u32 { 2 }\n")
             .expect("edit nested");
-        let d4 =
-            discover_unit_inputs_blocking(&rustc, &parsed, &env, &hashes, Some(&pkg), Some(&root))
-                .expect("discover v4");
+        let d4 = discover_unit_inputs_blocking(
+            &rustc,
+            &parsed,
+            &env,
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+            &gate,
+        )
+        .expect("discover v4");
         assert_ne!(d3.source_digest, d4.source_digest);
 
         // Editing OUT_DIR/gen.rs changes BOTH source_digest and out_dir_digest.
         std::fs::write(out_dir.join("gen.rs"), "pub const GEN: u32 = 99;\n").expect("edit gen.rs");
-        let d5 =
-            discover_unit_inputs_blocking(&rustc, &parsed, &env, &hashes, Some(&pkg), Some(&root))
-                .expect("discover v5");
+        let d5 = discover_unit_inputs_blocking(
+            &rustc,
+            &parsed,
+            &env,
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+            &gate,
+        )
+        .expect("discover v5");
         assert_ne!(d4.source_digest, d5.source_digest);
         assert_ne!(d4.out_dir_digest, d5.out_dir_digest);
     }
@@ -1270,24 +1321,46 @@ mod tests {
             ..InvocationEnv::in_dir(&root)
         };
         let hashes = ToolchainFileHashCache::default();
-        let d1 =
-            discover_unit_inputs_blocking(&rustc, &parsed, &env, &hashes, Some(&pkg), Some(&root))
-                .expect("discover v1");
+        let gate = crate::wrapper_shim::ExecWriteGate::default();
+        let d1 = discover_unit_inputs_blocking(
+            &rustc,
+            &parsed,
+            &env,
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+            &gate,
+        )
+        .expect("discover v1");
         assert!(d1.tracked_files.contains(&link));
         assert!(!d1.tracked_files.contains(&target_v1));
 
         std::fs::remove_file(&link).expect("rm link");
         std::os::unix::fs::symlink(&target_v2, &link).expect("retarget");
-        let d2 =
-            discover_unit_inputs_blocking(&rustc, &parsed, &env, &hashes, Some(&pkg), Some(&root))
-                .expect("discover v2");
+        let d2 = discover_unit_inputs_blocking(
+            &rustc,
+            &parsed,
+            &env,
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+            &gate,
+        )
+        .expect("discover v2");
         assert_ne!(d1.source_digest, d2.source_digest);
 
         // Broken symlink in rerun-if-changed must fail closed!
         std::fs::remove_file(&link).expect("rm link");
         std::os::unix::fs::symlink(external.join("does-not-exist"), &link).expect("broken link");
-        let err =
-            discover_unit_inputs_blocking(&rustc, &parsed, &env, &hashes, Some(&pkg), Some(&root));
+        let err = discover_unit_inputs_blocking(
+            &rustc,
+            &parsed,
+            &env,
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+            &gate,
+        );
         assert!(err.is_err(), "broken symlink must fail closed: {err:?}");
     }
 }

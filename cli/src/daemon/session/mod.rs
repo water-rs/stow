@@ -231,6 +231,7 @@ impl Session<Cargo> {
         sessions: &Path,
     ) -> Result<Arc<Self>> {
         let cargo_home = SessionEnv::new(build.environ.clone(), build.cwd.clone())
+            .with_exec_write_gate(handles.exec_write_gate().clone())
             .cargo_home()
             .map(Path::to_path_buf);
         let mut initial_dirs = Vec::with_capacity(3);
@@ -269,7 +270,8 @@ impl<O: Origin> Session<O> {
         if !config.cache.reaches_network() {
             return;
         }
-        let env = SessionEnv::new(self.build.environ.clone(), self.build.cwd.clone());
+        let env = SessionEnv::new(self.build.environ.clone(), self.build.cwd.clone())
+            .with_exec_write_gate(self.handles.exec_write_gate().clone());
         let target_dir = self
             .build
             .roots
@@ -298,7 +300,8 @@ impl<O: Origin> Session<O> {
         let no_analysis = Seed::default();
         let seed = origin.driver().map_or(&no_analysis, |driver| &driver.seed);
         let span = tracing::info_span!(crate::daemon::events::SESSION_SPAN, session = %id);
-        let env = SessionEnv::new(build.environ.clone(), build.cwd.clone());
+        let env = SessionEnv::new(build.environ.clone(), build.cwd.clone())
+            .with_exec_write_gate(handles.exec_write_gate().clone());
         let toolchain = BuildToolchain::from_facts(build.toolchain.clone(), &env)
             .await
             .map(Arc::new)
@@ -775,16 +778,18 @@ impl<O: Origin> Session<O> {
 
     /// Wrap an eligible crates.io build-script binary with the thin-client
     /// launcher before Cargo executes it.
-    fn wrap_build_script_exe(exe_path: &Path) {
+    fn wrap_build_script_exe(&self, exe_path: &Path) {
         if !exe_path.exists() {
             return;
         }
         let Ok(launcher_target) = std::env::current_exe() else {
             return;
         };
-        if let Err(error) =
-            crate::wrapper_shim::wrap_build_script_executable(exe_path, &launcher_target)
-        {
+        if let Err(error) = crate::wrapper_shim::wrap_build_script_executable_with_gate(
+            exe_path,
+            &launcher_target,
+            self.handles.exec_write_gate(),
+        ) {
             tracing::warn!(
                 error = %error,
                 exe = %exe_path.display(),
@@ -799,7 +804,7 @@ impl<O: Origin> Session<O> {
         invocation_env: &InvocationEnv,
     ) {
         if let Some(exe_path) = self.eligible_build_script_exe(parsed, invocation_env) {
-            Self::wrap_build_script_exe(&exe_path);
+            self.wrap_build_script_exe(&exe_path);
         }
     }
 
@@ -982,7 +987,7 @@ impl<O: Origin> Handler for Session<O> {
         {
             Outcome::Served(output) => {
                 if let Some(exe_path) = wrap_build_script_exe.as_deref() {
-                    Self::wrap_build_script_exe(exe_path);
+                    self.wrap_build_script_exe(exe_path);
                 }
                 Decision::Served(output)
             }
@@ -1375,6 +1380,7 @@ mod tests {
             non_additive_cache: Arc::default(),
             stats_buffer: None,
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         }
     }
 

@@ -46,19 +46,30 @@ pub async fn write_artifacts(
     host: &str,
     writers: OutputDirWriters,
 ) -> stow_types::error::Result<()> {
-    write_artifacts_with_tracked_files(parsed, bundle, host, writers, None).await
+    write_artifacts_with_tracked_files_gated(
+        parsed,
+        bundle,
+        host,
+        writers,
+        None,
+        &crate::wrapper_shim::ExecWriteGate::default(),
+    )
+    .await
 }
 
 /// Materialize a cached bundle's outputs, per-entry-key stable aliases, and
 /// `.d` dep-info file (populating `tracked_files` when supplied from a single
 /// compiler-driven discovery pass, failing closed if `.d` cannot be written)
-/// (`stow#1880`).
-pub async fn write_artifacts_with_tracked_files(
+/// (`stow#1880`), coordinating writable executable staging through
+/// `exec_write_gate` so concurrent daemon spawns cannot inherit a writable
+/// executable descriptor on Unix (`ETXTBSY`).
+pub async fn write_artifacts_with_tracked_files_gated(
     parsed: &ParsedRustcArgs,
     bundle: &CachedArtifactBundle,
     host: &str,
     writers: OutputDirWriters,
     tracked_files: Option<&[std::path::PathBuf]>,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     let out_dir = parsed
         .out_dir
@@ -72,10 +83,11 @@ pub async fn write_artifacts_with_tracked_files(
     for file in &bundle.outputs {
         let output_path = expected_output_path(parsed, out_dir, file, host)?;
         if materialized_outputs.insert(output_path.clone()) {
-            write_artifact_file(&output_path, file, bundle, writers).await?;
+            write_artifact_file(&output_path, file, bundle, writers, exec_write_gate).await?;
         }
     }
-    materialize_cached_bundle_stable_aliases(parsed, bundle, host, writers).await?;
+    materialize_cached_bundle_stable_aliases(parsed, bundle, host, writers, exec_write_gate)
+        .await?;
     write_dep_info(parsed, tracked_files, &bundle.env_deps).await?;
     Ok(())
 }
@@ -85,6 +97,7 @@ async fn write_artifact_file(
     file: &ArtifactBundleFile,
     bundle: &CachedArtifactBundle,
     writers: OutputDirWriters,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     let source_path = bundle.output_source_path(file);
     if !source_path.exists() {
@@ -93,12 +106,13 @@ async fn write_artifact_file(
             source_path.display()
         ));
     }
-    write_cached_output(
+    write_cached_output_gated(
         &source_path,
         output_path,
         Some(file.sha256.as_str()),
         is_build_script(file),
         writers,
+        exec_write_gate,
     )
     .await
 }
@@ -129,10 +143,14 @@ fn set_served_mode(
     Ok(())
 }
 
-pub async fn materialize_original_outputs(
+/// Materialize a dependency bundle's original outputs into `out_dir`,
+/// coordinating executable staging through `exec_write_gate` so concurrent
+/// daemon spawns cannot trigger Linux `ETXTBSY`.
+pub async fn materialize_original_outputs_gated(
     out_dir: &std::path::Path,
     bundle: &CachedArtifactBundle,
     writers: OutputDirWriters,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     for file in &bundle.outputs {
         let source_path = bundle.output_source_path(file);
@@ -150,6 +168,7 @@ pub async fn materialize_original_outputs(
             file.sha256.as_str(),
             is_build_script(file),
             writers,
+            exec_write_gate,
         )
         .await?;
     }
@@ -162,6 +181,7 @@ pub async fn materialize_local_build_stable_aliases(
     alias_extra_filename: &str,
     host: &str,
     writers: OutputDirWriters,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     let stable_parsed =
         parsed_with_stable_identity(parsed, &identity.c_metadata, alias_extra_filename);
@@ -171,6 +191,7 @@ pub async fn materialize_local_build_stable_aliases(
         stable_parsed.output_rlib_path(),
         false,
         writers,
+        exec_write_gate,
     )
     .await?;
     materialize_optional_local_alias(
@@ -178,6 +199,7 @@ pub async fn materialize_local_build_stable_aliases(
         stable_parsed.output_rmeta_path(),
         false,
         writers,
+        exec_write_gate,
     )
     .await?;
     // When `before_compile_receipt` wrapped a freshly compiled build-script
@@ -202,6 +224,7 @@ pub async fn materialize_local_build_stable_aliases(
             .map_err(stow_types::error::Error::msg)?,
         parsed.is_build_script(),
         writers,
+        exec_write_gate,
     )
     .await?;
     materialize_optional_local_alias(
@@ -213,6 +236,7 @@ pub async fn materialize_local_build_stable_aliases(
             .map_err(stow_types::error::Error::msg)?,
         false,
         writers,
+        exec_write_gate,
     )
     .await?;
     Ok(())
@@ -223,6 +247,7 @@ async fn materialize_cached_bundle_stable_aliases(
     bundle: &CachedArtifactBundle,
     host: &str,
     writers: OutputDirWriters,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     let stable_c_metadata = stable_c_metadata_for_compile_key(&bundle.compile_key)?;
     let alias_id = bundle.stable_alias_identity()?;
@@ -234,6 +259,7 @@ async fn materialize_cached_bundle_stable_aliases(
         stable_parsed.output_rlib_path(),
         false,
         writers,
+        exec_write_gate,
     )
     .await?;
     materialize_optional_local_alias(
@@ -241,6 +267,7 @@ async fn materialize_cached_bundle_stable_aliases(
         stable_parsed.output_rmeta_path(),
         false,
         writers,
+        exec_write_gate,
     )
     .await?;
     materialize_optional_local_alias(
@@ -252,6 +279,7 @@ async fn materialize_cached_bundle_stable_aliases(
             .map_err(stow_types::error::Error::msg)?,
         parsed.is_build_script(),
         writers,
+        exec_write_gate,
     )
     .await?;
     materialize_optional_local_alias(
@@ -263,6 +291,7 @@ async fn materialize_cached_bundle_stable_aliases(
             .map_err(stow_types::error::Error::msg)?,
         false,
         writers,
+        exec_write_gate,
     )
     .await?;
     Ok(())
@@ -289,6 +318,7 @@ async fn materialize_optional_local_alias(
     alias_path: Option<std::path::PathBuf>,
     executable: bool,
     writers: OutputDirWriters,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     let (Some(source_path), Some(alias_path)) = (source_path, alias_path) else {
         return Ok(());
@@ -299,7 +329,15 @@ async fn materialize_optional_local_alias(
     if !source_path.exists() {
         return Ok(());
     }
-    write_cached_output(&source_path, &alias_path, None, executable, writers).await
+    write_cached_output_gated(
+        &source_path,
+        &alias_path,
+        None,
+        executable,
+        writers,
+        exec_write_gate,
+    )
+    .await
 }
 
 pub fn expected_output_path(
@@ -393,12 +431,13 @@ pub fn closure_output_path(
     Ok(out_dir.join(aliased))
 }
 
-pub async fn write_cached_output(
+async fn write_cached_output_gated(
     source_path: &std::path::Path,
     output_path: &std::path::Path,
     expected_sha256: Option<&str>,
     executable: bool,
     writers: OutputDirWriters,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
@@ -413,13 +452,15 @@ pub async fn write_cached_output(
     let expected_sha256 = expected_sha256.map(str::to_owned);
     let source_for_copy = source_path.clone();
     let output_for_copy = output_path.clone();
+    let exec_write_gate = exec_write_gate.clone();
     let materialized = smol::unblock(move || {
-        materialize_cached_file_blocking(
+        materialize_cached_file_blocking_gated(
             &source_for_copy,
             &output_for_copy,
             expected_sha256.as_deref(),
             executable,
             writers,
+            &exec_write_gate,
         )
     })
     .await?;
@@ -445,24 +486,27 @@ async fn materialize_bundle_output_paths(
     expected_sha256: &str,
     executable: bool,
     writers: OutputDirWriters,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
-    write_cached_output(
+    write_cached_output_gated(
         source_path,
         output_path,
         Some(expected_sha256),
         executable,
         writers,
+        exec_write_gate,
     )
     .await?;
     if let Some(additional_output_path) = additional_output_path
         && additional_output_path != output_path
     {
-        write_cached_output(
+        write_cached_output_gated(
             source_path,
             additional_output_path,
             Some(expected_sha256),
             executable,
             writers,
+            exec_write_gate,
         )
         .await?;
     }
@@ -551,12 +595,31 @@ async fn write_file_if_changed(
         .wrap_err_with(|| format!("write {}", path.display()))
 }
 
+#[cfg(test)]
 fn materialize_cached_file_blocking(
     source_path: &std::path::Path,
     output_path: &std::path::Path,
     expected_sha256: Option<&str>,
     executable: bool,
     writers: OutputDirWriters,
+) -> stow_types::error::Result<bool> {
+    materialize_cached_file_blocking_gated(
+        source_path,
+        output_path,
+        expected_sha256,
+        executable,
+        writers,
+        &crate::wrapper_shim::ExecWriteGate::default(),
+    )
+}
+
+fn materialize_cached_file_blocking_gated(
+    source_path: &std::path::Path,
+    output_path: &std::path::Path,
+    expected_sha256: Option<&str>,
+    executable: bool,
+    writers: OutputDirWriters,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<bool> {
     let source_len = std::fs::metadata(source_path)
         .wrap_err_with(|| format!("stat cached artifact source {}", source_path.display()))?
@@ -574,7 +637,12 @@ fn materialize_cached_file_blocking(
             )
         },
         || {
-            let staged = stage_clone(source_path, output_path).wrap_err_with(|| {
+            let staged = stage_clone_gated(
+                source_path,
+                output_path,
+                executable.then_some(exec_write_gate),
+            )
+            .wrap_err_with(|| {
                 format!(
                     "clone or copy cached artifact {} into {}",
                     source_path.display(),
@@ -771,20 +839,38 @@ pub fn stage_clone(
     source: &std::path::Path,
     destination: &std::path::Path,
 ) -> std::io::Result<tempfile::NamedTempFile<Option<u64>>> {
+    stage_clone_gated(source, destination, None)
+}
+
+/// Like [`stage_clone`], acquiring `exec_write_gate` while the staged file may
+/// hold an open writable descriptor (`try_virtual_clone` fallback, `reflink`,
+/// or `std::fs::copy`) when materializing an executable file inside a
+/// multi-threaded daemon on Unix (`ETXTBSY`).
+pub fn stage_clone_gated(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    exec_write_gate: Option<&crate::wrapper_shim::ExecWriteGate>,
+) -> std::io::Result<tempfile::NamedTempFile<Option<u64>>> {
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
+    let clone_file = |staged: &std::path::Path| -> std::io::Result<Option<u64>> {
+        if crate::fuse_cow::try_virtual_clone(source, staged)? {
+            return Ok(None);
+        }
+        if reflink_copy::reflink(source, staged).is_ok() {
+            return Ok(None);
+        }
+        std::fs::copy(source, staged).map(Some)
+    };
     tempfile::Builder::new()
         .prefix(".stow-stage-")
         .make_in(parent, |staged| {
-            if crate::fuse_cow::try_virtual_clone(source, staged)? {
-                return Ok(None);
-            }
-            if reflink_copy::reflink(source, staged).is_ok() {
-                return Ok(None);
-            }
-            std::fs::copy(source, staged).map(Some)
+            exec_write_gate.map_or_else(
+                || clone_file(staged),
+                |gate| gate.write_executable(|| clone_file(staged)),
+            )
         })
 }
 
@@ -1032,7 +1118,7 @@ fn sha256_open_file(
 /// (stow#1711).
 ///
 /// A served closure puts the served unit's dependency outputs in the
-/// unit's own out dir ([`materialize_original_outputs`]). Under cargo's
+/// unit's own out dir ([`materialize_original_outputs_gated`]). Under cargo's
 /// per-unit build-dir layout that directory is on a dependent's search
 /// path only when the unit is also some other unit's dependency; a direct
 /// dependency arrives as `--extern` alone, and a crate its closure added
@@ -1912,6 +1998,7 @@ mod tests {
                 alias_extra,
                 host,
                 super::OutputDirWriters::StowOnly,
+                &crate::wrapper_shim::ExecWriteGate::default(),
             )
             .await
             .expect("materialize stable aliases");

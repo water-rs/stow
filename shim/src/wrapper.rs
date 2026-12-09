@@ -676,6 +676,103 @@ pub fn resolve_build_script_real_exe(program: &Path) -> Option<PathBuf> {
     matched
 }
 
+/// Coordinates writing executable files (`O_WRONLY` / `O_RDWR`) with spawning
+/// child processes inside a multi-threaded process on Unix.
+///
+/// On Linux, a thread spawning a child (`fork` / `vfork` / `posix_spawn`)
+/// inherits every open file descriptor — including `O_CLOEXEC` descriptors —
+/// until the child completes `execve`. If another thread concurrently holds a
+/// writable descriptor to a staged executable (such as a wrapped build-script
+/// launcher or a materialized build-script binary), closes it, renames it into
+/// place, and signals Cargo, Cargo's `execve` races with the child's inherited
+/// writable descriptor and fails with `ETXTBSY` (`Text file busy`, os error
+/// 26).
+///
+/// Acquiring [`Self::write_executable`] while a writable descriptor to an
+/// executable file is open (and dropping the descriptor before the closure
+/// returns) and [`Self::spawn_process`] strictly around `Command::spawn`
+/// (never across child execution) lets multiple spawns proceed concurrently
+/// while guaranteeing no child process ever inherits a writable descriptor to
+/// an executable inode.
+#[derive(Debug, Clone, Default)]
+pub struct ExecWriteGate {
+    #[cfg(unix)]
+    lock: std::sync::Arc<std::sync::RwLock<()>>,
+}
+
+impl ExecWriteGate {
+    /// Run `op` while holding exclusive access against concurrent child
+    /// spawns on Unix. Callers must close any writable executable file
+    /// descriptor opened inside `op` before `op` returns.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
+    pub fn write_executable<T>(&self, op: impl FnOnce() -> T) -> T {
+        #[cfg(unix)]
+        let _guard = self
+            .lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        op()
+    }
+
+    /// Run a child-process spawn (`Command::spawn`) while holding shared
+    /// access against concurrent executable-file writes on Unix. Never wrap
+    /// `wait` or I/O loops inside `op` — only the `spawn()` syscall itself.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
+    pub fn spawn_process<T>(&self, op: impl FnOnce() -> T) -> T {
+        #[cfg(unix)]
+        let _guard = self
+            .lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        op()
+    }
+
+    /// Spawn `command` under [`Self::spawn_process`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by [`std::process::Command::spawn`].
+    pub fn spawn_command(
+        &self,
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Child> {
+        self.spawn_process(|| command.spawn())
+    }
+
+    /// Run `command` capturing `stdout` and `stderr` (matching
+    /// [`std::process::Command::output`]), holding [`Self::spawn_process`]
+    /// only across `spawn()` and releasing it before waiting for output.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from spawning or collecting output from `command`.
+    pub fn output_command(
+        &self,
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Output> {
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = self.spawn_command(command)?;
+        child.wait_with_output()
+    }
+
+    /// Run `command` and wait for its exit status, holding
+    /// [`Self::spawn_process`] only across `spawn()`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from spawning or waiting on `command`.
+    pub fn status_command(
+        &self,
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = self.spawn_command(command)?;
+        child.wait()
+    }
+}
+
 /// Move a freshly produced build-script executable `exe` beside itself at
 /// [`build_script_real_path`] and place a thin-client launcher pointing to
 /// `launcher_target` (the stow runtime binary) at `exe`.
@@ -698,6 +795,22 @@ pub fn wrap_build_script_executable(
     exe: &Path,
     launcher_target: &Path,
 ) -> stow_types::error::Result<()> {
+    wrap_build_script_executable_with_gate(exe, launcher_target, &ExecWriteGate::default())
+}
+
+/// Like [`wrap_build_script_executable`], coordinating writable launcher
+/// creation through `gate` so concurrent child spawns in a multi-threaded
+/// daemon cannot inherit the writable descriptor and trigger Linux `ETXTBSY`.
+///
+/// # Errors
+///
+/// Returns an error if moving the real executable or placing the launcher
+/// fails.
+pub fn wrap_build_script_executable_with_gate(
+    exe: &Path,
+    launcher_target: &Path,
+    gate: &ExecWriteGate,
+) -> stow_types::error::Result<()> {
     let real_path = build_script_real_path(exe);
     if is_already_wrapped(exe, &real_path, launcher_target)? {
         stamp_mtime_now(exe)?;
@@ -710,7 +823,7 @@ pub fn wrap_build_script_executable(
             real_path.display()
         )
     })?;
-    if let Err(error) = place_build_script_launcher(exe, &real_path, launcher_target) {
+    if let Err(error) = place_build_script_launcher(exe, &real_path, launcher_target, gate) {
         // Restore the real binary so a placement failure never leaves Cargo
         // without its compiled build script.
         let _ = fs::rename(&real_path, exe);
@@ -746,15 +859,24 @@ fn remove_if_exists(path: &Path) -> stow_types::error::Result<()> {
 }
 
 fn stamp_mtime_now(path: &Path) -> stow_types::error::Result<()> {
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .wrap_err_with(|| {
-            format!(
-                "open wrapped build script {} to stamp mtime",
-                path.display()
-            )
-        })?;
+    // Open read-only on Unix (`futimens` checks file ownership, never FD write
+    // mode) and without data-write access on Windows so stamping an already-
+    // placed executable never increments Unix `i_writecount` or fails with
+    // `ETXTBSY` / sharing violations against a running executable.
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES};
+        options.access_mode(FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+    }
+    let file = options.open(path).wrap_err_with(|| {
+        format!(
+            "open wrapped build script {} to stamp mtime",
+            path.display()
+        )
+    })?;
     file.set_modified(std::time::SystemTime::now())
         .wrap_err_with(|| format!("stamp mtime on wrapped build script {}", path.display()))?;
     Ok(())
@@ -841,36 +963,43 @@ fn place_build_script_launcher(
     exe: &Path,
     real_path: &Path,
     launcher_target: &Path,
+    gate: &ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
 
     let script = build_script_launcher_script(real_path, launcher_target);
     let temp_path = staging_path(exe)?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
-        .wrap_err_with(|| {
+    gate.write_executable(|| -> stow_types::error::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .wrap_err_with(|| {
+                format!(
+                    "create temporary build-script launcher {}",
+                    temp_path.display()
+                )
+            })?;
+        file.write_all(&script).wrap_err_with(|| {
             format!(
-                "create temporary build-script launcher {}",
+                "write temporary build-script launcher {}",
                 temp_path.display()
             )
         })?;
-    file.write_all(&script).wrap_err_with(|| {
-        format!(
-            "write temporary build-script launcher {}",
-            temp_path.display()
-        )
+        file.set_permissions(fs::Permissions::from_mode(0o755))
+            .wrap_err_with(|| {
+                format!(
+                    "set executable mode on build-script launcher {}",
+                    temp_path.display()
+                )
+            })?;
+        drop(file);
+        Ok(())
+    })
+    .inspect_err(|_| {
+        let _ = fs::remove_file(&temp_path);
     })?;
-    file.set_permissions(fs::Permissions::from_mode(0o755))
-        .wrap_err_with(|| {
-            format!(
-                "set executable mode on build-script launcher {}",
-                temp_path.display()
-            )
-        })?;
-    drop(file);
     fs::rename(&temp_path, exe).map_err(|error| {
         let _ = fs::remove_file(&temp_path);
         stow_types::stow_error!(
@@ -886,6 +1015,7 @@ fn place_build_script_launcher(
     exe: &Path,
     _real_path: &Path,
     launcher_target: &Path,
+    _gate: &ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     // Always stage a private copy (never a hard link) with a fresh mtime so
     // Cargo's dependency-mtime check sees `exe` as freshly built.
@@ -1121,10 +1251,107 @@ mod tests {
     #[test]
     fn runtime_executable_sits_beside_the_wrapper() {
         let tools = Path::new("/home/ci/.local/share/stow/tools");
-        let runtime = runtime_executable_beside(&tools.join("stow-rustc-wrapper"));
+        let runtime = runtime_executable_beside(&tools.join("stow-runtime"));
         assert_eq!(
             runtime,
             tools.join(format!("stow-runtime{}", std::env::consts::EXE_SUFFIX))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stamp_mtime_now_does_not_open_executable_for_writing() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "stow-stamp-ro-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let script = base.join("build_script_build");
+        std::fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("write script");
+        let ancient =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&script)
+            .expect("open script")
+            .set_modified(ancient)
+            .expect("backdate script");
+        // Mode 0555 (no write bits): opening with `.write(true)` would fail
+        // with EACCES, proving `stamp_mtime_now` opens read-only on Unix.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 0555");
+
+        super::stamp_mtime_now(&script).expect("stamp mtime read-only on 0555 executable");
+        let updated = std::fs::metadata(&script)
+            .expect("stat script")
+            .modified()
+            .expect("updated mtime");
+        assert!(
+            updated > ancient,
+            "mtime must advance on read-only executable"
+        );
+
+        let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_write_gate_prevents_etxtbsy_under_concurrent_spawns() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let base = std::env::temp_dir().join(format!(
+            "stow-etxtbsy-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let launcher = base.join("fake-stow");
+        std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").expect("write fake launcher");
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake launcher");
+
+        let gate = super::ExecWriteGate::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let stop = Arc::clone(&stop);
+            let gate = gate.clone();
+            workers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut cmd = std::process::Command::new("/bin/sh");
+                    cmd.arg("-c").arg("exit 0").env("STOW_GATE_PROBE", "1");
+                    let out = gate.output_command(&mut cmd).expect("spawn /bin/sh");
+                    assert!(out.status.success());
+                }
+            }));
+        }
+
+        for i in 0..150 {
+            let exe = base.join(format!("build_script_build-{i}"));
+            std::fs::write(&exe, b"placeholder").expect("write placeholder");
+            super::wrap_build_script_executable_with_gate(&exe, &launcher, &gate)
+                .expect("wrap build script with gate");
+            let mut run = std::process::Command::new(&exe);
+            let status = gate
+                .status_command(&mut run)
+                .unwrap_or_else(|error| panic!("exec wrapped build script {i} failed: {error}"));
+            assert!(status.success(), "wrapped script {i} exited non-zero");
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for worker in workers {
+            worker.join().expect("join spawner thread");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

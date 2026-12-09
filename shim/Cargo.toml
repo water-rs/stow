@@ -31,6 +31,9 @@ same-file = "1"
 # `TempPath::persist_noclobber`: a byte-copied wrapper is placed at an
 # empty name by a rename that refuses an existing one.
 tempfile = { workspace = true }
+# `FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES`: stamp wrapped build-script mtime
+# without requesting write access to the executable's data.
+windows-sys = { version = "0.60", default-features = false, features = ["Win32_Storage_FileSystem"] }
 
 [features]
 default = []

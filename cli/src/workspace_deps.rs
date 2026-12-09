@@ -326,8 +326,8 @@ pub async fn resolve_exact_dependency_graph(
 ) -> stow_types::error::Result<ExpandedDependencyGraph> {
     let (mut unit_graph, subcommand) =
         unit_graph_command(manifest_path, action, cargo_args, current_dir, env).await?;
-    let unit_graph_output = unit_graph
-        .output()
+    let unit_graph_output = env
+        .output_command(&mut unit_graph)
         .await
         .wrap_err("spawn cargo --unit-graph")?;
     expand_unit_graph_output(
@@ -520,7 +520,10 @@ pub async fn resolve_exact_dependency_graph_stoppable(
     unit_graph
         .stdout(async_process::Stdio::piped())
         .stderr(async_process::Stdio::piped());
-    let mut child = unit_graph.spawn().wrap_err("spawn cargo --unit-graph")?;
+    let mut child = env
+        .exec_write_gate()
+        .spawn_process(|| unit_graph.spawn())
+        .wrap_err("spawn cargo --unit-graph")?;
     match run_stoppable_child(&mut child, slot).await? {
         Some(output) => {
             expand_unit_graph_output(output, subcommand, target, host_triple, rustc_version)
@@ -883,13 +886,13 @@ async fn cargo_channel_is_stable(
     current_dir: &Path,
     env: &SessionEnv,
 ) -> stow_types::error::Result<bool> {
-    let output = env
-        .command("cargo")?
-        .arg("-V")
+    let mut cmd = env.command("cargo")?;
+    cmd.arg("-V")
         .current_dir(current_dir)
         // Dropped with the resolve it answers for (stow#624).
-        .kill_on_drop(true)
-        .output()
+        .kill_on_drop(true);
+    let output = env
+        .output_command(&mut cmd)
         .await
         .wrap_err("spawn cargo -V")?;
     let version = String::from_utf8_lossy(&output.stdout);

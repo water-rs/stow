@@ -154,6 +154,14 @@ pub fn host_glibc() -> Option<GlibcVersion> {
     text.parse().ok()
 }
 
+/// Like [`host_glibc`]; reads glibc's in-process version string without
+/// spawning a subprocess.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[must_use]
+pub fn host_glibc_with_gate(_gate: &crate::wrapper_shim::ExecWriteGate) -> Option<GlibcVersion> {
+    host_glibc()
+}
+
 /// The glibc release this Linux host runs, probed via `getconf
 /// GNU_LIBC_VERSION`. A static musl `stow` binary does not link glibc
 /// itself yet still runs on glibc hosts where `rustc` loads
@@ -163,10 +171,18 @@ pub fn host_glibc() -> Option<GlibcVersion> {
 #[cfg(all(target_os = "linux", not(target_env = "gnu")))]
 #[must_use]
 pub fn host_glibc() -> Option<GlibcVersion> {
-    let output = std::process::Command::new("getconf")
-        .arg("GNU_LIBC_VERSION")
-        .output()
-        .ok()?;
+    host_glibc_with_gate(&crate::wrapper_shim::ExecWriteGate::default())
+}
+
+/// Like [`host_glibc`], coordinating the `getconf` probe through `gate` on
+/// static musl Linux builds so concurrent daemon executable writes cannot hit
+/// `ETXTBSY`.
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+#[must_use]
+pub fn host_glibc_with_gate(gate: &crate::wrapper_shim::ExecWriteGate) -> Option<GlibcVersion> {
+    let mut cmd = std::process::Command::new("getconf");
+    cmd.arg("GNU_LIBC_VERSION");
+    let output = gate.output_command(&mut cmd).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -179,6 +195,15 @@ pub fn host_glibc() -> Option<GlibcVersion> {
 #[cfg(not(target_os = "linux"))]
 #[must_use]
 pub const fn host_glibc() -> Option<GlibcVersion> {
+    None
+}
+
+/// Like [`host_glibc`]; always `None` on non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub const fn host_glibc_with_gate(
+    _gate: &crate::wrapper_shim::ExecWriteGate,
+) -> Option<GlibcVersion> {
     None
 }
 

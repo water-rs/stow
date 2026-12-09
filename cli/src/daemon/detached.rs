@@ -96,7 +96,7 @@ impl<'a> Detached<'a> {
 
     /// Start the process, returning a handle for a caller that monitors or
     /// reaps it (such as daemon startup). A long-lived caller that does not
-    /// wait on the process must call [`Self::spawn_untracked`] instead so
+    /// wait on the process must call [`Self::spawn_untracked_with_gate`] instead so
     /// exited children never remain zombies on Unix.
     ///
     /// # Errors
@@ -125,7 +125,10 @@ impl<'a> Detached<'a> {
         command.spawn()
     }
 
-    /// Start the process with no handle to wait on it.
+    /// Start the process with no handle to wait on it, coordinating the
+    /// `fork` + `execve` window through `gate` so the intermediate and
+    /// grandchild processes cannot inherit an open writable executable
+    /// descriptor (`ETXTBSY`).
     ///
     /// On Unix the process is double-forked inside `pre_exec` and the
     /// intermediate child is reaped before this call returns, so the
@@ -137,7 +140,10 @@ impl<'a> Detached<'a> {
     ///
     /// The process cannot be started.
     #[cfg(unix)]
-    pub fn spawn_untracked(self) -> std::io::Result<()> {
+    pub fn spawn_untracked_with_gate(
+        self,
+        gate: &crate::wrapper_shim::ExecWriteGate,
+    ) -> std::io::Result<()> {
         use std::os::unix::process::CommandExt as _;
 
         use super::descriptors;
@@ -166,7 +172,7 @@ impl<'a> Detached<'a> {
                 }
             });
         }
-        let mut intermediate = command.spawn()?;
+        let mut intermediate = gate.spawn_command(&mut command)?;
         // The intermediate child called `_exit(0)` before the grandchild's
         // `execve` closed the spawn error pipe, so reaping it never blocks on
         // the grandchild.
@@ -202,7 +208,8 @@ impl<'a> Detached<'a> {
         windows::spawn(self)
     }
 
-    /// Start the process with no handle to wait on it.
+    /// Start the process with no handle to wait on it; `gate` is a no-op on
+    /// Windows.
     ///
     /// Dropping the Windows process handle releases the kernel reference
     /// without leaving a zombie.
@@ -211,7 +218,10 @@ impl<'a> Detached<'a> {
     ///
     /// The process cannot be started.
     #[cfg(windows)]
-    pub fn spawn_untracked(self) -> std::io::Result<()> {
+    pub fn spawn_untracked_with_gate(
+        self,
+        _gate: &crate::wrapper_shim::ExecWriteGate,
+    ) -> std::io::Result<()> {
         windows::spawn(self).map(drop)
     }
 }
@@ -250,7 +260,7 @@ mod unix_tests {
             .arg("-c")
             .arg("printf '%d %d' \"$$\" \"$PPID\" > \"$OUT\"")
             .env("OUT", &marker)
-            .spawn_untracked()
+            .spawn_untracked_with_gate(&crate::wrapper_shim::ExecWriteGate::default())
             .expect("spawn untracked");
 
         let contents = wait_for_file(&marker);
@@ -280,7 +290,7 @@ mod unix_tests {
     #[test]
     fn spawn_untracked_propagates_exec_errors_without_leaving_zombies() {
         let error = Detached::new(Path::new("/nonexistent/stow-detached-missing-bin"))
-            .spawn_untracked()
+            .spawn_untracked_with_gate(&crate::wrapper_shim::ExecWriteGate::default())
             .expect_err("missing binary must fail");
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 
@@ -297,7 +307,7 @@ mod unix_tests {
     #[test]
     fn spawn_untracked_closes_inherited_descriptors_and_detaches_session() {
         let (mut reader, writer) = std::io::pipe().expect("pipe");
-        // Mark the write end inheritable to verify `spawn_untracked` marks it
+        // Mark the write end inheritable to verify `spawn_untracked_with_gate` marks it
         // close-on-exec in the grandchild.
         // SAFETY: `fcntl` on a descriptor this test owns.
         assert_ne!(
@@ -311,7 +321,7 @@ mod unix_tests {
             .arg("-c")
             .arg("sleep 0.2; printf 'ok' > \"$OUT\"")
             .env("OUT", &marker)
-            .spawn_untracked()
+            .spawn_untracked_with_gate(&crate::wrapper_shim::ExecWriteGate::default())
             .expect("spawn untracked");
         drop(writer);
 

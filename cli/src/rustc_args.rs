@@ -26,9 +26,10 @@ pub async fn detect_rustc_version(
     }
     tracing::Span::current().record("env_cache_hit", false);
 
-    let output = probe_command(rustc, env)?
-        .arg("--version")
-        .output()
+    let mut cmd = probe_command(rustc, env)?;
+    cmd.arg("--version");
+    let output = env
+        .output_command(&mut cmd)
         .await
         .map_err(|error| format!("spawn rustc --version: {error}"))?;
     if !output.status.success() {
@@ -203,9 +204,10 @@ pub async fn rustc_vv(rustc: &std::ffi::OsStr, env: &SessionEnv) -> Result<Strin
     {
         return Ok(cached);
     }
-    let output = probe_command(rustc, env)?
-        .arg("-vV")
-        .output()
+    let mut cmd = probe_command(rustc, env)?;
+    cmd.arg("-vV");
+    let output = env
+        .output_command(&mut cmd)
         .await
         .map_err(|error| format!("spawn rustc -vV: {error}"))?;
     if !output.status.success() {
@@ -310,10 +312,10 @@ pub async fn rustc_sysroot(rustc: &OsStr, env: &SessionEnv) -> Result<PathBuf, S
     {
         cached
     } else {
-        let output = probe_command(rustc, env)?
-            .arg("--print")
-            .arg("sysroot")
-            .output()
+        let mut cmd = probe_command(rustc, env)?;
+        cmd.arg("--print").arg("sysroot");
+        let output = env
+            .output_command(&mut cmd)
             .await
             .map_err(|error| format!("spawn rustc --print sysroot: {error}"))?;
         if !output.status.success() {

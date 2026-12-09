@@ -855,9 +855,28 @@ struct CcDaemonCacheInner {
     #[cfg(target_os = "macos")]
     xcrun_resolutions: RwLock<HashMap<XcrunCacheKey, XcrunResolution>>,
     manifest_writes: AtomicU64,
+    exec_write_gate: crate::wrapper_shim::ExecWriteGate,
 }
 
 impl CcDaemonCache {
+    /// Create a daemon cache sharing `exec_write_gate` so compiler and SDK
+    /// probes never race with executable writes in the same daemon process.
+    #[must_use]
+    pub fn with_exec_write_gate(exec_write_gate: crate::wrapper_shim::ExecWriteGate) -> Self {
+        Self {
+            inner: Arc::new(CcDaemonCacheInner {
+                exec_write_gate,
+                ..CcDaemonCacheInner::default()
+            }),
+        }
+    }
+
+    /// Process-wide daemon gate coordinating executable writes with subprocess
+    /// spawns on Unix.
+    #[must_use]
+    pub fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
+        &self.inner.exec_write_gate
+    }
     /// Look up a previously cached compiler fingerprint.
     #[must_use]
     pub fn get_fingerprint(&self, key: &CompilerFingerprintKey) -> Option<Vec<u8>> {
@@ -1066,6 +1085,7 @@ fn probe_xcrun_shim_blocking(
     canonical_invoked: &Path,
     compiler_env: &[(OsString, OsString)],
     ambient_env: &[(OsString, OsString)],
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> XcrunResolution {
     let tool_name = invoked_path
         .file_name()
@@ -1074,8 +1094,8 @@ fn probe_xcrun_shim_blocking(
     let mut find_cmd = std::process::Command::new("/usr/bin/xcrun");
     find_cmd.arg("--find").arg(tool_name);
     configure_xcrun_env(&mut find_cmd, compiler_env, ambient_env);
-    let real_path = find_cmd
-        .output()
+    let real_path = exec_write_gate
+        .output_command(&mut find_cmd)
         .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -1088,8 +1108,8 @@ fn probe_xcrun_shim_blocking(
     let mut sdk_cmd = std::process::Command::new("/usr/bin/xcrun");
     sdk_cmd.arg("--show-sdk-path");
     configure_xcrun_env(&mut sdk_cmd, compiler_env, ambient_env);
-    let apple_sdk_path = sdk_cmd
-        .output()
+    let apple_sdk_path = exec_write_gate
+        .output_command(&mut sdk_cmd)
         .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -1126,11 +1146,14 @@ fn resolve_real_compiler_binary(
             {
                 return Some((cached.real_path, cached.apple_sdk_path));
             }
+            let fallback_gate = crate::wrapper_shim::ExecWriteGate::default();
+            let gate = cc_cache.map_or(&fallback_gate, CcDaemonCache::exec_write_gate);
             let resolution = probe_xcrun_shim_blocking(
                 invoked_path,
                 &canonical_invoked,
                 compiler_env,
                 ambient_env,
+                gate,
             );
             if let Some(cache) = cc_cache {
                 cache.insert_xcrun_resolution(cache_key, resolution.clone());
@@ -4440,18 +4463,21 @@ pub fn probe_compiler_fingerprint_blocking(
     compiler_env: &[(OsString, OsString)],
     ambient_env: &[(OsString, OsString)],
     cwd: &Path,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<Vec<u8>> {
     let (role, driver_name) = driver_identity(compiler);
     let is_msvc_cl = role == DriverRole::Msvc && !driver_name.contains("clang-cl");
     let (version_bytes, dumpmachine) = if is_msvc_cl {
         // MSVC `cl.exe` rejects `--version` and emits its version banner on
         // stderr when invoked without source arguments.
-        let banner = std::process::Command::new(key.invoked_path())
+        let mut banner_cmd = std::process::Command::new(key.invoked_path());
+        banner_cmd
             .env_clear()
             .envs(ambient_env.iter().cloned())
             .envs(compiler_env.iter().cloned())
-            .current_dir(cwd)
-            .output()
+            .current_dir(cwd);
+        let banner = exec_write_gate
+            .output_command(&mut banner_cmd)
             .wrap_err("spawn MSVC cl.exe banner probe")?;
         let mut combined = banner.stdout;
         combined.extend_from_slice(&banner.stderr);
@@ -4463,13 +4489,15 @@ pub fn probe_compiler_fingerprint_blocking(
         }
         (combined, None)
     } else {
-        let version_output = std::process::Command::new(key.invoked_path())
+        let mut version_cmd = std::process::Command::new(key.invoked_path());
+        version_cmd
             .arg("--version")
             .env_clear()
             .envs(ambient_env.iter().cloned())
             .envs(compiler_env.iter().cloned())
-            .current_dir(cwd)
-            .output()
+            .current_dir(cwd);
+        let version_output = exec_write_gate
+            .output_command(&mut version_cmd)
             .wrap_err("spawn compiler --version")?;
         if !version_output.status.success() {
             return Err(stow_types::stow_error!(
@@ -4477,13 +4505,15 @@ pub fn probe_compiler_fingerprint_blocking(
                 String::from_utf8_lossy(&version_output.stderr)
             ));
         }
-        let dumpmachine = std::process::Command::new(key.invoked_path())
+        let mut dm_cmd = std::process::Command::new(key.invoked_path());
+        dm_cmd
             .arg("-dumpmachine")
             .env_clear()
             .envs(ambient_env.iter().cloned())
             .envs(compiler_env.iter().cloned())
-            .current_dir(cwd)
-            .output()
+            .current_dir(cwd);
+        let dumpmachine = exec_write_gate
+            .output_command(&mut dm_cmd)
             .ok()
             .filter(|out| out.status.success())
             .map(|out| trim_ascii_bytes(&out.stdout).to_vec())
@@ -5650,6 +5680,7 @@ mod tests {
             non_additive_cache: std::sync::Arc::default(),
             stats_buffer: None,
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         }
     }
 
