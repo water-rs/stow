@@ -8106,11 +8106,22 @@ mod tests {
         ws: &Path,
         cache: &Path,
     ) -> (ProjectFacts, ProjectContext, super::CargoInvocation) {
-        let mut env_vars: Vec<(OsString, OsString)> =
-            ["PATH", "HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"]
-                .into_iter()
-                .filter_map(|name| Some((OsString::from(name), std::env::var_os(name)?)))
-                .collect();
+        let mut env_vars: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(name, _)| {
+                let key = name.to_string_lossy();
+                let upper = key.to_ascii_uppercase();
+                !matches!(
+                    upper.as_str(),
+                    "CARGO_HOME"
+                        | "CARGO_TARGET_DIR"
+                        | "RUSTC_WRAPPER"
+                        | "RUSTC_WORKSPACE_WRAPPER"
+                        | "RUSTFLAGS"
+                        | "CARGO_ENCODED_RUSTFLAGS"
+                ) && !upper.starts_with("STOW_")
+                    && !upper.starts_with("CARGO_BUILD_")
+            })
+            .collect();
         env_vars.push((
             OsString::from("CARGO_HOME"),
             cache.join("cargo-home").into_os_string(),
