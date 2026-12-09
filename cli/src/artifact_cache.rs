@@ -6448,7 +6448,9 @@ pub async fn filter_locally_cached_keys(
         );
     }
 
-    if !present.is_empty() {
+    if !present.is_empty()
+        && let Some(write_connection) = config.existing_tier_db_pool(CacheTier::CratesIo).await?
+    {
         let now = now_millis();
         let last_accessed_ms = db_int::<_, i64>(now, "artifact cache entry last_accessed_ms")?;
         let keys = present.iter().cloned().collect::<Vec<_>>();
@@ -6466,7 +6468,7 @@ pub async fn filter_locally_cached_keys(
             for cache_key in chunk {
                 query = query.bind(cache_key);
             }
-            query.execute(&connection).await?;
+            query.execute(&write_connection).await?;
         }
     }
 
@@ -7608,6 +7610,53 @@ pub mod tests {
                 .expect("cache entry")
                 .last_accessed_ms;
             assert!(updated > 1);
+        });
+    }
+
+    #[test]
+    fn filter_locally_cached_keys_updates_lru_on_write_pool() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tempdir.path());
+        let request = fetch_request("filter-touch");
+        let bundle = sample_bundle("1122334455667788", "libdemo-1122334455667788.rmeta");
+        let present_key = cache_key(&request);
+        let missing_key = super::artifact_cache_key(request.target, "missing-entry");
+
+        run_async(async {
+            prepare_local_cache(&config, "1.91.1")
+                .await
+                .expect("prepare cache");
+            let cached = super::store_downloaded_bundle(&config, &request, &bundle)
+                .await
+                .expect("store bundle");
+            drop(cached);
+
+            let pool = connect_tier(&config.cache_dir, CacheTier::CratesIo)
+                .await
+                .expect("connect tier db");
+            touch_artifact_cache_entry(&pool, "1.91.1", &present_key, 1)
+                .await
+                .expect("set stale lru timestamp");
+
+            let present = super::filter_locally_cached_keys(
+                &config,
+                "1.91.1",
+                &[present_key.clone(), missing_key],
+            )
+            .await
+            .expect("filter_locally_cached_keys must use write pool for LRU update");
+            assert_eq!(present, BTreeSet::from([present_key.clone()]));
+
+            let updated = list_artifact_cache_entries(&pool, "1.91.1")
+                .await
+                .expect("list entries")
+                .get(&present_key)
+                .expect("cache entry")
+                .last_accessed_ms;
+            assert!(
+                updated > 1,
+                "last_accessed_ms must be updated on the write pool: {updated}"
+            );
         });
     }
 
