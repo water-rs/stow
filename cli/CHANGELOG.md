@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/water-rs/stow/compare/stow-cli/v0.22.11...stow-cli/v0.22.12) - 2026-12-09
+
+### Fixed
+
+- *(cli,shim)* coordinate executable writes with daemon child spawns to prevent Linux ETXTBSY
+
 ## [0.22.11](https://github.com/water-rs/stow/compare/stow-cli/v0.22.10...stow-cli/v0.22.11) - 2026-12-09
 
 ### Fixed
