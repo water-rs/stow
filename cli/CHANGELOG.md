@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.13](https://github.com/water-rs/stow/compare/stow-cli/v0.22.12...stow-cli/v0.22.13) - 2026-12-09
+
+### Fixed
+
+- *(cli)* fix non-admin Windows setup, expand response files in output_roots, and gate remap-path-prefix on bucket cache
+
 ## [0.22.12](https://github.com/water-rs/stow/compare/stow-cli/v0.22.11...stow-cli/v0.22.12) - 2026-12-09
 
 ### Fixed
