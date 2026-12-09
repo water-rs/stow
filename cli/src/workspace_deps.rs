@@ -1003,14 +1003,116 @@ struct CargoUnitProfile<'a> {
     /// (`"0"`–`"3"`, `"s"`, `"z"`).
     #[serde(borrow)]
     opt_level: &'a str,
-    /// `debuginfo` is the resolved level — 0, 1 or 2.
-    debuginfo: u32,
+    /// `debuginfo` is cargo's resolved `TomlDebugInfo` level — `0`, `1`,
+    /// `2`, `"line-directives-only"`, or `"line-tables-only"` (plus the
+    /// named aliases `"none"`, `"limited"`, `"full"`).
+    debuginfo: CargoDebugInfo,
     debug_assertions: bool,
     overflow_checks: bool,
     /// `panic` spells like `-C panic` — `"unwind"` or `"abort"`.
     #[serde(borrow)]
     panic: &'a str,
     strip: CargoStrip<'a>,
+}
+
+/// `unit.profile.debuginfo` — cargo's resolved debuginfo setting.
+///
+/// Cargo serializes `None`/`Limited`/`Full` as `0`/`1`/`2` and the two
+/// line-only variants as `"line-directives-only"` / `"line-tables-only"`.
+/// Named aliases (`"none"`, `"limited"`, `"full"`) are accepted too; any
+/// unknown string, out-of-range integer, or other JSON type fails fast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CargoDebugInfo {
+    None,
+    LineDirectivesOnly,
+    LineTablesOnly,
+    Limited,
+    Full,
+}
+
+impl CargoDebugInfo {
+    /// Normalized numeric level matching `stow_types::rustc::parse_debuginfo_level`
+    /// so `UnitNodeTable` local-only profiles match `ParsedRustcArgs::profile()`.
+    const fn normalized_level(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::LineDirectivesOnly | Self::LineTablesOnly | Self::Limited => 1,
+            Self::Full => 2,
+        }
+    }
+
+    /// Whether this spelling carries a distinct `-C debuginfo=<name>`
+    /// extra-codegen entry (`stow_types::rustc::ParsedRustcArgs::extra_codegen_for`)
+    /// and therefore never belongs to a named public profile.
+    const fn is_line_only(self) -> bool {
+        matches!(self, Self::LineDirectivesOnly | Self::LineTablesOnly)
+    }
+}
+
+impl<'de> Deserialize<'de> for CargoDebugInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = CargoDebugInfo;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(
+                    "debuginfo level 0, 1, 2, \"none\", \"line-directives-only\", \
+                     \"line-tables-only\", \"limited\", or \"full\"",
+                )
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    0 => Ok(CargoDebugInfo::None),
+                    1 => Ok(CargoDebugInfo::Limited),
+                    2 => Ok(CargoDebugInfo::Full),
+                    other => Err(E::invalid_value(
+                        serde::de::Unexpected::Unsigned(other),
+                        &self,
+                    )),
+                }
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    0 => Ok(CargoDebugInfo::None),
+                    1 => Ok(CargoDebugInfo::Limited),
+                    2 => Ok(CargoDebugInfo::Full),
+                    other => Err(E::invalid_value(
+                        serde::de::Unexpected::Signed(other),
+                        &self,
+                    )),
+                }
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "none" => Ok(CargoDebugInfo::None),
+                    "line-directives-only" => Ok(CargoDebugInfo::LineDirectivesOnly),
+                    "line-tables-only" => Ok(CargoDebugInfo::LineTablesOnly),
+                    "limited" => Ok(CargoDebugInfo::Limited),
+                    "full" => Ok(CargoDebugInfo::Full),
+                    other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// `unit.profile.strip` — cargo's `{"resolved"|"deferred": <inner>}`.
@@ -1034,12 +1136,18 @@ enum CargoStripInner<'a> {
 impl CargoUnitProfile<'_> {
     /// The named profile the unit's compile settings belong to — what was
     /// compiled, whatever cargo calls the profile. `None` for settings no
-    /// named profile defines: the unit has no node.
+    /// named profile defines (including line-only debuginfo spellings, which
+    /// key into `extra_codegen` and are always local-only): the unit has no
+    /// public node.
     ///
     /// # Errors
     /// A setting value outside the set cargo documents.
     fn node_profile(&self, pkg_id: &str) -> stow_types::error::Result<Option<NodeProfile>> {
-        Ok(NodeProfile::of(&self.normalized(pkg_id)?))
+        let normalized = self.normalized(pkg_id)?;
+        if self.debuginfo.is_line_only() {
+            return Ok(None);
+        }
+        Ok(NodeProfile::of(&normalized))
     }
 
     /// The unit's profile as the typed [`stow_types::platform::Profile`]
@@ -1056,7 +1164,7 @@ impl CargoUnitProfile<'_> {
         };
         Ok(Profile {
             opt_level: self.opt_level.to_owned(),
-            debuginfo: self.debuginfo,
+            debuginfo: self.debuginfo.normalized_level(),
             debug_assertions: self.debug_assertions,
             overflow_checks: self.overflow_checks,
             panic: match self.panic {
@@ -3579,9 +3687,10 @@ mod unit_graph_tests {
     use tempfile::TempDir;
 
     use super::{
-        CARGO_CHANNEL_OVERRIDE, SelectedRegistryDependency, UnitGraph, emit_expanded_graph,
-        parse_pkg_id, path_pkg_root, resolve_exact_dependency_graph, rustc_test, unit_graph_args,
-        unit_graph_channel_env, unit_graph_subcommand, unstable_feature_gate,
+        CARGO_CHANNEL_OVERRIDE, CargoUnitProfile, SelectedRegistryDependency, UnitGraph,
+        emit_expanded_graph, parse_pkg_id, path_pkg_root, resolve_exact_dependency_graph,
+        rustc_test, unit_graph_args, unit_graph_channel_env, unit_graph_subcommand,
+        unstable_feature_gate,
     };
     use crate::session_env::SessionEnv;
     use stow_types::api::ResolvedDependencyGraphEntry;
@@ -5088,6 +5197,362 @@ mod unit_graph_tests {
             (false, false),
             "user-configured non-stow RUSTC_WRAPPER must stay intact for --unit-graph"
         );
+    }
+
+    #[test]
+    fn profile_debuginfo_parses_all_cargo_levels_and_classifies_profiles() {
+        use stow_types::node_profile::NodeProfile;
+
+        let make_json = |opt_level: &str,
+                         debuginfo_json: &str,
+                         checks: bool,
+                         panic: &str,
+                         strip_json: &str| {
+            format!(
+                r#"{{"name":"dev","opt_level":"{opt_level}","debuginfo":{debuginfo_json},"debug_assertions":{checks},"overflow_checks":{checks},"panic":"{panic}","strip":{strip_json}}}"#
+            )
+        };
+
+        let dev_cases = [
+            ("0", 0, Some(NodeProfile::Dev)),
+            (r#""none""#, 0, Some(NodeProfile::Dev)),
+            ("1", 1, None),
+            (r#""limited""#, 1, None),
+            (r#""line-tables-only""#, 1, None),
+            (r#""line-directives-only""#, 1, None),
+            ("2", 2, Some(NodeProfile::Dev)),
+            (r#""full""#, 2, Some(NodeProfile::Dev)),
+        ];
+        for (raw, expected_level, expected_node) in dev_cases {
+            let json = make_json("0", raw, true, "unwind", r#"{"deferred":"None"}"#);
+            let profile: CargoUnitProfile<'_> =
+                serde_json::from_str(&json).expect("parse CargoUnitProfile");
+            let normalized = profile.normalized("pkg@1.0.0").expect("normalized");
+            assert_eq!(normalized.debuginfo, expected_level, "dev debuginfo={raw}");
+            assert_eq!(
+                profile.node_profile("pkg@1.0.0").expect("node_profile"),
+                expected_node,
+                "dev node_profile for debuginfo={raw}"
+            );
+        }
+
+        let release_cases = [
+            ("0", 0, Some(NodeProfile::Release)),
+            (r#""none""#, 0, Some(NodeProfile::Release)),
+            ("1", 1, None),
+            (r#""limited""#, 1, None),
+            (r#""line-tables-only""#, 1, None),
+            (r#""line-directives-only""#, 1, None),
+            ("2", 2, None),
+            (r#""full""#, 2, None),
+        ];
+        for (raw, expected_level, expected_node) in release_cases {
+            let json = make_json(
+                "3",
+                raw,
+                false,
+                "unwind",
+                r#"{"resolved":{"Named":"debuginfo"}}"#,
+            );
+            let profile: CargoUnitProfile<'_> =
+                serde_json::from_str(&json).expect("parse CargoUnitProfile");
+            let normalized = profile.normalized("pkg@1.0.0").expect("normalized");
+            assert_eq!(
+                normalized.debuginfo, expected_level,
+                "release debuginfo={raw}"
+            );
+            assert_eq!(
+                profile.node_profile("pkg@1.0.0").expect("node_profile"),
+                expected_node,
+                "release node_profile for debuginfo={raw}"
+            );
+        }
+
+        // Line-only debuginfo must still validate other profile fields and fail fast.
+        let bad_panic_json = make_json(
+            "0",
+            r#""line-tables-only""#,
+            true,
+            "bogus",
+            r#"{"deferred":"None"}"#,
+        );
+        let bad_panic: CargoUnitProfile<'_> =
+            serde_json::from_str(&bad_panic_json).expect("parse bad_panic");
+        assert!(bad_panic.node_profile("pkg@1.0.0").is_err());
+        let bad_strip_json = make_json(
+            "0",
+            r#""line-directives-only""#,
+            true,
+            "unwind",
+            r#"{"resolved":{"Named":"bogus"}}"#,
+        );
+        let bad_strip: CargoUnitProfile<'_> =
+            serde_json::from_str(&bad_strip_json).expect("parse bad_strip");
+        assert!(bad_strip.node_profile("pkg@1.0.0").is_err());
+    }
+
+    #[test]
+    fn profile_debuginfo_rejects_unknown_strings_and_out_of_range_values() {
+        for bad_debuginfo in [r#""bogus""#, r#""1""#, "3", "-1", "null", "true", "false"] {
+            let profile_json = format!(
+                r#"{{"name":"dev","opt_level":"0","debuginfo":{bad_debuginfo},"debug_assertions":true,"overflow_checks":true,"panic":"unwind","strip":{{"deferred":"None"}}}}"#
+            );
+            let Err(err) = serde_json::from_str::<CargoUnitProfile<'_>>(&profile_json) else {
+                panic!("debuginfo={bad_debuginfo} must fail fast");
+            };
+            assert!(
+                err.to_string().contains("debuginfo level"),
+                "expected clear debuginfo error for {bad_debuginfo}, got: {err}"
+            );
+
+            let graph_json = format!(
+                r#"{{"version":1,"roots":[0],"units":[{{"pkg_id":"registry+https://github.com/rust-lang/crates.io-index#a@1.0.0","target":{{"kind":["lib"]}},"platform":null,"mode":"build","profile":{profile_json},"features":[],"dependencies":[]}}]}}"#
+            );
+            assert!(
+                super::expanded_dependency_graph(
+                    graph_json.as_bytes(),
+                    None,
+                    "x86_64-unknown-linux-gnu",
+                    rustc_test(),
+                )
+                .is_err(),
+                "expanded_dependency_graph must reject debuginfo={bad_debuginfo}"
+            );
+        }
+    }
+
+    fn dev_unit_profile(debuginfo: u32) -> stow_types::platform::Profile {
+        stow_types::platform::Profile {
+            opt_level: "0".to_owned(),
+            debuginfo,
+            debug_assertions: true,
+            overflow_checks: true,
+            panic: stow_types::platform::PanicStrategy::Unwind,
+            strip: stow_types::platform::StripLevel::None,
+        }
+    }
+
+    fn line_only_unit_graph_json(root: &Path, spelling: &str) -> Vec<u8> {
+        let root_url = url::Url::from_directory_path(root).expect("root url");
+        let target_profile = serde_json::json!({
+            "name": "dev",
+            "opt_level": "0",
+            "debuginfo": spelling,
+            "debug_assertions": true,
+            "overflow_checks": true,
+            "panic": "unwind",
+            "strip": { "deferred": "None" }
+        });
+        let host_profile = serde_json::json!({
+            "name": "dev",
+            "opt_level": "0",
+            "debuginfo": 0,
+            "debug_assertions": true,
+            "overflow_checks": true,
+            "panic": "unwind",
+            "strip": { "deferred": "None" }
+        });
+        let json = serde_json::json!({
+            "version": 1,
+            "roots": [0],
+            "units": [
+                {
+                    "pkg_id": format!("path+{root_url}#app@0.1.0"),
+                    "target": { "kind": ["lib"] },
+                    "platform": null,
+                    "mode": "build",
+                    "profile": target_profile,
+                    "features": [],
+                    "dependencies": [
+                        { "index": 1, "extern_crate_name": "target_dep" },
+                        { "index": 2, "extern_crate_name": "host_macro" }
+                    ]
+                },
+                {
+                    "pkg_id": "registry+https://github.com/rust-lang/crates.io-index#target-dep@1.0.0",
+                    "target": { "kind": ["lib"] },
+                    "platform": null,
+                    "mode": "build",
+                    "profile": target_profile,
+                    "features": ["std"],
+                    "dependencies": []
+                },
+                {
+                    "pkg_id": "registry+https://github.com/rust-lang/crates.io-index#host-macro@1.0.0",
+                    "target": { "kind": ["proc-macro"] },
+                    "platform": null,
+                    "mode": "build",
+                    "profile": host_profile,
+                    "features": ["proc"],
+                    "dependencies": []
+                }
+            ]
+        });
+        serde_json::to_vec(&json).expect("serialize unit graph")
+    }
+
+    #[test]
+    fn line_only_debuginfo_keeps_host_units_named_and_target_units_local_only() {
+        use stow_types::node_profile::NodeProfile;
+
+        for spelling in ["line-tables-only", "line-directives-only"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write(
+                dir.path(),
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            );
+            let raw = line_only_unit_graph_json(dir.path(), spelling);
+            let mut graph = super::expanded_dependency_graph(
+                &raw,
+                None,
+                "x86_64-unknown-linux-gnu",
+                rustc_test(),
+            )
+            .unwrap_or_else(|error| panic!("expand {spelling}: {error}"));
+            graph.raw_unit_graph = raw;
+
+            let entries = index(&graph.entries);
+            assert!(
+                !entries.contains_key(&("target-dep", false)),
+                "{spelling} target unit must not mint a public node"
+            );
+            assert_eq!(
+                entries
+                    .get(&("host-macro", true))
+                    .map(|entry| entry.profile),
+                Some(NodeProfile::Dev),
+                "host unit with debuginfo=0 must remain a Named Dev node under {spelling}"
+            );
+
+            let table = graph.unit_node_table(None).expect("unit_node_table");
+            let target_scan = BTreeSet::from(["std".to_owned()]);
+            let host_scan = BTreeSet::from(["proc".to_owned()]);
+
+            match crate::unit_node::resolve_unit_node(
+                table.coordinates(),
+                table.consumer_spelled_target,
+                &crate::unit_node::UnitEvidence {
+                    crate_name: "target-dep",
+                    version: "1.0.0",
+                    spelled_target: false,
+                    feature_scan: &target_scan,
+                    profile: dev_unit_profile(1),
+                },
+            )
+            .unwrap_or_else(|error| panic!("resolve target-dep ({spelling}): {error}"))
+            {
+                crate::unit_node::ResolvedUnitNode::LocalOnly(node) => {
+                    assert!(!node.host_side);
+                    assert_eq!(node.features, ["std"]);
+                    assert_eq!(node.profile.expect("target profile").debuginfo, 1);
+                }
+                crate::unit_node::ResolvedUnitNode::Named(_) => {
+                    panic!("{spelling} target unit must resolve as LocalOnly, never Named")
+                }
+            }
+
+            match crate::unit_node::resolve_unit_node(
+                table.coordinates(),
+                table.consumer_spelled_target,
+                &crate::unit_node::UnitEvidence {
+                    crate_name: "host-macro",
+                    version: "1.0.0",
+                    spelled_target: false,
+                    feature_scan: &host_scan,
+                    profile: dev_unit_profile(0),
+                },
+            )
+            .unwrap_or_else(|error| panic!("resolve host-macro ({spelling}): {error}"))
+            {
+                crate::unit_node::ResolvedUnitNode::Named(node) => {
+                    assert!(node.host_side);
+                    assert_eq!(node.features, ["proc"]);
+                    assert_eq!(node.profile.expect("host profile").debuginfo, 0);
+                }
+                crate::unit_node::ResolvedUnitNode::LocalOnly(_) => {
+                    panic!("host unit (debuginfo=0) must remain Named under {spelling}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_unit_graph_with_line_only_debuginfo_parses_and_splits_host_vs_target() {
+        use stow_types::node_profile::NodeProfile;
+
+        for spelling in ["line-tables-only", "line-directives-only"] {
+            let root = fixture_with_profiles(&format!("\n[profile.dev]\ndebug = \"{spelling}\"\n"));
+            // Both `build` and `check` (`stow predict`) must parse cleanly.
+            for action in ["build", "check"] {
+                let graph = resolve(root.path(), action, &[]);
+                let entries = index(&graph.entries);
+                assert!(
+                    !entries.contains_key(&("feat-a", false)),
+                    "{action} ({spelling}): target feat-a must not mint a public node"
+                );
+                #[cfg(unix)]
+                assert_eq!(
+                    entries
+                        .get(&("unix-host-dep", true))
+                        .map(|entry| entry.profile),
+                    Some(NodeProfile::Dev),
+                    "{action} ({spelling}): independent host dep must remain a Named Dev node"
+                );
+
+                let table = graph.unit_node_table(None).expect("unit_node_table");
+                let target_scan = BTreeSet::new();
+                match crate::unit_node::resolve_unit_node(
+                    table.coordinates(),
+                    table.consumer_spelled_target,
+                    &crate::unit_node::UnitEvidence {
+                        crate_name: "feat-a",
+                        version: "1.0.0",
+                        spelled_target: false,
+                        feature_scan: &target_scan,
+                        profile: dev_unit_profile(1),
+                    },
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{action} ({spelling}) resolve target feat-a: {error}")
+                }) {
+                    crate::unit_node::ResolvedUnitNode::LocalOnly(node) => {
+                        assert!(!node.host_side);
+                        assert_eq!(node.profile.expect("target profile").debuginfo, 1);
+                    }
+                    crate::unit_node::ResolvedUnitNode::Named(_) => {
+                        panic!("{action} ({spelling}): target feat-a must be LocalOnly")
+                    }
+                }
+
+                #[cfg(unix)]
+                {
+                    let host_scan = BTreeSet::new();
+                    match crate::unit_node::resolve_unit_node(
+                        table.coordinates(),
+                        table.consumer_spelled_target,
+                        &crate::unit_node::UnitEvidence {
+                            crate_name: "unix-host-dep",
+                            version: "1.0.0",
+                            spelled_target: false,
+                            feature_scan: &host_scan,
+                            profile: dev_unit_profile(0),
+                        },
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("{action} ({spelling}) resolve unix-host-dep: {error}")
+                    }) {
+                        crate::unit_node::ResolvedUnitNode::Named(node) => {
+                            assert!(node.host_side);
+                            assert_eq!(node.profile.expect("host profile").debuginfo, 0);
+                        }
+                        crate::unit_node::ResolvedUnitNode::LocalOnly(_) => {
+                            panic!("{action} ({spelling}): unix-host-dep must remain Named")
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 /// stow#667: the gated run's stop path — the drain's cargo child is
