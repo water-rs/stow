@@ -1934,7 +1934,7 @@ echo "[mock-e2e] OK — $TASK_CRATE $TASK_VERSION served from the mock cache via
 # --- stow#1009, stow#1653: remote and local build-script binaries ------
 script_before="$(curl -fsS --max-time 10 "$SCHEDULER_URL/status")"
 script_target_completed=$(( $(jq -r '.completed' <<<"$script_before") + 2 ))
-for spec in "serde_core 1.0.229" "typenum 1.16.0"; do
+for spec in "serde_core 1.0.230" "typenum 1.16.0"; do
     read -r script_crate script_version <<<"$spec"
     fg isolated_env STOW_EDGE_URL="$EDGE_URL" GH_TOKEN="$(oidc operations.yml)" \
         "$BIN/stow-admin" submit --crate-name "$script_crate" --version "$script_version" \
@@ -1962,7 +1962,7 @@ done
 SCRIPT_CONSUMER="$WORK_DIR/build-script-consumer"
 isolated_env cargo new --lib --vcs none "$SCRIPT_CONSUMER" >"$LOG_DIR/build-script-new.log" 2>&1
 cat >>"$SCRIPT_CONSUMER/Cargo.toml" <<'EOF'
-serde_core = { version = "=1.0.229", default-features = false }
+serde_core = { version = "=1.0.230", default-features = false }
 typenum = { version = "=1.16.0", default-features = false }
 EOF
 fg prepare_consumer "$SCRIPT_CONSUMER" build-script
@@ -1984,7 +1984,7 @@ for script_name in build_script_build build_script_main; do
 done
 RUST_LOG=stow_cli=info fg in_dir "$SCRIPT_CONSUMER" stow_cli build -vv >"$LOG_DIR/build-script-fresh.log" 2>&1 \
     || die "fresh build-script consumer failed — see $LOG_DIR/build-script-fresh.log"
-for fresh_line in 'Fresh serde_core v1.0.229' 'Fresh typenum v1.16.0'; do
+for fresh_line in 'Fresh serde_core v1.0.230' 'Fresh typenum v1.16.0'; do
     grep "$fresh_line" "$LOG_DIR/build-script-fresh.log" >/dev/null \
         || die "Cargo did not keep restored unit fresh ($fresh_line)"
 done
