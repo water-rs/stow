@@ -6087,7 +6087,8 @@ fn session_facts(
         plan.current_dir,
         build_dir,
     );
-    let rustc_extra_args = rustc_wrapper_extra_args(plan.source_root, &project.env, &roots)?;
+    let rustc_extra_args =
+        rustc_wrapper_extra_args(plan.source_root, &project.env, &roots, plan.config)?;
     Ok(crate::daemon::session::SessionFacts {
         build: crate::daemon::session::BuildFacts {
             environ: project.env.environ().to_vec(),
@@ -7187,15 +7188,19 @@ fn unsupported_public_cache_reason(rustc_version: &str) -> Option<&'static str> 
 
 /// The rustc arguments the session appends to every unit: complete
 /// deterministic `--remap-path-prefix` mappings for workspace, `$CARGO_HOME`,
-/// `CARGO_TARGET_DIR` (and distinct `build.build-dir`), and `$RUSTUP_HOME`.
-/// They travel in the session's facts rather than `RUSTFLAGS`, where cargo's
-/// precedence rules would discard the user's `.cargo/config.toml`
-/// `target.*.rustflags` for the whole build.
+/// `CARGO_TARGET_DIR` (and distinct `build.build-dir`), and `$RUSTUP_HOME`
+/// when a remote bucket cache is configured. Without a remote bucket, leaving
+/// source paths unremapped preserves local `rustc` diagnostic snippets and
+/// `trybuild` UI tests while keeping public prebuilt and local caches intact.
 fn rustc_wrapper_extra_args(
     source_root: &Path,
     env: &SessionEnv,
     roots: &crate::daemon::session::invocation::OutputRoots,
+    config: Option<&crate::config::StowConfig>,
 ) -> stow_types::error::Result<Vec<String>> {
+    if config.is_none_or(|cfg| cfg.bucket.is_none()) {
+        return Ok(Vec::new());
+    }
     let rustup_home = env.rustup_home();
     rustc_args::build_rustc_remap_args(
         Some(source_root),
@@ -9869,5 +9874,45 @@ pcre2 = "0.2"
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
             .collect();
         assert_eq!(remaining.len(), super::MAX_PINNED_STAMPS_PER_WORKSPACE);
+    }
+
+    #[test]
+    fn rustc_wrapper_extra_args_remaps_paths_only_with_bucket_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cargo_home = dir.path().join("cargo");
+        let rustup_home = dir.path().join("rustup");
+        let target_dir = dir.path().join("target");
+        std::fs::create_dir_all(&cargo_home).expect("cargo home");
+        std::fs::create_dir_all(&rustup_home).expect("rustup home");
+        let env = SessionEnv::new(
+            vec![
+                (OsString::from("CARGO_HOME"), cargo_home.into_os_string()),
+                (OsString::from("RUSTUP_HOME"), rustup_home.into_os_string()),
+            ],
+            dir.path().to_path_buf(),
+        );
+        let roots = crate::daemon::session::invocation::OutputRoots::new(target_dir, None);
+
+        let none_args =
+            super::rustc_wrapper_extra_args(dir.path(), &env, &roots, None).expect("no config");
+        assert_eq!(none_args, [] as [std::string::String; 0]);
+
+        let mut config = test_config(dir.path());
+        let no_bucket_args =
+            super::rustc_wrapper_extra_args(dir.path(), &env, &roots, Some(&config))
+                .expect("config without bucket");
+        assert_eq!(no_bucket_args, [] as [std::string::String; 0]);
+
+        config.bucket = Some(Box::new(crate::config::BucketCacheConfig::for_bucket(
+            "team-cache",
+        )));
+        let bucket_args = super::rustc_wrapper_extra_args(dir.path(), &env, &roots, Some(&config))
+            .expect("config with bucket");
+        assert!(
+            bucket_args
+                .iter()
+                .any(|arg| arg.starts_with("--remap-path-prefix=")),
+            "bucket cache builds must keep deterministic --remap-path-prefix mappings: {bucket_args:?}"
+        );
     }
 }

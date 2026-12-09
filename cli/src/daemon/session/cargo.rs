@@ -289,21 +289,25 @@ pub async fn open_facts(
             let wrapper = cargo_config.build.rustc_workspace_wrapper.clone();
             let registry_sources = crate::RegistrySources::from_cargo_config(&blocking_env)
                 .map_err(|error| format!("read the build's registry sources: {error:#}"))?;
-            let workspace_root = infer_workspace_root(
-                &blocking_env,
-                opener_manifest_dir.as_deref(),
-                root_dirs.first().map(PathBuf::as_path),
-            );
-            let (target_dir, build_dir) =
-                infer_remap_output_dirs(&blocking_env, &cargo_config, &root_dirs);
-            let rustup_home = blocking_env.rustup_home();
-            let rustc_extra_args = rustc_args::build_rustc_remap_args(
-                Some(workspace_root.as_path()),
-                blocking_env.cargo_home(),
-                target_dir.as_deref(),
-                build_dir.as_deref(),
-                rustup_home.as_deref(),
-            )?;
+            let rustc_extra_args = if config.bucket.is_some() {
+                let workspace_root = infer_workspace_root(
+                    &blocking_env,
+                    opener_manifest_dir.as_deref(),
+                    root_dirs.first().map(PathBuf::as_path),
+                );
+                let (target_dir, build_dir) =
+                    infer_remap_output_dirs(&blocking_env, &cargo_config, &root_dirs);
+                let rustup_home = blocking_env.rustup_home();
+                rustc_args::build_rustc_remap_args(
+                    Some(workspace_root.as_path()),
+                    blocking_env.cargo_home(),
+                    target_dir.as_deref(),
+                    build_dir.as_deref(),
+                    rustup_home.as_deref(),
+                )?
+            } else {
+                Vec::new()
+            };
             Ok::<_, String>((config, wrapper, registry_sources, rustc_extra_args))
         })
         .await
@@ -521,11 +525,14 @@ async fn toolchain_key(rustc: &OsStr, env: &SessionEnv) -> Option<ToolchainKey> 
 /// layout: every unit directory lies under `<target>[/<triple>]/<profile>`.
 fn output_roots(opener: &Opener, env: &SessionEnv) -> Result<OutputRoots, String> {
     let (out_dir, target) = match opener {
-        Opener::Rustc { args, .. } => (
-            rustc_out_dir(args)
-                .ok_or_else(|| "the opening rustc invocation names no --out-dir".to_owned())?,
-            rustc_target(args),
-        ),
+        Opener::Rustc { args, .. } => {
+            let expanded = stow_types::rustc::expand_response_files(args, Some(env.cwd()))?;
+            (
+                rustc_out_dir(&expanded)
+                    .ok_or_else(|| "the opening rustc invocation names no --out-dir".to_owned())?,
+                rustc_target(&expanded),
+            )
+        }
         Opener::Cc => (
             env.var_os("OUT_DIR")
                 .map(PathBuf::from)
@@ -704,5 +711,37 @@ mod tests {
 
         let origin = Cargo::with_initial_dirs(Some(cargo_home), [registry_pkg, nested]);
         assert_eq!(origin.manifests(), vec![ws.join("Cargo.toml")]);
+    }
+
+    #[test]
+    fn output_roots_expands_rustc_response_files() {
+        use super::{Opener, output_roots};
+        use crate::session_env::SessionEnv;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target_dir = temp.path().join("target");
+        let out_dir = target_dir
+            .join("x86_64-pc-windows-msvc")
+            .join("debug")
+            .join("deps");
+        let rsp = temp.path().join("rustc.rsp");
+        std::fs::write(
+            &rsp,
+            format!(
+                "--crate-name\nwaterui_macros_tests\n--target\nx86_64-pc-windows-msvc\n--out-dir\n{}\n",
+                out_dir.display()
+            ),
+        )
+        .expect("write response file");
+
+        let mut rsp_arg = OsString::from("@");
+        rsp_arg.push(rsp.as_os_str());
+        let opener = Opener::Rustc {
+            executable: OsString::from("rustc"),
+            args: vec![rsp_arg],
+        };
+        let env = SessionEnv::new(Vec::new(), temp.path().to_path_buf());
+        let roots = output_roots(&opener, &env).expect("expand @response_file");
+        assert_eq!(roots.dirs(), &[target_dir]);
     }
 }
