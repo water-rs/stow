@@ -586,7 +586,51 @@ fn user_invoked_offline(project: &ProjectFacts, env: &SessionEnv) -> bool {
 fn error_is_offline_download_miss(error: &stow_types::error::Error) -> bool {
     let rendered = format!("{error:#}");
     rendered.contains("attempting to make an HTTP request, but --offline was specified")
-        || (rendered.contains("failed to download") && rendered.contains("--offline"))
+        || rendered.contains("note: offline mode (via `--offline`)")
+        || ((rendered.contains("failed to download")
+            || rendered.contains("no matching package named")
+            || rendered.contains("failed to select a version"))
+            && rendered.contains("--offline"))
+}
+
+/// Whether `lockfile_toml` pins at least one registry package `(name, version)`
+/// not already present in `original_versions`. Used to pre-hydrate newly
+/// synthesized pins before an unlocked `--offline` unit-graph query so Cargo
+/// cannot silently downgrade them back to previously cached versions.
+fn lockfile_has_new_versions(
+    lockfile_toml: &str,
+    original_versions: &BTreeMap<String, BTreeSet<semver::Version>>,
+) -> bool {
+    let Ok(lockfile) = lockfile_toml.parse::<cargo_lock::Lockfile>() else {
+        return true;
+    };
+    lockfile.packages.iter().any(|pkg| {
+        pkg.source.is_some()
+            && !original_versions
+                .get(pkg.name.as_str())
+                .is_some_and(|versions| versions.contains(&pkg.version))
+    })
+}
+
+async fn hydrate_synthesized_mirror_if_needed(
+    config: &StowConfig,
+    original_project: &ProjectFacts,
+    mirror_project: &ProjectFacts,
+    env: &SessionEnv,
+    synthesized_lockfile_toml: &str,
+    original_versions: &BTreeMap<String, BTreeSet<semver::Version>>,
+) -> bool {
+    if !config.cache.reaches_network()
+        || user_invoked_offline(original_project, env)
+        || !lockfile_has_new_versions(synthesized_lockfile_toml, original_versions)
+    {
+        return true;
+    }
+    tracing::debug!(
+        manifest = %mirror_project.manifest_path.display(),
+        "synthesized mirror introduces uncached crate versions; pre-hydrating with cargo fetch"
+    );
+    hydrate_mirror_crate_sources(mirror_project, env, false).await
 }
 
 /// Fetch missing `.crate` tarballs pinned in a mirror workspace's rewritten
@@ -648,6 +692,7 @@ async fn expanded_graph_for_mirror(
     mirror_project: &ProjectFacts,
     env: &SessionEnv,
     locked: bool,
+    use_graph_cache: bool,
 ) -> MirrorGraphOutcome {
     let first = expanded_graph(
         config,
@@ -655,7 +700,7 @@ async fn expanded_graph_for_mirror(
         env,
         &mirror_project.manifest_path,
         None,
-        false,
+        use_graph_cache,
     )
     .await;
     match first {
@@ -670,7 +715,7 @@ async fn expanded_graph_for_mirror(
             tracing::debug!(
                 locked,
                 manifest = %mirror_project.manifest_path.display(),
-                "mirror unit-graph missed uncached crate sources offline; hydrating with cargo fetch"
+                "unit-graph missed uncached crate sources offline; hydrating with cargo fetch"
             );
             if !hydrate_mirror_crate_sources(mirror_project, env, locked).await {
                 return MirrorGraphOutcome::TransientFetchFailed;
@@ -705,7 +750,15 @@ async fn analyze_upgraded_mirror(
     // Resolve the mirror's unit graph BEFORE decoding the multi-hundred-MiB
     // index slice so a failing mirror never pays slice decompression only to
     // discard it.
-    let expanded = match expanded_graph_for_mirror(config, project, mirror_project, env, true).await
+    let expanded = match expanded_graph_for_mirror(
+        config,
+        project,
+        mirror_project,
+        env,
+        true,
+        false,
+    )
+    .await
     {
         MirrorGraphOutcome::Graph(expanded) => expanded,
         MirrorGraphOutcome::TransientFetchFailed => {
@@ -1081,10 +1134,18 @@ async fn analyze_for_prediction(
             stow_types::stow_error!("{}", render_prediction_failure(&config, &error).trim_end())
         })?;
         if invocation.use_stow_resolver && !workspace_already_fully_covered(&original) {
-            let locked_floors = workspace_locked_version_floors(&lockfile_path).await?;
-            if let Some(mirror) =
-                predict_with_stow_resolver(&config, &project, &invocation, &slices, &locked_floors)
-                    .await?
+            let original_versions = load_current_lockfile_versions(&lockfile_path).await?;
+            let locked_floors =
+                lockfile_resolver::LockedVersionFloors::from_locked_versions(&original_versions);
+            if let Some(mirror) = predict_with_stow_resolver(
+                &config,
+                &project,
+                &invocation,
+                &slices,
+                &locked_floors,
+                &original_versions,
+            )
+            .await?
                 && pinned_mirror_improves_coverage(&original, &mirror)
             {
                 return Ok(Some(mirror));
@@ -1099,6 +1160,7 @@ async fn analyze_for_prediction(
             &invocation,
             &slices,
             &lockfile_resolver::LockedVersionFloors::default(),
+            &BTreeMap::new(),
         )
         .await?
         && verified_covered_units(&analysis) > 0
@@ -1129,6 +1191,7 @@ async fn predict_with_stow_resolver(
     invocation: &CargoInvocation,
     slices: &index::SliceFetches,
     locked_floors: &lockfile_resolver::LockedVersionFloors,
+    original_versions: &BTreeMap<String, BTreeSet<semver::Version>>,
 ) -> stow_types::error::Result<Option<WorkspacePrediction>> {
     let (slice, host_slice) = ensure_consumer_slices(config, &project.facts, slices)
         .await
@@ -1152,6 +1215,18 @@ async fn predict_with_stow_resolver(
         .wrap_err("write synthesized lockfile into prediction mirror")?;
     let mirror_project = build_mirror_project_facts(&project.facts, &mirror)?;
     if !validate_pinned_lockfile(&mirror_project).await? {
+        return Ok(None);
+    }
+    if !hydrate_synthesized_mirror_if_needed(
+        config,
+        &project.facts,
+        &mirror_project,
+        &project.env,
+        &stow_lockfile_toml,
+        original_versions,
+    )
+    .await
+    {
         return Ok(None);
     }
     let _ = invocation;
@@ -1717,14 +1792,31 @@ async fn analyze_workspace_prediction(
     // The resolve and the slice fetch are independent — the slice
     // fetch's registry round trip does not wait on cargo's resolution
     // gate (stow#608).
-    let (expanded, (slice, host_slice)) = tokio::try_join!(
-        expanded_graph(config, project, env, manifest_path, resolution_done, true),
-        async {
-            Box::pin(ensure_consumer_slices(config, project, slices))
-                .await
-                .map_err(stow_types::error::Error::from)
-        },
-    )?;
+    let graph_future = async {
+        let first =
+            expanded_graph(config, project, env, manifest_path, resolution_done, true).await;
+        match first {
+            Ok(graph) => Ok(graph),
+            Err(error)
+                if resolution_done.is_none()
+                    && project.workspace_root.join("Cargo.lock").exists()
+                    && error_is_offline_download_miss(&error)
+                    && config.cache.reaches_network()
+                    && !user_invoked_offline(project, env) =>
+            {
+                if !hydrate_mirror_crate_sources(project, env, true).await {
+                    return Err(error);
+                }
+                expanded_graph(config, project, env, manifest_path, None, false).await
+            }
+            Err(error) => Err(error),
+        }
+    };
+    let (expanded, (slice, host_slice)) = tokio::try_join!(graph_future, async {
+        Box::pin(ensure_consumer_slices(config, project, slices))
+            .await
+            .map_err(stow_types::error::Error::from)
+    },)?;
     let slice_digest = slice.manifest_digest.clone();
     let host_slice_digest = host_slice.as_ref().and_then(|s| s.manifest_digest.clone());
     let local_manifests = expanded.local_manifests.clone();
@@ -3341,7 +3433,7 @@ fn prediction_fetch_lists(
     (artifacts, cache_policy_entries)
 }
 
-const PINNED_RESOLVER_STAMP_VERSION: u32 = 5;
+const PINNED_RESOLVER_STAMP_VERSION: u32 = 6;
 const MAX_PINNED_STAMPS_PER_WORKSPACE: usize = 16;
 
 /// Number of closure-verified, host-servable units proven by `analysis`.
@@ -3407,13 +3499,6 @@ const fn mirrored_upgrade_improves_coverage(
         Some(original) => pinned_mirror_improves_coverage(original, mirror),
         None => verified_covered_units(mirror) > 0,
     }
-}
-
-async fn workspace_locked_version_floors(
-    lockfile_path: &Path,
-) -> stow_types::error::Result<lockfile_resolver::LockedVersionFloors> {
-    let versions = load_current_lockfile_versions(lockfile_path).await?;
-    Ok(lockfile_resolver::LockedVersionFloors::from_locked_versions(&versions))
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3562,15 +3647,60 @@ async fn evaluate_pinned_mirror(
     mirror_dir: &Path,
     slices: &index::SliceFetches,
 ) -> stow_types::error::Result<ResolverDecision> {
-    let (slice, host_slice, _) = cached_consumer_slices(config, &project.facts, slices)
-        .instrument(tracing::debug_span!("stow.precargo.cached_slices"))
-        .await?;
+    let lockfile_exists = project.facts.workspace_root.join("Cargo.lock").exists();
+    let (cached_slices, original_graph) = if lockfile_exists {
+        let (slices_res, graph_outcome) = tokio::join!(
+            cached_consumer_slices(config, &project.facts, slices)
+                .instrument(tracing::debug_span!("stow.precargo.cached_slices")),
+            expanded_graph_for_mirror(
+                config,
+                &project.facts,
+                &project.facts,
+                &project.env,
+                true,
+                true,
+            )
+            .instrument(tracing::debug_span!("stow.precargo.original_graph")),
+        );
+        (slices_res?, Some(graph_outcome))
+    } else {
+        (
+            cached_consumer_slices(config, &project.facts, slices)
+                .instrument(tracing::debug_span!("stow.precargo.cached_slices"))
+                .await?,
+            None,
+        )
+    };
+    let (slice, host_slice, _) = cached_slices;
     let Some(slice) = slice else {
         tracing::info!("no cached index slice; nothing for the resolver to pin to");
         return Ok(ResolverDecision::Skip);
     };
-    evaluate_pinned_mirror_with_slices(config, project, invocation, mirror_dir, slice, host_slice)
-        .await
+    let prefetched_original = match original_graph {
+        None => None,
+        Some(MirrorGraphOutcome::Graph(graph)) => Some(graph),
+        Some(MirrorGraphOutcome::TransientFetchFailed) => {
+            tracing::info!("workspace crate source fetch failed; skipping resolver takeover");
+            return Ok(ResolverDecision::Skip);
+        }
+        Some(MirrorGraphOutcome::Failed(error)) => {
+            tracing::info!(
+                %error,
+                "workspace graph analysis from cached slices failed; falling back"
+            );
+            return Ok(ResolverDecision::Skip);
+        }
+    };
+    evaluate_pinned_mirror_with_slices(
+        config,
+        project,
+        invocation,
+        mirror_dir,
+        slice,
+        host_slice,
+        prefetched_original,
+    )
+    .await
 }
 
 async fn evaluate_pinned_mirror_with_slices(
@@ -3580,9 +3710,10 @@ async fn evaluate_pinned_mirror_with_slices(
     mirror_dir: &Path,
     slice: index::IndexSlice,
     host_slice: Option<index::IndexSlice>,
+    prefetched_original_graph: Option<ExpandedDependencyGraph>,
 ) -> stow_types::error::Result<ResolverDecision> {
     let lockfile_path = project.facts.workspace_root.join("Cargo.lock");
-    let (original_analysis, locked_floors) = if lockfile_path.exists() {
+    let (original_analysis, original_versions, locked_floors) = if lockfile_path.exists() {
         let Some(original) = analyze_workspace_from_slices(
             config,
             &project.facts,
@@ -3590,6 +3721,7 @@ async fn evaluate_pinned_mirror_with_slices(
             slice.clone(),
             host_slice.clone(),
             true,
+            prefetched_original_graph,
         )
         .await
         else {
@@ -3604,10 +3736,15 @@ async fn evaluate_pinned_mirror_with_slices(
             );
             return Ok(ResolverDecision::Reject);
         }
-        let floors = workspace_locked_version_floors(&lockfile_path).await?;
-        (Some(original), floors)
+        let versions = load_current_lockfile_versions(&lockfile_path).await?;
+        let floors = lockfile_resolver::LockedVersionFloors::from_locked_versions(&versions);
+        (Some(original), versions, floors)
     } else {
-        (None, lockfile_resolver::LockedVersionFloors::default())
+        (
+            None,
+            BTreeMap::new(),
+            lockfile_resolver::LockedVersionFloors::default(),
+        )
     };
 
     let Some(synthesized_lockfile_toml) = synthesize_lockfile_from_slices(
@@ -3631,6 +3768,18 @@ async fn evaluate_pinned_mirror_with_slices(
     else {
         return Ok(ResolverDecision::Reject);
     };
+    if !hydrate_synthesized_mirror_if_needed(
+        config,
+        &project.facts,
+        &pinned.project,
+        &project.env,
+        &synthesized_lockfile_toml,
+        &original_versions,
+    )
+    .await
+    {
+        return Ok(ResolverDecision::Skip);
+    }
     let mirror_analysis = match analyze_mirror_from_slices(
         config,
         &project.facts,
@@ -3647,29 +3796,11 @@ async fn evaluate_pinned_mirror_with_slices(
         MirrorSliceAnalysis::Failed => return Ok(ResolverDecision::Reject),
     };
 
-    let accepted = match &original_analysis {
-        Some(original) => {
-            let improves = pinned_mirror_improves_coverage(original, &mirror_analysis);
-            if !improves {
-                tracing::info!(
-                    original_verified = verified_covered_units(original),
-                    original_cached = original.expanded_cached,
-                    original_total = original.expanded_total,
-                    mirror_verified = verified_covered_units(&mirror_analysis),
-                    mirror_cached = mirror_analysis.expanded_cached,
-                    mirror_total = mirror_analysis.expanded_total,
-                    "synthesized lockfile does not improve verified cache coverage over workspace Cargo.lock; keeping original workspace"
-                );
-            }
-            improves
-        }
-        None => verified_covered_units(&mirror_analysis) > 0,
-    };
-    if !accepted {
+    if !resolver_mirror_accepted(original_analysis.as_ref(), &mirror_analysis) {
         return Ok(ResolverDecision::Reject);
     }
 
-    // `analyze_workspace_from_slices` runs `cargo --unit-graph` on the mirror,
+    // `analyze_mirror_from_slices` runs `cargo --unit-graph` on the mirror,
     // which augments the synthesized `Cargo.lock` in place with workspace
     // members and dev/build/optional dependencies. Persist that finalized
     // lockfile rather than `synthesized_lockfile_toml` so warm stamp hits keep
@@ -3689,6 +3820,30 @@ async fn evaluate_pinned_mirror_with_slices(
         lockfile_toml,
         mirror_analysis,
     })))
+}
+
+fn resolver_mirror_accepted(
+    original_analysis: Option<&WorkspacePrediction>,
+    mirror_analysis: &WorkspacePrediction,
+) -> bool {
+    original_analysis.map_or_else(
+        || verified_covered_units(mirror_analysis) > 0,
+        |original| {
+            let improves = pinned_mirror_improves_coverage(original, mirror_analysis);
+            if !improves {
+                tracing::info!(
+                    original_verified = verified_covered_units(original),
+                    original_cached = original.expanded_cached,
+                    original_total = original.expanded_total,
+                    mirror_verified = verified_covered_units(mirror_analysis),
+                    mirror_cached = mirror_analysis.expanded_cached,
+                    mirror_total = mirror_analysis.expanded_total,
+                    "synthesized lockfile does not improve verified cache coverage over workspace Cargo.lock; keeping original workspace"
+                );
+            }
+            improves
+        },
+    )
 }
 
 async fn consumer_slice_pointer_digests(
@@ -4130,6 +4285,7 @@ async fn analyze_mirror_from_slices(
         mirror_project,
         env,
         locked,
+        false,
     )
     .await
     {
@@ -4189,25 +4345,33 @@ async fn analyze_workspace_from_slices(
     slice: index::IndexSlice,
     host_slice: Option<index::IndexSlice>,
     use_graph_cache: bool,
+    prefetched_expanded: Option<ExpandedDependencyGraph>,
 ) -> Option<WorkspacePrediction> {
-    let expanded = match expanded_graph(
-        config,
-        workspace_project,
-        env,
-        &workspace_project.manifest_path,
-        None,
-        use_graph_cache,
-    )
-    .await
-    {
-        Ok(expanded) => expanded,
-        Err(error) => {
-            tracing::info!(
-                %error,
-                "workspace graph analysis from cached slices failed; falling back"
-            );
-            return None;
-        }
+    let expanded = match prefetched_expanded {
+        Some(expanded) => expanded,
+        None => match expanded_graph_for_mirror(
+            config,
+            workspace_project,
+            workspace_project,
+            env,
+            true,
+            use_graph_cache,
+        )
+        .await
+        {
+            MirrorGraphOutcome::Graph(expanded) => expanded,
+            MirrorGraphOutcome::TransientFetchFailed => {
+                tracing::info!("workspace crate source fetch failed; skipping resolver evaluation");
+                return None;
+            }
+            MirrorGraphOutcome::Failed(error) => {
+                tracing::info!(
+                    %error,
+                    "workspace graph analysis from cached slices failed; falling back"
+                );
+                return None;
+            }
+        },
     };
     match analyze_workspace_prediction_from(
         workspace_project,
@@ -5569,9 +5733,13 @@ fn classify_failed_upgrade_stderr(stderr: &str) -> UpgradeAttempt {
 
 fn stderr_may_need_online_index_refresh(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("--offline")
-        || lower.contains("attempting to make an http request")
-        || lower.contains("failed to select a version")
+    if lower.contains("--offline") || lower.contains("attempting to make an http request") {
+        return true;
+    }
+    if lower.contains("candidate versions found which didn't match") {
+        return false;
+    }
+    lower.contains("failed to select a version")
         || lower.contains("did not match any")
         || lower.contains("no matching package")
 }
@@ -9150,6 +9318,7 @@ mod tests {
             &mirror_dir,
             slice,
             None,
+            None,
         )
         .await
         .expect("evaluate pinned mirror");
@@ -9759,6 +9928,10 @@ pcre2 = "0.2"
             "error: failed to download `anyhow v1.0.105`\nCaused by:\n  attempting to make an HTTP request, but --offline was specified"
         );
         assert!(super::error_is_offline_download_miss(&offline_miss));
+        let cold_index_miss = stow_types::stow_error!(
+            "error: no matching package named `aho-corasick` found\nlocation searched: crates.io index\nnote: offline mode (via `--offline`) can sometimes cause surprising resolution failures"
+        );
+        assert!(super::error_is_offline_download_miss(&cold_index_miss));
         let other_error = stow_types::stow_error!("error: failed to select a version for `serde`");
         assert!(!super::error_is_offline_download_miss(&other_error));
         assert!(super::stderr_may_need_online_index_refresh(
@@ -9768,7 +9941,39 @@ pcre2 = "0.2"
             "attempting to make an HTTP request, but --offline was specified"
         ));
         assert!(!super::stderr_may_need_online_index_refresh(
+            "error: failed to select a version for the requirement `idna_adapter = \"=1.0.0\"`\ncandidate versions found which didn't match: 1.2.2"
+        ));
+        assert!(!super::stderr_may_need_online_index_refresh(
             "error: manifest path does not exist"
+        ));
+    }
+
+    #[test]
+    fn lockfile_has_new_versions_detects_upgraded_registry_pins_only() {
+        let mut original = std::collections::BTreeMap::new();
+        original.insert(
+            "anyhow".to_owned(),
+            std::collections::BTreeSet::from([semver::Version::new(1, 0, 104)]),
+        );
+        let unchanged = r#"
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+
+[[package]]
+name = "anyhow"
+version = "1.0.104"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+        assert!(!super::lockfile_has_new_versions(unchanged, &original));
+
+        let upgraded = unchanged.replace("1.0.104", "1.0.105");
+        assert!(super::lockfile_has_new_versions(&upgraded, &original));
+        assert!(super::lockfile_has_new_versions(
+            unchanged,
+            &std::collections::BTreeMap::new()
         ));
     }
 
