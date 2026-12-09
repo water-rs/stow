@@ -30,7 +30,7 @@ if [ "$version" = latest ]; then
   # cargo-dist has attached the archives, so a release without assets
   # is still in flight and is skipped.
   release_json="$(gh api 'repos/water-rs/stow/releases?per_page=100' \
-    --jq '[.[] | select(.draft == false and .prerelease == false) | select(any(.assets[]; .name | startswith("stow-cli-"))) | select(.tag_name | test("^stow-cli/v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty')"
+    --jq '[.[] | select(.draft == false and .prerelease == false) | select(any(.assets[]; .name | startswith("stow-cli-"))) | select(.tag_name | test("^stow-cli/v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | max_by(.tag_name | ltrimstr("stow-cli/v") | split(".") | map(tonumber)) // empty')"
   if [ -z "$release_json" ]; then
     echo "::error::no installable stow-cli/v<version> release found on water-rs/stow" >&2
     exit 1
