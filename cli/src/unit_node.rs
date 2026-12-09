@@ -11,6 +11,7 @@
 //! miss graph all resolve a compiled unit to its node here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use semver::Version;
 use stow_types::api::ResolvedDependencyGraphEntry;
@@ -162,9 +163,37 @@ impl UnitNodeTable {
         }
     }
 
-    /// The nodes as borrowed coordinates, for [`resolve_unit_node`].
+    /// The nodes as borrowed coordinates, for [`resolve_unit_node`] and
+    /// [`resolve_unit_features`].
     pub fn coordinates(&self) -> impl Iterator<Item = NodeCoordinates<'_>> {
         self.nodes.iter().map(UnitNode::coordinates)
+    }
+
+    /// Resolve `unit`'s Cargo feature set and named-profile status for cache
+    /// serving or storage, verifying the selected node's feature set against
+    /// `unit.feature_scan` and `build_script_features`.
+    ///
+    /// Unlike [`resolve_unit_node`], a native build's host/target twin whose
+    /// profiles both match `unit.profile` resolves cleanly without needing to
+    /// tell the two sides apart whenever both sides agree on `features` and
+    /// `named` and pass feature-scan verification.
+    ///
+    /// # Errors
+    ///
+    /// Absent unit, invalid semver, conflicting feature sets on one side,
+    /// unverified or mismatched feature scan, or a native twin whose sides
+    /// disagree on `features` or `named` and cannot be split.
+    pub fn resolve_unit_features(
+        &self,
+        unit: &UnitEvidence<'_>,
+        build_script_features: &BuildScriptFeatures,
+    ) -> stow_types::error::Result<ResolvedUnitFeatures<'_>> {
+        resolve_unit_features(
+            self.coordinates(),
+            self.consumer_spelled_target,
+            unit,
+            build_script_features,
+        )
     }
 }
 
@@ -320,7 +349,117 @@ pub enum ResolvedUnitNode<'a> {
     /// A unit under no named profile: built and served locally only
     /// (`local-crates-io`), never queried against or reported to the public
     /// remote cache.
-    LocalOnly(NodeCoordinates<'a>),
+    LocalOnly(
+        // Payload is matched by `workspace_deps` unit tests while non-test
+        // `resolve_unit_node` callers only inspect `Named` nodes.
+        #[allow(dead_code)] NodeCoordinates<'a>,
+    ),
+}
+
+/// Feature cfgs (`cargo:rustc-cfg=feature="…"`) emitted by the compiled unit's
+/// build script (`OUT_DIR/../output`), used to verify a [`UnitNode`]'s
+/// Cargo-resolved feature set against the actual rustc argv `--cfg feature="…"`
+/// scan without regressing build-script feature cfgs (`stow#615`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildScriptFeatures {
+    /// No build-script `OUT_DIR` is present for this invocation, so no build
+    /// script could have injected `--cfg feature="…"` flags: `node.features`
+    /// must match `unit.feature_scan` exactly.
+    None,
+    /// A build-script `OUT_DIR` is present and its `output` directives were
+    /// parsed cleanly; the set lists every `feature="…"` cfg the build script
+    /// emitted. Every feature in `node.features` must appear in
+    /// `unit.feature_scan`, and every feature in `unit.feature_scan` absent
+    /// from `node.features` must appear in this set.
+    Emitted(BTreeSet<String>),
+    /// A build-script `OUT_DIR` is present, but `OUT_DIR` could not be decoded
+    /// or its `output` file was missing or unreadable. Feature verification
+    /// fails closed so stale or unverified feature sets are never served.
+    Unverified,
+}
+
+impl BuildScriptFeatures {
+    /// Extract all `cargo:rustc-cfg=feature="…"` / `cargo::rustc-cfg=feature="…"`
+    /// feature names from captured build-script directives.
+    #[must_use]
+    pub fn from_directives(directives: &[String]) -> Self {
+        let emitted = directives
+            .iter()
+            .filter_map(|directive| {
+                let body = directive
+                    .strip_prefix("cargo::")
+                    .or_else(|| directive.strip_prefix("cargo:"))?;
+                let ("rustc-cfg", cfg) = body.split_once('=')? else {
+                    return None;
+                };
+                stow_types::rustc::parse_feature_cfg(cfg)
+            })
+            .collect();
+        Self::Emitted(emitted)
+    }
+
+    /// Read build-script feature directives from `out_dir`'s sibling `output`
+    /// file. Returns [`Self::None`] when `out_dir` is `None`, and
+    /// [`Self::Unverified`] (failing closed) when `out_dir` is `Some` but its
+    /// build-script output cannot be read.
+    #[must_use]
+    pub fn from_out_dir(crate_name: &str, out_dir: Option<&Path>) -> Self {
+        let Some(out_dir) = out_dir else {
+            return Self::None;
+        };
+        match stow_types::native_capture::read_build_script_directives(crate_name, out_dir) {
+            Ok(directives) => Self::from_directives(&directives),
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    crate_name,
+                    out_dir = %out_dir.display(),
+                    "failed to read build-script directives for feature-set verification"
+                );
+                Self::Unverified
+            }
+        }
+    }
+
+    /// Whether `node_features` (Cargo's resolved feature set for a unit) is
+    /// sound against `feature_scan` (the invocation's actual `--cfg feature="…"`
+    /// argv scan) given these build-script emissions.
+    #[must_use]
+    pub fn matches_node_features(
+        &self,
+        node_features: &[String],
+        feature_scan: &BTreeSet<String>,
+    ) -> bool {
+        let emitted = match self {
+            Self::None => None,
+            Self::Emitted(emitted) => Some(emitted),
+            Self::Unverified => return false,
+        };
+        if !node_features
+            .iter()
+            .all(|feature| feature_scan.contains(feature))
+        {
+            return false;
+        }
+        feature_scan.iter().all(|feature| {
+            node_features
+                .iter()
+                .any(|node_feature| node_feature == feature)
+                || emitted.is_some_and(|set| set.contains(feature))
+        })
+    }
+}
+
+/// Outcome of resolving a compiled unit's Cargo feature set and named-profile
+/// status for cache serving or storage, verified against the invocation's
+/// actual argv `--cfg feature="…"` scan and build-script feature emissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedUnitFeatures<'a> {
+    /// Cargo's resolved feature set for this unit.
+    pub features: &'a [String],
+    /// Whether the unit is under a named profile (`true` => eligible for the
+    /// public remote cache; `false` => `local-crates-io` only).
+    pub named: bool,
 }
 
 /// Resolve `unit` against `nodes`, distinguishing named-profile nodes from
@@ -344,11 +483,164 @@ pub fn resolve_unit_node<'a>(
     }
 }
 
-fn pick_unit_node<'a>(
+/// Resolve `unit`'s Cargo feature set and named-profile status against `nodes`,
+/// verifying the selected feature set against `unit.feature_scan` and
+/// `build_script_features`.
+///
+/// Unlike [`resolve_unit_node`] (which must determine `host_side`), a native
+/// build's host/target twin whose stated profiles both match `unit.profile`
+/// resolves cleanly whenever both sides carry identical `features` and `named`
+/// and satisfy `build_script_features.matches_node_features`. Distinct-feature
+/// twins also split cleanly even when a build script inflated `unit.feature_scan`
+/// with verified `cargo:rustc-cfg=feature="…"` directives.
+///
+/// # Errors
+///
+/// Absent unit, invalid semver, conflicting feature sets on one side,
+/// unverified or mismatched feature scan, or a native twin whose sides
+/// disagree on `features` or `named` and cannot be split.
+pub fn resolve_unit_features<'a>(
     nodes: impl IntoIterator<Item = NodeCoordinates<'a>>,
     consumer_spelled_target: bool,
     unit: &UnitEvidence<'_>,
-) -> stow_types::error::Result<NodeCoordinates<'a>> {
+    build_script_features: &BuildScriptFeatures,
+) -> stow_types::error::Result<ResolvedUnitFeatures<'a>> {
+    let (target_node, host_node) = collect_unit_sides(nodes, unit)?;
+    match (target_node, host_node) {
+        (None, None) => Err(stow_types::stow_error!(
+            "the build's unit graph holds no node for {} {}",
+            unit.crate_name,
+            unit.version
+        )),
+        (Some(node), None) | (None, Some(node)) => {
+            verify_node_features(unit, node.features, build_script_features)?;
+            Ok(ResolvedUnitFeatures {
+                features: node.features,
+                named: node.named,
+            })
+        }
+        (Some(target), Some(host)) => {
+            if unit.spelled_target {
+                verify_node_features(unit, target.features, build_script_features)?;
+                return Ok(ResolvedUnitFeatures {
+                    features: target.features,
+                    named: target.named,
+                });
+            }
+            if consumer_spelled_target {
+                verify_node_features(unit, host.features, build_script_features)?;
+                return Ok(ResolvedUnitFeatures {
+                    features: host.features,
+                    named: host.named,
+                });
+            }
+            let matches_profile = |node: &NodeCoordinates<'_>| {
+                node.profile.is_some_and(|profile| *profile == unit.profile)
+            };
+            match (matches_profile(&target), matches_profile(&host)) {
+                (true, false) => {
+                    verify_node_features(unit, target.features, build_script_features)?;
+                    Ok(ResolvedUnitFeatures {
+                        features: target.features,
+                        named: target.named,
+                    })
+                }
+                (false, true) => {
+                    verify_node_features(unit, host.features, build_script_features)?;
+                    Ok(ResolvedUnitFeatures {
+                        features: host.features,
+                        named: host.named,
+                    })
+                }
+                (false, false) => Err(stow_types::stow_error!(
+                    "the build's unit graph holds no node at the {} {} compile's profile {:?}",
+                    unit.crate_name,
+                    unit.version,
+                    unit.profile,
+                )),
+                (true, true) => {
+                    let target_ok = build_script_features
+                        .matches_node_features(target.features, unit.feature_scan);
+                    let host_ok = build_script_features
+                        .matches_node_features(host.features, unit.feature_scan);
+                    match (target_ok, host_ok) {
+                        (true, false) => Ok(ResolvedUnitFeatures {
+                            features: target.features,
+                            named: target.named,
+                        }),
+                        (false, true) => Ok(ResolvedUnitFeatures {
+                            features: host.features,
+                            named: host.named,
+                        }),
+                        (true, true) => {
+                            if target.features == host.features && target.named == host.named {
+                                Ok(ResolvedUnitFeatures {
+                                    features: target.features,
+                                    named: target.named,
+                                })
+                            } else {
+                                Err(stow_types::stow_error!(
+                                    "the build's unit graph holds a {} {} twin its profile and feature set cannot split — cannot tell which side the compile was",
+                                    unit.crate_name,
+                                    unit.version,
+                                ))
+                            }
+                        }
+                        (false, false) => Err(feature_mismatch_error(
+                            unit,
+                            target.features,
+                            build_script_features,
+                        )),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn verify_node_features(
+    unit: &UnitEvidence<'_>,
+    node_features: &[String],
+    build_script_features: &BuildScriptFeatures,
+) -> stow_types::error::Result<()> {
+    if build_script_features.matches_node_features(node_features, unit.feature_scan) {
+        return Ok(());
+    }
+    Err(feature_mismatch_error(
+        unit,
+        node_features,
+        build_script_features,
+    ))
+}
+
+fn feature_mismatch_error(
+    unit: &UnitEvidence<'_>,
+    node_features: &[String],
+    build_script_features: &BuildScriptFeatures,
+) -> stow_types::error::Error {
+    match build_script_features {
+        BuildScriptFeatures::Unverified => stow_types::stow_error!(
+            "cannot verify {} {} unit-graph features {:?} against rustc feature scan {:?}: build-script output directives are unreadable",
+            unit.crate_name,
+            unit.version,
+            node_features,
+            unit.feature_scan,
+        ),
+        BuildScriptFeatures::None | BuildScriptFeatures::Emitted(_) => stow_types::stow_error!(
+            "unit-graph features {:?} for {} {} do not match rustc feature scan {:?} (build-script features: {:?})",
+            node_features,
+            unit.crate_name,
+            unit.version,
+            unit.feature_scan,
+            build_script_features,
+        ),
+    }
+}
+
+fn collect_unit_sides<'a>(
+    nodes: impl IntoIterator<Item = NodeCoordinates<'a>>,
+    unit: &UnitEvidence<'_>,
+) -> stow_types::error::Result<(Option<NodeCoordinates<'a>>, Option<NodeCoordinates<'a>>)> {
     let version = Version::parse(unit.version).map_err(|error| {
         stow_types::stow_error!("compiled unit version `{}`: {error}", unit.version)
     })?;
@@ -378,6 +670,15 @@ fn pick_unit_node<'a>(
             }
         }
     }
+    Ok((target_node, host_node))
+}
+
+fn pick_unit_node<'a>(
+    nodes: impl IntoIterator<Item = NodeCoordinates<'a>>,
+    consumer_spelled_target: bool,
+    unit: &UnitEvidence<'_>,
+) -> stow_types::error::Result<NodeCoordinates<'a>> {
+    let (target_node, host_node) = collect_unit_sides(nodes, unit)?;
     match (target_node, host_node) {
         (None, None) => Err(stow_types::stow_error!(
             "the build's unit graph holds no node for {} {}",
@@ -952,5 +1253,297 @@ mod tests {
             }
             ResolvedUnitNode::LocalOnly(_) => panic!("host side must remain Named"),
         }
+    }
+
+    /// A non-build-script crate (`syn 3.0.10`) whose actual rustc argv carries
+    /// `--cfg feature="extra-traits"` must be rejected when a stale
+    /// `UnitNodeTable` lacks `"extra-traits"`.
+    #[test]
+    fn non_build_script_crate_rejects_stale_feature_mismatch() {
+        let version = Version::parse("3.0.10").unwrap();
+        let dev = dev();
+        let stale_features = strings(&["default", "derive", "parsing", "printing", "proc-macro"]);
+        let nodes = [node("syn", &version, false, &stale_features, Some(&dev))];
+        let actual_scan = scan(&[
+            "default",
+            "derive",
+            "extra-traits",
+            "parsing",
+            "printing",
+            "proc-macro",
+        ]);
+        let error = resolve_unit_features(
+            nodes,
+            false,
+            &evidence("syn", "3.0.10", false, &actual_scan, dev.clone()),
+            &BuildScriptFeatures::None,
+        )
+        .expect_err("stale UnitNodeTable lacking extra-traits must be rejected");
+        assert!(
+            error.to_string().contains("syn 3.0.10"),
+            "error names crate and version: {error}"
+        );
+    }
+
+    /// A build-script crate (`target-lexicon`) emitting
+    /// `cargo:rustc-cfg=feature="rust_1_40"` (and `cargo::rustc-cfg=...`) in
+    /// `OUT_DIR/../output` resolves cleanly to Cargo's feature set (`stow#615`).
+    #[test]
+    fn build_script_crate_emitted_feature_from_out_dir_resolves_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let build_run = dir
+            .path()
+            .join("debug/build/target-lexicon-0123456789abcdef");
+        let out_dir = build_run.join("out");
+        std::fs::create_dir_all(&out_dir).expect("create out_dir");
+        std::fs::write(
+            build_run.join("output"),
+            "cargo:rustc-cfg=feature=\"rust_1_40\"\ncargo::rustc-cfg=feature=\"rust_1_50\"\ncargo:rustc-cfg=unix_like\n",
+        )
+        .expect("write build-script output");
+
+        let emitted = BuildScriptFeatures::from_out_dir("target-lexicon", Some(&out_dir));
+        assert_eq!(
+            emitted,
+            BuildScriptFeatures::Emitted(scan(&["rust_1_40", "rust_1_50"]))
+        );
+
+        let version = Version::parse("0.12.16").unwrap();
+        let dev = dev();
+        let cargo_features = strings(&["default", "std"]);
+        let nodes = [node(
+            "target-lexicon",
+            &version,
+            false,
+            &cargo_features,
+            Some(&dev),
+        )];
+        let resolved = resolve_unit_features(
+            nodes,
+            false,
+            &evidence(
+                "target-lexicon",
+                "0.12.16",
+                false,
+                &scan(&["default", "std", "rust_1_40"]),
+                dev.clone(),
+            ),
+            &emitted,
+        )
+        .expect("verified build-script feature cfg must resolve cleanly");
+        assert!(resolved.named);
+        assert_eq!(resolved.features, cargo_features.as_slice());
+    }
+
+    /// A build-script crate whose `feature_scan` carries an extra feature
+    /// (`extra-traits`) absent from BOTH `node.features` and `OUT_DIR/../output`
+    /// is rejected, and a missing/unreadable `OUT_DIR/../output` fails closed.
+    #[test]
+    fn build_script_crate_rejects_unemitted_or_unverified_features() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let build_run = dir
+            .path()
+            .join("debug/build/target-lexicon-0123456789abcdef");
+        let out_dir = build_run.join("out");
+        std::fs::create_dir_all(&out_dir).expect("create out_dir");
+        std::fs::write(
+            build_run.join("output"),
+            "cargo:rustc-cfg=feature=\"rust_1_40\"\n",
+        )
+        .expect("write build-script output");
+
+        let emitted = BuildScriptFeatures::from_out_dir("target-lexicon", Some(&out_dir));
+        let version = Version::parse("0.12.16").unwrap();
+        let dev = dev();
+        let cargo_features = strings(&["default", "std"]);
+        let nodes = [node(
+            "target-lexicon",
+            &version,
+            false,
+            &cargo_features,
+            Some(&dev),
+        )];
+        resolve_unit_features(
+            nodes,
+            false,
+            &evidence(
+                "target-lexicon",
+                "0.12.16",
+                false,
+                &scan(&["default", "std", "rust_1_40", "extra-traits"]),
+                dev.clone(),
+            ),
+            &emitted,
+        )
+        .expect_err("feature absent from node.features and OUT_DIR/../output must be rejected");
+
+        // Missing `output` file beside `OUT_DIR` -> `Unverified` -> fails closed.
+        std::fs::remove_file(build_run.join("output")).expect("remove output");
+        let unverified = BuildScriptFeatures::from_out_dir("target-lexicon", Some(&out_dir));
+        assert_eq!(unverified, BuildScriptFeatures::Unverified);
+        resolve_unit_features(
+            nodes,
+            false,
+            &evidence(
+                "target-lexicon",
+                "0.12.16",
+                false,
+                &scan(&["default", "std"]),
+                dev.clone(),
+            ),
+            &unverified,
+        )
+        .expect_err("unreadable OUT_DIR/../output must fail closed");
+    }
+
+    /// Any crate whose `UnitNode` claims a feature missing from `feature_scan`
+    /// is rejected (stale superset in `UnitNodeTable`).
+    #[test]
+    fn node_feature_missing_from_scan_is_rejected() {
+        let version = Version::parse("1.0.0").unwrap();
+        let dev = dev();
+        let node_features = strings(&["default", "extra-traits"]);
+        let nodes = [node("syn", &version, false, &node_features, Some(&dev))];
+        resolve_unit_features(
+            nodes,
+            false,
+            &evidence("syn", "1.0.0", false, &scan(&["default"]), dev.clone()),
+            &BuildScriptFeatures::None,
+        )
+        .expect_err("node feature missing from argv scan must be rejected");
+        resolve_unit_features(
+            nodes,
+            false,
+            &evidence("syn", "1.0.0", false, &scan(&["default"]), dev.clone()),
+            &BuildScriptFeatures::Emitted(scan(&["extra-traits"])),
+        )
+        .expect_err("node feature missing from argv scan must be rejected even with build script");
+    }
+
+    /// Native twin with identical profile, identical features, and identical
+    /// `named` resolves cleanly for serving via `resolve_unit_features` while
+    /// `resolve_unit_node` remains strict for callers needing `host_side`.
+    #[test]
+    fn identical_native_twin_resolves_for_serving() {
+        let version = Version::parse("0.4.0").unwrap();
+        let stripped = profile("0", 0, true, true);
+        let features = strings(&["default", "std"]);
+        let nodes = [
+            node("terminal_size", &version, true, &features, Some(&stripped)),
+            node("terminal_size", &version, false, &features, Some(&stripped)),
+        ];
+        let unit_scan = scan(&["default", "std"]);
+        let unit = evidence(
+            "terminal_size",
+            "0.4.0",
+            false,
+            &unit_scan,
+            stripped.clone(),
+        );
+        // `resolve_unit_node` still refuses because `host_side` is ambiguous.
+        resolve_unit_node(nodes, false, &unit)
+            .expect_err("resolve_unit_node stays strict when host_side cannot be determined");
+        // Serving resolution succeeds cleanly because both sides agree on
+        // `features` and `named` and match the argv scan.
+        let resolved = resolve_unit_features(nodes, false, &unit, &BuildScriptFeatures::None)
+            .expect("identical native twin resolves cleanly for serving");
+        assert!(resolved.named);
+        assert_eq!(resolved.features, features.as_slice());
+    }
+
+    /// Native twin with identical profile and features but conflicting `named`
+    /// flags still errors: a local-only unnamed unit must never be conflated
+    /// with a public named node.
+    #[test]
+    fn conflicting_named_native_twin_still_errors() {
+        let version = Version::parse("1.0.0").unwrap();
+        let stripped = profile("0", 0, true, true);
+        let features = strings(&["default"]);
+        let nodes = [
+            NodeCoordinates {
+                crate_name: "serde",
+                version: &version,
+                host_side: true,
+                features: &features,
+                profile: Some(&stripped),
+                named: true,
+            },
+            NodeCoordinates {
+                crate_name: "serde",
+                version: &version,
+                host_side: false,
+                features: &features,
+                profile: Some(&stripped),
+                named: false,
+            },
+        ];
+        let unit_scan = scan(&["default"]);
+        let unit = evidence("serde", "1.0.0", false, &unit_scan, stripped.clone());
+        resolve_unit_features(nodes, false, &unit, &BuildScriptFeatures::None)
+            .expect_err("twin disagreeing on named must error");
+    }
+
+    /// Build-script-inflated native twin with identical profiles and distinct
+    /// Cargo features splits cleanly once verified build-script feature cfgs
+    /// are accounted for, while remaining an error if the emitted feature
+    /// overlaps the differing Cargo feature.
+    #[test]
+    fn build_script_inflated_distinct_feature_twin_splits_cleanly() {
+        let version = Version::parse("1.0.0").unwrap();
+        let stripped = profile("0", 0, true, true);
+        let host_features = strings(&["default"]);
+        let target_features = strings(&["default", "std"]);
+        let nodes = [
+            node("winapi", &version, true, &host_features, Some(&stripped)),
+            node("winapi", &version, false, &target_features, Some(&stripped)),
+        ];
+        let emitted = BuildScriptFeatures::Emitted(scan(&["rust_1_40"]));
+
+        let host_resolved = resolve_unit_features(
+            nodes,
+            false,
+            &evidence(
+                "winapi",
+                "1.0.0",
+                false,
+                &scan(&["default", "rust_1_40"]),
+                stripped.clone(),
+            ),
+            &emitted,
+        )
+        .expect("host side splits cleanly despite build-script cfg");
+        assert_eq!(host_resolved.features, host_features.as_slice());
+
+        let target_resolved = resolve_unit_features(
+            nodes,
+            false,
+            &evidence(
+                "winapi",
+                "1.0.0",
+                false,
+                &scan(&["default", "std", "rust_1_40"]),
+                stripped.clone(),
+            ),
+            &emitted,
+        )
+        .expect("target side splits cleanly despite build-script cfg");
+        assert_eq!(target_resolved.features, target_features.as_slice());
+
+        // When the build script itself emitted the differing feature `"std"`,
+        // both sides are consistent with `{"default", "std"}` — fail rather
+        // than guessing.
+        resolve_unit_features(
+            nodes,
+            false,
+            &evidence(
+                "winapi",
+                "1.0.0",
+                false,
+                &scan(&["default", "std"]),
+                stripped.clone(),
+            ),
+            &BuildScriptFeatures::Emitted(scan(&["std"])),
+        )
+        .expect_err("ambiguous build-script feature overlapping twin diff must error");
     }
 }

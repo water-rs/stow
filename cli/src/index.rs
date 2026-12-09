@@ -412,6 +412,54 @@ impl HeldSlices {
         }
     }
 
+    /// Return the currently held [`IndexSlice`] for `key` from memory without
+    /// touching disk.
+    pub(crate) fn held_slice(&self, key: &(String, String)) -> Option<IndexSlice> {
+        self.get(key).map(|entry| entry.slice)
+    }
+
+    /// Return the verified [`IndexSlice`] currently committed on disk under
+    /// `(target, rustc_version)`, reusing the daemon-held slice whenever the
+    /// on-disk `current.json` pointer's `manifest_digest` still matches and
+    /// coalescing concurrent cold decodes per `(target, rustc_version)`.
+    pub(crate) async fn cached_slice(
+        &self,
+        config: &StowConfig,
+        target: &str,
+        rustc_version: &str,
+    ) -> stow_types::error::Result<Option<IndexSlice>> {
+        let dir = slice_dir_in(config, target, rustc_version, IndexChannel::Live)?;
+        let Some(pointer) = read_pointer(&dir).await? else {
+            return Ok(None);
+        };
+        let key = (target.to_owned(), rustc_version.to_owned());
+        if let Some(entry) = self.get(&key)
+            && entry.slice.manifest_digest.as_deref() == Some(pointer.manifest_digest.as_str())
+            && entry.slice.index.rows.len() as u64 == pointer.row_count
+        {
+            return Ok(Some(entry.slice));
+        }
+
+        let loader = self.loader(&key);
+        let _guard = loader.lock().await;
+
+        let Some(pointer) = read_pointer(&dir).await? else {
+            return Ok(None);
+        };
+        if let Some(entry) = self.get(&key)
+            && entry.slice.manifest_digest.as_deref() == Some(pointer.manifest_digest.as_str())
+            && entry.slice.index.rows.len() as u64 == pointer.row_count
+        {
+            return Ok(Some(entry.slice));
+        }
+
+        let Some(slice) = load_cached(&dir, IndexChannel::Live, None).await? else {
+            return Ok(None);
+        };
+        self.hold(key, slice.clone());
+        Ok(Some(slice))
+    }
+
     /// Return the built [`SliceIndex`] for the slice currently committed on
     /// disk under `(target, rustc_version)`, reusing the daemon-held table
     /// whenever the on-disk `current.json` pointer's `manifest_digest` still
@@ -2493,5 +2541,61 @@ mod tests {
             .expect("v2 slice");
         assert!(!Arc::ptr_eq(&first, &reloaded));
         assert!(reloaded.exact_row("2222222222222222").is_some());
+    }
+
+    /// `HeldSlices::cached_slice` decodes once per on-disk `manifest_digest`
+    /// and never touches the slice blob again while `current.json` stays on
+    /// that digest, while still reloading cleanly when a newer digest commits.
+    #[tokio::test]
+    async fn held_slices_cached_slice_reuses_without_rereading_blob_and_reloads_on_digest_change() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tempdir.path());
+        let held = HeldSlices::default();
+
+        let mut index_v1 = test_index(vec![test_row("1111111111111111")]);
+        index_v1.header.row_count = 1;
+        write_cached_test_slice(&config, TARGET, RUSTC, &index_v1)
+            .await
+            .expect("commit v1");
+
+        let first = held
+            .cached_slice(&config, TARGET, RUSTC)
+            .await
+            .expect("load v1")
+            .expect("v1 slice");
+        let digest_v1 = first.manifest_digest.clone().expect("v1 digest");
+
+        // Corrupt the blob file while keeping `current.json` intact: a second
+        // `cached_slice` call must hit memory and never read or decode the blob.
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
+        std::fs::write(dir.join(blob_name(&digest_v1)), b"corrupted-not-zstd")
+            .expect("corrupt cached blob");
+
+        let second = held
+            .cached_slice(&config, TARGET, RUSTC)
+            .await
+            .expect("reuse v1 without reading blob")
+            .expect("v1 slice reused");
+        assert!(
+            Arc::ptr_eq(&first.index, &second.index),
+            "unchanged pointer digest must reuse the held IndexSlice without touching disk blob"
+        );
+
+        let mut index_v2 = test_index(vec![
+            test_row("1111111111111111"),
+            test_row("2222222222222222"),
+        ]);
+        index_v2.header.row_count = 2;
+        write_cached_test_slice(&config, TARGET, RUSTC, &index_v2)
+            .await
+            .expect("commit v2");
+
+        let reloaded = held
+            .cached_slice(&config, TARGET, RUSTC)
+            .await
+            .expect("load v2")
+            .expect("v2 slice");
+        assert!(!Arc::ptr_eq(&first.index, &reloaded.index));
+        assert_eq!(reloaded.index.rows.len(), 2);
     }
 }

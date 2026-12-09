@@ -2538,6 +2538,12 @@ pub(crate) struct WrapperEnvCache {
     /// directory, so plain `cargo` sessions and subsequent builds reuse
     /// decoded slices in memory without re-decoding from disk.
     held_slices: index::HeldSlices,
+    /// Per-build memoized toolchain-mismatch result for `(target, rustc)`,
+    /// paired with the `manifest_digest` it was evaluated against so repeated
+    /// warm local hits pay zero disk I/O and zero decompression while still
+    /// picking up any fresh generation landed into `held_slices` mid-build.
+    slice_toolchain_mismatch:
+        std::sync::Mutex<std::collections::HashMap<(String, String), (String, bool)>>,
     /// The circuit's tripped state, read once for the build and kept in
     /// step by the build's own recordings — plus the open broadcast an
     /// in-flight download abandons on (stow#977).
@@ -2685,6 +2691,7 @@ impl WrapperEnvCache {
             base: tokio::sync::OnceCell::new(),
             slices: MemoizedSliceMap::default(),
             held_slices,
+            slice_toolchain_mismatch: std::sync::Mutex::new(std::collections::HashMap::new()),
             circuit: circuit::BuildCircuit::new(),
             git_commits: std::sync::Mutex::new(std::collections::HashMap::new()),
             parsed_dep_compile_keys: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2865,11 +2872,12 @@ impl WrapperEnvCache {
         rustc_version: &str,
     ) -> bool {
         let local_full_version = self.toolchain.full_version();
+        let key = (target.to_owned(), rustc_version.to_owned());
         let memoized = self
             .slices
             .lock()
             .expect("slice cache mutex")
-            .get(&(target.to_owned(), rustc_version.to_owned()))
+            .get(&key)
             .and_then(|cell| cell.get().cloned());
         if let Some(memo) = memoized {
             return memo
@@ -2877,9 +2885,44 @@ impl WrapperEnvCache {
                 .0
                 .is_some_and(|slice| !slice.matches_toolchain(local_full_version));
         }
-        match index::cached_slice(config, target, rustc_version).await {
+        let cached = self
+            .slice_toolchain_mismatch
+            .lock()
+            .expect("slice toolchain mismatch mutex")
+            .get(&key)
+            .cloned();
+        if let Some((cached_digest, cached_mismatch)) = cached {
+            if let Some(held) = self.held_slices.held_slice(&key) {
+                if held.manifest_digest.as_deref() == Some(cached_digest.as_str()) {
+                    return cached_mismatch;
+                }
+                if let Some(new_digest) = held.manifest_digest {
+                    let mismatch =
+                        !index_slice_matches_toolchain(&held.index.header, local_full_version);
+                    self.slice_toolchain_mismatch
+                        .lock()
+                        .expect("slice toolchain mismatch mutex")
+                        .insert(key, (new_digest, mismatch));
+                    return mismatch;
+                }
+            }
+            return cached_mismatch;
+        }
+        match self
+            .held_slices
+            .cached_slice(config, target, rustc_version)
+            .await
+        {
             Ok(Some(slice)) => {
-                !index_slice_matches_toolchain(&slice.index.header, local_full_version)
+                let mismatch =
+                    !index_slice_matches_toolchain(&slice.index.header, local_full_version);
+                if let Some(digest) = slice.manifest_digest {
+                    self.slice_toolchain_mismatch
+                        .lock()
+                        .expect("slice toolchain mismatch mutex")
+                        .insert(key, (digest, mismatch));
+                }
+                mismatch
             }
             Ok(None) | Err(_) => false,
         }
@@ -3750,19 +3793,41 @@ pub(crate) async fn compute_local_fingerprint(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-fn is_unnamed_profile_local_only(
+async fn is_unnamed_profile_local_only(
     ctx: &BuildContext,
     parsed: &rustc_args::ParsedRustcArgs,
+    invocation_env: &daemon::wrapper::InvocationEnv,
     target: &str,
     rustc_version: &str,
 ) -> bool {
-    ctx.unit_nodes()
-        .filter(|_| !parsed.is_build_script())
-        .and_then(|table| {
-            let (crate_name, version) = shared_detect_registry_crate_version(parsed).ok()??;
-            resolved_unit_node_status(table, &crate_name, &version, parsed, target, rustc_version)
-        })
-        .is_some_and(|resolved| matches!(resolved, unit_node::ResolvedUnitNode::LocalOnly(_)))
+    if parsed.is_build_script() {
+        return false;
+    }
+    let Some(table) = ctx.unit_nodes() else {
+        return false;
+    };
+    let Some((crate_name, version)) = shared_detect_registry_crate_version(parsed).ok().flatten()
+    else {
+        return false;
+    };
+    if !table
+        .nodes
+        .iter()
+        .any(|node| !node.named && node.crate_name.as_str() == crate_name)
+    {
+        return false;
+    }
+    let build_script_features = load_build_script_features(parsed, Some(invocation_env)).await;
+    resolved_unit_features_status(
+        table,
+        &crate_name,
+        &version,
+        parsed,
+        &build_script_features,
+        target,
+        rustc_version,
+    )
+    .is_some_and(|resolved| !resolved.named)
 }
 
 async fn compute_local_fingerprint_or_warn(
@@ -3925,7 +3990,14 @@ async fn prepare_unit_environment<'a>(
         .as_ref()
         .map_or(Reach::Public, |(_, reach)| *reach);
     if reach == Reach::LocalOnly
-        || is_unnamed_profile_local_only(ctx, parsed, &target, env_base.rustc_version())
+        || is_unnamed_profile_local_only(
+            ctx,
+            parsed,
+            invocation_env,
+            &target,
+            env_base.rustc_version(),
+        )
+        .await
     {
         // A crates.io unit over a local-only dependency or under an unnamed
         // profile (such as `[profile.dev.package."*"] opt-level = 3`) is
@@ -5910,10 +5982,20 @@ async fn try_serve_local_prefetched_graph_bundle(
     // bundle.
     let (crate_name, version) = registry_unit_identity(parsed)?;
     // The bundle's features are the unit's cargo feature set — the unit
-    // graph's node — never the argv scan (stow#615).
+    // graph's node — never the argv scan (stow#615), verified against the
+    // invocation's actual `--cfg feature="…"` scan and any build-script
+    // `cargo:rustc-cfg=feature="…"` directives.
     let table = ctx.unit_nodes()?;
-    let expected_features_json =
-        resolved_unit_features_json(table, &crate_name, &version, parsed, target, rustc_version)?;
+    let build_script_features = load_build_script_features(parsed, Some(invocation_env)).await;
+    let expected_features_json = resolved_unit_features_json(
+        table,
+        &crate_name,
+        &version,
+        parsed,
+        &build_script_features,
+        target,
+        rustc_version,
+    )?;
     let expected_dependency_c_metadata_json =
         match resolve_dependency_c_metadata_json(config, parsed).await {
             Ok(DependencyCMetadataResolution::Resolved(resolved)) => resolved.c_metadata_json,
@@ -5969,6 +6051,8 @@ async fn try_serve_local_prefetched_graph_bundle(
             &version,
             &expected_features_json,
             &expected_dependency_c_metadata_json,
+            &parsed.features,
+            &build_script_features,
             &cached_bundle,
         ) {
             tracing::debug!(
@@ -7341,6 +7425,8 @@ fn validate_prefetched_graph_bundle(
     expected_version: &str,
     expected_features_json: &str,
     expected_dependency_c_metadata_json: &str,
+    invocation_feature_scan: &BTreeSet<String>,
+    build_script_features: &unit_node::BuildScriptFeatures,
     cached_bundle: &artifact_cache::CachedArtifactBundle,
 ) -> stow_types::error::Result<()> {
     // `crate_name` is the package name the invocation's registry path
@@ -7359,6 +7445,15 @@ fn validate_prefetched_graph_bundle(
     if cached_bundle.features_json != expected_features_json {
         return Err(stow_types::stow_error!(
             "prefetched graph bundle features mismatch"
+        ));
+    }
+    let bundle_features: Vec<String> = serde_json::from_str(&cached_bundle.features_json)
+        .wrap_err("parse prefetched graph bundle features_json")?;
+    if !build_script_features.matches_node_features(&bundle_features, invocation_feature_scan) {
+        return Err(stow_types::stow_error!(
+            "prefetched graph bundle features {:?} do not match invocation feature scan {:?}",
+            bundle_features,
+            invocation_feature_scan,
         ));
     }
     if cached_bundle.dependency_c_metadata_json != expected_dependency_c_metadata_json {
@@ -8060,9 +8155,47 @@ async fn build_semantic_fetch_request(
     let Some(table) = unit_nodes else {
         return Ok(None);
     };
-    let Some(features_json) =
-        resolved_unit_features_json(table, &crate_name, &version, parsed, target, rustc_version)
-    else {
+    let (build_script, build_script_features) =
+        if let Some(out_dir) = parsed.build_script_out_dir.clone() {
+            let crate_name = parsed.crate_name.clone();
+            match smol::unblock(move || {
+                stow_types::native_capture::read_build_script_directives(&crate_name, &out_dir)
+            })
+            .await
+            {
+                Ok(directives) => (
+                    Some(stow_types::upload_plan::BuildScriptInputs::from_directives(
+                        &directives,
+                    )),
+                    unit_node::BuildScriptFeatures::from_directives(&directives),
+                ),
+                Err(error) => {
+                    tracing::debug!(
+                        error = %error,
+                        crate_name = %parsed.crate_name,
+                        "failed to read build-script directives for semantic request"
+                    );
+                    (None, unit_node::BuildScriptFeatures::Unverified)
+                }
+            }
+        } else {
+            (
+                Some(stow_types::upload_plan::BuildScriptInputs::default()),
+                unit_node::BuildScriptFeatures::None,
+            )
+        };
+    let Some(features_json) = resolved_unit_features_json(
+        table,
+        &crate_name,
+        &version,
+        parsed,
+        &build_script_features,
+        target,
+        rustc_version,
+    ) else {
+        return Ok(None);
+    };
+    let Some(build_script) = build_script else {
         return Ok(None);
     };
     let dependency_c_metadata_json =
@@ -8074,15 +8207,6 @@ async fn build_semantic_fetch_request(
     let profile = semantic_request_profile(parsed)?;
     let kind = parsed_artifact_kind(parsed)?;
     let crate_types = parsed_crate_types(parsed)?;
-    let build_script = if let Some(out_dir) = parsed.build_script_out_dir.clone() {
-        let crate_name = parsed.crate_name.clone();
-        smol::unblock(move || {
-            stow_types::upload_plan::BuildScriptInputs::of_out_dir(&crate_name, Some(&out_dir))
-        })
-        .await?
-    } else {
-        stow_types::upload_plan::BuildScriptInputs::of_out_dir(&parsed.crate_name, None)?
-    };
     let consumer = stow_types::upload_plan::ConsumerInputs::of(parsed, &build_script, target);
     tracing::debug!(
         crate_name = %crate_name,
@@ -8505,19 +8629,24 @@ async fn resolve_local_build_artifact(
     // Local path/workspace units carry an empty registry version and live
     // outside the registry unit node table, so skip the table lookup rather
     // than logging a spurious semver parse warning for every workspace crate.
-    let features_json = unit_nodes
-        .filter(|_| !effective_parsed.is_build_script() && !version.is_empty())
-        .and_then(|table| {
-            resolved_local_unit_features_json(
-                table,
-                &crate_name,
-                &version,
-                effective_parsed,
-                &target,
-                &rustc_version,
-            )
-        })
-        .unwrap_or(scan_features_json);
+    let features_json =
+        match unit_nodes.filter(|_| !effective_parsed.is_build_script() && !version.is_empty()) {
+            Some(table) => {
+                let build_script_features =
+                    load_build_script_features(effective_parsed, Some(invocation_env)).await;
+                resolved_local_unit_features_json(
+                    table,
+                    &crate_name,
+                    &version,
+                    effective_parsed,
+                    &build_script_features,
+                    &target,
+                    &rustc_version,
+                )
+                .unwrap_or(scan_features_json)
+            }
+            None => scan_features_json,
+        };
     let (outputs, min_glibc, bucket_eligible) =
         finalize_local_build_outputs(base, effective_parsed, &identity, is_clippy).await?;
     Ok(LocalBuildResolution::Resolved(Box::new(
@@ -8600,17 +8729,48 @@ fn command_line_features_json(
         .wrap_err("serialize the command line's feature cfgs")
 }
 
-/// Resolve a compiled unit against the build's unit node table, distinguishing
-/// named-profile nodes from unnamed-profile local-only units without warning
-/// on the latter.
-fn resolved_unit_node_status<'a>(
+async fn load_build_script_features(
+    parsed: &rustc_args::ParsedRustcArgs,
+    invocation_env: Option<&daemon::wrapper::InvocationEnv>,
+) -> unit_node::BuildScriptFeatures {
+    let out_dir = match parsed.build_script_out_dir.clone() {
+        Some(dir) => Some(dir),
+        None => match invocation_env {
+            Some(env) => match env.out_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    tracing::debug!(
+                        error = %error,
+                        crate_name = %parsed.crate_name,
+                        "failed to decode invocation OUT_DIR for feature verification"
+                    );
+                    return unit_node::BuildScriptFeatures::Unverified;
+                }
+            },
+            None => None,
+        },
+    };
+    let Some(out_dir) = out_dir else {
+        return unit_node::BuildScriptFeatures::None;
+    };
+    let crate_name = parsed.crate_name.clone();
+    smol::unblock(move || unit_node::BuildScriptFeatures::from_out_dir(&crate_name, Some(&out_dir)))
+        .await
+}
+
+/// Resolve a compiled unit's Cargo feature set and named-profile status against
+/// the build's unit node table, verified against the invocation's actual argv
+/// `--cfg feature="…"` scan and any build-script `cargo:rustc-cfg=feature="…"`
+/// emissions.
+fn resolved_unit_features_status<'a>(
     table: &'a unit_node::UnitNodeTable,
     crate_name: &str,
     version: &str,
     parsed: &rustc_args::ParsedRustcArgs,
+    build_script_features: &unit_node::BuildScriptFeatures,
     target: &str,
     rustc_version: &str,
-) -> Option<unit_node::ResolvedUnitNode<'a>> {
+) -> Option<unit_node::ResolvedUnitFeatures<'a>> {
     let evidence =
         match crate::unit_node::UnitEvidence::from_invocation(crate_name, version, parsed) {
             Ok(evidence) => evidence,
@@ -8626,11 +8786,7 @@ fn resolved_unit_node_status<'a>(
                 return None;
             }
         };
-    match crate::unit_node::resolve_unit_node(
-        table.coordinates(),
-        table.consumer_spelled_target,
-        &evidence,
-    ) {
+    match table.resolve_unit_features(&evidence, build_script_features) {
         Ok(resolved) => Some(resolved),
         Err(error) => {
             tracing::warn!(
@@ -8677,14 +8833,29 @@ fn resolved_unit_features_json(
     crate_name: &str,
     version: &str,
     parsed: &rustc_args::ParsedRustcArgs,
+    build_script_features: &unit_node::BuildScriptFeatures,
     target: &str,
     rustc_version: &str,
 ) -> Option<String> {
-    match resolved_unit_node_status(table, crate_name, version, parsed, target, rustc_version)? {
-        unit_node::ResolvedUnitNode::Named(node) => {
-            serialize_resolved_features(node.features, crate_name, version, target, rustc_version)
-        }
-        unit_node::ResolvedUnitNode::LocalOnly(_) => None,
+    let resolved = resolved_unit_features_status(
+        table,
+        crate_name,
+        version,
+        parsed,
+        build_script_features,
+        target,
+        rustc_version,
+    )?;
+    if resolved.named {
+        serialize_resolved_features(
+            resolved.features,
+            crate_name,
+            version,
+            target,
+            rustc_version,
+        )
+    } else {
+        None
     }
 }
 
@@ -8696,14 +8867,26 @@ fn resolved_local_unit_features_json(
     crate_name: &str,
     version: &str,
     parsed: &rustc_args::ParsedRustcArgs,
+    build_script_features: &unit_node::BuildScriptFeatures,
     target: &str,
     rustc_version: &str,
 ) -> Option<String> {
-    match resolved_unit_node_status(table, crate_name, version, parsed, target, rustc_version)? {
-        unit_node::ResolvedUnitNode::Named(node) | unit_node::ResolvedUnitNode::LocalOnly(node) => {
-            serialize_resolved_features(node.features, crate_name, version, target, rustc_version)
-        }
-    }
+    let resolved = resolved_unit_features_status(
+        table,
+        crate_name,
+        version,
+        parsed,
+        build_script_features,
+        target,
+        rustc_version,
+    )?;
+    serialize_resolved_features(
+        resolved.features,
+        crate_name,
+        version,
+        target,
+        rustc_version,
+    )
 }
 
 fn resolve_invocation_cargo_home(
@@ -13652,6 +13835,388 @@ mod tests {
             "got {refused:?}"
         );
         assert!(stub.requests().is_empty(), "saw {:?}", stub.requests());
+    }
+
+    /// `WrapperEnvCache::public_slice_mismatches_toolchain` must memoize per
+    /// build AND share decoded slices across builds via `HeldSlices`, never
+    /// re-reading or re-decoding the cached slice blob while `current.json`
+    /// keeps the same `manifest_digest`, and never permanently poisoning the
+    /// memo when no `current.json` exists yet.
+    #[tokio::test]
+    async fn public_slice_mismatches_toolchain_memoizes_without_rereading_blob() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = env_base_test_config(&dir);
+        let (target, rustc_version) = ("aarch64-apple-darwin", "1.91.1");
+        let official_full = "rustc 1.91.1 (ed61e7d7e 2025-11-07)";
+        let distro_full = "rustc 1.91.1 (distro-patched 2025-11-08)";
+        let held = crate::index::HeldSlices::default();
+        let make_cache = |tc| {
+            super::WrapperEnvCache::for_session(
+                Some(config.clone()),
+                tc,
+                held.clone(),
+                crate::toolchain::ToolchainFileHashCache::default(),
+            )
+        };
+        let matching_tc = crate::toolchain::BuildToolchain::for_tests_with_full_version(
+            target,
+            rustc_version,
+            official_full,
+        )
+        .await;
+        let distro_tc = crate::toolchain::BuildToolchain::for_tests_with_full_version(
+            target,
+            rustc_version,
+            distro_full,
+        )
+        .await;
+        let matching_cache = make_cache(std::sync::Arc::clone(&matching_tc));
+        let distro_cache = make_cache(std::sync::Arc::clone(&distro_tc));
+
+        // Before any `current.json` exists on disk, returns `false` without
+        // permanently poisoning the per-build memo.
+        assert!(
+            !distro_cache
+                .public_slice_mismatches_toolchain(&config, target, rustc_version)
+                .await
+        );
+
+        let index = stow_types::index::ArtifactIndex {
+            header: stow_types::index::ArtifactIndexHeader {
+                format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
+                target: stow_types::identity::TargetTriple::parse(target).expect("target"),
+                rustc_version: stow_types::identity::WireRustcVersion::parse(rustc_version)
+                    .expect("rustc"),
+                generated_at: "2026-09-24T12:00:00Z".to_owned(),
+                generation: 1,
+                row_count: 1,
+                provisional: false,
+                rustc_full_version: Some(official_full.to_owned()),
+            },
+            rows: vec![crate::index::index_test_row("0123456789abcdef")],
+            build_scripts: Vec::new(),
+            local_programs: Vec::new(),
+        };
+        let digest = crate::index::write_cached_test_slice(&config, target, rustc_version, &index)
+            .await
+            .expect("write cached slice");
+
+        assert!(
+            !matching_cache
+                .public_slice_mismatches_toolchain(&config, target, rustc_version)
+                .await
+        );
+        assert!(
+            distro_cache
+                .public_slice_mismatches_toolchain(&config, target, rustc_version)
+                .await
+        );
+
+        // Remove the cached blob while keeping `current.json`: repeated calls on
+        // the same `WrapperEnvCache` AND a second build sharing `held` must
+        // serve the cached verdict without re-reading the blob from disk.
+        let blob_path = config
+            .cache_dir
+            .join("index")
+            .join(target)
+            .join(rustc_version)
+            .join(digest.replace(':', "_"));
+        std::fs::remove_file(&blob_path).expect("remove cached blob");
+
+        assert!(
+            !matching_cache
+                .public_slice_mismatches_toolchain(&config, target, rustc_version)
+                .await
+        );
+        assert!(
+            distro_cache
+                .public_slice_mismatches_toolchain(&config, target, rustc_version)
+                .await
+        );
+        assert!(
+            make_cache(distro_tc)
+                .public_slice_mismatches_toolchain(&config, target, rustc_version)
+                .await,
+            "second warm build sharing HeldSlices must reuse decoded slice without reading blob"
+        );
+    }
+
+    /// Reproduces the `bat` / `syn 3.0.10` stale-`UnitNodeTable` bug end-to-end:
+    /// a prefetched bundle compiled without `extra-traits` must never be served
+    /// when Cargo's actual argv carries `--cfg feature="extra-traits"`, while a
+    /// build-script crate (`target-lexicon`) whose `OUT_DIR/../output` emits
+    /// `cargo:rustc-cfg=feature="rust_1_40"` still serves cleanly (`stow#615`).
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn prefetched_graph_bundle_rejects_stale_feature_mismatch_and_honours_build_script_cfgs()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("deps");
+        std::fs::create_dir_all(&out_dir).expect("create deps");
+        let mut config = env_base_test_config(&dir);
+        config.artifact_cache_max_bytes = u64::MAX;
+        let (target, rustc_version) = ("aarch64-apple-darwin", "1.91.1");
+        let settled = std::sync::Arc::new(crate::facade::ServeMapSignal::settled());
+
+        // 1. Store a verified public `syn 3.0.10` bundle compiled WITHOUT `extra-traits`.
+        let syn_meta = "aaaa1111bbbb2222";
+        let syn_matching_parsed = demo_registry_parsed(
+            &out_dir,
+            "syn",
+            "3.0.10",
+            syn_meta,
+            &["--cfg", "feature=\"default\""],
+        );
+        let mut syn_bundle = demo_bundle_for(&syn_matching_parsed, syn_meta);
+        syn_bundle.manifest.config.crate_name =
+            stow_types::identity::CrateName::parse("syn").expect("syn");
+        syn_bundle.manifest.config.crate_version =
+            stow_types::identity::CrateVersion::new(semver::Version::parse("3.0.10").expect("v"));
+        syn_bundle.manifest.config.features_json =
+            stow_types::identity::FeaturesJson::canonicalize(vec!["default".to_owned()])
+                .expect("features");
+        syn_bundle.manifest.config.dependency_c_metadata_json =
+            stow_types::identity::DependencyCMetadataJson::default();
+        let syn_req = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata: syn_meta,
+        };
+        let stored_syn = crate::verify::store_downloaded_bundle_with_trust_marker(
+            &config,
+            &syn_req,
+            &syn_bundle,
+        )
+        .await
+        .expect("store syn bundle");
+
+        let syn_profile = syn_matching_parsed.profile().expect("syn profile");
+        let table = crate::unit_node::UnitNodeTable {
+            consumer_spelled_target: false,
+            nodes: vec![crate::unit_node::UnitNode {
+                crate_name: stow_types::identity::CrateName::parse("syn").expect("syn"),
+                version: semver::Version::parse("3.0.10").expect("version"),
+                host_side: false,
+                features: vec!["default".to_owned()],
+                profile: Some(syn_profile),
+                named: true,
+            }],
+        };
+        let mut candidates = std::collections::BTreeMap::new();
+        candidates.insert(
+            "syn".to_owned(),
+            std::collections::BTreeSet::from([syn_meta.to_owned()]),
+        );
+        let ctx = super::BuildContext {
+            analysis: std::sync::Arc::new(std::sync::OnceLock::from(super::AnalysisFacts {
+                semantic_fallback_enabled: true,
+                unit_nodes: Some(table),
+                prefetch_candidates: candidates,
+            })),
+            ..serve_ctx(&settled)
+        };
+        let source = super::UnitSource::CratesIo {
+            package: "syn".to_owned(),
+            version: "3.0.10".to_owned(),
+        };
+        let inv_env = crate::daemon::wrapper::InvocationEnv::default();
+
+        // Invocation with `--cfg feature="extra-traits"` against stale table -> MUST NOT serve.
+        let syn_stale_parsed = demo_registry_parsed(
+            &out_dir,
+            "syn",
+            "3.0.10",
+            "cccc3333dddd4444",
+            &[
+                "--cfg",
+                "feature=\"default\"",
+                "--cfg",
+                "feature=\"extra-traits\"",
+            ],
+        );
+        let mut tally = super::LookupTally::default();
+        let rejected = super::try_serve_local_prefetched_graph_bundle(
+            &config,
+            &syn_stale_parsed,
+            &source,
+            target,
+            rustc_version,
+            &inv_env,
+            &ctx,
+            super::ClosureMemo::default(),
+            &mut tally,
+        )
+        .await;
+        assert!(
+            rejected.is_none(),
+            "stale UnitNodeTable lacking extra-traits must never serve a bundle missing extra-traits"
+        );
+
+        // Defense-in-depth: `validate_prefetched_graph_bundle` itself rejects
+        // even when handed a stale `expected_features_json` matching the bundle.
+        super::validate_prefetched_graph_bundle(
+            "syn",
+            "3.0.10",
+            "[\"default\"]",
+            "[]",
+            &syn_stale_parsed.features,
+            &crate::unit_node::BuildScriptFeatures::None,
+            &stored_syn,
+        )
+        .expect_err("validate_prefetched_graph_bundle must reject unverified extra argv features");
+        super::validate_prefetched_graph_bundle(
+            "syn",
+            "3.0.10",
+            "[\"default\"]",
+            "[]",
+            &syn_matching_parsed.features,
+            &crate::unit_node::BuildScriptFeatures::Unverified,
+            &stored_syn,
+        )
+        .expect_err(
+            "validate_prefetched_graph_bundle must fail closed when build script is unverified",
+        );
+
+        // Control: when argv matches `["default"]`, the prefetched bundle serves cleanly.
+        let served = super::try_serve_local_prefetched_graph_bundle(
+            &config,
+            &syn_matching_parsed,
+            &source,
+            target,
+            rustc_version,
+            &inv_env,
+            &ctx,
+            super::ClosureMemo::default(),
+            &mut tally,
+        )
+        .await;
+        assert!(
+            served.is_some(),
+            "matching features must still serve from prefetched graph bundle"
+        );
+
+        // 2. Build-script crate (`target-lexicon`) emitting `rust_1_40` in `OUT_DIR/../output`.
+        let build_run = dir
+            .path()
+            .join("debug/build/target-lexicon-0123456789abcdef");
+        let build_out = build_run.join("out");
+        std::fs::create_dir_all(&build_out).expect("create build_out");
+        std::fs::write(
+            build_run.join("output"),
+            "cargo:rustc-cfg=feature=\"rust_1_40\"\n",
+        )
+        .expect("write build script output");
+
+        let tl_meta = "eeee5555ffff6666";
+        let mut tl_parsed = demo_registry_parsed(
+            &out_dir,
+            "target_lexicon",
+            "0.12.16",
+            tl_meta,
+            &[
+                "--cfg",
+                "feature=\"default\"",
+                "--cfg",
+                "feature=\"rust_1_40\"",
+            ],
+        );
+        // Registry path uses hyphenated package name `target-lexicon`.
+        tl_parsed.input_path = Some(PathBuf::from(
+            "/root/.cargo/registry/src/index.crates.io-0123abcd/target-lexicon-0.12.16/src/lib.rs",
+        ));
+        tl_parsed.build_script_out_dir = Some(build_out.clone());
+
+        let mut tl_bundle = demo_bundle_for(&tl_parsed, tl_meta);
+        tl_bundle.manifest.config.crate_name =
+            stow_types::identity::CrateName::parse("target-lexicon").expect("target-lexicon");
+        tl_bundle.manifest.config.crate_version =
+            stow_types::identity::CrateVersion::new(semver::Version::parse("0.12.16").expect("v"));
+        tl_bundle.manifest.config.features_json =
+            stow_types::identity::FeaturesJson::canonicalize(vec!["default".to_owned()])
+                .expect("features");
+        tl_bundle.manifest.config.dependency_c_metadata_json =
+            stow_types::identity::DependencyCMetadataJson::default();
+        tl_bundle.manifest.config.native = Some(native_directives(&[
+            "cargo:rustc-cfg=feature=\"rust_1_40\"",
+        ]));
+        let tl_req = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata: tl_meta,
+        };
+        drop(
+            crate::verify::store_downloaded_bundle_with_trust_marker(&config, &tl_req, &tl_bundle)
+                .await
+                .expect("store target-lexicon bundle"),
+        );
+
+        let tl_profile = tl_parsed.profile().expect("tl profile");
+        let tl_table = crate::unit_node::UnitNodeTable {
+            consumer_spelled_target: false,
+            nodes: vec![crate::unit_node::UnitNode {
+                crate_name: stow_types::identity::CrateName::parse("target-lexicon")
+                    .expect("target-lexicon"),
+                version: semver::Version::parse("0.12.16").expect("version"),
+                host_side: false,
+                features: vec!["default".to_owned()],
+                profile: Some(tl_profile),
+                named: true,
+            }],
+        };
+        let mut tl_candidates = std::collections::BTreeMap::new();
+        tl_candidates.insert(
+            "target_lexicon".to_owned(),
+            std::collections::BTreeSet::from([tl_meta.to_owned()]),
+        );
+        let tl_ctx = super::BuildContext {
+            analysis: std::sync::Arc::new(std::sync::OnceLock::from(super::AnalysisFacts {
+                semantic_fallback_enabled: true,
+                unit_nodes: Some(tl_table),
+                prefetch_candidates: tl_candidates,
+            })),
+            ..serve_ctx(&settled)
+        };
+        let tl_source = super::UnitSource::CratesIo {
+            package: "target-lexicon".to_owned(),
+            version: "0.12.16".to_owned(),
+        };
+
+        let tl_served = super::try_serve_local_prefetched_graph_bundle(
+            &config,
+            &tl_parsed,
+            &tl_source,
+            target,
+            rustc_version,
+            &inv_env,
+            &tl_ctx,
+            super::ClosureMemo::default(),
+            &mut tally,
+        )
+        .await;
+        assert!(
+            tl_served.is_some(),
+            "build-script crate with verified cargo:rustc-cfg=feature must serve cleanly (stow#615)"
+        );
+
+        // Adding an unemitted Cargo feature (`extra-traits`) must reject the serve.
+        let mut tl_stale = tl_parsed.clone();
+        tl_stale.features.insert("extra-traits".to_owned());
+        let tl_rejected = super::try_serve_local_prefetched_graph_bundle(
+            &config,
+            &tl_stale,
+            &tl_source,
+            target,
+            rustc_version,
+            &inv_env,
+            &tl_ctx,
+            super::ClosureMemo::default(),
+            &mut tally,
+        )
+        .await;
+        assert!(
+            tl_rejected.is_none(),
+            "build-script crate with unemitted extra-traits on argv must be rejected"
+        );
     }
 
     async fn store_and_try_serve_cached_public(
