@@ -2517,24 +2517,40 @@ pub fn expand_workspace_members(
 /// graph activates under the given metadata args (default features unless
 /// `--no-default-features` is set, plus any explicit `--features`).
 ///
+/// Optional dependencies and forwarded dependency features activated by a
+/// manifest's feature graph under `args`.
+#[derive(Debug, Default, Clone)]
+pub struct ManifestActivatedDependencies {
+    /// Dependency keys activated by `default`, `--features`, or `--all-features`.
+    pub enabled_optional_deps: BTreeSet<String>,
+    /// Extra features forwarded to dependencies via `dep/feat` or `dep?/feat`
+    /// feature items (or `--features dep/feat`).
+    pub dep_features: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Optional dependencies and forwarded dependency features activated by
+/// `manifest_path`'s feature graph under `args`.
+///
 /// This mirrors what cargo's resolver does when populating `Cargo.lock`:
 /// optional deps gated by an inactive feature get no lockfile pin; ones
 /// transitively enabled by `default` (e.g., bat's `default → application
 /// → bugreport`) DO get pinned. The CLI's user-direct collection uses
-/// this to only ship enabled-optional deps to the resolver — sending
-/// every declared optional would block seed search on perfectly-cached
-/// projects whose preheat closure intentionally skipped feature-disabled
-/// optionals.
-pub fn enabled_optional_dependency_names(
+/// this to only ship enabled-optional deps to the resolver and to propagate
+/// activated features across workspace path dependencies.
+pub fn manifest_activated_dependencies(
     manifest_path: &Path,
     args: &crate::cargo_cmd::MetadataArgs,
-) -> stow_types::error::Result<BTreeSet<String>> {
+) -> stow_types::error::Result<ManifestActivatedDependencies> {
     let manifest = load_manifest(manifest_path)?;
     let package_name = manifest
         .package
         .as_ref()
         .map_or_default(|package| package.name.clone());
-    Ok(enabled_optional_deps(&manifest, &package_name, args))
+    Ok(activated_manifest_dependencies(
+        &manifest,
+        &package_name,
+        args,
+    ))
 }
 
 pub fn load_manifest(path: &Path) -> stow_types::error::Result<Manifest> {
@@ -2564,15 +2580,16 @@ pub fn canonicalize_or_original(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// The optional dependencies a manifest's feature graph activates under
-/// `args` — default features unless `--no-default-features`, plus any
-/// spelled `--features` for this package.
-fn enabled_optional_deps(
+/// The optional dependencies and forwarded dependency features a manifest's
+/// feature graph activates under `args` — default features unless
+/// `--no-default-features`, plus any spelled `--features` for this package.
+fn activated_manifest_dependencies(
     manifest: &Manifest,
     package_name: &str,
     args: &MetadataArgs,
-) -> BTreeSet<String> {
-    let feature_map = manifest.features.clone().unwrap_or_default();
+) -> ManifestActivatedDependencies {
+    let empty_features = BTreeMap::new();
+    let feature_map = manifest.features.as_ref().unwrap_or(&empty_features);
     let dependency_names = manifest
         .dependencies
         .iter()
@@ -2580,100 +2597,152 @@ fn enabled_optional_deps(
         .chain(manifest.dev_dependencies.iter())
         .flat_map(|deps| deps.keys().cloned())
         .collect::<BTreeSet<_>>();
-    let mut activated_features = BTreeSet::<String>::new();
-    let mut queue = VecDeque::<String>::new();
-    let mut enabled_optional_deps = BTreeSet::<String>::new();
+    let optional_dep_names = manifest
+        .dependencies
+        .iter()
+        .chain(manifest.build_dependencies.iter())
+        .chain(manifest.dev_dependencies.iter())
+        .flat_map(|deps| {
+            deps.iter()
+                .filter(|&(_name, value)| {
+                    value
+                        .get("optional")
+                        .and_then(toml::Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .map(|(name, _value)| name.clone())
+        })
+        .collect::<BTreeSet<_>>();
+    let mut activation = FeatureActivation::new(feature_map, &dependency_names);
+    activation.seed(package_name, args, &optional_dep_names);
+    activation.expand();
+    activation.finish(&optional_dep_names)
+}
 
-    if args.all_features {
-        for feature in feature_map.keys() {
-            if activated_features.insert(feature.clone()) {
-                queue.push_back(feature.clone());
-            }
+struct FeatureActivation<'a> {
+    feature_map: &'a BTreeMap<String, Vec<String>>,
+    dependency_names: &'a BTreeSet<String>,
+    activated_features: BTreeSet<String>,
+    queue: VecDeque<String>,
+    enabled_optional_deps: BTreeSet<String>,
+    dep_features: BTreeMap<String, BTreeSet<String>>,
+    conditional_dep_features: Vec<(String, String)>,
+}
+
+impl<'a> FeatureActivation<'a> {
+    const fn new(
+        feature_map: &'a BTreeMap<String, Vec<String>>,
+        dependency_names: &'a BTreeSet<String>,
+    ) -> Self {
+        Self {
+            feature_map,
+            dependency_names,
+            activated_features: BTreeSet::new(),
+            queue: VecDeque::new(),
+            enabled_optional_deps: BTreeSet::new(),
+            dep_features: BTreeMap::new(),
+            conditional_dep_features: Vec::new(),
         }
-    } else {
+    }
+
+    fn activate_feature(&mut self, feature: &str) {
+        if self.activated_features.insert(feature.to_owned()) {
+            self.queue.push_back(feature.to_owned());
+        }
+    }
+
+    fn seed(
+        &mut self,
+        package_name: &str,
+        args: &MetadataArgs,
+        optional_dep_names: &BTreeSet<String>,
+    ) {
+        if args.all_features {
+            for feature in self.feature_map.keys() {
+                self.activate_feature(feature);
+            }
+            for dep in optional_dep_names {
+                self.enabled_optional_deps.insert(dep.clone());
+            }
+            return;
+        }
         if !args.no_default_features
-            && let Some(default_items) = feature_map.get("default")
+            && let Some(default_items) = self.feature_map.get("default")
         {
             for item in default_items {
-                apply_feature_item(
-                    item,
-                    &feature_map,
-                    &dependency_names,
-                    &mut activated_features,
-                    &mut queue,
-                    &mut enabled_optional_deps,
-                );
+                self.apply_item(item);
             }
         }
         for raw_feature in args.features.iter().map(String::as_str) {
             if let Some((feature_package, feature_name)) = raw_feature.split_once('/') {
-                if feature_package != package_name {
-                    continue;
-                }
-                let feature_name = feature_name.to_owned();
-                if activated_features.insert(feature_name.clone()) {
-                    queue.push_back(feature_name);
+                if feature_package == package_name {
+                    self.activate_feature(feature_name);
+                } else {
+                    let dep_key = feature_package.trim_end_matches('?');
+                    if self.dependency_names.contains(dep_key) {
+                        self.apply_item(raw_feature);
+                    }
                 }
                 continue;
             }
-            let raw_feature = raw_feature.to_owned();
-            if activated_features.insert(raw_feature.clone()) {
-                queue.push_back(raw_feature);
+            self.activate_feature(raw_feature);
+        }
+    }
+
+    fn expand(&mut self) {
+        while let Some(feature) = self.queue.pop_front() {
+            let Some(items) = self.feature_map.get(&feature) else {
+                if self.dependency_names.contains(&feature) {
+                    self.enabled_optional_deps.insert(feature);
+                }
+                continue;
+            };
+            for item in items {
+                self.apply_item(item);
             }
         }
     }
 
-    while let Some(feature) = queue.pop_front() {
-        let Some(items) = feature_map.get(&feature) else {
-            if dependency_names.contains(&feature) {
-                enabled_optional_deps.insert(feature);
-            }
-            continue;
-        };
-        for item in items {
-            apply_feature_item(
-                item,
-                &feature_map,
-                &dependency_names,
-                &mut activated_features,
-                &mut queue,
-                &mut enabled_optional_deps,
-            );
-        }
-    }
-
-    enabled_optional_deps
-}
-
-fn apply_feature_item(
-    item: &str,
-    feature_map: &BTreeMap<String, Vec<String>>,
-    dependency_names: &BTreeSet<String>,
-    activated_features: &mut BTreeSet<String>,
-    queue: &mut VecDeque<String>,
-    enabled_optional_deps: &mut BTreeSet<String>,
-) {
-    if let Some(dep_name) = item.strip_prefix("dep:") {
-        enabled_optional_deps.insert(dep_name.to_owned());
-        return;
-    }
-    if let Some((dependency_name, _)) = item.split_once('/') {
-        let conditional = dependency_name.ends_with('?');
-        let dependency_name = dependency_name.trim_end_matches('?');
-        if conditional && !enabled_optional_deps.contains(dependency_name) {
+    fn apply_item(&mut self, item: &str) {
+        if let Some(dep_name) = item.strip_prefix("dep:") {
+            self.enabled_optional_deps.insert(dep_name.to_owned());
             return;
         }
-        enabled_optional_deps.insert(dependency_name.to_owned());
-        return;
-    }
-    if feature_map.contains_key(item) {
-        if activated_features.insert(item.to_owned()) {
-            queue.push_back(item.to_owned());
+        if let Some((dependency_name, dep_feature)) = item.split_once('/') {
+            let conditional = dependency_name.ends_with('?');
+            let dependency_name = dependency_name.trim_end_matches('?');
+            if conditional {
+                self.conditional_dep_features
+                    .push((dependency_name.to_owned(), dep_feature.to_owned()));
+                return;
+            }
+            self.enabled_optional_deps
+                .insert(dependency_name.to_owned());
+            self.dep_features
+                .entry(dependency_name.to_owned())
+                .or_default()
+                .insert(dep_feature.to_owned());
+            return;
         }
-        return;
+        if self.feature_map.contains_key(item) {
+            self.activate_feature(item);
+            return;
+        }
+        if self.dependency_names.contains(item) {
+            self.enabled_optional_deps.insert(item.to_owned());
+        }
     }
-    if dependency_names.contains(item) {
-        enabled_optional_deps.insert(item.to_owned());
+
+    fn finish(mut self, optional_dep_names: &BTreeSet<String>) -> ManifestActivatedDependencies {
+        for (dep, feat) in self.conditional_dep_features {
+            if !optional_dep_names.contains(&dep) || self.enabled_optional_deps.contains(&dep) {
+                self.dep_features.entry(dep).or_default().insert(feat);
+            }
+        }
+        ManifestActivatedDependencies {
+            enabled_optional_deps: self.enabled_optional_deps,
+            dep_features: self.dep_features,
+        }
     }
 }
 
