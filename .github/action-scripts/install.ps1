@@ -29,7 +29,7 @@ $version = $env:STOW_VERSION
 if ($version -eq 'latest') {
   # The newest installable release; see install.sh.
   $tag = gh api 'repos/water-rs/stow/releases?per_page=100' `
-    --jq '[.[] | select(.draft == false and .prerelease == false) | select(any(.assets[]; .name | startswith("stow-cli-"))) | .tag_name | select(test("^stow-cli/v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty'
+    --jq '[.[] | select(.draft == false and .prerelease == false) | select(any(.assets[]; .name | startswith("stow-cli-"))) | .tag_name | select(test("^stow-cli/v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | max_by(ltrimstr("stow-cli/v") | split(".") | map(tonumber)) // empty'
   if ($LASTEXITCODE -ne 0) { throw 'gh api failed while listing releases' }
   if (-not $tag) { throw 'no installable stow-cli/v<version> release found on water-rs/stow' }
 } else {
