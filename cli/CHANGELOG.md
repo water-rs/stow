@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.11](https://github.com/water-rs/stow/compare/stow-cli/v0.22.10...stow-cli/v0.22.11) - 2026-12-09
+
+### Fixed
+
+- *(cli)* persist finalized mirror lockfiles, gate upgrade coverage, symlink .git, skip yanked upgrades, and cap predict counts
+- *(cli)* memoize slice toolchain checks, verify argv features, and resolve identical native twins
+- *(cli)* accept Cargo string debuginfo levels in --unit-graph profiles
+- *(cli)* use write pool for SQLite updates in artifact cache and circuit reset
+
+### Other
+
+- Merge pull request #1896 from water-rs/fix/launch-perf-soundness-and-upgrades
+- *(cli)* preserve host OS env vars in offline_pinned_mirror_context on Windows
+
 ## [0.22.10](https://github.com/water-rs/stow/compare/stow-cli/v0.22.9...stow-cli/v0.22.10) - 2026-12-08
 
 ### Fixed
