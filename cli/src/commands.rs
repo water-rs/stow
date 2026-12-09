@@ -540,20 +540,6 @@ async fn apply_setup(
 ) -> stow_types::error::Result<SetupOutcome> {
     let mold_bin_dir = mold::apply_global_plan(&prepared.plan.mold).await?;
     let wrappers = materialize_wrappers(&prepared.resolved_wrappers)?;
-    let (config_path, selects_mold) = write_cargo_config(
-        &prepared.cargo_home,
-        &wrappers,
-        &prepared.plan.host_target,
-        configured_c_compiler(&prepared.plan.host_target).as_deref(),
-        configured_cxx_compiler(&prepared.plan.host_target).as_deref(),
-        mold_bin_dir.as_deref(),
-        prepared.plan.build_dir.stow_template(),
-        prepared.plan.test_runner.stow_runner(&wrappers.test_runner),
-    )
-    .await?;
-    if cfg!(target_os = "linux") {
-        mold::warm_global_link_cache(&prepared.cargo_home, &prepared.stow_config).await?;
-    }
 
     let identity = crate::sandbox::stow_identity()?;
     let identity_name = identity.name().to_owned();
@@ -581,16 +567,6 @@ async fn apply_setup(
         })?;
     }
 
-    tracing::info!(
-        path = %config_path.display(),
-        rustc_wrapper = %wrappers.rustc,
-        cc_compiler = %wrappers.cc_compiler,
-        cxx_compiler = %wrappers.cxx_compiler,
-        cc_launcher = %wrappers.cc_launcher,
-        mold_bin_dir = ?mold_bin_dir,
-        "configured cargo for stow"
-    );
-
     #[cfg(target_os = "macos")]
     let installed_service = {
         let installed = install_launch_agent(&wrappers.runtime_executable).await?;
@@ -606,6 +582,35 @@ async fn apply_setup(
     };
     #[cfg(not(any(target_os = "macos", windows)))]
     let installed_service = None;
+
+    // Write Cargo's global wrapper wiring only after sandbox identity setup,
+    // index preparation, and daemon service registration succeed so a failed
+    // `stow setup` never leaves broken rustc/cc wrappers behind in
+    // `$CARGO_HOME/config.toml`.
+    let (config_path, selects_mold) = write_cargo_config(
+        &prepared.cargo_home,
+        &wrappers,
+        &prepared.plan.host_target,
+        configured_c_compiler(&prepared.plan.host_target).as_deref(),
+        configured_cxx_compiler(&prepared.plan.host_target).as_deref(),
+        mold_bin_dir.as_deref(),
+        prepared.plan.build_dir.stow_template(),
+        prepared.plan.test_runner.stow_runner(&wrappers.test_runner),
+    )
+    .await?;
+    if cfg!(target_os = "linux") {
+        mold::warm_global_link_cache(&prepared.cargo_home, &prepared.stow_config).await?;
+    }
+
+    tracing::info!(
+        path = %config_path.display(),
+        rustc_wrapper = %wrappers.rustc,
+        cc_compiler = %wrappers.cc_compiler,
+        cxx_compiler = %wrappers.cxx_compiler,
+        cc_launcher = %wrappers.cc_launcher,
+        mold_bin_dir = ?mold_bin_dir,
+        "configured cargo for stow"
+    );
 
     let installed_schedule = if args.no_schedule {
         None
