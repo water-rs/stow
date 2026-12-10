@@ -6,16 +6,20 @@
 //! error naming the daemon: there is no fallback.
 //!
 //! On Unix the path spawns the daemon detached and never asks a service
-//! manager anything. On Windows it asks the Task Scheduler to run the
-//! per-user task `stow setup` registered (`scheduled_task`): a
-//! process the path itself spawned would stay in the job object of the
-//! cargo whose wrapper called it, and end with that cargo.
+//! manager anything. On Windows, when the current user has an interactive
+//! logon session, it asks the Task Scheduler to run the per-user task `stow
+//! setup` registered (`scheduled_task`), so the daemon lives outside the job
+//! object of the cargo whose wrapper called it. When the current user has no
+//! interactive logon session (for example `Start-Process -Credential`,
+//! OpenSSH, `WinRM`, or a CI service account), an `InteractiveToken` task
+//! cannot launch, so the path spawns the daemon directly via [`detached`]
+//! with `CREATE_BREAKAWAY_FROM_JOB` (falling back to the caller's job object
+//! on `ERROR_ACCESS_DENIED`).
 //!
 //! The whole path is synchronous and std-only: no async runtime and no
 //! configuration load, because the clients that call it run once per
 //! compiled unit.
 
-#[cfg(unix)]
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -24,9 +28,7 @@ use std::time::{Duration, Instant};
 
 use stow_types::error::{Context, Result};
 
-#[cfg(unix)]
 use super::STOW_DAEMON_DIR_ENV;
-#[cfg(unix)]
 use super::detached::{self, Detached};
 use super::notify::{Notification, ReadyListener};
 use super::protocol::{self, ControlRequest, Hello, Response, Role};
@@ -286,10 +288,31 @@ pub fn describe_daemon(log: &Path) -> String {
 /// The daemon cannot be started or does not answer, refuses this stow, or
 /// does not hand over within the bound ([`Succession`]).
 pub fn status_of(exe: &Path, settings: Settings) -> Result<StatusReply> {
+    status_of_with(exe, settings, Started::begin)
+}
+
+/// Reach the daemon on Windows by spawning it directly via [`Detached`]
+/// instead of through the Task Scheduler, matching the non-interactive
+/// logon path.
+///
+/// # Errors
+///
+/// The daemon cannot be started or does not answer, refuses this stow, or
+/// does not hand over within the bound ([`Succession`]).
+#[cfg(windows)]
+pub fn status_of_direct(exe: &Path, settings: Settings) -> Result<StatusReply> {
+    status_of_with(exe, settings, Started::begin_detached)
+}
+
+fn status_of_with(
+    exe: &Path,
+    settings: Settings,
+    begin: fn(&Path, &RunDir, &ReadyListener) -> Result<Started>,
+) -> Result<StatusReply> {
     let mut succession = Succession::new(settings, exe);
     let mut ended = None;
     loop {
-        match connect_or_start(exe, settings)?.status_once()? {
+        match connect_or_start_with(exe, settings, begin)?.status_once()? {
             Reply::Status(status) => return Ok(status),
             Reply::TooOld {
                 protocol,
@@ -633,7 +656,11 @@ pub fn connect_sync(exe: &Path, settings: Settings) -> Result<SyncStream> {
 ///
 /// The daemon cannot be started, does not report ready within
 /// [`Settings::start`], or does not accept the connection.
-pub fn connect_or_start(exe: &Path, settings: Settings) -> Result<Connection> {
+fn connect_or_start_with(
+    exe: &Path,
+    settings: Settings,
+    begin: fn(&Path, &RunDir, &ReadyListener) -> Result<Started>,
+) -> Result<Connection> {
     let run_dir = RunDir::prepare(RunDir::locate()?)?;
     let endpoint = run_dir.endpoint();
     let connected = |stream| Connection {
@@ -654,7 +681,7 @@ pub fn connect_or_start(exe: &Path, settings: Settings) -> Result<Connection> {
     }
     let started = Instant::now();
     let listener = ReadyListener::bind(&run_dir)?;
-    let mut child = Started::begin(exe, &run_dir, &listener)?;
+    let mut child = begin(exe, &run_dir, &listener)?;
     let log = run_dir.log();
     let notification = listener.wait(
         settings.start,
@@ -728,14 +755,24 @@ fn open_lock(path: &Path) -> Result<std::fs::File> {
 
 /// The daemon this path started, as far as the path watches it.
 ///
-/// On Unix it is the child the path spawned. On Windows it is the run of
-/// the scheduled task (`scheduled_task`) the path asked for: the
-/// Task Scheduler owns the process, so there is no child to watch, and a
-/// daemon that fails to come up is noticed at the start bound. The run
-/// may also not be this path's: the task queues a request made while a
-/// run is live, so the path never ends the run.
+/// On Unix it is the child the path spawned. On Windows it is either the
+/// scheduled task run (`scheduled_task`) when an interactive logon session
+/// exists — where the Task Scheduler owns the process, so this path never
+/// ends the run and polls `Last Result` only if readiness does not arrive —
+/// or a directly spawned detached child when no interactive logon session
+/// exists for the current user.
 #[cfg(unix)]
 struct Started(detached::Child);
+
+fn check_child_exited(child: &mut detached::Child, log: &Path) -> Result<()> {
+    let exited = child.try_wait().wrap_err("watch the stow daemon")?;
+    exited.map_or(Ok(()), |status| {
+        Err(stow_types::stow_error!(
+            "the stow daemon exited with {status} before it was ready; its log is {}",
+            log.display()
+        ))
+    })
+}
 
 #[cfg(unix)]
 impl Started {
@@ -746,13 +783,7 @@ impl Started {
 
     /// Fails once the daemon has exited.
     fn check(&mut self, log: &Path) -> Result<()> {
-        let exited = self.0.try_wait().wrap_err("watch the stow daemon")?;
-        exited.map_or(Ok(()), |status| {
-            Err(stow_types::stow_error!(
-                "the stow daemon exited with {status} before it was ready; its log is {}",
-                log.display()
-            ))
-        })
+        check_child_exited(&mut self.0, log)
     }
 
     /// Whether a daemon already answers: never asked on Unix, where the
@@ -777,16 +808,48 @@ impl Started {
     }
 }
 
+/// Grace period after `schtasks /Run` before polling Task Scheduler's
+/// `Last Result`. Healthy startups finish well inside this window so the
+/// happy path never spawns `schtasks /Query`, while a task that fails to
+/// launch (for example `ERROR_FILE_NOT_FOUND` or `ERROR_NO_SUCH_LOGON_SESSION`)
+/// is reported within ~2 s instead of waiting out the 30 s start bound.
 #[cfg(windows)]
-struct Started;
+const TASK_FAILURE_INITIAL_DELAY: Duration = Duration::from_secs(2);
+/// Interval between subsequent `schtasks /Query` launch-failure checks.
+#[cfg(windows)]
+const TASK_FAILURE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(windows)]
+enum Started {
+    ScheduledTask {
+        run_dir: PathBuf,
+        next_check: Instant,
+    },
+    Detached(detached::Child),
+}
 
 #[cfg(windows)]
 impl Started {
+    /// Start the daemon on Windows: through the registered Task Scheduler
+    /// task when the current user owns an interactive WTS logon session, or
+    /// directly via [`Detached`] when running in a non-interactive logon
+    /// session where an `InteractiveToken` task cannot launch.
+    fn begin(exe: &Path, run_dir: &RunDir, listener: &ReadyListener) -> Result<Self> {
+        if super::windows::has_interactive_logon_session() {
+            Self::begin_scheduled_task(run_dir)
+        } else {
+            tracing::debug!(
+                run_dir = %run_dir.path().display(),
+                "no interactive Windows logon session for current user; starting stow daemon directly"
+            );
+            Self::begin_detached(exe, run_dir, listener)
+        }
+    }
+
     /// Ask the Task Scheduler to run the task that starts the daemon for
     /// `run_dir`. The daemon finds the address of `listener` in the run
-    /// directory ([`ReadyListener::bind`] published it). There is no
-    /// fallback: without the task registered the build fails naming `stow
-    /// setup`.
+    /// directory ([`ReadyListener::bind`] published it). Without the task
+    /// registered the build fails naming `stow setup`.
     ///
     /// The task's instance policy queues a run requested while one is
     /// live, and the queued run exits at once on the daemon's lock, so a
@@ -795,20 +858,47 @@ impl Started {
     /// ([`Started::serving`]). A daemon that is retiring is such a run: it
     /// has released the pipe and exits, and the queued run is its
     /// successor.
-    fn begin(_exe: &Path, run_dir: &RunDir, _listener: &ReadyListener) -> Result<Self> {
+    fn begin_scheduled_task(run_dir: &RunDir) -> Result<Self> {
         super::scheduled_task::run(run_dir.path())
             .wrap_err("start the stow daemon through the Task Scheduler")?;
-        Ok(Self)
+        Ok(Self::ScheduledTask {
+            run_dir: run_dir.path().to_owned(),
+            next_check: Instant::now() + TASK_FAILURE_INITIAL_DELAY,
+        })
     }
 
-    /// The scheduler's process is not this path's to watch.
-    #[allow(
-        clippy::unused_self,
-        clippy::unnecessary_wraps,
-        reason = "the one interface of the start path on both platforms"
-    )]
-    fn check(&mut self, _log: &Path) -> Result<()> {
-        Ok(())
+    /// Spawn the daemon directly via [`Detached`], attempting
+    /// `CREATE_BREAKAWAY_FROM_JOB` and falling back to the caller's job on
+    /// `ERROR_ACCESS_DENIED`.
+    fn begin_detached(exe: &Path, run_dir: &RunDir, listener: &ReadyListener) -> Result<Self> {
+        spawn_daemon(exe, run_dir, listener.endpoint()).map(Self::Detached)
+    }
+
+    /// Fails immediately if a directly spawned daemon exited early, or if
+    /// Task Scheduler recorded a launch-failure HRESULT after the initial
+    /// grace period.
+    fn check(&mut self, log: &Path) -> Result<()> {
+        match self {
+            Self::Detached(child) => check_child_exited(child, log),
+            Self::ScheduledTask {
+                run_dir,
+                next_check,
+            } => {
+                let now = Instant::now();
+                if now < *next_check {
+                    return Ok(());
+                }
+                *next_check = now + TASK_FAILURE_CHECK_INTERVAL;
+                if let Some(reason) = super::scheduled_task::launch_failure(run_dir) {
+                    return Err(stow_types::stow_error!(
+                        "the Task Scheduler failed to start the stow daemon task {}: {reason} (log {})",
+                        super::scheduled_task::task_name(run_dir),
+                        log.display()
+                    ));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Whether a daemon answers at `endpoint`: it has bound its pipe,
@@ -821,35 +911,62 @@ impl Started {
         ))
     }
 
-    /// The daemon did not report ready within the bound. The run is left
-    /// alone: the task is shared by every client and the logon trigger, so
-    /// a run this path cannot tell from another's may be a daemon another
-    /// client is waiting for, and a daemon that cannot come up exits and
-    /// releases the task by itself. The failure names the daemon's log.
-    #[allow(
-        clippy::unused_self,
-        reason = "the one interface of the start path on both platforms"
-    )]
-    fn abandon(self) {}
+    /// End a directly spawned daemon that never reported ready. A Task
+    /// Scheduler run is left alone: the task is shared by every client and
+    /// the logon trigger, so a run this path cannot tell from another's may
+    /// be a daemon another client is waiting for.
+    fn abandon(self) {
+        match self {
+            Self::ScheduledTask { .. } => {}
+            Self::Detached(mut child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 
-    /// Nothing of the scheduler's process to collect.
-    #[allow(
-        clippy::unused_self,
-        reason = "the one interface of the start path on both platforms"
-    )]
-    fn reap(self) {}
+    /// Collect a directly spawned daemon that exited because another one
+    /// holds the lock.
+    fn reap(self) {
+        match self {
+            Self::ScheduledTask { .. } => {}
+            Self::Detached(mut child) => {
+                let _ = child.wait();
+            }
+        }
+    }
 }
 
 /// What a daemon keeps of its starter's environment: what it needs to find
-/// the user's directories and nothing else of the starter's.
+/// the user's directories (and Windows system roots) and nothing else of the
+/// starter's.
 #[cfg(unix)]
 const KEPT_ENVIRONMENT: [&str; 4] = ["HOME", "USER", "LOGNAME", "TMPDIR"];
+
+/// What a directly spawned Windows daemon keeps of its starter's environment:
+/// system roots required by Win32/Winsock plus per-user directory variables.
+#[cfg(windows)]
+const KEPT_ENVIRONMENT: [&str; 14] = [
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "ProgramData",
+];
 
 /// Spawn the daemon detached so that it keeps nothing of this process
 /// ([`super::detached`]): a cleared environment, null stdio, no inherited
 /// descriptor or handle, and the runtime directory as its working
 /// directory.
-#[cfg(unix)]
 fn spawn_daemon(exe: &Path, run_dir: &RunDir, notify: &Path) -> Result<detached::Child> {
     let kept = KEPT_ENVIRONMENT
         .into_iter()
@@ -860,15 +977,20 @@ fn spawn_daemon(exe: &Path, run_dir: &RunDir, notify: &Path) -> Result<detached:
             super::STOW_DAEMON_DRAIN_SECS_ENV,
         ])
         .filter_map(|key| std::env::var_os(key).map(|value| (OsString::from(key), value)));
-    Detached::new(exe)
+    let command = Detached::new(exe)
         .arg("daemon")
+        .arg("--run-dir")
+        .arg(run_dir.path())
         .arg("--ready")
         .arg(notify)
         .envs(kept)
         // The daemon is told where its directory is instead of deriving
         // it from an environment it no longer has (`XDG_CACHE_HOME`).
         .env(STOW_DAEMON_DIR_ENV, run_dir.path())
-        .current_dir(run_dir.path())
+        .current_dir(run_dir.path());
+    #[cfg(windows)]
+    let command = command.breakaway_from_job();
+    command
         .spawn()
         .wrap_err_with(|| format!("spawn the stow daemon {}", exe.display()))
 }

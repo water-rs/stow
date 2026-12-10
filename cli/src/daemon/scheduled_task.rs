@@ -208,11 +208,128 @@ pub fn unregister(run_dir: &Path) -> Result<()> {
     checked(&args)
 }
 
+/// Column index of `Last Result` in `schtasks.exe /Query /V /FO CSV /NH`:
+/// `HostName, TaskName, Next Run Time, Status, Logon Mode, Last Run Time, Last Result, ...`.
+const CSV_LAST_RESULT_COLUMN: usize = 6;
+
+/// `ERROR_NO_SUCH_LOGON_SESSION` wrapped as an HRESULT (`0x80070520`).
+const HRESULT_NO_SUCH_LOGON_SESSION: u32 = 0x8007_0520;
+/// `SCHED_E_USER_NOT_LOGGED_ON` (`0x80041320`).
+const HRESULT_USER_NOT_LOGGED_ON: u32 = 0x8004_1320;
+/// `ERROR_FILE_NOT_FOUND` wrapped as an HRESULT (`0x80070002`).
+const HRESULT_FILE_NOT_FOUND: u32 = 0x8007_0002;
+/// `E_ACCESSDENIED` (`0x80070005`).
+const HRESULT_ACCESS_DENIED: u32 = 0x8007_0005;
+/// `SCHED_E_TASK_DISABLED` (`0x80041326`).
+const HRESULT_TASK_DISABLED: u32 = 0x8004_1326;
+/// Severity bit of a failed Windows HRESULT (`FAILED(hr)`).
+const HRESULT_FAILURE_BIT: u32 = 0x8000_0000;
+
+/// Query whether Task Scheduler recorded a launch failure HRESULT in the
+/// `Last Result` column of `run_dir`'s task.
+///
+/// Returns `None` when the task is running, succeeded, has not run, or
+/// cannot be queried. The `Last Result` field is numeric and therefore
+/// locale-independent even when `schtasks.exe` localizes headers and status
+/// text.
+#[must_use]
+pub fn launch_failure(run_dir: &Path) -> Option<String> {
+    let name = task_name(run_dir);
+    let mut args = named("/Query", &name);
+    args.extend(["/V", "/FO", "CSV", "/NH"].map(OsString::from));
+    let output = schtasks(&args).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let code = parse_csv_last_result(&stdout)?;
+    launch_failure_reason(code)
+}
+
+fn parse_csv_last_result(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields = split_csv_record(trimmed);
+        if let Some(field) = fields.get(CSV_LAST_RESULT_COLUMN)
+            && let Some(code) = parse_result_code(field)
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn split_csv_record(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' => {
+                in_quotes = true;
+            }
+            ',' if !in_quotes => {
+                fields.push(std::mem::take(&mut current));
+            }
+            other => current.push(other),
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+fn parse_result_code(field: &str) -> Option<u32> {
+    let raw: i64 = field.trim().parse().ok()?;
+    u32::try_from(raw)
+        .ok()
+        .or_else(|| i32::try_from(raw).ok().map(i32::cast_unsigned))
+}
+
+fn launch_failure_reason(code: u32) -> Option<String> {
+    if code & HRESULT_FAILURE_BIT == 0 {
+        return None;
+    }
+    let description = match code {
+        HRESULT_NO_SUCH_LOGON_SESSION => {
+            "no interactive logon session (ERROR_NO_SUCH_LOGON_SESSION, 0x80070520)".to_owned()
+        }
+        HRESULT_USER_NOT_LOGGED_ON => {
+            "user is not logged on interactively (SCHED_E_USER_NOT_LOGGED_ON, 0x80041320)"
+                .to_owned()
+        }
+        HRESULT_FILE_NOT_FOUND => {
+            "the registered stow executable was not found (ERROR_FILE_NOT_FOUND, 0x80070002)"
+                .to_owned()
+        }
+        HRESULT_ACCESS_DENIED => "access denied (E_ACCESSDENIED, 0x80070005)".to_owned(),
+        HRESULT_TASK_DISABLED => {
+            "the scheduled task is disabled (SCHED_E_TASK_DISABLED, 0x80041326)".to_owned()
+        }
+        other => format!("HRESULT 0x{other:08X}"),
+    };
+    Some(description)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::{render, task_name, utf16_le_file};
+    use super::{
+        HRESULT_FILE_NOT_FOUND, HRESULT_NO_SUCH_LOGON_SESSION, HRESULT_USER_NOT_LOGGED_ON,
+        launch_failure_reason, parse_csv_last_result, render, task_name, utf16_le_file,
+    };
 
     const EXPECTED: &str = include_str!("../../tests/fixtures/scheduled_task.xml");
 
@@ -251,5 +368,44 @@ mod tests {
     #[test]
     fn the_file_is_utf16_with_a_byte_order_mark() {
         assert_eq!(utf16_le_file("a\u{e9}"), [0xFF, 0xFE, b'a', 0, 0xE9, 0]);
+    }
+
+    #[test]
+    fn csv_last_result_parses_signed_unsigned_and_localized_rows() {
+        let signed = r#""HOST","\stow-daemon-abc","N/A","Bereit","Nur interaktiv","10.12.2026, 09:50:00","-2147023584","user""#;
+        assert_eq!(
+            parse_csv_last_result(signed),
+            Some(HRESULT_NO_SUCH_LOGON_SESSION)
+        );
+        let unsigned = r#""HOST","\stow-daemon-abc","N/A","Ready","Interactive only","12/10/2026 9:50:00 AM","2147942402","user""#;
+        assert_eq!(
+            parse_csv_last_result(unsigned),
+            Some(HRESULT_FILE_NOT_FOUND)
+        );
+        let running = r#""HOST","\stow-daemon-abc","N/A","Running","Interactive only","12/10/2026 9:50:00 AM","267009","user""#;
+        assert_eq!(parse_csv_last_result(running), Some(0x0004_1301));
+    }
+
+    #[test]
+    fn only_failed_hresults_are_reported_as_launch_failures() {
+        assert_eq!(launch_failure_reason(0), None);
+        assert_eq!(launch_failure_reason(0x0004_1301), None);
+        assert_eq!(launch_failure_reason(0x0004_1303), None);
+        assert_eq!(launch_failure_reason(0x0004_1306), None);
+        assert!(
+            launch_failure_reason(HRESULT_NO_SUCH_LOGON_SESSION)
+                .expect("failure")
+                .contains("0x80070520")
+        );
+        assert!(
+            launch_failure_reason(HRESULT_USER_NOT_LOGGED_ON)
+                .expect("failure")
+                .contains("0x80041320")
+        );
+        assert!(
+            launch_failure_reason(HRESULT_FILE_NOT_FOUND)
+                .expect("failure")
+                .contains("0x80070002")
+        );
     }
 }

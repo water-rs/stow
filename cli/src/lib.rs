@@ -104,8 +104,15 @@ pub use daemon::protocol;
 #[cfg(windows)]
 pub use daemon::scheduled_task;
 pub use daemon::session::SessionId;
+/// Windows non-interactive daemon start helpers, so Windows integration tests
+/// exercise direct detached daemon startup and interactive logon detection
+/// directly without mutating the host's user accounts.
+#[cfg(windows)]
+pub use daemon::windows::has_interactive_logon_session;
 /// What a wrapper says and the daemon answers about one invocation.
 pub use daemon::wrapper as wrapper_protocol;
+#[cfg(windows)]
+pub use daemon::{Settings as DaemonSettings, StatusReply as DaemonStatusReply, status_of_direct};
 /// Named `heel` identity construction and preparation, so Windows
 /// integration tests exercise `stow-cli`'s own `AppContainer` grant path
 /// against an isolated profile name without mutating `heel-id-stow`.

@@ -16,9 +16,12 @@
 //! * [`launch_agent`] is the macOS login trigger `stow setup` installs.
 //!   Nothing else touches launchd.
 //! * [`scheduled_task`] is the Windows counterpart: the per-user task `stow
-//!   setup` registers, which is both the login trigger and the only way
-//!   the start path starts the daemon, because a process started from a
-//!   cargo build stays inside cargo's job object and ends with it.
+//!   setup` registers, which is both the login trigger and how the start path
+//!   starts the daemon in interactive logon sessions, because a process
+//!   started from a cargo build stays inside cargo's job object and ends
+//!   with it. In non-interactive Windows logon sessions where an
+//!   `InteractiveToken` task cannot launch, the start path spawns the daemon
+//!   directly via [`detached`].
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -50,8 +53,10 @@ pub mod scheduled_task;
 mod serve;
 pub mod session;
 mod start;
-#[cfg(test)]
+#[cfg(any(test, windows))]
 pub use start::StatusReply;
+#[cfg(windows)]
+pub use start::status_of_direct;
 pub use start::{DaemonProbe, probe_if_running, stop_if_running};
 mod table;
 #[cfg(windows)]

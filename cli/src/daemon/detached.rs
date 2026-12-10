@@ -1,10 +1,11 @@
 //! Starting a process that keeps nothing of the one that starts it.
 //!
-//! On Unix the process also outlives its starter. On Windows it does not
-//! leave the starter's job object, and a build's cargo runs in a job that
-//! kills every member when cargo ends, so only a starter outside any such
-//! job — the daemon, which the Task Scheduler starts (`scheduled_task`) —
-//! starts a process meant to outlive a build.
+//! On Unix the process also outlives its starter. On Windows a process
+//! spawned with [`Detached::breakaway_from_job`] breaks out of a job object
+//! that permits breakaway, and falls back to spawning inside the starter's
+//! job when the job forbids breakaway (such as cargo's), so interactive
+//! sessions still prefer the Task Scheduler (`scheduled_task`) while
+//! non-interactive logon sessions spawn directly.
 //!
 //! Such a process keeps nothing of its starter: whatever it inherits stays
 //! open for as long as it runs. A pipe is the sharp case — a caller that
@@ -42,6 +43,8 @@ pub struct Detached<'a> {
     env: Vec<(OsString, OsString)>,
     cwd: Option<&'a Path>,
     stderr: Option<std::fs::File>,
+    #[cfg(windows)]
+    breakaway_from_job: bool,
 }
 
 impl<'a> Detached<'a> {
@@ -55,6 +58,8 @@ impl<'a> Detached<'a> {
             env: Vec::new(),
             cwd: None,
             stderr: None,
+            #[cfg(windows)]
+            breakaway_from_job: false,
         }
     }
 
@@ -91,6 +96,17 @@ impl<'a> Detached<'a> {
     #[must_use]
     pub fn stderr(mut self, file: std::fs::File) -> Self {
         self.stderr = Some(file);
+        self
+    }
+
+    /// Attempt `CREATE_BREAKAWAY_FROM_JOB` on Windows so the process outlives
+    /// a job object that permits breakaway; when the caller runs inside a job
+    /// that forbids breakaway (`ERROR_ACCESS_DENIED`), spawn detached inside
+    /// that job so the process still serves the current build tree.
+    #[cfg(windows)]
+    #[must_use]
+    pub const fn breakaway_from_job(mut self) -> Self {
+        self.breakaway_from_job = true;
         self
     }
 
@@ -354,11 +370,13 @@ mod windows {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
-        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT,
+        CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+        EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
         STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
@@ -448,6 +466,7 @@ mod windows {
             env,
             cwd,
             stderr,
+            breakaway_from_job,
         } = detached;
         let null = std::fs::OpenOptions::new()
             .read(true)
@@ -490,41 +509,81 @@ mod windows {
         startup.StartupInfo.hStdOutput = null_handle;
         startup.StartupInfo.hStdError = stderr_handle;
         startup.lpAttributeList = attributes.as_ptr();
-        let mut information = PROCESS_INFORMATION::default();
-        // SAFETY: every string is NUL-terminated and outlives the call,
-        // the environment block is double-NUL-terminated UTF-16 as
-        // `CREATE_UNICODE_ENVIRONMENT` declares, and `startup` is a
-        // `STARTUPINFOEXW` as `EXTENDED_STARTUPINFO_PRESENT` declares,
-        // whose attribute list and the handles it names live until after
-        // the call. Inheritance is on and the list narrows it to those
-        // handles.
-        let created = unsafe {
-            CreateProcessW(
-                application.as_ptr(),
-                command_line.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                // No console of the starter's, and a Ctrl-C aimed at the
-                // starter's process group never reaches the process.
-                DETACHED_PROCESS
-                    | CREATE_NEW_PROCESS_GROUP
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | EXTENDED_STARTUPINFO_PRESENT,
-                environment.as_ptr().cast(),
-                cwd.as_ref().map_or(ptr::null(), std::vec::Vec::as_ptr),
-                (&raw const startup).cast(),
-                &raw mut information,
-            )
-        };
-        if created == 0 {
-            return Err(io::Error::last_os_error());
-        }
+
+        let information = spawn_process(
+            &application,
+            &mut command_line,
+            &environment,
+            cwd.as_deref(),
+            &startup,
+            breakaway_from_job,
+        )?;
         // SAFETY: the call returned both handles, this function's to own.
         unsafe { CloseHandle(information.hThread) };
         // SAFETY: as above; the process handle is owned from here.
         let process = unsafe { OwnedHandle::from_raw_handle(information.hProcess) };
         Ok(Child { process })
+    }
+
+    fn spawn_process(
+        application: &[u16],
+        command_line: &mut [u16],
+        environment: &[u16],
+        cwd: Option<&[u16]>,
+        startup: &STARTUPINFOEXW,
+        breakaway_from_job: bool,
+    ) -> io::Result<PROCESS_INFORMATION> {
+        // No console of the starter's, and a Ctrl-C aimed at the
+        // starter's process group never reaches the process.
+        let base_flags = DETACHED_PROCESS
+            | CREATE_NEW_PROCESS_GROUP
+            | CREATE_UNICODE_ENVIRONMENT
+            | EXTENDED_STARTUPINFO_PRESENT;
+        let create = |flags: u32, cmd_line: &mut [u16]| -> io::Result<PROCESS_INFORMATION> {
+            let mut information = PROCESS_INFORMATION::default();
+            // SAFETY: every string is NUL-terminated and outlives the call,
+            // the environment block is double-NUL-terminated UTF-16 as
+            // `CREATE_UNICODE_ENVIRONMENT` declares, and `startup` is a
+            // `STARTUPINFOEXW` as `EXTENDED_STARTUPINFO_PRESENT` declares,
+            // whose attribute list and the handles it names live until after
+            // the call. Inheritance is on and the list narrows it to those
+            // handles.
+            let created = unsafe {
+                CreateProcessW(
+                    application.as_ptr(),
+                    cmd_line.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    flags,
+                    environment.as_ptr().cast(),
+                    cwd.map_or(ptr::null(), <[u16]>::as_ptr),
+                    ptr::from_ref(startup).cast(),
+                    &raw mut information,
+                )
+            };
+            if created == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(information)
+            }
+        };
+        let access_denied = i32::try_from(ERROR_ACCESS_DENIED).expect("ERROR_ACCESS_DENIED fits");
+        if breakaway_from_job {
+            let mut attempt_line = command_line.to_vec();
+            match create(base_flags | CREATE_BREAKAWAY_FROM_JOB, &mut attempt_line) {
+                Ok(info) => Ok(info),
+                Err(error) if error.raw_os_error() == Some(access_denied) => {
+                    // The starter runs inside a job object that forbids
+                    // breakaway (such as cargo's). Spawn detached inside
+                    // that job so the child still serves the current build.
+                    create(base_flags, command_line)
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            create(base_flags, command_line)
+        }
     }
 
     /// An initialized attribute list holding one

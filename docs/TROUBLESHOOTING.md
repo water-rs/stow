@@ -75,10 +75,12 @@ daemon, so a build that cannot reach it fails at cargo's first probe of the
 compiler, with the endpoint, the run directory and the daemon's pid and log
 in the message. A sandbox must let the process running cargo connect to
 `<run dir>/daemon.sock` (the named pipe on Windows) or start the daemon; see
-[Sandboxes](USAGE.md#sandboxes). On Windows the daemon is started only by
-the scheduled task `stow setup` registers: `the stow daemon is not running
-and its scheduled task stow-daemon-... is not registered` means setup has not
-run for this user (or for this `STOW_DAEMON_DIR`), so run `stow setup`.
+[Sandboxes](USAGE.md#sandboxes). On Windows in interactive logon sessions the
+daemon is started through the scheduled task `stow setup` registers (in
+non-interactive sessions without an interactive desktop logon, stow spawns
+the daemon directly): `the stow daemon is not running and its scheduled task
+stow-daemon-... is not registered` means setup has not run for this user (or
+for this `STOW_DAEMON_DIR`), so run `stow setup`.
 `schtasks /Query /TN stow-daemon-...` shows whether the task exists. A
 client that finds no daemon within `STOW_DAEMON_START_SECS` fails naming the
 daemon's log and leaves the task's run alone, since the run may be another
