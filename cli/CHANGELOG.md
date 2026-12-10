@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.16](https://github.com/water-rs/stow/compare/stow-cli/v0.22.15...stow-cli/v0.22.16) - 2026-12-10
+
+### Fixed
+
+- *(cli)* test Windows AppContainer grant on system directories
+
 ## [0.22.15](https://github.com/water-rs/stow/compare/stow-cli/v0.22.14...stow-cli/v0.22.15) - 2026-12-10
 
 ### Fixed
