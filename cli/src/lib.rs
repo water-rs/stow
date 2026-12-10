@@ -1842,21 +1842,41 @@ async fn compile_direct_fast_miss(
     parsed: &rustc_args::ParsedRustcArgs,
     driver: toolchain::InvocationDriver,
     miss_ctx: (&WrapperEnvBase, &str, bool),
-    env_cache: &WrapperEnvCache,
     ctx: &BuildContext,
     invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Outcome {
     let (env_base, target, remote_missable) = miss_ctx;
-    record_unit_outcome(
-        &env_base.config,
+    if must_build_locally(parsed, target, ctx.local_marks.as_deref()) {
+        // A remote-missable unit records the build against stats; a
+        // local-only-by-source one is never reported (stow#1006).
+        record_unit_outcome(
+            &env_base.config,
+            parsed,
+            target,
+            env_base.rustc_version(),
+            UnitOutcome::LocalDependencyBuild,
+            remote_missable,
+        )
+        .await;
+        return compile_replacing_stale(
+            parsed,
+            driver,
+            parsed.is_restorable_artifact(),
+            Some(target),
+            ctx.local_marks.as_deref(),
+            invocation_env,
+            None,
+        );
+    }
+    compile(
         parsed,
-        target,
-        env_base.rustc_version(),
-        UnitOutcome::Miss,
-        remote_missable,
+        driver,
+        parsed.is_restorable_artifact(),
+        Some(target),
+        ctx.local_marks.as_deref(),
+        invocation_env,
+        None,
     )
-    .await;
-    compile_with_default_target(parsed, driver, true, env_cache, ctx, invocation_env)
 }
 
 async fn decide_prepared_unit(
@@ -1874,7 +1894,6 @@ async fn decide_prepared_unit(
                 parsed,
                 driver,
                 (&env_base, &target, class.remote_missable()),
-                env_cache,
                 ctx,
                 invocation_env,
             )
@@ -1931,7 +1950,6 @@ async fn decide_rustc_invocation(
                 &parsed,
                 driver,
                 (&env_base, &target, false),
-                env_cache,
                 ctx,
                 invocation_env,
             )

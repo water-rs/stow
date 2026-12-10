@@ -1874,8 +1874,18 @@ mod tests {
         let root = std::fs::canonicalize(temp.path()).expect("canonicalize");
         let pkg = root.join("pkg");
         let src = pkg.join("src");
-        let out_a = root.join("target-a/debug/build/pkg-0123456789abcdef/out");
-        let out_b = root.join("target-b/debug/build/pkg-0123456789abcdef/out");
+        let out_a = root
+            .join("target-a")
+            .join("debug")
+            .join("build")
+            .join("pkg-0123456789abcdef")
+            .join("out");
+        let out_b = root
+            .join("target-b")
+            .join("debug")
+            .join("build")
+            .join("pkg-0123456789abcdef")
+            .join("out");
         std::fs::create_dir_all(&src).expect("src");
         std::fs::create_dir_all(&out_a).expect("out_a");
         std::fs::create_dir_all(&out_b).expect("out_b");
@@ -1889,17 +1899,21 @@ mod tests {
         std::fs::write(out_b.join("gen.rs"), "42\n").expect("gen_b");
 
         let dep_info_file = root.join("pkg.d");
+        let env_dep_line = stow_types::rustc::format_dep_info_env_dep(&stow_types::rustc::EnvDep {
+            name: "MIME_PATH".to_owned(),
+            value: Some(out_a.join("gen.rs").to_str().expect("utf8").to_owned()),
+        });
         std::fs::write(
             &dep_info_file,
             format!(
-                "libpkg.rlib: {} {}\n# env-dep:MIME_PATH={}\n",
-                src.join("lib.rs").display(),
-                out_a.join("gen.rs").display(),
-                out_a.join("gen.rs").display(),
+                "libpkg.rlib: {} {}\n{env_dep_line}\n",
+                escape_dep_info_path(&src.join("lib.rs")).expect("escape lib.rs"),
+                escape_dep_info_path(&out_a.join("gen.rs")).expect("escape gen.rs"),
             ),
         )
         .expect("write dep-info");
 
+        let deps_a = root.join("target-a").join("debug").join("deps");
         let mut parsed_a = ParsedRustcArgs::parse(&args(&[
             "--crate-name",
             "pkg",
@@ -1909,7 +1923,7 @@ mod tests {
             "-C",
             "metadata=0123456789abcdef",
             "--out-dir",
-            root.join("target-a/debug/deps").to_str().expect("utf8"),
+            deps_a.to_str().expect("utf8"),
             src.join("lib.rs").to_str().expect("utf8"),
         ]))
         .expect("parse a");
