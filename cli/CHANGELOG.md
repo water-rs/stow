@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.17](https://github.com/water-rs/stow/compare/stow-cli/v0.22.16...stow-cli/v0.22.17) - 2026-12-10
+
+### Fixed
+
+- *(cli)* start Windows daemon directly in non-interactive logon sessions
+
 ## [0.22.16](https://github.com/water-rs/stow/compare/stow-cli/v0.22.15...stow-cli/v0.22.16) - 2026-12-10
 
 ### Fixed
