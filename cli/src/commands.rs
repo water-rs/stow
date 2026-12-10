@@ -542,12 +542,7 @@ async fn apply_setup(
     let wrappers = materialize_wrappers(&prepared.resolved_wrappers)?;
 
     let identity = crate::sandbox::stow_identity()?;
-    let identity_name = identity.name().to_owned();
-    smol::unblock(move || identity.prepare())
-        .await
-        .map_err(|error| {
-            stow_types::stow_error!("prepare the {identity_name} sandbox identity: {error}")
-        })?;
+    crate::sandbox::prepare_identity(identity).await?;
 
     if prepared.stow_config.cache.reaches_network()
         && stow_types::identity::is_stable_rustc_version(&prepared.plan.rustc_version)

@@ -106,6 +106,11 @@ pub use daemon::scheduled_task;
 pub use daemon::session::SessionId;
 /// What a wrapper says and the daemon answers about one invocation.
 pub use daemon::wrapper as wrapper_protocol;
+/// Named `heel` identity construction and preparation, so Windows
+/// integration tests exercise `stow-cli`'s own `AppContainer` grant path
+/// against an isolated profile name without mutating `heel-id-stow`.
+#[cfg(windows)]
+pub use sandbox::{build_identity, prepare_identity};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
