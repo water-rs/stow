@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.15](https://github.com/water-rs/stow/compare/stow-cli/v0.22.14...stow-cli/v0.22.15) - 2026-12-10
+
+### Fixed
+
+- *(cli)* hydrate cold CARGO_HOME and newly synthesized pins before offline unit-graph
+
 ## [0.22.14](https://github.com/water-rs/stow/compare/stow-cli/v0.22.13...stow-cli/v0.22.14) - 2026-12-09
 
 ### Other
