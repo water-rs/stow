@@ -919,6 +919,109 @@ fn staticlib_units_hit_local_cache_and_invalidate_on_source_change() {
     );
 }
 
+/// Multi-type `["rlib", "cdylib"]` units (such as `sysinfo 0.27`) are stored
+/// in `local/` on non-Windows targets, materialize both the `.rlib` and
+/// dynamic library across clean target dirs, invalidate on source edits, and
+/// never touch the remote cache.
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn rlib_and_cdylib_units_hit_local_cache_and_invalidate_on_source_change() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("dual-cdylib");
+    std::fs::create_dir_all(project.join("src")).expect("create src");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"dual-cdylib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\ncrate-type = [\"rlib\", \"cdylib\"]\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        project.join("src").join("lib.rs"),
+        "#[no_mangle]\npub extern \"C\" fn stow_cdylib_val() -> u32 { 1 }\n",
+    )
+    .expect("write lib.rs");
+    stow_setup_in(&project, scenario.cargo_home.path());
+
+    // On macOS without `-C rpath`, rustc bakes `--out-dir` into Mach-O
+    // `LC_ID_DYLIB`, so `hash_apple_dylib_identity` intentionally scopes
+    // distinct target dirs apart. Enable `-C rpath` on macOS (and test the
+    // default Linux ELF build directly with no extra flags).
+    let extra_env: &[(&str, &str)] = if cfg!(target_os = "macos") {
+        &[("RUSTFLAGS", "-C rpath")]
+    } else {
+        &[]
+    };
+
+    let (first_build, first_target) =
+        scenario.build(&project, &["build", "--offline", "--release"], extra_env);
+    let stored = scenario.entries();
+    let rows = entries_for(&stored, "dual-cdylib");
+    assert_eq!(
+        rows.len(),
+        1,
+        "rlib+cdylib unit was not stored in local/: {stored:#?}"
+    );
+    assert_eq!(rows[0].reach, LOCAL_ONLY, "rlib+cdylib must be local-only");
+    assert!(
+        logged(&stderr_of(&first_build), NOT_JOURNALED, "dual_cdylib"),
+        "rlib+cdylib was journaled:\n{}",
+        stderr_of(&first_build)
+    );
+
+    let (second_build, second_target) =
+        scenario.build(&project, &["build", "--offline", "--release"], extra_env);
+    assert!(
+        logged(&stderr_of(&second_build), SERVED_LOCALLY, "dual_cdylib"),
+        "rlib+cdylib did not hit local/ on clean target dir:\n{}",
+        stderr_of(&second_build)
+    );
+    let dylib_name = if cfg!(target_os = "macos") {
+        "libdual_cdylib.dylib"
+    } else {
+        "libdual_cdylib.so"
+    };
+    let dylib_path = second_target.join("release").join(dylib_name);
+    assert!(
+        dylib_path.is_file(),
+        "served cdylib missing at {}",
+        dylib_path.display()
+    );
+    let rlib_path = second_target.join("release").join("libdual_cdylib.rlib");
+    assert!(
+        rlib_path.is_file(),
+        "served rlib missing at {}",
+        rlib_path.display()
+    );
+
+    std::fs::write(
+        project.join("src").join("lib.rs"),
+        "#[no_mangle]\npub extern \"C\" fn stow_cdylib_val() -> u32 { 2 }\n",
+    )
+    .expect("edit lib.rs");
+    let (edited_build, edited_target) =
+        scenario.build(&project, &["build", "--offline", "--release"], extra_env);
+    assert!(
+        !logged(&stderr_of(&edited_build), SERVED_LOCALLY, "dual_cdylib"),
+        "edited rlib+cdylib served stale outputs:\n{}",
+        stderr_of(&edited_build)
+    );
+    let after_edit = scenario.entries();
+    assert_eq!(
+        entries_for(&after_edit, "dual-cdylib").len(),
+        2,
+        "edited rlib+cdylib did not store a distinct entry: {after_edit:#?}"
+    );
+
+    scenario.assert_nothing_reported(
+        &after_edit,
+        &[
+            first_target.as_path(),
+            second_target.as_path(),
+            edited_target.as_path(),
+        ],
+    );
+}
+
 /// A proc macro embedding its source directory is reused only at that
 /// directory, even when its git source identity is unchanged.
 #[test]

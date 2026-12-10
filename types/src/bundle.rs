@@ -35,6 +35,8 @@ pub const STOW_RMETA_MEDIA_TYPE: &str = "application/vnd.stow.rmeta.v1";
 pub const STOW_DYLIB_MEDIA_TYPE: &str = "application/vnd.stow.dylib.v1";
 /// Media type of a proc-macro dynamic library inside a bundle.
 pub const STOW_PROC_MACRO_MEDIA_TYPE: &str = "application/vnd.stow.proc-macro.v1";
+/// Media type of a C-ABI dynamic library (`lib*.so` / `lib*.dylib` / `*.dll`) inside a local cache entry.
+pub const STOW_CDYLIB_MEDIA_TYPE: &str = "application/vnd.stow.cdylib.v1";
 /// Media type of a staticlib archive (`lib*.a` / `*.lib`) inside a local cache entry.
 pub const STOW_STATICLIB_MEDIA_TYPE: &str = "application/vnd.stow.staticlib.v1";
 /// Media type of a crate's build-script executable inside a bundle.

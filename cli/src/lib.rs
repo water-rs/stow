@@ -1079,7 +1079,12 @@ async fn read_tracked_env_deps(
     let dep_info = async_fs::read_to_string(&path)
         .await
         .wrap_err_with(|| format!("read dep-info {}", path.display()))?;
-    Ok(Some(stow_types::rustc::parse_tracked_env_deps(&dep_info)))
+    Ok(Some(
+        stow_types::rustc::parse_tracked_env_deps_with_out_dir(
+            &dep_info,
+            parsed.build_script_out_dir.as_deref(),
+        ),
+    ))
 }
 
 /// A compiled build script must leave its binary behind for cargo's run
@@ -1814,6 +1819,80 @@ async fn decide_public_unit(
     .await
 }
 
+fn compile_with_default_target(
+    parsed: &rustc_args::ParsedRustcArgs,
+    driver: toolchain::InvocationDriver,
+    record_local_build: bool,
+    env_cache: &WrapperEnvCache,
+    ctx: &BuildContext,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+) -> Outcome {
+    compile(
+        parsed,
+        driver,
+        record_local_build,
+        Some(compile_target(parsed, env_cache)),
+        ctx.local_marks.as_deref(),
+        invocation_env,
+        None,
+    )
+}
+
+async fn compile_direct_fast_miss(
+    parsed: &rustc_args::ParsedRustcArgs,
+    driver: toolchain::InvocationDriver,
+    miss_ctx: (&WrapperEnvBase, &str, bool),
+    env_cache: &WrapperEnvCache,
+    ctx: &BuildContext,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+) -> Outcome {
+    let (env_base, target, remote_missable) = miss_ctx;
+    record_unit_outcome(
+        &env_base.config,
+        parsed,
+        target,
+        env_base.rustc_version(),
+        UnitOutcome::Miss,
+        remote_missable,
+    )
+    .await;
+    compile_with_default_target(parsed, driver, true, env_cache, ctx, invocation_env)
+}
+
+async fn decide_prepared_unit(
+    parsed: &rustc_args::ParsedRustcArgs,
+    driver: toolchain::InvocationDriver,
+    class: &UnitClass,
+    prepared: UnitPreparation<'_>,
+    env_cache: &WrapperEnvCache,
+    ctx: &BuildContext,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+) -> Outcome {
+    match prepared {
+        UnitPreparation::DirectFastMiss { env_base, target } => {
+            compile_direct_fast_miss(
+                parsed,
+                driver,
+                (&env_base, &target, class.remote_missable()),
+                env_cache,
+                ctx,
+                invocation_env,
+            )
+            .await
+        }
+        UnitPreparation::LocalOnly(prep) => {
+            tracing::debug!(
+                crate_name = %parsed.crate_name,
+                "serving local lookups only for this invocation"
+            );
+            decide_local_only(parsed, driver, class, prep, env_cache, ctx, invocation_env).await
+        }
+        UnitPreparation::Public(env) => {
+            decide_public_unit(parsed, driver, env, ctx, invocation_env).await
+        }
+    }
+}
+
 /// Decide one rustc or `clippy-driver` invocation: serve it from the cache, or
 /// say it has to be compiled. Runs in the build's session; nothing here exits
 /// the process or runs the compiler.
@@ -1844,17 +1923,29 @@ async fn decide_rustc_invocation(
     )
     .await
     {
-        Ok(result) => result,
+        Ok(PreCompileClassification::Classified(class, discovered)) => {
+            (class, discovered.map(|boxed| *boxed))
+        }
+        Ok(PreCompileClassification::DirectFastMiss { env_base, target }) => {
+            return compile_direct_fast_miss(
+                &parsed,
+                driver,
+                (&env_base, &target, false),
+                env_cache,
+                ctx,
+                invocation_env,
+            )
+            .await;
+        }
         Err(error) => {
             tracing::warn!(error = %error, crate_name = %parsed.crate_name, "failed to detect the unit's source, bypassing the cache");
-            return compile(
+            return compile_with_default_target(
                 &parsed,
                 driver,
                 false,
-                Some(compile_target(&parsed, env_cache)),
-                ctx.local_marks.as_deref(),
+                env_cache,
+                ctx,
                 invocation_env,
-                None,
             );
         }
     };
@@ -1865,15 +1956,7 @@ async fn decide_rustc_invocation(
             reason = ?reason,
             "unit is not a cache unit; compiling"
         );
-        return compile(
-            &parsed,
-            driver,
-            false,
-            Some(compile_target(&parsed, env_cache)),
-            ctx.local_marks.as_deref(),
-            invocation_env,
-            None,
-        );
+        return compile_with_default_target(&parsed, driver, false, env_cache, ctx, invocation_env);
     }
 
     let Some(prepared) = prepare_unit_environment(
@@ -1887,37 +1970,18 @@ async fn decide_rustc_invocation(
     )
     .await
     else {
-        return compile(
-            &parsed,
-            driver,
-            false,
-            Some(compile_target(&parsed, env_cache)),
-            ctx.local_marks.as_deref(),
-            invocation_env,
-            None,
-        );
+        return compile_with_default_target(&parsed, driver, false, env_cache, ctx, invocation_env);
     };
-    match prepared {
-        UnitPreparation::LocalOnly(prep) => {
-            tracing::debug!(
-                crate_name = %parsed.crate_name,
-                "serving local lookups only for this invocation"
-            );
-            decide_local_only(
-                &parsed,
-                driver,
-                &class,
-                prep,
-                env_cache,
-                ctx,
-                invocation_env,
-            )
-            .await
-        }
-        UnitPreparation::Public(env) => {
-            decide_public_unit(&parsed, driver, env, ctx, invocation_env).await
-        }
-    }
+    decide_prepared_unit(
+        &parsed,
+        driver,
+        &class,
+        prepared,
+        env_cache,
+        ctx,
+        invocation_env,
+    )
+    .await
 }
 
 /// Classify `parsed` folding invocation-environment gates (such as explicit
@@ -1942,6 +2006,14 @@ pub(crate) fn classify_with_invocation_env(
     }
 }
 
+enum PreCompileClassification {
+    Classified(UnitClass, Option<Box<dep_info::DiscoveredInputs>>),
+    DirectFastMiss {
+        env_base: std::sync::Arc<WrapperEnvBase>,
+        target: String,
+    },
+}
+
 /// Classify one invocation (stow#1006): the invocation's own
 /// `CARGO_MANIFEST_DIR` and `CARGO_PRIMARY_PACKAGE` facts, the
 /// `native`-CPU resolution, and
@@ -1954,7 +2026,7 @@ async fn classify_unit_invocation(
     env_cache: &WrapperEnvCache,
     ctx: &BuildContext,
     invocation_env: &daemon::wrapper::InvocationEnv,
-) -> stow_types::error::Result<(UnitClass, Option<dep_info::DiscoveredInputs>)> {
+) -> stow_types::error::Result<PreCompileClassification> {
     // The invocation's own `CARGO_MANIFEST_DIR`, not this process's:
     // under a session this process is the daemon, whose environment is
     // not the build's. A frame that cannot decode it is a wiring bug, not a
@@ -1971,7 +2043,7 @@ async fn classify_unit_invocation(
     // `target-cpu=native` resolves to the host's concrete CPU before
     // classification; a `native` that survives is unfoldable.
     resolve_native_target_cpu(parsed, env_cache).await;
-    let (source, discovered) = detect_unit_source(
+    let (source, discovered) = match detect_unit_source(
         parsed,
         manifest_dir.as_deref(),
         cwd.as_deref(),
@@ -1979,7 +2051,19 @@ async fn classify_unit_invocation(
         ctx,
         invocation_env,
     )
-    .await?;
+    .await?
+    {
+        PreCompileSource::DirectFastMiss { env_base, target } => {
+            tracing::Span::current().record("crate_name", parsed.crate_name.as_str());
+            tracing::debug!(
+                crate_name = %parsed.crate_name,
+                target = %target,
+                "direct-mode dep-info snapshot fast-miss for path unit; compiling directly"
+            );
+            return Ok(PreCompileClassification::DirectFastMiss { env_base, target });
+        }
+        PreCompileSource::Resolved(source, discovered) => (source, discovered),
+    };
     // The triple the unit is keyed under: its own `--target`, else the
     // build's rustc host.
     let target = parsed
@@ -2005,7 +2089,10 @@ async fn classify_unit_invocation(
         class = ?class,
         "observed rustc wrapper invocation"
     );
-    Ok((class, discovered))
+    Ok(PreCompileClassification::Classified(
+        class,
+        discovered.map(Box::new),
+    ))
 }
 
 /// Whether the cache policy permits an exact public lookup for this
@@ -2385,18 +2472,23 @@ impl WrapperEnvironment<'_> {
                 {
                     let manifest_dir = invocation_env.manifest_dir().ok().flatten();
                     let cwd = invocation_env.cwd().ok().flatten();
-                    match dep_info::discover_unit_inputs(
-                        self.env_base.toolchain.rustc(),
+                    match discover_local_unit_inputs_direct_or_probe(
+                        &self.env_base.config,
+                        state_db::CacheTier::LocalCratesIo,
+                        &self.rustc_version,
+                        &self.target,
+                        Some(&self.request_c_metadata),
+                        &self.env_base.toolchain,
                         parsed,
                         invocation_env,
                         self.env_cache.toolchain_file_hashes(),
                         manifest_dir.as_deref(),
                         cwd.as_deref(),
-                        &self.env_base.config.exec_write_gate,
                     )
                     .await
                     {
-                        Ok(discovered) => Some(discovered),
+                        Ok(LocalInputDiscovery::Discovered(discovered)) => Some(discovered),
+                        Ok(LocalInputDiscovery::FastMiss) => return None,
                         Err(error) => {
                             tracing::debug!(
                                 error = %error,
@@ -3040,6 +3132,14 @@ enum UnitPreparation<'a> {
     /// Local-only by construction — the public cache being off, a git source,
     /// extra codegen, or a `LocalOnly` dependency.
     LocalOnly(LocalOnlyPreparation),
+    /// Direct-mode dep-info snapshot check proved no local cache entry can
+    /// match (and no remote bucket is enabled), so we skip spawning `rustc
+    /// --emit=dep-info`, compile with diagnostic capture enabled, and read the
+    /// real `.d` file post-compile.
+    DirectFastMiss {
+        env_base: std::sync::Arc<WrapperEnvBase>,
+        target: String,
+    },
 }
 
 /// Verification result for one Cargo `git/checkouts/<ident>/<short_id>`
@@ -3451,7 +3551,8 @@ fn hash_apple_dylib_identity(
     effective_target: &str,
     invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Result<(), String> {
-    if effective_target.contains("-apple-") && parsed.produces_dylib() {
+    if effective_target.contains("-apple-") && (parsed.produces_dylib() || parsed.produces_cdylib())
+    {
         hasher.update(b"apple-dylib-id\0");
         hash_len_str(hasher, &parsed.extra_filename);
         if parsed.has_rpath_or_install_name() {
@@ -3886,21 +3987,90 @@ async fn compute_local_fingerprint_or_warn(
     }
 }
 
-/// Discover compiler inputs via `rustc --emit=dep-info` when a local-only or
-/// build-script-bearing unit has not already run discovery in `detect_unit_source`
-/// (preserving 0-overhead public GHCR lookups for canonical crates.io units
-/// without `OUT_DIR`, `stow#1880`).
+enum LocalInputDiscovery {
+    Discovered(dep_info::DiscoveredInputs),
+    FastMiss,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn discover_local_unit_inputs_direct_or_probe(
+    config: &StowConfig,
+    tier: state_db::CacheTier,
+    rustc_version: &str,
+    target: &str,
+    c_metadata_filter: Option<&str>,
+    toolchain: &toolchain::BuildToolchain,
+    parsed: &rustc_args::ParsedRustcArgs,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+    file_hashes: &toolchain::ToolchainFileHashCache,
+    manifest_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<LocalInputDiscovery, String> {
+    if let Ok(entry_dirs) = artifact_cache::list_entry_dirs_in_tier_for_unit(
+        config,
+        tier,
+        rustc_version,
+        target,
+        &parsed.crate_name,
+        c_metadata_filter,
+    )
+    .await
+    {
+        match dep_info::try_match_dep_info_snapshots(
+            entry_dirs,
+            toolchain.vv(),
+            parsed,
+            invocation_env,
+            file_hashes,
+            manifest_dir,
+            cwd,
+        )
+        .await
+        {
+            dep_info::DirectSnapshotLookup::Matched(discovered) => {
+                return Ok(LocalInputDiscovery::Discovered(discovered));
+            }
+            dep_info::DirectSnapshotLookup::AllMismatched if config.bucket.is_none() => {
+                return Ok(LocalInputDiscovery::FastMiss);
+            }
+            dep_info::DirectSnapshotLookup::AllMismatched
+            | dep_info::DirectSnapshotLookup::NeedProbe => {}
+        }
+    }
+    dep_info::discover_unit_inputs(
+        toolchain.rustc(),
+        Some(toolchain.vv()),
+        parsed,
+        invocation_env,
+        file_hashes,
+        manifest_dir,
+        cwd,
+        &config.exec_write_gate,
+    )
+    .await
+    .map(LocalInputDiscovery::Discovered)
+}
+
+/// Discover compiler inputs via direct-mode snapshot validation (falling back
+/// to `rustc --emit=dep-info` only when a candidate lacks a snapshot or a
+/// remote bucket L2 is enabled) for local-only or build-script-bearing units
+/// (`stow#1880`).
+#[allow(clippy::too_many_arguments)]
 async fn ensure_local_discovered_inputs(
+    config: &StowConfig,
+    tier: state_db::CacheTier,
+    rustc_version: &str,
+    target: &str,
+    c_metadata_filter: Option<&str>,
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     existing: Option<dep_info::DiscoveredInputs>,
     toolchain: &toolchain::BuildToolchain,
     file_hashes: &toolchain::ToolchainFileHashCache,
     invocation_env: &daemon::wrapper::InvocationEnv,
-    exec_write_gate: &wrapper_shim::ExecWriteGate,
-) -> Result<Option<dep_info::DiscoveredInputs>, String> {
-    if existing.is_some() {
-        return Ok(existing);
+) -> Result<Option<LocalInputDiscovery>, String> {
+    if let Some(existing) = existing {
+        return Ok(Some(LocalInputDiscovery::Discovered(existing)));
     }
     let needs_probe = parsed.input_path.is_some()
         && (parsed.build_script_out_dir.is_some() || matches!(source, UnitSource::Git { .. }));
@@ -3909,17 +4079,21 @@ async fn ensure_local_discovered_inputs(
     }
     let manifest_dir = invocation_env.manifest_dir()?;
     let cwd = invocation_env.cwd()?;
-    let discovered = dep_info::discover_unit_inputs(
-        toolchain.rustc(),
+    discover_local_unit_inputs_direct_or_probe(
+        config,
+        tier,
+        rustc_version,
+        target,
+        c_metadata_filter,
+        toolchain,
         parsed,
         invocation_env,
         file_hashes,
         manifest_dir.as_deref(),
         cwd.as_deref(),
-        exec_write_gate,
     )
-    .await?;
-    Ok(Some(discovered))
+    .await
+    .map(Some)
 }
 
 /// Post-compile variant of [`ensure_local_discovered_inputs`] that reads the
@@ -3929,6 +4103,7 @@ async fn ensure_post_compile_discovered_inputs(
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     existing: Option<dep_info::DiscoveredInputs>,
+    rustc_vv: &str,
     file_hashes: &toolchain::ToolchainFileHashCache,
     invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Result<Option<dep_info::DiscoveredInputs>, String> {
@@ -3948,6 +4123,7 @@ async fn ensure_post_compile_discovered_inputs(
     let discovered = dep_info::discover_unit_inputs_from_dep_info_file(
         &dep_info_path,
         parsed,
+        Some(rustc_vv),
         file_hashes,
         manifest_dir.as_deref(),
         cwd.as_deref(),
@@ -3989,8 +4165,7 @@ async fn prepare_unit_environment<'a>(
             env_cache,
             invocation_env,
         )
-        .await
-        .map(UnitPreparation::LocalOnly);
+        .await;
     }
     let env_base = env_cache.base().await?;
     let target = parsed
@@ -4030,18 +4205,30 @@ async fn prepare_unit_environment<'a>(
         // profile (such as `[profile.dev.package."*"] opt-level = 3`) is
         // served and stored locally only (`local-crates-io/` or `local/`):
         // no remote lookup and no public miss (stow#1006).
+        let tier = state_db::CacheTier::for_local_reach(reach);
+        let c_metadata_filter = stable_exact_identity
+            .as_ref()
+            .map(|(identity, _)| identity.c_metadata.as_str());
         let discovered = match ensure_local_discovered_inputs(
+            &env_base.config,
+            tier,
+            env_base.rustc_version(),
+            &target,
+            c_metadata_filter,
             parsed,
             source,
             discovered,
             &env_base.toolchain,
             env_cache.toolchain_file_hashes(),
             invocation_env,
-            &env_base.config.exec_write_gate,
         )
         .await
         {
-            Ok(d) => d,
+            Ok(Some(LocalInputDiscovery::FastMiss)) => {
+                return Some(UnitPreparation::DirectFastMiss { env_base, target });
+            }
+            Ok(Some(LocalInputDiscovery::Discovered(d))) => Some(d),
+            Ok(None) => None,
             Err(error) => {
                 tracing::debug!(
                     error = %error,
@@ -4112,15 +4299,15 @@ async fn prepare_unit_environment<'a>(
 /// `source_local_only` is the identity's own reach input — a public-cache-off
 /// detour passes `false`, since the recorded reach must reflect the
 /// identity, not this build's cache policy.
-async fn prepare_local_only(
+async fn prepare_local_only<'a>(
     parsed: &rustc_args::ParsedRustcArgs,
     driver: &toolchain::InvocationDriver,
     source: &UnitSource,
     source_local_only: bool,
     discovered: Option<dep_info::DiscoveredInputs>,
-    env_cache: &WrapperEnvCache,
+    env_cache: &'a WrapperEnvCache,
     invocation_env: &daemon::wrapper::InvocationEnv,
-) -> Option<LocalOnlyPreparation> {
+) -> Option<UnitPreparation<'a>> {
     let local_base = env_cache.base().await?;
     let resolved_target = match resolve_cache_target(
         parsed,
@@ -4140,18 +4327,54 @@ async fn prepare_local_only(
             return None;
         }
     };
+    let target = resolved_target.cache_target;
+    let custom_target = resolved_target.custom_spec_digest.is_some();
+    let identity = match build_stable_exact_identity(
+        &local_base.config,
+        parsed,
+        source,
+        source_local_only,
+        &target,
+        local_base.rustc_version(),
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to resolve local artifact identity, bypassing local artifact cache");
+            return None;
+        }
+    };
+    let reach = identity
+        .as_ref()
+        .map_or(Reach::LocalOnly, |(_, reach)| *reach);
+    let tier = state_db::CacheTier::for_local_reach(reach);
+    let c_metadata_filter = identity
+        .as_ref()
+        .map(|(identity, _)| identity.c_metadata.as_str());
     let discovered = match ensure_local_discovered_inputs(
+        &local_base.config,
+        tier,
+        local_base.rustc_version(),
+        &target,
+        c_metadata_filter,
         parsed,
         source,
         discovered,
         &local_base.toolchain,
         env_cache.toolchain_file_hashes(),
         invocation_env,
-        &local_base.config.exec_write_gate,
     )
     .await
     {
-        Ok(discovered) => discovered,
+        Ok(Some(LocalInputDiscovery::FastMiss)) => {
+            return Some(UnitPreparation::DirectFastMiss {
+                env_base: local_base,
+                target,
+            });
+        }
+        Ok(Some(LocalInputDiscovery::Discovered(discovered))) => Some(discovered),
+        Ok(None) => None,
         Err(error) => {
             tracing::debug!(
                 error = %error,
@@ -4171,32 +4394,14 @@ async fn prepare_local_only(
         "failed to compute local rustc fingerprint, bypassing local artifact cache",
     )
     .await?;
-    let target = resolved_target.cache_target;
-    let custom_target = resolved_target.custom_spec_digest.is_some();
-    let identity = match build_stable_exact_identity(
-        &local_base.config,
-        parsed,
-        source,
-        source_local_only,
-        &target,
-        local_base.rustc_version(),
-    )
-    .await
-    {
-        Ok(identity) => identity,
-        Err(error) => {
-            tracing::warn!(error = %error, "failed to resolve local artifact identity, bypassing local artifact cache");
-            return None;
-        }
-    };
-    Some(LocalOnlyPreparation {
+    Some(UnitPreparation::LocalOnly(LocalOnlyPreparation {
         env_base: local_base,
         target,
         custom_target,
         identity,
         local_fingerprint,
         discovered,
-    })
+    }))
 }
 
 /// Try the registry for this invocation: resolve the artifact identity
@@ -5166,7 +5371,8 @@ async fn decide_local_only(
     };
     let is_clippy = matches!(driver, toolchain::InvocationDriver::ClippyDriver(_));
     let target = prep.target;
-    let is_apple_dylib = target.contains("-apple-") && parsed.produces_dylib();
+    let is_apple_dylib =
+        target.contains("-apple-") && (parsed.produces_dylib() || parsed.produces_cdylib());
     let bucket_allowed = !is_clippy && !is_apple_dylib && !prep.custom_target;
     let tracked_files = prep.discovered.as_ref().map(|d| d.tracked_files.as_slice());
     if must_build_locally(parsed, &target, ctx.local_marks.as_deref()) {
@@ -6434,6 +6640,8 @@ async fn finish_local_serve(
             return None;
         }
     };
+    artifact_cache::retire_superseded_local_crates_io_entry(config, &cached_bundle, request.target)
+        .await;
     log_nonfatal_result(
         "failed to record local usage statistics",
         stats::record_served_bundle(
@@ -7783,6 +7991,28 @@ async fn load_semantic_bundle_with_tally(
     }
 }
 
+fn record_semantic_serve_failure(
+    parsed: &rustc_args::ParsedRustcArgs,
+    semantic_request: &fetch::SemanticFetchRequest,
+    cached_bundle: &artifact_cache::CachedArtifactBundle,
+    tally: &mut LookupTally,
+    stage: ServeStage,
+    error: &stow_types::error::Error,
+    message: &str,
+) {
+    tracing::warn!(
+        error = %error,
+        crate_name = %parsed.crate_name,
+        semantic_crate_name = %semantic_request.crate_name,
+        semantic_version = %semantic_request.version,
+        target = %semantic_request.target,
+        rustc_version = %semantic_request.rustc_version,
+        cached_c_metadata = %cached_bundle.c_metadata,
+        "{message}"
+    );
+    tally.fail(ServeSource::LocalSemanticEntry, stage, error);
+}
+
 /// Write a verified semantic cache entry's artifacts into the target dir and
 /// finish the bookkeeping that makes it a served hit. Unlike the exact-local
 /// path the entry is not evicted on failure: the semantic lookup is
@@ -7805,20 +8035,14 @@ async fn materialize_semantic_cached_bundle(
     )
     .await
     {
-        tracing::warn!(
-            error = %error,
-            crate_name = %parsed.crate_name,
-            semantic_crate_name = %semantic_request.crate_name,
-            semantic_version = %semantic_request.version,
-            target = %semantic_request.target,
-            rustc_version = %semantic_request.rustc_version,
-            cached_c_metadata = %cached_bundle.c_metadata,
-            "failed to materialize local semantic stow artifact cache entry"
-        );
-        tally.fail(
-            ServeSource::LocalSemanticEntry,
+        record_semantic_serve_failure(
+            parsed,
+            semantic_request,
+            &cached_bundle,
+            tally,
             ServeStage::Materialize,
             &error,
+            "failed to materialize local semantic stow artifact cache entry",
         );
         return None;
     }
@@ -7826,20 +8050,14 @@ async fn materialize_semantic_cached_bundle(
         record_materialized_bundle_outputs(config, parsed, &cached_bundle, &semantic_request.target)
             .await
     {
-        tracing::warn!(
-            error = %error,
-            crate_name = %parsed.crate_name,
-            semantic_crate_name = %semantic_request.crate_name,
-            semantic_version = %semantic_request.version,
-            target = %semantic_request.target,
-            rustc_version = %semantic_request.rustc_version,
-            cached_c_metadata = %cached_bundle.c_metadata,
-            "failed to record materialized local semantic stow artifact outputs"
-        );
-        tally.fail(
-            ServeSource::LocalSemanticEntry,
+        record_semantic_serve_failure(
+            parsed,
+            semantic_request,
+            &cached_bundle,
+            tally,
             ServeStage::RecordOutputs,
             &error,
+            "failed to record materialized local semantic stow artifact outputs",
         );
         return None;
     }
@@ -7850,24 +8068,24 @@ async fn materialize_semantic_cached_bundle(
     ) {
         Ok(output) => output,
         Err(error) => {
-            tracing::warn!(
-                error = %error,
-                crate_name = %parsed.crate_name,
-                semantic_crate_name = %semantic_request.crate_name,
-                semantic_version = %semantic_request.version,
-                target = %semantic_request.target,
-                rustc_version = %semantic_request.rustc_version,
-                cached_c_metadata = %cached_bundle.c_metadata,
-                "failed to compute rustc artifact notifications for local semantic stow artifact cache entry"
-            );
-            tally.fail(
-                ServeSource::LocalSemanticEntry,
+            record_semantic_serve_failure(
+                parsed,
+                semantic_request,
+                &cached_bundle,
+                tally,
                 ServeStage::Notifications,
                 &error,
+                "failed to compute rustc artifact notifications for local semantic stow artifact cache entry",
             );
             return None;
         }
     };
+    artifact_cache::retire_superseded_local_crates_io_entry(
+        config,
+        &cached_bundle,
+        &semantic_request.target,
+    )
+    .await;
     log_nonfatal_result(
         "failed to record local usage statistics",
         stats::record_served_bundle(
@@ -8144,6 +8362,8 @@ async fn finish_downloaded_serve(
                 return None;
             }
         };
+    artifact_cache::retire_superseded_local_crates_io_entry(config, &cached_bundle, request.target)
+        .await;
     env.env_cache.record_circuit_success(config).await;
     log_nonfatal_result(
         "failed to record local usage statistics",
@@ -8477,14 +8697,15 @@ async fn detect_and_classify_local_build(
     let cwd = invocation_env
         .cwd()
         .map_err(stow_types::error::Error::msg)?;
-    let (source, discovered) = detect_unit_source_with_mode(
+    let (source, discovered) = detect_unit_source_post_compile(
         parsed,
         manifest_dir.as_deref(),
         cwd.as_deref(),
         env_cache,
         ctx,
         invocation_env,
-        DepInfoDiscoveryMode::PostCompileExisting(pre_discovered),
+        true,
+        pre_discovered,
     )
     .await?;
     let is_clippy = matches!(driver, toolchain::InvocationDriver::ClippyDriver(_));
@@ -8597,6 +8818,7 @@ async fn resolve_local_build_artifact(
         effective_parsed,
         &source,
         discovered,
+        base.toolchain.vv(),
         env_cache.toolchain_file_hashes(),
         invocation_env,
     )
@@ -8626,7 +8848,8 @@ async fn resolve_local_build_artifact(
         return Ok(LocalBuildResolution::NotAnArtifactUnit);
     };
     let is_clippy = matches!(driver, toolchain::InvocationDriver::ClippyDriver(_));
-    let is_apple_dylib = raw_target.contains("-apple-") && effective_parsed.produces_dylib();
+    let is_apple_dylib = raw_target.contains("-apple-")
+        && (effective_parsed.produces_dylib() || effective_parsed.produces_cdylib());
     let reach = if local_only {
         Reach::LocalOnly
     } else {
@@ -8701,6 +8924,7 @@ async fn resolve_local_build_artifact(
             bucket_eligible: bucket_eligible && !is_apple_dylib && !is_custom_target,
             replace_existing: false,
             resolved_entry_key: None,
+            dep_info_snapshot: discovered.and_then(|d| d.snapshot),
         },
     )))
 }
@@ -8967,6 +9191,17 @@ enum DepInfoDiscoveryMode<'a> {
     PostCompileNoProbe,
 }
 
+enum PreCompileSource {
+    Resolved(
+        Result<UnitSource, UncachedReason>,
+        Option<dep_info::DiscoveredInputs>,
+    ),
+    DirectFastMiss {
+        env_base: std::sync::Arc<WrapperEnvBase>,
+        target: String,
+    },
+}
+
 /// The unit's source identity, or the reason its source is uncached
 /// (stow#1006, stow#978, stow#1880): a crates.io registry slot, a verified
 /// clean git checkout anchored under `$CARGO_HOME/git/checkouts`, or a
@@ -8978,10 +9213,7 @@ async fn detect_unit_source(
     env_cache: &WrapperEnvCache,
     ctx: &BuildContext,
     invocation_env: &daemon::wrapper::InvocationEnv,
-) -> stow_types::error::Result<(
-    Result<UnitSource, UncachedReason>,
-    Option<dep_info::DiscoveredInputs>,
-)> {
+) -> stow_types::error::Result<PreCompileSource> {
     detect_unit_source_with_mode(
         parsed,
         manifest_dir,
@@ -9016,7 +9248,7 @@ async fn detect_unit_source_post_compile(
     } else {
         DepInfoDiscoveryMode::PostCompileNoProbe
     };
-    detect_unit_source_with_mode(
+    match detect_unit_source_with_mode(
         parsed,
         manifest_dir,
         cwd,
@@ -9025,7 +9257,13 @@ async fn detect_unit_source_post_compile(
         invocation_env,
         mode,
     )
-    .await
+    .await?
+    {
+        PreCompileSource::Resolved(source, discovered) => Ok((source, discovered)),
+        PreCompileSource::DirectFastMiss { .. } => {
+            unreachable!("post-compile unit source detection never emits DirectFastMiss")
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -9037,10 +9275,7 @@ async fn detect_unit_source_with_mode(
     ctx: &BuildContext,
     invocation_env: &daemon::wrapper::InvocationEnv,
     mode: DepInfoDiscoveryMode<'_>,
-) -> stow_types::error::Result<(
-    Result<UnitSource, UncachedReason>,
-    Option<dep_info::DiscoveredInputs>,
-)> {
+) -> stow_types::error::Result<PreCompileSource> {
     if let Some(slot) = stow_types::public_cache::detect_registry_package_slot(parsed)? {
         let source =
             if ctx
@@ -9054,7 +9289,7 @@ async fn detect_unit_source_with_mode(
             } else {
                 Err(UncachedReason::NonCratesIoRegistry)
             };
-        return Ok((source, None));
+        return Ok(PreCompileSource::Resolved(source, None));
     }
     if let Some(cargo_home) = resolve_invocation_cargo_home(invocation_env, ctx, cwd)
         && let Some(checkout) = detect_git_checkout(parsed, &cargo_home, cwd)
@@ -9086,7 +9321,10 @@ async fn detect_unit_source_with_mode(
                 manifest_dir = ?manifest_dir,
                 "git checkout's manifest dir is not inside the checkout; unit compiles uncached"
             );
-            return Ok((Err(UncachedReason::GitIdentityFailed), None));
+            return Ok(PreCompileSource::Resolved(
+                Err(UncachedReason::GitIdentityFailed),
+                None,
+            ));
         };
         match env_cache.git_checkout_state(&checkout.root).await {
             // The checkout's `<short id>` directory is a prefix of the
@@ -9094,7 +9332,7 @@ async fn detect_unit_source_with_mode(
             // so the check both proves the read landed on the right
             // checkout and pins the commit the identity keys under.
             GitCheckoutState::Clean(commit) if commit.starts_with(&checkout.short_id) => {
-                return Ok((
+                return Ok(PreCompileSource::Resolved(
                     Ok(UnitSource::Git {
                         commit,
                         manifest_path_in_repo,
@@ -9110,7 +9348,10 @@ async fn detect_unit_source_with_mode(
                     short_id = %checkout.short_id,
                     "git checkout's short id is not a prefix of its resolved commit; unit compiles uncached"
                 );
-                return Ok((Err(UncachedReason::GitIdentityFailed), None));
+                return Ok(PreCompileSource::Resolved(
+                    Err(UncachedReason::GitIdentityFailed),
+                    None,
+                ));
             }
             GitCheckoutState::Unreadable(reason) => {
                 tracing::debug!(
@@ -9119,7 +9360,10 @@ async fn detect_unit_source_with_mode(
                     reason = %reason,
                     "could not verify the git checkout's commit; unit compiles uncached"
                 );
-                return Ok((Err(UncachedReason::GitIdentityFailed), None));
+                return Ok(PreCompileSource::Resolved(
+                    Err(UncachedReason::GitIdentityFailed),
+                    None,
+                ));
             }
             GitCheckoutState::Dirty(reason) => {
                 tracing::debug!(
@@ -9151,21 +9395,31 @@ async fn detect_unit_source_with_mode(
             UnitClass::Uncached(_)
         )
     {
-        return Ok((Err(UncachedReason::PathSource), None));
+        return Ok(PreCompileSource::Resolved(
+            Err(UncachedReason::PathSource),
+            None,
+        ));
     }
 
     let discovery = match mode {
         DepInfoDiscoveryMode::PostCompileNoProbe => {
-            return Ok((Err(UncachedReason::PathSource), None));
+            return Ok(PreCompileSource::Resolved(
+                Err(UncachedReason::PathSource),
+                None,
+            ));
         }
         DepInfoDiscoveryMode::PostCompileExisting(Some(pre)) => Ok(pre.clone()),
         DepInfoDiscoveryMode::PostCompileExisting(None) => {
             let Some(dep_info_path) = parsed.output_dep_info_path() else {
-                return Ok((Err(UncachedReason::PathSource), None));
+                return Ok(PreCompileSource::Resolved(
+                    Err(UncachedReason::PathSource),
+                    None,
+                ));
             };
             dep_info::discover_unit_inputs_from_dep_info_file(
                 &dep_info_path,
                 parsed,
+                Some(env_cache.toolchain.vv()),
                 env_cache.toolchain_file_hashes(),
                 manifest_dir,
                 cwd,
@@ -9173,24 +9427,64 @@ async fn detect_unit_source_with_mode(
             .await
         }
         DepInfoDiscoveryMode::PreCompileProbe => {
-            let gate = env_cache.exec_write_gate();
-            dep_info::discover_unit_inputs(
-                env_cache.toolchain.rustc(),
-                parsed,
-                invocation_env,
-                env_cache.toolchain_file_hashes(),
-                manifest_dir,
-                cwd,
-                &gate,
-            )
-            .await
+            if let Some(env_base) = env_cache.base().await
+                && let Ok(resolved_target) = resolve_cache_target(
+                    parsed,
+                    env_base.host_target(),
+                    env_cache.toolchain_file_hashes(),
+                    invocation_env,
+                )
+                .await
+            {
+                let cache_target = resolved_target.cache_target;
+                match discover_local_unit_inputs_direct_or_probe(
+                    &env_base.config,
+                    state_db::CacheTier::Local,
+                    env_base.rustc_version(),
+                    &cache_target,
+                    None,
+                    &env_base.toolchain,
+                    parsed,
+                    invocation_env,
+                    env_cache.toolchain_file_hashes(),
+                    manifest_dir,
+                    cwd,
+                )
+                .await
+                {
+                    Ok(LocalInputDiscovery::Discovered(discovered)) => Ok(discovered),
+                    Ok(LocalInputDiscovery::FastMiss) => {
+                        return Ok(PreCompileSource::DirectFastMiss {
+                            env_base,
+                            target: cache_target,
+                        });
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                let gate = env_cache.exec_write_gate();
+                dep_info::discover_unit_inputs(
+                    env_cache.toolchain.rustc(),
+                    Some(env_cache.toolchain.vv()),
+                    parsed,
+                    invocation_env,
+                    env_cache.toolchain_file_hashes(),
+                    manifest_dir,
+                    cwd,
+                    &gate,
+                )
+                .await
+            }
         }
     };
 
     match discovery {
         Ok(discovered) => {
             let source_digest = discovered.source_digest.clone();
-            Ok((Ok(UnitSource::Path { source_digest }), Some(discovered)))
+            Ok(PreCompileSource::Resolved(
+                Ok(UnitSource::Path { source_digest }),
+                Some(discovered),
+            ))
         }
         Err(error) => {
             tracing::debug!(
@@ -9198,7 +9492,10 @@ async fn detect_unit_source_with_mode(
                 crate_name = %parsed.crate_name,
                 "compiler-driven dep-info discovery failed; bypassing cache"
             );
-            Ok((Err(UncachedReason::PathSource), None))
+            Ok(PreCompileSource::Resolved(
+                Err(UncachedReason::PathSource),
+                None,
+            ))
         }
     }
 }
@@ -9371,6 +9668,12 @@ pub(crate) fn parsed_artifact_kind(
         )
     }) {
         return Ok(stow_types::artifact::ArtifactKind::Rlib);
+    }
+    if crate_types
+        .iter()
+        .any(|crate_type| matches!(crate_type, stow_types::artifact::RustCrateType::Cdylib))
+    {
+        return Ok(stow_types::artifact::ArtifactKind::Cdylib);
     }
     if crate_types
         .iter()
@@ -9571,6 +9874,18 @@ pub(crate) fn build_served_output(
                     parsed.crate_types
                 )
             })?;
+            push_artifact(&mut tail_artifacts, artifact, "link")?;
+        }
+        if parsed.produces_cdylib() {
+            let artifact = parsed
+                .output_cdylib_path(host)
+                .map_err(stow_types::error::Error::msg)?
+                .ok_or_else(|| {
+                    stow_types::stow_error!(
+                        "cached rustc invocation cannot emit cdylib artifact for crate types {:?}",
+                        parsed.crate_types
+                    )
+                })?;
             push_artifact(&mut tail_artifacts, artifact, "link")?;
         }
         if parsed.produces_staticlib() {
@@ -9882,7 +10197,7 @@ mod tests {
         let (slot, commit) = git_checkout_slot(matching.path(), None);
         let matching_env = crate::daemon::wrapper::InvocationEnv::default()
             .with_var("CARGO_HOME", matching.path().to_str().expect("utf8 path"));
-        let (source, _) = super::detect_unit_source(
+        let super::PreCompileSource::Resolved(source, _) = super::detect_unit_source(
             &parse(&slot),
             Some(&slot),
             None,
@@ -9891,7 +10206,9 @@ mod tests {
             &matching_env,
         )
         .await
-        .expect("detection reads the checkout");
+        .expect("detection reads the checkout") else {
+            panic!("expected resolved git checkout source");
+        };
         assert_eq!(
             source,
             Ok(stow_types::public_cache::UnitSource::Git {
@@ -9903,7 +10220,7 @@ mod tests {
         // A manifest dir below the root names its forward-slash path inside the repo.
         let nested = slot.join("tools/demo");
         std::fs::create_dir_all(&nested).expect("create nested dir");
-        let (source, _) = super::detect_unit_source(
+        let super::PreCompileSource::Resolved(source, _) = super::detect_unit_source(
             &parse(&slot),
             Some(&nested),
             None,
@@ -9912,7 +10229,9 @@ mod tests {
             &matching_env,
         )
         .await
-        .expect("detection reads the checkout");
+        .expect("detection reads the checkout") else {
+            panic!("expected resolved nested git checkout source");
+        };
         assert!(
             matches!(
                 source,
@@ -9928,10 +10247,13 @@ mod tests {
             "CARGO_HOME",
             other_cargo_home.path().to_str().expect("utf8 path"),
         );
-        let (outside_source, _) =
+        let super::PreCompileSource::Resolved(outside_source, _) =
             super::detect_unit_source(&parse(&slot), Some(&slot), None, &cache, &ctx, &other_env)
                 .await
-                .expect("detection reads outside checkout");
+                .expect("detection reads outside checkout")
+        else {
+            panic!("expected resolved outside checkout source");
+        };
         assert!(
             !matches!(
                 outside_source,
@@ -9944,7 +10266,7 @@ mod tests {
         let (slot, _) = git_checkout_slot(mismatched.path(), Some("0000000"));
         let mismatched_env = crate::daemon::wrapper::InvocationEnv::default()
             .with_var("CARGO_HOME", mismatched.path().to_str().expect("utf8 path"));
-        let (source, _) = super::detect_unit_source(
+        let super::PreCompileSource::Resolved(source, _) = super::detect_unit_source(
             &parse(&slot),
             Some(&slot),
             None,
@@ -9953,7 +10275,9 @@ mod tests {
             &mismatched_env,
         )
         .await
-        .expect("detection reads the checkout");
+        .expect("detection reads the checkout") else {
+            panic!("expected resolved mismatched git checkout source");
+        };
         assert_eq!(
             source,
             Err(stow_types::rustc::UncachedReason::GitIdentityFailed)
@@ -14723,6 +15047,7 @@ mod tests {
             replace_existing: false,
             compile_millis: 10,
             resolved_entry_key: None,
+            dep_info_snapshot: None,
         };
 
         super::store_local_build(&config, &parsed, &mut build, "aarch64-apple-darwin")
@@ -16260,7 +16585,7 @@ mod tests {
         let clean_env = crate::daemon::wrapper::InvocationEnv::default()
             .with_var("CARGO_HOME", clean_root.path().to_str().unwrap());
         let cache1 = test_cache().await;
-        let (src_clean, _) = super::detect_unit_source(
+        let super::PreCompileSource::Resolved(src_clean, _) = super::detect_unit_source(
             &parse_slot(&clean_slot),
             Some(&clean_slot),
             None,
@@ -16269,7 +16594,9 @@ mod tests {
             &clean_env,
         )
         .await
-        .expect("detect clean");
+        .expect("detect clean") else {
+            panic!("expected resolved clean git checkout source");
+        };
         assert_eq!(
             src_clean,
             Ok(stow_types::public_cache::UnitSource::Git {
@@ -16286,7 +16613,7 @@ mod tests {
         let mod_env = crate::daemon::wrapper::InvocationEnv::default()
             .with_var("CARGO_HOME", mod_root.path().to_str().unwrap());
         let cache2 = test_cache().await;
-        let (src_mod, _) = super::detect_unit_source(
+        let super::PreCompileSource::Resolved(src_mod, _) = super::detect_unit_source(
             &parse_slot(&mod_slot),
             Some(&mod_slot),
             None,
@@ -16295,7 +16622,9 @@ mod tests {
             &mod_env,
         )
         .await
-        .expect("detect modified");
+        .expect("detect modified") else {
+            panic!("expected resolved modified checkout source");
+        };
         assert!(
             matches!(
                 src_mod,
@@ -16311,7 +16640,7 @@ mod tests {
         let untracked_env = crate::daemon::wrapper::InvocationEnv::default()
             .with_var("CARGO_HOME", untracked_root.path().to_str().unwrap());
         let cache3 = test_cache().await;
-        let (src_untracked, _) = super::detect_unit_source(
+        let super::PreCompileSource::Resolved(src_untracked, _) = super::detect_unit_source(
             &parse_slot(&untracked_slot),
             Some(&untracked_slot),
             None,
@@ -16320,7 +16649,9 @@ mod tests {
             &untracked_env,
         )
         .await
-        .expect("detect untracked");
+        .expect("detect untracked") else {
+            panic!("expected resolved untracked checkout source");
+        };
         assert!(
             !matches!(
                 src_untracked,
@@ -16393,7 +16724,7 @@ mod tests {
 
         // Clean initialized submodule -> `UnitSource::Git`.
         let cache4 = test_cache().await;
-        let (src_sub_clean, _) = super::detect_unit_source(
+        let super::PreCompileSource::Resolved(src_sub_clean, _) = super::detect_unit_source(
             &parse_slot(&sub_slot),
             Some(&sub_slot),
             None,
@@ -16402,7 +16733,9 @@ mod tests {
             &sub_env,
         )
         .await
-        .expect("detect clean sub");
+        .expect("detect clean sub") else {
+            panic!("expected resolved clean submodule source");
+        };
         assert!(
             matches!(
                 src_sub_clean,
@@ -16414,7 +16747,7 @@ mod tests {
         // Dirty file inside submodule -> NOT `UnitSource::Git`.
         std::fs::write(sub_slot.join("vendor/data.txt"), "sub-dirty").expect("dirty sub");
         let cache5 = test_cache().await;
-        let (src_sub_dirty, _) = super::detect_unit_source(
+        let super::PreCompileSource::Resolved(src_sub_dirty, _) = super::detect_unit_source(
             &parse_slot(&sub_slot),
             Some(&sub_slot),
             None,
@@ -16423,7 +16756,9 @@ mod tests {
             &sub_env,
         )
         .await
-        .expect("detect dirty sub");
+        .expect("detect dirty sub") else {
+            panic!("expected resolved dirty submodule source");
+        };
         assert!(
             !matches!(
                 src_sub_dirty,
@@ -16436,7 +16771,7 @@ mod tests {
         std::fs::remove_dir_all(sub_slot.join("vendor")).expect("clear submodule");
         std::fs::create_dir_all(sub_slot.join("vendor")).expect("empty submodule dir");
         let cache6 = test_cache().await;
-        let (src_sub_uninit, _) = super::detect_unit_source(
+        let super::PreCompileSource::Resolved(src_sub_uninit, _) = super::detect_unit_source(
             &parse_slot(&sub_slot),
             Some(&sub_slot),
             None,
@@ -16445,7 +16780,9 @@ mod tests {
             &sub_env,
         )
         .await
-        .expect("detect uninitialized sub");
+        .expect("detect uninitialized sub") else {
+            panic!("expected resolved uninitialized submodule source");
+        };
         assert!(
             !matches!(
                 src_sub_uninit,

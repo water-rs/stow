@@ -7254,13 +7254,14 @@ fn placed_build_dir(metadata: &[u8]) -> stow_types::error::Result<Option<PathBuf
     #[derive(serde::Deserialize)]
     struct Metadata {
         target_directory: PathBuf,
-        build_directory: PathBuf,
+        #[serde(default)]
+        build_directory: Option<PathBuf>,
     }
     let Metadata {
         target_directory,
         build_directory,
     } = serde_json::from_slice(metadata).wrap_err("parse cargo metadata")?;
-    Ok((build_directory != target_directory).then_some(build_directory))
+    Ok(build_directory.filter(|dir| dir != &target_directory))
 }
 
 fn cargo_target_dir(workspace_root: &Path, cargo_args: &[OsString], current_dir: &Path) -> PathBuf {
@@ -8612,6 +8613,8 @@ mod tests {
         );
         let default = br#"{"target_directory":"/p/target","build_directory":"/p/target"}"#;
         assert_eq!(super::placed_build_dir(default).expect("parse"), None);
+        let legacy = br#"{"target_directory":"/p/target"}"#;
+        assert_eq!(super::placed_build_dir(legacy).expect("parse"), None);
     }
 
     /// Cargo expands the template: the directory is this workspace's own,

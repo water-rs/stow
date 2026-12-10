@@ -472,6 +472,7 @@ const fn output_media_type(
             ArtifactKind::Dylib
             | ArtifactKind::Rlib
             | ArtifactKind::BuildScript
+            | ArtifactKind::Cdylib
             | ArtifactKind::Staticlib => STOW_DYLIB_MEDIA_TYPE,
         },
         ParsedFileKind::Executable => STOW_BUILD_SCRIPT_MEDIA_TYPE,

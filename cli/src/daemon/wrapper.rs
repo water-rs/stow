@@ -214,13 +214,30 @@ impl InvocationEnv {
 
     /// Whether this invocation's environment satisfies every `# env-dep:`
     /// recorded when a cached artifact was compiled.
+    ///
+    /// Values rooted under the invocation's `OUT_DIR` are normalized to
+    /// `$OUT_DIR/...` via [`stow_types::rustc::normalize_out_dir_env_value`] so
+    /// build-script-emitted paths inside `OUT_DIR` (e.g. `mime_guess`'s
+    /// `MIME_TYPES_GENERATED_PATH`) match across build directories and between
+    /// CI and local machines.
     #[must_use]
     pub fn matches_env_deps(&self, env_deps: &[stow_types::rustc::EnvDep]) -> bool {
+        let out_dir = self.out_dir().ok().flatten().or_else(|| {
+            self.lookup_var("OUT_DIR")
+                .flatten()
+                .map(std::path::PathBuf::from)
+        });
         env_deps
             .iter()
             .all(|dep| match (&dep.value, self.lookup_var(&dep.name)) {
                 (None, None) => true,
-                (Some(expected), Some(Some(actual))) => actual == *expected,
+                (Some(expected), Some(Some(actual))) => {
+                    actual == *expected
+                        || stow_types::rustc::normalize_out_dir_env_value(
+                            &actual,
+                            out_dir.as_deref(),
+                        ) == *expected
+                }
                 _ => false,
             })
     }
@@ -995,5 +1012,33 @@ mod tests {
             round_trip(&Answer::Served(output.clone())),
             Answer::Served(output)
         );
+    }
+
+    #[test]
+    fn matches_env_deps_normalizes_out_dir_prefixed_values() {
+        let recorded = vec![stow_types::rustc::EnvDep {
+            name: "MIME_TYPES_GENERATED_PATH".to_owned(),
+            value: Some("$OUT_DIR/mime_types_generated.rs".to_owned()),
+        }];
+        let other_out_dir =
+            std::path::Path::new("/tmp/other-target/debug/build/mime_guess-abc/out");
+        let matching_env = super::InvocationEnv::default()
+            .with_var("OUT_DIR", other_out_dir.to_str().expect("utf8"))
+            .with_var(
+                "MIME_TYPES_GENERATED_PATH",
+                other_out_dir
+                    .join("mime_types_generated.rs")
+                    .to_str()
+                    .expect("utf8"),
+            );
+        assert!(matching_env.matches_env_deps(&recorded));
+
+        let wrong_file_env = super::InvocationEnv::default()
+            .with_var("OUT_DIR", other_out_dir.to_str().expect("utf8"))
+            .with_var(
+                "MIME_TYPES_GENERATED_PATH",
+                other_out_dir.join("other.rs").to_str().expect("utf8"),
+            );
+        assert!(!wrong_file_env.matches_env_deps(&recorded));
     }
 }

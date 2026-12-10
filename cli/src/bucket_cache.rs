@@ -2167,6 +2167,7 @@ mod tests {
             replace_existing: false,
             compile_millis: 42,
             resolved_entry_key: None,
+            dep_info_snapshot: None,
         }
     }
 
@@ -3248,6 +3249,7 @@ mod tests {
             replace_existing: false,
             compile_millis: 10,
             resolved_entry_key: None,
+            dep_info_snapshot: None,
         };
         (parsed, build)
     }

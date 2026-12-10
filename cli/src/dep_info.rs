@@ -18,6 +18,61 @@ use stow_types::rustc::{EnvDep, ParsedRustcArgs, parse_tracked_env_deps};
 use crate::daemon::wrapper::InvocationEnv;
 use crate::toolchain::ToolchainFileHashCache;
 
+/// Filename storing a direct-mode input snapshot alongside a local cache entry
+/// so subsequent lookups validate recorded inputs in-process without spawning
+/// `rustc --emit=dep-info`.
+pub const DEP_INFO_INPUTS_FILE_NAME: &str = "dep-info-inputs.json";
+
+const DEP_INFO_INPUTS_SNAPSHOT_VERSION: u32 = 1;
+
+/// Serializable direct-mode input snapshot captured from a compiled `.d` file
+/// (or pre-compile probe) and stored inside a local cache entry directory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DepInfoInputSnapshot {
+    version: u32,
+    probe_key: String,
+    files: Vec<SnapshotFileEntry>,
+    env_deps: Vec<EnvDep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SnapshotFileEntry {
+    raw_path: SnapshotPath,
+    canonical_label: String,
+    blake3_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum SnapshotPath {
+    OutDirRel(String),
+    ManifestDirRel(String),
+    CwdRelative(String),
+    Absolute(String),
+}
+
+struct SnapshotRoots<'a> {
+    resolved_out: Option<&'a Path>,
+    canonical_out: Option<&'a Path>,
+    resolved_manifest: Option<&'a Path>,
+    canonical_manifest: Option<&'a Path>,
+}
+
+/// Outcome of validating candidate local cache entry snapshots against the
+/// current invocation's filesystem and environment state.
+#[derive(Debug)]
+pub enum DirectSnapshotLookup {
+    /// A stored snapshot matched every recorded input; `DiscoveredInputs` was
+    /// reconstructed without spawning `rustc --emit=dep-info`.
+    Matched(DiscoveredInputs),
+    /// Every candidate entry carried a valid snapshot and none matched (or
+    /// there were no candidates at all). When no remote bucket L2 is enabled,
+    /// no local cache hit is possible.
+    AllMismatched,
+    /// At least one candidate lacked a readable snapshot or the probe key
+    /// could not be computed; fall back to `rustc --emit=dep-info`.
+    NeedProbe,
+}
+
 /// Result of one compiler-driven `rustc --emit=dep-info` input discovery pass
 /// (plus build-script `rerun-if-changed` / `rustc-env` directives when
 /// `OUT_DIR` is present).
@@ -40,6 +95,9 @@ pub struct DiscoveredInputs {
     /// Tracked `# env-dep:` entries reported by `rustc` (excluding ephemeral
     /// `OUT_DIR`), sorted and deduplicated.
     pub(crate) env_deps: Vec<EnvDep>,
+    /// Direct-mode input snapshot persisted beside the local cache entry so
+    /// subsequent lookups avoid spawning `rustc --emit=dep-info`.
+    pub(crate) snapshot: Option<DepInfoInputSnapshot>,
 }
 
 /// Parsed rules and `# env-dep:` entries from a rustc `.d` dep-info file.
@@ -309,9 +367,10 @@ pub fn parse_rerun_if_changed_paths(output: &str) -> Vec<String> {
 }
 
 /// Parse `cargo:rustc-env=` / `cargo::rustc-env=` directives from a build
-/// script's stdout (excluding ephemeral `OUT_DIR`).
+/// script's stdout (excluding ephemeral `OUT_DIR` and normalizing values rooted
+/// under `out_dir` to `$OUT_DIR/...`).
 #[must_use]
-fn parse_build_script_rustc_envs(output: &str) -> Vec<String> {
+fn parse_build_script_rustc_envs(output: &str, out_dir: Option<&Path>) -> Vec<String> {
     let mut envs = Vec::new();
     for line in output.lines() {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -321,7 +380,14 @@ fn parse_build_script_rustc_envs(output: &str) -> Vec<String> {
         {
             let name = rest.split_once('=').map_or(rest, |(name, _)| name);
             if !stow_types::rustc::is_ephemeral_out_dir_env(name) {
-                envs.push(rest.to_owned());
+                let normalized = match rest.split_once('=') {
+                    Some((key, value)) => format!(
+                        "{key}={}",
+                        stow_types::rustc::normalize_out_dir_env_value(value, out_dir)
+                    ),
+                    None => rest.to_owned(),
+                };
+                envs.push(normalized);
             }
         }
     }
@@ -569,8 +635,13 @@ fn collect_rerun_dir_files_recursive(
 /// Fails closed (`Err`) on probe failure, broken symlinks, unreadable inputs,
 /// or non-UTF-8 discovered paths so the caller bypasses the cache and lets the
 /// real `rustc` compile cleanly.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dep-info probe parameters"
+)]
 pub async fn discover_unit_inputs(
     rustc: &Path,
+    rustc_vv: Option<&str>,
     parsed: &ParsedRustcArgs,
     invocation_env: &InvocationEnv,
     file_hashes: &ToolchainFileHashCache,
@@ -579,6 +650,7 @@ pub async fn discover_unit_inputs(
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> Result<DiscoveredInputs, String> {
     let rustc = rustc.to_path_buf();
+    let rustc_vv = rustc_vv.map(str::to_owned);
     let parsed = parsed.clone();
     let invocation_env = invocation_env.clone();
     let file_hashes = file_hashes.clone();
@@ -587,14 +659,20 @@ pub async fn discover_unit_inputs(
     let exec_write_gate = exec_write_gate.clone();
 
     tokio::task::spawn_blocking(move || {
-        discover_unit_inputs_blocking(
+        let parsed_dep_info = run_rustc_dep_info_probe(
             &rustc,
             &parsed,
             &invocation_env,
+            cwd.as_deref(),
+            &exec_write_gate,
+        )?;
+        finalize_discovered_inputs(
+            parsed_dep_info,
+            &parsed,
+            rustc_vv.as_deref(),
             &file_hashes,
             manifest_dir.as_deref(),
             cwd.as_deref(),
-            &exec_write_gate,
         )
     })
     .await
@@ -699,12 +777,14 @@ fn run_rustc_dep_info_probe(
 pub async fn discover_unit_inputs_from_dep_info_file(
     dep_info_path: &Path,
     parsed: &ParsedRustcArgs,
+    rustc_vv: Option<&str>,
     file_hashes: &ToolchainFileHashCache,
     manifest_dir: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<DiscoveredInputs, String> {
     let dep_info_path = dep_info_path.to_path_buf();
     let parsed = parsed.clone();
+    let rustc_vv = rustc_vv.map(str::to_owned);
     let file_hashes = file_hashes.clone();
     let manifest_dir = manifest_dir.map(Path::to_path_buf);
     let cwd = cwd.map(Path::to_path_buf);
@@ -713,6 +793,7 @@ pub async fn discover_unit_inputs_from_dep_info_file(
         discover_unit_inputs_from_dep_info_file_blocking(
             &dep_info_path,
             &parsed,
+            rustc_vv.as_deref(),
             &file_hashes,
             manifest_dir.as_deref(),
             cwd.as_deref(),
@@ -725,6 +806,7 @@ pub async fn discover_unit_inputs_from_dep_info_file(
 pub fn discover_unit_inputs_from_dep_info_file_blocking(
     dep_info_path: &Path,
     parsed: &ParsedRustcArgs,
+    rustc_vv: Option<&str>,
     file_hashes: &ToolchainFileHashCache,
     manifest_dir: Option<&Path>,
     cwd: Option<&Path>,
@@ -736,9 +818,17 @@ pub fn discover_unit_inputs_from_dep_info_file_blocking(
         )
     })?;
     let parsed_dep_info = parse_rustc_dep_info_content(&content)?;
-    finalize_discovered_inputs(parsed_dep_info, parsed, file_hashes, manifest_dir, cwd)
+    finalize_discovered_inputs(
+        parsed_dep_info,
+        parsed,
+        rustc_vv,
+        file_hashes,
+        manifest_dir,
+        cwd,
+    )
 }
 
+#[cfg(test)]
 pub fn discover_unit_inputs_blocking(
     rustc: &Path,
     parsed: &ParsedRustcArgs,
@@ -750,17 +840,281 @@ pub fn discover_unit_inputs_blocking(
 ) -> Result<DiscoveredInputs, String> {
     let parsed_dep_info =
         run_rustc_dep_info_probe(rustc, parsed, invocation_env, cwd, exec_write_gate)?;
-    finalize_discovered_inputs(parsed_dep_info, parsed, file_hashes, manifest_dir, cwd)
+    finalize_discovered_inputs(
+        parsed_dep_info,
+        parsed,
+        None,
+        file_hashes,
+        manifest_dir,
+        cwd,
+    )
 }
 
-#[allow(clippy::too_many_lines)]
-fn finalize_discovered_inputs(
-    parsed_dep_info: ParsedDepInfo,
+/// Validate candidate local cache entry snapshots in `entry_dirs` against the
+/// current invocation so warm hits (and fast misses when every candidate
+/// mismatches) avoid spawning `rustc --emit=dep-info`.
+pub async fn try_match_dep_info_snapshots(
+    entry_dirs: Vec<PathBuf>,
+    rustc_vv: &str,
     parsed: &ParsedRustcArgs,
+    invocation_env: &InvocationEnv,
     file_hashes: &ToolchainFileHashCache,
     manifest_dir: Option<&Path>,
     cwd: Option<&Path>,
-) -> Result<DiscoveredInputs, String> {
+) -> DirectSnapshotLookup {
+    let rustc_vv = rustc_vv.to_owned();
+    let parsed = parsed.clone();
+    let invocation_env = invocation_env.clone();
+    let file_hashes = file_hashes.clone();
+    let manifest_dir = manifest_dir.map(Path::to_path_buf);
+    let cwd = cwd.map(Path::to_path_buf);
+
+    tokio::task::spawn_blocking(move || {
+        try_match_dep_info_snapshots_blocking(
+            &entry_dirs,
+            &rustc_vv,
+            &parsed,
+            &invocation_env,
+            &file_hashes,
+            manifest_dir.as_deref(),
+            cwd.as_deref(),
+        )
+    })
+    .await
+    .unwrap_or(DirectSnapshotLookup::NeedProbe)
+}
+
+fn hash_probe_str(hasher: &mut blake3::Hasher, value: &str) {
+    let len = u64::try_from(value.len()).expect("string length fits in u64");
+    hasher.update(&len.to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn hash_probe_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            hasher.update(&[1]);
+            hash_probe_str(hasher, value);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
+fn compute_dep_info_probe_key(
+    rustc_vv: &str,
+    parsed: &ParsedRustcArgs,
+    file_hashes: &ToolchainFileHashCache,
+    canonical_manifest_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<String, String> {
+    let input_path = parsed
+        .input_path
+        .as_ref()
+        .ok_or_else(|| format!("unit `{}` has no input .rs path", parsed.crate_name))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stow-dep-info-probe-key-v1\0");
+    hash_probe_str(&mut hasher, rustc_vv);
+    hash_probe_str(&mut hasher, &parsed.crate_name);
+
+    let resolved_input = if input_path.is_relative() {
+        cwd.map_or_else(|| input_path.clone(), |base| base.join(input_path))
+    } else {
+        input_path.clone()
+    };
+    let canonical_input = std::fs::canonicalize(&resolved_input).unwrap_or(resolved_input);
+    let input_label = normalize_path_label(&canonical_input, None, canonical_manifest_dir)?;
+    hash_probe_str(&mut hasher, &input_label);
+
+    hasher.update(&(parsed.crate_types.len() as u64).to_le_bytes());
+    for crate_type in &parsed.crate_types {
+        hash_probe_str(&mut hasher, crate_type);
+    }
+    hash_probe_opt_str(&mut hasher, parsed.edition.as_deref());
+    hash_probe_opt_str(&mut hasher, parsed.target.as_deref());
+
+    hasher.update(&(parsed.features.len() as u64).to_le_bytes());
+    for feature in &parsed.features {
+        hash_probe_str(&mut hasher, feature);
+    }
+    hasher.update(&(parsed.cfg_args.len() as u64).to_le_bytes());
+    for cfg in &parsed.cfg_args {
+        hash_probe_str(&mut hasher, cfg);
+    }
+    hasher.update(&[u8::from(parsed.extern_proc_macro)]);
+    hash_probe_opt_str(&mut hasher, parsed.opt_level.as_deref());
+    hash_probe_opt_str(&mut hasher, parsed.panic_strategy.as_deref());
+    hasher.update(&[match parsed.debug_assertions {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }]);
+    hasher.update(&[match parsed.overflow_checks {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }]);
+
+    let mut relevant_codegen = Vec::new();
+    for option in &parsed.extra_codegen {
+        if let Some(rest) = option.strip_prefix("-C ") {
+            let key = rest.split_once('=').map_or(rest, |(key, _)| key);
+            if matches!(
+                key,
+                "incremental"
+                    | "extra-filename"
+                    | "metadata"
+                    | "save-temps"
+                    | "linker"
+                    | "linker-flavor"
+                    | "link-arg"
+                    | "link-args"
+                    | "link-self-contained"
+                    | "split-debuginfo"
+                    | "strip"
+                    | "debuginfo"
+                    | "codegen-units"
+                    | "embed-bitcode"
+            ) {
+                continue;
+            }
+            relevant_codegen.push(option.as_str());
+        } else if option.starts_with("-Z ") {
+            relevant_codegen.push(option.as_str());
+        }
+    }
+    hasher.update(&(relevant_codegen.len() as u64).to_le_bytes());
+    for opt in relevant_codegen {
+        hash_probe_str(&mut hasher, opt);
+    }
+
+    hasher.update(&(parsed.extern_crates.len() as u64).to_le_bytes());
+    for ext in &parsed.extern_crates {
+        hash_probe_str(&mut hasher, &ext.crate_name);
+        let ext_resolved = if ext.path.is_relative() {
+            cwd.map_or_else(|| ext.path.clone(), |base| base.join(&ext.path))
+        } else {
+            ext.path.clone()
+        };
+        let digest = file_hashes
+            .hash_file(&ext_resolved)
+            .map_err(|error| format!("hash extern {}: {error}", ext_resolved.display()))?;
+        hasher.update(&digest);
+    }
+
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn join_relative_unix_path(base: &Path, rel: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    if !rel.is_empty() {
+        for part in rel.split('/') {
+            path.push(part);
+        }
+    }
+    path
+}
+
+fn encode_snapshot_path(
+    raw_path: &Path,
+    resolved: &Path,
+    canonical: &Path,
+    is_symlink: bool,
+    roots: &SnapshotRoots<'_>,
+) -> Result<SnapshotPath, String> {
+    if let Some(out_dir) = roots.resolved_out
+        && let Some(rel) = relative_unix_path(out_dir, resolved)?
+    {
+        return Ok(SnapshotPath::OutDirRel(rel));
+    }
+    if !is_symlink
+        && let Some(out_dir) = roots.canonical_out
+        && let Some(rel) = relative_unix_path(out_dir, canonical)?
+    {
+        return Ok(SnapshotPath::OutDirRel(rel));
+    }
+    if let Some(manifest_dir) = roots.resolved_manifest
+        && let Some(rel) = relative_unix_path(manifest_dir, resolved)?
+    {
+        return Ok(SnapshotPath::ManifestDirRel(rel));
+    }
+    if !is_symlink
+        && let Some(manifest_dir) = roots.canonical_manifest
+        && let Some(rel) = relative_unix_path(manifest_dir, canonical)?
+    {
+        return Ok(SnapshotPath::ManifestDirRel(rel));
+    }
+    let raw_str = raw_path
+        .to_str()
+        .ok_or_else(|| format!("dep-info path {} is not valid UTF-8", raw_path.display()))?;
+    if raw_path.is_relative() {
+        Ok(SnapshotPath::CwdRelative(raw_str.to_owned()))
+    } else {
+        Ok(SnapshotPath::Absolute(raw_str.to_owned()))
+    }
+}
+
+fn decode_snapshot_path(encoded: &SnapshotPath, roots: &SnapshotRoots<'_>) -> Option<PathBuf> {
+    match encoded {
+        SnapshotPath::OutDirRel(rel) => Some(join_relative_unix_path(roots.resolved_out?, rel)),
+        SnapshotPath::ManifestDirRel(rel) => Some(join_relative_unix_path(
+            roots.resolved_manifest.or(roots.canonical_manifest)?,
+            rel,
+        )),
+        SnapshotPath::CwdRelative(raw) | SnapshotPath::Absolute(raw) => Some(PathBuf::from(raw)),
+    }
+}
+
+fn validate_snapshot_files(
+    snapshot: &DepInfoInputSnapshot,
+    file_hashes: &ToolchainFileHashCache,
+    roots: &SnapshotRoots<'_>,
+    cwd: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    let mut raw_files = Vec::with_capacity(snapshot.files.len());
+    for entry in &snapshot.files {
+        let raw_path = decode_snapshot_path(&entry.raw_path, roots)?;
+        let resolved = if raw_path.is_relative() {
+            cwd?.join(&raw_path)
+        } else {
+            raw_path.clone()
+        };
+        std::fs::symlink_metadata(&resolved).ok()?;
+        let canonical = std::fs::canonicalize(&resolved).ok()?;
+        let label =
+            normalize_path_label(&canonical, roots.canonical_out, roots.canonical_manifest).ok()?;
+        if label != entry.canonical_label {
+            return None;
+        }
+        let digest = file_hashes.hash_file(&canonical).ok()?;
+        if blake3::Hash::from(digest).to_hex().as_str() != entry.blake3_hex {
+            return None;
+        }
+        raw_files.push(raw_path);
+    }
+    Some(raw_files)
+}
+
+pub fn try_match_dep_info_snapshots_blocking(
+    entry_dirs: &[PathBuf],
+    rustc_vv: &str,
+    parsed: &ParsedRustcArgs,
+    invocation_env: &InvocationEnv,
+    file_hashes: &ToolchainFileHashCache,
+    manifest_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> DirectSnapshotLookup {
+    if entry_dirs.is_empty() {
+        return DirectSnapshotLookup::AllMismatched;
+    }
+    let resolved_manifest_dir = manifest_dir.map(|dir| {
+        if dir.is_relative() {
+            cwd.map_or_else(|| dir.to_path_buf(), |base| base.join(dir))
+        } else {
+            dir.to_path_buf()
+        }
+    });
     let canonical_manifest_dir = resolve_dir_opt(manifest_dir, cwd);
     let resolved_out_dir = parsed.build_script_out_dir.as_deref().map(|dir| {
         if dir.is_relative() {
@@ -772,12 +1126,121 @@ fn finalize_discovered_inputs(
     let canonical_out_dir = resolved_out_dir
         .as_deref()
         .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let roots = SnapshotRoots {
+        resolved_out: resolved_out_dir.as_deref(),
+        canonical_out: canonical_out_dir.as_deref(),
+        resolved_manifest: resolved_manifest_dir.as_deref(),
+        canonical_manifest: canonical_manifest_dir.as_deref(),
+    };
+
+    let Ok(probe_key) = compute_dep_info_probe_key(
+        rustc_vv,
+        parsed,
+        file_hashes,
+        canonical_manifest_dir.as_deref(),
+        cwd,
+    ) else {
+        return DirectSnapshotLookup::NeedProbe;
+    };
+
+    let mut saw_missing_or_corrupt_snapshot = false;
+    for entry_dir in entry_dirs {
+        let snapshot_path = entry_dir.join(DEP_INFO_INPUTS_FILE_NAME);
+        let Ok(raw_json) = std::fs::read_to_string(&snapshot_path) else {
+            saw_missing_or_corrupt_snapshot = true;
+            continue;
+        };
+        let Ok(snapshot) = serde_json::from_str::<DepInfoInputSnapshot>(&raw_json) else {
+            saw_missing_or_corrupt_snapshot = true;
+            continue;
+        };
+        if snapshot.version != DEP_INFO_INPUTS_SNAPSHOT_VERSION || snapshot.probe_key != probe_key {
+            continue;
+        }
+        if !invocation_env.matches_env_deps(&snapshot.env_deps) {
+            continue;
+        }
+        let Some(raw_files) = validate_snapshot_files(&snapshot, file_hashes, &roots, cwd) else {
+            continue;
+        };
+        let reconstructed = ParsedDepInfo {
+            files: raw_files,
+            env_deps: snapshot.env_deps,
+        };
+        if let Ok(discovered) = finalize_discovered_inputs(
+            reconstructed,
+            parsed,
+            Some(rustc_vv),
+            file_hashes,
+            manifest_dir,
+            cwd,
+        ) {
+            return DirectSnapshotLookup::Matched(discovered);
+        }
+        // Snapshot matched on `.d` files, but `finalize_discovered_inputs`
+        // failed (e.g. broken symlink in `rerun-if-changed`); fail closed
+        // via probe rather than returning a stale fast-miss.
+        return DirectSnapshotLookup::NeedProbe;
+    }
+
+    if saw_missing_or_corrupt_snapshot {
+        DirectSnapshotLookup::NeedProbe
+    } else {
+        DirectSnapshotLookup::AllMismatched
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn finalize_discovered_inputs(
+    parsed_dep_info: ParsedDepInfo,
+    parsed: &ParsedRustcArgs,
+    rustc_vv: Option<&str>,
+    file_hashes: &ToolchainFileHashCache,
+    manifest_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<DiscoveredInputs, String> {
+    let resolved_manifest_dir = manifest_dir.map(|dir| {
+        if dir.is_relative() {
+            cwd.map_or_else(|| dir.to_path_buf(), |base| base.join(dir))
+        } else {
+            dir.to_path_buf()
+        }
+    });
+    let canonical_manifest_dir = resolve_dir_opt(manifest_dir, cwd);
+    let resolved_out_dir = parsed.build_script_out_dir.as_deref().map(|dir| {
+        if dir.is_relative() {
+            cwd.map_or_else(|| dir.to_path_buf(), |base| base.join(dir))
+        } else {
+            dir.to_path_buf()
+        }
+    });
+    let canonical_out_dir = resolved_out_dir
+        .as_deref()
+        .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let roots = SnapshotRoots {
+        resolved_out: resolved_out_dir.as_deref(),
+        canonical_out: canonical_out_dir.as_deref(),
+        resolved_manifest: resolved_manifest_dir.as_deref(),
+        canonical_manifest: canonical_manifest_dir.as_deref(),
+    };
+
+    let mut parsed_dep_info = parsed_dep_info;
+    if let Some(out_dir) = resolved_out_dir.as_deref() {
+        for dep in &mut parsed_dep_info.env_deps {
+            if let Some(value) = dep.value.as_mut() {
+                *value = stow_types::rustc::normalize_out_dir_env_value(value, Some(out_dir));
+            }
+        }
+    }
 
     let mut all_entries: BTreeMap<String, EntryHash> = BTreeMap::new();
     let mut out_or_ext_entries: BTreeMap<String, EntryHash> = BTreeMap::new();
     let mut tracked_files: Vec<PathBuf> = Vec::with_capacity(parsed_dep_info.files.len() + 4);
     let mut tracked_seen: HashSet<PathBuf> =
         HashSet::with_capacity(parsed_dep_info.files.len() + 4);
+    let mut snapshot_files: Vec<SnapshotFileEntry> =
+        Vec::with_capacity(parsed_dep_info.files.len());
+    let mut snapshot_complete = rustc_vv.is_some();
 
     for raw_path in parsed_dep_info.files {
         if escape_dep_info_path(&raw_path).is_none() {
@@ -797,7 +1260,7 @@ fn finalize_discovered_inputs(
         } else {
             raw_path.clone()
         };
-        let _sym_meta = std::fs::symlink_metadata(&resolved)
+        let sym_meta = std::fs::symlink_metadata(&resolved)
             .map_err(|error| format!("stat discovered source {}: {error}", resolved.display()))?;
         let canonical = std::fs::canonicalize(&resolved).map_err(|error| {
             format!(
@@ -813,6 +1276,22 @@ fn finalize_discovered_inputs(
             canonical_out_dir.as_deref(),
             canonical_manifest_dir.as_deref(),
         )?;
+        if snapshot_complete {
+            match encode_snapshot_path(
+                &raw_path,
+                &resolved,
+                &canonical,
+                sym_meta.file_type().is_symlink(),
+                &roots,
+            ) {
+                Ok(encoded_raw) => snapshot_files.push(SnapshotFileEntry {
+                    raw_path: encoded_raw,
+                    canonical_label: label.clone(),
+                    blake3_hex: blake3::Hash::from(digest).to_hex().to_string(),
+                }),
+                Err(_) => snapshot_complete = false,
+            }
+        }
         let is_out_or_external = !label.starts_with("pkg/");
         all_entries.insert(label.clone(), EntryHash::File(digest));
         if is_out_or_external {
@@ -829,7 +1308,8 @@ fn finalize_discovered_inputs(
     {
         match std::fs::read_to_string(&stdout_path) {
             Ok(stdout_text) => {
-                build_script_rustc_envs = parse_build_script_rustc_envs(&stdout_text);
+                build_script_rustc_envs =
+                    parse_build_script_rustc_envs(&stdout_text, Some(out_dir));
                 for raw in parse_rerun_if_changed_paths(&stdout_text) {
                     let candidate = Path::new(&raw);
                     let declared = if candidate.is_relative() {
@@ -973,11 +1453,33 @@ fn finalize_discovered_inputs(
         None
     };
 
+    let snapshot = if snapshot_complete {
+        rustc_vv.and_then(|vv| {
+            let probe_key = compute_dep_info_probe_key(
+                vv,
+                parsed,
+                file_hashes,
+                canonical_manifest_dir.as_deref(),
+                cwd,
+            )
+            .ok()?;
+            Some(DepInfoInputSnapshot {
+                version: DEP_INFO_INPUTS_SNAPSHOT_VERSION,
+                probe_key,
+                files: snapshot_files,
+                env_deps: parsed_dep_info.env_deps.clone(),
+            })
+        })
+    } else {
+        None
+    };
+
     Ok(DiscoveredInputs {
         source_digest,
         out_dir_digest,
         tracked_files,
         env_deps: parsed_dep_info.env_deps,
+        snapshot,
     })
 }
 
@@ -989,8 +1491,9 @@ mod tests {
     use stow_types::rustc::{EnvDep, ParsedRustcArgs};
 
     use super::{
-        build_dep_info_probe_args, discover_unit_inputs_blocking, escape_dep_info_path,
-        parse_rustc_dep_info_content,
+        DEP_INFO_INPUTS_FILE_NAME, DirectSnapshotLookup, build_dep_info_probe_args,
+        discover_unit_inputs_blocking, discover_unit_inputs_from_dep_info_file_blocking,
+        escape_dep_info_path, parse_rustc_dep_info_content, try_match_dep_info_snapshots_blocking,
     };
     use crate::daemon::session::os_bytes;
     use crate::daemon::wrapper::InvocationEnv;
@@ -1362,5 +1865,149 @@ mod tests {
             &gate,
         );
         assert!(err.is_err(), "broken symlink must fail closed: {err:?}");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn direct_dep_info_snapshot_matches_relocated_out_dir_and_invalidates_on_edits() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonicalize");
+        let pkg = root.join("pkg");
+        let src = pkg.join("src");
+        let out_a = root.join("target-a/debug/build/pkg-0123456789abcdef/out");
+        let out_b = root.join("target-b/debug/build/pkg-0123456789abcdef/out");
+        std::fs::create_dir_all(&src).expect("src");
+        std::fs::create_dir_all(&out_a).expect("out_a");
+        std::fs::create_dir_all(&out_b).expect("out_b");
+
+        std::fs::write(
+            src.join("lib.rs"),
+            "pub const GEN: u32 = include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+        )
+        .expect("lib.rs");
+        std::fs::write(out_a.join("gen.rs"), "42\n").expect("gen_a");
+        std::fs::write(out_b.join("gen.rs"), "42\n").expect("gen_b");
+
+        let dep_info_file = root.join("pkg.d");
+        std::fs::write(
+            &dep_info_file,
+            format!(
+                "libpkg.rlib: {} {}\n# env-dep:MIME_PATH={}\n",
+                src.join("lib.rs").display(),
+                out_a.join("gen.rs").display(),
+                out_a.join("gen.rs").display(),
+            ),
+        )
+        .expect("write dep-info");
+
+        let mut parsed_a = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "pkg",
+            "--crate-type",
+            "lib",
+            "--edition=2021",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            root.join("target-a/debug/deps").to_str().expect("utf8"),
+            src.join("lib.rs").to_str().expect("utf8"),
+        ]))
+        .expect("parse a");
+        parsed_a.build_script_out_dir = Some(out_a);
+
+        let rustc_vv = "rustc 1.100.1 (test)\nhost: x86_64-unknown-linux-gnu\n";
+        let hashes = ToolchainFileHashCache::default();
+        let discovered = discover_unit_inputs_from_dep_info_file_blocking(
+            &dep_info_file,
+            &parsed_a,
+            Some(rustc_vv),
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+        )
+        .expect("discover from .d");
+        let snapshot = discovered.snapshot.as_ref().expect("snapshot recorded");
+
+        let entry_dir = root.join("cache-entry");
+        std::fs::create_dir_all(&entry_dir).expect("entry dir");
+        std::fs::write(
+            entry_dir.join(DEP_INFO_INPUTS_FILE_NAME),
+            serde_json::to_vec(snapshot).expect("encode snapshot"),
+        )
+        .expect("write snapshot");
+
+        // Same inputs at a relocated OUT_DIR match without spawning rustc.
+        let mut parsed_b = parsed_a;
+        parsed_b.build_script_out_dir = Some(out_b.clone());
+        let env_b = InvocationEnv::in_dir(&root)
+            .with_var("CARGO_MANIFEST_DIR", pkg.to_str().expect("utf8"))
+            .with_var("OUT_DIR", out_b.to_str().expect("utf8"))
+            .with_var("MIME_PATH", out_b.join("gen.rs").to_str().expect("utf8"));
+        match try_match_dep_info_snapshots_blocking(
+            std::slice::from_ref(&entry_dir),
+            rustc_vv,
+            &parsed_b,
+            &env_b,
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+        ) {
+            DirectSnapshotLookup::Matched(matched) => {
+                assert_eq!(matched.source_digest, discovered.source_digest);
+                assert_eq!(matched.out_dir_digest, discovered.out_dir_digest);
+            }
+            other => {
+                panic!("expected direct snapshot match across relocated OUT_DIR, got {other:?}")
+            }
+        }
+
+        // Editing the relocated OUT_DIR file invalidates the snapshot.
+        std::fs::write(out_b.join("gen.rs"), "99\n").expect("edit gen_b");
+        let hashes_after_out = ToolchainFileHashCache::default();
+        assert!(matches!(
+            try_match_dep_info_snapshots_blocking(
+                std::slice::from_ref(&entry_dir),
+                rustc_vv,
+                &parsed_b,
+                &env_b,
+                &hashes_after_out,
+                Some(&pkg),
+                Some(&root),
+            ),
+            DirectSnapshotLookup::AllMismatched
+        ));
+
+        // Restoring gen_b and editing src/lib.rs also invalidates the snapshot.
+        std::fs::write(out_b.join("gen.rs"), "42\n").expect("restore gen_b");
+        std::fs::write(src.join("lib.rs"), "pub const GEN: u32 = 1;\n").expect("edit lib.rs");
+        let hashes_after_src = ToolchainFileHashCache::default();
+        assert!(matches!(
+            try_match_dep_info_snapshots_blocking(
+                std::slice::from_ref(&entry_dir),
+                rustc_vv,
+                &parsed_b,
+                &env_b,
+                &hashes_after_src,
+                Some(&pkg),
+                Some(&root),
+            ),
+            DirectSnapshotLookup::AllMismatched
+        ));
+
+        // A candidate entry without a snapshot file falls back to NeedProbe.
+        let legacy_entry = root.join("legacy-entry");
+        std::fs::create_dir_all(&legacy_entry).expect("legacy dir");
+        assert!(matches!(
+            try_match_dep_info_snapshots_blocking(
+                &[entry_dir, legacy_entry],
+                rustc_vv,
+                &parsed_b,
+                &env_b,
+                &hashes_after_src,
+                Some(&pkg),
+                Some(&root),
+            ),
+            DirectSnapshotLookup::NeedProbe
+        ));
     }
 }

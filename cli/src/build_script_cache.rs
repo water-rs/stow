@@ -2583,12 +2583,14 @@ async fn collect_confinement_grants(
     }
     #[cfg(target_os = "linux")]
     {
-        // Standard immutable OS runtime data outside `heel`'s `/usr/{bin,lib,libexec}`
-        // rules: Ubuntu 26.04's `uutils` coreutils reads Fluent `.ftl` catalogs under
-        // `/usr/share/coreutils` or `/usr/share/locales`, and POSIX tools consult
-        // locale/timezone/terminfo tables. `/usr/share/pkgconfig` and `/usr/share/cmake`
-        // remain strictly denied.
+        // Standard immutable OS runtime data and C headers outside `heel`'s
+        // `/usr/{bin,lib,libexec}` strict rules: glibc/kernel headers under
+        // `/usr/include` (parallel to `apple_sdk_path` on macOS), Ubuntu
+        // `uutils` Fluent `.ftl` catalogs under `/usr/share/coreutils` or
+        // `/usr/share/locales`, and POSIX locale/timezone/terminfo tables.
+        // `/usr/share/pkgconfig` and `/usr/share/cmake` remain ungranted.
         for runtime_dir in [
+            "/usr/include",
             "/usr/share/coreutils",
             "/usr/share/locales",
             "/usr/share/locale",
@@ -2599,7 +2601,8 @@ async fn collect_confinement_grants(
         }
         // When `/usr/bin/ld` symlinks into `/usr/local/bin/mold` (e.g. Linux mold
         // installations), grant only that canonical linker binary so C link probes
-        // inside confinement succeed while `/usr/local/{include,lib}` stay denied.
+        // inside confinement succeed while custom entries under `/usr/local/{include,lib}`
+        // remain denied.
         if let Ok(canon_ld) = fs::canonicalize("/usr/bin/ld")
             && canon_ld.starts_with("/usr/local")
         {
@@ -2627,6 +2630,52 @@ async fn collect_confinement_grants(
     .map_err(|error| format!("resolve confinement grants: {error}"))
 }
 
+#[cfg(target_os = "linux")]
+fn collect_direct_children_to_deny(
+    dir: &Path,
+    resolved_grants: &[(heel::ResolvedPath, heel::Access)],
+) -> Vec<PathBuf> {
+    let path_overlaps_grant = |path: &Path| {
+        resolved_grants.iter().any(|(resolved, _)| {
+            resolved.as_path().starts_with(path) || path.starts_with(resolved.as_path())
+        })
+    };
+    if !dir.exists() || path_overlaps_grant(dir) {
+        return Vec::new();
+    }
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            let mut children = Vec::new();
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let child = entry.path();
+                        if !path_overlaps_grant(&child) {
+                            children.push(child);
+                        }
+                    }
+                    Err(_) => return vec![dir.to_path_buf()],
+                }
+            }
+            children.sort();
+            children
+        }
+        Err(_) => vec![dir.to_path_buf()],
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn deny_direct_children_or_dir(
+    mut denylist: heel::ReadDenylist,
+    dir: &Path,
+    resolved_grants: &[(heel::ResolvedPath, heel::Access)],
+) -> heel::ReadDenylist {
+    for path in collect_direct_children_to_deny(dir, resolved_grants) {
+        denylist = denylist.deny(path);
+    }
+    denylist
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn build_confinement_denylist(
     resolved_grants: &[(heel::ResolvedPath, heel::Access)],
@@ -2639,6 +2688,31 @@ fn build_confinement_denylist(
         }
         let canon_prefix =
             fs::canonicalize(prefix_path).unwrap_or_else(|_| prefix_path.to_path_buf());
+        #[cfg(target_os = "linux")]
+        if pkg_prefix == "/usr/local" {
+            // Linux GCC probes `/usr/local/include/stdc-predef.h` before
+            // `/usr/include` on every C compile, and the linker probes
+            // `/usr/local/lib`. Denying the empty directory itself turns those
+            // probes into `EACCES` + `DenialRecorder` denials. Deny existing
+            // direct children of `include`/`lib`/`lib64` instead so absent
+            // standard headers return `ENOENT` while any host-installed header
+            // or library still fails closed to uncached passthrough.
+            for sub in ["include", "lib", "lib64"] {
+                denylist =
+                    deny_direct_children_or_dir(denylist, &canon_prefix.join(sub), resolved_grants);
+            }
+            for sub in ["share/pkgconfig", "share/cmake"] {
+                let sub_path = canon_prefix.join(sub);
+                if sub_path.exists()
+                    && !resolved_grants
+                        .iter()
+                        .any(|(resolved, _)| resolved.as_path().starts_with(&sub_path))
+                {
+                    denylist = denylist.deny(sub_path);
+                }
+            }
+            continue;
+        }
         let grant_under_prefix = resolved_grants
             .iter()
             .any(|(resolved, _)| resolved.as_path().starts_with(&canon_prefix));
@@ -2853,6 +2927,27 @@ async fn run_confined_build_script(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn filter_path_var(
+    value: &OsStr,
+    output_roots: &OutputRoots,
+    strip_heel_shims: bool,
+) -> Option<String> {
+    let kept: Vec<PathBuf> = std::env::split_paths(value)
+        .filter(|entry| {
+            !entry.as_os_str().is_empty()
+                && !path_within_output_roots(entry, output_roots)
+                && (!strip_heel_shims || !is_heel_shim_path_entry(entry))
+        })
+        .collect();
+    if kept.is_empty() && !strip_heel_shims {
+        return None;
+    }
+    std::env::join_paths(kept)
+        .ok()
+        .and_then(|joined| joined.to_str().map(str::to_owned))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn sanitize_sandbox_env(
     invocation_env: &[(OsString, OsString)],
     sandbox_tmp_dir: &Path,
@@ -2876,7 +2971,15 @@ fn sanitize_sandbox_env(
 
         if env_name::eq_any(
             key,
-            &["TMPDIR", "TEMP", "TMP", "TEMPDIR", "CARGO_TARGET_TMPDIR"],
+            &[
+                "TMPDIR",
+                "TEMP",
+                "TMP",
+                "TEMPDIR",
+                "CARGO_TARGET_TMPDIR",
+                "CARGO_MAKEFLAGS",
+                "MAKELEVEL",
+            ],
         ) {
             continue;
         }
@@ -2922,33 +3025,16 @@ fn sanitize_sandbox_env(
                 "DYLD_FALLBACK_LIBRARY_PATH",
             ],
         ) {
-            let kept: Vec<PathBuf> = std::env::split_paths(v)
-                .filter(|entry| {
-                    !entry.as_os_str().is_empty() && !path_within_output_roots(entry, output_roots)
-                })
-                .collect();
-            if !kept.is_empty()
-                && let Ok(joined) = std::env::join_paths(kept)
-                && let Some(joined_str) = joined.to_str()
-            {
-                out.push((key.to_owned(), joined_str.to_owned()));
+            if let Some(joined) = filter_path_var(v, output_roots, false) {
+                out.push((key.to_owned(), joined));
             }
             continue;
         }
-        if env_name::eq(key, "PATH") {
-            let kept: Vec<PathBuf> = std::env::split_paths(v)
-                .filter(|entry| {
-                    !entry.as_os_str().is_empty()
-                        && !path_within_output_roots(entry, output_roots)
-                        && (!heel_sandboxed || !is_heel_shim_path_entry(entry))
-                })
-                .collect();
-            if let Ok(joined) = std::env::join_paths(kept)
-                && let Some(joined_str) = joined.to_str()
-            {
-                out.push((key.to_owned(), joined_str.to_owned()));
-                continue;
-            }
+        if env_name::eq(key, "PATH")
+            && let Some(joined) = filter_path_var(v, output_roots, heel_sandboxed)
+        {
+            out.push((key.to_owned(), joined));
+            continue;
         }
         out.push((key.to_owned(), val.to_owned()));
     }
@@ -4639,5 +4725,64 @@ mod tests {
             "file-read-data",
             "/Users/example/secret.txt",
         )));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn sanitize_sandbox_env_strips_cargo_makeflags_and_makelevel() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let roots = OutputRoots::new(tmp.path().join("target"), None);
+        let env = vec![
+            (
+                OsString::from("CARGO_MAKEFLAGS"),
+                OsString::from("-j --jobserver-fds=3,5 --jobserver-auth=3,5"),
+            ),
+            (OsString::from("MAKELEVEL"), OsString::from("1")),
+            (OsString::from("MAKEFLAGS"), OsString::from("-s")),
+            (OsString::from("CC"), OsString::from("/usr/bin/cc")),
+        ];
+        let sanitized = super::sanitize_sandbox_env(&env, tmp.path(), &roots).expect("sanitized");
+        assert!(
+            !sanitized.iter().any(|(k, _)| k == "CARGO_MAKEFLAGS"),
+            "CARGO_MAKEFLAGS carries closed jobserver fds and must be stripped"
+        );
+        assert!(
+            !sanitized.iter().any(|(k, _)| k == "MAKELEVEL"),
+            "MAKELEVEL must be stripped"
+        );
+        assert!(
+            sanitized.iter().any(|(k, v)| k == "MAKEFLAGS" && v == "-s"),
+            "explicit MAKEFLAGS must be preserved"
+        );
+        assert!(
+            sanitized
+                .iter()
+                .any(|(k, v)| k == "CC" && v == "/usr/bin/cc")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_deny_direct_children_allows_empty_dir_probes_and_denies_existing_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let empty_dir = tmp.path().join("empty");
+        let populated_dir = tmp.path().join("populated");
+        std::fs::create_dir_all(&empty_dir).expect("empty dir");
+        std::fs::create_dir_all(&populated_dir).expect("populated dir");
+        let custom_header = populated_dir.join("custom.h");
+        std::fs::write(&custom_header, "/* host header */").expect("write custom header");
+
+        let empty_denied = super::collect_direct_children_to_deny(&empty_dir, &[]);
+        assert!(
+            empty_denied.is_empty(),
+            "empty directory should add no denylist paths: {empty_denied:?}"
+        );
+
+        let populated_denied = super::collect_direct_children_to_deny(&populated_dir, &[]);
+        assert_eq!(
+            populated_denied,
+            vec![custom_header],
+            "existing child entry must be denied while leaving the parent directory traversable"
+        );
     }
 }

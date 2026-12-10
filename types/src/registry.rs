@@ -276,6 +276,7 @@ pub fn oci_reference(key: &ArtifactKey, c_metadata: &str) -> String {
         crate::artifact::ArtifactKind::Rlib => "",
         crate::artifact::ArtifactKind::Dylib => "-dy",
         crate::artifact::ArtifactKind::ProcMacro => "-pm",
+        crate::artifact::ArtifactKind::Cdylib => "-cd",
         crate::artifact::ArtifactKind::Staticlib => "-sl",
         crate::artifact::ArtifactKind::BuildScript => "-bs",
     };

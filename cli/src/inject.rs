@@ -229,6 +229,18 @@ pub async fn materialize_local_build_stable_aliases(
     .await?;
     materialize_optional_local_alias(
         parsed
+            .output_cdylib_path(host)
+            .map_err(stow_types::error::Error::msg)?,
+        stable_parsed
+            .output_cdylib_path(host)
+            .map_err(stow_types::error::Error::msg)?,
+        false,
+        writers,
+        exec_write_gate,
+    )
+    .await?;
+    materialize_optional_local_alias(
+        parsed
             .output_staticlib_path(host)
             .map_err(stow_types::error::Error::msg)?,
         stable_parsed
@@ -278,6 +290,18 @@ async fn materialize_cached_bundle_stable_aliases(
             .output_linked_image_path(host)
             .map_err(stow_types::error::Error::msg)?,
         parsed.is_build_script(),
+        writers,
+        exec_write_gate,
+    )
+    .await?;
+    materialize_optional_local_alias(
+        parsed
+            .output_cdylib_path(host)
+            .map_err(stow_types::error::Error::msg)?,
+        stable_parsed
+            .output_cdylib_path(host)
+            .map_err(stow_types::error::Error::msg)?,
+        false,
         writers,
         exec_write_gate,
     )
@@ -350,6 +374,10 @@ pub fn expected_output_path(
         parsed.output_rlib_path()
     } else if file.media_type == stow_types::bundle::STOW_RMETA_MEDIA_TYPE {
         parsed.output_rmeta_path()
+    } else if file.media_type == stow_types::bundle::STOW_CDYLIB_MEDIA_TYPE {
+        parsed
+            .output_cdylib_path(host)
+            .map_err(stow_types::error::Error::msg)?
     } else if file.media_type == stow_types::bundle::STOW_STATICLIB_MEDIA_TYPE {
         parsed
             .output_staticlib_path(host)

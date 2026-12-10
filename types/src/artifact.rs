@@ -78,6 +78,8 @@ pub enum ArtifactKind {
     /// Dynamic library for proc-macro crates (compiled for HOST).
     /// Contains .so (Linux), .dylib (macOS), or .dll (Windows).
     ProcMacro,
+    /// C-ABI dynamic library (`lib*.so` / `lib*.dylib` / `*.dll`, local cache only).
+    Cdylib,
     /// C-ABI static library (`lib*.a` / `*.lib`, local cache only).
     Staticlib,
     /// A crate's build-script executable (compiled for the HOST): an
@@ -96,6 +98,7 @@ impl ArtifactKind {
             Self::Rlib => "rlib",
             Self::Dylib => "dylib",
             Self::ProcMacro => "proc-macro",
+            Self::Cdylib => "cdylib",
             Self::Staticlib => "staticlib",
             Self::BuildScript => "build-script",
         }
@@ -109,6 +112,7 @@ impl ArtifactKind {
             Self::Rlib,
             Self::Dylib,
             Self::ProcMacro,
+            Self::Cdylib,
             Self::Staticlib,
             Self::BuildScript,
         ]

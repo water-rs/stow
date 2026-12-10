@@ -33,7 +33,29 @@ pub fn read_build_script_directives(
     crate_name: &str,
     out_dir: &Path,
 ) -> crate::error::Result<Vec<String>> {
-    RunDir::open(crate_name, out_dir)?.read_directives(crate_name)
+    let directives = RunDir::open(crate_name, out_dir)?.read_directives(crate_name)?;
+    Ok(directives
+        .into_iter()
+        .map(|line| normalize_build_script_directive(&line, out_dir))
+        .collect())
+}
+
+fn normalize_build_script_directive(line: &str, out_dir: &Path) -> String {
+    let Some((prefix, rest)) = line
+        .strip_prefix("cargo::rustc-env=")
+        .map(|rest| ("cargo::rustc-env=", rest))
+        .or_else(|| {
+            line.strip_prefix("cargo:rustc-env=")
+                .map(|rest| ("cargo:rustc-env=", rest))
+        })
+    else {
+        return line.to_owned();
+    };
+    let Some((key, value)) = rest.split_once('=') else {
+        return line.to_owned();
+    };
+    let normalized = crate::rustc::normalize_out_dir_env_value(value, Some(out_dir));
+    format!("{prefix}{key}={normalized}")
 }
 
 /// The directory of one build script run, which holds its `OUT_DIR` and
@@ -280,6 +302,32 @@ mod tests {
             error.to_string().contains(&out_dir.display().to_string())
                 && error.to_string().contains("cargo's build-directory layout"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn read_build_script_directives_normalizes_out_dir_rustc_env_paths() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (build_dir, stdout) = run_dir(root.path(), Layout::Shared);
+        let out_dir = build_dir.join("out");
+        std::fs::create_dir(&out_dir).expect("out dir");
+        let generated = out_dir.join("mime_types_generated.rs");
+        std::fs::write(
+            &stdout,
+            format!(
+                "cargo:rustc-env=MIME_TYPES_GENERATED_PATH={}\ncargo:rustc-env=STATIC_VALUE=plain\n",
+                generated.display()
+            ),
+        )
+        .expect("write stdout");
+
+        let directives = read_build_script_directives("mime_guess", &out_dir).expect("directives");
+        assert_eq!(
+            directives,
+            vec![
+                "cargo:rustc-env=MIME_TYPES_GENERATED_PATH=$OUT_DIR/mime_types_generated.rs",
+                "cargo:rustc-env=STATIC_VALUE=plain",
+            ]
         );
     }
 
