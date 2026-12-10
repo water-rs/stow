@@ -343,6 +343,7 @@ impl ParsedRustcArgs {
             }
             if is_custom_target_json(target)
                 && (self.produces_dynamic_library()
+                    || self.produces_cdylib()
                     || self.produces_staticlib()
                     || self.is_build_script())
             {
@@ -375,17 +376,22 @@ impl ParsedRustcArgs {
 
     /// Whether every declared `--crate-type` is one stow can restore (either
     /// a single build-script `bin`, or a non-empty list whose members are all
-    /// in `{"lib", "rlib", "dylib", "proc-macro", "staticlib"}`).
+    /// in `{"lib", "rlib", "dylib", "proc-macro", "cdylib", "staticlib"}`,
+    /// excluding `cdylib` combined with `dylib`/`proc-macro` which share the
+    /// same dynamic-library filename).
     #[must_use]
     pub fn all_crate_types_restorable(&self) -> bool {
         if self.is_build_script() {
             return true;
         }
+        if self.produces_cdylib() && self.produces_dynamic_library() {
+            return false;
+        }
         !self.crate_types.is_empty()
             && self.crate_types.iter().all(|kind| {
                 matches!(
                     kind.as_str(),
-                    "lib" | "rlib" | "dylib" | "proc-macro" | "staticlib"
+                    "lib" | "rlib" | "dylib" | "proc-macro" | "cdylib" | "staticlib"
                 )
             })
     }
@@ -451,6 +457,7 @@ impl ParsedRustcArgs {
             || self.target.as_deref().is_some_and(is_custom_target_json);
         if custom_target
             && (self.produces_dynamic_library()
+                || self.produces_cdylib()
                 || self.produces_staticlib()
                 || self.is_build_script())
         {
@@ -491,9 +498,11 @@ impl ParsedRustcArgs {
             Err(reason) => UnitClass::Uncached(reason),
             Ok(source) => {
                 let effective_target = self.target.as_deref().unwrap_or(target);
-                let apple_dylib = effective_target.contains("-apple-") && self.produces_dylib();
+                let apple_dylib = effective_target.contains("-apple-")
+                    && (self.produces_dylib() || self.produces_cdylib());
                 let local_only = !extra_codegen.is_empty()
                     || primary_package
+                    || self.produces_cdylib()
                     || self.produces_staticlib()
                     || self.has_bundled_static_lib()
                     || self.has_consumer_lint_override()
@@ -654,7 +663,7 @@ impl ParsedRustcArgs {
         let is_msvc = effective_target.ends_with("-msvc");
 
         if is_windows {
-            if self.produces_dylib() {
+            if self.produces_dylib() || self.produces_cdylib() {
                 return Some(UncachedReason::UncapturedSidecar(
                     "windows-dylib-import-lib".to_owned(),
                 ));
@@ -717,6 +726,12 @@ impl ParsedRustcArgs {
         self.crate_types
             .iter()
             .any(|kind| kind == "proc-macro" || kind == "dylib")
+    }
+
+    /// Whether any `--crate-type` is `cdylib`.
+    #[must_use]
+    pub fn produces_cdylib(&self) -> bool {
+        self.crate_types.iter().any(|kind| kind == "cdylib")
     }
 
     /// Whether any `--crate-type` is `staticlib`.
@@ -881,6 +896,28 @@ impl ParsedRustcArgs {
         ))))
     }
 
+    /// Path of the emitted `cdylib` dynamic library under `--out-dir`
+    /// (`lib<name><extra-filename>.so` / `.dylib` / `<name><extra-filename>.dll`),
+    /// or `Ok(None)` when the invocation produces no cdylib.
+    ///
+    /// # Errors
+    /// Returns an error when a cdylib is produced without `--out-dir` or
+    /// the target triple is unparseable or has an unsupported binary format.
+    pub fn output_cdylib_path(&self, host: &str) -> Result<Option<PathBuf>, String> {
+        if !self.produces_cdylib() {
+            return Ok(None);
+        }
+        let out_dir = self
+            .out_dir
+            .as_ref()
+            .ok_or_else(|| "cdylib output requires --out-dir".to_owned())?;
+        let (prefix, extension) = dynamic_library_naming(self.target.as_deref().unwrap_or(host))?;
+        Ok(Some(out_dir.join(format!(
+            "{prefix}{}{}.{}",
+            self.crate_name, self.extra_filename, extension
+        ))))
+    }
+
     /// Path of the emitted `staticlib` archive under `--out-dir`
     /// (`<name><extra-filename>.lib` on Windows MSVC;
     /// `lib<name><extra-filename>.a` elsewhere), or `Ok(None)` when the
@@ -920,6 +957,9 @@ impl ParsedRustcArgs {
             return Ok(Some(path));
         }
         if let Some(path) = self.output_dynamic_library_path(host)? {
+            return Ok(Some(path));
+        }
+        if let Some(path) = self.output_cdylib_path(host)? {
             return Ok(Some(path));
         }
         self.output_staticlib_path(host)
@@ -1061,13 +1101,72 @@ pub fn is_ephemeral_out_dir_env(name: &str) -> bool {
     crate::env_name::eq(name, "OUT_DIR")
 }
 
+/// Canonical placeholder replacing an invocation's ephemeral `OUT_DIR` prefix
+/// in `cargo:rustc-env=KEY=VAL` directives and `# env-dep:` records.
+pub const OUT_DIR_ENV_PLACEHOLDER: &str = "$OUT_DIR";
+
+/// Normalize an environment variable value rooted at `out_dir` to `$OUT_DIR`.
+///
+/// Exact matches become `$OUT_DIR` and descendant paths become `$OUT_DIR/<rel>`
+/// using forward slashes. Values outside `out_dir` are returned unchanged.
+#[must_use]
+pub fn normalize_out_dir_env_value(value: &str, out_dir: Option<&std::path::Path>) -> String {
+    let Some(out_dir) = out_dir else {
+        return value.to_owned();
+    };
+    let strip_against = |root: &std::path::Path| -> Option<String> {
+        let root_str = root.to_str()?;
+        let root_trimmed = root_str.trim_end_matches(['/', '\\']);
+        if root_trimmed.is_empty() {
+            return None;
+        }
+        if value == root_trimmed || value == root_str {
+            return Some(OUT_DIR_ENV_PLACEHOLDER.to_owned());
+        }
+        let rest = value.strip_prefix(root_trimmed)?;
+        let rel = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\'))?;
+        let unix_rel = rel.replace('\\', "/");
+        Some(format!("{OUT_DIR_ENV_PLACEHOLDER}/{unix_rel}"))
+    };
+    if let Some(normalized) = strip_against(out_dir) {
+        return normalized;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(canonical) = std::fs::canonicalize(out_dir)
+        && canonical != out_dir
+        && let Some(normalized) = strip_against(&canonical)
+    {
+        return normalized;
+    }
+    value.to_owned()
+}
+
 /// Parse every `# env-dep:` line in a rustc `.d` dep-info file, excluding
 /// Cargo's ephemeral per-target-directory `OUT_DIR`.
 #[must_use]
 pub fn parse_tracked_env_deps(dep_info: &str) -> Vec<EnvDep> {
+    parse_tracked_env_deps_with_out_dir(dep_info, None)
+}
+
+/// Parse `# env-dep:` lines in a rustc `.d` dep-info file, normalizing `out_dir`.
+///
+/// Excludes Cargo's ephemeral `OUT_DIR` and normalizes any value rooted under
+/// `out_dir` to `$OUT_DIR/...` so crates like `mime_guess` match across build
+/// directories and between CI and local machines.
+#[must_use]
+pub fn parse_tracked_env_deps_with_out_dir(
+    dep_info: &str,
+    out_dir: Option<&std::path::Path>,
+) -> Vec<EnvDep> {
     parse_dep_info_env_deps(dep_info)
         .into_iter()
         .filter(|dep| !is_ephemeral_out_dir_env(&dep.name))
+        .map(|mut dep| {
+            if let Some(value) = dep.value.as_mut() {
+                *value = normalize_out_dir_env_value(value, out_dir);
+            }
+            dep
+        })
         .collect()
 }
 
@@ -2900,19 +2999,47 @@ src/lib.rs:\n\
         .expect("parser should succeed");
 
         assert!(parsed.produces_rlib(), "the rlib output is what is cached");
+        assert!(parsed.produces_cdylib(), "cdylib output is also captured");
         assert_eq!(
             parsed.link_options_reaching_the_linker(),
             vec!["link-arg=-L/opt/custom/lib".to_owned()],
             "a lib+cdylib unit dropped the link option from its key"
         );
         assert!(
-            !parsed.is_restorable_artifact(),
-            "mixed lib+cdylib produces a cdylib stow does not restore"
+            parsed.is_restorable_artifact(),
+            "mixed lib+cdylib is restorable as a local-only artifact"
+        );
+        assert!(matches!(
+            parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+            UnitClass::Keyed {
+                local_only: true,
+                ..
+            }
+        ));
+
+        let conflicting = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "ffi_thing",
+            "--crate-type",
+            "dylib",
+            "--crate-type",
+            "cdylib",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--out-dir",
+            "/tmp/out",
+            "-C",
+            "metadata=abc123",
+        ]))
+        .expect("parser should succeed");
+        assert!(
+            !conflicting.is_restorable_artifact(),
+            "dylib+cdylib collides on the same dynamic library output path"
         );
         assert_eq!(
-            parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
+            conflicting.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
             UnitClass::Uncached(UncachedReason::UnrestorableCrateType(
-                "lib,cdylib".to_owned()
+                "dylib,cdylib".to_owned()
             ))
         );
     }

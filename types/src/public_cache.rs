@@ -808,6 +808,12 @@ fn parsed_artifact_kind(parsed: &ParsedRustcArgs) -> crate::error::Result<Artifa
     }
     if crate_types
         .iter()
+        .any(|crate_type| matches!(crate_type, RustCrateType::Cdylib))
+    {
+        return Ok(ArtifactKind::Cdylib);
+    }
+    if crate_types
+        .iter()
         .any(|crate_type| matches!(crate_type, RustCrateType::Staticlib))
     {
         return Ok(ArtifactKind::Staticlib);

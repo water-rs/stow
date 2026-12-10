@@ -1219,7 +1219,10 @@ async fn captured_env_deps(
     let dep_info = async_fs::read_to_string(&dep_info_path)
         .await
         .wrap_err_with(|| format!("read dep-info {}", dep_info_path.display()))?;
-    Ok(stow_types::rustc::parse_tracked_env_deps(&dep_info))
+    Ok(stow_types::rustc::parse_tracked_env_deps_with_out_dir(
+        &dep_info,
+        parsed.build_script_out_dir.as_deref(),
+    ))
 }
 
 async fn load_recorded_dependencies(
