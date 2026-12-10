@@ -2393,6 +2393,23 @@ fn normalize_env_value_for_key<'a>(
     std::borrow::Cow::Owned(joined)
 }
 
+/// Per-session SSH/terminal environment variables stripped from confined
+/// build-script executions and excluded from the build-script cache key so
+/// reconnecting SSH or opening a new terminal/tmux pane never busts cached
+/// crates.io build scripts.
+const VOLATILE_SESSION_ENV_VARS: &[&str] = &[
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "SSH_AUTH_SOCK",
+    "TMUX",
+    "TMUX_PANE",
+    "TERM_SESSION_ID",
+    "ITERM_SESSION_ID",
+    "WINDOWID",
+    "GPG_TTY",
+];
+
 const EXCLUDED_ENV_VAR_NAMES: &[&str] = &[
     "OUT_DIR",
     "NUM_JOBS",
@@ -2444,6 +2461,7 @@ fn is_excluded_env_var_name(s: &str, case_insensitive: bool) -> bool {
     }
     EXCLUDED_ENV_VAR_NAMES
         .iter()
+        .chain(VOLATILE_SESSION_ENV_VARS.iter())
         .any(|&excluded| eq(s, excluded))
 }
 
@@ -2794,9 +2812,19 @@ async fn run_confined_build_script(
             };
         }
     };
+    let sandbox_home = sandbox.working_dir().join("home");
+    let sandbox_home_for_create = sandbox_home.clone();
+    if let Err(error) = smol::unblock(move || fs::create_dir_all(&sandbox_home_for_create)).await {
+        return ConfinedRunResult::Unavailable {
+            reason: format!("prepare confined sandbox HOME: {error}"),
+        };
+    }
+    let rustup_home = toolchain.rustup_home();
     let Some(sanitized_env) = sanitize_sandbox_env(
         &prepared.invocation_env,
         sandbox.working_dir(),
+        &sandbox_home,
+        rustup_home.as_deref(),
         output_roots,
     ) else {
         return ConfinedRunResult::Unavailable {
@@ -2948,13 +2976,110 @@ fn filter_path_var(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_stripped_sandbox_env_key(key: &str, value: &OsStr, heel_sandboxed: bool) -> bool {
+    if env_name::eq_any(
+        key,
+        &[
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "TEMPDIR",
+            "CARGO_TARGET_TMPDIR",
+            "CARGO_MAKEFLAGS",
+            "MAKELEVEL",
+            // Redirect per-user config roots into the confined sandbox home so
+            // standard tools spawned by build scripts (`git`, Debian `print` /
+            // `run-mailcap`, `cmake`, `python`) probe empty sandbox paths
+            // instead of hitting strict read denials on host dotfiles such as
+            // `$HOME/.gitconfig` or `$HOME/.mailcap`.
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+            "MAILCAPS",
+        ],
+    ) {
+        return true;
+    }
+    if env_name::eq_any(key, VOLATILE_SESSION_ENV_VARS) {
+        return true;
+    }
+    if key.len() >= 5 && key[..5].eq_ignore_ascii_case("HEEL_") {
+        return true;
+    }
+    if key.len() >= 5
+        && key[..5].eq_ignore_ascii_case("STOW_")
+        && !env_name::eq(key, "STOW_REAL_CC")
+        && !env_name::eq(key, "STOW_REAL_CXX")
+    {
+        return true;
+    }
+    if heel_sandboxed && is_proxy_env_var(key) && is_loopback_http_proxy(value) {
+        return true;
+    }
+    if env_name::eq(key, "RUSTC_WRAPPER") && is_stow_rustc_wrapper(value) {
+        return true;
+    }
+    env_name::eq_any(
+        key,
+        &["CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"],
+    ) && is_stow_cc_shim(value)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn push_confined_sandbox_dirs_env(
+    out: &mut Vec<(String, String)>,
+    sandbox_tmp_dir: &Path,
+    sandbox_home_dir: &Path,
+    rustup_home: Option<&Path>,
+    has_explicit_rustup_home: bool,
+) -> Option<()> {
+    let tmp_str = sandbox_tmp_dir.to_str()?.to_owned();
+    let home_str = sandbox_home_dir.to_str()?.to_owned();
+    let xdg_config_str = sandbox_home_dir.join(".config").to_str()?.to_owned();
+    let xdg_cache_str = sandbox_home_dir.join(".cache").to_str()?.to_owned();
+    let xdg_data_str = sandbox_home_dir
+        .join(".local")
+        .join("share")
+        .to_str()?
+        .to_owned();
+    let xdg_state_str = sandbox_home_dir
+        .join(".local")
+        .join("state")
+        .to_str()?
+        .to_owned();
+    if !has_explicit_rustup_home && let Some(dir) = rustup_home {
+        out.push(("RUSTUP_HOME".to_owned(), dir.to_str()?.to_owned()));
+    }
+    for tmp_key in ["TMPDIR", "TEMP", "TMP", "TEMPDIR"] {
+        out.push((tmp_key.to_owned(), tmp_str.clone()));
+    }
+    out.push(("HOME".to_owned(), home_str));
+    out.push(("XDG_CONFIG_HOME".to_owned(), xdg_config_str));
+    out.push(("XDG_CACHE_HOME".to_owned(), xdg_cache_str));
+    out.push(("XDG_DATA_HOME".to_owned(), xdg_data_str));
+    out.push(("XDG_STATE_HOME".to_owned(), xdg_state_str));
+    out.push(("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()));
+    out.push(("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()));
+    out.push(("MAILCAPS".to_owned(), "/dev/null".to_owned()));
+    Some(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn sanitize_sandbox_env(
     invocation_env: &[(OsString, OsString)],
     sandbox_tmp_dir: &Path,
+    sandbox_home_dir: &Path,
+    rustup_home: Option<&Path>,
     output_roots: &OutputRoots,
 ) -> Option<Vec<(String, String)>> {
-    let tmp_str = sandbox_tmp_dir.to_str()?.to_owned();
     let heel_sandboxed = lookup_env(invocation_env, "HEEL_IPC_ENDPOINT").is_some();
+    let has_explicit_rustup_home =
+        lookup_env(invocation_env, "RUSTUP_HOME").is_some_and(|value| !value.is_empty());
     let real_cc = lookup_env(invocation_env, "STOW_REAL_CC")
         .and_then(OsStr::to_str)
         .filter(|s| !s.is_empty())
@@ -2964,46 +3089,12 @@ fn sanitize_sandbox_env(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let mut out = Vec::with_capacity(invocation_env.len() + 4);
+    let mut out = Vec::with_capacity(invocation_env.len() + 13);
     for (k, v) in invocation_env {
         let key = k.to_str()?;
         let val = v.to_str()?;
 
-        if env_name::eq_any(
-            key,
-            &[
-                "TMPDIR",
-                "TEMP",
-                "TMP",
-                "TEMPDIR",
-                "CARGO_TARGET_TMPDIR",
-                "CARGO_MAKEFLAGS",
-                "MAKELEVEL",
-            ],
-        ) {
-            continue;
-        }
-        if key.len() >= 5 && key[..5].eq_ignore_ascii_case("HEEL_") {
-            continue;
-        }
-        if key.len() >= 5
-            && key[..5].eq_ignore_ascii_case("STOW_")
-            && !env_name::eq(key, "STOW_REAL_CC")
-            && !env_name::eq(key, "STOW_REAL_CXX")
-        {
-            continue;
-        }
-        if heel_sandboxed && is_proxy_env_var(key) && is_loopback_http_proxy(v) {
-            continue;
-        }
-        if env_name::eq(key, "RUSTC_WRAPPER") && is_stow_rustc_wrapper(v) {
-            continue;
-        }
-        if env_name::eq_any(
-            key,
-            &["CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"],
-        ) && is_stow_cc_shim(v)
-        {
+        if is_stripped_sandbox_env_key(key, v, heel_sandboxed) {
             continue;
         }
         if is_stow_cc_shim(v) {
@@ -3038,9 +3129,13 @@ fn sanitize_sandbox_env(
         }
         out.push((key.to_owned(), val.to_owned()));
     }
-    for tmp_key in ["TMPDIR", "TEMP", "TMP", "TEMPDIR"] {
-        out.push((tmp_key.to_owned(), tmp_str.clone()));
-    }
+    push_confined_sandbox_dirs_env(
+        &mut out,
+        sandbox_tmp_dir,
+        sandbox_home_dir,
+        rustup_home,
+        has_explicit_rustup_home,
+    )?;
     Some(out)
 }
 
@@ -4731,6 +4826,7 @@ mod tests {
     #[test]
     fn sanitize_sandbox_env_strips_cargo_makeflags_and_makelevel() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        let sandbox_home = tmp.path().join("home");
         let roots = OutputRoots::new(tmp.path().join("target"), None);
         let env = vec![
             (
@@ -4741,7 +4837,8 @@ mod tests {
             (OsString::from("MAKEFLAGS"), OsString::from("-s")),
             (OsString::from("CC"), OsString::from("/usr/bin/cc")),
         ];
-        let sanitized = super::sanitize_sandbox_env(&env, tmp.path(), &roots).expect("sanitized");
+        let sanitized = super::sanitize_sandbox_env(&env, tmp.path(), &sandbox_home, None, &roots)
+            .expect("sanitized");
         assert!(
             !sanitized.iter().any(|(k, _)| k == "CARGO_MAKEFLAGS"),
             "CARGO_MAKEFLAGS carries closed jobserver fds and must be stripped"
@@ -4759,6 +4856,109 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "CC" && v == "/usr/bin/cc")
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn sanitize_sandbox_env_isolates_home_xdg_and_pins_rustup_home() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sandbox_home = tmp.path().join("home");
+        let rustup_home = tmp.path().join("rustup");
+        let roots = OutputRoots::new(tmp.path().join("target"), None);
+        let env = vec![
+            (OsString::from("HOME"), OsString::from("/home/alice")),
+            (
+                OsString::from("XDG_CONFIG_HOME"),
+                OsString::from("/home/alice/.config"),
+            ),
+            (
+                OsString::from("GIT_CONFIG_GLOBAL"),
+                OsString::from("/home/alice/.gitconfig"),
+            ),
+            (
+                OsString::from("GIT_CONFIG_SYSTEM"),
+                OsString::from("/etc/gitconfig"),
+            ),
+            (
+                OsString::from("MAILCAPS"),
+                OsString::from("/home/alice/.mailcap"),
+            ),
+            (
+                OsString::from("SSH_CONNECTION"),
+                OsString::from("10.0.0.1 54321 10.0.0.2 22"),
+            ),
+            (OsString::from("TMUX_PANE"), OsString::from("%3")),
+        ];
+        let sanitized = super::sanitize_sandbox_env(
+            &env,
+            tmp.path(),
+            &sandbox_home,
+            Some(&rustup_home),
+            &roots,
+        )
+        .expect("sanitized");
+        assert!(
+            sanitized
+                .iter()
+                .any(|(k, v)| k == "HOME" && Path::new(v) == sandbox_home),
+            "HOME must point to the confined sandbox home"
+        );
+        assert!(
+            sanitized.iter().any(
+                |(k, v)| k == "XDG_CONFIG_HOME" && Path::new(v) == sandbox_home.join(".config")
+            ),
+            "XDG_CONFIG_HOME must point inside the confined sandbox home"
+        );
+        assert!(
+            sanitized
+                .iter()
+                .any(|(k, v)| k == "GIT_CONFIG_GLOBAL" && v == "/dev/null")
+        );
+        assert!(
+            sanitized
+                .iter()
+                .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v == "1")
+        );
+        assert!(!sanitized.iter().any(|(k, _)| k == "GIT_CONFIG_SYSTEM"));
+        assert!(
+            sanitized
+                .iter()
+                .any(|(k, v)| k == "MAILCAPS" && v == "/dev/null")
+        );
+        assert!(!sanitized.iter().any(|(k, _)| k == "SSH_CONNECTION"));
+        assert!(!sanitized.iter().any(|(k, _)| k == "TMUX_PANE"));
+        assert!(super::is_excluded_env_var(std::ffi::OsStr::new(
+            "SSH_CONNECTION"
+        )));
+        assert!(super::is_excluded_env_var(std::ffi::OsStr::new(
+            "TMUX_PANE"
+        )));
+        assert!(
+            sanitized
+                .iter()
+                .any(|(k, v)| k == "RUSTUP_HOME" && Path::new(v) == rustup_home),
+            "implicit RUSTUP_HOME must be pinned before redirecting HOME"
+        );
+
+        let mut env_with_explicit_rustup = env;
+        env_with_explicit_rustup.push((
+            OsString::from("RUSTUP_HOME"),
+            OsString::from("/custom/rustup"),
+        ));
+        let sanitized_explicit = super::sanitize_sandbox_env(
+            &env_with_explicit_rustup,
+            tmp.path(),
+            &sandbox_home,
+            Some(&rustup_home),
+            &roots,
+        )
+        .expect("sanitized explicit");
+        let rustup_entries: Vec<&str> = sanitized_explicit
+            .iter()
+            .filter(|(k, _)| k == "RUSTUP_HOME")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(rustup_entries, vec!["/custom/rustup"]);
     }
 
     #[cfg(target_os = "linux")]
