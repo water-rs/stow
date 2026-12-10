@@ -820,6 +820,91 @@ fn explicit_protect_is_refused_on_windows() {
     );
 }
 
+/// stow#1911 / heel#284: preparing and using a named Windows `AppContainer`
+/// identity with a persistent read/execute grant on a `TrustedInstaller`-owned
+/// system directory that already grants `ALL APPLICATION PACKAGES` read and
+/// execute (`%SystemRoot%\System32`) must succeed without attempting
+/// `WRITE_DAC` (`ERROR_ACCESS_DENIED (5)`), and a sandbox under that identity
+/// must be able to read inside it.
+#[cfg(windows)]
+#[test]
+fn persistent_grant_on_already_open_system_directory_skips_acl_write() {
+    struct IdentityCleanup(Option<heel::Identity>);
+
+    impl Drop for IdentityCleanup {
+        fn drop(&mut self) {
+            if let Some(identity) = self.0.take() {
+                let _ = identity.remove();
+            }
+        }
+    }
+
+    let system_root = std::env::var_os("SystemRoot").expect("SystemRoot is set");
+    let system32 = PathBuf::from(system_root).join("System32");
+    assert!(
+        system32.is_dir(),
+        "expected System32 directory at {}",
+        system32.display()
+    );
+
+    let name = format!("stow-sysdir-{}", std::process::id());
+    let identity = stow_cli::build_identity(
+        &name,
+        [(system32.clone(), heel::Access::READ | heel::Access::EXEC)],
+    )
+    .expect("build identity with System32 persistent grant");
+    let mut cleanup = IdentityCleanup(Some(identity.clone()));
+
+    smol::block_on(async {
+        stow_cli::prepare_identity(identity.clone())
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "preparing identity `{name}` with persistent grant on {} failed: {error}",
+                    system32.display()
+                )
+            });
+
+        let config = heel::SandboxConfigBuilder::default()
+            .filesystem_strict(true)
+            .security(heel::SecurityConfig::strict())
+            .identity(identity)
+            .build();
+        let sandbox = heel::Sandbox::with_config(config)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "starting sandbox with persistent grant on {} failed: {error}",
+                    system32.display()
+                )
+            });
+
+        let findstr = system32.join("findstr.exe");
+        let hosts = system32.join(r"drivers\etc\hosts");
+        let output = sandbox
+            .command(findstr.to_string_lossy().into_owned())
+            .arg("/c:localhost")
+            .arg(hosts.to_string_lossy().into_owned())
+            .output()
+            .await
+            .expect("run findstr inside sandbox");
+        assert!(
+            output.status.success(),
+            "reading {} inside AppContainer failed: {}",
+            hosts.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        drop(sandbox);
+    });
+
+    cleanup
+        .0
+        .take()
+        .expect("identity still owned")
+        .remove()
+        .expect("remove test identity without requiring WRITE_DAC on System32");
+}
+
 fn assert_strict(cache_off: bool) {
     let (refused, succeeded) = probe_level("strict", cache_off);
     if cfg!(unix) {

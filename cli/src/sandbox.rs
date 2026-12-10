@@ -756,8 +756,22 @@ pub fn stow_identity() -> stow_types::error::Result<Identity> {
             persistent.push((root, Access::READ | Access::EXEC));
         }
     }
-    let mut identity = Identity::named("stow")
-        .map_err(|error| stow_types::stow_error!("the stow sandbox identity name: {error}"))?;
+    build_identity("stow", persistent)
+}
+
+/// Build a named `heel` identity whose persistent grants are resolved
+/// through the same `heel::resolve_paths` pipeline [`stow_identity`] uses.
+///
+/// # Errors
+///
+/// An invalid identity name or a persistent grant path that fails
+/// resolution.
+pub fn build_identity(
+    name: &str,
+    persistent: impl IntoIterator<Item = (PathBuf, Access)>,
+) -> stow_types::error::Result<Identity> {
+    let mut identity = Identity::named(name)
+        .map_err(|error| stow_types::stow_error!("the {name} sandbox identity name: {error}"))?;
     // Resolved like the per-build grants: heel's record and the
     // reconcile compare spellings, so a symlinked home or a stray
     // `..` must not give `setup` and a build different spellings of
@@ -776,6 +790,21 @@ pub fn stow_identity() -> stow_types::error::Result<Identity> {
         identity = identity.persistent_grant(Grant::new(path, access));
     }
     Ok(identity)
+}
+
+/// Prepare a named `heel` identity's persistent grants — the same step
+/// `stow setup` runs for [`stow_identity`].
+///
+/// # Errors
+///
+/// Windows profile creation or persistent grant reconciliation failed.
+pub async fn prepare_identity(identity: Identity) -> stow_types::error::Result<()> {
+    let identity_name = identity.name().to_owned();
+    smol::unblock(move || identity.prepare())
+        .await
+        .map_err(|error| {
+            stow_types::stow_error!("prepare the {identity_name} sandbox identity: {error}")
+        })
 }
 
 /// The filesystem grant set for one build — nothing else on the host is
