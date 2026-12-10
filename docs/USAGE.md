@@ -438,16 +438,22 @@ directory.
 
 On Windows `stow setup` registers a per-user Task Scheduler task named
 `stow-daemon-<hash of the run directory>` that runs `stow daemon` when you
-log on, with no stored password and no elevation, and the wrapper starts the
-daemon by asking the Task Scheduler to run that task: cargo runs inside a
-job object that ends every process in it when cargo ends, so a daemon the
-wrapper started itself would end with the first cargo that is killed. Run
-`stow setup` once per user (and once for each `STOW_DAEMON_DIR` you use). A
-build that finds no daemon running and no task registered fails with an error
-naming the stow daemon and `stow setup`; it never starts the daemon any other
-way. The daemon the task starts reads `STOW_DAEMON_ANSWER_SECS`,
-`STOW_DAEMON_DRAIN_SECS` and `STOW_DAEMON_LOG_BYTES` from your user
-environment, not from the build's.
+log on, with no stored password and no elevation. In an interactive Windows
+logon session, the wrapper starts the daemon by asking the Task Scheduler to
+run that task: cargo runs inside a job object that ends every process in it
+when cargo ends, so a daemon the wrapper started itself would end with the
+first cargo that is killed. Run `stow setup` once per user (and once for each
+`STOW_DAEMON_DIR` you use). In an interactive session, a build that finds no
+daemon running and no task registered fails with an error naming the stow
+daemon and `stow setup`. The daemon the task starts reads
+`STOW_DAEMON_ANSWER_SECS`, `STOW_DAEMON_DRAIN_SECS` and
+`STOW_DAEMON_LOG_BYTES` from your user environment, not from the build's.
+When the current user has no interactive logon session (for example under
+`Start-Process -Credential`, OpenSSH without a desktop login, WinRM, or a CI
+service account), an `InteractiveToken` scheduled task cannot launch, so stow
+starts the daemon directly as a detached process (attempting
+`CREATE_BREAKAWAY_FROM_JOB` and falling back to the caller's job object on
+`ERROR_ACCESS_DENIED`).
 
 A build whose sandbox allows neither fails. There is no fallback: a
 wrapper never decides anything on its own, so a build that cannot reach the

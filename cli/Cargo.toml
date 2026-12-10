@@ -138,6 +138,9 @@ windows-sys = { version = "0.60", features = [
     # The daemon the Task Scheduler starts detaches from the console the
     # scheduler gives it.
     "Win32_System_Console",
+    # Detecting whether the current user has an interactive WTS logon session
+    # determines whether an `InteractiveToken` Task Scheduler task can launch.
+    "Win32_System_RemoteDesktop",
 ] }
 
 [dev-dependencies]

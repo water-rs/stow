@@ -396,3 +396,177 @@ fn a_daemon_too_old_to_retire_is_ended_and_the_task_starts_a_new_one() {
     };
     assert_ne!(new, old, "the daemon is a new process");
 }
+
+/// The body of the child process that exercises the non-interactive Windows
+/// direct-spawn path ([`stow_cli::status_of_direct`]) without mutating the
+/// parent test process's environment.
+#[test]
+fn direct_start_child() {
+    let Some(exe) = std::env::var_os("STOW_TEST_DIRECT_START_EXE") else {
+        return;
+    };
+    let settings = stow_cli::DaemonSettings::from_env().expect("daemon settings");
+    match stow_cli::status_of_direct(Path::new(&exe), settings) {
+        Ok(reply) => println!("RESULT ok {} {}", reply.stow_version, reply.protocol),
+        Err(error) => println!("RESULT err {error:#}"),
+    }
+}
+
+fn run_direct_start_child(run_dir: &Path, exe: &Path) -> String {
+    let output = Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["direct_start_child", "--exact", "--nocapture"])
+        .env("STOW_DAEMON_DIR", run_dir)
+        .env("STOW_DAEMON_START_SECS", START_SECS.to_string())
+        .env("STOW_TEST_DIRECT_START_EXE", exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run direct_start_child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("RESULT "))
+        .unwrap_or_else(|| {
+            panic!(
+                "direct_start_child printed no result:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .to_owned()
+}
+
+/// Interactive Windows runners (`windows-latest` `runneradmin`) must continue
+/// to detect their interactive WTS logon session so the Task Scheduler path
+/// remains active whenever an interactive session exists.
+#[test]
+fn interactive_runner_session_is_detected() {
+    assert!(
+        stow_cli::has_interactive_logon_session(),
+        "expected an active interactive WTS logon session on the interactive test runner"
+    );
+}
+
+/// On non-interactive Windows logon sessions, the start path spawns the
+/// daemon directly via `Detached` without requiring any Task Scheduler task.
+#[test]
+fn direct_detached_start_serves_without_a_scheduled_task() {
+    let home = support::tempdir().expect("home");
+    let run_dir = PrivateDaemon::run_dir_of(home.path());
+    let started = Instant::now();
+    let result = run_direct_start_child(&run_dir, &stow());
+    assert!(
+        started.elapsed() < Duration::from_secs(START_SECS),
+        "direct start waited out the start bound"
+    );
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        result.starts_with(&format!("ok {version} ")),
+        "direct detached start failed: {result}"
+    );
+    // A subsequent client reaches the directly spawned daemon without a task.
+    assert_answered(client(&run_dir), Instant::now());
+}
+
+/// Inside a Windows Job Object that forbids `CREATE_BREAKAWAY_FROM_JOB` (like
+/// cargo's), direct detached startup retries without breakaway so the daemon
+/// still starts and serves the build tree cleanly without inheriting stdio.
+#[test]
+fn direct_detached_start_succeeds_inside_a_non_breakaway_job_object() {
+    use std::io::Read as _;
+
+    use process_wrap::std::{CommandWrap, JobObject};
+
+    let home = support::tempdir().expect("home");
+    let run_dir = PrivateDaemon::run_dir_of(home.path());
+    let mut command = Command::new(std::env::current_exe().expect("this test binary"));
+    command
+        .args(["direct_start_child", "--exact", "--nocapture"])
+        .env("STOW_DAEMON_DIR", &run_dir)
+        .env("STOW_DAEMON_START_SECS", START_SECS.to_string())
+        .env("STOW_TEST_DIRECT_START_EXE", stow())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut wrapped = CommandWrap::from(command);
+    wrapped.wrap(JobObject);
+    let mut child = wrapped.spawn().expect("spawn inside non-breakaway job");
+    let mut stdout_pipe = child.stdout().take().expect("piped stdout");
+    let mut stdout = String::new();
+    // Reading to EOF must finish as soon as `direct_start_child` exits,
+    // proving the detached daemon inside the job did not inherit stdout.
+    stdout_pipe
+        .read_to_string(&mut stdout)
+        .expect("read child stdout");
+    let result = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("RESULT "))
+        .unwrap_or_else(|| panic!("direct_start_child printed no result:\n{stdout}"));
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        result.starts_with(&format!("ok {version} ")),
+        "direct start inside non-breakaway job failed: {result}"
+    );
+    // The daemon inside the job serves subsequent clients while the job lives.
+    assert_answered(client(&run_dir), Instant::now());
+    // Terminate the job (including the daemon inside it) and wait for exit.
+    child.kill().expect("terminate job object");
+}
+
+/// A directly spawned daemon that exits before reporting ready fails
+/// immediately instead of waiting out the full start bound.
+#[test]
+fn direct_detached_start_fails_fast_when_daemon_exits_early() {
+    let home = support::tempdir().expect("home");
+    let run_dir = PrivateDaemon::run_dir_of(home.path());
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let whoami = PathBuf::from(system_root).join(r"System32\whoami.exe");
+    let started = Instant::now();
+    let result = run_direct_start_child(&run_dir, &whoami);
+    assert!(
+        result.starts_with("err "),
+        "expected error for exiting binary, got: {result}"
+    );
+    assert!(
+        result.contains("exited with"),
+        "expected early-exit diagnostic, got: {result}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "early exit waited too long ({:?}): {result}",
+        started.elapsed()
+    );
+}
+
+/// When `schtasks /Run` accepts a request but Task Scheduler fails to launch
+/// the task (here `ERROR_FILE_NOT_FOUND` / `0x80070002`), the start path
+/// reports the Task Scheduler failure instead of waiting out the start bound.
+#[test]
+fn broken_scheduled_task_fails_fast_instead_of_waiting_out_start_bound() {
+    let home = support::tempdir().expect("home");
+    let run_dir = PrivateDaemon::run_dir_of(home.path());
+    stow_cli::scheduled_task::register(
+        &run_dir,
+        Path::new(r"C:\stow-nonexistent-daemon-executable.exe"),
+    )
+    .expect("register broken scheduled task");
+
+    let started = Instant::now();
+    let output = client(&run_dir)
+        .wait_with_output()
+        .expect("wait for client");
+    assert!(
+        !output.status.success(),
+        "client unexpectedly succeeded against a nonexistent task executable"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "broken scheduled task waited too long ({:?}):\n{stderr}",
+        started.elapsed()
+    );
+    assert!(
+        stderr.contains("Task Scheduler") && stderr.contains("0x80070002"),
+        "expected Task Scheduler 0x80070002 failure diagnostic, got:\n{stderr}"
+    );
+}

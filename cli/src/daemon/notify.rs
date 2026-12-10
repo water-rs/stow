@@ -127,7 +127,6 @@ impl ReadyListener {
     }
 
     /// The address the daemon is told to notify.
-    #[cfg(unix)]
     #[must_use]
     pub fn endpoint(&self) -> &Path {
         &self.endpoint
