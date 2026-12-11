@@ -15,8 +15,9 @@
 //!   digest, package identity, `rustc -vV` (using `toolchain.vv()` or probing
 //!   strictly under `invocation_env`), all applicable native toolchain
 //!   fingerprints (C/C++ compilers, Windows MSVC `cl.exe`, `cmake`,
-//!   `pkg-config`, `protoc`, `CLANG_PATH`/`LIBCLANG_PATH`, and Apple SDKs via
-//!   `xcrun`) probed strictly under `invocation_env`, deterministic content
+//!   `pkg-config`, `protoc`, `CLANG_PATH`/`LIBCLANG_PATH`, Apple SDKs via
+//!   `xcrun`, and Linux `/usr/include` + system `pkgconfig` metadata) probed
+//!   strictly under `invocation_env`, deterministic content
 //!   hashes of all existing `DEP_*` files and directories, and all sorted
 //!   invocation environment variables excluding only known per-invocation
 //!   ephemeral variables (`OUT_DIR`, `NUM_JOBS`, `CARGO_MAKEFLAGS`,
@@ -32,11 +33,14 @@
 //!     the result (`stdout`, `stderr`, `OUT_DIR`, `rerun-if-changed`,
 //!     `rerun-if-env-changed`) under a per-slot exclusive file lock and returns
 //!     `Hit { stdout, stderr }` directly to the thin-client wrapper.
-//!   - If any external access is denied, the confined run fails, or output is
-//!     truncated, the daemon wipes `OUT_DIR` cleanly without caching and
-//!     returns `Passthrough` so the wrapper runs the real binary normally.
+//!   - If any external access is denied, the confined run fails, output is
+//!     truncated, or confinement fails after preparing `OUT_DIR`, the daemon
+//!     cleans partial outputs, restores any pre-existing `OUT_DIR` contents
+//!     from a sibling backup directory without caching, and returns
+//!     `Passthrough` so the wrapper runs the real binary normally.
 //!   - On platforms or environments where `heel` denial recording is
-//!     unavailable (e.g. Windows), the daemon fails closed to `Passthrough`.
+//!     unavailable (e.g. Windows), the daemon leaves `OUT_DIR` untouched and
+//!     fails closed to `Passthrough`.
 //! - `OUT_DIR` relocation safety: occurrences of `OUT_DIR` (raw and canonical)
 //!   in `stdout` and `stderr` are rewritten to `__STOW_BS_OUT_DIR__` and
 //!   expanded on hit. Every regular file and symlink created in `OUT_DIR` is
@@ -72,8 +76,23 @@ use crate::toolchain::BuildToolchain;
 /// Entries carrying any other version are rejected immediately (`stow#1881`).
 const BUILD_SCRIPT_CACHE_FORMAT_VERSION: u32 = 3;
 
-/// Domain tag mixed into every build-script execution cache key (`stow#1881`).
-const CACHE_KEY_DOMAIN: &[u8] = b"stow-build-script-exec-v3\0";
+/// Domain tag mixed into every build-script execution cache key (`stow#1881`, `stow#1924`).
+const CACHE_KEY_DOMAIN: &[u8] = b"stow-build-script-exec-v4\0";
+
+/// Linux `/usr` prefix containing system C headers (`/usr/include`) and
+/// `pkgconfig` trees (`/usr/share/pkgconfig`, `/usr/lib/pkgconfig`,
+/// `/usr/lib64/pkgconfig`, `/usr/lib/<multiarch>/pkgconfig`) granted read-only
+/// inside confined build-script sandboxes and fingerprinted into the cache key
+/// (`stow#1924`).
+#[cfg(target_os = "linux")]
+const LINUX_SYSTEM_USR_DIR: &str = "/usr";
+
+/// Short TTL for memoizing the Linux `/usr/include` and system `pkgconfig`
+/// stat-only fingerprint so parallel build scripts within one `cargo build`
+/// share a single scan while package upgrades between builds refresh
+/// (`stow#1924`).
+#[cfg(target_os = "linux")]
+const LINUX_SYSTEM_HEADERS_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Sentinel replacing literal `OUT_DIR` occurrences inside stored stdout/stderr bytes.
 const OUT_DIR_SENTINEL: &[u8] = b"__STOW_BS_OUT_DIR__";
@@ -151,9 +170,12 @@ struct AppleSdkProbeKey {
 type RustcVerboseMemo = HashMap<(StatKey, [u8; 32]), Vec<u8>>;
 type ToolProbeMemo = HashMap<(String, StatKey), Vec<u8>>;
 type AppleSdkProbeMemo = HashMap<AppleSdkProbeKey, (Vec<u8>, Vec<u8>)>;
+#[cfg(target_os = "linux")]
+type LinuxSystemHeadersMemo = Option<(PathBuf, std::time::Instant, Option<[u8; 32]>)>;
 
 /// Daemon-shared in-memory memo for build-script binary digests, external file
-/// digests, `rustc -vV`, native build tools, and Apple SDK probes.
+/// digests, `rustc -vV`, native build tools, Apple SDK probes, and Linux
+/// system header / `pkgconfig` fingerprints.
 /// Held inside `CacheDirHandles` (no global state).
 #[derive(Debug, Clone, Default)]
 pub struct BuildScriptDaemonCache {
@@ -162,6 +184,8 @@ pub struct BuildScriptDaemonCache {
     rustc_verbose: Arc<Mutex<RustcVerboseMemo>>,
     tool_probes: Arc<Mutex<ToolProbeMemo>>,
     apple_sdk_probes: Arc<Mutex<AppleSdkProbeMemo>>,
+    #[cfg(target_os = "linux")]
+    linux_system_headers: Arc<Mutex<LinuxSystemHeadersMemo>>,
     exec_write_gate: crate::wrapper_shim::ExecWriteGate,
 }
 
@@ -383,6 +407,42 @@ impl BuildScriptDaemonCache {
             .insert(cache_key, result.clone());
         Some(result)
     }
+
+    /// Fingerprint Linux `/usr/include` and system `pkgconfig` directories
+    /// (`/usr/share/pkgconfig`, `/usr/lib/pkgconfig`, `/usr/lib64/pkgconfig`,
+    /// `/usr/lib/<multiarch>/pkgconfig`) using `symlink_metadata` alone (never
+    /// reading file contents), memoized for [`LINUX_SYSTEM_HEADERS_TTL`] so
+    /// parallel build scripts in one build share one scan while package
+    /// upgrades between builds refresh (`stow#1924`).
+    #[cfg(target_os = "linux")]
+    fn probe_linux_system_headers(&self) -> Result<Option<[u8; 32]>, String> {
+        self.probe_linux_system_headers_in(
+            Path::new(LINUX_SYSTEM_USR_DIR),
+            LINUX_SYSTEM_HEADERS_TTL,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_linux_system_headers_in(
+        &self,
+        usr_root: &Path,
+        ttl: std::time::Duration,
+    ) -> Result<Option<[u8; 32]>, String> {
+        let mut guard = self
+            .linux_system_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_root, cached_at, digest)) = guard.as_ref()
+            && cached_root.as_path() == usr_root
+            && cached_at.elapsed() < ttl
+        {
+            return Ok(*digest);
+        }
+        let digest = fingerprint_linux_system_headers(usr_root)?;
+        *guard = Some((usr_root.to_path_buf(), std::time::Instant::now(), digest));
+        drop(guard);
+        Ok(digest)
+    }
 }
 
 /// Decision produced by the daemon for one build-script invocation.
@@ -574,10 +634,11 @@ fn resolve_eligible_inputs(
 ///    `heel::Sandbox<heel::DenyAll>` with `DenialRecorder` enabled:
 ///    - Exit 0, zero denials, not truncated -> record into cache and return
 ///      `Hit { stdout, stderr }` directly (no double execution).
-///    - Denials non-empty, non-zero exit, or truncated -> clean `OUT_DIR`, do
-///      not cache, and return `Passthrough`.
-///    - Platform/environment cannot track denials safely -> fail closed to
-///      `Passthrough`.
+///    - Denials non-empty, non-zero exit, or truncated -> clean any partial
+///      outputs in `OUT_DIR`, restore any pre-existing `OUT_DIR` contents from
+///      the sibling backup, do not cache, and return `Passthrough`.
+///    - Platform/environment cannot track denials safely -> preserve any
+///      pre-existing `OUT_DIR` contents and fail closed to `Passthrough`.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_build_script_plan(
     config: StowConfig,
@@ -666,8 +727,6 @@ pub async fn handle_build_script_plan(
                 truncated,
                 "confined crates.io build-script execution fell back to uncached passthrough"
             );
-            let out_dir = prepared.out_dir.clone();
-            let _ = smol::unblock(move || clear_dir_contents(&out_dir)).await;
             BuildScriptPlanDecision::Passthrough
         }
         ConfinedRunResult::Unavailable { reason } => {
@@ -677,8 +736,6 @@ pub async fn handle_build_script_plan(
                 reason = %reason,
                 "build-script confinement unavailable; falling back to uncached passthrough"
             );
-            let out_dir = prepared.out_dir.clone();
-            let _ = smol::unblock(move || clear_dir_contents(&out_dir)).await;
             BuildScriptPlanDecision::Passthrough
         }
     }
@@ -687,16 +744,13 @@ pub async fn handle_build_script_plan(
 fn try_serve_cached_build_script(
     key_dir: &Path,
     locks_dir: &Path,
-    cache_key: &str,
     bs_cache: &BuildScriptDaemonCache,
-    real_binary_sha256: &str,
-    eligible: &EligibleBuildScript,
-    invocation_env: &[(OsString, OsString)],
+    prepared: &PreparedBuildScript,
 ) -> Option<LookupOutcome> {
     if !key_dir.exists() {
         return None;
     }
-    let out_dir_str = eligible.out_dir.to_string_lossy().into_owned();
+    let out_dir_str = prepared.out_dir.to_string_lossy().into_owned();
     let pinned_slot = pinned_slot_name(&out_dir_str);
     let candidate_slots = [
         (PORTABLE_SLOT_NAME, key_dir.join(PORTABLE_SLOT_NAME)),
@@ -706,21 +760,21 @@ fn try_serve_cached_build_script(
     for (slot_name, slot_dir) in candidate_slots {
         match try_materialize_hit(
             locks_dir,
-            cache_key,
+            &prepared.cache_key,
             slot_name,
             &slot_dir,
             bs_cache,
-            real_binary_sha256,
-            &eligible.manifest_dir,
-            &eligible.out_dir,
+            &prepared.real_binary_sha256,
+            &prepared.manifest_dir,
+            &prepared.out_dir,
             &out_dir_str,
-            invocation_env,
+            &prepared.invocation_env,
         ) {
             Ok(Some((stdout, stderr))) => {
                 tracing::debug!(
-                    pkg_name = %eligible.pkg_name,
-                    pkg_version = %eligible.pkg_version,
-                    cache_key,
+                    pkg_name = %prepared.pkg_name,
+                    pkg_version = %prepared.pkg_version,
+                    cache_key = %prepared.cache_key,
                     "served cached crates.io build-script execution"
                 );
                 return Some(LookupOutcome::Hit { stdout, stderr });
@@ -728,9 +782,9 @@ fn try_serve_cached_build_script(
             Ok(None) => {}
             Err(error) => {
                 tracing::debug!(
-                    pkg_name = %eligible.pkg_name,
-                    pkg_version = %eligible.pkg_version,
-                    cache_key,
+                    pkg_name = %prepared.pkg_name,
+                    pkg_version = %prepared.pkg_version,
+                    cache_key = %prepared.cache_key,
                     error = %error,
                     "cached build-script entry unusable; re-running build script"
                 );
@@ -740,8 +794,106 @@ fn try_serve_cached_build_script(
     None
 }
 
+/// Probes toolchains under `invocation_env`, hashes `DEP_*` inputs, and
+/// constructs the [`PreparedBuildScript`] carrying the computed v4 cache key.
+fn prepare_build_script(
+    bs_cache: &BuildScriptDaemonCache,
+    cc_cache: &CcDaemonCache,
+    toolchain: &BuildToolchain,
+    output_roots: &OutputRoots,
+    eligible: EligibleBuildScript,
+    invocation_env: Vec<(OsString, OsString)>,
+    cwd: &Path,
+) -> Option<PreparedBuildScript> {
+    let real_binary_sha256 = match bs_cache.hash_immutable_binary(&eligible.real_exe) {
+        Ok(sha) => sha,
+        Err(error) => {
+            tracing::debug!(
+                pkg_name = %eligible.pkg_name,
+                pkg_version = %eligible.pkg_version,
+                real_exe = %eligible.real_exe.display(),
+                error = %error,
+                "failed to hash build-script binary; bypassing build-script cache"
+            );
+            return None;
+        }
+    };
+
+    let Some((rustc_verbose, resolved_rustc)) =
+        probe_rustc_verbose_under_env(bs_cache, toolchain, &invocation_env, cwd)
+    else {
+        tracing::debug!(
+            pkg_name = %eligible.pkg_name,
+            pkg_version = %eligible.pkg_version,
+            "failed to probe rustc under build-script env; bypassing build-script cache"
+        );
+        return None;
+    };
+
+    let native_probes = match probe_native_toolchains_under_env(
+        bs_cache,
+        cc_cache,
+        &invocation_env,
+        cwd,
+    ) {
+        Ok(probes) => probes,
+        Err(error) => {
+            tracing::debug!(
+                pkg_name = %eligible.pkg_name,
+                pkg_version = %eligible.pkg_version,
+                error = %error,
+                "failed to probe native toolchains under build-script env; bypassing build-script cache"
+            );
+            return None;
+        }
+    };
+
+    let hashed_deps = match collect_and_hash_dep_paths(bs_cache, &invocation_env, cwd) {
+        Ok(deps) => deps,
+        Err(error) => {
+            tracing::debug!(
+                pkg_name = %eligible.pkg_name,
+                pkg_version = %eligible.pkg_version,
+                error = %error,
+                "failed to hash DEP_* paths; bypassing build-script cache"
+            );
+            return None;
+        }
+    };
+
+    let cache_key = compute_cache_key(
+        &real_binary_sha256,
+        &eligible.pkg_name,
+        &eligible.pkg_version,
+        &eligible.slot.package,
+        &eligible.slot.version,
+        &eligible.slot.index_dir,
+        &rustc_verbose,
+        &native_probes,
+        &hashed_deps.hashes,
+        &invocation_env,
+        output_roots,
+    );
+
+    Some(PreparedBuildScript {
+        cache_key,
+        pkg_name: eligible.pkg_name,
+        pkg_version: eligible.pkg_version,
+        real_binary_sha256,
+        manifest_dir: eligible.manifest_dir,
+        real_exe: eligible.real_exe,
+        out_dir: eligible.out_dir,
+        cwd: cwd.to_path_buf(),
+        invocation_env,
+        dep_paths: hashed_deps.granted_paths,
+        resolved_rustc,
+        compiler_grant_paths: native_probes.compiler_grant_paths,
+        apple_sdk_path: native_probes.apple_sdk_path,
+    })
+}
+
 /// Blocking lookup phase: verify eligibility, probe toolchains strictly under
-/// `invocation_env`, hash `DEP_*` contents, compute the v3 cache key, and
+/// `invocation_env`, hash `DEP_*` contents, compute the v4 cache key, and
 /// materialize a valid hit (cleaning `OUT_DIR` and stamping fresh `mtime`
 /// under a shared per-slot lock).
 #[allow(clippy::too_many_arguments)]
@@ -769,91 +921,28 @@ fn lookup_build_script_blocking(
         return LookupOutcome::Passthrough;
     };
 
-    let real_binary_sha256 = match bs_cache.hash_immutable_binary(&eligible.real_exe) {
-        Ok(sha) => sha,
-        Err(error) => {
-            tracing::debug!(
-                pkg_name = %eligible.pkg_name,
-                pkg_version = %eligible.pkg_version,
-                real_exe = %eligible.real_exe.display(),
-                error = %error,
-                "failed to hash build-script binary; bypassing build-script cache"
-            );
-            return LookupOutcome::Passthrough;
-        }
-    };
-
-    let Some((rustc_verbose, resolved_rustc)) =
-        probe_rustc_verbose_under_env(bs_cache, toolchain, &invocation_env, cwd)
-    else {
-        tracing::debug!(
-            pkg_name = %eligible.pkg_name,
-            pkg_version = %eligible.pkg_version,
-            "failed to probe rustc under build-script env; bypassing build-script cache"
-        );
+    let Some(prepared) = prepare_build_script(
+        bs_cache,
+        cc_cache,
+        toolchain,
+        output_roots,
+        eligible,
+        invocation_env,
+        cwd,
+    ) else {
         return LookupOutcome::Passthrough;
     };
 
-    let native_probes = probe_native_toolchains_under_env(bs_cache, cc_cache, &invocation_env, cwd);
-
-    let hashed_deps = match collect_and_hash_dep_paths(bs_cache, &invocation_env, cwd) {
-        Ok(deps) => deps,
-        Err(error) => {
-            tracing::debug!(
-                pkg_name = %eligible.pkg_name,
-                pkg_version = %eligible.pkg_version,
-                error = %error,
-                "failed to hash DEP_* paths; bypassing build-script cache"
-            );
-            return LookupOutcome::Passthrough;
-        }
-    };
-
-    let cache_key = compute_cache_key(
-        &real_binary_sha256,
-        &eligible.pkg_name,
-        &eligible.pkg_version,
-        &eligible.slot.package,
-        &eligible.slot.version,
-        &eligible.slot.index_dir,
-        &rustc_verbose,
-        &native_probes,
-        &hashed_deps.hashes,
-        &invocation_env,
-        output_roots,
-    );
-
     let root = build_scripts_cache_dir(config);
-    let key_dir = root.join(&cache_key);
+    let key_dir = root.join(&prepared.cache_key);
     let locks_dir = root.join(LOCKS_SUBDIR_NAME);
 
-    if let Some(outcome) = try_serve_cached_build_script(
-        &key_dir,
-        &locks_dir,
-        &cache_key,
-        bs_cache,
-        &real_binary_sha256,
-        &eligible,
-        &invocation_env,
-    ) {
+    if let Some(outcome) = try_serve_cached_build_script(&key_dir, &locks_dir, bs_cache, &prepared)
+    {
         return outcome;
     }
 
-    LookupOutcome::Miss(Box::new(PreparedBuildScript {
-        cache_key,
-        pkg_name: eligible.pkg_name,
-        pkg_version: eligible.pkg_version,
-        real_binary_sha256,
-        manifest_dir: eligible.manifest_dir,
-        real_exe: eligible.real_exe,
-        out_dir: eligible.out_dir,
-        cwd: cwd.to_path_buf(),
-        invocation_env,
-        dep_paths: hashed_deps.granted_paths,
-        resolved_rustc,
-        compiler_grant_paths: native_probes.compiler_grant_paths,
-        apple_sdk_path: native_probes.apple_sdk_path,
-    }))
+    LookupOutcome::Miss(Box::new(prepared))
 }
 
 /// Record a sandbox-proven build-script execution into
@@ -1066,6 +1155,166 @@ fn clear_dir_contents(dir: &Path) -> stow_types::error::Result<()> {
     Ok(())
 }
 
+/// Temporarily relocates any pre-existing contents of `OUT_DIR` into a sibling
+/// backup directory via atomic `fs::rename` so a failed, denied, truncated, or
+/// aborted confined run (or aborted cache materialization) cleans partial
+/// outputs and restores Cargo's prior `OUT_DIR` contents intact (`stow#1924`).
+#[derive(Debug)]
+struct OutDirBackup {
+    out_dir: PathBuf,
+    backup_dir: Option<PathBuf>,
+    active: bool,
+}
+
+impl OutDirBackup {
+    /// Ensure `out_dir` exists and is empty, moving any pre-existing direct
+    /// children into a sibling `.stow-out-dir-backup-<pid>-*` directory via
+    /// atomic `fs::rename`. If any move fails, already-moved entries are moved
+    /// back before returning the error.
+    fn prepare(out_dir: &Path) -> stow_types::error::Result<Self> {
+        if !out_dir.exists() {
+            fs::create_dir_all(out_dir)
+                .wrap_err_with(|| format!("create build-script OUT_DIR {}", out_dir.display()))?;
+            return Ok(Self {
+                out_dir: out_dir.to_path_buf(),
+                backup_dir: None,
+                active: true,
+            });
+        }
+
+        let mut existing_names: Vec<OsString> = Vec::new();
+        for entry in fs::read_dir(out_dir)
+            .wrap_err_with(|| format!("read build-script OUT_DIR {}", out_dir.display()))?
+        {
+            let entry = entry.wrap_err_with(|| {
+                format!("read entry in build-script OUT_DIR {}", out_dir.display())
+            })?;
+            existing_names.push(entry.file_name());
+        }
+        if existing_names.is_empty() {
+            return Ok(Self {
+                out_dir: out_dir.to_path_buf(),
+                backup_dir: None,
+                active: true,
+            });
+        }
+
+        let backing_dir = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+        let Some(parent) = backing_dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Err(stow_types::stow_error!(
+                "build-script OUT_DIR {} has no parent directory for backup",
+                out_dir.display()
+            ));
+        };
+        let backup_dir = tempfile::Builder::new()
+            .prefix(&format!(".stow-out-dir-backup-{}-", std::process::id()))
+            .tempdir_in(parent)
+            .wrap_err_with(|| format!("create sibling OUT_DIR backup in {}", parent.display()))?
+            .keep();
+
+        let mut moved_names: Vec<OsString> = Vec::with_capacity(existing_names.len());
+        for name in existing_names {
+            let src = backing_dir.join(&name);
+            let dst = backup_dir.join(&name);
+            if let Err(error) = fs::rename(&src, &dst) {
+                for moved in moved_names.into_iter().rev() {
+                    let _ = fs::rename(backup_dir.join(&moved), backing_dir.join(&moved));
+                }
+                let _ = stow_types::fs::remove_dir_all(&backup_dir);
+                return Err(error).wrap_err_with(|| {
+                    format!(
+                        "move pre-existing OUT_DIR entry {} into backup {}",
+                        src.display(),
+                        dst.display()
+                    )
+                });
+            }
+            moved_names.push(name);
+        }
+
+        Ok(Self {
+            out_dir: backing_dir,
+            backup_dir: Some(backup_dir),
+            active: true,
+        })
+    }
+
+    #[cfg(test)]
+    fn backup_dir(&self) -> Option<&Path> {
+        self.backup_dir.as_deref()
+    }
+
+    /// Commit the fresh `OUT_DIR` contents and remove any sibling backup
+    /// directory.
+    fn commit(mut self) -> stow_types::error::Result<()> {
+        self.active = false;
+        let Some(backup_dir) = self.backup_dir.take() else {
+            return Ok(());
+        };
+        stow_types::fs::remove_dir_all(&backup_dir)
+            .wrap_err_with(|| format!("remove committed OUT_DIR backup {}", backup_dir.display()))
+    }
+
+    /// Clear any partial outputs created in `OUT_DIR`, restore any backed-up
+    /// entries into `OUT_DIR`, and remove the sibling backup directory.
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    fn restore(mut self) -> stow_types::error::Result<()> {
+        self.restore_in_place()
+    }
+
+    fn restore_in_place(&mut self) -> stow_types::error::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        clear_dir_contents(&self.out_dir)?;
+        let Some(backup_dir) = self.backup_dir.take() else {
+            return Ok(());
+        };
+        let entries = fs::read_dir(&backup_dir)
+            .wrap_err_with(|| format!("read OUT_DIR backup dir {}", backup_dir.display()))?;
+        let mut first_error: Option<stow_types::error::Error> = None;
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    let src = entry.path();
+                    let dst = self.out_dir.join(entry.file_name());
+                    if let Err(error) = fs::rename(&src, &dst)
+                        && first_error.is_none()
+                    {
+                        first_error =
+                            Some(stow_types::error::Error::from(error).wrap_err(format!(
+                                "restore OUT_DIR entry {} from {}",
+                                dst.display(),
+                                src.display()
+                            )));
+                    }
+                }
+                Err(error) if first_error.is_none() => {
+                    first_error = Some(stow_types::error::Error::from(error).wrap_err(format!(
+                        "read entry in OUT_DIR backup {}",
+                        backup_dir.display()
+                    )));
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        stow_types::fs::remove_dir_all(&backup_dir)
+            .wrap_err_with(|| format!("remove restored OUT_DIR backup {}", backup_dir.display()))
+    }
+}
+
+impl Drop for OutDirBackup {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.restore_in_place();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_materialize_hit(
     locks_dir: &Path,
@@ -1161,9 +1410,6 @@ fn materialize_out_dir(
     entries: &[RecordedOutDirEntry],
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
-    clear_dir_contents(current_out_dir)?;
-    let mut files: Vec<(&Path, bool)> = Vec::new();
-    let mut symlinks: Vec<(&Path, &Path)> = Vec::new();
     for entry in entries {
         if !is_safe_relative_path(&entry.relative_path) {
             return Err(stow_types::stow_error!(
@@ -1171,6 +1417,11 @@ fn materialize_out_dir(
                 entry.relative_path.display()
             ));
         }
+    }
+    let backup = OutDirBackup::prepare(current_out_dir)?;
+    let mut files: Vec<(&Path, bool)> = Vec::new();
+    let mut symlinks: Vec<(&Path, &Path)> = Vec::new();
+    for entry in entries {
         let dest = current_out_dir.join(&entry.relative_path);
         match &entry.kind {
             RecordedOutDirKind::Dir => {
@@ -1202,6 +1453,7 @@ fn materialize_out_dir(
     for (rel, target) in symlinks {
         materialize_symlink(target, &current_out_dir.join(rel))?;
     }
+    backup.commit()?;
     Ok(())
 }
 
@@ -1699,13 +1951,14 @@ fn collect_rerun_env_vars(
         .collect()
 }
 
-/// Probed native compiler, build-tool, and Apple SDK fingerprints collected
-/// strictly under `invocation_env`.
+/// Probed native compiler, build-tool, Apple SDK, and Linux system-header
+/// fingerprints collected strictly under `invocation_env`.
 #[derive(Debug, Default)]
 struct NativeToolchainProbes {
     compiler_fingerprints: Vec<(String, Vec<u8>)>,
     tool_fingerprints: Vec<(String, Vec<u8>)>,
     apple_sdk: Option<(Vec<u8>, Vec<u8>)>,
+    linux_system_headers: Option<[u8; 32]>,
     compiler_grant_paths: Vec<PathBuf>,
     apple_sdk_path: Option<PathBuf>,
 }
@@ -1793,12 +2046,13 @@ fn extract_executable_token(raw: &OsStr, cwd: &Path) -> Option<OsString> {
     Some(OsString::from(token))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(clippy::unnecessary_wraps))]
 fn probe_native_toolchains_under_env(
     bs_cache: &BuildScriptDaemonCache,
     cc_cache: &CcDaemonCache,
     invocation_env: &[(OsString, OsString)],
     cwd: &Path,
-) -> NativeToolchainProbes {
+) -> Result<NativeToolchainProbes, String> {
     let mut probes = NativeToolchainProbes::default();
     let path_env = lookup_env(invocation_env, "PATH");
     let target_str = lookup_env(invocation_env, "TARGET").and_then(OsStr::to_str);
@@ -1822,7 +2076,11 @@ fn probe_native_toolchains_under_env(
         cwd,
         &mut probes,
     );
-    probes
+    #[cfg(target_os = "linux")]
+    {
+        probes.linux_system_headers = bs_cache.probe_linux_system_headers()?;
+    }
+    Ok(probes)
 }
 
 fn collect_c_compiler_candidates(
@@ -2245,6 +2503,226 @@ fn canonical_relative_path_bytes(rel: &Path) -> Vec<u8> {
     out
 }
 
+#[cfg(any(target_os = "linux", test))]
+const INCLUDE_DIR_ENTRY_DIR: u8 = 1;
+#[cfg(any(target_os = "linux", test))]
+const INCLUDE_DIR_ENTRY_FILE: u8 = 2;
+#[cfg(any(target_os = "linux", test))]
+const INCLUDE_DIR_ENTRY_SYMLINK: u8 = 3;
+#[cfg(any(target_os = "linux", test))]
+const INCLUDE_DIR_ENTRY_OTHER: u8 = 4;
+#[cfg(any(target_os = "linux", test))]
+const INCLUDE_DIR_ENTRY_UNREADABLE: u8 = 5;
+
+#[cfg(any(target_os = "linux", test))]
+struct IncludeDirEntry {
+    rel_path: Vec<u8>,
+    file_type: u8,
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    ctime_nanos: i128,
+    #[cfg(unix)]
+    ino: u64,
+    symlink_target: Option<Vec<u8>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn include_dir_entry_from_metadata(
+    rel_path: Vec<u8>,
+    path: &Path,
+    meta: &fs::Metadata,
+) -> Option<IncludeDirEntry> {
+    let ft = meta.file_type();
+    let (file_type, symlink_target) = if ft.is_dir() {
+        (INCLUDE_DIR_ENTRY_DIR, None)
+    } else if ft.is_file() {
+        (INCLUDE_DIR_ENTRY_FILE, None)
+    } else if ft.is_symlink() {
+        let target = fs::read_link(path).ok()?;
+        (
+            INCLUDE_DIR_ENTRY_SYMLINK,
+            Some(target.as_os_str().as_encoded_bytes().to_vec()),
+        )
+    } else {
+        (INCLUDE_DIR_ENTRY_OTHER, None)
+    };
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let (ctime_nanos, ino) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+            meta.ino(),
+        )
+    };
+    Some(IncludeDirEntry {
+        rel_path,
+        file_type,
+        len: meta.len(),
+        mtime_nanos,
+        #[cfg(unix)]
+        ctime_nanos,
+        #[cfg(unix)]
+        ino,
+        symlink_target,
+    })
+}
+
+/// Stat-only BLAKE3 fingerprint over a system header tree such as Linux
+/// `/usr/include` (`stow#1924`). Walks `root` using `symlink_metadata` alone
+/// (never reading file contents) and hashes sorted `(relative_unix_path,
+/// file_type, len, mtime_nanos, ctime_nanos, ino, symlink_target)` tuples.
+#[cfg(any(target_os = "linux", test))]
+fn fingerprint_include_dir(root: &Path) -> Option<[u8; 32]> {
+    let root_meta = fs::metadata(root).ok()?;
+    if !root_meta.is_dir() {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut entries: Vec<IncludeDirEntry> = Vec::new();
+    for item in walkdir::WalkDir::new(&canonical_root).follow_links(false) {
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(error) => {
+                if error
+                    .io_error()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                    && let Some(err_path) = error.path()
+                    && err_path != canonical_root.as_path()
+                    && let Ok(rel) = err_path.strip_prefix(&canonical_root)
+                {
+                    entries.push(IncludeDirEntry {
+                        rel_path: canonical_relative_path_bytes(rel),
+                        file_type: INCLUDE_DIR_ENTRY_UNREADABLE,
+                        len: 0,
+                        mtime_nanos: 0,
+                        #[cfg(unix)]
+                        ctime_nanos: 0,
+                        #[cfg(unix)]
+                        ino: 0,
+                        symlink_target: None,
+                    });
+                    continue;
+                }
+                return None;
+            }
+        };
+        let path = entry.path();
+        if path == canonical_root.as_path() {
+            continue;
+        }
+        let rel = path.strip_prefix(&canonical_root).ok()?;
+        let meta = fs::symlink_metadata(path).ok()?;
+        entries.push(include_dir_entry_from_metadata(
+            canonical_relative_path_bytes(rel),
+            path,
+            &meta,
+        )?);
+    }
+    entries.sort_unstable_by(|a, b| {
+        a.rel_path
+            .cmp(&b.rel_path)
+            .then_with(|| a.file_type.cmp(&b.file_type))
+    });
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"include-dir-v1\0");
+    for entry in entries {
+        hash_field(&mut hasher, b"rel", &entry.rel_path);
+        hasher.update(&[entry.file_type]);
+        hasher.update(&entry.len.to_le_bytes());
+        hasher.update(&entry.mtime_nanos.to_le_bytes());
+        #[cfg(unix)]
+        {
+            hasher.update(&entry.ctime_nanos.to_le_bytes());
+            hasher.update(&entry.ino.to_le_bytes());
+        }
+        match &entry.symlink_target {
+            Some(target) => {
+                hasher.update(&[1]);
+                hash_field(&mut hasher, b"sym", target);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+    }
+    Some(*hasher.finalize().as_bytes())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn collect_linux_system_roots(usr_root: &Path) -> Vec<(Vec<u8>, PathBuf)> {
+    let mut roots: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+    for rel in [
+        "include",
+        "share/pkgconfig",
+        "lib/pkgconfig",
+        "lib64/pkgconfig",
+    ] {
+        let candidate = usr_root.join(rel);
+        if fs::metadata(&candidate).is_ok_and(|meta| meta.is_dir()) {
+            roots.push((rel.as_bytes().to_vec(), candidate));
+        }
+    }
+    let lib_dir = usr_root.join("lib");
+    if let Ok(entries) = fs::read_dir(&lib_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == "pkgconfig" {
+                continue;
+            }
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() || ft.is_symlink())
+            {
+                continue;
+            }
+            let candidate = entry.path().join("pkgconfig");
+            if fs::metadata(&candidate).is_ok_and(|meta| meta.is_dir()) {
+                let mut label = b"lib/".to_vec();
+                label.extend_from_slice(name.as_encoded_bytes());
+                label.extend_from_slice(b"/pkgconfig");
+                roots.push((label, candidate));
+            }
+        }
+    }
+    roots.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    roots
+}
+
+/// Stat-only BLAKE3 fingerprint combining all existing Linux system header and
+/// `pkgconfig` trees under `usr_root` (`/usr/include`, `/usr/share/pkgconfig`,
+/// `/usr/lib/pkgconfig`, `/usr/lib64/pkgconfig`, and any
+/// `/usr/lib/<multiarch>/pkgconfig`, `stow#1924`).
+///
+/// Returns `Ok(None)` when none of those roots exist under `usr_root` (e.g.
+/// NixOS), and `Err` when an existing root cannot be fingerprinted cleanly so
+/// callers fail closed instead of caching without header invalidation.
+#[cfg(any(target_os = "linux", test))]
+fn fingerprint_linux_system_headers(usr_root: &Path) -> Result<Option<[u8; 32]>, String> {
+    let roots = collect_linux_system_roots(usr_root);
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"linux-system-headers-v1\0");
+    for (label, root_path) in roots {
+        let Some(digest) = fingerprint_include_dir(&root_path) else {
+            return Err(format!(
+                "failed to fingerprint Linux system root {}",
+                root_path.display()
+            ));
+        };
+        hash_field(&mut hasher, b"root", &label);
+        hash_field(&mut hasher, b"digest", &digest);
+    }
+    Ok(Some(*hasher.finalize().as_bytes()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_cache_key(
     real_binary_sha256: &str,
@@ -2279,6 +2757,9 @@ fn compute_cache_key(
     if let Some((sdk_ver, sdk_path)) = &native_probes.apple_sdk {
         hash_field(&mut hasher, b"apple_sdk_ver", sdk_ver);
         hash_field(&mut hasher, b"apple_sdk_path", sdk_path);
+    }
+    if let Some(headers_digest) = &native_probes.linux_system_headers {
+        hash_field(&mut hasher, b"linux_system_headers", headers_digest);
     }
     for (name, digest) in dep_hashes {
         hash_field(&mut hasher, b"dep_name", name.as_bytes());
@@ -2442,6 +2923,12 @@ fn is_excluded_env_var(name: &OsStr) -> bool {
     is_excluded_env_var_name(s, cfg!(windows))
 }
 
+fn has_ascii_prefix_ignore_case(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 fn is_excluded_env_var_name(s: &str, case_insensitive: bool) -> bool {
     let eq = |a: &str, b: &str| {
         if case_insensitive {
@@ -2453,10 +2940,7 @@ fn is_excluded_env_var_name(s: &str, case_insensitive: bool) -> bool {
     if eq(s, "STOW_REAL_CC") || eq(s, "STOW_REAL_CXX") {
         return false;
     }
-    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("STOW_") {
-        return true;
-    }
-    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("HEEL_") {
+    if has_ascii_prefix_ignore_case(s, b"STOW_") || has_ascii_prefix_ignore_case(s, b"HEEL_") {
         return true;
     }
     EXCLUDED_ENV_VAR_NAMES
@@ -2601,14 +3085,17 @@ async fn collect_confinement_grants(
     }
     #[cfg(target_os = "linux")]
     {
-        // Standard immutable OS runtime data and C headers outside `heel`'s
-        // `/usr/{bin,lib,libexec}` strict rules: glibc/kernel headers under
-        // `/usr/include` (parallel to `apple_sdk_path` on macOS), Ubuntu
-        // `uutils` Fluent `.ftl` catalogs under `/usr/share/coreutils` or
+        // Standard OS runtime data, C headers, and system `pkgconfig` metadata
+        // outside `heel`'s `/usr/{bin,lib,libexec}` strict rules: glibc/kernel
+        // headers under `/usr/include` (parallel to `apple_sdk_path` on macOS),
+        // `/usr/share/pkgconfig` (fingerprinted alongside `/usr/include` and
+        // `/usr/lib*/pkgconfig` into `linux_system_headers`), Ubuntu `uutils`
+        // Fluent `.ftl` catalogs under `/usr/share/coreutils` or
         // `/usr/share/locales`, and POSIX locale/timezone/terminfo tables.
-        // `/usr/share/pkgconfig` and `/usr/share/cmake` remain ungranted.
+        // `/usr/share/cmake` remains ungranted.
         for runtime_dir in [
             "/usr/include",
+            "/usr/share/pkgconfig",
             "/usr/share/coreutils",
             "/usr/share/locales",
             "/usr/share/locale",
@@ -2754,28 +3241,75 @@ fn build_confinement_denylist(
 
 /// Execute an eligible crates.io build script inside a tightly confined
 /// `heel::Sandbox<heel::DenyAll>` with `DenialRecorder` active (`stow#1881`).
+///
+/// Pre-existing `OUT_DIR` contents are atomically relocated into a sibling
+/// backup directory before running and restored (after clearing partial
+/// outputs) whenever confined execution fails, records denials, truncates
+/// output, or becomes unavailable (`stow#1924`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn run_confined_build_script(
     prepared: &PreparedBuildScript,
     toolchain: &BuildToolchain,
     output_roots: &OutputRoots,
 ) -> ConfinedRunResult {
-    use heel::{
-        DenyAll, ProcessIsolation, Sandbox, SandboxConfigBuilder, SecurityConfig, StdioConfig,
-    };
-
     let Some(real_exe_str) = prepared.real_exe.to_str().map(str::to_owned) else {
         return ConfinedRunResult::Unavailable {
             reason: "build-script path is not valid UTF-8".to_owned(),
         };
     };
 
-    let out_dir_for_clean = prepared.out_dir.clone();
-    if let Err(error) = smol::unblock(move || clear_dir_contents(&out_dir_for_clean)).await {
-        return ConfinedRunResult::Unavailable {
-            reason: format!("prepare OUT_DIR: {error}"),
+    let out_dir_for_prepare = prepared.out_dir.clone();
+    let out_dir_backup =
+        match smol::unblock(move || OutDirBackup::prepare(&out_dir_for_prepare)).await {
+            Ok(backup) => backup,
+            Err(error) => {
+                return ConfinedRunResult::Unavailable {
+                    reason: format!("prepare OUT_DIR: {error}"),
+                };
+            }
         };
+
+    let result =
+        run_confined_in_prepared_out_dir(prepared, toolchain, output_roots, real_exe_str).await;
+    let succeeded_cleanly = matches!(
+        &result,
+        ConfinedRunResult::Executed {
+            status,
+            truncated: false,
+            denials,
+            ..
+        } if status.success() && denials.is_empty()
+    );
+    if succeeded_cleanly {
+        if let Err(error) = smol::unblock(move || out_dir_backup.commit()).await {
+            tracing::debug!(
+                pkg_name = %prepared.pkg_name,
+                pkg_version = %prepared.pkg_version,
+                error = %error,
+                "failed to remove temporary OUT_DIR backup after clean confined run"
+            );
+        }
+    } else if let Err(error) = smol::unblock(move || out_dir_backup.restore()).await {
+        tracing::debug!(
+            pkg_name = %prepared.pkg_name,
+            pkg_version = %prepared.pkg_version,
+            error = %error,
+            "failed to restore pre-existing OUT_DIR after confined build-script fallback"
+        );
     }
+    result
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn run_confined_in_prepared_out_dir(
+    prepared: &PreparedBuildScript,
+    toolchain: &BuildToolchain,
+    output_roots: &OutputRoots,
+    real_exe_str: String,
+) -> ConfinedRunResult {
+    use heel::{
+        DenyAll, ProcessIsolation, Sandbox, SandboxConfigBuilder, SecurityConfig, StdioConfig,
+    };
 
     let resolved_grants = match collect_confinement_grants(prepared, toolchain).await {
         Ok(grants) => grants,
@@ -3008,11 +3542,10 @@ fn is_stripped_sandbox_env_key(key: &str, value: &OsStr, heel_sandboxed: bool) -
     if env_name::eq_any(key, VOLATILE_SESSION_ENV_VARS) {
         return true;
     }
-    if key.len() >= 5 && key[..5].eq_ignore_ascii_case("HEEL_") {
+    if has_ascii_prefix_ignore_case(key, b"HEEL_") {
         return true;
     }
-    if key.len() >= 5
-        && key[..5].eq_ignore_ascii_case("STOW_")
+    if has_ascii_prefix_ignore_case(key, b"STOW_")
         && !env_name::eq(key, "STOW_REAL_CC")
         && !env_name::eq(key, "STOW_REAL_CXX")
     {
@@ -3941,9 +4474,11 @@ mod tests {
         );
 
         let probes_a =
-            super::probe_native_toolchains_under_env(&bs_cache, &cc_cache, &env_a, tmp.path());
+            super::probe_native_toolchains_under_env(&bs_cache, &cc_cache, &env_a, tmp.path())
+                .expect("probe native toolchains a");
         let probes_b =
-            super::probe_native_toolchains_under_env(&bs_cache, &cc_cache, &env_b, tmp.path());
+            super::probe_native_toolchains_under_env(&bs_cache, &cc_cache, &env_b, tmp.path())
+                .expect("probe native toolchains b");
         assert_ne!(
             probes_a.compiler_fingerprints, probes_b.compiler_fingerprints,
             "CC probe must run under invocation_env and reflect its SDKROOT differences"
@@ -4793,6 +5328,92 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn heel_confinement_restores_preexisting_out_dir_on_denial_and_cleans_backup_on_hit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let manifest_dir = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let out_pure = target_dir.join("build/pure/out");
+        let out_dirty = target_dir.join("build/dirty/out");
+        let pure_exe = target_dir.join("build/pure/build_script_build.stow-real");
+        let dirty_exe = target_dir.join("build/dirty/build_script_build.stow-real");
+        let secret_file = tmp.path().join("secret.txt");
+        for dir in [&manifest_dir, &out_pure, &out_dirty] {
+            std::fs::create_dir_all(dir).expect("create test dir");
+        }
+        std::fs::write(&secret_file, b"secret\n").expect("write secret");
+        std::fs::write(out_pure.join("stale_before_pure.txt"), b"stale\n")
+            .expect("write stale pure file");
+        std::fs::create_dir_all(out_dirty.join("prior_sub")).expect("create prior_sub");
+        std::fs::write(out_dirty.join("prior.txt"), b"keep-prior\n").expect("write prior");
+        std::fs::write(out_dirty.join("prior_sub/keep.txt"), b"keep-nested\n")
+            .expect("write prior nested");
+        write_executable_shell_script(
+            &pure_exe,
+            "#!/bin/sh\nset -e\necho ok > \"$OUT_DIR/out.txt\"\necho \"cargo:rustc-cfg=pure\"\n",
+        );
+        write_executable_shell_script(
+            &dirty_exe,
+            &format!(
+                "#!/bin/sh\necho partial > \"$OUT_DIR/partial.txt\"\ncat \"{}\" > \"$OUT_DIR/leaked.txt\"\n",
+                secret_file.display()
+            ),
+        );
+
+        let config = test_config(&cache_dir, true);
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = std::sync::Arc::new(test_toolchain_async(tmp.path()).await);
+        let sources = registry_sources();
+        let roots = OutputRoots::new(target_dir, None);
+        let run_plan = |exe: &Path, out_dir: &Path| {
+            let mut env = base_env(&manifest_dir, out_dir);
+            env.push((OsString::from("PATH"), OsString::from("/usr/bin:/bin")));
+            super::handle_build_script_plan(
+                config.clone(),
+                bs_cache.clone(),
+                cc_cache.clone(),
+                std::sync::Arc::clone(&toolchain),
+                sources.clone(),
+                roots.clone(),
+                exe.to_path_buf(),
+                Vec::new(),
+                env,
+                manifest_dir.clone(),
+            )
+        };
+
+        assert!(matches!(
+            run_plan(&pure_exe, &out_pure).await,
+            BuildScriptPlanDecision::Hit { .. }
+        ));
+        assert!(!out_pure.join("stale_before_pure.txt").exists());
+        assert_eq!(
+            std::fs::read(out_pure.join("out.txt")).expect("read pure out.txt"),
+            b"ok\n"
+        );
+        assert!(!has_out_dir_backup_sibling(&out_pure));
+
+        assert!(matches!(
+            run_plan(&dirty_exe, &out_dirty).await,
+            BuildScriptPlanDecision::Passthrough
+        ));
+        assert!(!out_dirty.join("partial.txt").exists());
+        assert_eq!(
+            std::fs::read(out_dirty.join("prior.txt")).expect("restored prior.txt"),
+            b"keep-prior\n"
+        );
+        assert_eq!(
+            std::fs::read(out_dirty.join("prior_sub/keep.txt")).expect("restored nested file"),
+            b"keep-nested\n"
+        );
+        assert!(!has_out_dir_backup_sibling(&out_dirty));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_benign_runtime_denial_filter_allows_corefoundation_global_probe_only() {
@@ -4984,5 +5605,456 @@ mod tests {
             vec![custom_header],
             "existing child entry must be denied while leaving the parent directory traversable"
         );
+    }
+
+    fn has_out_dir_backup_sibling(out_dir: &Path) -> bool {
+        let Some(parent) = out_dir.parent() else {
+            return false;
+        };
+        std::fs::read_dir(parent)
+            .expect("read out_dir parent")
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".stow-out-dir-backup-"))
+            })
+    }
+
+    #[test]
+    fn out_dir_backup_restore_and_drop_preserve_existing_entries_and_clean_partial_outputs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_dir = tmp.path().join("build/pkg/out");
+        std::fs::create_dir_all(out_dir.join("nested")).expect("create out_dir");
+        std::fs::write(out_dir.join("keep.txt"), b"original-file").expect("write keep");
+        std::fs::write(out_dir.join("nested/inner.txt"), b"original-nested").expect("write nested");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(Path::new("keep.txt"), out_dir.join("link.txt"))
+            .expect("create symlink");
+
+        let backup = super::OutDirBackup::prepare(&out_dir).expect("prepare backup");
+        let backup_path = backup
+            .backup_dir()
+            .expect("non-empty OUT_DIR must create sibling backup")
+            .to_path_buf();
+        assert!(backup_path.is_dir(), "backup dir must exist while active");
+        assert!(
+            std::fs::read_dir(&out_dir)
+                .expect("read out_dir")
+                .next()
+                .is_none(),
+            "OUT_DIR must be empty after prepare"
+        );
+
+        std::fs::create_dir_all(out_dir.join("dirty_sub")).expect("create dirty_sub");
+        std::fs::write(out_dir.join("partial.txt"), b"dirty").expect("write partial");
+        std::fs::write(out_dir.join("dirty_sub/temp.o"), b"dirty-obj").expect("write dirty obj");
+
+        backup.restore().expect("restore backup");
+        assert!(
+            !backup_path.exists() && !has_out_dir_backup_sibling(&out_dir),
+            "restore must remove backup directory"
+        );
+        assert!(!out_dir.join("partial.txt").exists());
+        assert!(!out_dir.join("dirty_sub").exists());
+        assert_eq!(
+            std::fs::read(out_dir.join("keep.txt")).expect("read keep"),
+            b"original-file"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("nested/inner.txt")).expect("read nested"),
+            b"original-nested"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(out_dir.join("link.txt")).expect("read symlink"),
+            Path::new("keep.txt")
+        );
+
+        // Verify RAII Drop restores OUT_DIR and cleans up the backup on early return.
+        {
+            let _guard = super::OutDirBackup::prepare(&out_dir).expect("prepare drop guard");
+            std::fs::write(out_dir.join("aborted.txt"), b"partial").expect("write aborted");
+        }
+        assert!(!out_dir.join("aborted.txt").exists());
+        assert_eq!(
+            std::fs::read(out_dir.join("keep.txt")).expect("read keep after drop"),
+            b"original-file"
+        );
+        assert!(!has_out_dir_backup_sibling(&out_dir));
+    }
+
+    #[test]
+    fn out_dir_backup_commit_removes_backup_dir_and_keeps_fresh_outputs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_dir = tmp.path().join("build/pkg/out");
+        std::fs::create_dir_all(out_dir.join("old_dir")).expect("create out_dir");
+        std::fs::write(out_dir.join("old.txt"), b"old").expect("write old");
+        std::fs::write(out_dir.join("old_dir/stale.txt"), b"stale").expect("write stale");
+
+        let backup = super::OutDirBackup::prepare(&out_dir).expect("prepare backup");
+        let backup_path = backup
+            .backup_dir()
+            .expect("non-empty OUT_DIR must create sibling backup")
+            .to_path_buf();
+        std::fs::write(out_dir.join("fresh.txt"), b"fresh").expect("write fresh");
+
+        backup.commit().expect("commit backup");
+        assert!(
+            !backup_path.exists() && !has_out_dir_backup_sibling(&out_dir),
+            "commit must remove backup directory"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("fresh.txt")).expect("read fresh"),
+            b"fresh"
+        );
+        assert!(!out_dir.join("old.txt").exists());
+        assert!(!out_dir.join("old_dir").exists());
+
+        // Preparing an empty OUT_DIR creates no backup dir, yet restore still cleans partial files.
+        let empty_out = tmp.path().join("build/empty/out");
+        std::fs::create_dir_all(&empty_out).expect("create empty_out");
+        let empty_backup = super::OutDirBackup::prepare(&empty_out).expect("prepare empty");
+        assert!(empty_backup.backup_dir().is_none());
+        assert!(!has_out_dir_backup_sibling(&empty_out));
+        std::fs::write(empty_out.join("partial.txt"), b"dirty").expect("write partial");
+        empty_backup.restore().expect("restore empty");
+        assert!(!empty_out.join("partial.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn unavailable_confinement_fallback_preserves_preexisting_out_dir_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let manifest_dir = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let out_dir = target_dir.join("build/unavail/out");
+        let real_exe = target_dir.join("build/unavail/build_script_build.stow-real");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        std::fs::create_dir_all(out_dir.join("sub")).expect("out dir");
+        std::fs::write(&real_exe, b"binary-v1").expect("real exe");
+        std::fs::write(out_dir.join("prior.txt"), b"prior-data").expect("write prior");
+        std::fs::write(out_dir.join("sub/nested.txt"), b"nested-data").expect("write nested");
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let env = {
+            use std::os::unix::ffi::OsStringExt as _;
+            let mut env = base_env(&manifest_dir, &out_dir);
+            // Triggers `ConfinedRunResult::Unavailable` during sandbox env
+            // sanitization after `OutDirBackup::prepare`.
+            env.push((
+                OsString::from("STOW_TEST_NON_UTF8"),
+                OsString::from_vec(vec![0xff, 0xfe]),
+            ));
+            env
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let env = base_env(&manifest_dir, &out_dir);
+
+        let decision = super::handle_build_script_plan(
+            test_config(&cache_dir, true),
+            BuildScriptDaemonCache::default(),
+            CcDaemonCache::default(),
+            std::sync::Arc::new(test_toolchain_async(tmp.path()).await),
+            registry_sources(),
+            OutputRoots::new(target_dir, None),
+            real_exe,
+            Vec::new(),
+            env,
+            manifest_dir,
+        )
+        .await;
+        assert!(
+            matches!(decision, BuildScriptPlanDecision::Passthrough),
+            "unavailable confinement must fall back to Passthrough"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("prior.txt")).expect("prior.txt preserved"),
+            b"prior-data"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("sub/nested.txt")).expect("nested.txt preserved"),
+            b"nested-data"
+        );
+        assert!(
+            !has_out_dir_backup_sibling(&out_dir),
+            "Unavailable fallback must leave no orphaned backup dir"
+        );
+    }
+
+    fn cache_key_with_linux_headers(
+        roots: &OutputRoots,
+        linux_system_headers: Option<[u8; 32]>,
+    ) -> String {
+        let probes = NativeToolchainProbes {
+            linux_system_headers,
+            ..Default::default()
+        };
+        super::compute_cache_key(
+            "binsha",
+            "demo-sys",
+            "1.0.0",
+            "demo-sys",
+            "1.0.0",
+            "index.crates.io-0123abcd",
+            b"rustc 1.91.1",
+            &probes,
+            &[],
+            &[],
+            roots,
+        )
+    }
+
+    #[test]
+    fn fingerprint_include_dir_tracks_header_changes_and_invalidates_cache_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(super::fingerprint_include_dir(&tmp.path().join("does-not-exist")).is_none());
+
+        let regular_file = tmp.path().join("not-a-dir.h");
+        std::fs::write(&regular_file, b"/* file */").expect("write regular file");
+        assert!(super::fingerprint_include_dir(&regular_file).is_none());
+
+        let include_dir = tmp.path().join("include");
+        std::fs::create_dir_all(&include_dir).expect("create include_dir");
+        let roots = OutputRoots::new(tmp.path().join("target"), None);
+
+        let fp_empty = super::fingerprint_include_dir(&include_dir).expect("empty include dir");
+        assert_eq!(
+            super::fingerprint_include_dir(&include_dir),
+            Some(fp_empty),
+            "fingerprint must be deterministic across scans"
+        );
+        assert_ne!(
+            cache_key_with_linux_headers(&roots, None),
+            cache_key_with_linux_headers(&roots, Some(fp_empty))
+        );
+
+        let header = include_dir.join("stdio.h");
+        std::fs::write(&header, b"#define STDIO_V 1111\n").expect("write stdio.h");
+        let fp_added = super::fingerprint_include_dir(&include_dir).expect("added header");
+        assert_ne!(fp_added, fp_empty);
+        assert_ne!(
+            cache_key_with_linux_headers(&roots, Some(fp_added)),
+            cache_key_with_linux_headers(&roots, Some(fp_empty))
+        );
+
+        std::fs::write(&header, b"#define STDIO_V 1111000\n").expect("modify stdio.h");
+        let fp_modified = super::fingerprint_include_dir(&include_dir).expect("modified header");
+        assert_ne!(fp_modified, fp_added);
+        assert_ne!(
+            cache_key_with_linux_headers(&roots, Some(fp_modified)),
+            cache_key_with_linux_headers(&roots, Some(fp_added))
+        );
+
+        #[cfg(unix)]
+        {
+            let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+            let bytes_v1 = b"#define STDIO_V 1111\n";
+            let bytes_v2 = b"#define STDIO_V 2222\n";
+            assert_eq!(bytes_v1.len(), bytes_v2.len());
+            std::fs::write(&header, bytes_v1).expect("write settled v1");
+            set_file_mtime(&header, settled);
+            let fp_before_replace =
+                super::fingerprint_include_dir(&include_dir).expect("before replace");
+
+            let replacement = tmp.path().join("stdio.h.tmp");
+            std::fs::write(&replacement, bytes_v2).expect("write replacement");
+            set_file_mtime(&replacement, settled);
+            std::fs::rename(&replacement, &header).expect("replace header");
+            let fp_after_replace =
+                super::fingerprint_include_dir(&include_dir).expect("after replace");
+            assert_ne!(
+                fp_after_replace, fp_before_replace,
+                "replacing a header with identical length and mtime must change digest via ino/ctime"
+            );
+            assert_ne!(
+                cache_key_with_linux_headers(&roots, Some(fp_after_replace)),
+                cache_key_with_linux_headers(&roots, Some(fp_before_replace))
+            );
+
+            let alias = include_dir.join("alias.h");
+            retarget_symlink(Path::new("stdio.h"), &alias);
+            let fp_sym1 = super::fingerprint_include_dir(&include_dir).expect("sym1");
+            assert_ne!(fp_sym1, fp_after_replace);
+            retarget_symlink(Path::new("other.h"), &alias);
+            let fp_sym2 = super::fingerprint_include_dir(&include_dir).expect("sym2");
+            assert_ne!(fp_sym2, fp_sym1);
+            assert_ne!(
+                cache_key_with_linux_headers(&roots, Some(fp_sym2)),
+                cache_key_with_linux_headers(&roots, Some(fp_sym1))
+            );
+        }
+
+        let sys_dir = include_dir.join("sys");
+        std::fs::create_dir_all(&sys_dir).expect("create sys subdir");
+        std::fs::write(sys_dir.join("types.h"), b"typedef int my_t;\n").expect("write types.h");
+        let fp_nested = super::fingerprint_include_dir(&include_dir).expect("nested header");
+        assert_ne!(fp_nested, fp_modified);
+        assert_ne!(
+            cache_key_with_linux_headers(&roots, Some(fp_nested)),
+            cache_key_with_linux_headers(&roots, Some(fp_modified))
+        );
+    }
+
+    #[test]
+    fn fingerprint_linux_system_headers_tracks_pkgconfig_roots_and_invalidates_cache_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let usr_root = tmp.path().join("usr");
+        std::fs::create_dir_all(&usr_root).expect("create usr_root");
+        let roots = OutputRoots::new(tmp.path().join("target"), None);
+
+        assert_eq!(
+            super::fingerprint_linux_system_headers(&usr_root),
+            Ok(None),
+            "empty usr prefix with no include/pkgconfig dirs returns Ok(None)"
+        );
+
+        let include_dir = usr_root.join("include");
+        std::fs::create_dir_all(&include_dir).expect("create include");
+        std::fs::write(include_dir.join("stdio.h"), b"/* stdio */").expect("write stdio.h");
+        let fp_inc = super::fingerprint_linux_system_headers(&usr_root)
+            .expect("probe include only")
+            .expect("include digest");
+
+        let share_pc_dir = usr_root.join("share/pkgconfig");
+        std::fs::create_dir_all(&share_pc_dir).expect("create share/pkgconfig");
+        let share_pc = share_pc_dir.join("shared.pc");
+        std::fs::write(&share_pc, b"Name: shared\nVersion: 1.0\n").expect("write shared.pc");
+        let fp_share_added = super::fingerprint_linux_system_headers(&usr_root)
+            .expect("probe with share/pkgconfig")
+            .expect("share/pkgconfig digest");
+        assert_ne!(fp_share_added, fp_inc);
+        assert_ne!(
+            cache_key_with_linux_headers(&roots, Some(fp_share_added)),
+            cache_key_with_linux_headers(&roots, Some(fp_inc))
+        );
+
+        std::fs::write(&share_pc, b"Name: shared\nVersion: 2.0.0\n").expect("modify shared.pc");
+        let fp_share_mod = super::fingerprint_linux_system_headers(&usr_root)
+            .expect("probe modified share/pkgconfig")
+            .expect("modified share/pkgconfig digest");
+        assert_ne!(fp_share_mod, fp_share_added);
+        assert_ne!(
+            cache_key_with_linux_headers(&roots, Some(fp_share_mod)),
+            cache_key_with_linux_headers(&roots, Some(fp_share_added))
+        );
+
+        let lib_pc_dir = usr_root.join("lib/pkgconfig");
+        let lib64_pc_dir = usr_root.join("lib64/pkgconfig");
+        let multiarch_pc_dir = usr_root.join("lib/x86_64-linux-gnu/pkgconfig");
+        for dir in [&lib_pc_dir, &lib64_pc_dir, &multiarch_pc_dir] {
+            std::fs::create_dir_all(dir).expect("create pkgconfig dir");
+        }
+        std::fs::write(usr_root.join("lib/not-a-dir.so"), b"elf").expect("write regular lib file");
+        std::fs::write(lib_pc_dir.join("base.pc"), b"Version: 1\n").expect("write base.pc");
+        std::fs::write(lib64_pc_dir.join("alt.pc"), b"Version: 1\n").expect("write alt.pc");
+        let libgit2_pc = multiarch_pc_dir.join("libgit2.pc");
+        std::fs::write(&libgit2_pc, b"Name: libgit2\nVersion: 1.7\n").expect("write libgit2.pc");
+        let fp_multi_added = super::fingerprint_linux_system_headers(&usr_root)
+            .expect("probe with multiarch pkgconfig")
+            .expect("multiarch pkgconfig digest");
+        assert_ne!(fp_multi_added, fp_share_mod);
+        assert_ne!(
+            cache_key_with_linux_headers(&roots, Some(fp_multi_added)),
+            cache_key_with_linux_headers(&roots, Some(fp_share_mod))
+        );
+
+        std::fs::write(&libgit2_pc, b"Name: libgit2\nVersion: 1.8.1\n").expect("modify libgit2.pc");
+        let fp_multi_mod = super::fingerprint_linux_system_headers(&usr_root)
+            .expect("probe modified libgit2.pc")
+            .expect("modified libgit2.pc digest");
+        assert_ne!(fp_multi_mod, fp_multi_added);
+        assert_ne!(
+            cache_key_with_linux_headers(&roots, Some(fp_multi_mod)),
+            cache_key_with_linux_headers(&roots, Some(fp_multi_added))
+        );
+
+        std::fs::remove_file(&libgit2_pc).expect("remove libgit2.pc");
+        let fp_multi_removed = super::fingerprint_linux_system_headers(&usr_root)
+            .expect("probe removed libgit2.pc")
+            .expect("removed libgit2.pc digest");
+        assert_ne!(fp_multi_removed, fp_multi_mod);
+        assert_ne!(fp_multi_removed, fp_multi_added);
+        assert_ne!(
+            cache_key_with_linux_headers(&roots, Some(fp_multi_removed)),
+            cache_key_with_linux_headers(&roots, Some(fp_multi_mod))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_system_headers_ttl_cache_reuses_within_ttl_and_refreshes_after_expiry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let usr_root = tmp.path().join("usr");
+        let include_dir = usr_root.join("include");
+        let pc_dir = usr_root.join("share/pkgconfig");
+        std::fs::create_dir_all(&include_dir).expect("create include_dir");
+        std::fs::create_dir_all(&pc_dir).expect("create share/pkgconfig");
+        std::fs::write(include_dir.join("a.h"), b"/* v1 */").expect("write a.h");
+
+        let bs_cache = BuildScriptDaemonCache::default();
+        let fp1 = bs_cache
+            .probe_linux_system_headers_in(&usr_root, std::time::Duration::from_secs(60))
+            .expect("initial probe")
+            .expect("initial digest");
+
+        std::fs::write(pc_dir.join("demo.pc"), b"Version: 1\n").expect("write demo.pc");
+        let fp_cached = bs_cache
+            .probe_linux_system_headers_in(&usr_root, std::time::Duration::from_secs(60))
+            .expect("cached probe within ttl")
+            .expect("cached digest");
+        assert_eq!(
+            fp_cached, fp1,
+            "probes within TTL must reuse the memoized digest"
+        );
+
+        let fp_refreshed = bs_cache
+            .probe_linux_system_headers_in(&usr_root, std::time::Duration::ZERO)
+            .expect("refreshed probe after ttl")
+            .expect("refreshed digest");
+        assert_ne!(
+            fp_refreshed, fp1,
+            "probe after TTL expiry must rescan and detect added pkgconfig metadata"
+        );
+    }
+
+    #[test]
+    fn utf8_env_prefix_checks_never_panic_and_match_ascii_prefixes() {
+        for case_insensitive in [false, true] {
+            assert!(!is_excluded_env_var_name("ABCDé", case_insensitive));
+            assert!(!is_excluded_env_var_name("éSTOW_X", case_insensitive));
+            assert!(!is_excluded_env_var_name("é", case_insensitive));
+            assert!(is_excluded_env_var_name("STOW_FOO", case_insensitive));
+            assert!(is_excluded_env_var_name("stow_bar", case_insensitive));
+            assert!(is_excluded_env_var_name("heel_bar", case_insensitive));
+            assert!(is_excluded_env_var_name("HEEL_FOO", case_insensitive));
+            assert!(!is_excluded_env_var_name("STOW_REAL_CC", case_insensitive));
+            assert!(!is_excluded_env_var_name("STOW_REAL_CXX", case_insensitive));
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let val = std::ffi::OsStr::new("1");
+            assert!(!super::is_stripped_sandbox_env_key("ABCDé", val, false));
+            assert!(!super::is_stripped_sandbox_env_key("éSTOW_X", val, false));
+            assert!(!super::is_stripped_sandbox_env_key("é", val, false));
+            assert!(super::is_stripped_sandbox_env_key("STOW_FOO", val, false));
+            assert!(super::is_stripped_sandbox_env_key("stow_bar", val, false));
+            assert!(super::is_stripped_sandbox_env_key("heel_bar", val, false));
+            assert!(super::is_stripped_sandbox_env_key("HEEL_FOO", val, false));
+            assert!(!super::is_stripped_sandbox_env_key(
+                "STOW_REAL_CC",
+                val,
+                false
+            ));
+            assert!(!super::is_stripped_sandbox_env_key(
+                "STOW_REAL_CXX",
+                val,
+                false
+            ));
+        }
     }
 }
