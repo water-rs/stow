@@ -6,14 +6,15 @@
  * cadence the meta-refresh version used until the record settles. */
 (() => {
   const POLL_MS = 20000;
-  // `CrateRequestState` → (label, settled): the two states a task never
-  // moves out of, matching the page's server-side view of "settled".
+  // `CrateRequestState` → (label, settled): the three terminal states a task
+  // never moves out of on its own, matching the page's view of "settled".
   const STATE = {
     cached: ["cached", true],
     queued: ["queued", false],
     already_queued: ["already queued", false],
     building: ["building", false],
     closure_queued: ["deps queued (no library)", true],
+    failed: ["failed", true],
   };
   const TASK_ID_SHORT = 12;
 

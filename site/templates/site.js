@@ -173,6 +173,10 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
   // version listing so `selectedVersion` never has to infer it from the
   // option order.
   let latestStableVersion = null;
+  // Feature-list load state for the selected crate and version. Submission is
+  // gated on `"ready"` so the form can never post an empty feature list while
+  // features are still loading or after a failed fetch.
+  let featureState = "idle"; // "idle" | "loading" | "ready" | "error"
 
   // Monotonic ticket per control: a slower earlier response must not
   // overwrite a faster later one when the user keeps typing.
@@ -243,22 +247,29 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
     versionSelect.disabled = true;
   };
 
-  const resetFeatures = (note) => {
+  const resetFeatures = (note, state, kind = null) => {
+    featureState = state;
     featureList.replaceChildren();
     featureField.disabled = true;
-    setNote(featureNote, note, null);
+    setNote(featureNote, note, kind);
   };
 
   const invalidateCrate = (message, kind) => {
     resolvedCrate = null;
+    latestStableVersion = null;
     crateNameInput.setAttribute("aria-invalid", kind === "error" ? "true" : "false");
     setNote(crateNote, message, kind);
     resetVersions();
-    resetFeatures("pick a crate to list its features");
+    resetFeatures("pick a crate to list its features", "idle");
   };
 
   const loadVersions = async (crateName) => {
     const ticket = ++versionTicket;
+    featureTicket += 1;
+    resolvedCrate = null;
+    latestStableVersion = null;
+    resetVersions();
+    resetFeatures("pick a crate to list its features", "idle");
     setNote(crateNote, "checking crates.io…", null);
     crateNameInput.setAttribute("aria-invalid", "false");
     try {
@@ -349,6 +360,7 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
     }
     applyDefaultImplications();
     featureField.disabled = false;
+    featureState = "ready";
     let note = "this version declares no features";
     if (features.some((feature) => feature.name === "default")) {
       note = "unticking default builds --no-default-features";
@@ -360,7 +372,7 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
 
   const loadFeatures = async (crateName, version) => {
     const ticket = ++featureTicket;
-    resetFeatures("loading features…");
+    resetFeatures("loading features…", "loading");
     try {
       const body = await getJson(
         `/api/v1/crates/${encodeURIComponent(crateName)}/versions/${encodeURIComponent(version)}/features`,
@@ -370,7 +382,7 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
       }
     } catch (error) {
       if (ticket === featureTicket) {
-        resetFeatures(error instanceof Error ? error.message : String(error));
+        resetFeatures(error instanceof Error ? error.message : String(error), "error", "error");
       }
     }
   };
@@ -387,6 +399,7 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
     already_queued: "already queued",
     building: "building",
     closure_queued: "deps queued (no library)",
+    failed: "failed",
   };
 
   const cell = (row, text, className) => {
@@ -450,12 +463,27 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
     return `request failed (HTTP ${response.status})`;
   };
 
+  const featureGateMessage = () => {
+    if (featureState === "loading") {
+      return "features are still loading — try again in a moment";
+    }
+    if (featureState === "error") {
+      return "failed to load features — re-select the crate or version and try again";
+    }
+    return "pick a crate that is published on crates.io";
+  };
+
   const submitRequest = async (token) => {
-    // The field can have moved on since the crate was resolved; posting
-    // `resolvedCrate` regardless would mint a task for a crate the user
-    // deleted.
+    // The field or version can have moved on while Turnstile verified; posting
+    // stale or unloaded state would mint the wrong crate or an empty
+    // `--no-default-features` set.
     if (resolvedCrate === null || resolvedCrate !== crateNameInput.value.trim()) {
       setStatus("pick a crate from the list first", "error");
+      submitButton.disabled = false;
+      return;
+    }
+    if (featureState !== "ready") {
+      setStatus(featureGateMessage(), "error");
       submitButton.disabled = false;
       return;
     }
@@ -502,6 +530,7 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
   crateNameInput.addEventListener("input", () => {
     const query = crateNameInput.value.trim();
     resolvedCrate = null;
+    featureState = "idle";
     // Every request in flight belongs to the name that was in the field a
     // moment ago. Retiring both tickets here — not when the debounced
     // search finally fires — stops a late version listing from re-arming
@@ -533,6 +562,7 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
   versionSelect.addEventListener("change", () => {
     const version = selectedVersion();
     if (resolvedCrate !== null && version) {
+      featureState = "loading";
       void loadFeatures(resolvedCrate, version);
     }
   });
@@ -561,6 +591,10 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
     if (resolvedCrate === null) {
       setStatus("pick a crate that is published on crates.io", "error");
       crateNameInput.focus();
+      return;
+    }
+    if (featureState !== "ready") {
+      setStatus(featureGateMessage(), "error");
       return;
     }
     if (widgetId === null) {

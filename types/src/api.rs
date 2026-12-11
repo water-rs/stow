@@ -2050,6 +2050,8 @@ pub enum CrateRequestState {
     /// The requested crate publishes no library target — a name source,
     /// never a task. Its dependency closure is what the request enqueued.
     ClosureQueued,
+    /// The target's build task reached terminal failure in the scheduler.
+    Failed,
 }
 
 /// Per-target outcome inside a [`CrateRequestStatus`].
@@ -2060,7 +2062,8 @@ pub struct CrateRequestTarget {
     /// Where this target's task stands after the request.
     pub state: CrateRequestState,
     /// Scheduler task id for the requested crate on this target. Absent
-    /// when `state` is [`CrateRequestState::Cached`].
+    /// when `state` is [`CrateRequestState::Cached`] or
+    /// [`CrateRequestState::ClosureQueued`].
     #[serde(default)]
     pub task_id: Option<String>,
     /// 1-based position among pending human-lane tasks in dispatch order;

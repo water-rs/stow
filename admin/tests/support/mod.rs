@@ -634,13 +634,25 @@ case "$tool" in
     exit "${STUB_ADMIN_EXIT:-0}";;
   gh)
     # `gh api` answers with the raw REST JSON the scenario plans: a run's
-    # jobs (`STUB_GH_JOBS`), the repack run list (`STUB_GH_RUNS`) or the operations run list
+    # jobs (`STUB_GH_JOBS`), per-page run lists (`STUB_GH_RUNS_PAGE_<n>`),
+    # the default run list (`STUB_GH_RUNS`), or the operations run list
     # (`STUB_GH_OPS_RUNS`).
     if [ "${1-}" = api ]; then
       case "$*" in
         */jobs*) printf '%s' "${STUB_GH_JOBS-}";;
         */operations.yml/runs*) printf '%s' "${STUB_GH_OPS_RUNS-}";;
-        */runs*) printf '%s' "${STUB_GH_RUNS-}";;
+        */runs*)
+          page=""
+          page_re='[?&]page=([0-9]+)'
+          if [[ "$*" =~ $page_re ]]; then
+            page="${BASH_REMATCH[1]}"
+          fi
+          page_var="STUB_GH_RUNS_PAGE_${page}"
+          if [ -n "$page" ] && [ -n "${!page_var+x}" ]; then
+            printf '%s' "${!page_var}"
+          else
+            printf '%s' "${STUB_GH_RUNS-}"
+          fi;;
       esac
     fi
     if [ -n "${STUB_FAIL_RE-}" ] && [[ "$*" =~ $STUB_FAIL_RE ]]; then exit 1; fi

@@ -186,7 +186,8 @@ mod tests {
     use stow_types::api::CI_TARGET_TRIPLES;
 
     use super::{
-        AUDIT_URL, IndexPage, REPOSITORY_URL, SITE_CSS, STATS_JS, StatsPage, TURNSTILE_SITE_KEY,
+        AUDIT_URL, IndexPage, REPOSITORY_URL, REQUEST_JS, RequestPage, SITE_CSS, STATS_JS,
+        StatsPage, TURNSTILE_SITE_KEY,
     };
 
     fn render() -> String {
@@ -307,5 +308,30 @@ mod tests {
         assert!(html.contains("grid-template-columns: minmax(0, 1fr);"));
         assert!(html.contains("text-overflow: ellipsis;"));
         assert!(html.contains("name.title = row.name;"));
+    }
+
+    #[test]
+    fn request_page_marks_failed_targets_as_settled() {
+        let html = RequestPage {
+            repository_url: REPOSITORY_URL,
+            version: env!("CARGO_PKG_VERSION"),
+            css: SITE_CSS,
+            js: REQUEST_JS,
+        }
+        .render()
+        .expect("request page renders");
+        assert!(html.contains(r#"failed: ["failed", true]"#));
+    }
+
+    #[test]
+    fn index_page_renders_failed_target_label_and_feature_submit_gate() {
+        let html = render();
+        assert!(html.contains(r#"failed: "failed""#));
+        assert!(html.contains(r#"let featureState = "idle";"#));
+        assert!(html.contains(r#"if (featureState !== "ready")"#));
+        assert!(html.contains("features are still loading — try again in a moment"));
+        assert!(
+            html.contains("failed to load features — re-select the crate or version and try again")
+        );
     }
 }

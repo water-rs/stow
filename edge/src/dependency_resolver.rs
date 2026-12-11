@@ -499,11 +499,9 @@ pub fn crate_request_target(
         ))
     })?;
     let state = match status.status {
-        // A row the submit just resurrected out of `failed` is queued
-        // work again — only the pre-existing-row flag separates the two
-        // queued reports. `blocked` is still queued work: the
-        // dependency it waits on is what's failed, not the request.
-        QueueTaskStatus::Pending | QueueTaskStatus::Blocked | QueueTaskStatus::Failed => {
+        // `blocked` is still queued work waiting on a failed dependency;
+        // only the pre-existing-row flag separates the two queued reports.
+        QueueTaskStatus::Pending | QueueTaskStatus::Blocked => {
             if was_queued {
                 CrateRequestState::AlreadyQueued
             } else {
@@ -512,6 +510,7 @@ pub fn crate_request_target(
         }
         QueueTaskStatus::Dispatched | QueueTaskStatus::Running => CrateRequestState::Building,
         QueueTaskStatus::Completed => CrateRequestState::Cached,
+        QueueTaskStatus::Failed => CrateRequestState::Failed,
     };
     Ok(CrateRequestTarget {
         target: target.clone(),
@@ -1728,6 +1727,63 @@ mod sqlite_tests {
         assert_eq!(no_library.state, CrateRequestState::ClosureQueued);
         assert_eq!(no_library.task_id, None);
         assert_eq!(no_library.human_lane_position, None);
+    }
+
+    #[test]
+    fn crate_request_target_projects_failed_and_terminal_states() {
+        let target = linux_target();
+        let status = |queue_status: QueueTaskStatus| RequestStatus {
+            task_id: "task".to_owned(),
+            crate_name: CrateName::parse("root").expect("name"),
+            version: CrateVersion::new(semver::Version::parse("1.0.0").expect("version")),
+            features_json: FeaturesJson::default(),
+            target: linux_target(),
+            rustc_version: rustc(),
+            lane: TaskLane::Human,
+            status: queue_status,
+            human_lane_position: None,
+            blocked_by: None,
+            preserve_lockfile: false,
+        };
+
+        let blocked = super::crate_request_target(
+            &target,
+            "task",
+            false,
+            true,
+            false,
+            Some(&status(QueueTaskStatus::Blocked)),
+        )
+        .expect("blocked outcome");
+        assert_eq!(blocked.state, CrateRequestState::Queued);
+        assert_eq!(blocked.human_lane_position, None);
+
+        let completed = super::crate_request_target(
+            &target,
+            "task",
+            false,
+            true,
+            false,
+            Some(&status(QueueTaskStatus::Completed)),
+        )
+        .expect("completed outcome");
+        assert_eq!(completed.state, CrateRequestState::Cached);
+        assert_eq!(completed.task_id.as_deref(), Some("task"));
+
+        for was_queued in [false, true] {
+            let failed = super::crate_request_target(
+                &target,
+                "task",
+                false,
+                true,
+                was_queued,
+                Some(&status(QueueTaskStatus::Failed)),
+            )
+            .expect("failed outcome");
+            assert_eq!(failed.state, CrateRequestState::Failed);
+            assert_eq!(failed.task_id.as_deref(), Some("task"));
+            assert_eq!(failed.human_lane_position, None);
+        }
     }
 
     /// The issue-81/91 scenario, moved to the admissions lane: a fully

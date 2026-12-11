@@ -302,7 +302,7 @@ resolve run by its `resolve-a<attempt>-<request_id>` run name and posts
 `enqueued`) to `/requests/{id}/run-update` inside the object. An
 `enqueued` record re-reads its stored roots against the queue on each
 fetch, so per-target `state`/`human_lane_position` keep moving until
-every target is cached — task ids on a `queued` row and the request's
+every target is cached or failed — task ids on a `queued` row and the request's
 `task_id` link shape are gone: `request_id` is the lookup.
 
 ### Task dependencies and claim-time coverage
