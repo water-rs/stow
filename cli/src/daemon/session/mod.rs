@@ -2291,6 +2291,37 @@ mod tests {
         removed
     }
 
+    fn test_temp_root(temp: &tempfile::TempDir) -> PathBuf {
+        let canonical = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        #[cfg(windows)]
+        if let Some(stripped) = canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            return PathBuf::from(stripped);
+        }
+        canonical
+    }
+
+    async fn probe_session_facts(
+        target: &Path,
+        cwd: &Path,
+        cache: &Path,
+        config: StowConfig,
+    ) -> SessionFacts {
+        let mut session_facts = facts(target, Some(config)).await;
+        let mut environ: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                k.to_str()
+                    .is_none_or(|name| !stow_types::env_name::eq(name, "STOW_CACHE_DIR"))
+            })
+            .collect();
+        environ.push((
+            OsString::from("STOW_CACHE_DIR"),
+            cache.as_os_str().to_owned(),
+        ));
+        session_facts.build.environ = environ;
+        session_facts.build.cwd = cwd.to_path_buf();
+        session_facts
+    }
+
     /// Issue #1927: when direct-mode snapshots cannot settle a unit, the
     /// daemon delegates `rustc --emit=dep-info` to the wrapper via
     /// `Answer::DepInfoProbe` / `Request::DepInfoProbed` (serving cache hits,
@@ -2302,7 +2333,7 @@ mod tests {
         use crate::daemon::wrapper::{Answer, Compiled, DepInfoProbed, Plan, Request};
 
         let temp = tempfile::tempdir().expect("tempdir");
-        let root = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        let root = test_temp_root(&temp);
         let sessions = root.join("sessions");
         let cache = root.join("cache");
         let target = root.join("target");
@@ -2328,7 +2359,7 @@ mod tests {
         let config = config_in(&cache);
         let session = Session::open(
             SessionId::mint(),
-            facts(&target, Some(config)).await,
+            probe_session_facts(&target, &pkg_dir, &cache, config).await,
             &handles,
             &sessions,
         )
@@ -2522,7 +2553,7 @@ mod tests {
         use crate::daemon::wrapper::{Answer, DepInfoProbed, Plan, Request};
 
         let temp = tempfile::tempdir().expect("tempdir");
-        let root = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        let root = test_temp_root(&temp);
         let sessions = root.join("sessions");
         let cache = root.join("cache");
         let target = root.join("target");
@@ -2547,7 +2578,7 @@ mod tests {
         let handles = CacheDirHandles::default();
         let session = Session::open(
             SessionId::mint(),
-            facts(&target, Some(config)).await,
+            probe_session_facts(&target, &pkg_dir, &cache, config).await,
             &handles,
             &sessions,
         )
