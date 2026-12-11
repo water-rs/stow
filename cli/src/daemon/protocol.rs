@@ -23,7 +23,7 @@
 //! frame with its own [`PROTOCOL`].
 //!
 //! Everything that differs between protocols is decided in this module. A
-//! difference is a plain `fn (Negotiated) -> bool` in the `gates` section
+//! difference is a plain `fn (Negotiated) -> bool` in a `gates` section
 //! below, named for what it gates and deleted once the floor passes the
 //! protocol that introduced it; no other module compares protocol numbers.
 //!
@@ -53,22 +53,11 @@ use super::session::{SessionEnd, SessionFacts, SessionId, os_bytes};
 /// The protocol number this build speaks. Bumped when a message changes
 /// in a way an older peer cannot read. Protocols 2 and 3 were never
 /// released.
-pub const PROTOCOL: u16 = 7;
+pub const PROTOCOL: u16 = 8;
 
 /// The oldest protocol number this build still reads. A daemon serves
 /// `PROTOCOL_FLOOR..=PROTOCOL`.
-pub const PROTOCOL_FLOOR: u16 = 4;
-
-/// Feature gates keyed by negotiated protocol version.
-pub mod gates {
-    use super::Negotiated;
-
-    /// Whether the negotiated protocol carries [`super::ControlRequest::Stop`].
-    #[must_use]
-    pub const fn can_stop(at: Negotiated) -> bool {
-        at.protocol() >= 5
-    }
-}
+pub const PROTOCOL_FLOOR: u16 = 8;
 
 /// The first protocol whose daemons give way to a newer stow when asked.
 ///

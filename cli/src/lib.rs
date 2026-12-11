@@ -3543,7 +3543,8 @@ fn hash_proc_macro_cargo_env(
     }
     hasher.update(b"proc-macro-cargo-env\0");
     let mut vars: Vec<(String, Option<&str>)> = invocation_env
-        .vars
+        .vars_slice()
+        .unwrap_or(&[])
         .iter()
         .filter(|(name, _)| {
             stow_types::env_name::starts_with(name, "CARGO_")
@@ -3868,7 +3869,8 @@ async fn hash_clippy_inputs(
         }
     }
     let mut clippy_vars: Vec<(String, Option<&str>)> = invocation_env
-        .vars
+        .vars_slice()
+        .unwrap_or(&[])
         .iter()
         .filter(|(name, _)| stow_types::env_name::starts_with(name, "CLIPPY_"))
         .map(|(name, value)| (stow_types::env_name::canonical(name), value.as_deref()))
@@ -3941,6 +3943,9 @@ pub(crate) async fn compute_local_fingerprint(
     invocation_env: &daemon::wrapper::InvocationEnv,
     discovered: Option<&dep_info::DiscoveredInputs>,
 ) -> Result<String, String> {
+    if !invocation_env.has_env_snapshot() {
+        return Err("invocation omitted environment snapshot".to_owned());
+    }
     let mut hasher = blake3::Hasher::new();
     match driver {
         toolchain::InvocationDriver::Rustc => {
@@ -16177,11 +16182,11 @@ mod tests {
 
         for name in stow_types::rustc::FINGERPRINTED_PORTABLE_ENV_VARS {
             let env_v1 = crate::daemon::wrapper::InvocationEnv {
-                vars: vec![(name.to_owned(), Some("value-one".to_owned()))],
+                vars: Some(vec![(name.to_owned(), Some("value-one".to_owned()))]),
                 ..crate::daemon::wrapper::InvocationEnv::default()
             };
             let env_v2 = crate::daemon::wrapper::InvocationEnv {
-                vars: vec![(name.to_owned(), Some("value-two".to_owned()))],
+                vars: Some(vec![(name.to_owned(), Some("value-two".to_owned()))]),
                 ..crate::daemon::wrapper::InvocationEnv::default()
             };
             let fp_v1 = demo_local_fingerprint(&tc, &hashes, &[], &env_v1).await;
