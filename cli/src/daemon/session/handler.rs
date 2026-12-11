@@ -11,7 +11,9 @@
 //! bookkeeping tasks themselves ([`Reports`]).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +23,8 @@ use tracing::Instrument as _;
 use super::invocation::{Refusal, RefusalPolicy, VerifiedInvocation};
 use crate::daemon::wrapper::{
     Answer, BuildScriptPlanRequest, CcCompiled, CcDepfileWrite, CcLookup, CcPlanRequest,
-    CcPreprocessedRequest, CompileCommand, Compiled, Plan, Request, RustcDiagnostics, ServedOutput,
+    CcPreprocessedRequest, CompileCommand, Compiled, DepInfoProbed, InvocationEnv, Plan, Request,
+    RustcDiagnostics, ServedOutput,
 };
 use crate::toolchain::{BuildToolchain, InvocationDriver};
 
@@ -35,8 +38,20 @@ pub trait Handler: Send + Sync + 'static {
     fn plan(
         self: &Arc<Self>,
         invocation: VerifiedInvocation,
-        env: crate::daemon::wrapper::InvocationEnv,
+        env: InvocationEnv,
     ) -> impl Future<Output = Decision<Self::Pending>> + Send;
+
+    /// Finish deciding one invocation after the wrapper ran the sandboxed
+    /// `rustc --emit=dep-info` probe requested by
+    /// [`Decision::NeedDepInfoProbe`] (`stow#1927`).
+    fn plan_after_dep_info_probe(
+        self: &Arc<Self>,
+        _invocation: VerifiedInvocation,
+        _env: InvocationEnv,
+        _probed: DepInfoProbed,
+    ) -> impl Future<Output = Decision<Self::Pending>> + Send {
+        std::future::ready(Decision::Compile(Self::Pending::default()))
+    }
 
     /// Finish the work that only exists after a real compile.
     fn compiled(
@@ -131,6 +146,26 @@ pub trait Handler: Send + Sync + 'static {
     type Pending: Default + Send + 'static;
 }
 
+/// What a handler hands back when a unit requires a wrapper-side sandboxed
+/// `rustc --emit=dep-info` probe before planning can finish (`stow#1927`).
+#[derive(Debug)]
+pub struct DepInfoProbeDecision {
+    /// The rustc executable the wrapper should invoke for the probe.
+    pub executable: PathBuf,
+    /// Base probe arguments (including `--cap-lints=allow` and input `.rs`
+    /// path, without `--emit=dep-info=...`).
+    pub args: Vec<OsString>,
+    /// Writable directory inside the build's target/build roots where the
+    /// wrapper creates the temporary `.d` file.
+    pub temp_dir: PathBuf,
+    /// Verified invocation returned to [`Handler::plan_after_dep_info_probe`]
+    /// once the wrapper replies.
+    pub invocation: VerifiedInvocation,
+    /// Invocation environment returned to
+    /// [`Handler::plan_after_dep_info_probe`] once the wrapper replies.
+    pub env: InvocationEnv,
+}
+
 /// A handler's decision about one invocation.
 pub enum Decision<P> {
     /// The outputs are in place; the wrapper exits 0 after replaying the
@@ -138,6 +173,10 @@ pub enum Decision<P> {
     Served(ServedOutput),
     /// The wrapper runs rustc and reports back with `pending` restored.
     Compile(P),
+    /// The wrapper runs a sandboxed `rustc --emit=dep-info` probe inside its
+    /// own environment and confinement boundary and replies with
+    /// [`Request::DepInfoProbed`] (`stow#1927`).
+    NeedDepInfoProbe(Box<DepInfoProbeDecision>),
 }
 
 /// How long a session's end waits for the bookkeeping its wrappers' reports
@@ -419,6 +458,13 @@ impl Drop for Completion {
 /// on bookkeeping that will never run (stow#618).
 pub struct Flight<P>(FlightKind<P>);
 
+struct PendingRustcProbe {
+    invocation: VerifiedInvocation,
+    env: InvocationEnv,
+    command: CompileCommand,
+    recordable_paths: Option<Vec<String>>,
+}
+
 enum FlightKind<P> {
     /// An in-flight rustc compile awaiting [`Request::Compiled`].
     Rustc {
@@ -427,6 +473,10 @@ enum FlightKind<P> {
         /// compiled uncached, or an invocation whose outputs cannot be named.
         completion: Option<Completion>,
     },
+    /// An in-flight rustc plan awaiting [`Request::DepInfoProbed`] after the
+    /// daemon delegated a sandboxed `rustc --emit=dep-info` probe to the
+    /// wrapper (`stow#1927`).
+    RustcProbe(Box<PendingRustcProbe>),
     /// An in-flight C/C++ compile between [`Request::CcPlan`],
     /// [`Request::CcPreprocessed`], and [`Request::CcCompiled`].
     Cc(Box<crate::cc::CcFlight>),
@@ -574,6 +624,9 @@ pub async fn answer_request<H: Handler>(
         Request::Plan(plan) => {
             Reply::answer(Box::pin(answer_plan(handler, in_flight, flight, plan)).await)
         }
+        Request::DepInfoProbed(probed) => Reply::answer(
+            Box::pin(answer_dep_info_probed(handler, in_flight, flight, probed)).await,
+        ),
         Request::Compiled(report) => accept_report(handler, flight, &report),
         Request::CcPolicy => Reply::answer(Answer::CcPolicy {
             enabled: handler
@@ -1050,20 +1103,104 @@ async fn answer_plan<H: Handler>(
             .ok()
             .and_then(|parsed| recordable_output_paths(&parsed, handler.toolchain().host_target()))
     };
-    let mut command = command;
     match handler.plan(invocation, plan.env).await {
         Decision::Served(output) => Answer::Served(output),
-        Decision::Compile(pending) => {
-            command.capture_diagnostics = handler.captures_diagnostics(&pending);
-            // The wrapper was told to compile: the unit is in flight
-            // until the `Compiled` report's bookkeeping — or this
-            // connection's end — completes it (stow#618).
-            *flight = Some(Flight(FlightKind::Rustc {
-                pending,
-                completion: recordable_paths.map(|paths| in_flight.register(paths)),
-            }));
-            Answer::Compile(command)
+        Decision::Compile(pending) => settle_compile_decision(
+            handler,
+            in_flight,
+            flight,
+            pending,
+            command,
+            recordable_paths,
+        ),
+        Decision::NeedDepInfoProbe(probe) => {
+            settle_probe_decision(flight, *probe, command, recordable_paths)
         }
+    }
+}
+
+fn settle_probe_decision<P>(
+    flight: &mut Option<Flight<P>>,
+    probe: DepInfoProbeDecision,
+    command: CompileCommand,
+    recordable_paths: Option<Vec<String>>,
+) -> Answer {
+    let answer = Answer::DepInfoProbe {
+        executable: super::os_bytes::encode(probe.executable.as_os_str()),
+        args: probe
+            .args
+            .iter()
+            .map(|arg| super::os_bytes::encode(arg))
+            .collect(),
+        temp_dir: super::os_bytes::encode(probe.temp_dir.as_os_str()),
+    };
+    *flight = Some(Flight(FlightKind::RustcProbe(Box::new(
+        PendingRustcProbe {
+            invocation: probe.invocation,
+            env: probe.env,
+            command,
+            recordable_paths,
+        },
+    ))));
+    answer
+}
+
+fn settle_compile_decision<H: Handler>(
+    handler: &Arc<H>,
+    in_flight: &InFlightUnits,
+    flight: &mut Option<Flight<H::Pending>>,
+    pending: H::Pending,
+    mut command: CompileCommand,
+    recordable_paths: Option<Vec<String>>,
+) -> Answer {
+    command.capture_diagnostics = handler.captures_diagnostics(&pending);
+    // The wrapper was told to compile: the unit is in flight
+    // until the `Compiled` report's bookkeeping — or this
+    // connection's end — completes it (stow#618).
+    *flight = Some(Flight(FlightKind::Rustc {
+        pending,
+        completion: recordable_paths.map(|paths| in_flight.register(paths)),
+    }));
+    Answer::Compile(command)
+}
+
+/// Complete a rustc plan after the wrapper ran the sandboxed
+/// `rustc --emit=dep-info` probe requested by [`Answer::DepInfoProbe`]
+/// (`stow#1927`).
+async fn answer_dep_info_probed<H: Handler>(
+    handler: &Arc<H>,
+    in_flight: &InFlightUnits,
+    flight: &mut Option<Flight<H::Pending>>,
+    probed: DepInfoProbed,
+) -> Answer {
+    let Some(Flight(FlightKind::RustcProbe(pending))) = flight.take() else {
+        return Answer::Failed {
+            message: "the connection has no rustc plan awaiting a dep-info probe".to_owned(),
+        };
+    };
+    let PendingRustcProbe {
+        invocation,
+        env,
+        command,
+        recordable_paths,
+    } = *pending;
+    match handler
+        .plan_after_dep_info_probe(invocation, env, probed)
+        .await
+    {
+        Decision::Served(output) => Answer::Served(output),
+        Decision::Compile(pending) => settle_compile_decision(
+            handler,
+            in_flight,
+            flight,
+            pending,
+            command,
+            recordable_paths,
+        ),
+        Decision::NeedDepInfoProbe(_) => Answer::Failed {
+            message: "the session requested a second dep-info probe for the same invocation"
+                .to_owned(),
+        },
     }
 }
 

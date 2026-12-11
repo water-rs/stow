@@ -796,6 +796,9 @@ fn serve_stub_connection(mut stream: std::os::unix::net::UnixStream, stub: &Stub
                     Answer::Compile(command)
                 }
             }
+            Request::DepInfoProbed(_) => Answer::Failed {
+                message: "the stub daemon never requests a dep-info probe".to_owned(),
+            },
             Request::Describe(_) => {
                 counts.lock().expect("frame counts").describes += 1;
                 Answer::Compile(held.take().expect("a Describe answers a held plan"))

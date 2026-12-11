@@ -303,12 +303,6 @@ impl VerifiedInvocation {
             }
         }
     }
-
-    /// Consume the verified invocation into its driver and raw arguments.
-    #[must_use]
-    pub fn into_parts(self) -> (InvocationDriver, Vec<OsString>) {
-        (self.driver, self.args)
-    }
 }
 
 #[cfg(test)]

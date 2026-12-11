@@ -35,12 +35,17 @@ The wrapper:
 
 1. connects to the daemon — directly, or through the driver's relay from
    inside a sandbox — and sends the invocation as one `Plan` request;
-2. exits successfully when the daemon served the unit from the cache, or
+2. when direct-mode dep-info snapshots cannot settle a unit and the daemon
+   answers `DepInfoProbe`, runs the requested `rustc --emit=dep-info` probe
+   inside the wrapper's own environment and confinement sandbox (so proc macros
+   never execute unsandboxed in the daemon) and returns the `.d` contents via
+   `DepInfoProbed` on the same connection;
+3. exits successfully when the daemon served the unit from the cache, or
    runs the real `rustc` the answer names and reports its result, which the
    session records. The daemon answers the report with a receipt before
    it does any bookkeeping, so the wrapper exits as soon as `rustc` has and
    keeps the build's job slot only as long as the compile;
-3. prints what the daemon logged while deciding the request, at `warn` and
+4. prints what the daemon logged while deciding the request, at `warn` and
    above, which it sends ahead of the answer.
 
 Everything else — the build's config, toolchain, serve map, index slice,

@@ -26,7 +26,7 @@ use crate::daemon::session::handler::CONNECTION_DRAIN_BUDGET;
 use crate::daemon::session::os_bytes;
 use crate::daemon::wrapper::{
     Answer, BuildEnvironment, BuildScriptPlanRequest, CcCompiled, CcDiagnostics, CcPlanRequest,
-    CcPreprocessedRequest, Compiled, Plan, RustcDiagnostics, ServedOutput,
+    CcPreprocessedRequest, Compiled, DepInfoProbed, Plan, RustcDiagnostics, ServedOutput,
 };
 
 /// The variable a build's driver exports so its wrappers find the build's
@@ -548,6 +548,41 @@ pub enum CcPlanDecision {
     /// The daemon could not consult the cache (the message says why): run
     /// the compiler and report nothing.
     Bypass(String),
+}
+
+/// What the daemon answered to an initial [`Plan`] request for a rustc
+/// invocation.
+#[derive(Debug)]
+pub enum PlanDecision {
+    /// The outputs are already in place; exit 0 after writing the replayed
+    /// `stdout` and `stderr` bytes (including synthesized artifact
+    /// notifications) cargo is owed (`stow#633`, `stow#1879`).
+    Served(ServedOutput),
+    /// Run exactly this command — the build's own arguments are already in
+    /// it — then call [`Conversation::report`] with its outcome on this
+    /// connection.
+    Compile {
+        /// The executable to run.
+        executable: OsString,
+        /// Its arguments.
+        args: Vec<OsString>,
+        /// Whether to pipe and tee `stdout` and `stderr` live and return
+        /// captured diagnostics in the report (`stow#1879`).
+        capture_diagnostics: bool,
+    },
+    /// Run a sandboxed `rustc --emit=dep-info` probe inside this wrapper
+    /// process, creating the temporary `.d` file inside `temp_dir`, then
+    /// report the result via [`Conversation::dep_info_probed`] on the same
+    /// connection (`stow#1927`).
+    DepInfoProbe {
+        /// The rustc executable to run.
+        executable: PathBuf,
+        /// Base probe arguments (without `--emit=dep-info=...`).
+        args: Vec<OsString>,
+        /// Writable directory inside the build's target/build roots for the
+        /// temporary `.d` file.
+        temp_dir: PathBuf,
+    },
 }
 
 /// What the daemon decided for a rustc invocation.
@@ -1298,13 +1333,47 @@ pub trait Conversation {
         &mut self,
         executable: &std::ffi::OsStr,
         args: &[OsString],
-    ) -> std::result::Result<Decision, String> {
+    ) -> std::result::Result<PlanDecision, String> {
         let plan = Plan::new(
             executable,
             args,
             crate::daemon::wrapper::InvocationEnv::current(),
         );
         match Conversation::exchange(self, &WrapperRequest::Plan(plan))? {
+            Answer::Served(output) => Ok(PlanDecision::Served(output)),
+            Answer::Compile(command) => Ok(PlanDecision::Compile {
+                executable: command.executable()?,
+                args: command.args()?,
+                capture_diagnostics: command.capture_diagnostics,
+            }),
+            Answer::DepInfoProbe {
+                executable,
+                args,
+                temp_dir,
+            } => Ok(PlanDecision::DepInfoProbe {
+                executable: os_bytes::decode(&executable).map(PathBuf::from)?,
+                args: args
+                    .iter()
+                    .map(|arg| os_bytes::decode(arg))
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+                temp_dir: os_bytes::decode(&temp_dir).map(PathBuf::from)?,
+            }),
+            Answer::Failed { message } => Err(message),
+            other => Err(format!(
+                "the daemon answered a plan with {other:?}, which is not a decision"
+            )),
+        }
+    }
+
+    /// Report the result of a wrapper-executed sandboxed
+    /// `rustc --emit=dep-info` probe requested by [`PlanDecision::DepInfoProbe`]
+    /// and wait for the final decision on the same connection (`stow#1927`).
+    ///
+    /// # Errors
+    ///
+    /// Transport failures, a daemon failure, or a non-final answer variant.
+    fn dep_info_probed(&mut self, probed: DepInfoProbed) -> std::result::Result<Decision, String> {
+        match Conversation::exchange(self, &WrapperRequest::DepInfoProbed(probed))? {
             Answer::Served(output) => Ok(Decision::Served(output)),
             Answer::Compile(command) => Ok(Decision::Compile {
                 executable: command.executable()?,
@@ -1313,7 +1382,7 @@ pub trait Conversation {
             }),
             Answer::Failed { message } => Err(message),
             other => Err(format!(
-                "the daemon answered a plan with {other:?}, which is not a decision"
+                "the daemon answered a dep-info probe report with {other:?}, which is not a final decision"
             )),
         }
     }
@@ -1960,5 +2029,113 @@ mod tests {
                 reason: "old daemon protocol".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn conversation_handles_dep_info_probe_round_trip_and_rejects_second_probe() {
+        use std::ffi::{OsStr, OsString};
+        use std::io::Write as _;
+        use std::path::PathBuf;
+
+        use super::Conversation as _;
+
+        let (client, mut daemon_end) = loopback_pair();
+        let server = std::thread::spawn(move || {
+            let _hello = super::super::protocol::read_frame(&mut daemon_end).expect("hello");
+            let plan = super::super::protocol::read_frame(&mut daemon_end)
+                .expect("plan")
+                .decode::<super::WrapperRequest>()
+                .expect("decode plan");
+            assert!(matches!(plan, super::WrapperRequest::Plan(_)));
+
+            let probe_reply =
+                super::encode(&super::Response::Answer(super::Answer::DepInfoProbe {
+                    executable: super::os_bytes::encode(OsStr::new("/toolchain/bin/rustc")),
+                    args: vec![
+                        super::os_bytes::encode(OsStr::new("--crate-name")),
+                        super::os_bytes::encode(OsStr::new("demo")),
+                    ],
+                    temp_dir: super::os_bytes::encode(OsStr::new("/workspace/target/debug/deps")),
+                }))
+                .expect("encode probe");
+            daemon_end.write_all(&probe_reply).expect("write probe");
+
+            let probed = super::super::protocol::read_frame(&mut daemon_end)
+                .expect("probed")
+                .decode::<super::WrapperRequest>()
+                .expect("decode probed");
+            assert_eq!(
+                probed,
+                super::WrapperRequest::DepInfoProbed(super::DepInfoProbed {
+                    dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
+                    error: None,
+                })
+            );
+
+            let served = super::encode(&super::Response::Answer(super::Answer::Served(
+                super::ServedOutput {
+                    stdout: Vec::new(),
+                    stderr: b"replayed\n".to_vec(),
+                },
+            )))
+            .expect("encode served");
+            daemon_end.write_all(&served).expect("write served");
+
+            // A second probe reply to `DepInfoProbed` must be rejected by the client.
+            let _probed2 = super::super::protocol::read_frame(&mut daemon_end)
+                .expect("probed2")
+                .decode::<super::WrapperRequest>()
+                .expect("decode probed2");
+            daemon_end.write_all(&probe_reply).expect("write bad probe");
+        });
+
+        let mut stream = super::SyncWrapperStream::new(
+            client,
+            super::SessionRef::Cargo {
+                cargo: None,
+                rust_log: None,
+            },
+            std::time::Duration::from_secs(5),
+            std::path::Path::new("/stow"),
+        );
+
+        let first = stream
+            .plan(OsStr::new("rustc"), &[OsString::from("--crate-name")])
+            .expect("plan");
+        match first {
+            super::PlanDecision::DepInfoProbe {
+                executable,
+                args,
+                temp_dir,
+            } => {
+                assert_eq!(executable, PathBuf::from("/toolchain/bin/rustc"));
+                assert_eq!(
+                    args,
+                    vec![OsString::from("--crate-name"), OsString::from("demo")]
+                );
+                assert_eq!(temp_dir, PathBuf::from("/workspace/target/debug/deps"));
+            }
+            other => panic!("expected DepInfoProbe, got {other:?}"),
+        }
+
+        let second = stream
+            .dep_info_probed(super::DepInfoProbed {
+                dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
+                error: None,
+            })
+            .expect("dep_info_probed");
+        match second {
+            super::Decision::Served(output) => assert_eq!(output.stderr, b"replayed\n"),
+            other @ super::Decision::Compile { .. } => panic!("expected Served, got {other:?}"),
+        }
+
+        let rejected = stream
+            .dep_info_probed(super::DepInfoProbed {
+                dep_info: None,
+                error: Some("err".to_owned()),
+            })
+            .expect_err("second probe must be rejected");
+        assert!(rejected.contains("final decision"), "{rejected}");
+        server.join().expect("server thread");
     }
 }
