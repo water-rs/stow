@@ -21,10 +21,21 @@ use same_file::Handle;
 use crate::rustc_args::{self, BuildRustc};
 use crate::session_env::SessionEnv;
 
-/// Only memoize file hashes once the file's mtime is older than this
+/// Only memoize file hashes once a file's timestamps are older than this
 /// margin so same-second edits in rebuilds or tests never collide with
-/// filesystem mtime granularity.
-const SETTLED_MTIME_MARGIN: Duration = Duration::from_secs(2);
+/// filesystem timestamp granularity.
+pub const SETTLED_MTIME_MARGIN: Duration = Duration::from_secs(2);
+
+/// Seconds between the Windows `FILETIME` epoch (`1601-01-01T00:00:00Z`) and
+/// the Unix epoch (`1970-01-01T00:00:00Z`): 369 years with 89 leap days
+/// (`(369 * 365 + 89) * 86_400`).
+#[cfg(any(windows, test))]
+const WINDOWS_EPOCH_TO_UNIX_SECS: i128 = 11_644_473_600;
+
+/// Number of 100-nanosecond ticks per second in Windows `FILETIME` and
+/// `FILE_BASIC_INFO` timestamps.
+#[cfg(any(windows, test))]
+const WINDOWS_TICKS_PER_SEC: i128 = 10_000_000;
 
 /// Upper bound on in-memory memoized file hashes per daemon cache directory
 /// so long-lived daemons hashing source files across many workspaces stay
@@ -44,10 +55,51 @@ pub enum InvocationDriver {
     CustomWorkspaceWrapper(PathBuf),
 }
 
-/// Stat stamp keying memoized BLAKE3 hashes of toolchain binaries and sysroot
-/// shared libraries without holding open file descriptors.
+/// Convert a positive Windows `FILETIME` / `FILE_BASIC_INFO` timestamp
+/// (100-nanosecond ticks since `1601-01-01T00:00:00Z`) into signed nanoseconds
+/// since the Unix epoch (`1970-01-01T00:00:00Z`). Returns `None` for
+/// non-positive ticks (unsupported or unset timestamps).
+#[cfg(any(windows, test))]
+const fn windows_filetime_ticks_to_unix_nanos(ticks: i64) -> Option<i128> {
+    if ticks <= 0 {
+        return None;
+    }
+    let epoch_offset_ticks = WINDOWS_EPOCH_TO_UNIX_SECS * WINDOWS_TICKS_PER_SEC;
+    let unix_ticks = ticks as i128 - epoch_offset_ticks;
+    Some(unix_ticks * 100)
+}
+
+#[cfg(windows)]
+fn filetime_to_i64(ft: windows_sys::Win32::Foundation::FILETIME) -> Option<i64> {
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    i64::try_from(ticks).ok()
+}
+
+#[cfg(any(unix, windows, test))]
+fn system_time_to_unix_nanos(ts: SystemTime) -> Option<i128> {
+    match ts.duration_since(UNIX_EPOCH) {
+        Ok(d) => i128::try_from(d.as_nanos()).ok(),
+        Err(err) => i128::try_from(err.duration().as_nanos())
+            .ok()
+            .and_then(i128::checked_neg),
+    }
+}
+
+#[cfg(any(unix, windows, test))]
+const fn is_unix_nanos_settled(ts_nanos: i128, now_nanos: i128) -> bool {
+    let margin_secs = SETTLED_MTIME_MARGIN.as_secs() as i128;
+    let margin_subsec = SETTLED_MTIME_MARGIN.subsec_nanos() as i128;
+    let margin_nanos = margin_secs * 1_000_000_000 + margin_subsec;
+    match now_nanos.checked_sub(ts_nanos) {
+        Some(age) => age >= margin_nanos,
+        None => false,
+    }
+}
+
+/// Stat stamp keying memoized BLAKE3 hashes of regular files without holding
+/// open file descriptors.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct FileStatKey {
+pub struct FileStatKey {
     path: PathBuf,
     #[cfg(unix)]
     dev: u64,
@@ -55,39 +107,155 @@ struct FileStatKey {
     ino: u64,
     #[cfg(unix)]
     ctime_nanos: i128,
+    #[cfg(unix)]
+    mtime_nanos: i128,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
+    #[cfg(windows)]
+    creation_time: i64,
+    #[cfg(windows)]
+    change_time: i64,
+    #[cfg(windows)]
+    last_write_time: i64,
+    #[cfg(any(unix, windows))]
     len: u64,
-    mtime_nanos: u128,
 }
 
 impl FileStatKey {
-    fn of_metadata(path: PathBuf, meta: &std::fs::Metadata) -> Self {
-        let mtime_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let ctime_nanos =
-                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-            Self {
-                path,
-                dev: meta.dev(),
-                ino: meta.ino(),
-                ctime_nanos,
-                len: meta.len(),
-                mtime_nanos,
-            }
+    /// Build a stat stamp for `path` only when it is a regular file whose
+    /// modification and change timestamps are at least [`SETTLED_MTIME_MARGIN`]
+    /// old and whose filesystem provides strong identity and change-time
+    /// metadata. Returns `Ok(None)` when unsettled or unsupported (failing
+    /// closed so callers hash uncached).
+    pub(crate) fn settled_from_path(path: &Path) -> std::io::Result<Option<Self>> {
+        Self::settled_from_path_at(path, SystemTime::now())
+    }
+
+    #[cfg(unix)]
+    fn settled_from_path_at(path: &Path, now: SystemTime) -> std::io::Result<Option<Self>> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Ok(None);
         }
-        #[cfg(not(unix))]
-        {
-            Self {
-                path,
-                len: meta.len(),
-                mtime_nanos,
-            }
+        let mtime_nsec = meta.mtime_nsec();
+        let ctime_nsec = meta.ctime_nsec();
+        if !(0..1_000_000_000).contains(&mtime_nsec) || !(0..1_000_000_000).contains(&ctime_nsec) {
+            return Ok(None);
         }
+        let mtime_nanos = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(mtime_nsec);
+        let ctime_nanos = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(ctime_nsec);
+        let Some(now_nanos) = system_time_to_unix_nanos(now) else {
+            return Ok(None);
+        };
+        if !is_unix_nanos_settled(mtime_nanos, now_nanos)
+            || !is_unix_nanos_settled(ctime_nanos, now_nanos)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime_nanos,
+            mtime_nanos,
+            len: meta.len(),
+        }))
+    }
+
+    #[cfg(windows)]
+    fn settled_from_path_at(path: &Path, now: SystemTime) -> std::io::Result<Option<Self>> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_BASIC_INFO,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        };
+
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)?;
+        let handle: HANDLE = file.as_raw_handle();
+
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is an open handle owned by `file` for the
+        // duration of the call, and `info` is a valid aligned output struct.
+        let ok_info = unsafe { GetFileInformationByHandle(handle, &raw mut info) };
+        if ok_info == 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Ok(None);
+        }
+
+        let mut basic = FILE_BASIC_INFO::default();
+        let Ok(basic_size) = u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>()) else {
+            return Ok(None);
+        };
+        // SAFETY: `handle` is an open handle owned by `file`, and `basic`
+        // is a valid `FILE_BASIC_INFO` buffer matching `FileBasicInfo` and
+        // `basic_size`.
+        let ok_basic = unsafe {
+            GetFileInformationByHandleEx(handle, FileBasicInfo, (&raw mut basic).cast(), basic_size)
+        };
+        if ok_basic == 0 {
+            return Ok(None);
+        }
+
+        // Fail closed if a concurrent edit raced between the two handle
+        // queries so file size and timestamps come from one state.
+        if filetime_to_i64(info.ftCreationTime) != Some(basic.CreationTime)
+            || filetime_to_i64(info.ftLastWriteTime) != Some(basic.LastWriteTime)
+        {
+            return Ok(None);
+        }
+
+        let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        let len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        if info.dwVolumeSerialNumber == 0 || file_index == 0 || basic.ChangeTime <= 0 {
+            return Ok(None);
+        }
+
+        let Some(now_nanos) = system_time_to_unix_nanos(now) else {
+            return Ok(None);
+        };
+        let Some(change_nanos) = windows_filetime_ticks_to_unix_nanos(basic.ChangeTime) else {
+            return Ok(None);
+        };
+        let Some(write_nanos) = windows_filetime_ticks_to_unix_nanos(basic.LastWriteTime) else {
+            return Ok(None);
+        };
+        if !is_unix_nanos_settled(change_nanos, now_nanos)
+            || !is_unix_nanos_settled(write_nanos, now_nanos)
+        {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index,
+            creation_time: basic.CreationTime,
+            change_time: basic.ChangeTime,
+            last_write_time: basic.LastWriteTime,
+            len,
+        }))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn settled_from_path_at(path: &Path, _now: SystemTime) -> std::io::Result<Option<Self>> {
+        let _ = std::fs::metadata(path)?;
+        // Unknown platforms lack verified file-identity and change-time
+        // metadata: fail closed so callers compute an uncached digest.
+        Ok(None)
     }
 }
 
@@ -115,24 +283,41 @@ impl ToolchainFileHashCache {
                 format!("{} is not a regular file", canonical.display()),
             ));
         }
-        let settled = meta
-            .modified()
-            .ok()
-            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-            .is_some_and(|age| age >= SETTLED_MTIME_MARGIN);
-        let key = FileStatKey::of_metadata(canonical.clone(), &meta);
-        if settled
+        let key = FileStatKey::settled_from_path(&canonical)?;
+        self.hash_canonical_with_key(&canonical, key)
+    }
+
+    #[cfg(test)]
+    fn hash_file_at(&self, path: &Path, now: SystemTime) -> std::io::Result<[u8; 32]> {
+        let canonical = std::fs::canonicalize(path)?;
+        let meta = std::fs::metadata(&canonical)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", canonical.display()),
+            ));
+        }
+        let key = FileStatKey::settled_from_path_at(&canonical, now)?;
+        self.hash_canonical_with_key(&canonical, key)
+    }
+
+    fn hash_canonical_with_key(
+        &self,
+        canonical: &Path,
+        key: Option<FileStatKey>,
+    ) -> std::io::Result<[u8; 32]> {
+        if let Some(ref key) = key
             && let Some(cached) = self
                 .hashes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&key)
+                .get(key)
                 .copied()
         {
             return Ok(cached);
         }
-        let digest = blake3_file_uncached(&canonical)?;
-        if settled {
+        let digest = blake3_file_uncached(canonical)?;
+        if let Some(key) = key {
             let mut guard = self
                 .hashes
                 .lock()
@@ -1140,5 +1325,147 @@ mod tests {
         )
         .expect("digest mutated rustc");
         assert_ne!(digest_a, digest_mutated_rustc);
+    }
+
+    #[test]
+    fn windows_filetime_conversion_and_settlement_margin() {
+        // Non-positive ticks fail closed (FAT/exFAT/network shares without ChangeTime).
+        assert_eq!(super::windows_filetime_ticks_to_unix_nanos(0), None);
+        assert_eq!(super::windows_filetime_ticks_to_unix_nanos(-1), None);
+        assert_eq!(super::windows_filetime_ticks_to_unix_nanos(i64::MIN), None);
+
+        // 1970-01-01T00:00:00Z is 11_644_473_600s * 10_000_000 ticks/s after 1601-01-01.
+        let unix_epoch_ticks: i64 = 116_444_736_000_000_000;
+        assert_eq!(
+            super::windows_filetime_ticks_to_unix_nanos(unix_epoch_ticks),
+            Some(0)
+        );
+        assert_eq!(
+            super::windows_filetime_ticks_to_unix_nanos(unix_epoch_ticks + 1),
+            Some(100)
+        );
+        // 1 second before Unix epoch (1969-12-31T23:59:59Z).
+        assert_eq!(
+            super::windows_filetime_ticks_to_unix_nanos(unix_epoch_ticks - 10_000_000),
+            Some(-1_000_000_000)
+        );
+        // 2024-01-01T00:00:00Z = 1_704_067_200s after Unix epoch.
+        let y2024_unix_secs: i64 = 1_704_067_200;
+        let y2024_ticks = unix_epoch_ticks + y2024_unix_secs * 10_000_000;
+        assert_eq!(
+            super::windows_filetime_ticks_to_unix_nanos(y2024_ticks),
+            Some(i128::from(y2024_unix_secs) * 1_000_000_000)
+        );
+
+        // Settlement boundary checks (including clock skew / future timestamps).
+        let now_nanos: i128 = 1_704_067_200_000_000_000;
+        let margin_nanos: i128 = 2_000_000_000;
+        assert!(super::is_unix_nanos_settled(
+            now_nanos - margin_nanos,
+            now_nanos
+        ));
+        assert!(super::is_unix_nanos_settled(
+            now_nanos - margin_nanos - 1,
+            now_nanos
+        ));
+        assert!(!super::is_unix_nanos_settled(
+            now_nanos - margin_nanos + 1,
+            now_nanos
+        ));
+        assert!(!super::is_unix_nanos_settled(now_nanos, now_nanos));
+        assert!(!super::is_unix_nanos_settled(
+            now_nanos + 5_000_000_000,
+            now_nanos
+        ));
+    }
+
+    #[test]
+    fn file_hash_cache_invalidates_same_length_replacement_with_preserved_settled_mtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("target.bin");
+        let settled_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+
+        {
+            let mut file = std::fs::File::create(&path).expect("create v1");
+            std::io::Write::write_all(&mut file, b"aaaa").expect("write v1");
+            file.set_modified(settled_mtime).expect("set v1 mtime");
+        }
+
+        // Freshly created file has unsettled ctime/ChangeTime even though
+        // mtime is backdated 60 seconds: settled_from_path must fail closed.
+        let now = std::time::SystemTime::now();
+        assert_eq!(
+            super::FileStatKey::settled_from_path_at(&path, now).expect("stat unsettled"),
+            None,
+            "fresh file with backdated mtime must remain unsettled until ctime/ChangeTime settles"
+        );
+
+        // Once ctime/ChangeTime settles (simulated +10s), hash_file_at memoizes the digest.
+        let settled_now = now + std::time::Duration::from_secs(10);
+        let cache = super::ToolchainFileHashCache::default();
+        let digest_v1 = cache
+            .hash_file_at(&path, settled_now)
+            .expect("hash settled v1");
+        assert_eq!(digest_v1, *blake3::hash(b"aaaa").as_bytes());
+        assert_eq!(
+            cache
+                .hashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1,
+            "settled file hash should be memoized"
+        );
+
+        // 1) In-place overwrite with different bytes of the exact same length,
+        //    restoring the exact same settled mtime: real `hash_file` must
+        //    never serve the stale memo because ctime/ChangeTime updated.
+        {
+            let mut file = std::fs::File::create(&path).expect("overwrite v2");
+            std::io::Write::write_all(&mut file, b"bbbb").expect("write v2");
+            file.set_modified(settled_mtime).expect("set v2 mtime");
+        }
+        let digest_v2 = cache.hash_file(&path).expect("hash overwritten v2");
+        assert_eq!(
+            digest_v2,
+            *blake3::hash(b"bbbb").as_bytes(),
+            "in-place same-length overwrite preserving mtime must not hit stale memo"
+        );
+
+        // 2) Atomic replacement (new file + rename over path) with different
+        //    bytes of the exact same length and the exact same settled mtime:
+        //    must produce a distinct FileStatKey (inode / file_index) and
+        //    return the new digest even once settled again.
+        let staged = dir.path().join("staged.bin");
+        {
+            let mut file = std::fs::File::create(&staged).expect("create staged v3");
+            std::io::Write::write_all(&mut file, b"cccc").expect("write staged v3");
+            file.set_modified(settled_mtime).expect("set v3 mtime");
+        }
+        std::fs::rename(&staged, &path).expect("replace path");
+        let digest_v3_immediate = cache.hash_file(&path).expect("hash replaced v3");
+        assert_eq!(digest_v3_immediate, *blake3::hash(b"cccc").as_bytes());
+        let digest_v3_settled = cache
+            .hash_file_at(
+                &path,
+                std::time::SystemTime::now() + std::time::Duration::from_secs(10),
+            )
+            .expect("hash settled v3");
+        assert_eq!(
+            digest_v3_settled,
+            *blake3::hash(b"cccc").as_bytes(),
+            "atomic same-length replacement preserving mtime must not hit stale memo even when settled"
+        );
+
+        // Non-regular paths must return None from settled_from_path and
+        // InvalidInput from ToolchainFileHashCache::hash_file.
+        assert_eq!(
+            super::FileStatKey::settled_from_path(dir.path()).expect("stat dir"),
+            None
+        );
+        let dir_err = cache
+            .hash_file(dir.path())
+            .expect_err("directory must fail hash_file");
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

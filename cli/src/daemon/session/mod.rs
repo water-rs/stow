@@ -33,7 +33,7 @@ pub use resources::{CacheDirHandles, Resources};
 use crate::cache_policy;
 use crate::config::StowConfig;
 use crate::daemon::owner::CargoOwner;
-use crate::daemon::wrapper::{InvocationEnv, RustcDiagnostics};
+use crate::daemon::wrapper::{DepInfoProbed, InvocationEnv, RustcDiagnostics};
 use crate::session_env::SessionEnv;
 use crate::state_db::now_millis;
 use crate::toolchain::{BuildToolchain, InvocationDriver};
@@ -44,7 +44,9 @@ use crate::{
     detect_unit_source_post_compile, finish_rustc_compile, miss_journal, record_local_build_mark,
     record_unit_outcome, registry_unit_identity, resolve_native_target_cpu, rustc_args,
 };
-use handler::{CONNECTION_DRAIN_BUDGET, Decision, Handler, InFlightUnits, Reports};
+use handler::{
+    CONNECTION_DRAIN_BUDGET, Decision, DepInfoProbeDecision, Handler, InFlightUnits, Reports,
+};
 use invocation::{OutputRoots, Refusal, VerifiedInvocation};
 
 /// What a session reports when its build ends.
@@ -839,6 +841,111 @@ impl<O: Origin> Session<O> {
             );
         }
     }
+
+    async fn plan_with_probe(
+        self: &Arc<Self>,
+        invocation: VerifiedInvocation,
+        invocation_env: InvocationEnv,
+        probed_dep_info: Option<crate::ProbedDepInfo>,
+    ) -> Decision<Box<PostCompile>> {
+        if probed_dep_info.is_none() {
+            self.origin.planned(&invocation_env);
+        }
+        let driver = invocation.driver().clone();
+        let rustc_args = invocation.rustc_args();
+        let cwd = invocation_env.cwd().ok().flatten();
+        let classified =
+            classify_invocation(rustc_args, cwd.as_deref(), invocation_env.cargo_bin_name);
+        if !self.resolution_done.has_completed() && describes_compile_unit(&classified) {
+            self.resolution_done.complete();
+        }
+        if matches!(driver, InvocationDriver::CustomWorkspaceWrapper(_)) {
+            if let Some(parsed) = classify_or_log(classified, rustc_args) {
+                let target = parsed
+                    .target
+                    .clone()
+                    .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
+                record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
+            }
+            return Decision::Compile(Box::new(PostCompile::raw()));
+        }
+        let Some(parsed) = classify_or_log(classified, rustc_args) else {
+            return Decision::Compile(Box::new(PostCompile::raw()));
+        };
+        if probed_dep_info.is_none()
+            && matches!(driver, InvocationDriver::Rustc)
+            && self.serve_map_rules_out(&parsed).await
+        {
+            // The map ruled the unit out: no lookup runs, so nothing
+            // before the compile waits on a dependency's records either.
+            // The marker is the one a `Compile` decision writes before
+            // rustc runs, for the reason `compile` states.
+            self.unwrap_build_script_before_compile(&parsed, &invocation_env);
+            let target = parsed
+                .target
+                .clone()
+                .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
+            record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
+            let capture_diagnostics = parsed.is_restorable_artifact();
+            return Decision::Compile(Box::new(PostCompile {
+                parsed: Some(parsed),
+                driver,
+                env: invocation_env,
+                compile_time: std::time::Duration::ZERO,
+                diagnostics: RustcDiagnostics::default(),
+                diagnostics_truncated: false,
+                capture_diagnostics,
+                owes_miss: true,
+                local_store_mode: crate::LocalStoreMode::KeepExisting,
+                discovered: None,
+            }));
+        }
+        // Every lookup the decision makes reads the `--extern`
+        // dependencies' `materialized_outputs` rows, and a facade exits
+        // with its rustc: a dependency cargo finished before starting
+        // this unit may still be writing them. Wait for the ones whose
+        // rustc has exited — not for one still compiling, which a
+        // pipelined unit plans against unrecorded, as it always did
+        // (stow#1431). The dependency's flight also spans its store,
+        // which `load_cached_bundle_by_compile_key` in the serve binding
+        // reads from the dependent's plan.
+        self.ctx.in_flight.wait_for_exited_externs(&parsed).await;
+        let wrap_build_script_exe = matches!(driver, InvocationDriver::Rustc)
+            .then(|| self.eligible_build_script_exe(&parsed, &invocation_env))
+            .flatten();
+        match Box::pin(decide_rustc_invocation(
+            parsed,
+            driver,
+            &self.env_cache,
+            &self.ctx,
+            &invocation_env,
+            probed_dep_info,
+        ))
+        .await
+        {
+            Outcome::Served(output) => {
+                if let Some(exe_path) = wrap_build_script_exe.as_deref() {
+                    self.wrap_build_script_exe(exe_path);
+                }
+                Decision::Served(output)
+            }
+            Outcome::Compile(post) => {
+                if let Some(parsed) = post.parsed.as_ref() {
+                    self.unwrap_build_script_before_compile(parsed, &post.env);
+                }
+                Decision::Compile(post)
+            }
+            Outcome::NeedDepInfoProbe(probe) => {
+                Decision::NeedDepInfoProbe(Box::new(DepInfoProbeDecision {
+                    executable: probe.executable,
+                    args: probe.args,
+                    temp_dir: probe.temp_dir,
+                    invocation,
+                    env: invocation_env,
+                }))
+            }
+        }
+    }
 }
 
 impl<O: Origin> Handler for Session<O> {
@@ -911,93 +1018,23 @@ impl<O: Origin> Handler for Session<O> {
         invocation: VerifiedInvocation,
         invocation_env: InvocationEnv,
     ) -> Decision<Self::Pending> {
-        self.origin.planned(&invocation_env);
-        let (driver, args) = invocation.into_parts();
-        let rustc_args = match &driver {
-            InvocationDriver::Rustc => args.as_slice(),
-            InvocationDriver::ClippyDriver(_) | InvocationDriver::CustomWorkspaceWrapper(_) => {
-                args.get(1..).unwrap_or(&[])
-            }
+        Box::pin(self.plan_with_probe(invocation, invocation_env, None)).await
+    }
+
+    async fn plan_after_dep_info_probe(
+        self: &Arc<Self>,
+        invocation: VerifiedInvocation,
+        invocation_env: InvocationEnv,
+        probed: DepInfoProbed,
+    ) -> Decision<Self::Pending> {
+        let probed_dep_info = match (probed.dep_info, probed.error) {
+            (Some(content), _) => crate::ProbedDepInfo::Content(content),
+            (None, Some(error)) => crate::ProbedDepInfo::Failed(error),
+            (None, None) => crate::ProbedDepInfo::Failed(
+                "wrapper dep-info probe returned neither content nor error".to_owned(),
+            ),
         };
-        let cwd = invocation_env.cwd().ok().flatten();
-        let classified =
-            classify_invocation(rustc_args, cwd.as_deref(), invocation_env.cargo_bin_name);
-        if !self.resolution_done.has_completed() && describes_compile_unit(&classified) {
-            self.resolution_done.complete();
-        }
-        if matches!(driver, InvocationDriver::CustomWorkspaceWrapper(_)) {
-            if let Some(parsed) = classify_or_log(classified, rustc_args) {
-                let target = parsed
-                    .target
-                    .clone()
-                    .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
-                record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
-            }
-            return Decision::Compile(Box::new(PostCompile::raw()));
-        }
-        let Some(parsed) = classify_or_log(classified, rustc_args) else {
-            return Decision::Compile(Box::new(PostCompile::raw()));
-        };
-        if matches!(driver, InvocationDriver::Rustc) && self.serve_map_rules_out(&parsed).await {
-            // The map ruled the unit out: no lookup runs, so nothing
-            // before the compile waits on a dependency's records either.
-            // The marker is the one a `Compile` decision writes before
-            // rustc runs, for the reason `compile` states.
-            self.unwrap_build_script_before_compile(&parsed, &invocation_env);
-            let target = parsed
-                .target
-                .clone()
-                .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
-            record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
-            let capture_diagnostics = parsed.is_restorable_artifact();
-            return Decision::Compile(Box::new(PostCompile {
-                parsed: Some(parsed),
-                driver,
-                env: invocation_env,
-                compile_time: std::time::Duration::ZERO,
-                diagnostics: RustcDiagnostics::default(),
-                diagnostics_truncated: false,
-                capture_diagnostics,
-                owes_miss: true,
-                local_store_mode: crate::LocalStoreMode::KeepExisting,
-                discovered: None,
-            }));
-        }
-        // Every lookup the decision makes reads the `--extern`
-        // dependencies' `materialized_outputs` rows, and a facade exits
-        // with its rustc: a dependency cargo finished before starting
-        // this unit may still be writing them. Wait for the ones whose
-        // rustc has exited — not for one still compiling, which a
-        // pipelined unit plans against unrecorded, as it always did
-        // (stow#1431). The dependency's flight also spans its store,
-        // which `load_cached_bundle_by_compile_key` in the serve binding
-        // reads from the dependent's plan.
-        self.ctx.in_flight.wait_for_exited_externs(&parsed).await;
-        let wrap_build_script_exe = matches!(driver, InvocationDriver::Rustc)
-            .then(|| self.eligible_build_script_exe(&parsed, &invocation_env))
-            .flatten();
-        match Box::pin(decide_rustc_invocation(
-            parsed,
-            driver,
-            &self.env_cache,
-            &self.ctx,
-            &invocation_env,
-        ))
-        .await
-        {
-            Outcome::Served(output) => {
-                if let Some(exe_path) = wrap_build_script_exe.as_deref() {
-                    self.wrap_build_script_exe(exe_path);
-                }
-                Decision::Served(output)
-            }
-            Outcome::Compile(post) => {
-                if let Some(parsed) = post.parsed.as_ref() {
-                    self.unwrap_build_script_before_compile(parsed, &post.env);
-                }
-                Decision::Compile(post)
-            }
-        }
+        Box::pin(self.plan_with_probe(invocation, invocation_env, Some(probed_dep_info))).await
     }
 
     async fn compiled(
@@ -1526,7 +1563,7 @@ mod tests {
                     .expect("the unit parses"),
                 post.owes_miss,
             )),
-            Decision::Served(_) => None,
+            Decision::Served(_) | Decision::NeedDepInfoProbe(_) => None,
         };
         (decision, args)
     }
@@ -2213,5 +2250,365 @@ mod tests {
                 .is_none()
         );
         ctx.session.end().await.expect("end session");
+    }
+
+    fn local_probe_unit_args(
+        crate_name: &str,
+        out_dir: &Path,
+        src_file: &Path,
+        meta: &str,
+    ) -> Vec<OsString> {
+        vec![
+            OsString::from("--crate-name"),
+            OsString::from(crate_name),
+            OsString::from("--crate-type"),
+            OsString::from("lib"),
+            OsString::from("--edition=2021"),
+            OsString::from("--emit=dep-info,metadata,link"),
+            OsString::from("-C"),
+            OsString::from(format!("metadata={meta}")),
+            OsString::from("-C"),
+            OsString::from(format!("extra-filename=-{meta}")),
+            OsString::from("--out-dir"),
+            out_dir.as_os_str().to_owned(),
+            src_file.as_os_str().to_owned(),
+        ]
+    }
+
+    fn remove_dep_info_snapshots_under(cache_dir: &Path) -> usize {
+        let mut removed = 0;
+        for entry in walkdir::WalkDir::new(cache_dir)
+            .into_iter()
+            .filter_map(std::result::Result::ok)
+        {
+            if entry.file_type().is_file()
+                && entry.file_name() == crate::dep_info::DEP_INFO_INPUTS_FILE_NAME
+            {
+                std::fs::remove_file(entry.path()).expect("remove dep-info snapshot");
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Issue #1927: when direct-mode snapshots cannot settle a unit, the
+    /// daemon delegates `rustc --emit=dep-info` to the wrapper via
+    /// `Answer::DepInfoProbe` / `Request::DepInfoProbed` (serving cache hits,
+    /// failing closed on probe errors, and rejecting unexpected probe reports).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dep_info_probe_round_trip_serves_hit_and_fails_closed_on_probe_error() {
+        use crate::daemon::session::handler::{answer_request, finish_report};
+        use crate::daemon::wrapper::{Answer, Compiled, DepInfoProbed, Plan, Request};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        let sessions = root.join("sessions");
+        let cache = root.join("cache");
+        let target = root.join("target");
+        let pkg_dir = root.join("demo_probe");
+        let src_dir = pkg_dir.join("src");
+        let cold_out = target.join("cold/debug/deps");
+        let warm_hit_out = target.join("warm-hit/debug/deps");
+        let warm_err_out = target.join("warm-err/debug/deps");
+        for dir in [
+            &sessions,
+            &cache,
+            &src_dir,
+            &cold_out,
+            &warm_hit_out,
+            &warm_err_out,
+        ] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let src_file = src_dir.join("lib.rs");
+        std::fs::write(&src_file, "pub fn answer() -> u32 { 42 }\n").expect("write lib.rs");
+
+        let handles = CacheDirHandles::default();
+        let config = config_in(&cache);
+        let session = Session::open(
+            SessionId::mint(),
+            facts(&target, Some(config)).await,
+            &handles,
+            &sessions,
+        )
+        .await
+        .expect("open session");
+        let rustc = session.env_cache.toolchain.rustc().as_os_str().to_owned();
+        let in_flight = InFlightUnits::default();
+        let inv_env = InvocationEnv {
+            manifest_dir: Some(os_bytes::encode(pkg_dir.as_os_str())),
+            ..InvocationEnv::in_dir(&pkg_dir)
+        };
+
+        // 1. Cold build (empty cache, no bucket): fast-miss compiles directly without a probe.
+        let mut cold_flight = None;
+        let cold_args =
+            local_probe_unit_args("demo_probe", &cold_out, &src_file, "1111111111111111");
+        let (cold_answer, _) = answer_request(
+            &session,
+            &in_flight,
+            &mut cold_flight,
+            Request::Plan(Plan::new(&rustc, &cold_args, inv_env.clone())),
+        )
+        .await
+        .split();
+        let Answer::Compile(cmd) = cold_answer else {
+            panic!("cold build with no bucket must compile directly, got {cold_answer:?}");
+        };
+        let status = std::process::Command::new(cmd.executable().expect("exe"))
+            .args(cmd.args().expect("args"))
+            .current_dir(&pkg_dir)
+            .status()
+            .expect("run cold rustc");
+        assert!(status.success(), "cold rustc must succeed");
+        let (receipt, work) = answer_request(
+            &session,
+            &in_flight,
+            &mut cold_flight,
+            Request::Compiled(Compiled {
+                success: true,
+                compile_millis: 10,
+                diagnostics: RustcDiagnostics::default(),
+                diagnostics_truncated: false,
+            }),
+        )
+        .await
+        .split();
+        assert_eq!(receipt, Answer::Received);
+        finish_report(&session, work.expect("cold compile bookkeeping")).await;
+
+        // Drop the persisted direct-mode snapshot so the next lookup must request a probe.
+        let removed = remove_dep_info_snapshots_under(&cache);
+        assert!(
+            removed >= 1,
+            "expected at least one stored dep-info snapshot under {}",
+            cache.display()
+        );
+
+        // 2. Warm lookup with missing snapshot delegates probe to wrapper, then serves cache hit.
+        let mut hit_flight = None;
+        let hit_args =
+            local_probe_unit_args("demo_probe", &warm_hit_out, &src_file, "2222222222222222");
+        let (probe_answer, _) = answer_request(
+            &session,
+            &in_flight,
+            &mut hit_flight,
+            Request::Plan(Plan::new(&rustc, &hit_args, inv_env.clone())),
+        )
+        .await
+        .split();
+        let Answer::DepInfoProbe {
+            executable,
+            args: probe_args,
+            temp_dir,
+        } = probe_answer
+        else {
+            panic!("missing snapshot must return Answer::DepInfoProbe, got {probe_answer:?}");
+        };
+        let probe_exe = PathBuf::from(os_bytes::decode(&executable).expect("decode probe exe"));
+        let probe_args: Vec<OsString> = probe_args
+            .iter()
+            .map(|arg| os_bytes::decode(arg).expect("decode probe arg"))
+            .collect();
+        let probe_temp_dir =
+            PathBuf::from(os_bytes::decode(&temp_dir).expect("decode probe temp_dir"));
+        assert_eq!(probe_temp_dir, warm_hit_out);
+
+        let dep_info_content = crate::dep_info::run_dep_info_probe_in_wrapper(
+            &probe_exe,
+            &probe_args,
+            &probe_temp_dir,
+        )
+        .expect("wrapper dep-info probe must succeed");
+        let (served_answer, _) = answer_request(
+            &session,
+            &in_flight,
+            &mut hit_flight,
+            Request::DepInfoProbed(DepInfoProbed {
+                dep_info: Some(dep_info_content),
+                error: None,
+            }),
+        )
+        .await
+        .split();
+        assert!(
+            matches!(served_answer, Answer::Served(_)),
+            "valid wrapper probe result must serve cached hit, got {served_answer:?}"
+        );
+        assert!(hit_flight.is_none());
+        assert!(
+            warm_hit_out
+                .join("libdemo_probe-2222222222222222.rlib")
+                .exists(),
+            "served rlib must be materialized in warm hit out_dir"
+        );
+
+        // 3. Probe error fails closed cleanly into Answer::Compile -> Answer::Received.
+        let mut err_flight = None;
+        let err_args =
+            local_probe_unit_args("demo_probe", &warm_err_out, &src_file, "3333333333333333");
+        let (err_probe_answer, _) = answer_request(
+            &session,
+            &in_flight,
+            &mut err_flight,
+            Request::Plan(Plan::new(&rustc, &err_args, inv_env)),
+        )
+        .await
+        .split();
+        assert!(
+            matches!(err_probe_answer, Answer::DepInfoProbe { .. }),
+            "expected DepInfoProbe before error fallback, got {err_probe_answer:?}"
+        );
+        let (fallback_answer, _) = answer_request(
+            &session,
+            &in_flight,
+            &mut err_flight,
+            Request::DepInfoProbed(DepInfoProbed {
+                dep_info: None,
+                error: Some("sandbox denied probe".to_owned()),
+            }),
+        )
+        .await
+        .split();
+        assert!(
+            matches!(fallback_answer, Answer::Compile(_)),
+            "probe error must fail closed to Compile, got {fallback_answer:?}"
+        );
+        let (err_receipt, _) = answer_request(
+            &session,
+            &in_flight,
+            &mut err_flight,
+            Request::Compiled(Compiled {
+                success: false,
+                compile_millis: 1,
+                diagnostics: RustcDiagnostics::default(),
+                diagnostics_truncated: false,
+            }),
+        )
+        .await
+        .split();
+        assert_eq!(err_receipt, Answer::Received);
+
+        // 4. Unexpected DepInfoProbed without an in-flight probe is refused, and never opens a session.
+        let mut idle_flight = None;
+        let unexpected = Request::DepInfoProbed(DepInfoProbed {
+            dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
+            error: None,
+        });
+        assert!(
+            Opener::of(&unexpected).is_err(),
+            "DepInfoProbed must never open a cargo session"
+        );
+        let (refused, _) = answer_request(&session, &in_flight, &mut idle_flight, unexpected)
+            .await
+            .split();
+        match refused {
+            Answer::Failed { message } => {
+                assert!(message.contains("dep-info probe"), "{message}");
+            }
+            other => panic!("expected Answer::Failed for unexpected DepInfoProbed, got {other:?}"),
+        }
+
+        session.end().await.expect("end session");
+    }
+
+    /// Issue #1927: with remote bucket L2 configured, a snapshot mismatch (or
+    /// empty local cache) delegates the dep-info probe to the wrapper instead
+    /// of fast-missing, then falls through cleanly to Compile on bucket miss.
+    #[tokio::test]
+    async fn dep_info_probe_delegates_when_bucket_l2_configured_and_snapshots_mismatch() {
+        use crate::daemon::session::handler::answer_request;
+        use crate::daemon::wrapper::{Answer, DepInfoProbed, Plan, Request};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        let sessions = root.join("sessions");
+        let cache = root.join("cache");
+        let target = root.join("target");
+        let pkg_dir = root.join("bucket_probe");
+        let src_dir = pkg_dir.join("src");
+        let out_dir = target.join("debug/deps");
+        for dir in [&sessions, &cache, &src_dir, &out_dir] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let src_file = src_dir.join("lib.rs");
+        std::fs::write(&src_file, "pub fn v() -> u32 { 7 }\n").expect("write lib.rs");
+
+        let mut config = config_in(&cache);
+        let mut bucket = crate::config::BucketCacheConfig::for_bucket("test-bucket");
+        bucket.endpoint = Some("http://127.0.0.1:9".to_owned());
+        bucket.read_only = true;
+        bucket.connect_timeout = Duration::from_millis(100);
+        bucket.read_timeout = Duration::from_millis(100);
+        bucket.operation_timeout = Duration::from_millis(200);
+        config.bucket = Some(Box::new(bucket));
+
+        let handles = CacheDirHandles::default();
+        let session = Session::open(
+            SessionId::mint(),
+            facts(&target, Some(config)).await,
+            &handles,
+            &sessions,
+        )
+        .await
+        .expect("open session");
+        let rustc = session.env_cache.toolchain.rustc().as_os_str().to_owned();
+        let in_flight = InFlightUnits::default();
+        let inv_env = InvocationEnv {
+            manifest_dir: Some(os_bytes::encode(pkg_dir.as_os_str())),
+            ..InvocationEnv::in_dir(&pkg_dir)
+        };
+
+        let mut flight = None;
+        let args = local_probe_unit_args("bucket_probe", &out_dir, &src_file, "4444444444444444");
+        let (probe_answer, _) = answer_request(
+            &session,
+            &in_flight,
+            &mut flight,
+            Request::Plan(Plan::new(&rustc, &args, inv_env)),
+        )
+        .await
+        .split();
+        let Answer::DepInfoProbe {
+            executable,
+            args: probe_args,
+            temp_dir,
+        } = probe_answer
+        else {
+            panic!(
+                "bucket L2 with empty local cache must request DepInfoProbe, got {probe_answer:?}"
+            );
+        };
+        let probe_exe = PathBuf::from(os_bytes::decode(&executable).expect("decode probe exe"));
+        let probe_args: Vec<OsString> = probe_args
+            .iter()
+            .map(|arg| os_bytes::decode(arg).expect("decode probe arg"))
+            .collect();
+        let probe_temp_dir =
+            PathBuf::from(os_bytes::decode(&temp_dir).expect("decode probe temp_dir"));
+        let dep_info_content = crate::dep_info::run_dep_info_probe_in_wrapper(
+            &probe_exe,
+            &probe_args,
+            &probe_temp_dir,
+        )
+        .expect("wrapper dep-info probe must succeed");
+
+        let (final_answer, _) = answer_request(
+            &session,
+            &in_flight,
+            &mut flight,
+            Request::DepInfoProbed(DepInfoProbed {
+                dep_info: Some(dep_info_content),
+                error: None,
+            }),
+        )
+        .await
+        .split();
+        assert!(
+            matches!(final_answer, Answer::Compile(_)),
+            "bucket L2 miss after probe must fall through to Compile, got {final_answer:?}"
+        );
+        session.end().await.expect("end session");
     }
 }

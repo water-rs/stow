@@ -251,7 +251,7 @@ impl Opener {
             | Request::CcLookup(_)
             | Request::CcCompiled(_)
             | Request::BuildScriptPlan(_) => Ok(Self::Cc),
-            Request::Compiled(_) | Request::Describe(_) => {
+            Request::Compiled(_) | Request::DepInfoProbed(_) | Request::Describe(_) => {
                 Err("a wrapper's first request must ask for a decision, not report one".to_owned())
             }
         }

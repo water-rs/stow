@@ -5,11 +5,13 @@
 //! build-script-bearing units by asking the session's `rustc` to report the
 //! exact source files, included assets, `OUT_DIR` generated files, and
 //! `# env-dep:` environment reads for the invocation, folding build-script
-//! `rerun-if-changed` and `rustc-env` directives alongside them.
+//! `rerun-if-changed` and `rustc-env` directives alongside them. Pre-compile
+//! `rustc --emit=dep-info` probes run in the wrapper process inside its
+//! confined environment rather than in the daemon.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ffi::OsString;
-use std::io::ErrorKind;
+use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
@@ -23,7 +25,11 @@ use crate::toolchain::ToolchainFileHashCache;
 /// `rustc --emit=dep-info`.
 pub const DEP_INFO_INPUTS_FILE_NAME: &str = "dep-info-inputs.json";
 
-const DEP_INFO_INPUTS_SNAPSHOT_VERSION: u32 = 1;
+/// Maximum `.d` dep-info payload size accepted from a wrapper-side
+/// `rustc --emit=dep-info` probe before failing closed.
+pub const MAX_DEP_INFO_PROBE_BYTES: usize = 16 * 1024 * 1024;
+
+const DEP_INFO_INPUTS_SNAPSHOT_VERSION: u32 = 2;
 
 /// Serializable direct-mode input snapshot captured from a compiled `.d` file
 /// (or pre-compile probe) and stored inside a local cache entry directory.
@@ -32,6 +38,7 @@ pub struct DepInfoInputSnapshot {
     version: u32,
     probe_key: String,
     files: Vec<SnapshotFileEntry>,
+    absent_module_siblings: Vec<SnapshotPath>,
     env_deps: Vec<EnvDep>,
 }
 
@@ -42,7 +49,7 @@ struct SnapshotFileEntry {
     blake3_hex: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum SnapshotPath {
     OutDirRel(String),
     ManifestDirRel(String),
@@ -193,21 +200,20 @@ pub fn parse_rustc_dep_info_content(content: &str) -> Result<ParsedDepInfo, Stri
     Ok(ParsedDepInfo { files, env_deps })
 }
 
-/// Construct the argv for a `rustc --emit=dep-info=<dep_info_out>` discovery
-/// probe from `parsed`.
+/// Construct the base argv for a `rustc --emit=dep-info` discovery probe from
+/// `parsed`, excluding `--emit=dep-info=<path>` so the wrapper can attach its
+/// own temporary output path.
 ///
 /// Preserves crate identity, cfg/edition/target, externs, search paths,
-/// cfg-affecting `-C` flags, `-Z` flags, and the input `.rs` file while
-/// stripping `--emit`, `--out-dir`, `--json`, diagnostic formatting flags,
-/// `--remap-path-prefix`/`--remap-path-scope`, and non-cfg codegen/link flags.
+/// cfg-affecting `-C` flags, `-Z` flags, `--cap-lints=allow`, and the trailing
+/// input `.rs` file while stripping `--emit`, `--out-dir`, `--json`,
+/// diagnostic formatting flags, `--remap-path-prefix`/`--remap-path-scope`,
+/// and non-cfg codegen/link flags.
 ///
 /// # Errors
 /// Returns an error when `parsed.input_path` is absent.
 #[allow(clippy::too_many_lines)]
-pub fn build_dep_info_probe_args(
-    parsed: &ParsedRustcArgs,
-    dep_info_out: &Path,
-) -> Result<Vec<OsString>, String> {
+pub fn build_dep_info_probe_base_args(parsed: &ParsedRustcArgs) -> Result<Vec<OsString>, String> {
     let input_path = parsed
         .input_path
         .as_ref()
@@ -319,12 +325,116 @@ pub fn build_dep_info_probe_args(
     // Lints must never make the dep-info probe fail while real rustc owns
     // warning/error reporting.
     args.push(OsString::from("--cap-lints=allow"));
-
-    let mut emit_arg = OsString::from("--emit=dep-info=");
-    emit_arg.push(dep_info_out);
-    args.push(emit_arg);
     args.push(input_path.as_os_str().to_os_string());
     Ok(args)
+}
+
+/// Construct the argv for a `rustc --emit=dep-info=<dep_info_out>` discovery
+/// probe from `parsed`.
+///
+/// # Errors
+/// Returns an error when `parsed.input_path` is absent.
+#[cfg(test)]
+pub fn build_dep_info_probe_args(
+    parsed: &ParsedRustcArgs,
+    dep_info_out: &Path,
+) -> Result<Vec<OsString>, String> {
+    let mut base = build_dep_info_probe_base_args(parsed)?;
+    let mut emit_arg = OsString::from("--emit=dep-info=");
+    emit_arg.push(dep_info_out);
+    let mut args = Vec::with_capacity(base.len() + 1);
+    args.push(emit_arg);
+    args.append(&mut base);
+    Ok(args)
+}
+
+/// Execute `rustc --emit=dep-info=<temp_file>` strictly inside the wrapper
+/// process so proc macros inherit the wrapper's own confined sandbox,
+/// environment, and working directory.
+///
+/// # Errors
+/// Returns an error if `temp_dir` cannot be created, the temporary `.d` file
+/// cannot be created or read, `rustc` fails to spawn or exits non-zero, or the
+/// emitted `.d` file exceeds [`MAX_DEP_INFO_PROBE_BYTES`] or is not valid
+/// UTF-8.
+pub fn run_dep_info_probe_in_wrapper(
+    rustc: &Path,
+    base_args: &[OsString],
+    temp_dir: &Path,
+) -> Result<String, String> {
+    std::fs::create_dir_all(temp_dir).map_err(|error| {
+        format!(
+            "create dep-info probe temp directory {}: {error}",
+            temp_dir.display()
+        )
+    })?;
+    let temp_path = tempfile::Builder::new()
+        .prefix(".stow-dep-info-")
+        .suffix(".d")
+        .tempfile_in(temp_dir)
+        .map_err(|error| {
+            format!(
+                "create temporary dep-info file in {}: {error}",
+                temp_dir.display()
+            )
+        })?
+        .into_temp_path();
+
+    let mut emit_arg = OsString::from("--emit=dep-info=");
+    emit_arg.push(temp_path.as_os_str());
+
+    let child = std::process::Command::new(rustc)
+        .arg(&emit_arg)
+        .args(base_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("spawn rustc dep-info probe `{}`: {error}", rustc.display()))?;
+    let output = child.wait_with_output().map_err(|error| {
+        format!(
+            "wait on rustc dep-info probe `{}`: {error}",
+            rustc.display()
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let snippet: String = stderr.chars().take(240).collect();
+        return Err(format!(
+            "rustc dep-info probe failed with status {}: {}",
+            output.status,
+            snippet.trim()
+        ));
+    }
+
+    let file = std::fs::File::open(&temp_path).map_err(|error| {
+        format!(
+            "open rustc dep-info probe output {}: {error}",
+            temp_path.display()
+        )
+    })?;
+    let limit = u64::try_from(MAX_DEP_INFO_PROBE_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            format!(
+                "read rustc dep-info probe output {}: {error}",
+                temp_path.display()
+            )
+        })?;
+    if bytes.len() > MAX_DEP_INFO_PROBE_BYTES {
+        return Err(format!(
+            "rustc dep-info probe output {} exceeds {MAX_DEP_INFO_PROBE_BYTES} bytes",
+            temp_path.display()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        format!(
+            "rustc dep-info probe output {} is not valid UTF-8: {error}",
+            temp_path.display()
+        )
+    })
 }
 
 /// Locate the build-script stdout file beside `out_dir` under either Cargo
@@ -478,14 +588,7 @@ pub fn normalize_path_label(
     Ok(format!("abs/{}", path_to_unix_abs(path)?))
 }
 
-/// Normalize a non-existent path by canonicalizing its deepest existing
-/// ancestor (so symlinks like macOS `/var` -> `/private/var` align with
-/// `canonical_manifest_dir` / `canonical_out_dir`) before normalizing.
-fn normalize_missing_path_label(
-    declared: &Path,
-    canonical_out_dir: Option<&Path>,
-    canonical_manifest_dir: Option<&Path>,
-) -> Result<String, String> {
+fn resolve_missing_path(declared: &Path) -> PathBuf {
     let mut tail = Vec::new();
     let mut cursor = declared;
     let base = loop {
@@ -501,7 +604,7 @@ fn normalize_missing_path_label(
         };
         cursor = parent;
     };
-    let resolved = base.map_or_else(
+    base.map_or_else(
         || declared.to_path_buf(),
         |mut path| {
             for part in tail.into_iter().rev() {
@@ -509,7 +612,18 @@ fn normalize_missing_path_label(
             }
             path
         },
-    );
+    )
+}
+
+/// Normalize a non-existent path by canonicalizing its deepest existing
+/// ancestor (so symlinks like macOS `/var` -> `/private/var` align with
+/// `canonical_manifest_dir` / `canonical_out_dir`) before normalizing.
+fn normalize_missing_path_label(
+    declared: &Path,
+    canonical_out_dir: Option<&Path>,
+    canonical_manifest_dir: Option<&Path>,
+) -> Result<String, String> {
+    let resolved = resolve_missing_path(declared);
     normalize_path_label(&resolved, canonical_out_dir, canonical_manifest_dir)
 }
 
@@ -628,44 +742,29 @@ fn collect_rerun_dir_files_recursive(
     Ok(())
 }
 
-/// Run `rustc --emit=dep-info` and hash all compiler-discovered source files,
-/// `OUT_DIR` inputs, and build-script `rerun-if-changed` / `rustc-env`
-/// directives in a single pass using the daemon's stat-memoized BLAKE3 cache.
+/// Parse raw `.d` content captured by a wrapper-side `rustc --emit=dep-info`
+/// probe and compute [`DiscoveredInputs`] on a blocking worker using the
+/// daemon's stat-memoized BLAKE3 cache.
 ///
-/// Fails closed (`Err`) on probe failure, broken symlinks, unreadable inputs,
-/// or non-UTF-8 discovered paths so the caller bypasses the cache and lets the
-/// real `rustc` compile cleanly.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal dep-info probe parameters"
-)]
-pub async fn discover_unit_inputs(
-    rustc: &Path,
-    rustc_vv: Option<&str>,
+/// # Errors
+/// Returns an error on malformed `.d` content, broken symlinks, unreadable
+/// inputs, non-UTF-8 discovered paths, or blocking task failure.
+pub async fn finalize_probed_unit_inputs(
+    dep_info_content: String,
     parsed: &ParsedRustcArgs,
-    invocation_env: &InvocationEnv,
+    rustc_vv: Option<&str>,
     file_hashes: &ToolchainFileHashCache,
     manifest_dir: Option<&Path>,
     cwd: Option<&Path>,
-    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> Result<DiscoveredInputs, String> {
-    let rustc = rustc.to_path_buf();
-    let rustc_vv = rustc_vv.map(str::to_owned);
     let parsed = parsed.clone();
-    let invocation_env = invocation_env.clone();
+    let rustc_vv = rustc_vv.map(str::to_owned);
     let file_hashes = file_hashes.clone();
     let manifest_dir = manifest_dir.map(Path::to_path_buf);
     let cwd = cwd.map(Path::to_path_buf);
-    let exec_write_gate = exec_write_gate.clone();
 
     tokio::task::spawn_blocking(move || {
-        let parsed_dep_info = run_rustc_dep_info_probe(
-            &rustc,
-            &parsed,
-            &invocation_env,
-            cwd.as_deref(),
-            &exec_write_gate,
-        )?;
+        let parsed_dep_info = parse_rustc_dep_info_content(&dep_info_content)?;
         finalize_discovered_inputs(
             parsed_dep_info,
             &parsed,
@@ -676,7 +775,7 @@ pub async fn discover_unit_inputs(
         )
     })
     .await
-    .map_err(|error| format!("dep-info discovery task failed: {error}"))?
+    .map_err(|error| format!("dep-info finalization task failed: {error}"))?
 }
 
 fn resolve_dir_opt(raw: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
@@ -689,6 +788,7 @@ fn resolve_dir_opt(raw: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
     Some(std::fs::canonicalize(&resolved).unwrap_or(resolved))
 }
 
+#[cfg(test)]
 fn run_rustc_dep_info_probe(
     rustc: &Path,
     parsed: &ParsedRustcArgs,
@@ -1057,6 +1157,66 @@ fn encode_snapshot_path(
     }
 }
 
+fn module_sibling_counterpart(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?;
+    if file_name == OsStr::new("mod.rs") {
+        let dir = path.parent()?;
+        let stem = dir.file_name()?;
+        if stem.is_empty() {
+            return None;
+        }
+        let grand_parent = dir.parent()?;
+        let mut sibling_name = stem.to_os_string();
+        sibling_name.push(".rs");
+        return Some(grand_parent.join(sibling_name));
+    }
+    if path.extension() == Some(OsStr::new("rs")) {
+        let stem = path.file_stem()?;
+        if stem.is_empty() || stem == OsStr::new("mod") {
+            return None;
+        }
+        let parent = path.parent()?;
+        return Some(parent.join(stem).join("mod.rs"));
+    }
+    None
+}
+
+fn encode_snapshot_path_for_absent(
+    raw_path: &Path,
+    resolved: &Path,
+    roots: &SnapshotRoots<'_>,
+) -> Result<SnapshotPath, String> {
+    if let Some(out_dir) = roots.resolved_out
+        && let Some(rel) = relative_unix_path(out_dir, resolved)?
+    {
+        return Ok(SnapshotPath::OutDirRel(rel));
+    }
+    let canonical = resolve_missing_path(resolved);
+    if let Some(out_dir) = roots.canonical_out
+        && let Some(rel) = relative_unix_path(out_dir, &canonical)?
+    {
+        return Ok(SnapshotPath::OutDirRel(rel));
+    }
+    if let Some(manifest_dir) = roots.resolved_manifest
+        && let Some(rel) = relative_unix_path(manifest_dir, resolved)?
+    {
+        return Ok(SnapshotPath::ManifestDirRel(rel));
+    }
+    if let Some(manifest_dir) = roots.canonical_manifest
+        && let Some(rel) = relative_unix_path(manifest_dir, &canonical)?
+    {
+        return Ok(SnapshotPath::ManifestDirRel(rel));
+    }
+    let raw_str = raw_path
+        .to_str()
+        .ok_or_else(|| format!("dep-info path {} is not valid UTF-8", raw_path.display()))?;
+    if raw_path.is_relative() {
+        Ok(SnapshotPath::CwdRelative(raw_str.to_owned()))
+    } else {
+        Ok(SnapshotPath::Absolute(raw_str.to_owned()))
+    }
+}
+
 fn decode_snapshot_path(encoded: &SnapshotPath, roots: &SnapshotRoots<'_>) -> Option<PathBuf> {
     match encoded {
         SnapshotPath::OutDirRel(rel) => Some(join_relative_unix_path(roots.resolved_out?, rel)),
@@ -1094,6 +1254,19 @@ fn validate_snapshot_files(
             return None;
         }
         raw_files.push(raw_path);
+    }
+    for sibling in &snapshot.absent_module_siblings {
+        let raw_path = decode_snapshot_path(sibling, roots)?;
+        let resolved = if raw_path.is_relative() {
+            cwd?.join(&raw_path)
+        } else {
+            raw_path
+        };
+        match std::fs::symlink_metadata(&resolved) {
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Ok(_) | Err(_) => return None,
+        }
     }
     Some(raw_files)
 }
@@ -1156,7 +1329,11 @@ pub fn try_match_dep_info_snapshots_blocking(
             saw_missing_or_corrupt_snapshot = true;
             continue;
         };
-        if snapshot.version != DEP_INFO_INPUTS_SNAPSHOT_VERSION || snapshot.probe_key != probe_key {
+        if snapshot.version != DEP_INFO_INPUTS_SNAPSHOT_VERSION {
+            saw_missing_or_corrupt_snapshot = true;
+            continue;
+        }
+        if snapshot.probe_key != probe_key {
             continue;
         }
         if !invocation_env.matches_env_deps(&snapshot.env_deps) {
@@ -1242,6 +1419,8 @@ fn finalize_discovered_inputs(
         HashSet::with_capacity(parsed_dep_info.files.len() + 4);
     let mut snapshot_files: Vec<SnapshotFileEntry> =
         Vec::with_capacity(parsed_dep_info.files.len());
+    let mut absent_module_siblings: Vec<SnapshotPath> = Vec::new();
+    let mut absent_sibling_seen: HashSet<SnapshotPath> = HashSet::new();
     let mut snapshot_complete = rustc_vv.is_some();
 
     for raw_path in parsed_dep_info.files {
@@ -1291,6 +1470,32 @@ fn finalize_discovered_inputs(
                     canonical_label: label.clone(),
                     blake3_hex: blake3::Hash::from(digest).to_hex().to_string(),
                 }),
+                Err(_) => snapshot_complete = false,
+            }
+        }
+        if snapshot_complete
+            && let Some(resolved_counterpart) = module_sibling_counterpart(&resolved)
+        {
+            match std::fs::symlink_metadata(&resolved_counterpart) {
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    let raw_counterpart = module_sibling_counterpart(&raw_path)
+                        .unwrap_or_else(|| resolved_counterpart.clone());
+                    match encode_snapshot_path_for_absent(
+                        &raw_counterpart,
+                        &resolved_counterpart,
+                        &roots,
+                    ) {
+                        Ok(encoded_sibling) => {
+                            if absent_sibling_seen.insert(encoded_sibling.clone()) {
+                                absent_module_siblings.push(encoded_sibling);
+                            }
+                        }
+                        Err(_) => snapshot_complete = false,
+                    }
+                }
+                Ok(_) => {}
                 Err(_) => snapshot_complete = false,
             }
         }
@@ -1469,6 +1674,7 @@ fn finalize_discovered_inputs(
                 version: DEP_INFO_INPUTS_SNAPSHOT_VERSION,
                 probe_key,
                 files: snapshot_files,
+                absent_module_siblings,
                 env_deps: parsed_dep_info.env_deps.clone(),
             })
         })
@@ -1494,8 +1700,10 @@ mod tests {
 
     use super::{
         DEP_INFO_INPUTS_FILE_NAME, DirectSnapshotLookup, build_dep_info_probe_args,
-        discover_unit_inputs_blocking, discover_unit_inputs_from_dep_info_file_blocking,
-        escape_dep_info_path, parse_rustc_dep_info_content, try_match_dep_info_snapshots_blocking,
+        build_dep_info_probe_base_args, discover_unit_inputs_blocking,
+        discover_unit_inputs_from_dep_info_file_blocking, escape_dep_info_path,
+        finalize_probed_unit_inputs, parse_rustc_dep_info_content, run_dep_info_probe_in_wrapper,
+        try_match_dep_info_snapshots_blocking,
     };
     use crate::daemon::session::os_bytes;
     use crate::daemon::wrapper::InvocationEnv;
@@ -2025,5 +2233,310 @@ mod tests {
             ),
             DirectSnapshotLookup::NeedProbe
         ));
+    }
+
+    fn test_rustc_and_vv() -> (PathBuf, String) {
+        let rustc = which::which("rustc").expect("rustc on PATH");
+        let rustc_vv = String::from_utf8(
+            std::process::Command::new(&rustc)
+                .arg("-vV")
+                .output()
+                .expect("rustc -vV")
+                .stdout,
+        )
+        .expect("utf8 rustc -vV");
+        (rustc, rustc_vv)
+    }
+
+    fn probe_and_write_snapshot_entry(
+        rustc: &Path,
+        rustc_vv: &str,
+        pkg: &Path,
+        root: &Path,
+        entry_dir: &Path,
+    ) -> (ParsedRustcArgs, super::DiscoveredInputs) {
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "pkg",
+            "--crate-type",
+            "lib",
+            "--edition=2021",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            root.join("deps").to_str().expect("utf8"),
+            pkg.join("src/lib.rs").to_str().expect("utf8"),
+        ]))
+        .expect("parse");
+        let base_args = build_dep_info_probe_base_args(&parsed).expect("base probe args");
+        let probe_tmp = root.join("probe-tmp");
+        let dep_info_content =
+            run_dep_info_probe_in_wrapper(rustc, &base_args, &probe_tmp).expect("wrapper probe");
+        let parsed_dep_info =
+            parse_rustc_dep_info_content(&dep_info_content).expect("parse dep-info");
+        let hashes = ToolchainFileHashCache::default();
+        let discovered = super::finalize_discovered_inputs(
+            parsed_dep_info,
+            &parsed,
+            Some(rustc_vv),
+            &hashes,
+            Some(pkg),
+            Some(root),
+        )
+        .expect("finalize discovered inputs");
+        let snapshot = discovered.snapshot.as_ref().expect("snapshot created");
+        std::fs::create_dir_all(entry_dir).expect("entry dir");
+        std::fs::write(
+            entry_dir.join(DEP_INFO_INPUTS_FILE_NAME),
+            serde_json::to_vec(snapshot).expect("encode snapshot"),
+        )
+        .expect("write snapshot");
+        (parsed, discovered)
+    }
+
+    #[test]
+    fn e0761_adding_mod_rs_sibling_invalidates_direct_snapshot() {
+        let (rustc, rustc_vv) = test_rustc_and_vv();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonicalize");
+        let pkg = root.join("pkg");
+        let src = pkg.join("src");
+        std::fs::create_dir_all(&src).expect("src");
+        std::fs::write(src.join("lib.rs"), "pub mod item;\n").expect("lib.rs");
+        std::fs::write(src.join("item.rs"), "pub const V: u32 = 1;\n").expect("item.rs");
+
+        let entry_dir = root.join("entry");
+        let (parsed, discovered) =
+            probe_and_write_snapshot_entry(&rustc, &rustc_vv, &pkg, &root, &entry_dir);
+        let env = InvocationEnv::in_dir(&root)
+            .with_var("CARGO_MANIFEST_DIR", pkg.to_str().expect("utf8"));
+        let hashes = ToolchainFileHashCache::default();
+        let lookup = || {
+            try_match_dep_info_snapshots_blocking(
+                std::slice::from_ref(&entry_dir),
+                &rustc_vv,
+                &parsed,
+                &env,
+                &hashes,
+                Some(&pkg),
+                Some(&root),
+            )
+        };
+
+        match lookup() {
+            DirectSnapshotLookup::Matched(matched) => {
+                assert_eq!(matched.source_digest, discovered.source_digest);
+            }
+            other => panic!("expected snapshot match before sibling added, got {other:?}"),
+        }
+
+        // Adding `src/item/mod.rs` without touching `lib.rs` or `item.rs` introduces E0761.
+        std::fs::create_dir_all(src.join("item")).expect("mkdir src/item");
+        std::fs::write(src.join("item/mod.rs"), "pub const V: u32 = 2;\n")
+            .expect("write item/mod.rs");
+        assert!(matches!(lookup(), DirectSnapshotLookup::AllMismatched));
+
+        // Removing the conflicting sibling lets the snapshot match again.
+        std::fs::remove_file(src.join("item/mod.rs")).expect("rm item/mod.rs");
+        assert!(matches!(lookup(), DirectSnapshotLookup::Matched(_)));
+    }
+
+    #[test]
+    fn e0761_adding_rs_sibling_invalidates_direct_snapshot() {
+        let (rustc, rustc_vv) = test_rustc_and_vv();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonicalize");
+        let pkg = root.join("pkg");
+        let src = pkg.join("src");
+        std::fs::create_dir_all(src.join("item")).expect("src/item");
+        std::fs::write(src.join("lib.rs"), "pub mod item;\n").expect("lib.rs");
+        std::fs::write(src.join("item/mod.rs"), "pub const V: u32 = 1;\n").expect("item/mod.rs");
+
+        let entry_dir = root.join("entry");
+        let (parsed, _) =
+            probe_and_write_snapshot_entry(&rustc, &rustc_vv, &pkg, &root, &entry_dir);
+        let env = InvocationEnv::in_dir(&root)
+            .with_var("CARGO_MANIFEST_DIR", pkg.to_str().expect("utf8"));
+        let hashes = ToolchainFileHashCache::default();
+        let lookup = || {
+            try_match_dep_info_snapshots_blocking(
+                std::slice::from_ref(&entry_dir),
+                &rustc_vv,
+                &parsed,
+                &env,
+                &hashes,
+                Some(&pkg),
+                Some(&root),
+            )
+        };
+
+        assert!(matches!(lookup(), DirectSnapshotLookup::Matched(_)));
+
+        std::fs::write(src.join("item.rs"), "pub const V: u32 = 2;\n").expect("write item.rs");
+        assert!(matches!(lookup(), DirectSnapshotLookup::AllMismatched));
+
+        std::fs::remove_file(src.join("item.rs")).expect("rm item.rs");
+        assert!(matches!(lookup(), DirectSnapshotLookup::Matched(_)));
+    }
+
+    #[test]
+    fn e0761_nested_submodule_and_preexisting_counterpart_and_v1_upgrade() {
+        let (rustc, rustc_vv) = test_rustc_and_vv();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonicalize");
+        let pkg = root.join("pkg");
+        let src = pkg.join("src");
+        std::fs::create_dir_all(src.join("a")).expect("src/a");
+        std::fs::create_dir_all(src.join("alt")).expect("src/alt");
+        // `alt/mod.rs` already exists when `#[path = "alt.rs"]` compiles: it
+        // must NOT be recorded as absent (no false misses).
+        std::fs::write(src.join("alt.rs"), "pub const ALT: u32 = 1;\n").expect("alt.rs");
+        std::fs::write(src.join("alt/mod.rs"), "// pre-existing unused file\n")
+            .expect("alt/mod.rs");
+        std::fs::write(src.join("a/mod.rs"), "pub mod b;\n").expect("a/mod.rs");
+        std::fs::write(src.join("a/b.rs"), "pub const B: u32 = 1;\n").expect("a/b.rs");
+        std::fs::write(
+            src.join("lib.rs"),
+            "pub mod a;\n#[path = \"alt.rs\"]\npub mod alt_alias;\n",
+        )
+        .expect("lib.rs");
+
+        let entry_dir = root.join("entry");
+        let (parsed, _) =
+            probe_and_write_snapshot_entry(&rustc, &rustc_vv, &pkg, &root, &entry_dir);
+        let env = InvocationEnv::in_dir(&root)
+            .with_var("CARGO_MANIFEST_DIR", pkg.to_str().expect("utf8"));
+        let hashes = ToolchainFileHashCache::default();
+        let lookup = |dirs: &[PathBuf]| {
+            try_match_dep_info_snapshots_blocking(
+                dirs,
+                &rustc_vv,
+                &parsed,
+                &env,
+                &hashes,
+                Some(&pkg),
+                Some(&root),
+            )
+        };
+
+        // Matches despite pre-existing `src/alt/mod.rs`.
+        assert!(matches!(
+            lookup(std::slice::from_ref(&entry_dir)),
+            DirectSnapshotLookup::Matched(_)
+        ));
+
+        // Adding nested conflicting sibling `src/a/b/mod.rs` invalidates snapshot.
+        std::fs::create_dir_all(src.join("a/b")).expect("mkdir src/a/b");
+        std::fs::write(src.join("a/b/mod.rs"), "pub const B: u32 = 2;\n")
+            .expect("write a/b/mod.rs");
+        assert!(matches!(
+            lookup(std::slice::from_ref(&entry_dir)),
+            DirectSnapshotLookup::AllMismatched
+        ));
+
+        // Removing `src/a/b/mod.rs` restores the snapshot match.
+        std::fs::remove_file(src.join("a/b/mod.rs")).expect("rm a/b/mod.rs");
+        assert!(matches!(
+            lookup(std::slice::from_ref(&entry_dir)),
+            DirectSnapshotLookup::Matched(_)
+        ));
+
+        // A legacy v1 snapshot JSON (without `absent_module_siblings`) must
+        // fail schema parsing / version checking and request a fresh probe.
+        let v1_entry = root.join("v1-entry");
+        std::fs::create_dir_all(&v1_entry).expect("v1 dir");
+        std::fs::write(
+            v1_entry.join(DEP_INFO_INPUTS_FILE_NAME),
+            r#"{"version":1,"probe_key":"legacy","files":[],"env_deps":[]}"#,
+        )
+        .expect("write v1 snapshot");
+        assert!(matches!(
+            lookup(std::slice::from_ref(&v1_entry)),
+            DirectSnapshotLookup::NeedProbe
+        ));
+    }
+
+    #[tokio::test]
+    async fn wrapper_dep_info_probe_runs_rustc_finalizes_inputs_and_cleans_up_temp_file() {
+        let (rustc, rustc_vv) = test_rustc_and_vv();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonicalize");
+        let pkg = root.join("pkg");
+        let src = pkg.join("src");
+        std::fs::create_dir_all(&src).expect("src");
+        std::fs::write(src.join("lib.rs"), "pub mod item;\n").expect("lib.rs");
+        std::fs::write(src.join("item.rs"), "pub const X: u32 = 7;\n").expect("item.rs");
+
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "pkg",
+            "--crate-type",
+            "lib",
+            "--edition=2021",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            root.join("deps").to_str().expect("utf8"),
+            src.join("lib.rs").to_str().expect("utf8"),
+        ]))
+        .expect("parse");
+
+        let base_args = build_dep_info_probe_base_args(&parsed).expect("base args");
+        assert!(
+            !base_args
+                .iter()
+                .any(|arg| arg.to_string_lossy().starts_with("--emit=")),
+            "base probe args must not include --emit=dep-info"
+        );
+        assert_eq!(
+            base_args.last().map(|a| a.to_string_lossy().into_owned()),
+            Some(src.join("lib.rs").to_string_lossy().into_owned())
+        );
+
+        let probe_dir = root.join("nested/probe-tmp");
+        let dep_info_content =
+            run_dep_info_probe_in_wrapper(&rustc, &base_args, &probe_dir).expect("wrapper probe");
+        assert!(
+            std::fs::read_dir(&probe_dir)
+                .expect("read probe dir")
+                .next()
+                .is_none(),
+            "temporary .d probe file must be removed automatically"
+        );
+
+        let hashes = ToolchainFileHashCache::default();
+        let discovered = finalize_probed_unit_inputs(
+            dep_info_content,
+            &parsed,
+            Some(&rustc_vv),
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+        )
+        .await
+        .expect("finalize probed inputs");
+        assert!(discovered.tracked_files.contains(&src.join("lib.rs")));
+        assert!(discovered.tracked_files.contains(&src.join("item.rs")));
+        let snapshot = discovered.snapshot.expect("snapshot built");
+        assert_eq!(snapshot.version, super::DEP_INFO_INPUTS_SNAPSHOT_VERSION);
+        assert_ne!(snapshot.absent_module_siblings, Vec::new());
+
+        // Introducing E0761 causes the wrapper probe itself to fail closed and
+        // still clean up its temporary .d file.
+        std::fs::create_dir_all(src.join("item")).expect("mkdir src/item");
+        std::fs::write(src.join("item/mod.rs"), "pub const X: u32 = 8;\n").expect("item/mod.rs");
+        let err = run_dep_info_probe_in_wrapper(&rustc, &base_args, &probe_dir)
+            .expect_err("E0761 must fail wrapper dep-info probe");
+        assert!(
+            err.contains("rustc dep-info probe failed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            std::fs::read_dir(&probe_dir)
+                .expect("read probe dir after error")
+                .next()
+                .is_none(),
+            "temporary .d probe file must be removed on probe error too"
+        );
     }
 }

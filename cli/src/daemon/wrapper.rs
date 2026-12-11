@@ -18,6 +18,10 @@ use super::session::os_bytes;
 pub enum Request {
     /// One rustc invocation, before anything has run.
     Plan(Plan),
+    /// The result of a sandboxed `rustc --emit=dep-info` probe executed inside
+    /// the wrapper process after [`Answer::DepInfoProbe`]. Answered with
+    /// [`Answer::Served`] or [`Answer::Compile`].
+    DepInfoProbed(DepInfoProbed),
     /// The result of a compile the session asked for. Answered with
     /// [`Answer::Received`] before the session's bookkeeping, which the
     /// facade never waits for (stow#1431).
@@ -393,6 +397,20 @@ pub struct Plan {
     pub args: Vec<Vec<u8>>,
     /// The invocation's environment the daemon cannot see.
     pub env: InvocationEnv,
+}
+
+/// The wrapper reporting the result of a sandboxed `rustc --emit=dep-info`
+/// probe requested by [`Answer::DepInfoProbe`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DepInfoProbed {
+    /// Raw UTF-8 contents of the `.d` dep-info file written by the
+    /// sandboxed `rustc --emit=dep-info` probe, or `None` when the probe
+    /// failed or could not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_info: Option<String>,
+    /// Concise failure description when `dep_info` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Captured compiler diagnostics (`stdout` and `stderr`) from a successful
@@ -904,6 +922,21 @@ pub enum Answer {
     /// the answer and then sends [`Compiled`] on the same connection,
     /// which holds the compile until it does.
     Compile(CompileCommand),
+    /// Direct-mode dep-info snapshots could not settle this unit. The wrapper
+    /// runs `rustc --emit=dep-info` inside its own process and confinement
+    /// sandbox using `executable` and `args`, writing its temporary `.d` file
+    /// inside `temp_dir`, and replies with [`Request::DepInfoProbed`] on the
+    /// same connection.
+    DepInfoProbe {
+        /// The rustc executable to run, OS-encoded like the argv.
+        executable: Vec<u8>,
+        /// Base probe arguments (including `--cap-lints=allow` and the input
+        /// `.rs` path, without `--emit=dep-info=...`), OS-encoded.
+        args: Vec<Vec<u8>>,
+        /// Writable directory inside the build's target/build roots where the
+        /// temporary `.d` file is created, OS-encoded.
+        temp_dir: Vec<u8>,
+    },
     /// The report arrived and the unit's rustc is recorded as exited; the
     /// session's bookkeeping runs after this answer and the facade
     /// exits with the compile's own status without waiting for it
@@ -1014,7 +1047,7 @@ impl Plan {
 mod tests {
     use std::ffi::OsString;
 
-    use super::{Answer, Plan, Request, ServedOutput};
+    use super::{Answer, DepInfoProbed, Plan, Request, ServedOutput};
 
     /// The messages cross a process boundary as JSON.
     fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned>(message: &T) -> T {
@@ -1121,5 +1154,35 @@ mod tests {
             value: None,
         }]));
         assert!(!decoded.has_non_canonical_platform_env());
+    }
+
+    #[test]
+    fn dep_info_probe_and_probed_round_trip() {
+        let probe = Answer::DepInfoProbe {
+            executable: crate::daemon::session::os_bytes::encode(std::ffi::OsStr::new(
+                "/usr/bin/rustc",
+            )),
+            args: vec![
+                crate::daemon::session::os_bytes::encode(std::ffi::OsStr::new("--crate-name")),
+                crate::daemon::session::os_bytes::encode(std::ffi::OsStr::new("demo")),
+                crate::daemon::session::os_bytes::encode(std::ffi::OsStr::new("--cap-lints=allow")),
+            ],
+            temp_dir: crate::daemon::session::os_bytes::encode(std::ffi::OsStr::new(
+                "/workspace/target/debug/deps",
+            )),
+        };
+        assert_eq!(round_trip(&probe), probe);
+
+        let ok_probed = Request::DepInfoProbed(DepInfoProbed {
+            dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
+            error: None,
+        });
+        assert_eq!(round_trip(&ok_probed), ok_probed);
+
+        let err_probed = Request::DepInfoProbed(DepInfoProbed {
+            dep_info: None,
+            error: Some("probe exited with status 1".to_owned()),
+        });
+        assert_eq!(round_trip(&err_probed), err_probed);
     }
 }
