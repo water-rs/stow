@@ -32,7 +32,7 @@ pub struct DepInfoInputSnapshot {
     version: u32,
     probe_key: String,
     files: Vec<SnapshotFileEntry>,
-    pub(crate) env_deps: Vec<EnvDep>,
+    env_deps: Vec<EnvDep>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

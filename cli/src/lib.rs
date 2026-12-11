@@ -914,9 +914,6 @@ async fn finish_rustc_compile(
                     match read_tracked_env_deps(parsed, &build.outputs).await {
                         Ok(Some(env_deps)) => {
                             build.env_deps = env_deps;
-                            if let Some(snapshot) = build.dep_info_snapshot.as_mut() {
-                                snapshot.env_deps.clone_from(&build.env_deps);
-                            }
                             has_dep_info = true;
                         }
                         Ok(None) => {}
@@ -1052,9 +1049,6 @@ async fn store_local_build(
         return Ok(());
     };
     build.env_deps = env_deps;
-    if let Some(snapshot) = build.dep_info_snapshot.as_mut() {
-        snapshot.env_deps.clone_from(&build.env_deps);
-    }
     store_local_build_prepared(config, parsed, build, host).await
 }
 
@@ -16433,6 +16427,178 @@ mod tests {
             "local_fingerprint must change when OUT_DIR generated code changes"
         );
         assert_eq!(built1.target, host_target);
+    }
+
+    /// Test harness for compiling and deciding a crate that embeds
+    /// `env!("OUT_DIR")` across two distinct `OUT_DIR` directories.
+    struct EmbeddedOutDirHarness {
+        temp: tempfile::TempDir,
+        pkg_dir: PathBuf,
+        src_file: PathBuf,
+        out_a: PathBuf,
+        out_b: PathBuf,
+        rustc_path: OsString,
+        toolchain: std::sync::Arc<crate::toolchain::BuildToolchain>,
+        config: crate::config::StowConfig,
+        _settled: std::sync::Arc<crate::facade::ServeMapSignal>,
+        ctx: super::BuildContext,
+    }
+
+    impl EmbeddedOutDirHarness {
+        /// Initializes the synthetic `embed_out_dir` crate, two `OUT_DIR`s,
+        /// toolchain, and local-only build context.
+        async fn new() -> Self {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let pkg_dir = temp.path().join("embed_out_dir");
+            let src_dir = pkg_dir.join("src");
+            std::fs::create_dir_all(&src_dir).expect("create src");
+            let src_file = src_dir.join("lib.rs");
+            std::fs::write(
+                &src_file,
+                "pub fn dir() -> &'static str { env!(\"OUT_DIR\") }\n",
+            )
+            .expect("write lib.rs");
+
+            let out_a = temp.path().join("target-a/debug/build/embed-aaa/out");
+            let out_b = temp.path().join("target-b/debug/build/embed-bbb/out");
+            std::fs::create_dir_all(&out_a).expect("create out_a");
+            std::fs::create_dir_all(&out_b).expect("create out_b");
+
+            let rustc_path = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+            let env = crate::session_env::SessionEnv::of_this_process().expect("env");
+            let vv = crate::rustc_args::rustc_vv(&rustc_path, &env)
+                .await
+                .expect("rustc -vV");
+            let toolchain = std::sync::Arc::new(
+                crate::toolchain::BuildToolchain::for_opener(&rustc_path, None, &vv, &env)
+                    .await
+                    .expect("toolchain"),
+            );
+
+            let mut config = env_base_test_config(&temp);
+            config.artifact_cache_max_bytes = u64::MAX;
+            config.cache.remote = false;
+
+            let settled = std::sync::Arc::new(crate::facade::ServeMapSignal::settled());
+            let mut ctx = serve_ctx(&settled);
+            ctx.cache = config.cache;
+            ctx.public_cache_disabled = true;
+
+            Self {
+                temp,
+                pkg_dir,
+                src_file,
+                out_a,
+                out_b,
+                rustc_path,
+                toolchain,
+                config,
+                _settled: settled,
+                ctx,
+            }
+        }
+
+        /// Runs `decide_rustc_invocation` for `embed_out_dir` under `out_dir`
+        /// with a fresh `--out-dir` and `WrapperEnvCache`.
+        async fn decide(
+            &self,
+            deps_name: &str,
+            out_dir: &std::path::Path,
+            meta: &str,
+        ) -> (Vec<OsString>, super::WrapperEnvCache, super::Outcome) {
+            let deps_dir = self.temp.path().join(deps_name);
+            std::fs::create_dir_all(&deps_dir).expect("create deps dir");
+            let argv = args(&[
+                "--crate-name",
+                "embed_out_dir",
+                "--crate-type",
+                "lib",
+                "--edition=2021",
+                "--emit=dep-info,metadata,link",
+                "-C",
+                &format!("metadata={meta}"),
+                "-C",
+                &format!("extra-filename=-{meta}"),
+                &format!("--remap-path-prefix={}=stow-out", out_dir.display()),
+                "--out-dir",
+                deps_dir.to_str().expect("deps_dir"),
+                self.src_file.to_str().expect("src_file"),
+            ]);
+            let parsed = ParsedRustcArgs::parse(&argv).expect("parse rustc args");
+            let env_cache = super::WrapperEnvCache::for_session(
+                Some(self.config.clone()),
+                std::sync::Arc::clone(&self.toolchain),
+                crate::index::HeldSlices::default(),
+                crate::toolchain::ToolchainFileHashCache::default(),
+            );
+            let inv_env = crate::daemon::wrapper::InvocationEnv {
+                manifest_dir: Some(crate::daemon::session::os_bytes::encode(
+                    self.pkg_dir.as_os_str(),
+                )),
+                out_dir: Some(crate::daemon::session::os_bytes::encode(
+                    out_dir.as_os_str(),
+                )),
+                ..crate::daemon::wrapper::InvocationEnv::in_dir(&self.pkg_dir)
+                    .with_var("OUT_DIR", out_dir.to_string_lossy().into_owned())
+            };
+            let outcome = super::decide_rustc_invocation(
+                parsed,
+                crate::toolchain::InvocationDriver::Rustc,
+                &env_cache,
+                &self.ctx,
+                &inv_env,
+            )
+            .await;
+            (argv, env_cache, outcome)
+        }
+    }
+
+    /// Issue #1922: a crate that embeds `env!("OUT_DIR")` directly hits the
+    /// local cache under the same `OUT_DIR` (preserving snapshot/fingerprint
+    /// parity) and misses when `OUT_DIR` moves to a different directory even
+    /// under `--remap-path-prefix`.
+    #[tokio::test]
+    async fn embedded_out_dir_hits_same_dir_and_misses_moved_out_dir() {
+        let harness = EmbeddedOutDirHarness::new().await;
+
+        // Cold build under out_a.
+        let (args_1, env_cache_1, super::Outcome::Compile(post_1)) = harness
+            .decide("deps-1", &harness.out_a, "aaaa1111bbbb2222")
+            .await
+        else {
+            panic!("cold build under out_a must compile");
+        };
+        assert!(
+            std::process::Command::new(&harness.rustc_path)
+                .args(&args_1)
+                .env("OUT_DIR", &harness.out_a)
+                .status()
+                .expect("run rustc")
+                .success()
+        );
+        let base_1 = env_cache_1.base().await.expect("base_1");
+        super::finish_rustc_compile(&post_1, true, Some(&base_1), &env_cache_1, &harness.ctx)
+            .await
+            .expect("finish 1")
+            .expect("stored 1");
+
+        // Repeat under the same out_a MUST hit local cache.
+        let (_, _, outcome_same) = harness
+            .decide("deps-2", &harness.out_a, "cccc3333dddd4444")
+            .await;
+        assert!(
+            matches!(outcome_same, super::Outcome::Served(_)),
+            "embedded env!(\"OUT_DIR\") crate must hit local cache when OUT_DIR is unchanged"
+        );
+
+        // Build under a moved out_b MUST miss local cache so out_a's path is never served.
+        let (_, _, outcome_moved) = harness
+            .decide("deps-3", &harness.out_b, "eeee5555ffff6666")
+            .await;
+        assert!(
+            matches!(outcome_moved, super::Outcome::Compile(_)),
+            "embedded env!(\"OUT_DIR\") crate must miss when OUT_DIR moves"
+        );
     }
 
     /// Issue #1880: `-l static=foo` / `-l static:+bundle=foo` / `+verbatim` /
