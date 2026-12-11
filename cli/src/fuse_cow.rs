@@ -684,12 +684,103 @@ mod linux {
         Some((cache_dir, mountpoint, backing_dir, rel))
     }
 
+    /// Reuse the immutable `CowTarget` of an existing zero-byte `CoW` stub under
+    /// `canonical_backing` for a source path inside `mountpoint` (`stow#1935`).
+    fn resolve_existing_cow_stub_target(
+        rel_src: &Path,
+        canonical_backing: &Path,
+        blobs_dir: &Path,
+    ) -> io::Result<Option<CowTarget>> {
+        let mut clean_rel = PathBuf::new();
+        for comp in rel_src.components() {
+            match comp {
+                Component::Normal(part) => clean_rel.push(part),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Ok(None);
+                }
+            }
+        }
+        if clean_rel.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        if let Some(Component::Normal(first)) = clean_rel.components().next()
+            && (first == OsStr::new(COW_BLOBS_DIR) || first == OsStr::new(COW_UNLINKED_DIR))
+        {
+            return Ok(None);
+        }
+        let backing_src = canonical_backing.join(&clean_rel);
+        let src_meta = match std::fs::symlink_metadata(&backing_src) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !src_meta.is_file() || src_meta.len() != 0 {
+            return Ok(None);
+        }
+        let Some(target) = read_cow_xattr(&backing_src)? else {
+            return Ok(None);
+        };
+        if !blobs_dir.join(&target.blob_name).is_file() {
+            return Ok(None);
+        }
+        Ok(Some(target))
+    }
+
+    /// Resolve `source` into the immutable `CowTarget` a new virtual-clone stub
+    /// should reference, either by reusing an existing `CoW` stub inside
+    /// `mountpoint` (checked lexically first so FUSE handlers never re-enter
+    /// FUSE) or by hard-linking an immutable cache file under `canonical_cache`
+    /// into `blobs_dir` (`stow#1935`).
+    fn resolve_cow_source_target(
+        source: &Path,
+        canonical_cache: &Path,
+        mountpoint: &Path,
+        canonical_backing: &Path,
+        blobs_dir: &Path,
+    ) -> io::Result<Option<CowTarget>> {
+        if let Ok(rel_src) = source.strip_prefix(mountpoint) {
+            return resolve_existing_cow_stub_target(rel_src, canonical_backing, blobs_dir);
+        }
+        let Ok(canonical_source) = std::fs::canonicalize(source) else {
+            return Ok(None);
+        };
+        if let Ok(rel_src) = canonical_source.strip_prefix(mountpoint) {
+            return resolve_existing_cow_stub_target(rel_src, canonical_backing, blobs_dir);
+        }
+        if !canonical_source.starts_with(canonical_cache)
+            || canonical_source.starts_with(canonical_backing)
+        {
+            return Ok(None);
+        }
+        let src_meta = std::fs::symlink_metadata(&canonical_source)?;
+        if !src_meta.is_file() {
+            return Ok(None);
+        }
+        let blob_name = format!("{}-{}", src_meta.dev(), src_meta.ino());
+        let blob_path = blobs_dir.join(&blob_name);
+        match std::fs::hard_link(&canonical_source, &blob_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EXDEV | libc::EOPNOTSUPP | libc::EACCES | libc::EPERM)
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(Some(CowTarget {
+            blob_name,
+            size: src_meta.len(),
+        }))
+    }
+
     fn try_direct_virtual_clone(source: &Path, staged: &Path) -> Option<io::Result<bool>> {
         let (cache_dir, mountpoint, backing_dir, rel) = resolve_direct_backing(staged)?;
         let backing_staged_out = {
-            let Ok(canonical_source) = std::fs::canonicalize(source) else {
-                return Some(Ok(false));
-            };
             let canonical_cache = match std::fs::canonicalize(&cache_dir) {
                 Ok(path) => path,
                 Err(err) => return Some(Err(err)),
@@ -698,34 +789,18 @@ mod linux {
                 Ok(path) => path,
                 Err(err) => return Some(Err(err)),
             };
-            if !canonical_source.starts_with(&canonical_cache)
-                || canonical_source.starts_with(&mountpoint)
-                || canonical_source.starts_with(&canonical_backing)
-            {
-                return Some(Ok(false));
-            }
-            let src_meta = match std::fs::symlink_metadata(&canonical_source) {
-                Ok(meta) => meta,
+            let blobs_dir = canonical_backing.join(COW_BLOBS_DIR);
+            let target = match resolve_cow_source_target(
+                source,
+                &canonical_cache,
+                &mountpoint,
+                &canonical_backing,
+                &blobs_dir,
+            ) {
+                Ok(Some(target)) => target,
+                Ok(None) => return Some(Ok(false)),
                 Err(err) => return Some(Err(err)),
             };
-            if !src_meta.is_file() {
-                return Some(Ok(false));
-            }
-            let blob_name = format!("{}-{}", src_meta.dev(), src_meta.ino());
-            let blob_path = canonical_backing.join(COW_BLOBS_DIR).join(&blob_name);
-            match std::fs::hard_link(&canonical_source, &blob_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(libc::EXDEV | libc::EOPNOTSUPP | libc::EACCES | libc::EPERM)
-                    ) =>
-                {
-                    return Some(Ok(false));
-                }
-                Err(error) => return Some(Err(error)),
-            }
             let backing_staged = canonical_backing.join(&rel);
             let file = match OpenOptions::new()
                 .write(true)
@@ -734,10 +809,6 @@ mod linux {
             {
                 Ok(file) => file,
                 Err(err) => return Some(Err(err)),
-            };
-            let target = CowTarget {
-                blob_name,
-                size: src_meta.len(),
             };
             if let Err(error) = write_cow_xattr_fd(file.as_raw_fd(), &target) {
                 drop(file);
@@ -1947,37 +2018,19 @@ mod linux {
 
         fn register_virtual_clone(&self, ino: INodeNo, source_bytes: &[u8]) -> Result<(), Errno> {
             let source_raw = Path::new(OsStr::from_bytes(source_bytes));
-            let canonical_source =
-                std::fs::canonicalize(source_raw).map_err(|err| io_to_errno(&err))?;
-            if !canonical_source.starts_with(&self.cache_dir)
-                || canonical_source.starts_with(&self.mountpoint)
-                || canonical_source.starts_with(&self.backing_root)
-            {
-                return Err(Errno::EACCES);
-            }
-            let src_meta =
-                std::fs::symlink_metadata(&canonical_source).map_err(|err| io_to_errno(&err))?;
-            if !src_meta.is_file() {
-                return Err(Errno::EINVAL);
-            }
-
-            let blob_name = format!("{}-{}", src_meta.dev(), src_meta.ino());
-            let blob_path = self.blobs_dir.join(&blob_name);
-            match std::fs::hard_link(&canonical_source, &blob_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(io_to_errno(&error)),
-            }
-
-            let target = CowTarget {
-                blob_name,
-                size: src_meta.len(),
-            };
-
             let _dir = self
                 .dir_lock
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let target = resolve_cow_source_target(
+                source_raw,
+                &self.cache_dir,
+                &self.mountpoint,
+                &self.backing_root,
+                &self.blobs_dir,
+            )
+            .map_err(|err| io_to_errno(&err))?
+            .ok_or(Errno::EACCES)?;
             let stub_path = self.backing_path(ino)?;
             let stub_meta =
                 std::fs::symlink_metadata(&stub_path).map_err(|err| io_to_errno(&err))?;
@@ -3865,6 +3918,38 @@ mod linux {
             });
         }
 
+        fn assert_stub_to_stub_cow_clone(
+            wt1: &Path,
+            mountpoint: &Path,
+            backing_dir: &Path,
+            payload: &[u8],
+        ) -> PathBuf {
+            let wt1_alias = mountpoint.join("aa/wt1/debug/deps/libdemo-alias.rlib");
+            assert!(
+                try_virtual_clone(wt1, &wt1_alias).expect("clone CoW stub -> CoW alias"),
+                "cloning an existing CoW stub inside mountpoint must succeed without byte copy"
+            );
+            let backing_wt1_alias = backing_dir.join("aa/wt1/debug/deps/libdemo-alias.rlib");
+            assert_eq!(
+                std::fs::metadata(&backing_wt1_alias)
+                    .expect("backing alias stub")
+                    .len(),
+                0,
+                "stub-to-stub CoW clone must occupy zero private backing bytes"
+            );
+            assert_eq!(std::fs::read(&wt1_alias).expect("read wt1_alias"), payload);
+            let mutable_in_mount = mountpoint.join("aa/wt1/debug/deps/mutable.rlib");
+            std::fs::write(&mutable_in_mount, b"locally-compiled").expect("write mutable");
+            let mutable_alias = mountpoint.join("aa/wt1/debug/deps/mutable-alias.rlib");
+            assert!(
+                !try_virtual_clone(&mutable_in_mount, &mutable_alias)
+                    .expect("decline mutable mount file"),
+                "mutable non-CoW files inside mountpoint must not be hard-linked as CoW blobs"
+            );
+            std::fs::remove_file(&mutable_in_mount).expect("remove mutable");
+            wt1_alias
+        }
+
         /// Exercise the full Linux FUSE virtual copy-on-write contract when `/dev/fuse`
         /// and `fusermount3` are available (e.g. Ubuntu ext4 runners / VMs).
         #[test]
@@ -3898,6 +3983,12 @@ mod linux {
 
             assert!(try_virtual_clone(&cache_entry, &wt1).expect("clone wt1"));
             assert!(try_virtual_clone(&cache_entry, &wt2).expect("clone wt2"));
+
+            // Issue #1935: cloning from an existing CoW stub inside the FUSE
+            // mountpoint reuses its immutable blob in zero backing bytes, while
+            // cloning from a non-CoW mutable file in the mountpoint is declined.
+            let wt1_alias =
+                assert_stub_to_stub_cow_clone(&wt1, &mountpoint, &backing_dir, &payload);
 
             // Both worktrees read the full cached payload with 0-byte stubs in backing_dir.
             assert_eq!(std::fs::read(&wt1).expect("read wt1"), payload);
@@ -3934,6 +4025,10 @@ mod linux {
                 b"overwritten-private"
             );
             assert_eq!(std::fs::read(&wt2).expect("wt2 unaffected"), payload);
+            assert_eq!(
+                std::fs::read(&wt1_alias).expect("wt1_alias unaffected after wt1 copy-up"),
+                payload
+            );
             assert_eq!(
                 std::fs::read(&cache_entry).expect("cache unaffected"),
                 payload

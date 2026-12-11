@@ -86,8 +86,16 @@ pub async fn write_artifacts_with_tracked_files_gated(
             write_artifact_file(&output_path, file, bundle, writers, exec_write_gate).await?;
         }
     }
-    materialize_cached_bundle_stable_aliases(parsed, bundle, host, writers, exec_write_gate)
-        .await?;
+    materialize_cached_bundle_stable_aliases(
+        parsed,
+        out_dir,
+        bundle,
+        host,
+        writers,
+        exec_write_gate,
+        &mut materialized_outputs,
+    )
+    .await?;
     write_dep_info(parsed, tracked_files, &bundle.env_deps).await?;
     Ok(())
 }
@@ -254,70 +262,32 @@ pub async fn materialize_local_build_stable_aliases(
     Ok(())
 }
 
+/// Materialize per-entry-key stable aliases directly from the immutable files in
+/// `bundle` rather than cloning the already-materialized `out_dir` outputs
+/// (`stow#1935`). Cloning from `bundle.output_source_path(file)` keeps the
+/// source outside the Linux FUSE `build-dir` mountpoint so virtual `CoW` handles
+/// every alias in zero bytes and passes each file's verified `sha256` for
+/// materialization markers.
 async fn materialize_cached_bundle_stable_aliases(
     parsed: &ParsedRustcArgs,
+    out_dir: &std::path::Path,
     bundle: &CachedArtifactBundle,
     host: &str,
     writers: OutputDirWriters,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
+    materialized_outputs: &mut BTreeSet<std::path::PathBuf>,
 ) -> stow_types::error::Result<()> {
     let stable_c_metadata = stable_c_metadata_for_compile_key(&bundle.compile_key)?;
     let alias_id = bundle.stable_alias_identity()?;
     let stable_parsed =
         parsed_with_stable_identity(parsed, &stable_c_metadata, &format!("-{alias_id}"));
 
-    materialize_optional_local_alias(
-        parsed.output_rlib_path(),
-        stable_parsed.output_rlib_path(),
-        false,
-        writers,
-        exec_write_gate,
-    )
-    .await?;
-    materialize_optional_local_alias(
-        parsed.output_rmeta_path(),
-        stable_parsed.output_rmeta_path(),
-        false,
-        writers,
-        exec_write_gate,
-    )
-    .await?;
-    materialize_optional_local_alias(
-        parsed
-            .output_linked_image_path(host)
-            .map_err(stow_types::error::Error::msg)?,
-        stable_parsed
-            .output_linked_image_path(host)
-            .map_err(stow_types::error::Error::msg)?,
-        parsed.is_build_script(),
-        writers,
-        exec_write_gate,
-    )
-    .await?;
-    materialize_optional_local_alias(
-        parsed
-            .output_cdylib_path(host)
-            .map_err(stow_types::error::Error::msg)?,
-        stable_parsed
-            .output_cdylib_path(host)
-            .map_err(stow_types::error::Error::msg)?,
-        false,
-        writers,
-        exec_write_gate,
-    )
-    .await?;
-    materialize_optional_local_alias(
-        parsed
-            .output_staticlib_path(host)
-            .map_err(stow_types::error::Error::msg)?,
-        stable_parsed
-            .output_staticlib_path(host)
-            .map_err(stow_types::error::Error::msg)?,
-        false,
-        writers,
-        exec_write_gate,
-    )
-    .await?;
+    for file in &bundle.outputs {
+        let alias_path = expected_output_path(&stable_parsed, out_dir, file, host)?;
+        if materialized_outputs.insert(alias_path.clone()) {
+            write_artifact_file(&alias_path, file, bundle, writers, exec_write_gate).await?;
+        }
+    }
     Ok(())
 }
 
@@ -2054,6 +2024,65 @@ mod tests {
                     "build-script stable alias must preserve executable bit"
                 );
             }
+        });
+    }
+
+    /// Issue #1935: `write_artifacts_with_tracked_files_gated` must materialize
+    /// cached bundle stable aliases directly from `bundle.output_source_path`
+    /// (with verified sha256 markers) rather than cloning the primary output in
+    /// `out_dir`, keeping Linux FUSE virtual `CoW` aliases zero-byte in backing
+    /// storage.
+    #[test]
+    fn write_artifacts_materializes_stable_aliases_directly_from_bundle_source() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let entry_dir = dir.path().join("cache/entry");
+            let files_dir = entry_dir.join("files");
+            let out_dir = dir.path().join("target/debug/deps");
+            std::fs::create_dir_all(&files_dir).expect("create files_dir");
+            std::fs::create_dir_all(&out_dir).expect("create out_dir");
+
+            let rmeta_bytes = b"cached-rmeta-payload-1935";
+            let rmeta_name = "libitoa-0123abcd.rmeta";
+            std::fs::write(files_dir.join(rmeta_name), rmeta_bytes).expect("write rmeta");
+            let rmeta_sha = hex::encode(sha2::Sha256::digest(rmeta_bytes));
+
+            let mut bundle = semantic_test_bundle(entry_dir, dir.path(), rmeta_name);
+            bundle.provenance = crate::artifact_cache::ArtifactProvenance::Local;
+            bundle.local_fingerprint = "f1122334455667788".to_owned();
+            bundle.outputs[0].sha256.clone_from(&rmeta_sha);
+
+            let parsed = semantic_test_parsed_args(&out_dir);
+            super::write_artifacts_with_tracked_files_gated(
+                &parsed,
+                &bundle,
+                "aarch64-apple-darwin",
+                OutputDirWriters::StowOnly,
+                None,
+                &crate::wrapper_shim::ExecWriteGate::default(),
+            )
+            .await
+            .expect("write artifacts");
+
+            let alias_id = bundle.stable_alias_identity().expect("alias_id");
+            let alias_rmeta = out_dir.join(format!("libitoa-{alias_id}.rmeta"));
+            assert_eq!(
+                std::fs::read(&alias_rmeta).expect("read alias rmeta"),
+                rmeta_bytes
+            );
+            // Direct bundle materialization writes a verified sha256 marker
+            // beside the stable alias (cloning from `out_dir` passed `None`).
+            let alias_marker = materialized_marker_path(&alias_rmeta).expect("marker path");
+            assert!(
+                alias_marker.is_file(),
+                "stable alias should record a verified sha256 materialization marker"
+            );
+            assert!(
+                std::fs::read_to_string(&alias_marker)
+                    .expect("read alias marker")
+                    .contains(&rmeta_sha),
+                "stable alias marker should carry the bundle file sha256"
+            );
         });
     }
 }
