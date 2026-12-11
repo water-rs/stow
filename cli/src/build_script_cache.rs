@@ -1507,12 +1507,20 @@ fn out_dir_needles(out_dir: &Path) -> Vec<Vec<u8>> {
     out_dir_needles_for_strings(&[raw, canonical])
 }
 
-fn out_dir_needles_for_strings(candidates: &[String]) -> Vec<Vec<u8>> {
+pub(crate) fn out_dir_needles_for_strings(candidates: &[String]) -> Vec<Vec<u8>> {
     let mut variants = Vec::new();
     for candidate in candidates {
         push_unique_nonempty(&mut variants, candidate.clone());
+        let trimmed = candidate.trim_end_matches(['/', '\\']);
+        if trimmed != candidate {
+            push_unique_nonempty(&mut variants, trimmed.to_owned());
+        }
         if let Some(stripped) = candidate.strip_prefix(r"\\?\") {
             push_unique_nonempty(&mut variants, stripped.to_owned());
+            let stripped_trimmed = stripped.trim_end_matches(['/', '\\']);
+            if stripped_trimmed != stripped {
+                push_unique_nonempty(&mut variants, stripped_trimmed.to_owned());
+            }
         }
     }
     let mut all_strings = Vec::new();
@@ -3275,7 +3283,10 @@ fn sha256_file_uncached(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn file_contains_any_bytes(path: &Path, needles: &[Vec<u8>]) -> stow_types::error::Result<bool> {
+pub(crate) fn file_contains_any_bytes(
+    path: &Path,
+    needles: &[Vec<u8>],
+) -> stow_types::error::Result<bool> {
     let max_len = needles
         .iter()
         .map(Vec::len)

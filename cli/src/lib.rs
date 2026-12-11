@@ -911,9 +911,12 @@ async fn finish_rustc_compile(
                     build.replace_existing =
                         post.local_store_mode == LocalStoreMode::ReplaceExisting;
                     let mut has_dep_info = false;
-                    match read_tracked_env_deps(parsed).await {
+                    match read_tracked_env_deps(parsed, &build.outputs).await {
                         Ok(Some(env_deps)) => {
                             build.env_deps = env_deps;
+                            if let Some(snapshot) = build.dep_info_snapshot.as_mut() {
+                                snapshot.env_deps = build.env_deps.clone();
+                            }
                             has_dep_info = true;
                         }
                         Ok(None) => {}
@@ -953,8 +956,13 @@ async fn finish_rustc_compile(
                         };
                         log_nonfatal_result(
                             "failed to store locally built artifact in the stow cache",
-                            store_local_build(&base.config, parsed, &mut build, base.host_target())
-                                .await,
+                            store_local_build_prepared(
+                                &base.config,
+                                parsed,
+                                &mut build,
+                                base.host_target(),
+                            )
+                            .await,
                         );
                     }
                     if build.resolved_entry_key.is_none()
@@ -1026,16 +1034,17 @@ async fn finish_rustc_compile(
 }
 
 /// Store a freshly compiled unit's outputs in the local cache, recording every
-/// tracked `# env-dep:` rustc wrote to its `.d` dep-info (excluding ephemeral
-/// `OUT_DIR`) so the entry is partitioned and validated against future
-/// invocations' environments (stow#1857).
+/// tracked `# env-dep:` rustc wrote to its `.d` dep-info so the entry is
+/// partitioned and validated against future invocations' environments
+/// (`stow#1857`, `stow#1922`).
+#[cfg(test)]
 async fn store_local_build(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
     build: &mut artifact_cache::LocalBuildArtifact,
     host: &str,
 ) -> stow_types::error::Result<()> {
-    let Some(env_deps) = read_tracked_env_deps(parsed).await? else {
+    let Some(env_deps) = read_tracked_env_deps(parsed, &build.outputs).await? else {
         tracing::debug!(
             crate_name = %parsed.crate_name,
             "skipping local cache store because invocation did not emit dep-info"
@@ -1043,6 +1052,18 @@ async fn store_local_build(
         return Ok(());
     };
     build.env_deps = env_deps;
+    if let Some(snapshot) = build.dep_info_snapshot.as_mut() {
+        snapshot.env_deps = build.env_deps.clone();
+    }
+    store_local_build_prepared(config, parsed, build, host).await
+}
+
+async fn store_local_build_prepared(
+    config: &StowConfig,
+    parsed: &rustc_args::ParsedRustcArgs,
+    build: &mut artifact_cache::LocalBuildArtifact,
+    host: &str,
+) -> stow_types::error::Result<()> {
     let stored = artifact_cache::store_local_build_outputs(config, parsed, build, host).await?;
     if let Some(stored) = stored {
         build.resolved_entry_key = Some(stored.entry_key.clone());
@@ -1061,14 +1082,22 @@ async fn store_local_build(
 }
 
 /// Every tracked `# env-dep:` recorded by rustc in this compile's `.d`
-/// dep-info file, excluding Cargo's ephemeral per-target-dir `OUT_DIR`
-/// (`include!(concat!(env!("OUT_DIR"), ...))`).
+/// dep-info file.
+///
+/// Cargo's ephemeral per-target-dir `OUT_DIR` is stripped (and `OUT_DIR`-rooted
+/// env-dep values normalized to `$OUT_DIR/...`) only when this invocation
+/// actually carries a build-script `OUT_DIR` and scanning `outputs` confirms
+/// that no compiled output embeds raw `OUT_DIR` bytes (`stow#1922`). Crates
+/// that embed `env!("OUT_DIR")` directly (which `--remap-path-prefix` does not
+/// rewrite) keep their raw `OUT_DIR` env-dep, pinning the entry locally and
+/// preventing remote bucket upload.
 ///
 /// Returns `Ok(None)` when the invocation did not emit `dep-info`: without
 /// `.d`, stow cannot prove which environment variables the compile read, so
 /// callers must refuse storing the outputs into the local cache (`stow#1878`).
 async fn read_tracked_env_deps(
     parsed: &rustc_args::ParsedRustcArgs,
+    outputs: &[artifact_cache::LocalBuildOutput],
 ) -> stow_types::error::Result<Option<Vec<stow_types::rustc::EnvDep>>> {
     if !parsed.emit.contains("dep-info") {
         return Ok(None);
@@ -1079,11 +1108,79 @@ async fn read_tracked_env_deps(
     let dep_info = async_fs::read_to_string(&path)
         .await
         .wrap_err_with(|| format!("read dep-info {}", path.display()))?;
+    let raw_env_deps = stow_types::rustc::parse_dep_info_env_deps(&dep_info);
+    let out_dir = parsed.build_script_out_dir.as_deref();
+    let has_set_out_dir_dep = raw_env_deps
+        .iter()
+        .any(|dep| stow_types::rustc::is_ephemeral_out_dir_env(&dep.name) && dep.value.is_some());
+    let has_out_dir_prefixed_dep = out_dir.is_some()
+        && raw_env_deps.iter().any(|dep| {
+            !stow_types::rustc::is_ephemeral_out_dir_env(&dep.name)
+                && dep.value.as_deref().is_some_and(|value| {
+                    stow_types::rustc::normalize_out_dir_env_value(value, out_dir) != value
+                })
+        });
+    if !has_set_out_dir_dep && !has_out_dir_prefixed_dep {
+        return Ok(Some(raw_env_deps));
+    }
+
+    let Some(out_dir) = out_dir else {
+        return Ok(Some(raw_env_deps));
+    };
+    if outputs.is_empty() {
+        return Ok(Some(raw_env_deps));
+    }
+
+    let out_dir_owned = out_dir.to_path_buf();
+    let recorded_out_dir_values: Vec<String> = raw_env_deps
+        .iter()
+        .filter(|dep| stow_types::rustc::is_ephemeral_out_dir_env(&dep.name))
+        .filter_map(|dep| dep.value.as_ref().filter(|v| !v.is_empty()).cloned())
+        .collect();
+    let output_paths: Vec<PathBuf> = outputs.iter().map(|output| output.source.clone()).collect();
+    let embeds_out_dir = tokio::task::spawn_blocking(move || {
+        let mut candidates = Vec::with_capacity(2 + recorded_out_dir_values.len() * 2);
+        candidates.push(out_dir_owned.to_string_lossy().into_owned());
+        if let Ok(canonical) = std::fs::canonicalize(&out_dir_owned) {
+            candidates.push(canonical.to_string_lossy().into_owned());
+        }
+        for value in recorded_out_dir_values {
+            if let Ok(canonical) = std::fs::canonicalize(Path::new(&value)) {
+                candidates.push(canonical.to_string_lossy().into_owned());
+            }
+            candidates.push(value);
+        }
+        let needles = build_script_cache::out_dir_needles_for_strings(&candidates);
+        if needles.is_empty() {
+            return true;
+        }
+        for output_path in &output_paths {
+            let Ok(meta) = std::fs::metadata(output_path) else {
+                return true;
+            };
+            if !meta.is_file() {
+                return true;
+            }
+            match build_script_cache::file_contains_any_bytes(output_path, &needles) {
+                Ok(true) | Err(_) => return true,
+                Ok(false) => {}
+            }
+        }
+        false
+    })
+    .await
+    .wrap_err("join rustc OUT_DIR portability scan")?;
+
+    if embeds_out_dir {
+        tracing::debug!(
+            crate_name = %parsed.crate_name,
+            "pinning local cache entry to OUT_DIR because compiled outputs embed raw OUT_DIR bytes"
+        );
+        return Ok(Some(raw_env_deps));
+    }
+
     Ok(Some(
-        stow_types::rustc::parse_tracked_env_deps_with_out_dir(
-            &dep_info,
-            parsed.build_script_out_dir.as_deref(),
-        ),
+        stow_types::rustc::parse_tracked_env_deps_with_out_dir(&dep_info, Some(out_dir)),
     ))
 }
 
@@ -15011,7 +15108,7 @@ mod tests {
         std::fs::write(&rmeta, b"demo-rmeta").expect("write rmeta");
 
         assert!(
-            super::read_tracked_env_deps(&parsed)
+            super::read_tracked_env_deps(&parsed, &[])
                 .await
                 .expect("read_tracked_env_deps")
                 .is_none(),
@@ -15085,6 +15182,203 @@ mod tests {
         assert!(
             loaded.is_none(),
             "unit without dep-info must not be stored into the local cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_tracked_env_deps_pins_embedded_out_dir_and_keeps_remapped_include_portable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+        let out_a = root.join("target-a/debug/build/demo-0123456789abcdef/out");
+        let out_b = root.join("target-b/debug/build/demo-0123456789abcdef/out");
+        std::fs::create_dir_all(&out_a).expect("create out_a");
+        std::fs::create_dir_all(&out_b).expect("create out_b");
+        std::fs::write(out_a.join("gen.rs"), "pub fn answer() -> u32 { 42 }\n")
+            .expect("write gen.rs");
+
+        let toolchain = crate::toolchain::BuildToolchain::for_tests().await;
+        let host = toolchain.host_target().to_owned();
+        let remap_flag = format!(
+            "--remap-path-prefix={}={}",
+            root.display(),
+            stow_types::rustc::STOW_VIRTUAL_TARGET
+        );
+
+        let compile_case = |name: &str,
+                            src_body: &str,
+                            extra_env: &[(&str, String)],
+                            has_build_script_out_dir: bool| {
+            let deps_dir = root.join(format!("deps-{name}"));
+            std::fs::create_dir_all(&deps_dir).expect("create deps dir");
+            let src_path = root.join(format!("{name}.rs"));
+            std::fs::write(&src_path, src_body).expect("write source");
+            let argv = args(&[
+                "--crate-name",
+                name,
+                "--crate-type",
+                "rlib",
+                "--edition=2021",
+                "--emit=dep-info,metadata,link",
+                "-C",
+                "metadata=0123456789abcdef",
+                "-C",
+                "extra-filename=-0123456789abcdef",
+                &remap_flag,
+                "--out-dir",
+                deps_dir.to_str().expect("deps_dir"),
+                src_path.to_str().expect("src_path"),
+            ]);
+            let mut cmd = std::process::Command::new(toolchain.rustc());
+            cmd.args(&argv);
+            cmd.env_remove("OUT_DIR");
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let status = cmd.status().expect("run rustc");
+            assert!(status.success(), "rustc failed for case {name}");
+
+            let mut parsed = ParsedRustcArgs::parse(&argv).expect("parse rustc args");
+            if has_build_script_out_dir {
+                parsed.build_script_out_dir = Some(out_a.clone());
+            }
+            let stable_parsed = crate::inject::parsed_with_stable_identity(
+                &parsed,
+                "0123456789abcdef",
+                "-0123456789abcdef",
+            );
+            let mut outputs = crate::artifact_cache::local_build_output_specs(
+                &parsed,
+                &stable_parsed,
+                &host,
+            )
+            .expect("output specs");
+            crate::artifact_cache::hash_local_build_outputs_sync(&mut outputs).expect("hash");
+            (parsed, outputs)
+        };
+
+        let out_a_str = out_a.to_str().expect("out_a utf8").to_owned();
+        let out_b_str = out_b.to_str().expect("out_b utf8").to_owned();
+
+        // 1. Direct env!("OUT_DIR") embeds raw OUT_DIR bytes even under --remap-path-prefix:
+        //    must stay pinned to OUT_DIR and refuse remote bucket portability.
+        let (embed_parsed, embed_outputs) = compile_case(
+            "embed_out_dir",
+            "pub fn p() -> &'static str { env!(\"OUT_DIR\") }\n",
+            &[("OUT_DIR", out_a_str.clone())],
+            true,
+        );
+        let embed_deps = super::read_tracked_env_deps(&embed_parsed, &embed_outputs)
+            .await
+            .expect("read embed env deps")
+            .expect("dep-info present");
+        assert!(
+            embed_deps.iter().any(|dep| {
+                dep.name == "OUT_DIR" && dep.value.as_deref() == Some(out_a_str.as_str())
+            }),
+            "direct env!(\"OUT_DIR\") must preserve raw OUT_DIR env-dep: {embed_deps:?}"
+        );
+        assert!(
+            !stow_types::rustc::env_deps_are_bucket_portable(&embed_deps),
+            "artifact embedding raw OUT_DIR must not be bucket-portable"
+        );
+        let env_a = crate::daemon::wrapper::InvocationEnv::for_tests()
+            .with_var("OUT_DIR", out_a_str.clone());
+        let env_b = crate::daemon::wrapper::InvocationEnv::for_tests()
+            .with_var("OUT_DIR", out_b_str.clone());
+        assert!(
+            env_a.matches_env_deps(&embed_deps),
+            "identical OUT_DIR must still match"
+        );
+        assert!(
+            !env_b.matches_env_deps(&embed_deps),
+            "relocated OUT_DIR must not match artifact embedding previous OUT_DIR"
+        );
+
+        // 2. Remapped include!(concat!(env!("OUT_DIR"), "/gen.rs")) leaves no raw OUT_DIR bytes:
+        //    ephemeral OUT_DIR is stripped so the entry stays relocatable and bucket-portable.
+        let (inc_parsed, inc_outputs) = compile_case(
+            "include_out_dir",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+            &[("OUT_DIR", out_a_str.clone())],
+            true,
+        );
+        let inc_deps = super::read_tracked_env_deps(&inc_parsed, &inc_outputs)
+            .await
+            .expect("read include env deps")
+            .expect("dep-info present");
+        assert!(
+            !inc_deps.iter().any(|dep| dep.name == "OUT_DIR"),
+            "remapped include!() with no raw OUT_DIR bytes must stay relocatable: {inc_deps:?}"
+        );
+        assert!(stow_types::rustc::env_deps_are_bucket_portable(&inc_deps));
+        assert!(env_b.matches_env_deps(&inc_deps));
+
+        // 3. Build-script env var pointing under OUT_DIR and embedded directly via env!():
+        //    must stay raw (not normalized to $OUT_DIR/...) and refuse relocated OUT_DIR.
+        let custom_a = out_a.join("runtime.dat").to_str().expect("utf8").to_owned();
+        let custom_b = out_b.join("runtime.dat").to_str().expect("utf8").to_owned();
+        let (custom_parsed, custom_outputs) = compile_case(
+            "embed_custom_out_path",
+            "pub fn p() -> &'static str { env!(\"CUSTOM_OUT_PATH\") }\n",
+            &[
+                ("OUT_DIR", out_a_str.clone()),
+                ("CUSTOM_OUT_PATH", custom_a.clone()),
+            ],
+            true,
+        );
+        let custom_deps = super::read_tracked_env_deps(&custom_parsed, &custom_outputs)
+            .await
+            .expect("read custom env deps")
+            .expect("dep-info present");
+        assert!(
+            custom_deps.iter().any(|dep| {
+                dep.name == "CUSTOM_OUT_PATH" && dep.value.as_deref() == Some(custom_a.as_str())
+            }),
+            "embedded OUT_DIR-prefixed env var must not normalize to $OUT_DIR: {custom_deps:?}"
+        );
+        let custom_env_b = crate::daemon::wrapper::InvocationEnv::for_tests()
+            .with_var("OUT_DIR", out_b_str.clone())
+            .with_var("CUSTOM_OUT_PATH", custom_b);
+        assert!(
+            !custom_env_b.matches_env_deps(&custom_deps),
+            "relocated CUSTOM_OUT_PATH must not match embedded old path"
+        );
+
+        // 4. Crate without a build script reading option_env!("OUT_DIR") preserves both
+        //    unset and set OUT_DIR records.
+        let (unset_parsed, unset_outputs) = compile_case(
+            "unset_out_dir",
+            "pub const HAS: bool = option_env!(\"OUT_DIR\").is_some();\n",
+            &[],
+            false,
+        );
+        let unset_deps = super::read_tracked_env_deps(&unset_parsed, &unset_outputs)
+            .await
+            .expect("read unset env deps")
+            .expect("dep-info present");
+        assert!(
+            unset_deps
+                .iter()
+                .any(|dep| dep.name == "OUT_DIR" && dep.value.is_none()),
+            "unset option_env!(\"OUT_DIR\") must be preserved: {unset_deps:?}"
+        );
+        assert!(!env_a.matches_env_deps(&unset_deps));
+
+        let (no_bs_parsed, no_bs_outputs) = compile_case(
+            "no_build_script_out_dir",
+            "pub const HAS: bool = option_env!(\"OUT_DIR\").is_some();\n",
+            &[("OUT_DIR", out_a_str.clone())],
+            false,
+        );
+        let no_bs_deps = super::read_tracked_env_deps(&no_bs_parsed, &no_bs_outputs)
+            .await
+            .expect("read no-build-script env deps")
+            .expect("dep-info present");
+        assert!(
+            no_bs_deps.iter().any(|dep| {
+                dep.name == "OUT_DIR" && dep.value.as_deref() == Some(out_a_str.as_str())
+            }),
+            "set OUT_DIR on a unit without a build script must never be stripped: {no_bs_deps:?}"
         );
     }
 

@@ -1150,7 +1150,9 @@ pub fn parse_tracked_env_deps(dep_info: &str) -> Vec<EnvDep> {
 
 /// Parse `# env-dep:` lines in a rustc `.d` dep-info file, normalizing `out_dir`.
 ///
-/// Excludes Cargo's ephemeral `OUT_DIR` and normalizes any value rooted under
+/// Excludes Cargo's ephemeral set `OUT_DIR` (while preserving unset
+/// `# env-dep:OUT_DIR` records so `option_env!("OUT_DIR")` cannot collide
+/// between unset and set builds) and normalizes any value rooted under
 /// `out_dir` to `$OUT_DIR/...` so crates like `mime_guess` match across build
 /// directories and between CI and local machines.
 #[must_use]
@@ -1160,7 +1162,7 @@ pub fn parse_tracked_env_deps_with_out_dir(
 ) -> Vec<EnvDep> {
     parse_dep_info_env_deps(dep_info)
         .into_iter()
-        .filter(|dep| !is_ephemeral_out_dir_env(&dep.name))
+        .filter(|dep| !(is_ephemeral_out_dir_env(&dep.name) && dep.value.is_some()))
         .map(|mut dep| {
             if let Some(value) = dep.value.as_mut() {
                 *value = normalize_out_dir_env_value(value, out_dir);
@@ -2443,6 +2445,42 @@ src/lib.rs:\n\
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(super::parse_dep_info_env_deps(&formatted), parsed);
+    }
+
+    #[test]
+    fn parse_tracked_env_deps_preserves_unset_out_dir_and_filters_set_out_dir() {
+        let dep_info = "\
+libfoo.d: src/lib.rs\n\
+# env-dep:OUT_DIR\n\
+# env-dep:CARGO_PKG_VERSION=1.0.0\n";
+        assert_eq!(
+            super::parse_tracked_env_deps(dep_info),
+            vec![
+                super::EnvDep {
+                    name: "CARGO_PKG_VERSION".to_owned(),
+                    value: Some("1.0.0".to_owned()),
+                },
+                super::EnvDep {
+                    name: "OUT_DIR".to_owned(),
+                    value: None,
+                },
+            ]
+        );
+
+        let set_out_dir = "\
+libfoo.d: src/lib.rs\n\
+# env-dep:OUT_DIR=/tmp/build/out\n\
+# env-dep:GEN_FILE=/tmp/build/out/gen.rs\n";
+        assert_eq!(
+            super::parse_tracked_env_deps_with_out_dir(
+                set_out_dir,
+                Some(std::path::Path::new("/tmp/build/out")),
+            ),
+            vec![super::EnvDep {
+                name: "GEN_FILE".to_owned(),
+                value: Some("$OUT_DIR/gen.rs".to_owned()),
+            }]
+        );
     }
 
     #[test]
