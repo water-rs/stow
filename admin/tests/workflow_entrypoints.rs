@@ -1200,6 +1200,200 @@ fn index_publish_cron_forwards_recent_successful_rustcs_and_deduplicates() {
     assert_eq!(rustcs, vec![CHANNEL_FIXTURE_VERSION, "1.99.0"]);
 }
 
+fn index_runner_with_env<'a>(scn: &'a Scenario, extra: &[(&str, &str)]) -> support::Runner<'a> {
+    let wf = index_publish_cron();
+    run_job(scn, &wf, "dispatch", actions_ctx(), base_env(extra))
+}
+
+fn run_listing_calls(scn: &Scenario) -> Vec<Call> {
+    scn.calls_of("gh")
+        .into_iter()
+        .filter(|call| {
+            call.argv
+                .iter()
+                .any(|arg| arg.contains("/build-crate.yml/runs"))
+        })
+        .collect()
+}
+
+fn run_row(title: &str, conclusion: &str, created_at: &str, updated_at: &str) -> serde_json::Value {
+    serde_json::json!({
+        "display_title": title,
+        "conclusion": conclusion,
+        "created_at": created_at,
+        "updated_at": updated_at,
+    })
+}
+
+#[test]
+fn index_publish_cron_paginates_past_first_page_and_stops_on_short_page() {
+    let recent = utc_rfc3339(-time::Duration::minutes(5));
+    let page1_runs: Vec<_> = (0..100)
+        .map(|i| {
+            run_row(
+                &format!("{CHANNEL_FIXTURE_VERSION}-task-{i}"),
+                "success",
+                &recent,
+                &recent,
+            )
+        })
+        .collect();
+    let page1 = serde_json::json!({ "workflow_runs": page1_runs }).to_string();
+    let page2 = serde_json::json!({
+        "workflow_runs": [
+            run_row("1.99.0-page2-task", "success", &recent, &recent),
+        ]
+    })
+    .to_string();
+
+    let scn = Scenario::new();
+    let runner = index_runner_with_env(
+        &scn,
+        &[
+            ("STUB_GH_RUNS_PAGE_1", &page1),
+            ("STUB_GH_RUNS_PAGE_2", &page2),
+        ],
+    );
+    assert_eq!(
+        runner.outcome_of("Dispatch index-publish on the release tag"),
+        &Outcome::Ran(0)
+    );
+    let listings = run_listing_calls(&scn);
+    assert_eq!(listings.len(), 2, "{listings:?}");
+    assert!(
+        listings[0].argv.iter().any(|a| a.contains("page=1")),
+        "{:?}",
+        listings[0]
+    );
+    assert!(
+        listings[1].argv.iter().any(|a| a.contains("page=2")),
+        "{:?}",
+        listings[1]
+    );
+    let rustcs: Vec<_> = scn
+        .calls_of("gh")
+        .into_iter()
+        .filter(is_dispatch)
+        .map(|call| gh_dispatch(&call).inputs["rustc_version"].clone())
+        .collect();
+    assert_eq!(rustcs, vec![CHANNEL_FIXTURE_VERSION, "1.99.0"]);
+}
+
+#[test]
+fn index_publish_cron_keeps_paging_when_created_is_within_cutoff_even_if_updated_is_stale() {
+    let created_recent = utc_rfc3339(-time::Duration::hours(1));
+    let updated_stale = utc_rfc3339(-time::Duration::minutes(45));
+    let created_older = utc_rfc3339(-time::Duration::hours(2));
+    let updated_recent = utc_rfc3339(-time::Duration::minutes(5));
+    let page1_runs: Vec<_> = (0..100)
+        .map(|i| {
+            run_row(
+                &format!("{CHANNEL_FIXTURE_VERSION}-fast-{i}"),
+                "success",
+                &created_recent,
+                &updated_stale,
+            )
+        })
+        .collect();
+    let page1 = serde_json::json!({ "workflow_runs": page1_runs }).to_string();
+    let page2 = serde_json::json!({
+        "workflow_runs": [
+            run_row("1.99.0-slow-finish", "success", &created_older, &updated_recent),
+        ]
+    })
+    .to_string();
+
+    let scn = Scenario::new();
+    let runner = index_runner_with_env(
+        &scn,
+        &[
+            ("STUB_GH_RUNS_PAGE_1", &page1),
+            ("STUB_GH_RUNS_PAGE_2", &page2),
+        ],
+    );
+    assert_eq!(
+        runner.outcome_of("Dispatch index-publish on the release tag"),
+        &Outcome::Ran(0)
+    );
+    assert_eq!(run_listing_calls(&scn).len(), 2);
+    let rustcs: Vec<_> = scn
+        .calls_of("gh")
+        .into_iter()
+        .filter(is_dispatch)
+        .map(|call| gh_dispatch(&call).inputs["rustc_version"].clone())
+        .collect();
+    assert_eq!(rustcs, vec![CHANNEL_FIXTURE_VERSION, "1.99.0"]);
+}
+
+#[test]
+fn index_publish_cron_stops_early_once_page_predates_created_and_updated_cutoffs() {
+    let old_created = utc_rfc3339(-time::Duration::hours(7));
+    let old_updated = utc_rfc3339(-time::Duration::hours(6));
+    let recent = utc_rfc3339(-time::Duration::minutes(5));
+    let page1_runs: Vec<_> = (0..100)
+        .map(|i| {
+            run_row(
+                &format!("1.95.0-old-{i}"),
+                "success",
+                &old_created,
+                &old_updated,
+            )
+        })
+        .collect();
+    let page1 = serde_json::json!({ "workflow_runs": page1_runs }).to_string();
+    let page2 = serde_json::json!({
+        "workflow_runs": [
+            run_row("1.99.0-unreachable", "success", &recent, &recent),
+        ]
+    })
+    .to_string();
+
+    let scn = Scenario::new();
+    let runner = index_runner_with_env(
+        &scn,
+        &[
+            ("STUB_GH_RUNS_PAGE_1", &page1),
+            ("STUB_GH_RUNS_PAGE_2", &page2),
+        ],
+    );
+    assert_eq!(
+        runner.outcome_of("Dispatch index-publish on the release tag"),
+        &Outcome::Ran(0)
+    );
+    assert_eq!(run_listing_calls(&scn).len(), 1);
+    let rustcs: Vec<_> = scn
+        .calls_of("gh")
+        .into_iter()
+        .filter(is_dispatch)
+        .map(|call| gh_dispatch(&call).inputs["rustc_version"].clone())
+        .collect();
+    assert_eq!(rustcs, vec![CHANNEL_FIXTURE_VERSION]);
+}
+
+#[test]
+fn index_publish_cron_caps_pagination_at_ten_pages() {
+    let recent = utc_rfc3339(-time::Duration::minutes(5));
+    let full_runs: Vec<_> = (0..100)
+        .map(|i| {
+            run_row(
+                &format!("{CHANNEL_FIXTURE_VERSION}-wave-{i}"),
+                "success",
+                &recent,
+                &recent,
+            )
+        })
+        .collect();
+    let full_page = serde_json::json!({ "workflow_runs": full_runs }).to_string();
+
+    let scn = Scenario::new();
+    let runner = index_runner(&scn, &full_page);
+    assert_eq!(
+        runner.outcome_of("Dispatch index-publish on the release tag"),
+        &Outcome::Ran(0)
+    );
+    assert_eq!(run_listing_calls(&scn).len(), 10);
+}
+
 // ---------------------------------------------------------------------------
 // build-crate.yml — the dispatched per-task build
 // ---------------------------------------------------------------------------

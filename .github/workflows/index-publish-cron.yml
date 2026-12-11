@@ -48,18 +48,41 @@ jobs:
           stable_rustc="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 \
             https://static.rust-lang.org/dist/channel-rust-stable.toml \
             | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
-          completed_since="$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
-          rustcs="$(gh api -X GET \
-            "repos/$GITHUB_REPOSITORY/actions/workflows/build-crate.yml/runs?status=completed&per_page=100" \
-            | jq -s -r --arg stable "$stable_rustc" --arg since "$completed_since" '
-                ([$stable] + [
-                  (.[0].workflow_runs // [])[]
-                  | select(.conclusion == "success" and (.updated_at // "") >= $since)
-                  | .display_title
-                  | select(type == "string")
-                  | split("-")[0]
-                  | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
-                ]) | unique[]')"
+          read -r completed_since created_cutoff < <(python3 -c 'from datetime import datetime, timedelta, timezone; now = datetime.now(timezone.utc); fmt = "%Y-%m-%dT%H:%M:%SZ"; print((now - timedelta(minutes=30)).strftime(fmt), (now - timedelta(hours=6)).strftime(fmt))')
+          found_rustcs="$stable_rustc"
+          # GitHub Actions caps one workflow-runs listing at 1,000 rows
+          # (10 pages × 100; page 11 returns empty, stow#555). Filtering
+          # `status=success` keeps failed/cancelled runs out of the cap,
+          # and paging stops early once a page is short (<100) or every
+          # run on the page predates both `created_cutoff` (6h, covering
+          # max build+publish duration plus queue slack) and
+          # `completed_since`.
+          for page in $(seq 1 10); do
+            page_json="$(gh api -X GET \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/build-crate.yml/runs?status=success&per_page=100&page=$page")"
+            page_rustcs="$(jq -r --arg since "$completed_since" '
+              (.workflow_runs // [])[]
+              | select(.conclusion == "success" and (.updated_at // "") >= $since)
+              | .display_title
+              | select(type == "string")
+              | split("-")[0]
+              | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+            ' <<< "$page_json")"
+            if [ -n "$page_rustcs" ]; then
+              found_rustcs+=$'\n'"$page_rustcs"
+            fi
+            stop="$(jq -e -r --arg since "$completed_since" --arg created_cutoff "$created_cutoff" '
+              (.workflow_runs // []) as $runs
+              | if ($runs | length) < 100 then "yes"
+                elif ($runs | all(((.created_at // "") != "" and .created_at < $created_cutoff) and (.updated_at // "") < $since)) then "yes"
+                else "no"
+                end
+            ' <<< "$page_json")"
+            if [ "$stop" = yes ]; then
+              break
+            fi
+          done
+          rustcs="$(printf '%s\n' "$found_rustcs" | LC_ALL=C sort -u)"
           while IFS= read -r rustc; do
             [ -n "$rustc" ] || continue
             args=(--method POST -f "ref=$GITHUB_REF_NAME" -f "inputs[rustc_version]=$rustc")
