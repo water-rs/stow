@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.19](https://github.com/water-rs/stow/compare/stow-cli/v0.22.18...stow-cli/v0.22.19) - 2026-12-11
+
+### Fixed
+
+- *(cli)* isolate HOME, XDG, and session env vars in confined build-script sandbox
+
 ## [0.22.18](https://github.com/water-rs/stow/compare/stow-cli/v0.22.17...stow-cli/v0.22.18) - 2026-12-10
 
 ### Fixed
