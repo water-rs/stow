@@ -1188,14 +1188,6 @@ where
                 .await;
             }
             Ok(ControlRequest::Stop) => {
-                if !super::protocol::gates::can_stop(at) {
-                    return reject(
-                        &mut stream,
-                        at,
-                        format!("Stop is not supported at protocol {}", at.protocol()),
-                    )
-                    .await;
-                }
                 daemon.retirement.stop();
                 write_frame_async(&mut stream, at, &Response::Stopped).await?;
                 request = None;

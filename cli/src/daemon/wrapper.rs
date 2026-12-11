@@ -116,7 +116,7 @@ impl Request {
 ///
 /// The daemon's environment is not the invocation's, so the facade carries the values the
 /// classification needs (stow#1006).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InvocationEnv {
     /// The invocation's `CARGO_PRIMARY_PACKAGE` fact — set on the units of
     /// the crate cargo is building, which are never cached.
@@ -125,7 +125,6 @@ pub struct InvocationEnv {
     /// `[[bin]]` and `[[example]]` units and never on `custom-build`
     /// units, so a binary named `build_script_*` is not mistaken for a
     /// build script.
-    #[serde(default)]
     pub cargo_bin_name: bool,
     /// The invocation's `CARGO_MANIFEST_DIR` — cargo sets it on every
     /// rustc call — OS-encoded like the argv. The git-source detection
@@ -144,9 +143,27 @@ pub struct InvocationEnv {
     pub cwd: Option<Vec<u8>>,
     /// Environment variables of this rustc invocation, stored as JSON strings
     /// (`None` value when a UTF-8 variable holds non-UTF-8 bytes) so `Plan`
-    /// frames stay compact while validating `# env-dep:` records (stow#1857).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vars: Vec<(String, Option<String>)>,
+    /// frames stay compact while validating `# env-dep:` records (`stow#1857`).
+    ///
+    /// `None` represents an omitted or unavailable environment snapshot: when
+    /// absent, [`Self::matches_env_deps`] refuses serving entries with
+    /// non-empty `env_deps` and [`Self::has_non_canonical_platform_env`] fails
+    /// closed (`stow#1922`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vars: Option<Vec<(String, Option<String>)>>,
+}
+
+impl Default for InvocationEnv {
+    fn default() -> Self {
+        Self {
+            primary_package: false,
+            cargo_bin_name: false,
+            manifest_dir: None,
+            out_dir: None,
+            cwd: None,
+            vars: Some(Vec::new()),
+        }
+    }
 }
 
 /// Rustc-consumed platform environment variables that affect compilation or
@@ -180,20 +197,35 @@ impl InvocationEnv {
             cwd: std::env::current_dir()
                 .ok()
                 .map(|dir| os_bytes::encode(dir.as_os_str())),
-            vars,
+            vars: Some(vars),
         }
+    }
+
+    /// Whether this invocation carried an explicit environment-variable
+    /// snapshot (`stow#1922`).
+    #[must_use]
+    pub const fn has_env_snapshot(&self) -> bool {
+        self.vars.is_some()
+    }
+
+    /// The captured environment snapshot, or `None` when omitted.
+    #[must_use]
+    pub fn vars_slice(&self) -> Option<&[(String, Option<String>)]> {
+        self.vars.as_deref()
     }
 
     /// Look up an environment variable on this invocation under host
     /// environment-name rules (`stow_types::env_name::eq`):
-    /// - `None`: variable is unset
+    /// - `None`: variable is unset (or snapshot omitted)
     /// - `Some(Some(value))`: variable is set to valid UTF-8 `value`
     /// - `Some(None)`: variable is set to non-UTF-8 bytes (or failed to decode)
     #[must_use]
     pub fn lookup_var(&self, name: &str) -> Option<Option<String>> {
-        for (existing, value) in &self.vars {
-            if stow_types::env_name::eq(existing, name) {
-                return Some(value.clone());
+        if let Some(vars) = self.vars.as_deref() {
+            for (existing, value) in vars {
+                if stow_types::env_name::eq(existing, name) {
+                    return Some(value.clone());
+                }
             }
         }
         // Fallback for synthetic test `InvocationEnv`s that populate only
@@ -219,9 +251,17 @@ impl InvocationEnv {
     /// `$OUT_DIR/...` via [`stow_types::rustc::normalize_out_dir_env_value`] so
     /// build-script-emitted paths inside `OUT_DIR` (e.g. `mime_guess`'s
     /// `MIME_TYPES_GENERATED_PATH`) match across build directories and between
-    /// CI and local machines.
+    /// CI and local machines. When the invocation omitted its environment
+    /// snapshot (`vars: None`), any non-empty `env_deps` list fails closed
+    /// (`stow#1922`).
     #[must_use]
     pub fn matches_env_deps(&self, env_deps: &[stow_types::rustc::EnvDep]) -> bool {
+        if env_deps.is_empty() {
+            return true;
+        }
+        if !self.has_env_snapshot() {
+            return false;
+        }
         let out_dir = self.out_dir().ok().flatten().or_else(|| {
             self.lookup_var("OUT_DIR")
                 .flatten()
@@ -246,9 +286,13 @@ impl InvocationEnv {
     /// platform environment variable (`RUSTC_BOOTSTRAP`,
     /// `MACOSX_DEPLOYMENT_TARGET`, `IPHONEOS_DEPLOYMENT_TARGET`, `SDKROOT`,
     /// `SOURCE_DATE_EPOCH`) that prevents serving from the canonical public
-    /// GHCR cache (`stow#1878`).
+    /// GHCR cache (`stow#1878`). Fails closed when the environment snapshot
+    /// was omitted (`stow#1922`).
     #[must_use]
     pub fn has_non_canonical_platform_env(&self) -> bool {
+        if !self.has_env_snapshot() {
+            return true;
+        }
         RUSTC_PLATFORM_ENV_VARS
             .iter()
             .any(|name| match self.lookup_var(name) {
@@ -264,9 +308,9 @@ impl InvocationEnv {
     pub fn with_var(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         let name = name.into();
         let value = value.into();
-        self.vars
-            .retain(|(existing, _)| !stow_types::env_name::eq(existing, &name));
-        self.vars.push((name, Some(value)));
+        let vars = self.vars.get_or_insert_with(Vec::new);
+        vars.retain(|(existing, _)| !stow_types::env_name::eq(existing, &name));
+        vars.push((name, Some(value)));
         self
     }
 
@@ -276,9 +320,9 @@ impl InvocationEnv {
     #[must_use]
     pub fn with_non_utf8_var(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
-        self.vars
-            .retain(|(existing, _)| !stow_types::env_name::eq(existing, &name));
-        self.vars.push((name, None));
+        let vars = self.vars.get_or_insert_with(Vec::new);
+        vars.retain(|(existing, _)| !stow_types::env_name::eq(existing, &name));
+        vars.push((name, None));
         self
     }
 
@@ -1040,5 +1084,42 @@ mod tests {
                 other_out_dir.join("other.rs").to_str().expect("utf8"),
             );
         assert!(!wrong_file_env.matches_env_deps(&recorded));
+    }
+
+    #[test]
+    fn missing_vars_snapshot_fails_closed_for_env_deps_and_platform_env() {
+        let omitted: super::InvocationEnv = serde_json::from_str(
+            r#"{"primary_package":false,"cargo_bin_name":false,"manifest_dir":null,"out_dir":null,"cwd":null}"#,
+        )
+        .expect("decode InvocationEnv without vars");
+        assert!(!omitted.has_env_snapshot());
+        assert!(omitted.matches_env_deps(&[]));
+        assert!(
+            !omitted.matches_env_deps(&[stow_types::rustc::EnvDep {
+                name: "OPT_FLAG".to_owned(),
+                value: None,
+            }]),
+            "omitted vars snapshot must never match unset option_env!() entry"
+        );
+        assert!(
+            omitted.has_non_canonical_platform_env(),
+            "omitted vars snapshot must fail closed on platform env check"
+        );
+
+        // An explicit empty snapshot round-trips as Some(vec![]) and DOES match unset option_env!().
+        let empty_json =
+            serde_json::to_string(&super::InvocationEnv::default()).expect("encode default env");
+        assert!(
+            empty_json.contains("\"vars\":[]"),
+            "explicit empty snapshot must serialize vars field: {empty_json}"
+        );
+        let decoded: super::InvocationEnv =
+            serde_json::from_str(&empty_json).expect("decode explicit empty env");
+        assert!(decoded.has_env_snapshot());
+        assert!(decoded.matches_env_deps(&[stow_types::rustc::EnvDep {
+            name: "OPT_FLAG".to_owned(),
+            value: None,
+        }]));
+        assert!(!decoded.has_non_canonical_platform_env());
     }
 }

@@ -709,14 +709,16 @@ fn run_rustc_dep_info_probe(
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    let has_full_process_env = invocation_env
-        .vars
+    let Some(env_vars) = invocation_env.vars_slice() else {
+        return Err("invocation omitted environment snapshot for dep-info probe".to_owned());
+    };
+    let has_full_process_env = env_vars
         .iter()
         .any(|(name, value)| stow_types::env_name::eq(name, "PATH") && value.is_some());
     if has_full_process_env {
         command.env_clear();
     }
-    for (name, value) in &invocation_env.vars {
+    for (name, value) in env_vars {
         if let Some(value) = value {
             command.env(name, value);
         } else if !has_full_process_env {
