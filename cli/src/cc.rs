@@ -162,7 +162,6 @@ const COMPILE_FLAGS_WITH_VALUE: &[&str] = &[
     "-working-directory",
     "-ivfsoverlay",
     "-specs",
-    "-aux-info",
     "-dumpbase",
     "-dumpdir",
     "-imultilib",
@@ -301,6 +300,14 @@ impl InputLanguage {
                 | Self::ObjcCppOutput
                 | Self::ObjcCxxCppOutput
         )
+    }
+
+    /// Whether this input is assembly (`.s`, `.S`, `.sx`, `-x assembler`,
+    /// `-x assembler-with-cpp`) where assembler `.include` directives load
+    /// untracked external files.
+    #[must_use]
+    pub const fn is_assembly(&self) -> bool {
+        matches!(self, Self::Assembler | Self::AssemblerWithCpp)
     }
 
     /// Explicit language tag hashed into cache keys so identical bytes in
@@ -2093,14 +2100,14 @@ fn bytes_contains_asm_include(bytes: &[u8]) -> bool {
     bytes_contains_asm_directive(bytes, b".include")
 }
 
-/// Strip `//` and `/* ... */` comments while:
-/// - splicing `\` + optional horizontal whitespace + `\n` line continuations
-///   outside C++ raw string literals,
-/// - preserving newlines inside multi-line `/* ... \n ... */` block comments
-///   so directives following a multi-line comment remain at line start,
-/// - recognizing C++ raw string literals on unspliced bytes and collapsing
-///   their bodies to `""` (returning `true` in the second tuple element if any
-///   collapsed raw string contained `.incbin`).
+/// Comment-stripped source bytes plus metadata about raw string literals
+/// collapsed during scanning.
+struct StrippedSource {
+    bytes: Vec<u8>,
+    saw_raw_incbin: bool,
+    saw_raw_asm_include: bool,
+}
+
 fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() {
         if let Some(len) = line_continuation_len(bytes, i) {
@@ -2162,9 +2169,18 @@ fn copy_quoted_literal(bytes: &[u8], mut i: usize, quote: u8, out: &mut Vec<u8>)
     i
 }
 
-fn strip_comments_and_continuations_with_meta(bytes: &[u8]) -> (Vec<u8>, bool) {
+/// Strip `//` and `/* ... */` comments while:
+/// - splicing `\` + optional horizontal whitespace + `\n` line continuations
+///   outside C++ raw string literals,
+/// - preserving newlines inside multi-line `/* ... \n ... */` block comments
+///   so directives following a multi-line comment remain at line start,
+/// - recognizing C++ raw string literals on unspliced bytes and collapsing
+///   their bodies to `""` (recording in [`StrippedSource`] whether any
+///   collapsed raw string contained `.incbin` or `.include`).
+fn strip_comments_and_continuations_with_meta(bytes: &[u8]) -> StrippedSource {
     let mut out = Vec::with_capacity(bytes.len());
     let mut saw_raw_incbin = false;
+    let mut saw_raw_asm_include = false;
     let mut i = 0;
     while i < bytes.len() {
         if let Some(len) = line_continuation_len(bytes, i) {
@@ -2191,6 +2207,9 @@ fn strip_comments_and_continuations_with_meta(bytes: &[u8]) -> (Vec<u8>, bool) {
                     if bytes_contains_incbin(&bytes[i..end]) {
                         saw_raw_incbin = true;
                     }
+                    if bytes_contains_asm_include(&bytes[i..end]) {
+                        saw_raw_asm_include = true;
+                    }
                     out.extend_from_slice(b"\"\"");
                     i = end;
                 } else {
@@ -2208,12 +2227,16 @@ fn strip_comments_and_continuations_with_meta(bytes: &[u8]) -> (Vec<u8>, bool) {
             }
         }
     }
-    (out, saw_raw_incbin)
+    StrippedSource {
+        bytes: out,
+        saw_raw_incbin,
+        saw_raw_asm_include,
+    }
 }
 
 #[cfg(test)]
 fn strip_comments_and_continuations(bytes: &[u8]) -> Vec<u8> {
-    strip_comments_and_continuations_with_meta(bytes).0
+    strip_comments_and_continuations_with_meta(bytes).bytes
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2411,18 +2434,24 @@ fn scan_directive_line(line: &[u8], out: &mut Vec<ScannedInclude>) -> bool {
     }
 }
 
-/// Scan raw C/C++ source or header bytes for `#include`, `#include_next`,
-/// `__has_include`, and `__has_include_next` references, stripping comments
-/// and splicing line continuations first. Bails to [`ScanFileIncludes::Computed`]
-/// on `#embed`, `__has_embed`, `.incbin`, computed includes, or macro
-/// definitions mentioning `__has_include`/`__has_include_next`/`__has_embed`.
-fn scan_file_includes(bytes: &[u8]) -> ScanFileIncludes {
-    let (stripped, saw_raw_incbin) = strip_comments_and_continuations_with_meta(bytes);
-    if saw_raw_incbin || bytes_contains_incbin(&stripped) {
+/// Scan raw C/C++/assembly source or header bytes for `#include`,
+/// `#include_next`, `__has_include`, and `__has_include_next` references,
+/// stripping comments and splicing line continuations first. Bails to
+/// [`ScanFileIncludes::Computed`] on `#embed`, `__has_embed`, `.incbin`,
+/// assembler `.include` (when `input_language.is_assembly()`), computed
+/// includes, or macro definitions mentioning
+/// `__has_include`/`__has_include_next`/`__has_embed`.
+fn scan_file_includes(bytes: &[u8], input_language: &InputLanguage) -> ScanFileIncludes {
+    let stripped = strip_comments_and_continuations_with_meta(bytes);
+    if stripped.saw_raw_incbin
+        || bytes_contains_incbin(&stripped.bytes)
+        || (input_language.is_assembly()
+            && (stripped.saw_raw_asm_include || bytes_contains_asm_include(&stripped.bytes)))
+    {
         return ScanFileIncludes::Computed;
     }
     let mut includes = Vec::new();
-    for line in stripped.split(|&byte| byte == b'\n') {
+    for line in stripped.bytes.split(|&byte| byte == b'\n') {
         if !scan_directive_line(line, &mut includes) {
             return ScanFileIncludes::Computed;
         }
@@ -2883,7 +2912,9 @@ fn collect_absent_includes(
         std::iter::once(source_abs).chain(included_abs_paths.iter().map(PathBuf::as_path))
     {
         let bytes = read_regular_file_bytes(file_abs)?;
-        let ScanFileIncludes::Static(directives) = scan_file_includes(&bytes) else {
+        let ScanFileIncludes::Static(directives) =
+            scan_file_includes(&bytes, &pending.parsed.input_language)
+        else {
             return None;
         };
         let includer_dirs: Vec<&Path> = file_abs.parent().into_iter().collect();
@@ -3218,6 +3249,9 @@ async fn prepare_preprocessed_key_input(
     if bytes_contains_incbin(&preprocessed) {
         return Ok(None);
     }
+    if parsed.input_language.is_assembly() && bytes_contains_asm_include(&preprocessed) {
+        return Ok(None);
+    }
 
     let (included_paths, embeds_out_dir) =
         extract_direct_preprocess_info(&preprocessed, out_dir_prefixes);
@@ -3263,8 +3297,7 @@ async fn prepare_raw_key_input(
     if bytes_contains_incbin(&raw_source) {
         return Ok(None);
     }
-    if parsed.input_language == InputLanguage::Assembler && bytes_contains_asm_include(&raw_source)
-    {
+    if parsed.input_language.is_assembly() && bytes_contains_asm_include(&raw_source) {
         return Ok(None);
     }
     let (fingerprint, learned_fingerprint) = if let Some(fp) = cached_fingerprint {
@@ -3372,6 +3405,7 @@ pub async fn preprocess_for_daemon(
         working_dir,
         &key_input,
         &out_dir_prefixes,
+        embeds_out_dir,
     );
 
     let references_out_dir_in_inputs = !out_dir_prefixes.is_empty()
@@ -4911,10 +4945,68 @@ fn bytes_contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
+const fn is_c_ident_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+/// Whether `bytes` contains a C/C++ builtin identifier (`__builtin_FILE` or
+/// `__builtin_source_location`) that resolves a source path from preprocessor
+/// line markers during codegen rather than during `cc -E`.
+///
+/// Bounded away from `[A-Za-z0-9_$]` so basename-only `__builtin_FILE_NAME`
+/// and unrelated identifiers are not matched.
+fn bytes_contains_path_embedding_builtin(bytes: &[u8]) -> bool {
+    const BUILTINS: &[&[u8]] = &[b"__builtin_FILE", b"__builtin_source_location"];
+    const PREFIX: &[u8] = b"__builtin_";
+    const MIN_LEN: usize = b"__builtin_FILE".len();
+
+    let mut i = 0;
+    while i + MIN_LEN <= bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&byte| byte == b'_') else {
+            return false;
+        };
+        i += rel;
+        if i + MIN_LEN > bytes.len() {
+            return false;
+        }
+        let prev_ok = i == 0 || !is_c_ident_char(bytes[i - 1]);
+        if prev_ok && bytes[i..].starts_with(PREFIX) {
+            for &builtin in BUILTINS {
+                let end = i + builtin.len();
+                if bytes[i..].starts_with(builtin)
+                    && bytes.get(end).is_none_or(|&byte| !is_c_ident_char(byte))
+                {
+                    return true;
+                }
+            }
+            i += PREFIX.len();
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn line_embeds_out_dir(line: &[u8], out_dir_prefixes: &[String]) -> bool {
+    out_dir_prefixes
+        .iter()
+        .any(|prefix| bytes_contains_subslice(line, prefix.as_bytes()))
+        || bytes_contains_path_embedding_builtin(line)
+}
+
+fn has_path_embedding_builtin_in_non_marker_lines(bytes: &[u8]) -> bool {
+    bytes
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| parse_line_marker(line).is_none())
+        .any(bytes_contains_path_embedding_builtin)
+}
+
 /// Extract included file paths from `# <line> "<path>"` markers in `cc -E`
 /// output (preferring GNU flag-`1` enter-file markers so synthetic user
 /// `#line "foo.y"` directives are ignored) and detect whether any non-marker
-/// line embeds an `OUT_DIR` prefix (e.g. via `__FILE__` inside `OUT_DIR`).
+/// line embeds an `OUT_DIR` prefix (directly, e.g. via `__FILE__`, or
+/// indirectly via `__builtin_FILE()` / `__builtin_source_location()`, which
+/// bake line-marker paths during codegen).
 fn extract_direct_preprocess_info(
     preprocessed: &[u8],
     out_dir_prefixes: &[String],
@@ -4939,9 +5031,7 @@ fn extract_direct_preprocess_info(
                 }
             }
         } else if !embeds_out_dir && !out_dir_prefixes.is_empty() {
-            embeds_out_dir = out_dir_prefixes
-                .iter()
-                .any(|prefix| bytes_contains_subslice(line, prefix.as_bytes()));
+            embeds_out_dir = line_embeds_out_dir(line, out_dir_prefixes);
         }
     }
 
@@ -4990,10 +5080,7 @@ fn has_out_dir_in_non_marker_lines(bytes: &[u8], out_dir_prefixes: &[String]) ->
         if parse_line_marker(line).is_some() {
             continue;
         }
-        if out_dir_prefixes
-            .iter()
-            .any(|prefix| bytes_contains_subslice(line, prefix.as_bytes()))
-        {
+        if line_embeds_out_dir(line, out_dir_prefixes) {
             return true;
         }
     }
@@ -5107,7 +5194,8 @@ fn has_remapped_debug_compilation_dir(
 /// Whether a compiled C/C++ object is portable across machines and safe to
 /// upload to a shared remote bucket:
 /// - rejects host-tuned builds (`-march=native`, `-mcpu=native`, `-mtune=native`),
-/// - rejects objects whose preprocessed/raw code embeds `OUT_DIR` (e.g. `__FILE__`),
+/// - rejects objects whose preprocessed/raw code embeds `OUT_DIR` (e.g.
+///   `__FILE__`, `__builtin_FILE()`, or `__builtin_source_location()`),
 /// - rejects objects with debug info (`-g`) whose `cwd` or referenced `OUT_DIR`
 ///   is not remapped via `-fdebug-prefix-map` / `-ffile-prefix-map` /
 ///   `-fdebug-compilation-dir`.
@@ -5147,12 +5235,17 @@ pub fn is_bucket_portable(
 /// and preprocessed source (or raw source bytes for non-preprocessed inputs).
 /// Preprocessed input keeps its line markers (`# <line> "<file>"`): they carry
 /// the source and header paths and the line numbers `__builtin_LINE()`,
-/// `__builtin_FILE()` and the `.file` / debug line tables are compiled from,
-/// none of which survive `-P`. Ephemeral Cargo `OUT_DIR` prefixes inside
-/// codegen env values, `compile_hash_args`, `working_dir`, and preprocessor
-/// line markers normalize to [`STOW_OUT_DIR_PLACEHOLDER`] so identical C
-/// compiles share objects across target directories and worktrees (stow#1739).
-/// The working directory enters only when the object records it.
+/// `__builtin_FILE()`, `__builtin_source_location()` and the `.file` / debug
+/// line tables are compiled from, none of which survive `-P`. Ephemeral Cargo
+/// `OUT_DIR` prefixes inside codegen env values, `compile_hash_args`,
+/// `working_dir`, and preprocessor line markers normalize to
+/// [`STOW_OUT_DIR_PLACEHOLDER`] so identical C compiles share objects across
+/// target directories and worktrees (stow#1739), except when `embeds_out_dir`
+/// is set (for example via `__FILE__`, `__builtin_FILE()`, or
+/// `__builtin_source_location()`), in which case `OUT_DIR` prefixes are hashed
+/// verbatim so objects baking different `OUT_DIR` paths never collide. The
+/// working directory enters only when the object records it.
+#[allow(clippy::too_many_arguments)]
 fn cache_key(
     compiler_fingerprint: &[u8],
     compiler_env: &[(OsString, OsString)],
@@ -5161,7 +5254,13 @@ fn cache_key(
     working_dir: &Path,
     key_input: &[u8],
     out_dir_prefixes: &[String],
+    embeds_out_dir: bool,
 ) -> String {
+    let norm_prefixes: &[String] = if embeds_out_dir {
+        &[]
+    } else {
+        out_dir_prefixes
+    };
     let mut hasher = Sha256::new();
     hasher.update(b"stow-cc-v5");
     hash_bytes(&mut hasher, compiler_fingerprint);
@@ -5174,7 +5273,7 @@ fn cache_key(
     for (key, value) in codegen_env {
         hash_os(&mut hasher, &key);
         if let Some(text) = value.to_str() {
-            let normalized = normalize_out_dir_arg(text, out_dir_prefixes);
+            let normalized = normalize_out_dir_arg(text, norm_prefixes);
             hash_str(&mut hasher, &normalized);
         } else {
             hash_os(&mut hasher, &value);
@@ -5184,21 +5283,25 @@ fn cache_key(
     hasher.update(b"compile-args");
     for arg in &parsed.compile_hash_args {
         let encoded = arg.to_string_lossy();
-        let normalized = normalize_out_dir_arg(&encoded, out_dir_prefixes);
+        let normalized = normalize_out_dir_arg(&encoded, norm_prefixes);
         hash_str(&mut hasher, &normalized);
     }
     if parsed.records_working_dir {
         hasher.update(b"cwd");
         let encoded = working_dir.to_string_lossy();
-        let normalized = normalize_out_dir_path(&encoded, out_dir_prefixes);
+        let normalized = normalize_out_dir_path(&encoded, norm_prefixes);
         hash_str(&mut hasher, &normalized);
     }
     if parsed.input_language.needs_preprocess() {
         hasher.update(b"preprocessed");
-        hash_preprocessed_normalized(&mut hasher, key_input, out_dir_prefixes);
+        hash_preprocessed_normalized(&mut hasher, key_input, norm_prefixes);
     } else {
         hasher.update(b"raw-source");
         hash_bytes(&mut hasher, key_input);
+        if has_path_embedding_builtin_in_non_marker_lines(key_input) {
+            hasher.update(b"raw-source-path");
+            hash_os(&mut hasher, parsed.source_path.as_os_str());
+        }
     }
     hex::encode(hasher.finalize())
 }
@@ -5222,50 +5325,149 @@ fn is_msvc_attached_flag(arg: &str) -> bool {
     PREFIXES.iter().any(|prefix| arg.starts_with(prefix))
 }
 
+/// Whether an assembler option passed via `-Wa,...` or `-Xassembler` is a GNU
+/// `as` assembly listing flag (`-a[cdghilmns]*[=file]`). Excludes unrelated
+/// `-a*` flags such as Apple `as`'s `-arch`.
+fn is_asm_listing_flag(opt: &str) -> bool {
+    let Some(rest) = opt.strip_prefix("-a") else {
+        return false;
+    };
+    let flags = rest.split_once('=').map_or(rest, |(prefix, _)| prefix);
+    flags.bytes().all(|byte| {
+        matches!(
+            byte,
+            b'c' | b'd' | b'g' | b'h' | b'i' | b'l' | b'm' | b'n' | b's'
+        )
+    })
+}
+
+/// Whether an assembler option passed via `-Wa,...` or `-Xassembler` emits a
+/// side output (assembly listing or assembler depfile) or redirects the
+/// assembler output file.
+fn is_passthrough_assembler_flag(opt: &str) -> bool {
+    is_asm_listing_flag(opt)
+        || matches!(opt, "-MD" | "--MD" | "-o")
+        || opt.starts_with("--MD=")
+        || opt.starts_with("-MD=")
+}
+
+const PASSTHROUGH_EXACT_FLAGS: &[&str] = &[
+    "-P",
+    "-gsplit-dwarf",
+    "--coverage",
+    "-ftest-coverage",
+    "-fprofile-arcs",
+    "-fcoverage-mapping",
+    "-fbranch-probabilities",
+    "-fcs-profile-generate",
+    "-fstack-usage",
+    "-fcallgraph-info",
+    "-fsave-optimization-record",
+    "-save-temps",
+    "--save-temps",
+    "-save-stats",
+    "--save-stats",
+    "-aux-info",
+    "--serialize-diagnostics",
+    "-serialize-diagnostics",
+    "-fmodules",
+    "-fmodules-ts",
+    "-fcxx-modules",
+    "-fimplicit-modules",
+    "-fmodule-output",
+    "-fdeps-file",
+    "-gen-cdb-fragment-path",
+    "-include-pch",
+    "-include-pth",
+    "-fsyntax-only",
+    "-###",
+    "-E",
+    "-S",
+    "-ftime-report",
+    "-H",
+    "-showIncludes",
+    "/showIncludes",
+    "-MTd",
+    "-MDd",
+    "-",
+];
+
+const PASSTHROUGH_FLAG_PREFIXES: &[&str] = &[
+    "-gsplit-dwarf=",
+    "-fprofile-generate",
+    "-fprofile-instr-generate",
+    "-fcs-profile-generate=",
+    "-fprofile-note=",
+    "-fprofile-use",
+    "-fprofile-sample-use",
+    "-fauto-profile",
+    "-fcallgraph-info=",
+    "-fsave-optimization-record=",
+    "-foptimization-record-file=",
+    "-fopt-info=",
+    "-fdiagnostics-add-output=",
+    "-fdiagnostics-set-output=",
+    "--serialize-diagnostics=",
+    "-serialize-diagnostics=",
+    "-save-temps=",
+    "--save-temps=",
+    "-save-stats=",
+    "--save-stats=",
+    "-aux-info=",
+    "-fmodule-file",
+    "-fmodule-output=",
+    "-fprebuilt-module-path",
+    "-fdeps-file=",
+    "-fdeps-format=",
+    "-gen-cdb-fragment-path=",
+    "-include-pch=",
+    "-include-pth=",
+    "-fpch-",
+    "-fdump-",
+    "-ftime-trace",
+    "-fplugin",
+];
+
 fn is_passthrough_flag(arg: &str) -> bool {
-    matches!(
-        arg,
-        "-P" | "-gsplit-dwarf"
-            | "--coverage"
-            | "-ftest-coverage"
-            | "-fprofile-arcs"
-            | "-fcoverage-mapping"
-            | "-save-temps"
-            | "--save-temps"
-            | "-fmodules"
-            | "-fmodules-ts"
-            | "-fcxx-modules"
-            | "-fimplicit-modules"
-            | "-include-pch"
-            | "-include-pth"
-            | "-fsyntax-only"
-            | "-###"
-            | "-E"
-            | "-S"
-            | "-ftime-report"
-            | "-H"
-            | "-showIncludes"
-            | "/showIncludes"
-            | "-MTd"
-            | "-MDd"
-            | "-"
-    ) || arg.starts_with("-gsplit-dwarf=")
-        || arg.starts_with("-fprofile-generate")
-        || arg.starts_with("-fprofile-instr-generate")
-        || arg.starts_with("-fprofile-use")
-        || arg.starts_with("-fprofile-sample-use")
-        || arg.starts_with("-fauto-profile")
-        || arg.starts_with("-save-temps=")
-        || arg.starts_with("--save-temps=")
-        || arg.starts_with("-fmodule-file")
-        || arg.starts_with("-fprebuilt-module-path")
-        || arg.starts_with("-include-pch=")
-        || arg.starts_with("-include-pth=")
-        || arg.starts_with("-fpch-")
-        || arg.starts_with("-fdump-")
-        || arg.starts_with("-ftime-trace")
-        || arg.starts_with("-fplugin")
+    PASSTHROUGH_EXACT_FLAGS.contains(&arg)
+        || PASSTHROUGH_FLAG_PREFIXES
+            .iter()
+            .any(|prefix| arg.starts_with(prefix))
+        || (arg.starts_with("-fopt-info-") && arg.contains('='))
+        || (arg.starts_with("-fdiagnostics-format=") && arg.ends_with("-file"))
+        || arg
+            .strip_prefix("-Wa,")
+            .is_some_and(|rest| rest.split(',').any(is_passthrough_assembler_flag))
+        || arg
+            .strip_prefix("-Wp,")
+            .is_some_and(|rest| rest.split(',').any(|opt| matches!(opt, "-P" | "-H")))
         || is_msvc_attached_flag(arg)
+}
+
+fn is_passthrough_xclang_flag(v: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "-include-pch",
+        "-include-pth",
+        "-load",
+        "-add-plugin",
+        "-plugin",
+        "-ftime-trace",
+        "-emit-pch",
+        "-stack-usage-file",
+        "-opt-record-file",
+        "-serialize-diagnostic-file",
+        "-diagnostic-log-file",
+        "-stats-file",
+    ];
+    const PREFIXES: &[&str] = &[
+        "-ftime-trace=",
+        "-stack-usage-file=",
+        "-opt-record-file=",
+        "-serialize-diagnostic-file=",
+        "-diagnostic-log-file=",
+        "-stats-file=",
+    ];
+    EXACT.contains(&v) || PREFIXES.iter().any(|prefix| v.starts_with(prefix))
 }
 
 fn hash_bytes(hasher: &mut Sha256, value: &[u8]) {
@@ -5372,19 +5574,10 @@ impl CcArgParser {
                 return false;
             };
             self.apply_x_lang(lang);
-        } else if flag == "-Xclang"
-            && value.to_str().is_some_and(|v| {
-                matches!(
-                    v,
-                    "-include-pch"
-                        | "-include-pth"
-                        | "-load"
-                        | "-add-plugin"
-                        | "-plugin"
-                        | "-ftime-trace"
-                        | "-emit-pch"
-                )
-            })
+        } else if (flag == "-Xclang" && value.to_str().is_some_and(is_passthrough_xclang_flag))
+            || (flag == "-Xassembler" && value.to_str().is_some_and(is_passthrough_assembler_flag))
+            || (flag == "-Xpreprocessor"
+                && value.to_str().is_some_and(|v| matches!(v, "-P" | "-H")))
         {
             return false;
         } else if (flag == "-Xpreprocessor" && value.to_str().is_some_and(|v| v.starts_with("-M")))
@@ -6143,6 +6336,7 @@ mod tests {
                 std::path::Path::new(dir),
                 b"int x;",
                 &[],
+                false,
             )
         };
         assert_ne!(key(&["-g"], "/one"), key(&["-g"], "/two"));
@@ -6230,6 +6424,8 @@ mod tests {
                  #line 12 \"{out_dir}/gen/foo.c\"\n\
                  {body}\n"
             );
+            let (_, embeds_out_dir) =
+                super::extract_direct_preprocess_info(preprocessed.as_bytes(), &prefixes);
             super::cache_key(
                 b"cc 1",
                 &[],
@@ -6238,6 +6434,7 @@ mod tests {
                 &cwd,
                 preprocessed.as_bytes(),
                 &prefixes,
+                embeds_out_dir,
             )
         };
 
@@ -6317,6 +6514,9 @@ mod tests {
                 .await
                 .expect("preprocess");
             let prefixes = super::out_dir_prefixes_from(Some(root.as_os_str()));
+            let (_, embeds_out_dir) =
+                super::extract_direct_preprocess_info(&preprocessed, &prefixes);
+            assert!(!embeds_out_dir);
             keys.push(super::cache_key(
                 &fingerprint,
                 &cc.env,
@@ -6325,6 +6525,7 @@ mod tests {
                 &work,
                 &preprocessed,
                 &prefixes,
+                embeds_out_dir,
             ));
         }
 
@@ -7012,6 +7213,7 @@ mod tests {
                 std::path::Path::new("/work"),
                 b"int f(void) { return 1; }\n",
                 &[],
+                false,
             )
         };
 
@@ -7443,7 +7645,7 @@ mod tests {
             "#endif\n",
         );
         assert_eq!(
-            super::scan_file_includes(normal.as_bytes()),
+            super::scan_file_includes(normal.as_bytes(), &super::InputLanguage::Cxx),
             super::ScanFileIncludes::Static(vec![
                 super::ScannedInclude {
                     kind: super::IncludeDirectiveKind::Normal,
@@ -7474,15 +7676,21 @@ mod tests {
 
         // Computed/macro includes fail safe.
         assert_eq!(
-            super::scan_file_includes(b"#include MY_HEADER\n"),
+            super::scan_file_includes(b"#include MY_HEADER\n", &super::InputLanguage::C),
             super::ScanFileIncludes::Computed
         );
         assert_eq!(
-            super::scan_file_includes(b"#if __has_include(MY_HEADER)\n#endif\n"),
+            super::scan_file_includes(
+                b"#if __has_include(MY_HEADER)\n#endif\n",
+                &super::InputLanguage::C
+            ),
             super::ScanFileIncludes::Computed
         );
         assert_eq!(
-            super::scan_file_includes(b"#define CHECK(x) __has_include(x)\n"),
+            super::scan_file_includes(
+                b"#define CHECK(x) __has_include(x)\n",
+                &super::InputLanguage::C
+            ),
             super::ScanFileIncludes::Computed
         );
     }
@@ -8241,6 +8449,99 @@ mod tests {
     }
 
     #[test]
+    fn parser_passthroughs_side_output_flags_and_preserves_stderr_lookalikes() {
+        let side_output_cases: &[&[&str]] = &[
+            &["-fstack-usage"],
+            &["-fcallgraph-info"],
+            &["-fcallgraph-info=su"],
+            &["-fcallgraph-info=su,da"],
+            &["-fsave-optimization-record"],
+            &["-fsave-optimization-record=bitstream"],
+            &["-foptimization-record-file=foo.opt.yaml"],
+            &["-fopt-info=opt.txt"],
+            &["-fopt-info-vec-optimized=vec.txt"],
+            &["-fdiagnostics-format=json-file"],
+            &["-fdiagnostics-format=sarif-file"],
+            &["-fdiagnostics-add-output=sarif"],
+            &["-fdiagnostics-add-output=sarif:file=out.sarif"],
+            &["-fdiagnostics-set-output=sarif"],
+            &["--serialize-diagnostics", "foo.dia"],
+            &["--serialize-diagnostics=foo.dia"],
+            &["-serialize-diagnostics", "foo.dia"],
+            &["-serialize-diagnostics=foo.dia"],
+            &["-save-stats"],
+            &["-save-stats=obj"],
+            &["--save-stats"],
+            &["--save-stats=cwd"],
+            &["-aux-info", "proto.sy"],
+            &["-aux-info=proto.sy"],
+            &["-fmodule-output"],
+            &["-fmodule-output=foo.pcm"],
+            &["-fdeps-file", "foo.ddi"],
+            &["-fdeps-file=foo.ddi"],
+            &["-fdeps-format=p1689r5"],
+            &["-gen-cdb-fragment-path", "cdb/"],
+            &["-gen-cdb-fragment-path=cdb/"],
+            &["-fprofile-note=foo.gcno"],
+            &["-fcs-profile-generate"],
+            &["-fcs-profile-generate=/tmp/csprof"],
+            &["-fbranch-probabilities"],
+            &["-Wa,-a"],
+            &["-Wa,-al"],
+            &["-Wa,-alh=foo.lst"],
+            &["-Wa,-g,-adhln=out.lst"],
+            &["-Wa,--MD,foo.d"],
+            &["-Wa,-MD,foo.d"],
+            &["-Wa,-o,alt.o"],
+            &["-Xassembler", "-alh=foo.lst"],
+            &["-Xassembler", "--MD"],
+            &["-Xassembler", "-o"],
+            &["-Wp,-P"],
+            &["-Wp,-H"],
+            &["-Xpreprocessor", "-P"],
+            &["-Xpreprocessor", "-H"],
+            &["-Xclang", "-ftime-trace=out.json"],
+            &["-Xclang", "-stack-usage-file"],
+            &["-Xclang", "-stack-usage-file=foo.su"],
+            &["-Xclang", "-opt-record-file"],
+            &["-Xclang", "-opt-record-file=foo.opt.yaml"],
+            &["-Xclang", "-serialize-diagnostic-file"],
+            &["-Xclang", "-diagnostic-log-file"],
+            &["-Xclang", "-stats-file"],
+        ];
+        for flags in side_output_cases {
+            let mut argv = flags.to_vec();
+            argv.extend(["-c", "src/foo.c", "-o", "out/foo.o"]);
+            let parsed = ParsedCcInvocation::parse(&args(&argv)).expect("parse should not error");
+            assert!(parsed.is_none(), "expected passthrough for flags {flags:?}");
+        }
+
+        // Stderr-only diagnostic/optimization flags, non-side-output stack
+        // flags, and benign `-Wa,`/`-Xassembler` flags stay cacheable.
+        let cacheable_lookalikes: &[&[&str]] = &[
+            &["-fopt-info"],
+            &["-fopt-info-vec-optimized"],
+            &["-fdiagnostics-format=text"],
+            &["-fdiagnostics-format=json-stderr"],
+            &["-fdiagnostics-format=sarif-stderr"],
+            &["-fdiagnostics-format=clang"],
+            &["-fdiagnostics-color=always"],
+            &["-fstack-protector-strong"],
+            &["-fstack-size-section"],
+            &["-Wa,--noexecstack"],
+            &["-Wa,-arch,arm64"],
+            &["-Wa,-march=armv8-a"],
+            &["-Xassembler", "--noexecstack"],
+        ];
+        for flags in cacheable_lookalikes {
+            let mut argv = flags.to_vec();
+            argv.extend(["-c", "src/foo.c", "-o", "out/foo.o"]);
+            let parsed = ParsedCcInvocation::parse(&args(&argv)).expect("parse should not error");
+            assert!(parsed.is_some(), "expected cacheable for flags {flags:?}");
+        }
+    }
+
+    #[test]
     fn parser_handles_two_arg_flags_and_native_cpu() {
         for (flag, value, expect_direct) in [
             ("-isysroot", "/SDKs/MacOSX.sdk", true),
@@ -8248,7 +8549,6 @@ mod tests {
             ("-B", "/usr/libexec/gcc", true),
             ("--target", "aarch64-apple-darwin", true),
             ("-mllvm", "-inline-threshold=200", true),
-            ("-aux-info", "proto.sy", true),
             ("-dumpbase", "foo.c", true),
             ("-dumpdir", "dumps/", true),
             ("-working-directory", "/alt/cwd", false),
@@ -8548,6 +8848,7 @@ mod tests {
                 &fx.dir,
                 b"int e(void) { return 1; }\n",
                 &[],
+                false,
             );
             let k2 = super::cache_key(
                 b"fp",
@@ -8557,6 +8858,7 @@ mod tests {
                 &fx.dir,
                 b"int e(void) { return 1; }\n",
                 &[],
+                false,
             );
             assert_ne!(k1, k2, "{var} must distinguish cache_key");
         }
@@ -8576,12 +8878,30 @@ mod tests {
             b"#define HAS_EMB __has_embed\n".as_slice(),
         ] {
             assert_eq!(
-                super::scan_file_includes(computed_case),
+                super::scan_file_includes(computed_case, &super::InputLanguage::Cxx),
                 super::ScanFileIncludes::Computed,
                 "expected Computed for {:?}",
                 String::from_utf8_lossy(computed_case)
             );
         }
+
+        // Assembler `.include` bails out for `AssemblerWithCpp` (direct mode
+        // must never record a manifest for `.S` files referencing `.include`),
+        // while C/C++ struct member / designated initializer `.include` stays static.
+        assert_eq!(
+            super::scan_file_includes(
+                b".include \"defs.inc\"\n",
+                &super::InputLanguage::AssemblerWithCpp
+            ),
+            super::ScanFileIncludes::Computed
+        );
+        assert_eq!(
+            super::scan_file_includes(
+                b"struct Cfg { int include; };\nstruct Cfg c = { .include = 1 };\nint f(void) { c.include = 2; return c.include; }\n",
+                &super::InputLanguage::C
+            ),
+            super::ScanFileIncludes::Static(Vec::new())
+        );
 
         // Multi-line block comment preserves newlines so a following directive on
         // the closing line remains at line start.
@@ -8592,7 +8912,7 @@ mod tests {
             "multi-line block comment must preserve newline"
         );
         assert_eq!(
-            super::scan_file_includes(after_block),
+            super::scan_file_includes(after_block, &super::InputLanguage::C),
             super::ScanFileIncludes::Static(vec![super::ScannedInclude {
                 kind: super::IncludeDirectiveKind::Normal,
                 style: super::IncludeStyle::Quoted,
@@ -8611,7 +8931,7 @@ mod tests {
             "#include \"outside_raw.h\"\n",
         );
         assert_eq!(
-            super::scan_file_includes(raw_with_continuation.as_bytes()),
+            super::scan_file_includes(raw_with_continuation.as_bytes(), &super::InputLanguage::Cxx),
             super::ScanFileIncludes::Static(vec![super::ScannedInclude {
                 kind: super::IncludeDirectiveKind::Normal,
                 style: super::IncludeStyle::Quoted,
@@ -8623,7 +8943,7 @@ mod tests {
         // `\` + horizontal whitespace + `\n` line continuation is spliced cleanly.
         let spaced_cont = b"#\\   \t \ninclude \"spaced.h\"\n";
         assert_eq!(
-            super::scan_file_includes(spaced_cont),
+            super::scan_file_includes(spaced_cont, &super::InputLanguage::C),
             super::ScanFileIncludes::Static(vec![super::ScannedInclude {
                 kind: super::IncludeDirectiveKind::Normal,
                 style: super::IncludeStyle::Quoted,
@@ -8777,5 +9097,389 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    /// Preprocessed `.S` / `-x assembler-with-cpp` outputs containing GAS
+    /// `.include` directives must bypass caching (whether literal or expanded
+    /// from a C macro), while C/C++ code referencing `.include` as a struct
+    /// member or designated initializer must remain cacheable (stow#1925).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preprocessed_assembler_with_cpp_bypasses_asm_include_while_c_struct_field_caches() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let resolved_cc = super::ResolvedCompiler::explicit(fx.fake_cc.clone().into_os_string());
+        let path_env = std::env::var_os("PATH");
+        let fp = super::compiler_fingerprint(&resolved_cc, &[], path_env.as_deref(), &fx.dir)
+            .await
+            .expect("fp");
+        let obj = fx.dir.join("out.o");
+
+        for (file, body, extra) in [
+            ("literal.S", ".text\n.include \"defs.inc\"\n", &[][..]),
+            (
+                "macro_inc.S",
+                "#define LOAD_DEFS .include \"defs.inc\"\n.text\nLOAD_DEFS\n",
+                &[][..],
+            ),
+            (
+                "explicit_x.s",
+                ".text\n.include \"defs.inc\"\n",
+                &["-x", "assembler-with-cpp"][..],
+            ),
+        ] {
+            let src = fx.dir.join(file);
+            std::fs::write(&src, body).expect("write asm source");
+            let mut argv: Vec<OsString> = extra.iter().map(OsString::from).collect();
+            argv.extend([
+                OsString::from("-c"),
+                src.into_os_string(),
+                OsString::from("-o"),
+                obj.clone().into_os_string(),
+            ]);
+            let res = super::preprocess_for_daemon(
+                &resolved_cc,
+                &[],
+                path_env.as_deref(),
+                &argv,
+                &fx.dir,
+                None,
+                Some(fp.clone()),
+            )
+            .await
+            .expect("preprocess asm");
+            assert!(res.is_none(), "{file} with .include must bypass cache");
+        }
+
+        // Ordinary C code containing `.include` as both a designated
+        // initializer and struct field must NOT be falsely rejected.
+        let c_src = fx.dir.join("struct_field.c");
+        std::fs::write(
+            &c_src,
+            "struct Cfg { int include; };\n\
+             int get_inc(void) {\n\
+                 struct Cfg cfg = { .include = 1 };\n\
+                 cfg.include = 2;\n\
+                 return cfg.include;\n\
+             }\n",
+        )
+        .expect("write struct_field.c");
+        let res_c = super::preprocess_for_daemon(
+            &resolved_cc,
+            &[],
+            path_env.as_deref(),
+            &[
+                OsString::from("-c"),
+                c_src.into_os_string(),
+                OsString::from("-o"),
+                obj.into_os_string(),
+            ],
+            &fx.dir,
+            None,
+            Some(fp),
+        )
+        .await
+        .expect("preprocess struct_field.c");
+        assert!(
+            res_c.is_some(),
+            "C source with .include struct field / designated initializer must remain cacheable"
+        );
+    }
+
+    #[test]
+    fn bytes_contains_path_embedding_builtin_checks_identifier_boundaries() {
+        for positive in [
+            b"return __builtin_FILE();".as_slice(),
+            b"return __builtin_source_location();".as_slice(),
+            b"(__builtin_FILE)".as_slice(),
+            b"__builtin_FILE".as_slice(),
+            b"const char *a = __builtin_FILE_NAME(); const char *b = __builtin_FILE();".as_slice(),
+        ] {
+            assert!(
+                super::bytes_contains_path_embedding_builtin(positive),
+                "expected match for {:?}",
+                String::from_utf8_lossy(positive)
+            );
+        }
+        for negative in [
+            b"return __builtin_FILE_NAME();".as_slice(),
+            b"return my__builtin_FILE();".as_slice(),
+            b"return $__builtin_FILE();".as_slice(),
+            b"return __builtin_FILE$();".as_slice(),
+            b"return __builtin_FILE2();".as_slice(),
+            b"return __builtin_source_location_extra();".as_slice(),
+            b"return __builtin_LINE();".as_slice(),
+        ] {
+            assert!(
+                !super::bytes_contains_path_embedding_builtin(negative),
+                "unexpected match for {:?}",
+                String::from_utf8_lossy(negative)
+            );
+        }
+    }
+
+    /// `__builtin_FILE()` and `__builtin_source_location()` resolve source
+    /// paths from preprocessor line markers during codegen rather than during
+    /// `cc -E`. When `OUT_DIR` is active they must set `embeds_out_dir = true`,
+    /// keep `bucket_portable = false`, and prevent `OUT_DIR` normalization in
+    /// `cache_key`, while sources without those builtins (or using basename-only
+    /// `__builtin_FILE_NAME()`) still normalize across `OUT_DIR`s (stow#1925).
+    #[test]
+    fn path_embedding_builtins_under_out_dir_prevent_normalization_and_bucket_portability() {
+        let out_a = "/tmp/out-a";
+        let out_b = "/tmp/out-b";
+
+        let eval_preprocessed = |out_dir: &str, ext: &str, body: &str| {
+            let src = format!("{out_dir}/gen.{ext}");
+            let parsed = ParsedCcInvocation::parse(&args(&[
+                "-O2",
+                "-c",
+                &src,
+                "-o",
+                &format!("{out_dir}/gen.o"),
+            ]))
+            .expect("parse")
+            .expect("cacheable");
+            let prefixes = super::out_dir_prefixes_from(Some(std::ffi::OsStr::new(out_dir)));
+            let preprocessed = format!("# 1 \"{src}\"\n{body}\n");
+            let (_, embeds_out_dir) =
+                super::extract_direct_preprocess_info(preprocessed.as_bytes(), &prefixes);
+            let portable = super::is_bucket_portable(
+                &parsed,
+                std::path::Path::new("/work"),
+                &prefixes,
+                embeds_out_dir,
+                true,
+            );
+            let key = super::cache_key(
+                b"cc 1",
+                &[],
+                &[],
+                &parsed,
+                std::path::Path::new("/work"),
+                preprocessed.as_bytes(),
+                &prefixes,
+                embeds_out_dir,
+            );
+            (embeds_out_dir, portable, key)
+        };
+
+        for (ext, body, label) in [
+            (
+                "c",
+                "const char *where(void) { return __builtin_FILE(); }",
+                "__builtin_FILE()",
+            ),
+            (
+                "cpp",
+                "const void *loc() { return __builtin_source_location(); }",
+                "__builtin_source_location()",
+            ),
+        ] {
+            let (embeds_a, portable_a, key_a) = eval_preprocessed(out_a, ext, body);
+            let (embeds_b, portable_b, key_b) = eval_preprocessed(out_b, ext, body);
+            assert!(embeds_a && embeds_b, "{label} must set embeds_out_dir");
+            assert!(
+                !portable_a && !portable_b,
+                "{label} must block bucket portability"
+            );
+            assert_ne!(
+                key_a, key_b,
+                "{label} under distinct OUT_DIRs must produce distinct keys"
+            );
+        }
+
+        for body in [
+            "int answer(void) { return 42; }",
+            "const char *base(void) { return __builtin_FILE_NAME(); }",
+        ] {
+            let (embeds_a, portable_a, key_a) = eval_preprocessed(out_a, "c", body);
+            let (embeds_b, portable_b, key_b) = eval_preprocessed(out_b, "c", body);
+            assert!(
+                !embeds_a && !embeds_b,
+                "unexpected embeds_out_dir for {body}"
+            );
+            assert!(portable_a && portable_b, "expected portable for {body}");
+            assert_eq!(
+                key_a, key_b,
+                "expected identical keys across OUT_DIRs for {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_cpp_output_with_path_embedding_builtins_prevents_bucket_portability_and_key_collision() {
+        let out_a = "/tmp/out-a";
+        let out_b = "/tmp/out-b";
+        for (ext, body) in [
+            (
+                "i",
+                "const char *where(void) { return __builtin_FILE(); }\n",
+            ),
+            (
+                "ii",
+                "const void *loc() { return __builtin_source_location(); }\n",
+            ),
+        ] {
+            let eval_raw = |out_dir: &str| {
+                let src = format!("{out_dir}/gen.{ext}");
+                let parsed = ParsedCcInvocation::parse(&args(&[
+                    "-O2",
+                    "-c",
+                    &src,
+                    "-o",
+                    &format!("{out_dir}/gen.o"),
+                ]))
+                .expect("parse")
+                .expect("cacheable");
+                let prefixes = super::out_dir_prefixes_from(Some(std::ffi::OsStr::new(out_dir)));
+                let embeds_out_dir =
+                    super::has_out_dir_in_non_marker_lines(body.as_bytes(), &prefixes);
+                let portable = super::is_bucket_portable(
+                    &parsed,
+                    std::path::Path::new("/work"),
+                    &prefixes,
+                    embeds_out_dir,
+                    true,
+                );
+                let key = super::cache_key(
+                    b"cc 1",
+                    &[],
+                    &[],
+                    &parsed,
+                    std::path::Path::new("/work"),
+                    body.as_bytes(),
+                    &prefixes,
+                    embeds_out_dir,
+                );
+                (embeds_out_dir, portable, key)
+            };
+            let (embeds_a, portable_a, key_a) = eval_raw(out_a);
+            let (embeds_b, portable_b, key_b) = eval_raw(out_b);
+            assert!(embeds_a && embeds_b);
+            assert!(!portable_a && !portable_b);
+            assert_ne!(
+                key_a, key_b,
+                "raw .{ext} with path-embedding builtin must not collide across OUT_DIRs"
+            );
+        }
+    }
+
+    /// End-to-end check with the host compiler: `__builtin_FILE()` inside
+    /// `OUT_DIR` produces distinct keys, marks `bucket_portable = false`, and
+    /// sets `requires_exact_out_dir` in direct mode so another `OUT_DIR` never
+    /// hits the cached object while the same `OUT_DIR` still hits directly.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_cc_builtin_file_under_out_dir_pins_exact_out_dir_in_direct_mode() {
+        let Some(fx) = CountingCcFixture::new().await else {
+            return;
+        };
+        let out_a = fx.dir.join("out-a");
+        let out_b = fx.dir.join("out-b");
+        std::fs::create_dir_all(&out_a).expect("mkdir out-a");
+        std::fs::create_dir_all(&out_b).expect("mkdir out-b");
+
+        let body = "const char *where(void) { return __builtin_FILE(); }\n";
+        let src_a = out_a.join("gen.c");
+        let src_b = out_b.join("gen.c");
+        std::fs::write(&src_a, body).expect("write out-a/gen.c");
+        std::fs::write(&src_b, body).expect("write out-b/gen.c");
+
+        let obj_a = out_a.join("gen.o");
+        let obj_b = out_b.join("gen.o");
+        let args_a = vec![
+            OsString::from("-O2"),
+            OsString::from("-c"),
+            src_a.into_os_string(),
+            OsString::from("-o"),
+            obj_a.clone().into_os_string(),
+        ];
+        let args_b = vec![
+            OsString::from("-O2"),
+            OsString::from("-c"),
+            src_b.into_os_string(),
+            OsString::from("-o"),
+            obj_b.clone().into_os_string(),
+        ];
+
+        let resolved_cc = super::ResolvedCompiler::explicit(fx.fake_cc.clone().into_os_string());
+        let prep_a = super::preprocess_for_daemon(
+            &resolved_cc,
+            &[],
+            std::env::var_os("PATH").as_deref(),
+            &args_a,
+            &fx.dir,
+            Some(out_a.as_os_str()),
+            None,
+        )
+        .await
+        .expect("prep out-a")
+        .expect("cacheable");
+        assert!(
+            !prep_a.bucket_portable,
+            "__builtin_FILE() under OUT_DIR must not be bucket-portable"
+        );
+        assert!(
+            prep_a.direct.as_ref().is_some_and(|d| d.embeds_out_dir),
+            "direct preprocess data must record embeds_out_dir = true"
+        );
+
+        let key_a = fx
+            .compile_and_store_miss_with_env(
+                &args_a,
+                &obj_a,
+                Vec::new(),
+                Vec::new(),
+                fx.dir.clone(),
+                Some(out_a.clone().into_os_string()),
+            )
+            .await;
+
+        // Same OUT_DIR hits direct mode.
+        assert!(
+            matches!(
+                fx.plan_with_env(
+                    &args_a,
+                    Vec::new(),
+                    Vec::new(),
+                    fx.dir.clone(),
+                    Some(out_a.into_os_string()),
+                ),
+                super::DaemonCcPlan::DirectCandidate { ref matched, .. } if matched.cache_key == key_a
+            ),
+            "repeat compile in same OUT_DIR must still hit direct mode"
+        );
+
+        // Distinct OUT_DIR must miss direct mode (`requires_exact_out_dir`) and
+        // compute a distinct object cache key.
+        assert!(
+            matches!(
+                fx.plan_with_env(
+                    &args_b,
+                    Vec::new(),
+                    Vec::new(),
+                    fx.dir.clone(),
+                    Some(out_b.clone().into_os_string()),
+                ),
+                super::DaemonCcPlan::NeedPreprocess { .. }
+            ),
+            "distinct OUT_DIR must not hit direct manifest pinned by requires_exact_out_dir"
+        );
+        let key_b = fx
+            .compile_and_store_miss_with_env(
+                &args_b,
+                &obj_b,
+                Vec::new(),
+                Vec::new(),
+                fx.dir.clone(),
+                Some(out_b.into_os_string()),
+            )
+            .await;
+        assert_ne!(
+            key_a, key_b,
+            "distinct OUT_DIRs with __builtin_FILE() must produce distinct object keys"
+        );
     }
 }
