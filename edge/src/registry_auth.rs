@@ -73,9 +73,13 @@ pub enum ChallengeError {
 /// [`ChallengeError::Malformed`] for a broken auth-param list, and
 /// [`ChallengeError::MissingRealm`] when no `realm` is present.
 pub fn parse_bearer_challenge(header: &str) -> Result<BearerChallenge, ChallengeError> {
-    const BEARER: &str = "bearer";
+    const BEARER: &[u8] = b"bearer";
     let header = header.trim_start();
-    if header.len() < BEARER.len() || !header[..BEARER.len()].eq_ignore_ascii_case(BEARER) {
+    if !header
+        .as_bytes()
+        .get(..BEARER.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(BEARER))
+    {
         return Err(ChallengeError::NotBearer);
     }
     // `BearerX` must not match: the scheme is followed by whitespace or
@@ -362,6 +366,19 @@ mod tests {
             assert_eq!(
                 parse_bearer_challenge(header).unwrap_err().to_string(),
                 ChallengeError::NotBearer.to_string(),
+                "header: {header}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_multibyte_utf8_non_bearer_headers_without_panicking() {
+        for header in ["abcdeé", r#"éBearer realm="https://auth/token""#, "é"] {
+            assert!(
+                matches!(
+                    parse_bearer_challenge(header),
+                    Err(ChallengeError::NotBearer)
+                ),
                 "header: {header}"
             );
         }

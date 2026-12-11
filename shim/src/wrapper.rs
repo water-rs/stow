@@ -586,16 +586,20 @@ fn staging_path(path: &Path) -> stow_types::error::Result<PathBuf> {
 /// execute `<stem>.stow-real.exe`.
 #[must_use]
 pub fn build_script_real_path(exe: &Path) -> PathBuf {
+    build_script_real_path_with_suffix(exe, std::env::consts::EXE_SUFFIX)
+}
+
+fn build_script_real_path_with_suffix(exe: &Path, exe_suffix: &str) -> PathBuf {
     let parent = exe.parent().unwrap_or_else(|| Path::new(""));
     let Some(name) = exe.file_name().and_then(|name| name.to_str()) else {
         let mut fallback = exe.as_os_str().to_os_string();
         fallback.push(BUILD_SCRIPT_REAL_SUFFIX);
         return PathBuf::from(fallback);
     };
-    let exe_suffix = std::env::consts::EXE_SUFFIX;
     let base = if !exe_suffix.is_empty()
         && name.len() >= exe_suffix.len()
-        && name[name.len() - exe_suffix.len()..].eq_ignore_ascii_case(exe_suffix)
+        && name.as_bytes()[name.len() - exe_suffix.len()..]
+            .eq_ignore_ascii_case(exe_suffix.as_bytes())
     {
         &name[..name.len() - exe_suffix.len()]
     } else {
@@ -1353,5 +1357,22 @@ mod tests {
             worker.join().expect("join spawner thread");
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_script_real_path_handles_multibyte_utf8_names_without_panicking() {
+        let _ = super::build_script_real_path(Path::new("/tmp/éabc"));
+        assert_eq!(
+            super::build_script_real_path_with_suffix(Path::new("/tmp/éabc"), ".exe"),
+            Path::new("/tmp/éabc.stow-real.exe")
+        );
+        assert_eq!(
+            super::build_script_real_path_with_suffix(Path::new("/tmp/éabc.EXE"), ".exe"),
+            Path::new("/tmp/éabc.stow-real.exe")
+        );
+        assert_eq!(
+            super::build_script_real_path_with_suffix(Path::new("/tmp/é"), ".exe"),
+            Path::new("/tmp/é.stow-real.exe")
+        );
     }
 }
