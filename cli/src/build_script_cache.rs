@@ -649,7 +649,14 @@ pub async fn handle_build_script_plan(
         LookupOutcome::Miss(prepared) => *prepared,
     };
 
-    match run_confined_build_script(&prepared, &toolchain, &output_roots).await {
+    match run_confined_build_script(
+        &prepared,
+        &toolchain,
+        &output_roots,
+        bs_cache.exec_write_gate(),
+    )
+    .await
+    {
         ConfinedRunResult::Executed {
             status,
             stdout,
@@ -971,7 +978,12 @@ fn try_record_build_script(
     let out_dir_str = prepared.out_dir.to_string_lossy().into_owned();
     let out_dir_spellings = out_dir_stream_spellings(&prepared.out_dir);
     let needles = out_dir_needles(&prepared.out_dir);
-    let (entries, out_dir_pinned) = snapshot_out_dir(&prepared.out_dir, &staged_out, &needles)?;
+    let (entries, out_dir_pinned) = snapshot_out_dir(
+        &prepared.out_dir,
+        &staged_out,
+        &needles,
+        bs_cache.exec_write_gate(),
+    )?;
     let stdout_template = rewrite_out_dir_in_stream(stdout, &out_dir_spellings);
     let stderr_template = rewrite_out_dir_in_stream(stderr, &out_dir_spellings);
 
@@ -1588,6 +1600,7 @@ fn snapshot_out_dir(
     out_dir: &Path,
     staged_out: &Path,
     out_dir_needles: &[Vec<u8>],
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<(Vec<RecordedOutDirEntry>, bool)> {
     if !out_dir.is_dir() {
         return Ok((Vec::new(), false));
@@ -1643,7 +1656,13 @@ fn snapshot_out_dir(
                 fs::create_dir_all(parent)
                     .wrap_err_with(|| format!("create staged parent {}", parent.display()))?;
             }
-            let staged = crate::inject::stage_clone(path, &dest).wrap_err_with(|| {
+            let executable = is_executable_file(path)?;
+            let staged = crate::inject::stage_clone_gated(
+                path,
+                &dest,
+                executable.then_some(exec_write_gate),
+            )
+            .wrap_err_with(|| {
                 format!(
                     "stage build-script output {} into {}",
                     path.display(),
@@ -1653,7 +1672,6 @@ fn snapshot_out_dir(
             let (_, staged_path) = staged.into_parts();
             fs::rename(&staged_path, &dest)
                 .wrap_err_with(|| format!("place staged build-script output {}", dest.display()))?;
-            let executable = is_executable_file(path)?;
             entries.push(RecordedOutDirEntry {
                 relative_path: rel,
                 kind: RecordedOutDirKind::File { executable },
@@ -3224,6 +3242,7 @@ async fn run_confined_build_script(
     prepared: &PreparedBuildScript,
     toolchain: &BuildToolchain,
     output_roots: &OutputRoots,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> ConfinedRunResult {
     let Some(real_exe_str) = prepared.real_exe.to_str().map(str::to_owned) else {
         return ConfinedRunResult::Unavailable {
@@ -3242,8 +3261,14 @@ async fn run_confined_build_script(
             }
         };
 
-    let result =
-        run_confined_in_prepared_out_dir(prepared, toolchain, output_roots, real_exe_str).await;
+    let result = run_confined_in_prepared_out_dir(
+        prepared,
+        toolchain,
+        output_roots,
+        real_exe_str,
+        exec_write_gate,
+    )
+    .await;
     let succeeded_cleanly = matches!(
         &result,
         ConfinedRunResult::Executed {
@@ -3279,6 +3304,7 @@ async fn run_confined_in_prepared_out_dir(
     toolchain: &BuildToolchain,
     output_roots: &OutputRoots,
     real_exe_str: String,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> ConfinedRunResult {
     use heel::{
         DenyAll, ProcessIsolation, Sandbox, SandboxConfigBuilder, SecurityConfig, StdioConfig,
@@ -3303,7 +3329,13 @@ async fn run_confined_in_prepared_out_dir(
         builder = builder.grant(path, access);
     }
 
-    let sandbox = match Sandbox::with_config(builder.build()).await {
+    // `Sandbox::with_config` starts the persistent `heel` runner child via
+    // `Command::spawn` with `pre_exec` (forcing `fork` + `execve` inside the
+    // daemon), so serialize it against concurrent executable writes (`stow#1933`).
+    let sandbox = match exec_write_gate
+        .spawn_process_async(Sandbox::with_config(builder.build()))
+        .await
+    {
         Ok(sandbox) => sandbox,
         Err(error) => {
             return ConfinedRunResult::Unavailable {
@@ -3339,14 +3371,17 @@ async fn run_confined_in_prepared_out_dir(
         };
     };
 
-    let mut child = match sandbox
-        .command(real_exe_str)
-        .envs(sanitized_env)
-        .current_dir(&prepared.cwd)
-        .stdin(StdioConfig::Null)
-        .stdout(StdioConfig::Piped)
-        .stderr(StdioConfig::Piped)
-        .spawn()
+    let mut child = match exec_write_gate
+        .spawn_process_async(
+            sandbox
+                .command(real_exe_str)
+                .envs(sanitized_env)
+                .current_dir(&prepared.cwd)
+                .stdin(StdioConfig::Null)
+                .stdout(StdioConfig::Piped)
+                .stderr(StdioConfig::Piped)
+                .spawn(),
+        )
         .await
     {
         Ok(child) => child,
@@ -3455,6 +3490,7 @@ async fn run_confined_build_script(
     _prepared: &PreparedBuildScript,
     _toolchain: &BuildToolchain,
     _output_roots: &OutputRoots,
+    _exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> ConfinedRunResult {
     ConfinedRunResult::Unavailable {
         reason: "sandbox denial recording is unsupported on this platform".to_owned(),
@@ -5176,7 +5212,14 @@ mod tests {
             manifest_dir,
         ) {
             LookupOutcome::Miss(prepared) => {
-                match super::run_confined_build_script(&prepared, toolchain, roots).await {
+                match super::run_confined_build_script(
+                    &prepared,
+                    toolchain,
+                    roots,
+                    bs_cache.exec_write_gate(),
+                )
+                .await
+                {
                     super::ConfinedRunResult::Executed {
                         status,
                         stdout,
@@ -6031,6 +6074,66 @@ mod tests {
                 val,
                 false
             ));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn heel_sandbox_startup_gated_by_exec_write_gate_avoids_etxtbsy() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use heel::{DenyAll, ProcessIsolation, Sandbox, SandboxConfigBuilder, SecurityConfig};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let launcher = tmp.path().join("fake-stow");
+        write_executable_shell_script(&launcher, "#!/bin/sh\nexit 0\n");
+
+        let gate = crate::wrapper_shim::ExecWriteGate::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut sandbox_tasks = Vec::new();
+        for _ in 0..2 {
+            let gate = gate.clone();
+            let stop = Arc::clone(&stop);
+            sandbox_tasks.push(tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let config = SandboxConfigBuilder::<DenyAll>::default()
+                        .process_isolation(ProcessIsolation::Subreaper)
+                        .broker_sync_wake_up(false)
+                        .filesystem_strict(true)
+                        .writable_file_system(false)
+                        .security(SecurityConfig::strict())
+                        .allow_loopback_outbound(false)
+                        .build();
+                    let _ = gate.spawn_process_async(Sandbox::with_config(config)).await;
+                }
+            }));
+        }
+
+        for i in 0..60 {
+            let exe = tmp.path().join(format!("build_script_build-{i}"));
+            std::fs::write(&exe, b"placeholder").expect("write placeholder");
+            let exe_wrap = exe.clone();
+            let launcher_wrap = launcher.clone();
+            let gate_wrap = gate.clone();
+            smol::unblock(move || {
+                crate::wrapper_shim::wrap_build_script_executable_with_gate(
+                    &exe_wrap,
+                    &launcher_wrap,
+                    &gate_wrap,
+                )
+            })
+            .await
+            .expect("wrap build script with gate");
+            let status = std::process::Command::new(&exe)
+                .status()
+                .unwrap_or_else(|error| panic!("exec wrapped build script {i} failed: {error}"));
+            assert!(status.success(), "wrapped script {i} exited non-zero");
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for task in sandbox_tasks {
+            task.await.expect("join sandbox task");
         }
     }
 }

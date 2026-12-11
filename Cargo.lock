@@ -9979,6 +9979,7 @@ dependencies = [
 name = "stow-shim"
 version = "0.22.6"
 dependencies = [
+ "async-lock",
  "dirs 7.0.0",
  "hex",
  "same-file",

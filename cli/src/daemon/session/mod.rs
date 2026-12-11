@@ -779,34 +779,42 @@ impl<O: Origin> Session<O> {
     }
 
     /// Wrap an eligible crates.io build-script binary with the thin-client
-    /// launcher before Cargo executes it.
-    fn wrap_build_script_exe(&self, exe_path: &Path) {
-        if !exe_path.exists() {
-            return;
-        }
-        let Ok(launcher_target) = std::env::current_exe() else {
-            return;
-        };
-        if let Err(error) = crate::wrapper_shim::wrap_build_script_executable_with_gate(
-            exe_path,
-            &launcher_target,
-            self.handles.exec_write_gate(),
-        ) {
-            tracing::warn!(
-                error = %error,
-                exe = %exe_path.display(),
-                "failed to wrap crates.io build-script binary; Cargo will run it uncached"
-            );
-        }
+    /// launcher before Cargo executes it, offloaded to the blocking pool so
+    /// acquiring `ExecWriteGate` never stalls async runtime workers (`stow#1933`).
+    async fn wrap_build_script_exe(&self, exe_path: PathBuf) {
+        let gate = self.handles.exec_write_gate().clone();
+        let span = tracing::Span::current();
+        smol::unblock(move || {
+            span.in_scope(|| {
+                if !exe_path.exists() {
+                    return;
+                }
+                let Ok(launcher_target) = std::env::current_exe() else {
+                    return;
+                };
+                if let Err(error) = crate::wrapper_shim::wrap_build_script_executable_with_gate(
+                    &exe_path,
+                    &launcher_target,
+                    &gate,
+                ) {
+                    tracing::warn!(
+                        error = %error,
+                        exe = %exe_path.display(),
+                        "failed to wrap crates.io build-script binary; Cargo will run it uncached"
+                    );
+                }
+            });
+        })
+        .await;
     }
 
-    fn wrap_build_script_if_eligible(
+    async fn wrap_build_script_if_eligible(
         &self,
         parsed: &stow_types::rustc::ParsedRustcArgs,
         invocation_env: &InvocationEnv,
     ) {
         if let Some(exe_path) = self.eligible_build_script_exe(parsed, invocation_env) {
-            self.wrap_build_script_exe(&exe_path);
+            self.wrap_build_script_exe(exe_path).await;
         }
     }
 
@@ -924,8 +932,8 @@ impl<O: Origin> Session<O> {
         .await
         {
             Outcome::Served(output) => {
-                if let Some(exe_path) = wrap_build_script_exe.as_deref() {
-                    self.wrap_build_script_exe(exe_path);
+                if let Some(exe_path) = wrap_build_script_exe {
+                    self.wrap_build_script_exe(exe_path).await;
                 }
                 Decision::Served(output)
             }
@@ -973,14 +981,15 @@ impl<O: Origin> Handler for Session<O> {
         pending.capture_diagnostics
     }
 
-    fn before_compile_receipt(self: &Arc<Self>, pending: &Self::Pending, success: bool) {
+    async fn before_compile_receipt(self: &Arc<Self>, pending: &Self::Pending, success: bool) {
         if !success {
             return;
         }
         let Some(parsed) = pending.parsed.as_ref() else {
             return;
         };
-        self.wrap_build_script_if_eligible(parsed, &pending.env);
+        self.wrap_build_script_if_eligible(parsed, &pending.env)
+            .await;
     }
 
     fn output_roots(self: &Arc<Self>) -> Option<&crate::daemon::session::invocation::OutputRoots> {
