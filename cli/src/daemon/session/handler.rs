@@ -111,10 +111,17 @@ pub trait Handler: Send + Sync + 'static {
         None
     }
 
-    /// Synchronous hook run right before `Answer::Received` for a completed
-    /// rustc compile. Used to wrap freshly compiled crates.io build-script
-    /// binaries before Cargo executes them.
-    fn before_compile_receipt(self: &Arc<Self>, _pending: &Self::Pending, _success: bool) {}
+    /// Hook awaited right before `Answer::Received` for a completed rustc
+    /// compile. Used to wrap freshly compiled crates.io build-script binaries
+    /// before Cargo executes them without blocking async runtime workers on
+    /// `ExecWriteGate` (`stow#1933`).
+    fn before_compile_receipt(
+        self: &Arc<Self>,
+        _pending: &Self::Pending,
+        _success: bool,
+    ) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 
     /// The build's output roots: the only places a compiler output a
     /// wrapper reports, or an `--out-dir` it names, may live. `None` — the
@@ -627,7 +634,7 @@ pub async fn answer_request<H: Handler>(
         Request::DepInfoProbed(probed) => Reply::answer(
             Box::pin(answer_dep_info_probed(handler, in_flight, flight, probed)).await,
         ),
-        Request::Compiled(report) => accept_report(handler, flight, &report),
+        Request::Compiled(report) => accept_report(handler, flight, &report).await,
         Request::CcPolicy => Reply::answer(Answer::CcPolicy {
             enabled: handler
                 .cc_config()
@@ -1291,7 +1298,7 @@ async fn answer_build_script_plan<H: Handler>(
 /// bookkeeping for the transport to run after it (stow#1431). A report
 /// the session cannot use is refused — the wrapper is listening for the
 /// receipt.
-fn accept_report<H: Handler>(
+async fn accept_report<H: Handler>(
     handler: &Arc<H>,
     flight: &mut Option<Flight<H::Pending>>,
     report: &Compiled,
@@ -1303,7 +1310,9 @@ fn accept_report<H: Handler>(
     else {
         return Reply::failed("the connection has no compile awaiting a report");
     };
-    handler.before_compile_receipt(&pending, report.success);
+    handler
+        .before_compile_receipt(&pending, report.success)
+        .await;
     if let Some(completion) = &completion {
         completion.rustc_exited();
     }

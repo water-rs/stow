@@ -694,14 +694,14 @@ pub fn resolve_build_script_real_exe(program: &Path) -> Option<PathBuf> {
 ///
 /// Acquiring [`Self::write_executable`] while a writable descriptor to an
 /// executable file is open (and dropping the descriptor before the closure
-/// returns) and [`Self::spawn_process`] strictly around `Command::spawn`
-/// (never across child execution) lets multiple spawns proceed concurrently
-/// while guaranteeing no child process ever inherits a writable descriptor to
-/// an executable inode.
+/// returns) and [`Self::spawn_process`] / [`Self::spawn_process_async`]
+/// strictly around process creation (never across child execution) lets
+/// multiple spawns proceed concurrently while guaranteeing no child process
+/// ever inherits a writable descriptor to an executable inode.
 #[derive(Debug, Clone, Default)]
 pub struct ExecWriteGate {
     #[cfg(unix)]
-    lock: std::sync::Arc<std::sync::RwLock<()>>,
+    lock: std::sync::Arc<async_lock::RwLock<()>>,
 }
 
 impl ExecWriteGate {
@@ -711,10 +711,7 @@ impl ExecWriteGate {
     #[cfg_attr(not(unix), allow(clippy::unused_self))]
     pub fn write_executable<T>(&self, op: impl FnOnce() -> T) -> T {
         #[cfg(unix)]
-        let _guard = self
-            .lock
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.lock.write_blocking();
         op()
     }
 
@@ -724,11 +721,19 @@ impl ExecWriteGate {
     #[cfg_attr(not(unix), allow(clippy::unused_self))]
     pub fn spawn_process<T>(&self, op: impl FnOnce() -> T) -> T {
         #[cfg(unix)]
-        let _guard = self
-            .lock
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.lock.read_blocking();
         op()
+    }
+
+    /// Run an async child-process creation future (such as starting a `heel`
+    /// sandbox runner or spawning a sandboxed child) while holding shared
+    /// access against concurrent executable-file writes on Unix (`stow#1933`).
+    /// Never await child completion inside `op` — only process creation.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
+    pub async fn spawn_process_async<F: std::future::Future>(&self, op: F) -> F::Output {
+        #[cfg(unix)]
+        let _guard = self.lock.read().await;
+        op.await
     }
 
     /// Spawn `command` under [`Self::spawn_process`].
@@ -1357,6 +1362,59 @@ mod tests {
             worker.join().expect("join spawner thread");
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_write_gate_spawn_process_async_excludes_write_executable() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        struct YieldOnce(bool);
+        impl Future for YieldOnce {
+            type Output = ();
+            fn poll(mut self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                if self.0 {
+                    Poll::Ready(())
+                } else {
+                    self.0 = true;
+                    Poll::Pending
+                }
+            }
+        }
+
+        let gate = super::ExecWriteGate::default();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Hold the async spawn read guard across a pending poll point.
+        let mut spawn_fut = pin!(gate.spawn_process_async(YieldOnce(false)));
+        assert!(spawn_fut.as_mut().poll(&mut cx).is_pending());
+
+        let writer_entered = Arc::new(AtomicBool::new(false));
+        let writer_entered_bg = Arc::clone(&writer_entered);
+        let gate_bg = gate.clone();
+        let writer = std::thread::spawn(move || {
+            gate_bg.write_executable(|| {
+                writer_entered_bg.store(true, Ordering::Release);
+            });
+        });
+
+        // Give the background writer thread time to contend on the write lock;
+        // it must not enter while `spawn_process_async` is still in flight.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !writer_entered.load(Ordering::Acquire),
+            "write_executable must wait until spawn_process_async finishes"
+        );
+
+        // Completing `spawn_process_async` releases the read guard and unblocks the writer.
+        assert!(spawn_fut.as_mut().poll(&mut cx).is_ready());
+        writer.join().expect("join writer thread");
+        assert!(writer_entered.load(Ordering::Acquire));
     }
 
     #[test]

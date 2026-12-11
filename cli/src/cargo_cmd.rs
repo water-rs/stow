@@ -667,7 +667,12 @@ async fn hydrate_mirror_crate_sources(
         .stdout(async_process::Stdio::null())
         .stderr(async_process::Stdio::piped())
         .kill_on_drop(true);
-    match command.output().await {
+    let spawned = env.exec_write_gate().spawn_process(|| command.spawn());
+    let result = match spawned {
+        Ok(child) => child.output().await,
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(output) if output.status.success() => true,
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -1214,7 +1219,7 @@ async fn predict_with_stow_resolver(
         .await
         .wrap_err("write synthesized lockfile into prediction mirror")?;
     let mirror_project = build_mirror_project_facts(&project.facts, &mirror)?;
-    if !validate_pinned_lockfile(&mirror_project).await? {
+    if !validate_pinned_lockfile(&mirror_project, &project.env).await? {
         return Ok(None);
     }
     if !hydrate_synthesized_mirror_if_needed(
@@ -3703,6 +3708,61 @@ async fn evaluate_pinned_mirror(
     .await
 }
 
+struct OriginalLockfileBaseline {
+    analysis: Option<WorkspacePrediction>,
+    versions: BTreeMap<String, BTreeSet<semver::Version>>,
+    locked_floors: lockfile_resolver::LockedVersionFloors,
+}
+
+/// Evaluates an existing workspace `Cargo.lock` against the held slices to
+/// obtain baseline coverage, locked package versions, and minimum version
+/// floors, or returns an early [`ResolverDecision`] (`Skip`/`Reject`).
+async fn load_original_lockfile_baseline(
+    config: &StowConfig,
+    project: &ProjectContext,
+    slice: &index::IndexSlice,
+    host_slice: Option<&index::IndexSlice>,
+    prefetched_original_graph: Option<ExpandedDependencyGraph>,
+) -> stow_types::error::Result<Result<OriginalLockfileBaseline, ResolverDecision>> {
+    let lockfile_path = project.facts.workspace_root.join("Cargo.lock");
+    if !lockfile_path.exists() {
+        return Ok(Ok(OriginalLockfileBaseline {
+            analysis: None,
+            versions: BTreeMap::new(),
+            locked_floors: lockfile_resolver::LockedVersionFloors::default(),
+        }));
+    }
+    let Some(original) = analyze_workspace_from_slices(
+        config,
+        &project.facts,
+        &project.env,
+        slice.clone(),
+        host_slice.cloned(),
+        true,
+        prefetched_original_graph,
+    )
+    .await
+    else {
+        return Ok(Err(ResolverDecision::Skip));
+    };
+    if workspace_already_fully_covered(&original) {
+        tracing::info!(
+            verified_covered = verified_covered_units(&original),
+            expanded_cached = original.expanded_cached,
+            expanded_total = original.expanded_total,
+            "workspace Cargo.lock is already fully covered; skipping stow resolver takeover"
+        );
+        return Ok(Err(ResolverDecision::Reject));
+    }
+    let versions = load_current_lockfile_versions(&lockfile_path).await?;
+    let locked_floors = lockfile_resolver::LockedVersionFloors::from_locked_versions(&versions);
+    Ok(Ok(OriginalLockfileBaseline {
+        analysis: Some(original),
+        versions,
+        locked_floors,
+    }))
+}
+
 async fn evaluate_pinned_mirror_with_slices(
     config: &StowConfig,
     project: &ProjectContext,
@@ -3712,46 +3772,24 @@ async fn evaluate_pinned_mirror_with_slices(
     host_slice: Option<index::IndexSlice>,
     prefetched_original_graph: Option<ExpandedDependencyGraph>,
 ) -> stow_types::error::Result<ResolverDecision> {
-    let lockfile_path = project.facts.workspace_root.join("Cargo.lock");
-    let (original_analysis, original_versions, locked_floors) = if lockfile_path.exists() {
-        let Some(original) = analyze_workspace_from_slices(
-            config,
-            &project.facts,
-            &project.env,
-            slice.clone(),
-            host_slice.clone(),
-            true,
-            prefetched_original_graph,
-        )
-        .await
-        else {
-            return Ok(ResolverDecision::Skip);
-        };
-        if workspace_already_fully_covered(&original) {
-            tracing::info!(
-                verified_covered = verified_covered_units(&original),
-                expanded_cached = original.expanded_cached,
-                expanded_total = original.expanded_total,
-                "workspace Cargo.lock is already fully covered; skipping stow resolver takeover"
-            );
-            return Ok(ResolverDecision::Reject);
-        }
-        let versions = load_current_lockfile_versions(&lockfile_path).await?;
-        let floors = lockfile_resolver::LockedVersionFloors::from_locked_versions(&versions);
-        (Some(original), versions, floors)
-    } else {
-        (
-            None,
-            BTreeMap::new(),
-            lockfile_resolver::LockedVersionFloors::default(),
-        )
+    let baseline = match load_original_lockfile_baseline(
+        config,
+        project,
+        &slice,
+        host_slice.as_ref(),
+        prefetched_original_graph,
+    )
+    .await?
+    {
+        Ok(baseline) => baseline,
+        Err(decision) => return Ok(decision),
     };
 
     let Some(synthesized_lockfile_toml) = synthesize_lockfile_from_slices(
         &project.facts,
         slice.clone(),
         host_slice.clone(),
-        locked_floors,
+        baseline.locked_floors,
     )
     .await?
     else {
@@ -3760,6 +3798,7 @@ async fn evaluate_pinned_mirror_with_slices(
 
     let Some(pinned) = prepare_pinned_mirror(
         &project.facts,
+        &project.env,
         invocation,
         mirror_dir,
         &synthesized_lockfile_toml,
@@ -3774,7 +3813,7 @@ async fn evaluate_pinned_mirror_with_slices(
         &pinned.project,
         &project.env,
         &synthesized_lockfile_toml,
-        &original_versions,
+        &baseline.versions,
     )
     .await
     {
@@ -3796,7 +3835,7 @@ async fn evaluate_pinned_mirror_with_slices(
         MirrorSliceAnalysis::Failed => return Ok(ResolverDecision::Reject),
     };
 
-    if !resolver_mirror_accepted(original_analysis.as_ref(), &mirror_analysis) {
+    if !resolver_mirror_accepted(baseline.analysis.as_ref(), &mirror_analysis) {
         return Ok(ResolverDecision::Reject);
     }
 
@@ -4222,6 +4261,7 @@ async fn reuse_pinned_mirror(
 /// correctness gate. Returns `None` when the gate rejects the lockfile.
 async fn prepare_pinned_mirror(
     project: &ProjectFacts,
+    env: &SessionEnv,
     invocation: &CargoInvocation,
     mirror_dir: &Path,
     stow_lockfile_toml: &str,
@@ -4246,7 +4286,7 @@ async fn prepare_pinned_mirror(
     // here is provably semver-compatible — anything it rejects we fall
     // back from, so the takeover never produces a less-correct build than
     // cargo would on its own.
-    if !validate_pinned_lockfile(&pinned.project).await? {
+    if !validate_pinned_lockfile(&pinned.project, env).await? {
         tracing::info!(
             "cargo --locked dry-run rejected stow-synthesized lockfile; falling back to cargo's resolver"
         );
@@ -5061,6 +5101,7 @@ fn extract_merged_feature_spec(
 /// then.
 async fn validate_pinned_lockfile(
     mirror_project: &ProjectFacts,
+    env: &SessionEnv,
 ) -> stow_types::error::Result<bool> {
     let mut command = async_process::Command::new("cargo");
     command
@@ -5072,9 +5113,16 @@ async fn validate_pinned_lockfile(
         .arg("1")
         .arg("--manifest-path")
         .arg(&mirror_project.manifest_path)
+        .stdin(async_process::Stdio::null())
         .stdout(async_process::Stdio::null())
         .stderr(async_process::Stdio::piped());
-    let output = command.output().await.map_err(|error| {
+    let child = env
+        .exec_write_gate()
+        .spawn_process(|| command.spawn())
+        .map_err(|error| {
+            stow_types::stow_error!("invoke cargo metadata --locked dry-run: {error}")
+        })?;
+    let output = child.output().await.map_err(|error| {
         stow_types::stow_error!("invoke cargo metadata --locked dry-run: {error}")
     })?;
     if output.status.success() {
