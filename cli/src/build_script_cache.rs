@@ -55,7 +55,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -70,7 +69,7 @@ use crate::config::StowConfig;
 use crate::daemon::session::invocation::OutputRoots;
 use crate::file_lock::FileLock;
 use crate::state_db::CacheTier;
-use crate::toolchain::BuildToolchain;
+use crate::toolchain::{BuildToolchain, FileStatKey};
 
 /// Current on-disk format version for build-script execution cache manifests.
 /// Entries carrying any other version are rejected immediately (`stow#1881`).
@@ -107,68 +106,18 @@ const OUT_SUBDIR_NAME: &str = "out";
 const STAGING_SUBDIR_NAME: &str = ".staging";
 const LOCKS_SUBDIR_NAME: &str = ".locks";
 const PORTABLE_SLOT_NAME: &str = "portable";
-/// Only memoize file SHA-256 digests once the file's mtime is older than this
-/// margin so same-second edits cannot collide with filesystem mtime granularity.
-const SETTLED_MTIME_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// File stat stamp used to memoize SHA-256 hashes and toolchain probes in the
-/// daemon without holding open file descriptors.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct StatKey {
-    path: PathBuf,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime_nanos: i128,
-    len: u64,
-    mtime_nanos: u128,
-}
-
-impl StatKey {
-    fn of_metadata(path: PathBuf, meta: &fs::Metadata) -> Self {
-        let mtime_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let ctime_nanos =
-                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-            Self {
-                path,
-                dev: meta.dev(),
-                ino: meta.ino(),
-                ctime_nanos,
-                len: meta.len(),
-                mtime_nanos,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {
-                path,
-                len: meta.len(),
-                mtime_nanos,
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AppleSdkProbeKey {
-    xcrun_stat: StatKey,
+    xcrun_stat: FileStatKey,
     sdkroot: Option<Vec<u8>>,
     developer_dir: Option<Vec<u8>>,
     toolchains: Option<Vec<u8>>,
     sdk_arg: Option<String>,
 }
 
-type RustcVerboseMemo = HashMap<(StatKey, [u8; 32]), Vec<u8>>;
-type ToolProbeMemo = HashMap<(String, StatKey), Vec<u8>>;
+type RustcVerboseMemo = HashMap<(FileStatKey, [u8; 32]), Vec<u8>>;
+type ToolProbeMemo = HashMap<(String, FileStatKey), Vec<u8>>;
 type AppleSdkProbeMemo = HashMap<AppleSdkProbeKey, (Vec<u8>, Vec<u8>)>;
 #[cfg(target_os = "linux")]
 type LinuxSystemHeadersMemo = Option<(PathBuf, std::time::Instant, Option<[u8; 32]>)>;
@@ -179,8 +128,8 @@ type LinuxSystemHeadersMemo = Option<(PathBuf, std::time::Instant, Option<[u8; 3
 /// Held inside `CacheDirHandles` (no global state).
 #[derive(Debug, Clone, Default)]
 pub struct BuildScriptDaemonCache {
-    binary_hashes: Arc<Mutex<HashMap<StatKey, String>>>,
-    file_hashes: Arc<Mutex<HashMap<StatKey, String>>>,
+    binary_hashes: Arc<Mutex<HashMap<FileStatKey, String>>>,
+    file_hashes: Arc<Mutex<HashMap<FileStatKey, String>>>,
     rustc_verbose: Arc<Mutex<RustcVerboseMemo>>,
     tool_probes: Arc<Mutex<ToolProbeMemo>>,
     apple_sdk_probes: Arc<Mutex<AppleSdkProbeMemo>>,
@@ -217,21 +166,24 @@ impl BuildScriptDaemonCache {
                 format!("{} is not a regular file", path.display()),
             ));
         }
-        let key = StatKey::of_metadata(path.to_path_buf(), &meta);
-        let cached = self
-            .binary_hashes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned();
-        if let Some(cached) = cached {
+        let key = FileStatKey::settled_from_path(path)?;
+        if let Some(key) = key.as_ref()
+            && let Some(cached) = self
+                .binary_hashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(key)
+                .cloned()
+        {
             return Ok(cached);
         }
         let digest = blake3_file_uncached(path)?;
-        self.binary_hashes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, digest.clone());
+        if let Some(key) = key {
+            self.binary_hashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, digest.clone());
+        }
         Ok(digest)
     }
 
@@ -244,24 +196,19 @@ impl BuildScriptDaemonCache {
                 format!("{} is not a regular file", path.display()),
             ));
         }
-        let settled = meta
-            .modified()
-            .ok()
-            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-            .is_some_and(|age| age >= SETTLED_MTIME_MARGIN);
-        let key = StatKey::of_metadata(path.to_path_buf(), &meta);
-        if settled
+        let key = FileStatKey::settled_from_path(path)?;
+        if let Some(key) = key.as_ref()
             && let Some(cached) = self
                 .file_hashes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&key)
+                .get(key)
                 .cloned()
         {
             return Ok(cached);
         }
         let digest = sha256_file_uncached(path)?;
-        if settled {
+        if let Some(key) = key {
             self.file_hashes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -271,7 +218,7 @@ impl BuildScriptDaemonCache {
     }
 
     /// Run `rustc -vV` strictly under `invocation_env` in `cwd`, memoized by
-    /// `(StatKey, rustup_env_hash)`. Never inherits the daemon's environment.
+    /// `(FileStatKey, rustup_env_hash)`. Never inherits the daemon's environment.
     fn rustc_verbose_under_env(
         &self,
         rustc: &Path,
@@ -283,14 +230,18 @@ impl BuildScriptDaemonCache {
             return None;
         }
         let env_hash = rustup_selection_hash(invocation_env);
-        let cache_key = (StatKey::of_metadata(rustc.to_path_buf(), &meta), env_hash);
-        let cached = self
-            .rustc_verbose
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&cache_key)
-            .cloned();
-        if let Some(cached) = cached {
+        let cache_key = FileStatKey::settled_from_path(rustc)
+            .ok()
+            .flatten()
+            .map(|stat| (stat, env_hash));
+        if let Some(cache_key) = cache_key.as_ref()
+            && let Some(cached) = self
+                .rustc_verbose
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(cache_key)
+                .cloned()
+        {
             return Some(cached);
         }
         let mut cmd = std::process::Command::new(rustc);
@@ -302,15 +253,17 @@ impl BuildScriptDaemonCache {
         if !output.status.success() {
             return None;
         }
-        self.rustc_verbose
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(cache_key, output.stdout.clone());
+        if let Some(cache_key) = cache_key {
+            self.rustc_verbose
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(cache_key, output.stdout.clone());
+        }
         Some(output.stdout)
     }
 
     /// Run `<tool> --version` strictly under `invocation_env` in `cwd`,
-    /// memoized by `(tool_label, StatKey)`. Never inherits the daemon's env.
+    /// memoized by `(tool_label, FileStatKey)`. Never inherits the daemon's env.
     fn probe_tool_version_under_env(
         &self,
         label: &str,
@@ -323,14 +276,18 @@ impl BuildScriptDaemonCache {
         if !meta.is_file() {
             return None;
         }
-        let cache_key = (label.to_owned(), StatKey::of_metadata(canonical, &meta));
-        let cached = self
-            .tool_probes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&cache_key)
-            .cloned();
-        if let Some(cached) = cached {
+        let cache_key = FileStatKey::settled_from_path(&canonical)
+            .ok()
+            .flatten()
+            .map(|stat| (label.to_owned(), stat));
+        if let Some(cache_key) = cache_key.as_ref()
+            && let Some(cached) = self
+                .tool_probes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(cache_key)
+                .cloned()
+        {
             return Some(cached);
         }
         let mut cmd = std::process::Command::new(program);
@@ -346,10 +303,12 @@ impl BuildScriptDaemonCache {
         if combined.is_empty() {
             combined = output.stderr;
         }
-        self.tool_probes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(cache_key, combined.clone());
+        if let Some(cache_key) = cache_key {
+            self.tool_probes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(cache_key, combined.clone());
+        }
         Some(combined)
     }
 
@@ -367,20 +326,24 @@ impl BuildScriptDaemonCache {
         if !meta.is_file() {
             return None;
         }
-        let cache_key = AppleSdkProbeKey {
-            xcrun_stat: StatKey::of_metadata(canonical, &meta),
-            sdkroot: lookup_env(invocation_env, "SDKROOT").map(os_to_bytes),
-            developer_dir: lookup_env(invocation_env, "DEVELOPER_DIR").map(os_to_bytes),
-            toolchains: lookup_env(invocation_env, "TOOLCHAINS").map(os_to_bytes),
-            sdk_arg: sdk_arg.map(str::to_owned),
-        };
-        let cached = self
-            .apple_sdk_probes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&cache_key)
-            .cloned();
-        if let Some(cached) = cached {
+        let cache_key = FileStatKey::settled_from_path(&canonical)
+            .ok()
+            .flatten()
+            .map(|xcrun_stat| AppleSdkProbeKey {
+                xcrun_stat,
+                sdkroot: lookup_env(invocation_env, "SDKROOT").map(os_to_bytes),
+                developer_dir: lookup_env(invocation_env, "DEVELOPER_DIR").map(os_to_bytes),
+                toolchains: lookup_env(invocation_env, "TOOLCHAINS").map(os_to_bytes),
+                sdk_arg: sdk_arg.map(str::to_owned),
+            });
+        if let Some(cache_key) = cache_key.as_ref()
+            && let Some(cached) = self
+                .apple_sdk_probes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(cache_key)
+                .cloned()
+        {
             return Some(cached);
         }
         let run_xcrun = |flag: &str| -> Option<Vec<u8>> {
@@ -401,10 +364,12 @@ impl BuildScriptDaemonCache {
         let sdk_version = run_xcrun("--show-sdk-version")?;
         let sdk_path = run_xcrun("--show-sdk-path")?;
         let result = (sdk_version, sdk_path);
-        self.apple_sdk_probes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(cache_key, result.clone());
+        if let Some(cache_key) = cache_key {
+            self.apple_sdk_probes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(cache_key, result.clone());
+        }
         Some(result)
     }
 
@@ -2558,7 +2523,7 @@ fn include_dir_entry_from_metadata(
     let mtime_nanos = meta
         .modified()
         .ok()
-        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
     #[cfg(unix)]
     let (ctime_nanos, ino) = {
