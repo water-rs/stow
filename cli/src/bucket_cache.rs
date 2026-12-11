@@ -39,9 +39,13 @@ use crate::daemon::wrapper::{CcDiagnostics, InvocationEnv, RustcDiagnostics};
 use crate::fetch::FetchRequest;
 use crate::state_db::{CacheTier, now_millis};
 
-/// Current manifest schema version stored inside `v2/<tier>/<rustc>/<target>/<key>.tar.zst`.
+/// Current manifest schema version stored inside
+/// `v<schema>/<tier>/<rustc>/<target>/<key>.tar.zst` (object-key namespace
+/// derives directly from this constant so schema upgrades never wedge on
+/// create-only `put_if_not_exists` uploads; `stow#1922`).
 const BUCKET_MANIFEST_SCHEMA_VERSION: u32 = 5;
-/// Current manifest schema version stored inside `v2/cc/<cache_key>.tar.zst`.
+/// Current manifest schema version stored inside
+/// `v<schema>/cc/<cache_key>.tar.zst` (`stow#1922`).
 const BUCKET_CC_MANIFEST_SCHEMA_VERSION: u32 = 2;
 /// Manifest file name inside every Rust and C/C++ bucket archive.
 const BUCKET_MANIFEST_PATH: &str = "manifest.json";
@@ -519,7 +523,7 @@ impl BucketCacheHandles {
 }
 
 /// Metadata stored as `manifest.json` inside every Rust bucket archive
-/// (`<prefix>v2/<tier>/<rustc_version>/<target>/<entry_key>.tar.zst`).
+/// (`<prefix>v<schema>/<tier>/<rustc_version>/<target>/<entry_key>.tar.zst`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BucketArtifactManifest {
     pub schema_version: u32,
@@ -647,7 +651,7 @@ impl StagedBucketRustArtifact {
 }
 
 /// Object key for a Rust local-cache archive:
-/// `<prefix>v2/<tier>/<rustc_version>/<target>/<entry_key>.tar.zst`.
+/// `<prefix>v<schema>/<tier>/<rustc_version>/<target>/<entry_key>.tar.zst`.
 #[must_use]
 pub fn rust_object_key(
     prefix: &str,
@@ -657,13 +661,13 @@ pub fn rust_object_key(
     entry_key: &str,
 ) -> String {
     format!(
-        "{prefix}v2/{}/{rustc_version}/{target}/{entry_key}.tar.zst",
+        "{prefix}v{BUCKET_MANIFEST_SCHEMA_VERSION}/{}/{rustc_version}/{target}/{entry_key}.tar.zst",
         tier.dir_name()
     )
 }
 
 /// Metadata stored as `manifest.json` inside every C/C++ bucket archive
-/// (`<prefix>v2/cc/<cache_key>.tar.zst`).
+/// (`<prefix>v<schema>/cc/<cache_key>.tar.zst`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BucketCcManifest {
     schema_version: u32,
@@ -675,10 +679,10 @@ struct BucketCcManifest {
 }
 
 /// Object key for a C/C++ archive:
-/// `<prefix>v2/cc/<cache_key>.tar.zst`.
+/// `<prefix>v<schema>/cc/<cache_key>.tar.zst`.
 #[must_use]
 pub fn cc_object_key(prefix: &str, cache_key: &str) -> String {
-    format!("{prefix}v2/cc/{cache_key}.tar.zst")
+    format!("{prefix}v{BUCKET_CC_MANIFEST_SCHEMA_VERSION}/cc/{cache_key}.tar.zst")
 }
 
 /// Download, unpack, and pre-validate a Rust artifact from the remote bucket
@@ -1154,7 +1158,7 @@ async fn upload_rust_entry(
     }
 }
 
-/// Read-through a C/C++ archive (`<prefix>v2/cc/<cache_key>.tar.zst`) from the
+/// Read-through a C/C++ archive (`<prefix>v<schema>/cc/<cache_key>.tar.zst`) from the
 /// remote bucket into `local/cc/<cache_key>.o` + `<cache_key>.diag.json` +
 /// `cc_cache_entries`.
 ///
@@ -2296,7 +2300,10 @@ mod tests {
             TEST_TARGET,
             expected_entry_key.as_str(),
         );
-        assert!(expected_key.starts_with("stow/v2/local/"));
+        assert!(
+            expected_key.starts_with(&format!("stow/v{BUCKET_MANIFEST_SCHEMA_VERSION}/local/")),
+            "Rust bucket key must bind namespace to manifest schema version: {expected_key}"
+        );
         assert!(
             Storage::new(storage.clone())
                 .head(&expected_key)
@@ -2514,7 +2521,10 @@ mod tests {
         cfg_a.bucket_handles.flush().await;
 
         let expected_key = cc_object_key("stow/", &cache_key);
-        assert!(expected_key.starts_with("stow/v2/cc/"));
+        assert!(
+            expected_key.starts_with(&format!("stow/v{BUCKET_CC_MANIFEST_SCHEMA_VERSION}/cc/")),
+            "C/C++ bucket key must bind namespace to manifest schema version: {expected_key}"
+        );
         assert!(
             Storage::new(storage.clone())
                 .head(&expected_key)
