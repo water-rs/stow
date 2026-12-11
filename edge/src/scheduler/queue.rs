@@ -569,8 +569,8 @@ fn resolve_request_record(
     ),
     QueueError,
 > {
-    // `was_queued` and `by_id` arrive graph-computed: the route probed
-    // the in-memory graph before merging the report's trees (stow#878).
+    // `queued_before` was probed on the pre-merge graph and `by_id` on
+    // the post-merge graph by the route (stow#878).
     let mut stored = Vec::with_capacity(roots.len());
     let mut targets = Vec::with_capacity(roots.len());
     for root in roots {
@@ -657,7 +657,7 @@ pub fn record_request_run_update(
 /// `GET /requests/{id}` — the request record's live status, or `None`
 /// when the id is unknown. An `enqueued` record's stored roots re-probe
 /// the live queue on every read, so the per-target states keep moving
-/// (`queued` → `building` → `cached`) after the outcome landed.
+/// (`queued` → `building` → `cached` or `failed`) after the outcome landed.
 pub fn crate_request_status(
     graph: &crate::scheduler::graph::Graph,
     request_id: &str,
@@ -1334,6 +1334,156 @@ mod tests {
                 .expect("fresh post-clear failures trip")
                 .is_some()
         );
+    }
+
+    fn single_root_human_request_fixture() -> (
+        stow_types::identity::TargetTriple,
+        String,
+        stow_types::api::SubmissionTree,
+        stow_types::api::RequestAdmission,
+    ) {
+        use stow_types::api::{RequestAdmission, SubmissionNode, SubmissionSource, SubmissionTree};
+        use stow_types::identity::{DependencyIdentity, FeaturesJson, TargetTriple};
+        use stow_types::node_profile::NodeProfile;
+        use stow_types::public_cache::ExplicitSpelling;
+        use stow_types::task_graph::TaskNodeIdentity;
+
+        let target: TargetTriple = "x86_64-unknown-linux-gnu".parse().expect("target");
+        let crate_name: stow_types::identity::CrateName = "serde".parse().expect("crate");
+        let version: stow_types::identity::CrateVersion = "1.0.229".parse().expect("version");
+        let features_json = FeaturesJson::default();
+        let rustc_version: stow_types::identity::WireRustcVersion =
+            "1.99.1".parse().expect("rustc");
+        let dep_id = DependencyIdentity::from_task_ids(std::iter::empty::<&str>()).expect("dep id");
+        let task_id = TaskNodeIdentity {
+            crate_name: crate_name.clone(),
+            version: version.clone(),
+            features_json: features_json.clone(),
+            target: target.clone(),
+            rustc_version: rustc_version.clone(),
+            host_side: false,
+            profile: NodeProfile::Dev,
+        }
+        .task_id(&dep_id);
+
+        let tree = SubmissionTree {
+            source: SubmissionSource::HumanRequest,
+            roots: vec![0],
+            nodes: vec![SubmissionNode {
+                task_id: task_id.clone(),
+                crate_name: crate_name.clone(),
+                version: version.clone(),
+                features_json: features_json.clone(),
+                target: target.clone(),
+                rustc_version: rustc_version.clone(),
+                host_side: false,
+                profile: NodeProfile::Dev,
+                explicit_spelling: ExplicitSpelling::KeysAsNative,
+                preserve_lockfile: false,
+                dependency_identity: dep_id,
+                deps: Vec::new(),
+                downloads: 0,
+            }],
+        };
+        let admission = RequestAdmission {
+            request_id: "req-failed-target".to_owned(),
+            crate_name,
+            version,
+            features_json,
+            rustc_version,
+            max_closure: 500,
+        };
+        (target, task_id, tree, admission)
+    }
+
+    #[test]
+    fn crate_request_status_projects_failed_target_state() {
+        use std::collections::BTreeSet;
+
+        use crate::scheduler::graph::Graph;
+        use stow_types::api::{
+            CrateRequestPhase, CrateRequestState, MutationKind, RequestAdmission, RequestOutcome,
+            RequestOutcomeReport, RequestRootOutcome, SchedulerEvent,
+        };
+
+        let (target, task_id, tree, admission) = single_root_human_request_fixture();
+        let mut graph = Graph::default();
+        let settings = crate::scheduler::fixture::claim_settings(500, 50);
+        let (_, admit_event) =
+            super::admit_request(&graph, &admission, 1, &settings, 1_000).expect("admit");
+        graph.apply(&admit_event.expect("admit event"), 1_000);
+
+        graph.merge(&tree, 1_500).expect("merge human tree");
+        let probe = graph.probe_roots(std::slice::from_ref(&task_id), 1_500);
+        let report = RequestOutcomeReport {
+            attempt: 1,
+            outcome: RequestOutcome::Resolved {
+                trees: vec![tree.clone()],
+                roots: vec![RequestRootOutcome {
+                    target,
+                    task_id: Some(task_id.clone()),
+                    cached: false,
+                }],
+            },
+        };
+        let (initial, outcome_event) = super::apply_request_outcome(
+            &graph,
+            &admission.request_id,
+            &report,
+            &BTreeSet::new(),
+            &probe,
+        )
+        .expect("apply outcome");
+        assert_eq!(initial.status, CrateRequestPhase::Enqueued);
+        assert_eq!(initial.targets.len(), 1);
+        assert_eq!(initial.targets[0].state, CrateRequestState::Queued);
+        assert_eq!(initial.targets[0].human_lane_position, Some(1));
+        graph.apply(&outcome_event.expect("outcome event"), 1_500);
+
+        // Once the root task reaches terminal `Failed`, live status reads
+        // must project `CrateRequestState::Failed` (never `Queued`/`AlreadyQueued`).
+        graph.apply(
+            &SchedulerEvent::Mutate {
+                op: MutationKind::Cancel,
+                task_ids: vec![task_id.clone()],
+            },
+            2_000,
+        );
+        let mut digests = graph.test_digest_source();
+        let live = super::crate_request_status(&graph, &admission.request_id, 2_000, &mut digests)
+            .expect("live status")
+            .expect("request record exists");
+        drop(digests);
+        assert_eq!(live.status, CrateRequestPhase::Enqueued);
+        assert_eq!(live.targets.len(), 1);
+        assert_eq!(live.targets[0].state, CrateRequestState::Failed);
+        assert_eq!(live.targets[0].task_id.as_deref(), Some(task_id.as_str()));
+        assert_eq!(live.targets[0].human_lane_position, None);
+
+        // Re-merging a failed node does not resurrect it (`merge_validated`),
+        // so an outcome submitted while the root is already `Failed` projects
+        // `Failed` immediately too.
+        let second_admission = RequestAdmission {
+            request_id: "req-already-failed-target".to_owned(),
+            ..admission
+        };
+        let (_, admit_event_2) =
+            super::admit_request(&graph, &second_admission, 2, &settings, 2_500).expect("admit 2");
+        graph.apply(&admit_event_2.expect("admit event 2"), 2_500);
+        let queued_before = BTreeSet::from([task_id.clone()]);
+        graph.merge(&tree, 2_500).expect("re-merge failed tree");
+        let probe_after = graph.probe_roots(std::slice::from_ref(&task_id), 2_500);
+        let (remerged, _) = super::apply_request_outcome(
+            &graph,
+            &second_admission.request_id,
+            &report,
+            &queued_before,
+            &probe_after,
+        )
+        .expect("apply outcome against failed node");
+        assert_eq!(remerged.targets.len(), 1);
+        assert_eq!(remerged.targets[0].state, CrateRequestState::Failed);
+        assert_eq!(remerged.targets[0].human_lane_position, None);
     }
 
     #[test]

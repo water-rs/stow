@@ -62,12 +62,12 @@ record's lifetime.
 ```
 
 `CrateRequestTarget` (populated at `enqueued`; states then keep moving
-on each read until the target is cached):
+on each read until the target is `cached` or `failed`):
 
 | Field | Type | Notes |
 |---|---|---|
 | `target` | `TargetTriple` | The CI target |
-| `state` | `CrateRequestState` | `cached` \| `queued` \| `already_queued` \| `building` \| `closure_queued` |
+| `state` | `CrateRequestState` | `cached` \| `queued` \| `already_queued` \| `building` \| `closure_queued` \| `failed` |
 | `task_id` | `string?` | Scheduler task id for the root crate on this target; absent when `state` is `cached` or `closure_queued` |
 | `human_lane_position` | `u32?` | 1-based position among pending human-lane tasks; `null` unless still pending there |
 
@@ -104,7 +104,7 @@ run reports in (`accepted` → `resolving`) and as its outcome lands
 (`enqueued` with `targets` populated, or `failed` with `error`). An
 `enqueued` record's targets are re-read against the queue on every
 request, so `state`/`human_lane_position` stay truthful until every
-target is `cached`.
+target is `cached` or `failed`.
 
 ```json
 {
