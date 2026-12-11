@@ -1507,7 +1507,7 @@ fn out_dir_needles(out_dir: &Path) -> Vec<Vec<u8>> {
     out_dir_needles_for_strings(&[raw, canonical])
 }
 
-pub(crate) fn out_dir_needles_for_strings(candidates: &[String]) -> Vec<Vec<u8>> {
+pub fn out_dir_needles_for_strings(candidates: &[String]) -> Vec<Vec<u8>> {
     let mut variants = Vec::new();
     for candidate in candidates {
         push_unique_nonempty(&mut variants, candidate.clone());
@@ -3283,7 +3283,7 @@ fn sha256_file_uncached(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-pub(crate) fn file_contains_any_bytes(
+pub fn file_contains_any_bytes(
     path: &Path,
     needles: &[Vec<u8>],
 ) -> stow_types::error::Result<bool> {

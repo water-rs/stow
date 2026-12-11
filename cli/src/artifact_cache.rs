@@ -3729,7 +3729,7 @@ fn write_bundle_entry_blocking(
 #[derive(Debug, Clone)]
 pub struct LocalBuildOutput {
     /// Where the passthrough build wrote the artifact.
-    source: PathBuf,
+    pub(crate) source: PathBuf,
     /// The file name inside the entry's `files/` dir — the stable-name form
     /// a remote bundle would have carried.
     file_name: String,

@@ -915,7 +915,7 @@ async fn finish_rustc_compile(
                         Ok(Some(env_deps)) => {
                             build.env_deps = env_deps;
                             if let Some(snapshot) = build.dep_info_snapshot.as_mut() {
-                                snapshot.env_deps = build.env_deps.clone();
+                                snapshot.env_deps.clone_from(&build.env_deps);
                             }
                             has_dep_info = true;
                         }
@@ -1053,7 +1053,7 @@ async fn store_local_build(
     };
     build.env_deps = env_deps;
     if let Some(snapshot) = build.dep_info_snapshot.as_mut() {
-        snapshot.env_deps = build.env_deps.clone();
+        snapshot.env_deps.clone_from(&build.env_deps);
     }
     store_local_build_prepared(config, parsed, build, host).await
 }
@@ -15190,32 +15190,61 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn read_tracked_env_deps_pins_embedded_out_dir_and_keeps_remapped_include_portable() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
-        let out_a = root.join("target-a/debug/build/demo-0123456789abcdef/out");
-        let out_b = root.join("target-b/debug/build/demo-0123456789abcdef/out");
-        std::fs::create_dir_all(&out_a).expect("create out_a");
-        std::fs::create_dir_all(&out_b).expect("create out_b");
-        std::fs::write(out_a.join("gen.rs"), "pub fn answer() -> u32 { 42 }\n")
-            .expect("write gen.rs");
+    /// Fixture holding two synthetic `OUT_DIR` trees and a host rustc toolchain
+    /// for exercising tracked `OUT_DIR` env-dep extraction.
+    struct TrackedEnvDepsHarness {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        out_a: PathBuf,
+        out_b: PathBuf,
+        toolchain: std::sync::Arc<crate::toolchain::BuildToolchain>,
+        host: String,
+        remap_flag: String,
+    }
 
-        let toolchain = crate::toolchain::BuildToolchain::for_tests().await;
-        let host = toolchain.host_target().to_owned();
-        let remap_flag = format!(
-            "--remap-path-prefix={}={}",
-            root.display(),
-            stow_types::rustc::STOW_VIRTUAL_TARGET
-        );
+    impl TrackedEnvDepsHarness {
+        /// Creates two distinct `OUT_DIR` directories with a generated `gen.rs`
+        /// file and resolves the host test toolchain.
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+            let out_a = root.join("target-a/debug/build/demo-0123456789abcdef/out");
+            let out_b = root.join("target-b/debug/build/demo-0123456789abcdef/out");
+            std::fs::create_dir_all(&out_a).expect("create out_a");
+            std::fs::create_dir_all(&out_b).expect("create out_b");
+            std::fs::write(out_a.join("gen.rs"), "pub fn answer() -> u32 { 42 }\n")
+                .expect("write gen.rs");
 
-        let compile_case = |name: &str,
-                            src_body: &str,
-                            extra_env: &[(&str, String)],
-                            has_build_script_out_dir: bool| {
-            let deps_dir = root.join(format!("deps-{name}"));
+            let toolchain = crate::toolchain::BuildToolchain::for_tests().await;
+            let host = toolchain.host_target().to_owned();
+            let remap_flag = format!(
+                "--remap-path-prefix={}={}",
+                root.display(),
+                stow_types::rustc::STOW_VIRTUAL_TARGET
+            );
+            Self {
+                _dir: dir,
+                root,
+                out_a,
+                out_b,
+                toolchain,
+                host,
+                remap_flag,
+            }
+        }
+
+        /// Compiles a single test crate with `--remap-path-prefix` and returns
+        /// the tracked environment dependencies parsed from its outputs.
+        async fn compile_env_deps(
+            &self,
+            name: &str,
+            src_body: &str,
+            extra_env: &[(&str, String)],
+            has_build_script_out_dir: bool,
+        ) -> Vec<stow_types::rustc::EnvDep> {
+            let deps_dir = self.root.join(format!("deps-{name}"));
             std::fs::create_dir_all(&deps_dir).expect("create deps dir");
-            let src_path = root.join(format!("{name}.rs"));
+            let src_path = self.root.join(format!("{name}.rs"));
             std::fs::write(&src_path, src_body).expect("write source");
             let argv = args(&[
                 "--crate-name",
@@ -15228,12 +15257,12 @@ mod tests {
                 "metadata=0123456789abcdef",
                 "-C",
                 "extra-filename=-0123456789abcdef",
-                &remap_flag,
+                &self.remap_flag,
                 "--out-dir",
                 deps_dir.to_str().expect("deps_dir"),
                 src_path.to_str().expect("src_path"),
             ]);
-            let mut cmd = std::process::Command::new(toolchain.rustc());
+            let mut cmd = std::process::Command::new(self.toolchain.rustc());
             cmd.args(&argv);
             cmd.env_remove("OUT_DIR");
             for (k, v) in extra_env {
@@ -15244,7 +15273,7 @@ mod tests {
 
             let mut parsed = ParsedRustcArgs::parse(&argv).expect("parse rustc args");
             if has_build_script_out_dir {
-                parsed.build_script_out_dir = Some(out_a.clone());
+                parsed.build_script_out_dir = Some(self.out_a.clone());
             }
             let stable_parsed = crate::inject::parsed_with_stable_identity(
                 &parsed,
@@ -15254,31 +15283,36 @@ mod tests {
             let mut outputs = crate::artifact_cache::local_build_output_specs(
                 &parsed,
                 &stable_parsed,
-                &host,
+                &self.host,
             )
             .expect("output specs");
             crate::artifact_cache::hash_local_build_outputs_sync(&mut outputs).expect("hash");
-            (parsed, outputs)
-        };
+            super::read_tracked_env_deps(&parsed, &outputs)
+                .await
+                .unwrap_or_else(|err| panic!("read {name} env deps: {err:?}"))
+                .expect("dep-info present")
+        }
+    }
 
-        let out_a_str = out_a.to_str().expect("out_a utf8").to_owned();
-        let out_b_str = out_b.to_str().expect("out_b utf8").to_owned();
+    #[tokio::test]
+    async fn read_tracked_env_deps_pins_embedded_out_dir_and_keeps_remapped_include_portable() {
+        let harness = TrackedEnvDepsHarness::new().await;
+        let first_out_dir = harness.out_a.to_str().expect("out_a utf8").to_owned();
+        let second_out_dir = harness.out_b.to_str().expect("out_b utf8").to_owned();
 
         // 1. Direct env!("OUT_DIR") embeds raw OUT_DIR bytes even under --remap-path-prefix:
         //    must stay pinned to OUT_DIR and refuse remote bucket portability.
-        let (embed_parsed, embed_outputs) = compile_case(
-            "embed_out_dir",
-            "pub fn p() -> &'static str { env!(\"OUT_DIR\") }\n",
-            &[("OUT_DIR", out_a_str.clone())],
-            true,
-        );
-        let embed_deps = super::read_tracked_env_deps(&embed_parsed, &embed_outputs)
-            .await
-            .expect("read embed env deps")
-            .expect("dep-info present");
+        let embed_deps = harness
+            .compile_env_deps(
+                "embed_out_dir",
+                "pub fn p() -> &'static str { env!(\"OUT_DIR\") }\n",
+                &[("OUT_DIR", first_out_dir.clone())],
+                true,
+            )
+            .await;
         assert!(
             embed_deps.iter().any(|dep| {
-                dep.name == "OUT_DIR" && dep.value.as_deref() == Some(out_a_str.as_str())
+                dep.name == "OUT_DIR" && dep.value.as_deref() == Some(first_out_dir.as_str())
             }),
             "direct env!(\"OUT_DIR\") must preserve raw OUT_DIR env-dep: {embed_deps:?}"
         );
@@ -15287,9 +15321,9 @@ mod tests {
             "artifact embedding raw OUT_DIR must not be bucket-portable"
         );
         let env_a = crate::daemon::wrapper::InvocationEnv::for_tests()
-            .with_var("OUT_DIR", out_a_str.clone());
+            .with_var("OUT_DIR", first_out_dir.clone());
         let env_b = crate::daemon::wrapper::InvocationEnv::for_tests()
-            .with_var("OUT_DIR", out_b_str.clone());
+            .with_var("OUT_DIR", second_out_dir.clone());
         assert!(
             env_a.matches_env_deps(&embed_deps),
             "identical OUT_DIR must still match"
@@ -15301,16 +15335,14 @@ mod tests {
 
         // 2. Remapped include!(concat!(env!("OUT_DIR"), "/gen.rs")) leaves no raw OUT_DIR bytes:
         //    ephemeral OUT_DIR is stripped so the entry stays relocatable and bucket-portable.
-        let (inc_parsed, inc_outputs) = compile_case(
-            "include_out_dir",
-            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
-            &[("OUT_DIR", out_a_str.clone())],
-            true,
-        );
-        let inc_deps = super::read_tracked_env_deps(&inc_parsed, &inc_outputs)
-            .await
-            .expect("read include env deps")
-            .expect("dep-info present");
+        let inc_deps = harness
+            .compile_env_deps(
+                "include_out_dir",
+                "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+                &[("OUT_DIR", first_out_dir.clone())],
+                true,
+            )
+            .await;
         assert!(
             !inc_deps.iter().any(|dep| dep.name == "OUT_DIR"),
             "remapped include!() with no raw OUT_DIR bytes must stay relocatable: {inc_deps:?}"
@@ -15320,21 +15352,29 @@ mod tests {
 
         // 3. Build-script env var pointing under OUT_DIR and embedded directly via env!():
         //    must stay raw (not normalized to $OUT_DIR/...) and refuse relocated OUT_DIR.
-        let custom_a = out_a.join("runtime.dat").to_str().expect("utf8").to_owned();
-        let custom_b = out_b.join("runtime.dat").to_str().expect("utf8").to_owned();
-        let (custom_parsed, custom_outputs) = compile_case(
-            "embed_custom_out_path",
-            "pub fn p() -> &'static str { env!(\"CUSTOM_OUT_PATH\") }\n",
-            &[
-                ("OUT_DIR", out_a_str.clone()),
-                ("CUSTOM_OUT_PATH", custom_a.clone()),
-            ],
-            true,
-        );
-        let custom_deps = super::read_tracked_env_deps(&custom_parsed, &custom_outputs)
-            .await
-            .expect("read custom env deps")
-            .expect("dep-info present");
+        let custom_a = harness
+            .out_a
+            .join("runtime.dat")
+            .to_str()
+            .expect("utf8")
+            .to_owned();
+        let custom_b = harness
+            .out_b
+            .join("runtime.dat")
+            .to_str()
+            .expect("utf8")
+            .to_owned();
+        let custom_deps = harness
+            .compile_env_deps(
+                "embed_custom_out_path",
+                "pub fn p() -> &'static str { env!(\"CUSTOM_OUT_PATH\") }\n",
+                &[
+                    ("OUT_DIR", first_out_dir),
+                    ("CUSTOM_OUT_PATH", custom_a.clone()),
+                ],
+                true,
+            )
+            .await;
         assert!(
             custom_deps.iter().any(|dep| {
                 dep.name == "CUSTOM_OUT_PATH" && dep.value.as_deref() == Some(custom_a.as_str())
@@ -15342,25 +15382,31 @@ mod tests {
             "embedded OUT_DIR-prefixed env var must not normalize to $OUT_DIR: {custom_deps:?}"
         );
         let custom_env_b = crate::daemon::wrapper::InvocationEnv::for_tests()
-            .with_var("OUT_DIR", out_b_str.clone())
+            .with_var("OUT_DIR", second_out_dir)
             .with_var("CUSTOM_OUT_PATH", custom_b);
         assert!(
             !custom_env_b.matches_env_deps(&custom_deps),
             "relocated CUSTOM_OUT_PATH must not match embedded old path"
         );
+    }
 
-        // 4. Crate without a build script reading option_env!("OUT_DIR") preserves both
-        //    unset and set OUT_DIR records.
-        let (unset_parsed, unset_outputs) = compile_case(
-            "unset_out_dir",
-            "pub const HAS: bool = option_env!(\"OUT_DIR\").is_some();\n",
-            &[],
-            false,
-        );
-        let unset_deps = super::read_tracked_env_deps(&unset_parsed, &unset_outputs)
-            .await
-            .expect("read unset env deps")
-            .expect("dep-info present");
+    #[tokio::test]
+    async fn read_tracked_env_deps_preserves_option_env_out_dir_without_build_script() {
+        let harness = TrackedEnvDepsHarness::new().await;
+        let first_out_dir = harness.out_a.to_str().expect("out_a utf8").to_owned();
+        let env_a = crate::daemon::wrapper::InvocationEnv::for_tests()
+            .with_var("OUT_DIR", first_out_dir.clone());
+
+        // Crate without a build script reading option_env!("OUT_DIR") preserves both
+        // unset and set OUT_DIR records.
+        let unset_deps = harness
+            .compile_env_deps(
+                "unset_out_dir",
+                "pub const HAS: bool = option_env!(\"OUT_DIR\").is_some();\n",
+                &[],
+                false,
+            )
+            .await;
         assert!(
             unset_deps
                 .iter()
@@ -15369,19 +15415,17 @@ mod tests {
         );
         assert!(!env_a.matches_env_deps(&unset_deps));
 
-        let (no_bs_parsed, no_bs_outputs) = compile_case(
-            "no_build_script_out_dir",
-            "pub const HAS: bool = option_env!(\"OUT_DIR\").is_some();\n",
-            &[("OUT_DIR", out_a_str.clone())],
-            false,
-        );
-        let no_bs_deps = super::read_tracked_env_deps(&no_bs_parsed, &no_bs_outputs)
-            .await
-            .expect("read no-build-script env deps")
-            .expect("dep-info present");
+        let no_bs_deps = harness
+            .compile_env_deps(
+                "no_build_script_out_dir",
+                "pub const HAS: bool = option_env!(\"OUT_DIR\").is_some();\n",
+                &[("OUT_DIR", first_out_dir.clone())],
+                false,
+            )
+            .await;
         assert!(
             no_bs_deps.iter().any(|dep| {
-                dep.name == "OUT_DIR" && dep.value.as_deref() == Some(out_a_str.as_str())
+                dep.name == "OUT_DIR" && dep.value.as_deref() == Some(first_out_dir.as_str())
             }),
             "set OUT_DIR on a unit without a build script must never be stripped: {no_bs_deps:?}"
         );
