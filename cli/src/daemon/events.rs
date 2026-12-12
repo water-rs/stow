@@ -30,6 +30,10 @@ pub const SESSION_SPAN: &str = "stow.session";
 /// `RUST_LOG`: stow's own crates.
 const TRACE_TARGET_PREFIX: &str = "stow_";
 
+/// `SQLx` reports individual slow statements as warnings. Keep their SQL in
+/// the daemon log unless the terminal explicitly requests query diagnostics.
+pub const TERMINAL_DEFAULT: &str = "warn,sqlx::query=error";
+
 /// A tracing level, in a form the wire carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogLevel {
@@ -92,10 +96,8 @@ pub struct LogInterest {
     /// The driver writes a trace file, which records stow's own crates at
     /// every level.
     trace_file: bool,
-    /// Warnings and errors are wanted whatever `rust_log` says: the
-    /// interest of a wrapper, which has no terminal of its own to tell
-    /// otherwise.
-    always_warn: bool,
+    /// A wrapper's trace directives may add to its normal diagnostics.
+    wrapper_floor: Option<Targets>,
 }
 
 impl LogInterest {
@@ -108,37 +110,34 @@ impl LogInterest {
     pub fn new(rust_log: Option<&str>, trace_file: bool) -> Result<Self, String> {
         // The driver's terminal default: what reaches it without
         // `RUST_LOG` is a once-per-condition warning.
-        let rust_log = rust_log.unwrap_or("warn");
+        let rust_log = rust_log.unwrap_or(TERMINAL_DEFAULT);
         Ok(Self {
             rust_log: rust_log
                 .parse()
                 .map_err(|error| format!("RUST_LOG `{rust_log}`: {error}"))?,
             trace_file,
-            always_warn: false,
+            wrapper_floor: None,
         })
     }
 
-    /// The interest of a wrapper of a plain cargo build: every warning and
-    /// error, and what `rust_log` selects besides when the wrapper traces.
+    /// The interest of a wrapper of a plain cargo build: the default terminal
+    /// diagnostics, and what `rust_log` selects besides when the wrapper traces.
     ///
     /// # Errors
     ///
     /// `rust_log` is not a directive list.
     pub fn of_wrapper(rust_log: Option<&str>) -> Result<Self, String> {
-        // A wrapper that does not trace asks for nothing beyond the floor.
-        let rust_log = rust_log.unwrap_or("off");
-        Ok(Self {
-            rust_log: rust_log
-                .parse()
-                .map_err(|error| format!("RUST_LOG `{rust_log}`: {error}"))?,
-            trace_file: false,
-            always_warn: true,
-        })
+        let mut interest = Self::new(rust_log, false)?;
+        if rust_log.is_some() {
+            interest.wrapper_floor = Some(Self::new(None, false)?.rust_log);
+        }
+        Ok(interest)
     }
 
     fn wants(&self, target: &str, level: tracing::Level) -> bool {
-        // `WARN` and `ERROR` order below the more verbose levels.
-        (self.always_warn && level <= tracing::Level::WARN)
+        self.wrapper_floor
+            .as_ref()
+            .is_some_and(|floor| floor.would_enable(target, &level))
             || self.rust_log.would_enable(target, &level)
             || (self.trace_file && target.starts_with(TRACE_TARGET_PREFIX))
     }
@@ -553,6 +552,22 @@ mod tests {
                 (LogLevel::Error, "an error".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn query_timing_is_opt_in_but_query_errors_reach_the_terminal() {
+        for filter in [None, Some("sqlx::query=warn")] {
+            for interest in [
+                LogInterest::new(filter, false).expect("driver"),
+                LogInterest::of_wrapper(filter).expect("wrapper"),
+            ] {
+                assert_eq!(
+                    interest.wants("sqlx::query", tracing::Level::WARN),
+                    filter.is_some()
+                );
+                assert!(interest.wants("sqlx::query", tracing::Level::ERROR));
+            }
+        }
     }
 
     #[test]

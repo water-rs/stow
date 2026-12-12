@@ -10396,7 +10396,7 @@ where
     // lives at `debug` (stow#633).
     let terminal_filter = rust_log
         .and_then(|value| EnvFilter::try_new(value).ok())
-        .unwrap_or_else(|| EnvFilter::new("warn"));
+        .unwrap_or_else(|| EnvFilter::new(daemon::events::TERMINAL_DEFAULT));
     // stderr, never stdout: `run()` also serves the `rustc` / `cc` wrapper
     // subcommands, whose stdout must stay byte-identical to the wrapped
     // compiler's. Cargo hashes `rustc -vV` stdout into every unit's
@@ -13386,6 +13386,8 @@ mod tests {
             tracing::info!("an info line");
             tracing::warn!("a warn line");
             tracing::warn!(target: "hyper", "a foreign line");
+            tracing::warn!(target: "sqlx::query", "slow statement");
+            tracing::error!(target: "sqlx::query", "query failed");
         });
         // Dropping the guard flushes the trace writer's queue to disk.
         drop(guard);
@@ -13405,6 +13407,8 @@ mod tests {
         );
 
         let terminal_text = terminal.text();
+        assert!(!terminal_text.contains("slow statement"));
+        assert!(terminal_text.contains("query failed"));
         assert!(
             terminal_text.contains("a warn line"),
             "the terminal prints warn events: {terminal_text}"
