@@ -3338,14 +3338,14 @@ pub async fn resolve_dependency_c_metadata_json(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MaterializedFileStamp {
+pub struct MaterializedFileStamp {
     file_size: i64,
     mtime_secs: i64,
     mtime_nanos: i64,
     file_id: String,
 }
 
-fn materialized_file_stamp(
+pub fn materialized_file_stamp(
     path: &Path,
 ) -> stow_types::error::Result<Option<MaterializedFileStamp>> {
     let metadata = match std::fs::metadata(path) {

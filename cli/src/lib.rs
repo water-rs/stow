@@ -2942,6 +2942,8 @@ pub(crate) struct WrapperEnvCache {
     parsed_dep_compile_keys: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Arc<[DependencyCompileKeyIdentity]>>,
     >,
+    #[cfg(unix)]
+    closure_copies: inject::closure::ClosureCopies,
     /// The host's glibc release, probed once per session (on static musl
     /// Linux this avoids spawning `getconf` on every rustc invocation).
     host_glibc: tokio::sync::OnceCell<Option<stow_types::glibc::GlibcVersion>>,
@@ -3079,6 +3081,8 @@ impl WrapperEnvCache {
             circuit: circuit::BuildCircuit::new(),
             git_commits: std::sync::Mutex::new(std::collections::HashMap::new()),
             parsed_dep_compile_keys: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(unix)]
+            closure_copies: inject::closure::ClosureCopies::default(),
             host_glibc: tokio::sync::OnceCell::new(),
             toolchain_file_hashes,
         }
@@ -7655,7 +7659,8 @@ async fn prune_materialized_aliases_for_closure_bundle(
         inject::materialize_original_outputs_gated(
             out_dir,
             dependency_bundle,
-            inject::OutputDirWriters::StowOnly,
+            #[cfg(unix)]
+            closure.env_cache.map(|cache| &cache.closure_copies),
             &config.exec_write_gate,
         )
         .await?;
@@ -10391,7 +10396,7 @@ where
     // lives at `debug` (stow#633).
     let terminal_filter = rust_log
         .and_then(|value| EnvFilter::try_new(value).ok())
-        .unwrap_or_else(|| EnvFilter::new("warn"));
+        .unwrap_or_else(|| EnvFilter::new(daemon::events::TERMINAL_DEFAULT));
     // stderr, never stdout: `run()` also serves the `rustc` / `cc` wrapper
     // subcommands, whose stdout must stay byte-identical to the wrapped
     // compiler's. Cargo hashes `rustc -vV` stdout into every unit's
@@ -13381,6 +13386,8 @@ mod tests {
             tracing::info!("an info line");
             tracing::warn!("a warn line");
             tracing::warn!(target: "hyper", "a foreign line");
+            tracing::warn!(target: "sqlx::query", "slow statement");
+            tracing::error!(target: "sqlx::query", "query failed");
         });
         // Dropping the guard flushes the trace writer's queue to disk.
         drop(guard);
@@ -13400,6 +13407,8 @@ mod tests {
         );
 
         let terminal_text = terminal.text();
+        assert!(!terminal_text.contains("slow statement"));
+        assert!(terminal_text.contains("query failed"));
         assert!(
             terminal_text.contains("a warn line"),
             "the terminal prints warn events: {terminal_text}"
