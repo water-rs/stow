@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.1](https://github.com/water-rs/stow/compare/v0.23.0...v0.23.1) - 2026-12-12
+
+### Other
+
+- *(admin,edge)* reuse verified index layers and fold records as they arrive
+
 ## [0.23.0](https://github.com/water-rs/stow/compare/v0.22.6...v0.23.0) - 2026-12-12
 
 ### Added
