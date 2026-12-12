@@ -38,6 +38,7 @@ pub struct Sweep {
 
 /// Everything one task's repack reads from.
 struct Sweeper<'a> {
+    withdrawals: stow_types::records::Withdrawals,
     session: &'a RegistrySession,
     publisher: &'a Publisher,
     trust: &'a stow_oci::verify::Trust,
@@ -74,6 +75,7 @@ pub async fn run(
     tracing::info!(tasks = tasks.len(), %rustc_version, concurrency, "repack sweep starts");
 
     let sweeper = Sweeper {
+        withdrawals: stow_types::records::Withdrawals::load()?,
         session: &session,
         publisher: &publisher,
         trust: &trust,
@@ -163,6 +165,13 @@ impl Sweeper<'_> {
             .filter(|record| seen.insert(record.oci_reference.as_str()))
             .collect::<Vec<_>>();
 
+        if live
+            .iter()
+            .any(|r| self.withdrawals.contains(&r.bundle_digest))
+        {
+            tracing::warn!(%task_id,"refusing to repack withdrawn input");
+            return Ok(0);
+        }
         let sign_detached = |reference: String, digest: String| async move {
             self.publisher
                 .signer()

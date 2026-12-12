@@ -351,6 +351,16 @@ async fn published_manifest(
     ) {
         return Ok(None);
     }
+    let withdrawals = stow_types::records::Withdrawals::load()?;
+    if published
+        .records
+        .artifacts
+        .iter()
+        .any(|a| withdrawals.contains(&a.bundle_digest))
+    {
+        tracing::warn!(task_id=%task.task_id,"published marker references withdrawn bytes, rebuilding");
+        return Ok(None);
+    }
     if !marker_matches_build(
         &published.records,
         current_full_version,

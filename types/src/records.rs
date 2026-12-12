@@ -14,6 +14,48 @@ use crate::api::ArtifactRecord;
 use crate::index::ArtifactIndexRow;
 use crate::registry::MAX_OCI_TAG_LEN;
 
+/// Immutable bundle digests withdrawn by the operator. A replacement
+/// remains eligible under the same task and compile keys.
+#[derive(Debug, Default)]
+pub struct Withdrawals(std::collections::BTreeSet<String>);
+
+impl Withdrawals {
+    /// Read the same policy for index export and both build marker checks.
+    ///
+    /// # Errors
+    /// Every entry must be a full OCI SHA-256 digest.
+    pub fn load() -> crate::error::Result<Self> {
+        match std::env::var("STOW_WITHDRAWN_BUNDLES") {
+            Ok(value) => Self::parse(&value),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(err) => Err(crate::stow_error!("STOW_WITHDRAWN_BUNDLES: {err}")),
+        }
+    }
+
+    /// Parse the whitespace-separated list used by the release jobs.
+    ///
+    /// # Errors
+    /// Rejects malformed or abbreviated digests.
+    pub fn parse(value: &str) -> crate::error::Result<Self> {
+        let mut digests = std::collections::BTreeSet::new();
+        for digest in value.split_whitespace() {
+            if !crate::registry::is_sha256_digest(digest) {
+                return Err(crate::stow_error!(
+                    "invalid withdrawn bundle digest {digest:?}"
+                ));
+            }
+            digests.insert(digest.to_owned());
+        }
+        Ok(Self(digests))
+    }
+
+    /// Whether to exclude this digest from a signed slice or marker.
+    #[must_use]
+    pub fn contains(&self, digest: &str) -> bool {
+        self.0.contains(digest)
+    }
+}
+
 /// The signed result of one node build. Programs tied to their source
 /// directory complete the node without publishing a downloadable binary.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -401,6 +443,15 @@ pub fn record_to_index_row(record: &ArtifactRecord) -> ArtifactIndexRow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn withdrawals_are_content_addressed() {
+        let old = crate::registry::sha256_digest(b"bad");
+        let list = super::Withdrawals::parse(&format!(" {old}\n{old}")).unwrap();
+        assert!(list.contains(&old));
+        assert!(!list.contains(&crate::registry::sha256_digest(b"fixed")));
+        assert!(super::Withdrawals::parse("sha256:abc").is_err());
+    }
+
     use super::*;
 
     #[test]
