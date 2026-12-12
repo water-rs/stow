@@ -377,6 +377,10 @@ pub struct BuildScriptInputs {
     pub link_libs: Vec<String>,
     /// `cargo:rustc-env=KEY=VAL` directives in directive order (stow#1857).
     pub rustc_envs: Vec<String>,
+    /// Sorted generated inputs, compared even when the script emitted no directives.
+    pub generated: Vec<crate::artifact::OutDirFile>,
+    /// Archives rustc may include via source-level link attributes.
+    pub archives: Vec<crate::artifact::NativeLib>,
 }
 
 impl BuildScriptInputs {
@@ -389,6 +393,8 @@ impl BuildScriptInputs {
         self.link_args == request.link_args
             && self.link_libs == request.link_libs
             && self.rustc_envs == request.rustc_envs
+            && self.generated == request.generated
+            && self.archives == request.archives
     }
 
     /// Whether a feature-superset candidate's build-script outputs (`self`)
@@ -442,8 +448,8 @@ impl BuildScriptInputs {
         let Some(out_dir) = out_dir else {
             return Ok(Self::default());
         };
-        Ok(Self::from_directives(
-            &crate::native_capture::read_build_script_directives(crate_name, out_dir)?,
+        Ok(Self::of(
+            crate::native_capture::compiler_inputs(crate_name, Some(out_dir), &[], None)?.as_ref(),
         ))
     }
 
@@ -451,8 +457,10 @@ impl BuildScriptInputs {
     /// none for a crate without a build script.
     #[must_use]
     pub fn of(native: Option<&NativeArtifacts>) -> Self {
-        native.map_or_else(Self::default, |native| {
-            Self::from_directives(&native.cargo_directives)
+        native.map_or_else(Self::default, |native| Self {
+            generated: native.out_dir_files.clone(),
+            archives: native.static_libs.clone(),
+            ..Self::from_directives(&native.cargo_directives)
         })
     }
 }

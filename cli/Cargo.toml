@@ -35,6 +35,7 @@ path = "src/bin/stow.rs"
 mock-verify = ["stow-oci/mock-verify"]
 
 [dependencies]
+proc-macro2 = { version = "1.0.107", default-features = false }
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true

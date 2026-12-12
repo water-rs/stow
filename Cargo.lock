@@ -9788,6 +9788,7 @@ dependencies = [
  "oci-spec 0.10.0",
  "olpc-cjson",
  "pathdiff",
+ "proc-macro2",
  "process-wrap",
  "rcgen",
  "reflink-copy",

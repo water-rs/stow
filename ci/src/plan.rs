@@ -200,6 +200,7 @@ fn ensure_reconcilable_duplicate_compile_key(
         || existing.kind != candidate.kind
         || existing.crate_types != candidate.crate_types
         || existing.env_deps != candidate.env_deps
+        || existing.native != candidate.native
     {
         return Err(stow_types::stow_error!(
             "captured compile key {} is claimed by incompatible artifacts {} and {}",
@@ -322,7 +323,7 @@ fn ensure_duplicate_plan_identity(
         || existing.kind != candidate.kind
         || existing.crate_types != candidate.crate_types
         || existing.env_deps != candidate.env_deps
-        || !native_artifacts_match(existing.native.as_ref(), candidate.native.as_ref())
+        || existing.native != candidate.native
     {
         return Err(stow_types::stow_error!(
             "duplicate upload plan artifact {} {} {} had inconsistent metadata",
@@ -367,19 +368,6 @@ fn plans_share_outputs(left: &PlannedArtifact, right: &PlannedArtifact) -> bool 
                 bundle_files_match(&left_output.bundle_file, &right_output.bundle_file)
                     && left_output.path == right_output.path
             })
-}
-
-fn native_artifacts_match(
-    left: Option<&stow_types::artifact::NativeArtifacts>,
-    right: Option<&stow_types::artifact::NativeArtifacts>,
-) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(left), Some(right)) => {
-            serde_json::to_string(left).ok() == serde_json::to_string(right).ok()
-        }
-        _ => false,
-    }
 }
 
 fn bundle_files_match(left: &ArtifactBundleFile, right: &ArtifactBundleFile) -> bool {
@@ -706,7 +694,6 @@ mod tests {
                 source_path: output_path,
             }],
             cargo_alias_paths: Vec::new(),
-            build_script_out_dir: None,
             native: None,
             env_deps: Vec::new(),
         }

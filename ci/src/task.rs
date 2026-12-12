@@ -1878,6 +1878,7 @@ async fn run_phase(
         .command("cargo")
         .args(args)
         .envs(invocation.environment())
+        .env("LANG", phase.probe_locale())
         .env("RUSTUP_TOOLCHAIN", run_toolchain(task))
         .env("RUSTFLAGS", rustflags)
         .env(
@@ -2875,6 +2876,17 @@ pub enum CargoSubcommand {
     Build,
     Check,
     Test,
+}
+
+impl CargoSubcommand {
+    // Exercise locale-sensitive generators across independent output
+    // trees. The publisher compares their manifests before signing.
+    const fn probe_locale(self) -> &'static str {
+        match self {
+            Self::Check => "fr_FR.UTF-8",
+            Self::Build | Self::Test => "en_US.UTF-8",
+        }
+    }
 }
 
 pub const fn cargo_phases(cargo_subcommand: CargoSubcommand) -> &'static [CargoSubcommand] {

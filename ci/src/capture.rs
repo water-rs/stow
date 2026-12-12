@@ -127,6 +127,7 @@ pub async fn run_rustc_capture_wrapper(
         std::process::exit(0);
     }
 
+    let before = native_inputs(&original_parsed).await?;
     let started = Instant::now();
     let output = rustc_output(rustc, &effective_args).await?;
     if !output.status.success() {
@@ -134,21 +135,9 @@ pub async fn run_rustc_capture_wrapper(
         std::process::exit(output.status.code().unwrap_or(1));
     }
 
-    if let (Some(stable_identity), Some(rewritten_parsed)) =
-        (stable_identity.as_ref(), effective_parsed.as_ref())
-    {
-        materialize_original_output_aliases(
-            &original_parsed,
-            rewritten_parsed,
-            stable_identity,
-            &effective_target,
-            &capture_dir,
-        )
-        .await?;
-    }
-
     record_compiled_capture(
         &original_parsed,
+        before,
         effective_parsed,
         stable_identity.as_ref(),
         &effective_target,
@@ -249,6 +238,7 @@ async fn rustc_output(
 /// capture record.
 async fn record_compiled_capture(
     original_parsed: &ParsedRustcArgs,
+    native: Option<stow_types::artifact::NativeArtifacts>,
     effective_parsed: Option<ParsedRustcArgs>,
     stable_identity: Option<&StableUnitIdentity>,
     host: &str,
@@ -264,6 +254,16 @@ async fn record_compiled_capture(
             original_parsed.crate_name
         ));
     };
+    if native != native_inputs(original_parsed).await? {
+        return Err(stow_types::stow_error!(
+            "unshareable node {}: native inputs changed during compilation",
+            original_parsed.crate_name
+        ));
+    }
+    if let Some(identity) = stable_identity {
+        materialize_original_output_aliases(original_parsed, &parsed, identity, host, capture_dir)
+            .await?;
+    }
     let original_alias_source = stable_identity
         .map(|_| original_parsed)
         .filter(|original| *original != &parsed);
@@ -294,7 +294,7 @@ async fn record_compiled_capture(
                 parsed.crate_name
             )
         })?;
-    let record = build_capture_record(
+    let mut record = build_capture_record(
         &parsed,
         original_alias_source,
         record_compile_key,
@@ -303,7 +303,24 @@ async fn record_compiled_capture(
         elapsed_millis(started),
     )
     .await?;
+    record.native = native;
     send_capture_record(record).await
+}
+
+async fn native_inputs(
+    parsed: &ParsedRustcArgs,
+) -> stow_types::error::Result<Option<stow_types::artifact::NativeArtifacts>> {
+    if parsed.build_script_out_dir.is_none() && parsed.native_link_search_dirs.is_empty() {
+        return Ok(None);
+    }
+    let name = parsed.crate_name.clone();
+    let out = parsed.build_script_out_dir.clone();
+    let dirs = parsed.native_link_search_dirs.clone();
+    smol::unblock(move || {
+        let cwd = std::env::current_dir()?;
+        stow_types::native_capture::compiler_inputs(&name, out.as_deref(), &dirs, Some(&cwd))
+    })
+    .await
 }
 
 /// Append the phase target-dir remap to invocations the rustflags never
@@ -494,6 +511,7 @@ async fn consumed_capture_record(
         compile_millis: 0,
         package: registry_identity.map(|(package, _)| package),
         reads_manifest_dir: false,
+        native: None,
         env_deps: Vec::new(),
         cargo_bin_name: cargo_bin_name_env(),
     })
@@ -596,6 +614,7 @@ fn observed_capture_record(
         compile_millis,
         package: None,
         reads_manifest_dir: false,
+        native: None,
         env_deps: Vec::new(),
         cargo_bin_name: cargo_bin_name_env(),
     })
@@ -637,10 +656,12 @@ fn ensure_publishable_shape(
     parsed: &ParsedRustcArgs,
     target: &str,
 ) -> stow_types::error::Result<()> {
-    let build_script = stow_types::upload_plan::BuildScriptInputs::of_out_dir(
-        &parsed.crate_name,
-        parsed.build_script_out_dir.as_deref(),
-    )?;
+    let build_script = match parsed.build_script_out_dir.as_deref() {
+        Some(dir) => stow_types::upload_plan::BuildScriptInputs::from_directives(
+            &stow_types::native_capture::read_build_script_directives(&parsed.crate_name, dir)?,
+        ),
+        None => stow_types::upload_plan::BuildScriptInputs::default(),
+    };
     let consumer = stow_types::upload_plan::ConsumerInputs::of(parsed, &build_script, target);
     if !consumer.is_publishable_shape() {
         return Err(stow_types::stow_error!(
@@ -1193,6 +1214,7 @@ async fn build_capture_record(
         compile_millis,
         package: registry_identity.map(|(package, _)| package),
         reads_manifest_dir,
+        native: None,
         env_deps,
         cargo_bin_name: cargo_bin_name_env(),
     })
@@ -1219,10 +1241,31 @@ async fn captured_env_deps(
     let dep_info = async_fs::read_to_string(&dep_info_path)
         .await
         .wrap_err_with(|| format!("read dep-info {}", dep_info_path.display()))?;
-    Ok(stow_types::rustc::parse_tracked_env_deps_with_out_dir(
-        &dep_info,
-        parsed.build_script_out_dir.as_deref(),
-    ))
+    let cwd = std::env::current_dir().wrap_err("capture rustc working directory")?;
+    let out_dir = parsed.build_script_out_dir.clone();
+    smol::unblock(move || {
+        if let Some(dir) = out_dir.as_deref() {
+            if !stow_cli::build_consume::relocatable_env_paths(&dep_info, dir, Some(&cwd)) {
+                return Err(stow_types::stow_error!(
+                    "unshareable rustc input: OUT_DIR used outside a relocatable include"
+                ));
+            }
+        } else if stow_types::rustc::parse_dep_info_env_deps(&dep_info)
+            .iter()
+            .any(|dep| {
+                stow_types::rustc::is_ephemeral_out_dir_env(&dep.name) && dep.value.is_some()
+            })
+        {
+            return Err(stow_types::stow_error!(
+                "rustc recorded OUT_DIR without a build script directory"
+            ));
+        }
+        Ok(stow_types::rustc::parse_tracked_env_deps_with_out_dir(
+            &dep_info,
+            out_dir.as_deref(),
+        ))
+    })
+    .await
 }
 
 async fn load_recorded_dependencies(
@@ -2184,6 +2227,7 @@ mod tests {
             compile_millis: 0,
             package: None,
             reads_manifest_dir: false,
+            native: None,
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
@@ -2631,17 +2675,29 @@ mod tests {
         let out_dir = tempdir.path().join("deps");
         std::fs::create_dir_all(&out_dir).expect("create out dir");
 
-        let stable = parsed_lib("demo", out_dir, "-47d1962f861b84d6");
+        let mut stable = parsed_lib("demo", out_dir, "-47d1962f861b84d6");
+        let generated = tempdir.path().join("generated");
+        std::fs::create_dir(&generated).unwrap();
+        stable.build_script_out_dir = Some(generated.clone());
+        let source = tempdir.path().join("lib.rs");
+        std::fs::write(&source, r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));"#).unwrap();
+        let input = generated.join("gen.rs");
+        std::fs::write(&input, "").unwrap();
         std::fs::write(stable.output_rlib_path().expect("rlib"), b"demo-rlib").expect("write rlib");
         std::fs::write(stable.output_rmeta_path().expect("rmeta"), b"demo-rmeta")
             .expect("write rmeta");
         std::fs::write(
             stable.output_dep_info_path().expect("dep-info"),
-            "libdemo.rlib: src/lib.rs\n\
+            format!(
+                "libdemo.rlib: {} {}\n\
              # env-dep:CARGO_PKG_VERSION=1.2.3\n\
              # env-dep:CUSTOM_FLAG\n\
-             # env-dep:OUT_DIR=/tmp/ephemeral/out\n\
+             # env-dep:OUT_DIR={}\n\
              # env-dep:CARGO_MANIFEST_DIR=/home/runner/demo-1.2.3\n",
+                source.display(),
+                input.display(),
+                generated.display()
+            ),
         )
         .expect("write dep-info");
 

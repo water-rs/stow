@@ -320,6 +320,7 @@ pub struct ObservedDepIdentity {
 
 #[derive(Debug)]
 pub struct CachedArtifactBundle {
+    pub target: String,
     pub provenance: ArtifactProvenance,
     pub oci_reference: String,
     pub oci_digest: String,
@@ -675,6 +676,7 @@ pub async fn load_cached_bundle_in_tier(
         let native = load_entry_native_if_needed(tier, &entry_dir).await?;
         let diagnostics = load_entry_diagnostics_if_needed(tier, &entry_dir).await?;
         return Ok(Some(CachedArtifactBundle {
+            target:entry.target,
             provenance: ArtifactProvenance::from_column(&entry.provenance)?,
             reach: stow_types::public_cache::Reach::from_int(entry.reach).ok_or_else(|| {
                 stow_types::stow_error!(
@@ -1011,6 +1013,7 @@ pub fn load_bundle_entry_dir(
             .wrap_err_with(|| format!("parse bundle entry manifest {}", manifest_path.display()))?;
     let lease_lock = acquire_entry_shared_lock(lease_dir, cache_key)?;
     Ok(Some(CachedArtifactBundle {
+        target: manifest.config.target.as_str().to_owned(),
         provenance: ArtifactProvenance::Remote,
         reach: stow_types::public_cache::Reach::Public,
         oci_reference: manifest.oci_reference,
@@ -1808,6 +1811,7 @@ fn cached_bundle_for_entry(
     trust_marker: Option<TrustMarker<'_>>,
 ) -> CachedArtifactBundle {
     CachedArtifactBundle {
+        target: bundle.manifest.config.target.as_str().to_owned(),
         provenance: ArtifactProvenance::Remote,
         reach: stow_types::public_cache::Reach::Public,
         oci_reference: bundle.manifest.oci_reference.clone(),
@@ -5903,6 +5907,7 @@ struct PreparedTierCache {
 
 #[derive(Debug, Clone, FromRow)]
 struct ArtifactCacheEntryRow {
+    target: String,
     relative_dir: String,
     last_accessed_ms: i64,
     oci_reference: String,
@@ -5989,7 +5994,7 @@ where
     E: sqlx::SqliteExecutor<'e>,
 {
     sqlx::query_as::<_, ArtifactCacheEntryRow>(
-        "SELECT relative_dir, last_accessed_ms, oci_reference, oci_digest, \
+        "SELECT target, relative_dir, last_accessed_ms, oci_reference, oci_digest, \
                 compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, local_fingerprint, \
                 rustc_vv, min_glibc, compile_millis, size_bytes, \
                 profile_json, emit_json, kind_json, crate_types_json, \
@@ -7880,6 +7885,7 @@ pub mod tests {
         let config = test_config(tempdir.path());
         let lease_path = tempdir.path().join("local.lock");
         let bundle = super::CachedArtifactBundle {
+            target: "aarch64-apple-darwin".to_owned(),
             provenance: super::ArtifactProvenance::Local,
             reach: stow_types::public_cache::Reach::Public,
             oci_reference: "local".to_owned(),
@@ -10744,6 +10750,7 @@ pub mod tests {
     ) -> super::CachedArtifactBundle {
         let lease_path = temp_dir.join("bundle.lock");
         super::CachedArtifactBundle {
+            target: "aarch64-apple-darwin".to_owned(),
             provenance: super::ArtifactProvenance::Remote,
             reach: stow_types::public_cache::Reach::Public,
             oci_reference: artifact_bundle.manifest.oci_reference.clone(),
