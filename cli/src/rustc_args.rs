@@ -303,34 +303,39 @@ impl BuildRustc {
     }
 }
 
-/// The toolchain's sysroot directory reported by `rustc --print sysroot`
-/// under `env`, cached on disk by executable stamp and rustup selection.
-pub async fn rustc_sysroot(rustc: &OsStr, env: &SessionEnv) -> Result<PathBuf, String> {
-    let cache_path = probe_cache_file("sysroot", rustc, env);
-    let sysroot = if let Some(path) = cache_path.as_deref()
+pub async fn rustc_print(rustc: &OsStr, env: &SessionEnv, kind: &str) -> Result<String, String> {
+    let cache_path = probe_cache_file(kind, rustc, env);
+    let stdout = if let Some(path) = cache_path.as_deref()
         && let Some(cached) = read_probe_cache(path)
     {
         cached
     } else {
         let mut cmd = probe_command(rustc, env)?;
-        cmd.arg("--print").arg("sysroot");
+        cmd.arg("--print").arg(kind);
         let output = env
             .output_command(&mut cmd)
             .await
-            .map_err(|error| format!("spawn rustc --print sysroot: {error}"))?;
+            .map_err(|error| format!("spawn rustc --print {kind}: {error}"))?;
         if !output.status.success() {
             return Err(format!(
-                "rustc --print sysroot failed: {}",
+                "rustc --print {kind} failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
         let stdout = String::from_utf8(output.stdout)
-            .map_err(|error| format!("rustc --print sysroot output is not UTF-8: {error}"))?;
+            .map_err(|error| format!("rustc --print {kind} output is not UTF-8: {error}"))?;
         if let Some(path) = cache_path.as_deref() {
             write_probe_cache(path, &stdout);
         }
         stdout
     };
+    Ok(stdout)
+}
+
+/// The toolchain's sysroot directory reported by `rustc --print sysroot`
+/// under `env`, cached on disk by executable stamp and rustup selection.
+pub async fn rustc_sysroot(rustc: &OsStr, env: &SessionEnv) -> Result<PathBuf, String> {
+    let sysroot = rustc_print(rustc, env, "sysroot").await?;
     let trimmed = sysroot.trim();
     if trimmed.is_empty() {
         return Err("rustc --print sysroot returned empty path".to_owned());

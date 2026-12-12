@@ -122,6 +122,9 @@ impl Request {
 /// classification needs (stow#1006).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InvocationEnv {
+    /// A daemon-only snapshot. The compiler facade cannot supply a digest.
+    #[serde(skip)]
+    pub(crate) custom_target: Option<std::sync::Arc<crate::ResolvedCacheTarget>>,
     /// The invocation's `CARGO_PRIMARY_PACKAGE` fact — set on the units of
     /// the crate cargo is building, which are never cached.
     pub primary_package: bool,
@@ -160,6 +163,7 @@ pub struct InvocationEnv {
 impl Default for InvocationEnv {
     fn default() -> Self {
         Self {
+            custom_target: None,
             primary_package: false,
             cargo_bin_name: false,
             manifest_dir: None,
@@ -193,6 +197,7 @@ impl InvocationEnv {
             })
             .collect();
         Self {
+            custom_target: None,
             primary_package: std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
             cargo_bin_name: std::env::var_os("CARGO_BIN_NAME").is_some(),
             manifest_dir: std::env::var_os("CARGO_MANIFEST_DIR")
