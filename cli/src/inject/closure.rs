@@ -18,7 +18,7 @@ type CopySlot = Arc<Mutex<Option<MaterializedFileStamp>>>;
 /// Only the first user of a file pays for the copy and its digest check.
 /// A new session verifies existing copies again before sharing them.
 #[derive(Debug, Default)]
-pub(crate) struct ClosureCopies {
+pub struct ClosureCopies {
     slots: Mutex<HashMap<PathBuf, CopySlot>>,
 }
 

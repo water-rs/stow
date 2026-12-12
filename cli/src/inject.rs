@@ -1,5 +1,5 @@
 #[cfg(unix)]
-pub(crate) mod closure;
+pub mod closure;
 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
