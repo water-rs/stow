@@ -460,6 +460,8 @@ async fn verify_listed_artifact(
 /// generation the stamp increments, its body the `.prev` sidecar — and
 /// the set of records tags already folded into it.
 struct PrevSlice {
+    /// The layer whose manifest was verified, kept for the report's delta base.
+    encoded: Vec<u8>,
     index: ArtifactIndex,
     folded: BTreeSet<String>,
 }
@@ -549,6 +551,7 @@ impl PullContext {
         Ok(Some((
             (target, rustc_version),
             PrevSlice {
+                encoded: pulled_index.bytes,
                 index,
                 folded: pulled_folded.map_or_default(|pulled| pulled.tags.into_iter().collect()),
             },
@@ -766,6 +769,14 @@ pub fn decode_published_slice(
     })
 }
 
+/// Keep only the verified layer and the identity needed to decide whether
+/// the merged slice advances its generation. Rows move into the fold.
+struct DeltaBase {
+    header: ArtifactIndexHeader,
+    content_sha256: String,
+    encoded: Vec<u8>,
+}
+
 /// One slice's export output.
 struct SliceExport {
     target: TargetTriple,
@@ -776,7 +787,7 @@ struct SliceExport {
     /// The published index this pass extends — the `.prev` sidecar
     /// `index report` diffs against. `None` on `--full` and on a first
     /// publish, where the report takes the explicit full path.
-    prev: Option<ArtifactIndex>,
+    prev: Option<DeltaBase>,
 }
 
 /// What one export pass produced.
@@ -863,6 +874,7 @@ struct BundleRows {
 }
 
 impl RowsByIdentity {
+    #[cfg(test)]
     fn values(&self) -> impl Iterator<Item = &ArtifactIndexRow> {
         self.rows.values()
     }
@@ -1036,15 +1048,16 @@ struct FoldedDelta {
     new_programs: BTreeMap<(TargetTriple, WireRustcVersion), Vec<LocalProcMacro>>,
 }
 
-fn fold_pulled_records(
-    pulled: Vec<(&str, BuildRecords)>,
-    options: ExportOptions<'_>,
-) -> stow_types::error::Result<FoldedDelta> {
-    let mut delta = FoldedDelta::default();
-    for (tag, records) in pulled {
+impl FoldedDelta {
+    fn fold(
+        &mut self,
+        tag: &str,
+        records: BuildRecords,
+        options: ExportOptions<'_>,
+    ) -> stow_types::error::Result<()> {
         let disposition = classify_records(&records, options);
         if disposition == RecordDisposition::Ignore {
-            continue;
+            return Ok(());
         }
         // The tag joins the folded set of every slice its records name;
         // a records artifact is immutable per build, so the tag is never
@@ -1057,7 +1070,7 @@ fn fold_pulled_records(
             named.insert(key.clone());
             if disposition == RecordDisposition::Fold {
                 let row = record_to_index_row(record);
-                fold_row(delta.new_rows.entry(key).or_default(), row)?;
+                fold_row(self.new_rows.entry(key).or_default(), row)?;
             }
         }
         for program in &records.local_programs {
@@ -1067,15 +1080,14 @@ fn fold_pulled_records(
             );
             named.insert(key.clone());
             if disposition == RecordDisposition::Fold {
-                delta
-                    .new_programs
+                self.new_programs
                     .entry(key)
                     .or_default()
                     .push(program.clone());
             }
         }
         if named.len() > 1 {
-            delta.shared_tags.insert(
+            self.shared_tags.insert(
                 tag.to_owned(),
                 named
                     .iter()
@@ -1086,27 +1098,19 @@ fn fold_pulled_records(
             );
         }
         for key in named {
-            delta
-                .new_folded
+            self.new_folded
                 .entry(key)
                 .or_default()
                 .insert(tag.to_owned());
         }
         if disposition == RecordDisposition::Fold {
-            delta.new_records.artifacts.extend(records.artifacts);
-            delta
-                .new_records
+            self.new_records.artifacts.extend(records.artifacts);
+            self.new_records
                 .local_programs
                 .extend(records.local_programs);
         }
+        Ok(())
     }
-    if let Some(withdrawals) = options.withdrawals {
-        delta
-            .new_records
-            .artifacts
-            .retain(|record| !withdrawals.contains(&record.bundle_digest));
-    }
-    Ok(delta)
 }
 
 async fn export_pass_with<P, R>(
@@ -1190,20 +1194,29 @@ where
         .collect();
     missing.sort_unstable();
     let pulled_count = missing.len();
-    let per_tag = futures_util::stream::iter(missing.iter().map(|entry| pull_records(entry.2)))
-        .buffered(RECORDS_PULL_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    let delta = fold_pulled_records(
-        missing.iter().map(|entry| entry.2).zip(per_tag).collect(),
-        options,
-    )?;
-
+    // The sorted order determines which build supersedes a tag. Bound
+    // completed records waiting for an earlier pull by the same window.
+    let mut pulls = futures_util::stream::iter(missing.iter().map(|entry| {
+        let tag = entry.2;
+        let pull = pull_records(tag);
+        async move { pull.await.map(|records| (tag, records)) }
+    }))
+    .buffered(RECORDS_PULL_CONCURRENCY);
+    let mut delta = FoldedDelta::default();
+    while let Some((tag, records)) = pulls.try_next().await? {
+        delta.fold(tag, records, options)?;
+    }
+    if let Some(withdrawals) = options.withdrawals {
+        delta
+            .new_records
+            .artifacts
+            .retain(|record| !withdrawals.contains(&record.bundle_digest));
+    }
     Ok(ExportPass {
         slices: merge_exports(
             prev,
             &reset_slices,
-            &delta.new_rows,
+            delta.new_rows,
             &delta.new_programs,
             &delta.new_folded,
             rustc,
@@ -1247,36 +1260,27 @@ struct MergedSliceInput {
     rustc_version: WireRustcVersion,
     rows: Vec<ArtifactIndexRow>,
     folded: Vec<String>,
-    prev_slice: Option<PrevSlice>,
-    reset: bool,
+    prev_slice: Option<DeltaBase>,
+    programs: Vec<LocalProcMacro>,
 }
 
 fn finalize_merged_slice(
     input: MergedSliceInput,
-    incoming_programs: Option<&Vec<LocalProcMacro>>,
     now: &str,
     options: ExportOptions<'_>,
 ) -> stow_types::error::Result<SliceExport> {
-    let programs = merge_local_programs(
-        if input.reset {
-            None
-        } else {
-            input.prev_slice.as_ref()
-        },
-        incoming_programs,
-    )?;
     let (rows, build_scripts) = stow_types::index::partition_build_scripts(input.rows);
     let generation = input
         .prev_slice
         .as_ref()
-        .map_or(1, |slice| slice.index.header.generation + 1);
+        .map_or(1, |slice| slice.header.generation + 1);
     let row_count = u64::try_from(rows.len())
         .map_err(|_| stow_error!("row count {} exceeds u64", rows.len()))?;
     let rustc_full_version = options.rustc_full_version.map(str::to_owned).or_else(|| {
         input
             .prev_slice
             .as_ref()
-            .and_then(|slice| slice.index.header.rustc_full_version.clone())
+            .and_then(|slice| slice.header.rustc_full_version.clone())
     });
     let mut index = ArtifactIndex {
         header: ArtifactIndexHeader {
@@ -1291,17 +1295,17 @@ fn finalize_merged_slice(
         },
         rows,
         build_scripts,
-        local_programs: programs,
+        local_programs: input.programs,
     };
     if let Some(slice) = &input.prev_slice
-        && content_sha256(&index)? == content_sha256(&slice.index)?
+        && content_sha256(&index)? == slice.content_sha256
     {
-        index.header = slice.index.header.clone();
+        index.header = slice.header.clone();
     }
     Ok(SliceExport {
         index,
         folded: input.folded,
-        prev: input.prev_slice.map(|slice| slice.index),
+        prev: input.prev_slice,
         target: input.target,
         rustc_version: input.rustc_version,
     })
@@ -1316,17 +1320,16 @@ fn finalize_merged_slice(
 fn merge_exports(
     mut prev: BTreeMap<(TargetTriple, WireRustcVersion), PrevSlice>,
     reset_slices: &BTreeSet<(TargetTriple, WireRustcVersion)>,
-    new_rows: &BTreeMap<(TargetTriple, WireRustcVersion), RowsByIdentity>,
+    mut new_rows: BTreeMap<(TargetTriple, WireRustcVersion), RowsByIdentity>,
     new_programs: &BTreeMap<(TargetTriple, WireRustcVersion), Vec<LocalProcMacro>>,
     new_folded: &BTreeMap<(TargetTriple, WireRustcVersion), BTreeSet<String>>,
     rustc: &WireRustcVersion,
     options: ExportOptions<'_>,
 ) -> stow_types::error::Result<Vec<SliceExport>> {
     let mut slices = Vec::new();
-    let published: BTreeSet<(TargetTriple, WireRustcVersion)> = prev.keys().cloned().collect();
     let empty = stow_types::records::Withdrawals::default();
     let withdrawals = options.withdrawals.unwrap_or(&empty);
-    let withdrawn_slices: Vec<_> = prev
+    let mut touched: BTreeSet<_> = prev
         .iter()
         .filter(|(_, slice)| {
             slice
@@ -1338,23 +1341,57 @@ fn merge_exports(
         })
         .map(|(key, _)| key.clone())
         .collect();
-    let mut push_slice = |key: &(TargetTriple, WireRustcVersion)| {
+    touched.extend(new_rows.keys().cloned());
+    touched.extend(new_folded.keys().cloned());
+    touched.extend(reset_slices.iter().cloned());
+    for target in CI_TARGET_TRIPLES {
+        let key = (
+            TargetTriple::parse(*target)
+                .map_err(|error| stow_error!("CI_TARGET_TRIPLES entry {target}: {error}"))?,
+            rustc.clone(),
+        );
+        if !prev.contains_key(&key) {
+            touched.insert(key);
+        }
+    }
+    for key in &touched {
         let prev_slice = prev.remove(key);
         let reset = reset_slices.contains(key);
-        let mut merged = RowsByIdentity::default();
-        if !reset && let Some(slice) = prev_slice.as_ref() {
-            for row in slice.index.rows.iter().chain(&slice.index.build_scripts) {
-                fold_row(&mut merged, row.clone())?;
-            }
-        }
-        if let Some(rows) = new_rows.get(key) {
-            for row in rows.values() {
-                fold_row(&mut merged, row.clone())?;
-            }
-        }
-        let mut folded: BTreeSet<String> = prev_slice
-            .as_ref()
-            .map_or_default(|slice| slice.folded.clone());
+        let incoming = new_rows.remove(key).unwrap_or_default();
+        let programs = merge_local_programs(
+            prev_slice.as_ref().filter(|_| !reset),
+            new_programs.get(key),
+        )?;
+        let (merged, mut folded, prev_slice) = if let Some(slice) = prev_slice {
+            let digest = content_sha256(&slice.index)?;
+            let merged = if reset {
+                incoming
+            } else {
+                let mut merged = RowsByIdentity::default();
+                for row in slice
+                    .index
+                    .rows
+                    .into_iter()
+                    .chain(slice.index.build_scripts)
+                    .chain(incoming.into_values())
+                {
+                    fold_row(&mut merged, row)?;
+                }
+                merged
+            };
+            (
+                merged,
+                slice.folded,
+                Some(DeltaBase {
+                    header: slice.index.header,
+                    content_sha256: digest,
+                    encoded: slice.encoded,
+                }),
+            )
+        } else {
+            // Fresh slices have already been folded in build order.
+            (incoming, BTreeSet::new(), None)
+        };
         if let Some(marks) = new_folded.get(key) {
             folded.extend(marks.iter().cloned());
         }
@@ -1369,31 +1406,8 @@ fn merge_exports(
                 .collect(),
             folded: folded.into_iter().collect(),
             prev_slice,
-            reset,
+            programs,
         });
-        Ok::<(), stow_types::error::Error>(())
-    };
-    let mut touched: BTreeSet<&(TargetTriple, WireRustcVersion)> = BTreeSet::new();
-    touched.extend(&withdrawn_slices);
-    touched.extend(new_rows.keys());
-    touched.extend(new_folded.keys());
-    touched.extend(reset_slices.iter());
-    for key in touched {
-        push_slice(key)?;
-    }
-    for target in CI_TARGET_TRIPLES {
-        let key = (
-            TargetTriple::parse(*target)
-                .map_err(|error| stow_error!("CI_TARGET_TRIPLES entry {target}: {error}"))?,
-            rustc.clone(),
-        );
-        if !new_rows.contains_key(&key)
-            && !new_folded.contains_key(&key)
-            && !reset_slices.contains(&key)
-            && !published.contains(&key)
-        {
-            push_slice(&key)?;
-        }
     }
     slices.sort_by(|a, b| {
         slice_order_key(a.target.as_str(), a.rustc_version.as_str()).cmp(&slice_order_key(
@@ -1406,10 +1420,7 @@ fn merge_exports(
         .map_err(|error| stow_error!("format generated_at: {error}"))?;
     slices
         .into_iter()
-        .map(|input| {
-            let incoming = new_programs.get(&(input.target.clone(), input.rustc_version.clone()));
-            finalize_merged_slice(input, incoming, &now, options)
-        })
+        .map(|input| finalize_merged_slice(input, &now, options))
         .collect()
 }
 
@@ -1914,8 +1925,16 @@ async fn write_exported_slice(
     out_dir: &std::path::Path,
     slice: &SliceExport,
 ) -> stow_types::error::Result<IndexExportSummary> {
-    let bytes = stow_shim::encode_index(&slice.index)
-        .map_err(|error| stow_error!("encode index: {error}"))?;
+    let encoded;
+    let bytes = if let Some(base) = &slice.prev
+        && base.header.generation == slice.index.header.generation
+    {
+        &base.encoded
+    } else {
+        encoded = stow_shim::encode_index(&slice.index)
+            .map_err(|error| stow_error!("encode index: {error}"))?;
+        &encoded
+    };
     let channel = slice.index.header.channel();
     let index_name = channel.index_tag(slice.target.as_str(), slice.rustc_version.as_str());
     let folded_name = channel.folded_tag(slice.target.as_str(), slice.rustc_version.as_str());
@@ -1923,7 +1942,7 @@ async fn write_exported_slice(
     let index_file = out_dir.join(&index_name);
     let folded_file = out_dir.join(&folded_name);
     let lookup_file = out_dir.join(&lookup_name);
-    tokio::fs::write(&index_file, &bytes)
+    tokio::fs::write(&index_file, bytes)
         .await
         .map_err(|error| stow_error!("write index {}: {error}", index_file.display()))?;
     tokio::fs::write(&folded_file, serde_json::to_vec(&slice.folded)?)
@@ -1936,9 +1955,7 @@ async fn write_exported_slice(
     // The `.prev` sidecar is the report's delta base — the index
     // this pass extended, captured while the tag still named it.
     if let Some(prev) = &slice.prev {
-        let prev_bytes = stow_shim::encode_index(prev)
-            .map_err(|error| stow_error!("encode previous index: {error}"))?;
-        tokio::fs::write(prev_path(&index_file), &prev_bytes)
+        tokio::fs::write(prev_path(&index_file), &prev.encoded)
             .await
             .map_err(|error| stow_error!("write previous-index sidecar: {error}"))?;
     }
@@ -1952,7 +1969,7 @@ async fn write_exported_slice(
         lookup_file: lookup_name,
         rows: slice.index.header.row_count,
         bytes: bytes.len(),
-        sha256: sha256_digest(&bytes),
+        sha256: sha256_digest(bytes),
         content_sha256: content_sha256(&slice.index)
             .map_err(|error| stow_error!("digest index content: {error}"))?,
         provisional: channel.is_provisional(),
@@ -3468,6 +3485,19 @@ mod tests {
     }
 
     /// The published slice an incremental pass extends.
+    fn previous(index: ArtifactIndex, folded: BTreeSet<String>) -> PrevSlice {
+        PrevSlice {
+            encoded: stow_shim::encode_index(&index).unwrap(),
+            index,
+            folded,
+        }
+    }
+
+    fn delta_base(slice: &SliceExport) -> ArtifactIndex {
+        let base = slice.prev.as_ref().expect("previous index");
+        ArtifactIndex::decode(&base.encoded).unwrap()
+    }
+
     fn prev_index(rows: Vec<ArtifactIndexRow>, generation: i64) -> ArtifactIndex {
         ArtifactIndex {
             header: ArtifactIndexHeader {
@@ -3486,6 +3516,54 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn export_keeps_the_published_layer_for_deltas_and_fold_only_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let rustc = WireRustcVersion::parse(RUSTC).unwrap();
+        let key = (TargetTriple::parse(TARGET).unwrap(), rustc.clone());
+        let index = prev_index(Vec::new(), 7);
+        // Whitespace gives this valid layer a distinct encoding of the same index.
+        let encoded = stow_shim::compress(&serde_json::to_vec_pretty(&index).unwrap()).unwrap();
+        assert_eq!(ArtifactIndex::decode(&encoded).unwrap(), index);
+        for changed in [false, true] {
+            let mut incoming = RowsByIdentity::default();
+            if changed {
+                fold_row(&mut incoming, record_to_index_row(&record("abcd1234"))).unwrap();
+            }
+            let slices = merge_exports(
+                BTreeMap::from([(
+                    key.clone(),
+                    PrevSlice {
+                        index: index.clone(),
+                        encoded: encoded.clone(),
+                        folded: BTreeSet::new(),
+                    },
+                )]),
+                &BTreeSet::new(),
+                BTreeMap::from([(key.clone(), incoming)]),
+                &BTreeMap::new(),
+                &BTreeMap::from([(
+                    key.clone(),
+                    BTreeSet::from([records_tag(RUSTC, "abcd1234", BUILD)]),
+                )]),
+                &rustc,
+                ExportOptions::default(),
+            )
+            .unwrap();
+            let slice = slices.iter().find(|s| s.target.as_str() == TARGET).unwrap();
+            let summary = write_exported_slice(dir.path(), slice).await.unwrap();
+            let path = dir.path().join(summary.index_file);
+            assert_eq!(tokio::fs::read(prev_path(&path)).await.unwrap(), encoded);
+            let bytes = tokio::fs::read(&path).await.unwrap();
+            assert_eq!(bytes != encoded, changed);
+            assert_eq!(ArtifactIndex::decode(&bytes).unwrap(), slice.index);
+            assert_eq!(
+                slice_report_for(&path, false).await.unwrap().is_some(),
+                changed
+            );
+        }
+    }
+
     #[test]
     fn withdraw_from_idle_slice_and_full_fold_without_resurrecting_previous_bytes() {
         let rustc = WireRustcVersion::parse(RUSTC).unwrap();
@@ -3497,10 +3575,10 @@ mod tests {
         for full in [false, true] {
             let prev = BTreeMap::from([(
                 key.clone(),
-                PrevSlice {
-                    index: prev_index(vec![bad.clone(), good.clone()], 3),
-                    folded: BTreeSet::new(),
-                },
+                previous(
+                    prev_index(vec![bad.clone(), good.clone()], 3),
+                    BTreeSet::new(),
+                ),
             )]);
             let mut incoming = BTreeMap::new();
             let mut reset = BTreeSet::new();
@@ -3517,7 +3595,7 @@ mod tests {
             let slices = merge_exports(
                 prev,
                 &reset,
-                &incoming,
+                incoming,
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &rustc,
@@ -3556,13 +3634,7 @@ mod tests {
         let carried = record_to_index_row(&script("aaaa1111", "b5c00001"));
         let mut prev_index = prev_index(vec![record_to_index_row(&record("bbbb2222"))], 3);
         prev_index.build_scripts = vec![carried];
-        let prev = BTreeMap::from([(
-            key.clone(),
-            PrevSlice {
-                index: prev_index,
-                folded: BTreeSet::new(),
-            },
-        )]);
+        let prev = BTreeMap::from([(key.clone(), previous(prev_index, BTreeSet::new()))]);
         let mut new_rows = BTreeMap::<_, RowsByIdentity>::new();
         let rows = new_rows.entry(key.clone()).or_default();
         // The same script published by two nodes, and a fresh one.
@@ -3573,7 +3645,7 @@ mod tests {
         let slices = merge_exports(
             prev,
             &BTreeSet::new(),
-            &new_rows,
+            new_rows,
             &BTreeMap::new(),
             &BTreeMap::new(),
             &rustc,
@@ -3633,7 +3705,7 @@ mod tests {
         let slices = merge_exports(
             BTreeMap::new(),
             &BTreeSet::new(),
-            &BTreeMap::new(),
+            BTreeMap::new(),
             &programs,
             &marks,
             &row.rustc_version,
@@ -3682,13 +3754,13 @@ mod tests {
                 })
             }) as PullFut<'static, BuildRecords>
         };
-        let prev = PrevSlice {
-            index: prev_index(prev_rows, 7),
-            folded: prior
+        let prev = previous(
+            prev_index(prev_rows, 7),
+            prior
                 .iter()
                 .map(|r| records_tag(RUSTC, r.c_metadata.as_str(), BUILD))
                 .collect(),
-        };
+        );
         let folded_prev: Vec<String> = prev.folded.iter().cloned().collect();
         let prev_pulled = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
         let pull_prev = {
@@ -3702,10 +3774,7 @@ mod tests {
                             TargetTriple::parse(TARGET).expect("t"),
                             WireRustcVersion::parse(RUSTC).expect("r"),
                         ),
-                        PrevSlice {
-                            index: prev.index.clone(),
-                            folded: prev.folded.clone(),
-                        },
+                        previous(prev.index.clone(), prev.folded.clone()),
                     ))
                 } else {
                     None
@@ -3760,7 +3829,7 @@ mod tests {
         // The stamp extends the published slice's sequence, and the
         // report's delta base rides along.
         assert_eq!(slice.index.header.generation, 8);
-        assert_eq!(slice.prev.as_ref().expect("prev index").rows.len(), 2);
+        assert_eq!(delta_base(slice).rows.len(), 2);
     }
 
     /// Every supported target must have a signed slice for the pass's
@@ -3836,10 +3905,10 @@ mod tests {
                         TargetTriple::parse(target).expect("target"),
                         WireRustcVersion::parse(RUSTC).expect("rustc"),
                     ),
-                    PrevSlice {
-                        index: prev_index(vec![], 1),
-                        folded: [records_tag(RUSTC, "aaaa1111", BUILD)].into(),
-                    },
+                    previous(
+                        prev_index(vec![], 1),
+                        [records_tag(RUSTC, "aaaa1111", BUILD)].into(),
+                    ),
                 )))
             })
                 as PullFut<'static, Option<((TargetTriple, WireRustcVersion), PrevSlice)>>
@@ -3889,10 +3958,10 @@ mod tests {
         first.bundle_size = 1;
         let mut second = record("aaaa1111");
         second.bundle_size = 2;
-        let prev = PrevSlice {
-            index: prev_index(vec![record_to_index_row(&first)], 7),
-            folded: [records_tag(RUSTC, "aaaa1111", build(1))].into(),
-        };
+        let prev = previous(
+            prev_index(vec![record_to_index_row(&first)], 7),
+            [records_tag(RUSTC, "aaaa1111", build(1))].into(),
+        );
         let pull_prev = {
             let folded_tag_name = folded_tag_name.clone();
             move |tag: &str| {
@@ -3902,10 +3971,7 @@ mod tests {
                             TargetTriple::parse(TARGET).expect("t"),
                             WireRustcVersion::parse(RUSTC).expect("r"),
                         ),
-                        PrevSlice {
-                            index: prev.index.clone(),
-                            folded: prev.folded.clone(),
-                        },
+                        previous(prev.index.clone(), prev.folded.clone()),
                     ))
                 } else {
                     None
@@ -4088,10 +4154,7 @@ mod tests {
                         TargetTriple::parse(TARGET).expect("target"),
                         WireRustcVersion::parse(RUSTC).expect("rustc"),
                     ),
-                    PrevSlice {
-                        index: index.clone(),
-                        folded: folded.clone(),
-                    },
+                    previous(index.clone(), folded.clone()),
                 )
             });
             Box::pin(async move { Ok(got) }) as PullFut<'static, PrevPullOut>
@@ -5396,10 +5459,10 @@ mod tests {
                             TargetTriple::parse(target).expect("target"),
                             WireRustcVersion::parse(rustc_str).expect("rustc"),
                         ),
-                        PrevSlice {
-                            index: stored_indexes[&itag].clone(),
-                            folded: folded.iter().cloned().collect(),
-                        },
+                        previous(
+                            stored_indexes[&itag].clone(),
+                            folded.iter().cloned().collect(),
+                        ),
                     )
                 });
                 Box::pin(async move { Ok(got) })
@@ -5460,7 +5523,7 @@ mod tests {
         let slices = merge_exports(
             BTreeMap::new(),
             &BTreeSet::new(),
-            &BTreeMap::new(),
+            BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &rustc,
@@ -5987,7 +6050,7 @@ mod tests {
                             TargetTriple::parse(TARGET).expect("target"),
                             WireRustcVersion::parse(RUSTC).expect("rustc"),
                         ),
-                        PrevSlice { index: idx, folded },
+                        previous(idx, folded),
                     )
                 }))
             }) as PullFut<'static, _>
@@ -6035,9 +6098,7 @@ mod tests {
             "old PRERELEASE_A rows must be evicted on respin"
         );
         assert_eq!(
-            slice2.prev.as_ref().expect("prev sidecar").rows[0]
-                .c_metadata
-                .as_str(),
+            delta_base(slice2).rows[0].c_metadata.as_str(),
             "aaaa1111",
             "prev sidecar keeps pre-respin rows so delta report retires them"
         );
@@ -6057,13 +6118,7 @@ mod tests {
             &rustc,
             PRERELEASE_A,
             false,
-            vec![(
-                target,
-                PrevSlice {
-                    index: prov_index,
-                    folded: BTreeSet::from([tag.clone()]),
-                },
-            )],
+            vec![(target, previous(prov_index, BTreeSet::from([tag.clone()])))],
         )
         .expect("promote matching");
 
@@ -6102,13 +6157,7 @@ mod tests {
             &rustc,
             PRERELEASE_B,
             false,
-            vec![(
-                target,
-                PrevSlice {
-                    index: prov_index,
-                    folded: BTreeSet::from([tag.clone()]),
-                },
-            )],
+            vec![(target, previous(prov_index, BTreeSet::from([tag.clone()])))],
         )
         .expect("discard respin");
 

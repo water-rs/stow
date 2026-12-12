@@ -2424,14 +2424,11 @@ impl Graph {
                 .members(of.id)
                 .map(|(key, mask)| (*key, mask)),
         );
-        let stale: Vec<IdKey> = held
-            .iter()
-            .filter(|&(key, &mask)| mask != 0 && !next.contains_key(key))
-            .map(|(&key, _)| key)
-            .collect();
         let mut flips = 0;
-        for key in stale {
-            flips += self.set_published(of.id, key, held[&key], 0);
+        for (&key, &mask) in &held {
+            if mask != 0 && !next.contains_key(&key) {
+                flips += self.set_published(of.id, key, mask, 0);
+            }
         }
         for (key, mask) in next {
             let old = held.get(&key).copied().unwrap_or(0);
