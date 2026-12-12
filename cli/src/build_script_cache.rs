@@ -28,16 +28,18 @@
 //! - On a cache miss of an eligible crates.io build script, the daemon runs
 //!   the real binary inside a tightly confined `heel::Sandbox<heel::DenyAll>`
 //!   with `DenialRecorder` active (`audit_file_read_denials = true`):
-//!   - If the confined execution exits 0 with zero denials and neither
-//!     `stdout` nor `stderr` exceeds the 8 MiB capture cap, the daemon records
-//!     the result (`stdout`, `stderr`, `OUT_DIR`, `rerun-if-changed`,
+//!   - If the confined execution exits 0 with zero denials, emits no
+//!     `cargo:error=` / `cargo::error=` directive, and neither `stdout` nor
+//!     `stderr` exceeds the 8 MiB capture cap, the daemon records the result
+//!     (`stdout`, `stderr`, `OUT_DIR`, `rerun-if-changed`,
 //!     `rerun-if-env-changed`) under a per-slot exclusive file lock and returns
 //!     `Hit { stdout, stderr }` directly to the thin-client wrapper.
-//!   - If any external access is denied, the confined run fails, output is
-//!     truncated, or confinement fails after preparing `OUT_DIR`, the daemon
-//!     cleans partial outputs, restores any pre-existing `OUT_DIR` contents
-//!     from a sibling backup directory without caching, and returns
-//!     `Passthrough` so the wrapper runs the real binary normally.
+//!   - If any external access is denied, the confined run fails, emits a
+//!     `cargo:error=` / `cargo::error=` directive, output is truncated, or
+//!     confinement fails after preparing `OUT_DIR`, the daemon cleans partial
+//!     outputs, restores any pre-existing `OUT_DIR` contents from a sibling
+//!     backup directory without caching, and returns `Passthrough` so the
+//!     wrapper runs the real binary normally.
 //!   - On platforms or environments where `heel` denial recording is
 //!     unavailable (e.g. Windows), the daemon leaves `OUT_DIR` untouched and
 //!     fails closed to `Passthrough`.
@@ -597,11 +599,13 @@ fn resolve_eligible_inputs(
 ///    hash `DEP_*` paths, and serve a cached entry if present and valid.
 /// 2. On cache miss, execute the build script inside a tightly confined
 ///    `heel::Sandbox<heel::DenyAll>` with `DenialRecorder` enabled:
-///    - Exit 0, zero denials, not truncated -> record into cache and return
-///      `Hit { stdout, stderr }` directly (no double execution).
-///    - Denials non-empty, non-zero exit, or truncated -> clean any partial
-///      outputs in `OUT_DIR`, restore any pre-existing `OUT_DIR` contents from
-///      the sibling backup, do not cache, and return `Passthrough`.
+///    - Exit 0, zero denials, no `cargo:error=` / `cargo::error=` directive,
+///      not truncated -> record into cache and return `Hit { stdout, stderr }`
+///      directly (no double execution).
+///    - Denials non-empty, non-zero exit, `cargo:error=` / `cargo::error=`
+///      emitted, or truncated -> clean any partial outputs in `OUT_DIR`,
+///      restore any pre-existing `OUT_DIR` contents from the sibling backup,
+///      do not cache, and return `Passthrough`.
 ///    - Platform/environment cannot track denials safely -> preserve any
 ///      pre-existing `OUT_DIR` contents and fail closed to `Passthrough`.
 #[allow(clippy::too_many_arguments)]
@@ -663,7 +667,7 @@ pub async fn handle_build_script_plan(
             stderr,
             truncated,
             denials,
-        } if status.success() && denials.is_empty() && !truncated => {
+        } if confined_run_succeeded_cleanly(status, &stdout, truncated, &denials) => {
             let stdout_for_record = stdout.clone();
             let stderr_for_record = stderr.clone();
             let prepared_for_record = prepared.clone();
@@ -949,6 +953,11 @@ fn try_record_build_script(
     stdout: &[u8],
     stderr: &[u8],
 ) -> stow_types::error::Result<()> {
+    if has_cargo_error_directive(stdout) {
+        return Err(stow_types::stow_error!(
+            "build script emitted a cargo error directive"
+        ));
+    }
     let directives = parse_rerun_directives(stdout);
     let external_rerun_files = collect_external_rerun_files(
         bs_cache,
@@ -1328,6 +1337,9 @@ fn try_materialize_hit(
         return Ok(None);
     }
     if manifest.out_dir_pinned && manifest.recorded_out_dir != current_out_dir_str {
+        return Ok(None);
+    }
+    if has_cargo_error_directive(&manifest.stdout_template) {
         return Ok(None);
     }
     for recorded in &manifest.rerun_env_vars {
@@ -1806,6 +1818,37 @@ fn is_executable_file(_path: &Path) -> stow_types::error::Result<bool> {
 struct RerunDirectives {
     rerun_if_changed: Vec<String>,
     rerun_if_env_changed: Vec<String>,
+}
+
+/// Whether `stdout` contains a Cargo build-script error directive
+/// (`cargo::error=...` or `cargo:error=...`).
+///
+/// Cargo treats any such directive as a build failure even when the build
+/// script exits with status `0` (for example `ort-sys` when a download fails
+/// inside the network-denied confinement sandbox).
+fn has_cargo_error_directive(stdout: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stdout);
+    text.lines().any(|raw_line| {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let Some(rest) = line
+            .strip_prefix("cargo::")
+            .or_else(|| line.strip_prefix("cargo:"))
+        else {
+            return false;
+        };
+        matches!(rest.split_once('='), Some(("error", _)))
+    })
+}
+
+/// Whether a confined build-script execution succeeded cleanly and may be
+/// committed to `OUT_DIR` and cached.
+fn confined_run_succeeded_cleanly(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    truncated: bool,
+    denials: &[String],
+) -> bool {
+    status.success() && !truncated && denials.is_empty() && !has_cargo_error_directive(stdout)
 }
 
 fn parse_rerun_directives(stdout: &[u8]) -> RerunDirectives {
@@ -3273,10 +3316,11 @@ async fn run_confined_build_script(
         &result,
         ConfinedRunResult::Executed {
             status,
-            truncated: false,
+            stdout,
+            truncated,
             denials,
             ..
-        } if status.success() && denials.is_empty()
+        } if confined_run_succeeded_cleanly(*status, stdout, *truncated, denials)
     );
     if succeeded_cleanly {
         if let Err(error) = smol::unblock(move || out_dir_backup.commit()).await {
@@ -5344,6 +5388,98 @@ mod tests {
         assert!(
             !out_dirty.join("partial.txt").exists(),
             "partial OUT_DIR files from a denied confined run must be cleaned before Passthrough"
+        );
+    }
+
+    #[test]
+    fn cargo_error_directive_detection_handles_legacy_modern_and_crlf() {
+        assert!(super::has_cargo_error_directive(
+            b"cargo::warning=heads up\ncargo::error=download failed\n"
+        ));
+        assert!(super::has_cargo_error_directive(
+            b"cargo:error=legacy error\r\n"
+        ));
+        assert!(!super::has_cargo_error_directive(
+            b"cargo::warning=just a warning\ncargo:rustc-cfg=ok\n"
+        ));
+        assert!(!super::has_cargo_error_directive(
+            b"not-a-directive cargo::error=ignored\n"
+        ));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn confined_exit_zero_with_cargo_error_directive_falls_back_to_passthrough_and_restores_out_dir()
+     {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("cache");
+        let target_dir = tmp.path().join("target");
+        let manifest_dir = tmp.path().join("registry/src/index/ort-sys-2.0.0-rc.12");
+        let build_dir = target_dir.join("debug/build/ort-sys-deadbeef");
+        let out_dir = build_dir.join("out");
+        let exe = build_dir.join("build_script_build.stow-real");
+        for dir in [&manifest_dir, &out_dir] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        std::fs::write(out_dir.join("prior.txt"), b"prior-content\n").expect("prior");
+        write_executable_shell_script(
+            &exe,
+            "#!/bin/sh\necho partial > \"$OUT_DIR/partial.txt\"\necho \"cargo::error=failed to download prebuilt binaries\"\nexit 0\n",
+        );
+
+        let config = test_config(&cache_dir, true);
+        let bs_cache = BuildScriptDaemonCache::default();
+        let cc_cache = CcDaemonCache::default();
+        let toolchain = std::sync::Arc::new(test_toolchain_async(tmp.path()).await);
+        let sources = registry_sources();
+        let roots = OutputRoots::new(target_dir, None);
+        let mut env = base_env(&manifest_dir, &out_dir);
+        env.push((OsString::from("PATH"), OsString::from("/usr/bin:/bin")));
+
+        let decision = super::handle_build_script_plan(
+            config.clone(),
+            bs_cache.clone(),
+            cc_cache.clone(),
+            std::sync::Arc::clone(&toolchain),
+            sources.clone(),
+            roots.clone(),
+            exe.clone(),
+            Vec::new(),
+            env.clone(),
+            manifest_dir.clone(),
+        )
+        .await;
+
+        assert!(
+            matches!(decision, BuildScriptPlanDecision::Passthrough),
+            "exit-0 build script emitting cargo::error= must fall back to Passthrough"
+        );
+        assert!(
+            !out_dir.join("partial.txt").exists(),
+            "partial OUT_DIR files from a cargo::error= confined run must be cleaned"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("prior.txt")).expect("prior restored"),
+            b"prior-content\n"
+        );
+
+        // Second invocation must still fall back to Passthrough (nothing cached).
+        let second = super::handle_build_script_plan(
+            config,
+            bs_cache,
+            cc_cache,
+            toolchain,
+            sources,
+            roots,
+            exe,
+            Vec::new(),
+            env,
+            manifest_dir,
+        )
+        .await;
+        assert!(
+            matches!(second, BuildScriptPlanDecision::Passthrough),
+            "cargo::error= confined run must not populate the build-script cache"
         );
     }
 
