@@ -209,7 +209,7 @@ mod tests {
     fn index_page_cites_the_audit_for_its_numbers() {
         let html = render();
         assert!(html.contains(AUDIT_URL));
-        for figure in ["4.90×", "15.89×", "75.5 s", "420.6 s", "44.1 s floor"] {
+        for figure in ["5.10×", "17.36×", "67.8 s", "402.6 s", "42.6 s floor"] {
             assert!(html.contains(figure), "rendered page shows {figure}");
         }
     }

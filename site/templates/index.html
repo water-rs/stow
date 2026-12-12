@@ -45,19 +45,19 @@
           <h2 id="numbers-title" class="label">Measured</h2>
           <div class="figures">
             <div class="figure">
-              <p class="figure-value">4.90×</p>
+              <p class="figure-value">5.10×</p>
               <p class="figure-caption">median faster warm build across 13 popular Rust projects</p>
             </div>
             <div class="figure">
-              <p class="figure-value">15.89×</p>
-              <p class="figure-caption">best case (<code>fd</code>): 54.6 s of cargo becomes 3.4 s</p>
+              <p class="figure-value">17.36×</p>
+              <p class="figure-caption">best case (<code>fd</code>): 52.3 s of cargo becomes 3.0 s</p>
             </div>
             <div class="figure">
-              <p class="figure-value">75.5 s</p>
-              <p class="figure-caption">the whole suite with stow — 420.6 s with plain cargo, 44.1 s floor</p>
+              <p class="figure-value">67.8 s</p>
+              <p class="figure-caption">the whole suite with stow — 402.6 s with plain cargo, 42.6 s floor</p>
             </div>
           </div>
-          <p class="footnote">Cold <code>cargo build</code> against <code>stow build</code> with a warm local CoW cache (clean <code>target/</code>, workspace sources touched so first-party code recompiles apples-to-apples with floor; 65.2 s / 5.57× median on untouched checkouts), 13 popular Rust projects, one 4-core Linux machine with default <code>heel</code> <code>protect</code> isolation, <code>dev</code> profile. Method and every row: <a href="{{ audit_url }}">the acceleration audit</a>.</p>
+          <p class="footnote">Cold <code>cargo build</code> against <code>stow build</code> with a warm local CoW cache (clean <code>target/</code>, workspace sources touched so first-party code recompiles apples-to-apples with floor; 58.5 s / 6.17× median on untouched checkouts), 13 popular Rust projects, one 4-core Linux machine with default <code>heel</code> <code>protect</code> isolation, <code>dev</code> profile. Method and every row: <a href="{{ audit_url }}">the acceleration audit</a>.</p>
         </div>
       </section>
 
