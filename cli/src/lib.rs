@@ -2204,6 +2204,7 @@ pub(crate) fn classify_with_invocation_env(
         .custom_target
         .as_ref()
         .and_then(|spec| spec.spec_path.as_deref())
+        .and_then(Path::to_str)
         .unwrap_or(target);
     match parsed.unit_class(source, invocation_env.primary_package, target) {
         UnitClass::Keyed {
@@ -3603,7 +3604,7 @@ struct LocalOnlyPreparation {
 pub(crate) struct ResolvedCacheTarget {
     pub(crate) cache_target: String,
     pub(crate) custom_spec_digest: Option<[u8; 32]>,
-    spec_path: Option<String>,
+    spec_path: Option<PathBuf>,
 }
 
 fn resolve_custom_target_json_path(
@@ -3708,15 +3709,12 @@ pub(crate) async fn resolve_cache_target(
         let digest = file_hashes
             .hash_file(&path)
             .map_err(|error| format!("hash custom target spec {}: {error}", path.display()))?;
+        path.to_str().ok_or("non-UTF-8 target path")?;
         let hex_digest = hex::encode(digest);
         Ok(ResolvedCacheTarget {
             cache_target: format!("custom-{}", &hex_digest[..16]),
             custom_spec_digest: Some(digest),
-            spec_path: Some(
-                path.into_os_string()
-                    .into_string()
-                    .map_err(|_| "non-UTF-8 target path")?,
-            ),
+            spec_path: Some(path),
         })
     })
     .await
