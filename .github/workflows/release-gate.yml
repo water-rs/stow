@@ -446,7 +446,7 @@ jobs:
     if: github.ref_type != 'tag' && needs.scope.outputs.run-preheat-cost == 'true'
     name: Preheat cost (${{ matrix.family }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -502,19 +502,19 @@ jobs:
   # The production wave's size (stow#775, stow#1820): how many distinct nodes
   # the production preheat lanes submit, which the monthly projection scales
   # the sharded preheat-cost reports' measured per-node costs to. Sharded
-  # across `top-binaries` plus 4 disjoint round-robin slices of
+  # across `top-binaries` plus disjoint round-robin slices of
   # `preheat/projects.toml` so every project resolves concurrently and the
-  # projection merges and deduplicates all 5 lanes identically.
+  # projection merges and deduplicates all lanes identically.
   production-wave:
     needs: [resolve, scope, tools]
     if: github.ref_type != 'tag' && needs.scope.outputs.run-production-wave == 'true'
     name: Production wave (${{ matrix.shard }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 55
+    timeout-minutes: ${{ matrix.shard == 'top-binaries' && 55 || 90 }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [top-binaries, projects-1, projects-2, projects-3, projects-4]
+        shard: [top-binaries, projects-1, projects-2, projects-3, projects-4, projects-5, projects-6, projects-7, projects-8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -534,7 +534,7 @@ jobs:
           STOW_PRODUCTION_WAVE_WORK_DIR: ${{ runner.temp }}/stow-production-wave
           STOW_RESOLVE_CONCURRENCY: 16
       # Each shard uploads its single lane's `plan.json` and `exit`; the
-      # monthly projection job downloads all 5 into `lanes/<NN>-<lane>/` and
+      # monthly projection job downloads them into `lanes/<NN>-<lane>/` and
       # runs `stow-admin preheat cost production` to deduplicate across them.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -641,24 +641,10 @@ jobs:
           path: ${{ runner.temp }}/preheat-cost/windows
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: production-wave-lane-top-binaries
-          path: ${{ runner.temp }}/production-wave/lanes
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: production-wave-lane-projects-1
-          path: ${{ runner.temp }}/production-wave/lanes
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: production-wave-lane-projects-2
-          path: ${{ runner.temp }}/production-wave/lanes
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: production-wave-lane-projects-3
-          path: ${{ runner.temp }}/production-wave/lanes
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: production-wave-lane-projects-4
-          path: ${{ runner.temp }}/production-wave/lanes
+          pattern: production-wave-lane-*
+          path: ${{ runner.temp }}/production-wave/artifacts
+      - name: Check every production lane against the matrix
+        run: scripts/production-wave.sh --collect "${{ runner.temp }}/production-wave"
       - name: Count deduplicated production wave and project monthly Cloudflare quotas
         run: |
           set -euo pipefail

@@ -692,7 +692,7 @@ fn preheat_cost_settle_projects_and_affected_rules_stay_aligned() {
 fn release_gate_projects_monthly_cloudflare_quotas() {
     let wf = load_yaml(".github/workflows/release-gate.yml");
 
-    // `production-wave` shards across `top-binaries` and 4 disjoint slices of
+    // `production-wave` shards across `top-binaries` and disjoint slices of
     // `preheat/projects.toml` without fail-fast.
     assert_eq!(
         at(&wf, "jobs.production-wave.strategy.fail-fast")
@@ -700,20 +700,28 @@ fn release_gate_projects_monthly_cloudflare_quotas() {
             .as_deref(),
         Some("false")
     );
-    let wave_shards: BTreeSet<String> =
-        string_list(at(&wf, "jobs.production-wave.strategy.matrix.shard"))
-            .into_iter()
-            .collect();
-    assert_eq!(
-        wave_shards,
-        BTreeSet::from([
-            "top-binaries".to_owned(),
-            "projects-1".to_owned(),
-            "projects-2".to_owned(),
-            "projects-3".to_owned(),
-            "projects-4".to_owned(),
-        ])
-    );
+    let wave_shards = string_list(at(&wf, "jobs.production-wave.strategy.matrix.shard"));
+    assert_eq!(wave_shards[0], "top-binaries");
+    assert!(wave_shards.len() > 1);
+    for (index, name) in wave_shards.iter().enumerate().skip(1) {
+        assert_eq!(name, &format!("projects-{index}"));
+    }
+    let projection = steps_of(&wf, "jobs.projection.steps");
+    let download = projection
+        .iter()
+        .position(|step| {
+            at(step, "with.pattern").map(scalar).as_deref() == Some("production-wave-lane-*")
+        })
+        .expect("download all production wave artifacts");
+    assert!(at(&projection[download], "with.merge-multiple").is_none());
+    let collect = projection
+        .iter()
+        .position(|step| {
+            field(step, "run")
+                .is_some_and(|run| scalar(run).contains("production-wave.sh --collect"))
+        })
+        .expect("check the downloaded lanes against the matrix");
+    assert!(download < collect);
 
     // `projection` enforces monthly Cloudflare DO (90%) and Worker (80%)
     // allowances over the sharded traffic-cost, preheat-cost, and

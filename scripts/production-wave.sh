@@ -30,10 +30,8 @@
 # count refuses.
 #
 # Tunables (env):
-#   STOW_PRODUCTION_WAVE_SHARD     which shard to run (default "all"; one of
-#                                  all, top-binaries, projects-1, projects-2,
-#                                  projects-3, projects-4; also selectable via
-#                                  `--shard <shard>`)
+#   STOW_PRODUCTION_WAVE_SHARD     all (default) or one release-gate matrix
+#                                  shard; also selectable via --shard
 #   STOW_PRODUCTION_WAVE_WORK_DIR  work dir instead of a fresh mktemp
 #                                  (must be empty)
 #   STOW_PRODUCTION_WAVE_LIMIT     --limit of `preheat top-binaries`
@@ -63,6 +61,35 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREHEAT_ADMIN_WORKFLOW="$REPO_ROOT/.github/workflows/preheat-admin.yml"
 LANE_DEADLINE="${STOW_PRODUCTION_WAVE_DEADLINE:-5400}"
 
+# The release matrix owns the partition. Download artifacts into separate
+# directories so a misplaced lane cannot overwrite the right lane.
+matrix="$(yq -o=json -I=0 '.jobs.production-wave.strategy.matrix.shard' "$REPO_ROOT/.github/workflows/release-gate.yml")"
+if [ "${1:-}" = --collect ]; then
+    [ "$#" -eq 2 ] || { echo "expected --collect <wave directory>" >&2; exit 1; }
+    exec python3 - "$2" "$matrix" <<'PY'
+import json, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+artifacts = root / "artifacts"
+expected = {f"production-wave-lane-{name}": f"{i:02}-{name}"
+            for i, name in enumerate(json.loads(sys.argv[2]), 1)}
+actual = {p.name for p in artifacts.iterdir()}
+if actual != expected.keys():
+    sys.exit(f"production wave artifact mismatch: {sorted(actual ^ expected.keys())}")
+lanes = root / "lanes"
+lanes.mkdir()
+for artifact, name in expected.items():
+    source = artifacts / artifact
+    lane = source / name
+    if list(source.iterdir()) != [lane]:
+        sys.exit(f"{artifact} must contain only {name}")
+    if (lane / "exit").read_text().strip() != "0" or not (lane / "plan.json").stat().st_size:
+        sys.exit(f"{name} failed or has no plan")
+    lane.rename(lanes / name)
+PY
+fi
+
 SHARD="${STOW_PRODUCTION_WAVE_SHARD:-all}"
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -81,13 +108,11 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
-case "$SHARD" in
-    all|top-binaries|projects-1|projects-2|projects-3|projects-4) ;;
-    *)
-        echo "[production-wave] ERROR: unknown shard '$SHARD' (expected: all, top-binaries, projects-1..4)" >&2
-        exit 1
-        ;;
-esac
+if [ "$SHARD" != all ]; then
+    project_shards="$(jq -er --arg shard "$SHARD" '
+        if index($shard) then length - 1 else error("unknown shard: " + $shard) end
+    ' <<<"$matrix")"
+fi
 
 export RUSTUP_TOOLCHAIN="${STOW_E2E_TOOLCHAIN:-stable}"
 
@@ -280,11 +305,11 @@ case "$SHARD" in
         start_lane 01 top-binaries top-binaries \
             --targets "$TARGETS" --rustc-version "$RUSTC_VERSION" --limit "$LIMIT"
         ;;
-    projects-1|projects-2|projects-3|projects-4)
+    projects-*)
         shard_num="${SHARD#projects-}"
-        shard_order="0$((shard_num + 1))"
+        printf -v shard_order '%02d' "$((shard_num + 1))"
         shard_file="$WORK_DIR/projects-${shard_num}.toml"
-        write_projects_shard "$shard_num" 4 "$shard_file"
+        write_projects_shard "$shard_num" "$project_shards" "$shard_file"
         start_lane "$shard_order" "$SHARD" projects submit \
             --file "$shard_file" \
             --targets "$TARGETS" --rustc-version "$RUSTC_VERSION"
