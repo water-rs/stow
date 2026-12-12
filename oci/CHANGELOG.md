@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/water-rs/stow/compare/oci/v0.22.6...oci/v0.22.7) - 2026-12-12
+
+### Added
+
+- *(ci)* decouple component versions and scope release certification on demand
+
+### Other
+
+- make rustc arg parsing fail-closed and harden public serve gates
+
 ## [0.22.0](https://github.com/water-rs/stow/compare/oci/v0.21.17...oci/v0.22.0) - 2026-11-30
 
 ### Other

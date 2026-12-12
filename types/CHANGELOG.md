@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0](https://github.com/water-rs/stow/compare/types/v0.22.6...types/v0.23.0) - 2026-12-12
+
+### Added
+
+- *(ci)* decouple component versions and scope release certification on demand
+
+### Fixed
+
+- *(operations)* withdraw invalid bundles from indexes and build markers
+- *(stow-types)* [**breaking**] bind shared artifacts to compiler and build script inputs
+- *(types,edge,site)* [**breaking**] project terminal Failed task state and gate request submission until features load
+- *(cli)* resolve Linux build-script confinement, direct dep-info, OUT_DIR env-deps, and cdylib caching
+- *(types,cli)* allow Cargo -vv --cap-lints warn for public cache serving
+- *(cli)* harden remote bucket portability, multi-tier consistency, and confined build-script caching
+- *(cli)* capture and replay rustc unused_extern JSON on cache hits
+
+### Other
+
+- Merge pull request #1928 from water-rs/fix/1922-out-dir-protocol-bucket-schema
+- Merge remote-tracking branch 'origin/main' into fix/1881-bucket-portability-and-build-script-cache
+- decouple local/bucket rustc fingerprints, isolate clippy-driver cache, and replay full stderr
+- make rustc arg parsing fail-closed and harden public serve gates
+- Track rustc env-deps in cache and spill long Windows rustc argv to @rsp
+
 ## [0.22.6](https://github.com/water-rs/stow/compare/types/v0.22.5...types/v0.22.6) - 2026-12-04
 
 ### Fixed
