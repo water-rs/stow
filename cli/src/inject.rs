@@ -1,3 +1,6 @@
+#[cfg(unix)]
+pub(crate) mod closure;
+
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::time::UNIX_EPOCH;
@@ -157,7 +160,7 @@ fn set_served_mode(
 pub async fn materialize_original_outputs_gated(
     out_dir: &std::path::Path,
     bundle: &CachedArtifactBundle,
-    writers: OutputDirWriters,
+    #[cfg(unix)] copies: Option<&closure::ClosureCopies>,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     for file in &bundle.outputs {
@@ -169,13 +172,33 @@ pub async fn materialize_original_outputs_gated(
             ));
         }
         let original_path = closure_output_path(out_dir, bundle, file)?;
-        materialize_bundle_output_paths(
+        #[cfg(unix)]
+        if let Some(copies) = copies
+            && matches!(
+                file.media_type.as_str(),
+                stow_types::bundle::STOW_RLIB_MEDIA_TYPE
+                    | stow_types::bundle::STOW_RMETA_MEDIA_TYPE
+            )
+            && let Ok(unit) = stow_types::cargo_layout::UnitDir::new(out_dir)
+            && unit.layout() == stow_types::cargo_layout::Layout::BuildUnit
+        {
+            copies
+                .materialize(
+                    unit.profile_dir(),
+                    &source_path,
+                    &original_path,
+                    &bundle.compile_key,
+                    &file.sha256,
+                )
+                .await?;
+            continue;
+        }
+        write_cached_output_gated(
             &source_path,
             &original_path,
-            None,
-            file.sha256.as_str(),
+            Some(&file.sha256),
             is_build_script(file),
-            writers,
+            OutputDirWriters::StowOnly,
             exec_write_gate,
         )
         .await?;
@@ -473,40 +496,6 @@ async fn write_cached_output_gated(
             output = %output_path.display(),
             "cached artifact already materialized in target"
         );
-    }
-    Ok(())
-}
-
-async fn materialize_bundle_output_paths(
-    source_path: &std::path::Path,
-    output_path: &std::path::Path,
-    additional_output_path: Option<&std::path::Path>,
-    expected_sha256: &str,
-    executable: bool,
-    writers: OutputDirWriters,
-    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
-) -> stow_types::error::Result<()> {
-    write_cached_output_gated(
-        source_path,
-        output_path,
-        Some(expected_sha256),
-        executable,
-        writers,
-        exec_write_gate,
-    )
-    .await?;
-    if let Some(additional_output_path) = additional_output_path
-        && additional_output_path != output_path
-    {
-        write_cached_output_gated(
-            source_path,
-            additional_output_path,
-            Some(expected_sha256),
-            executable,
-            writers,
-            exec_write_gate,
-        )
-        .await?;
     }
     Ok(())
 }
@@ -1391,6 +1380,99 @@ mod tests {
             verified_marker_policy: None,
             _lease_lock: lease_lock,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_unit_closures_share_only_the_verified_copy() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("debug");
+        let name = "libitoa-0123abcd.rmeta";
+        let mut bundle = semantic_test_bundle(root.path().join("cache"), root.path(), name);
+        let source = bundle.output_source_path(&bundle.outputs[0]);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"first").unwrap();
+        bundle.outputs[0].sha256 = hex::encode(sha2::Sha256::digest(b"first"));
+        let copies = super::closure::ClosureCopies::default();
+        let gate = crate::wrapper_shim::ExecWriteGate::default();
+        let units: Vec<_> = (0..16)
+            .map(|i| profile.join(format!("build/unit/{i:016x}/out")))
+            .collect();
+        let serve = async |out: &Path| {
+            super::materialize_original_outputs_gated(out, &bundle, Some(&copies), &gate).await
+        };
+        futures_util::future::try_join_all(units.iter().map(|out| serve(out)))
+            .await
+            .unwrap();
+        let first = units[0].join(name);
+        let copy = first.canonicalize().unwrap();
+        assert!(copy.starts_with(profile.canonicalize().unwrap().join(".stow-closure")));
+        assert_ne!(
+            fs::metadata(&source).unwrap().ino(),
+            fs::metadata(&copy).unwrap().ino()
+        );
+        for out in &units {
+            let alias = out.join(name);
+            assert!(fs::read_link(&alias).unwrap().is_relative());
+            assert_eq!(alias.canonicalize().unwrap(), copy);
+        }
+        let stamp = crate::artifact_cache::materialized_file_stamp(&first).unwrap();
+        serve(&units[1]).await.unwrap();
+        assert_eq!(
+            stamp,
+            crate::artifact_cache::materialized_file_stamp(&first).unwrap()
+        );
+        fs::write(&first, b"wrong").unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"first");
+        serve(&units[1]).await.unwrap();
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        let deps = profile.join("deps");
+        serve(&deps).await.unwrap();
+        assert!(fs::symlink_metadata(deps.join(name)).unwrap().is_file());
+        fs::write(&source, b"other").unwrap();
+        bundle.outputs[0].sha256 = hex::encode(sha2::Sha256::digest(b"other"));
+        super::materialize_original_outputs_gated(&units[1], &bundle, Some(&copies), &gate)
+            .await
+            .unwrap();
+        fs::remove_file(&source).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(units[1].join(name)).unwrap(), b"other");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closure_rejects_a_redirected_store_and_a_bad_source() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("debug");
+        let out = profile.join("build/unit/0123456789abcdef/out");
+        let alias = out.join("libdep-0123abcd.rlib");
+        let source = root.path().join("source");
+        std::fs::write(&source, b"bad").unwrap();
+        let expected = hex::encode(sha2::Sha256::digest(b"good"));
+        let copies = super::closure::ClosureCopies::default();
+        let serve = || copies.materialize(&profile, &source, &alias, "compile-key", &expected);
+        assert!(
+            serve()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("digest mismatch")
+        );
+        assert!(!alias.is_symlink());
+        std::fs::write(&source, b"good").unwrap();
+        serve().await.unwrap();
+        let store = profile.join(".stow-closure");
+        std::fs::rename(&store, root.path().join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("outside"), store).unwrap();
+        assert!(
+            serve()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("invalid closure directory")
+        );
     }
 
     /// A served build script is a real file at the path cargo asked

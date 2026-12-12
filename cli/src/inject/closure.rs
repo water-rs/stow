@@ -1,0 +1,119 @@
+//! On a plain filesystem each per-unit alias would otherwise copy the
+//! entire library again. Keep the alias in exactly the directory rustc
+//! searches, but point it at an independent copy in this build profile.
+//! Neither cargo's own outputs nor evictable L1 files are link targets.
+
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use stow_types::error::{Context as _, Result};
+use tokio::sync::Mutex;
+
+use crate::artifact_cache::{MaterializedFileStamp, materialized_file_stamp};
+
+type CopySlot = Arc<Mutex<Option<MaterializedFileStamp>>>;
+
+/// Only the first user of a file pays for the copy and its digest check.
+/// A new session verifies existing copies again before sharing them.
+#[derive(Debug, Default)]
+pub(crate) struct ClosureCopies {
+    slots: Mutex<HashMap<PathBuf, CopySlot>>,
+}
+
+impl ClosureCopies {
+    pub(super) async fn materialize(
+        &self,
+        profile: &Path,
+        source: &Path,
+        alias: &Path,
+        compile_key: &str,
+        expected: &str,
+    ) -> Result<()> {
+        let name = alias.file_name().expect("closure output file name");
+        let mut hash = blake3::Hasher::new_derive_key("stow.closure-copy.v1");
+        hash.update(compile_key.as_bytes());
+        hash.update(expected.as_bytes());
+        let store = profile.join(".stow-closure");
+        let dir = store.join(hash.finalize().to_hex().as_str());
+        let copy = dir.join(name);
+        let slot = self
+            .slots
+            .lock()
+            .await
+            .entry(copy.clone())
+            .or_default()
+            .clone();
+        let mut stamp = slot.lock_owned().await;
+        let source = source.to_owned();
+        let alias = alias.to_owned();
+        let expected = expected.to_owned();
+        smol::unblock(move || {
+            let out = alias.parent().expect("closure output parent");
+            fs::create_dir_all(out)?;
+            let profile = store.parent().expect("profile");
+            let relative = out.strip_prefix(profile).expect("unit under profile");
+            if out.canonicalize()? != profile.canonicalize()?.join(relative) {
+                return Err(stow_types::stow_error!(
+                    "redirected unit directory {}",
+                    out.display()
+                ));
+            }
+            for directory in [&store, &dir] {
+                match fs::create_dir(directory) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if !fs::symlink_metadata(directory)?.is_dir() {
+                            return Err(stow_types::stow_error!(
+                                "invalid closure directory {}",
+                                directory.display()
+                            ));
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let current = match fs::symlink_metadata(&copy) {
+                Ok(meta) if meta.is_file() && meta.nlink() == 1 => materialized_file_stamp(&copy)?,
+                Ok(_) => {
+                    return Err(stow_types::stow_error!(
+                        "invalid closure file {}",
+                        copy.display()
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if current.is_none() || *stamp != current {
+                super::serve_output(
+                    &copy,
+                    |found| Ok(super::sha256_open_file(found, &copy)? == expected),
+                    || {
+                        let staged = super::stage_clone(&source, &copy)?;
+                        if super::sha256_file(staged.path())? != expected {
+                            return Err(stow_types::stow_error!(
+                                "closure digest mismatch for {}",
+                                source.display()
+                            ));
+                        }
+                        Ok(staged)
+                    },
+                )?;
+                *stamp = materialized_file_stamp(&copy)?;
+            }
+            let target = pathdiff::diff_paths(&copy, out).expect("same profile");
+            if fs::read_link(&alias).as_ref().ok() != Some(&target) {
+                let staged = tempfile::Builder::new()
+                    .prefix(".stow-link-")
+                    .make_in(out, |path| symlink(&target, path))?;
+                staged
+                    .persist(&alias)
+                    .map_err(|e| e.error)
+                    .wrap_err_with(|| format!("place closure alias {}", alias.display()))?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
