@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0](https://github.com/water-rs/stow/compare/stow-cli/v0.22.20...stow-cli/v0.23.0) - 2026-12-12
+
+### Fixed
+
+- *(cli)* keep slow query text in the daemon log by default
+- *(cli)* share proc macro and linked library closure copies
+- *(cli)* share verified closure libraries across per-unit outputs
+- *(stow-cli)* [**breaking**] bind installed entries to the signed bundle digest and track computed paths
+- *(stow-types)* [**breaking**] bind shared artifacts to compiler and build script inputs
+
+### Other
+
+- *(cli)* use the enclosing modules’ visibility for closure copies
+
 ## [0.22.20](https://github.com/water-rs/stow/compare/stow-cli/v0.22.19...stow-cli/v0.22.20) - 2026-12-12
 
 ### Fixed
