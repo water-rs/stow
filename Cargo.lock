@@ -9654,7 +9654,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stow-admin"
-version = "0.22.7"
+version = "0.22.8"
 dependencies = [
  "apple-native-keyring-store",
  "askama 0.16.1",
@@ -9831,7 +9831,7 @@ dependencies = [
 
 [[package]]
 name = "stow-edge"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "askama 0.16.1",
  "async-lock",
