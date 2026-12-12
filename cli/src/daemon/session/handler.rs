@@ -1225,7 +1225,7 @@ enum Settled {
 /// left with no effect at all, per the handler's policy.
 fn settle_refusal<H: Handler>(handler: &Arc<H>, refusal: Refusal, request: &str) -> Settled {
     let message = refusal.to_string();
-    tracing::warn!(%message, "refused a {request}");
+    tracing::warn!(reason = %message, "refused a {request}");
     match handler.refusal_policy() {
         RefusalPolicy::FailBuild => {
             handler.refused(refusal);
