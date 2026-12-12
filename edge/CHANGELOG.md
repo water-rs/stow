@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.23.0](https://github.com/water-rs/stow/compare/v0.22.6...v0.23.0) - 2026-12-12
+
+### Added
+
+- *(ci)* decouple component versions and scope release certification on demand
+
+### Fixed
+
+- *(types,edge,site)* [**breaking**] project terminal Failed task state and gate request submission until features load
+- *(scheduler)* persist CI rate-limit fence on 429 workflow-state probes
+
+### Other
+
+- Merge pull request #1931 from water-rs/fix/1926-cron-pagination-failed-state-feature-gate

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/water-rs/stow/compare/shim/v0.22.6...shim/v0.22.7) - 2026-12-12
+
+### Added
+
+- *(ci)* decouple component versions and scope release certification on demand
+
+### Fixed
+
+- *(shim,cli)* gate daemon heel sandbox and cargo spawns through ExecWriteGate
+- *(cli,shim,edge)* preserve OUT_DIR on build-script fallback, fingerprint Linux system headers, and fix UTF-8 slicing
+- *(cli,shim)* coordinate executable writes with daemon child spawns to prevent Linux ETXTBSY
+
 ## [0.22.2](https://github.com/water-rs/stow/compare/shim/v0.22.1...shim/v0.22.2) - 2026-12-01
 
 ### Added
