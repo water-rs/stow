@@ -732,7 +732,7 @@ fn a_plain_builds_refusal_warning_reaches_the_wrappers_stderr() {
     // The wrapper's own failure message is one line; the daemon's record of
     // what it logged carries the module that logged it.
     assert!(
-        stderr.contains("daemon_target=") && stderr.contains("refused a"),
+        stderr.contains("daemon_target=") && stderr.contains("request reason=refused the request"),
         "the daemon's warning did not reach the wrapper:\n{stderr}"
     );
 }

@@ -555,9 +555,17 @@ fn output_roots(opener: &Opener, env: &SessionEnv) -> Result<OutputRoots, String
 fn target_directory(out_dir: &Path, target: Option<&str>) -> Result<PathBuf, String> {
     let unit = UnitDir::new(out_dir).map_err(|error| error.to_string())?;
     let mut root = unit.profile_dir().parent();
-    // A unit built `--target <triple>` lives one level further down.
-    if let Some(triple) = target
-        && root.is_some_and(|root| root.file_name() == Some(OsStr::new(triple)))
+    // Cargo uses a JSON target's file stem for the extra directory.
+    // Host units share its parent and have no target component.
+    let component = target.and_then(|target| {
+        if stow_types::rustc::is_custom_target_json(target) {
+            Path::new(target).file_stem()
+        } else {
+            Some(OsStr::new(target))
+        }
+    });
+    if let Some(component) = component
+        && root.is_some_and(|root| root.file_name() == Some(component))
     {
         root = root.and_then(Path::parent);
     }
@@ -711,6 +719,49 @@ mod tests {
 
         let origin = Cargo::with_initial_dirs(Some(cargo_home), [registry_pkg, nested]);
         assert_eq!(origin.manifests(), vec![ws.join("Cargo.toml")]);
+    }
+
+    #[test]
+    fn a_cross_target_opener_admits_host_units_only_in_its_own_build_directory() {
+        use super::{Opener, output_roots};
+        use crate::session_env::SessionEnv;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("build-dir/workspace");
+        let target = root.join("helios.v1/release/deps");
+        let host = root.join("release/build/compiler_builtins/a5ed9d1343ca7cbe/out");
+        let macros = root.join("release/deps");
+        let other = temp.path().join("build-dir/other/release/deps");
+        for path in [&target, &host, &macros, &other] {
+            std::fs::create_dir_all(path).expect("create output");
+        }
+        let env = SessionEnv::new(Vec::new(), temp.path().to_path_buf());
+        for spec in [
+            OsString::from("helios.v1"),
+            OsString::from("targets/helios.v1.json"),
+            temp.path().join("targets/helios.v1.json").into_os_string(),
+        ] {
+            let opener = Opener::Rustc {
+                executable: OsString::from("rustc"),
+                args: vec![
+                    "--target".into(),
+                    spec,
+                    "--out-dir".into(),
+                    target.clone().into_os_string(),
+                ],
+            };
+            let roots = output_roots(&opener, &env).expect("session roots");
+            for path in [&target, &host, &macros] {
+                roots
+                    .admit(&path.canonicalize().expect("resolve"))
+                    .expect("same build");
+            }
+            assert!(
+                roots
+                    .admit(&other.canonicalize().expect("resolve"))
+                    .is_err()
+            );
+        }
     }
 
     #[test]
