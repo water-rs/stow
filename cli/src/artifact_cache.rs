@@ -320,6 +320,8 @@ pub struct ObservedDepIdentity {
 
 #[derive(Debug)]
 pub struct CachedArtifactBundle {
+    pub bundle_digest: Option<String>,
+    pub target: String,
     pub provenance: ArtifactProvenance,
     pub oci_reference: String,
     pub oci_digest: String,
@@ -343,7 +345,7 @@ pub struct CachedArtifactBundle {
     /// from its `manifest.json` on `CacheTier::CratesIo`; `None` for local
     /// entries). Validated against local `OUT_DIR` directives before serving
     /// (`stow#1878`).
-    pub native: Option<stow_types::artifact::NativeArtifacts>,
+    pub native: Option<Box<stow_types::artifact::NativeArtifacts>>,
     /// Full 64-hex BLAKE3 local cache fingerprint recorded on local/bucket
     /// entries; empty for remote `crates-io/` bundles (`stow#1879`).
     pub local_fingerprint: String,
@@ -551,15 +553,22 @@ pub async fn load_cached_bundle_in_tiers(
     Ok(None)
 }
 
-async fn load_entry_native_if_needed(
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InstalledManifest {
+    bundle_digest: Option<String>,
+    #[serde(flatten)]
+    manifest: stow_types::bundle::ArtifactBundleManifest,
+}
+
+async fn load_entry_manifest(
     tier: CacheTier,
     entry_dir: &std::path::Path,
-) -> stow_types::error::Result<Option<stow_types::artifact::NativeArtifacts>> {
+) -> stow_types::error::Result<Option<InstalledManifest>> {
     if tier == CacheTier::CratesIo {
         let native_dir = entry_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || read_entry_native(&native_dir))
+        tokio::task::spawn_blocking(move || read_entry_manifest(&native_dir))
             .await
-            .wrap_err("join read_entry_native task")?
+            .wrap_err("join read_entry_manifest task")?
     } else {
         Ok(None)
     }
@@ -672,9 +681,13 @@ pub async fn load_cached_bundle_in_tier(
         let env_deps = parse_env_deps_json(&entry.env_deps_json, &rustc_version, &cache_key)?;
         let min_glibc =
             parse_min_glibc_column(entry.min_glibc.as_deref(), &rustc_version, &cache_key)?;
-        let native = load_entry_native_if_needed(tier, &entry_dir).await?;
+        let manifest = load_entry_manifest(tier, &entry_dir).await?;
+        let (bundle_digest, native) =
+            manifest.map_or_default(|m| (m.bundle_digest, m.manifest.config.native));
         let diagnostics = load_entry_diagnostics_if_needed(tier, &entry_dir).await?;
         return Ok(Some(CachedArtifactBundle {
+            bundle_digest,
+            target: entry.target,
             provenance: ArtifactProvenance::from_column(&entry.provenance)?,
             reach: stow_types::public_cache::Reach::from_int(entry.reach).ok_or_else(|| {
                 stow_types::stow_error!(
@@ -693,7 +706,7 @@ pub async fn load_cached_bundle_in_tier(
             dependency_compile_keys_json: entry.dependency_compile_keys_json,
             dependency_instances_json: entry.dependency_instances_json,
             env_deps,
-            native,
+            native: native.map(Box::new),
             local_fingerprint: entry.local_fingerprint,
             rustc_vv: entry.rustc_vv,
             min_glibc,
@@ -1006,11 +1019,15 @@ pub fn load_bundle_entry_dir(
     }
     let manifest_bytes = std::fs::read(&manifest_path)
         .wrap_err_with(|| format!("read bundle entry manifest {}", manifest_path.display()))?;
-    let manifest: stow_types::bundle::ArtifactBundleManifest =
-        serde_json::from_slice(&manifest_bytes)
-            .wrap_err_with(|| format!("parse bundle entry manifest {}", manifest_path.display()))?;
+    let InstalledManifest {
+        bundle_digest,
+        manifest,
+    } = serde_json::from_slice(&manifest_bytes)
+        .wrap_err_with(|| format!("parse bundle entry manifest {}", manifest_path.display()))?;
     let lease_lock = acquire_entry_shared_lock(lease_dir, cache_key)?;
     Ok(Some(CachedArtifactBundle {
+        bundle_digest,
+        target: manifest.config.target.as_str().to_owned(),
         provenance: ArtifactProvenance::Remote,
         reach: stow_types::public_cache::Reach::Public,
         oci_reference: manifest.oci_reference,
@@ -1027,7 +1044,7 @@ pub fn load_bundle_entry_dir(
         // construction.
         dependency_instances_json: "[]".to_owned(),
         env_deps: manifest.config.env_deps,
-        native: manifest.config.native,
+        native: manifest.config.native.map(Box::new),
         local_fingerprint: String::new(),
         rustc_vv: String::new(),
         min_glibc: None,
@@ -1199,7 +1216,7 @@ fn semantic_candidate_honours_consumer(
 ) -> stow_types::error::Result<bool> {
     let candidate_native = if loaded.provenance == ArtifactProvenance::Remote {
         Some(stow_types::upload_plan::BuildScriptInputs::of(
-            loaded.native.as_ref(),
+            loaded.native.as_deref(),
         ))
     } else {
         None
@@ -1215,7 +1232,7 @@ fn semantic_candidate_honours_consumer(
         std::borrow::Cow::Borrowed(own)
     } else {
         let candidate_build_script = candidate_native.unwrap_or_else(|| {
-            stow_types::upload_plan::BuildScriptInputs::of(loaded.native.as_ref())
+            stow_types::upload_plan::BuildScriptInputs::of(loaded.native.as_deref())
         });
         if !candidate_build_script.superset_honours(&request.build_script) {
             return Ok(false);
@@ -1237,9 +1254,7 @@ fn semantic_candidate_honours_consumer(
 
 /// The captured build-script output of the bundle an entry was stored
 /// from; `None` for an entry with no manifest (a local build).
-fn read_entry_native(
-    entry_dir: &Path,
-) -> stow_types::error::Result<Option<stow_types::artifact::NativeArtifacts>> {
+fn read_entry_manifest(entry_dir: &Path) -> stow_types::error::Result<Option<InstalledManifest>> {
     let manifest_path = entry_dir.join(STOW_BUNDLE_MANIFEST_PATH);
     let bytes = match std::fs::read(&manifest_path) {
         Ok(bytes) => bytes,
@@ -1250,9 +1265,9 @@ fn read_entry_native(
             });
         }
     };
-    let manifest = serde_json::from_slice::<stow_types::bundle::ArtifactBundleManifest>(&bytes)
+    let manifest = serde_json::from_slice::<InstalledManifest>(&bytes)
         .wrap_err_with(|| format!("parse bundle entry manifest {}", manifest_path.display()))?;
-    Ok(manifest.config.native)
+    Ok(Some(manifest))
 }
 
 #[cfg(test)]
@@ -1336,7 +1351,7 @@ pub async fn store_downloaded_bundle_with_marker(
     // the replacement was what left the row naming files the directory
     // never held (stow#1044).
     if let Some(entry) = existing
-        && entry_dir.exists()
+        && same_download(&entry_dir, &bundle).await?
     {
         let merged = merge_downloaded_bundle_into_entry(
             config,
@@ -1622,6 +1637,16 @@ async fn commit_single_fresh_prefetch(
     .await
 }
 
+// The caller holds the entry write lease. A reissued key must never
+// inherit the former bundle's outputs or trust marker.
+async fn same_download(dir: &Path, bundle: &ArtifactBundle) -> stow_types::error::Result<bool> {
+    Ok(load_entry_manifest(CacheTier::CratesIo, dir)
+        .await?
+        .and_then(|m| m.bundle_digest)
+        .as_deref()
+        == Some(&bundle.bundle_digest))
+}
+
 async fn commit_existing_prefetch_entry(
     config: &StowConfig,
     connection: &sqlx::SqlitePool,
@@ -1634,7 +1659,7 @@ async fn commit_existing_prefetch_entry(
         policy: &item.marker_policy,
     };
     if let Some(entry) = existing
-        && item.entry_dir.exists()
+        && same_download(&item.entry_dir, &item.bundle).await?
     {
         let recorded =
             load_artifact_outputs(connection, &item.request.rustc_version, &item.cache_key).await?;
@@ -1808,6 +1833,8 @@ fn cached_bundle_for_entry(
     trust_marker: Option<TrustMarker<'_>>,
 ) -> CachedArtifactBundle {
     CachedArtifactBundle {
+        bundle_digest: Some(bundle.bundle_digest.clone()),
+        target: bundle.manifest.config.target.as_str().to_owned(),
         provenance: ArtifactProvenance::Remote,
         reach: stow_types::public_cache::Reach::Public,
         oci_reference: bundle.manifest.oci_reference.clone(),
@@ -1823,7 +1850,7 @@ fn cached_bundle_for_entry(
         // construction; the column records '[]'.
         dependency_instances_json: "[]".to_owned(),
         env_deps: bundle.manifest.config.env_deps.clone(),
-        native: bundle.manifest.config.native.clone(),
+        native: bundle.manifest.config.native.clone().map(Box::new),
         local_fingerprint: String::new(),
         rustc_vv: String::new(),
         min_glibc: None,
@@ -2546,10 +2573,13 @@ async fn is_superseded_by_remote_entry(
     {
         return Ok(false);
     }
-    let has_native = tokio::task::spawn_blocking(move || read_entry_native(&remote_entry_dir))
+    let has_native = tokio::task::spawn_blocking(move || read_entry_manifest(&remote_entry_dir))
         .await
-        .wrap_err("join read_entry_native task")?
-        .map_or(true, |native| native.is_some());
+        .wrap_err("join read_entry_manifest task")?
+        .map_or(true, |installed| {
+            installed
+                .is_none_or(|m| m.manifest.config.native.is_some() || m.bundle_digest.is_none())
+        });
     Ok(!has_native)
 }
 
@@ -5510,8 +5540,11 @@ fn write_downloaded_bundle_to_entry(
     // never among `files` — the entry's manifest comes from the parsed and
     // verified value, written last so a torn write stays unloadable.
     let manifest_path = stow_types::bundle::STOW_BUNDLE_MANIFEST_PATH.to_owned();
-    let manifest_json = serde_json::to_vec(&bundle.manifest)
-        .wrap_err("serialize bundle manifest for the cache entry")?;
+    let manifest_json = serde_json::to_vec(&InstalledManifest {
+        bundle_digest: Some(bundle.bundle_digest.clone()),
+        manifest: bundle.manifest.clone(),
+    })
+    .wrap_err("serialize bundle manifest for the cache entry")?;
     total_bytes = total_bytes.saturating_add(write_entry_file(&manifest_path, &manifest_json)?);
 
     Ok(total_bytes)
@@ -5903,6 +5936,7 @@ struct PreparedTierCache {
 
 #[derive(Debug, Clone, FromRow)]
 struct ArtifactCacheEntryRow {
+    target: String,
     relative_dir: String,
     last_accessed_ms: i64,
     oci_reference: String,
@@ -5989,7 +6023,7 @@ where
     E: sqlx::SqliteExecutor<'e>,
 {
     sqlx::query_as::<_, ArtifactCacheEntryRow>(
-        "SELECT relative_dir, last_accessed_ms, oci_reference, oci_digest, \
+        "SELECT target, relative_dir, last_accessed_ms, oci_reference, oci_digest, \
                 compile_key, crate_name, crate_version, c_metadata, features_json, dependency_c_metadata_json, dependency_compile_keys_json, dependency_instances_json, env_deps_json, local_fingerprint, \
                 rustc_vv, min_glibc, compile_millis, size_bytes, \
                 profile_json, emit_json, kind_json, crate_types_json, \
@@ -7366,6 +7400,32 @@ pub mod tests {
     }
 
     #[test]
+    fn reissued_remote_key_replaces_the_original_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let request = fetch_request("reissued");
+        let original = sample_bundle("aabbccddeeff0011", "liboriginal.rmeta");
+        let mut replacement = sample_bundle("aabbccddeeff0011", "libreplacement.rmeta");
+        replacement.bundle_digest = stow_types::registry::sha256_digest(b"replacement");
+        run_async(async {
+            prepare_local_cache(&config, "1.91.1").await.unwrap();
+            for bundle in [&original, &replacement] {
+                drop(
+                    super::store_downloaded_bundle(&config, &request, bundle)
+                        .await
+                        .unwrap(),
+                );
+                let loaded = super::load_cached_bundle(&config, &request)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(loaded.bundle_digest.as_ref(), Some(&bundle.bundle_digest));
+                assert_eq!(loaded.outputs, bundle.manifest.config.outputs);
+            }
+        });
+    }
+
+    #[test]
     fn metadata_replacement_rolls_back_children_and_verification_on_failure() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
@@ -7880,6 +7940,8 @@ pub mod tests {
         let config = test_config(tempdir.path());
         let lease_path = tempdir.path().join("local.lock");
         let bundle = super::CachedArtifactBundle {
+            bundle_digest: None,
+            target: "aarch64-apple-darwin".to_owned(),
             provenance: super::ArtifactProvenance::Local,
             reach: stow_types::public_cache::Reach::Public,
             oci_reference: "local".to_owned(),
@@ -10460,6 +10522,7 @@ pub mod tests {
     pub fn sample_bundle(c_metadata: &str, file_name: &str) -> ArtifactBundle {
         let file_contents = b"demo-artifact".to_vec();
         ArtifactBundle {
+            bundle_digest: format!("sha256:{c_metadata:0>64}"),
             manifest: ArtifactBundleManifest {
                 oci_reference: "ghcr.io/water-rs/stow-cache-v2-1.91.1:demo.test".to_owned(),
                 oci_digest: "sha256:test".to_owned(),
@@ -10744,6 +10807,8 @@ pub mod tests {
     ) -> super::CachedArtifactBundle {
         let lease_path = temp_dir.join("bundle.lock");
         super::CachedArtifactBundle {
+            bundle_digest: None,
+            target: "aarch64-apple-darwin".to_owned(),
             provenance: super::ArtifactProvenance::Remote,
             reach: stow_types::public_cache::Reach::Public,
             oci_reference: artifact_bundle.manifest.oci_reference.clone(),
@@ -10775,7 +10840,7 @@ pub mod tests {
                 .clone(),
             dependency_instances_json: "[]".to_owned(),
             env_deps: artifact_bundle.manifest.config.env_deps.clone(),
-            native: artifact_bundle.manifest.config.native.clone(),
+            native: artifact_bundle.manifest.config.native.clone().map(Box::new),
             local_fingerprint: String::new(),
             rustc_vv: String::new(),
             min_glibc: None,

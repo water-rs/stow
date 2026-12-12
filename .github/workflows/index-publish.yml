@@ -65,6 +65,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  STOW_WITHDRAWN_BUNDLES: ${{ vars.STOW_WITHDRAWN_BUNDLES }}
 
 jobs:
   # Manual dispatches may leave `inputs.rustc_version` empty (`index-publish-cron.yml`

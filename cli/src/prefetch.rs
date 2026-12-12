@@ -600,7 +600,7 @@ async fn process_prefetched_artifact(
         }
     };
     let parse_started = Instant::now();
-    let bundle = fetch::parse_downloaded_bundle(bytes)
+    let bundle = fetch::parse_downloaded_bundle(bytes, &request.bundle_digest)
         .await
         .map_err(|error| {
             stow_types::stow_error!(

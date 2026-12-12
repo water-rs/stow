@@ -242,7 +242,7 @@ pub async fn stage_bundle_bytes(
     // Past this point the bytes are in hand and the index vouched for
     // them, so every remaining failure is a statement about the artifact
     // rather than about reachability.
-    let bundle = fetch::parse_downloaded_bundle(bytes)
+    let bundle = fetch::parse_downloaded_bundle(bytes, &row.bundle_digest)
         .await
         .map_err(StageFailure::Unverifiable)?;
     fetch::validate_bundle_identity(
@@ -304,6 +304,42 @@ pub async fn serve_bundle_outputs(
     bundle: &ServedBundle,
     host: &str,
 ) -> stow_types::error::Result<()> {
+    let name = parsed.crate_name.clone();
+    let out_dir = parsed.build_script_out_dir.clone();
+    let dirs = parsed.native_link_search_dirs.clone();
+    let native = smol::unblock(move || {
+        let cwd = std::env::current_dir()?;
+        stow_types::native_capture::compiler_inputs(&name, out_dir.as_deref(), &dirs, Some(&cwd))
+    })
+    .await?;
+    let actual = stow_types::upload_plan::BuildScriptInputs::of(native.as_ref());
+    let expected = stow_types::upload_plan::BuildScriptInputs::of(bundle.inner.native.as_deref());
+    if !expected.exact_matches(&actual) {
+        return Err(stow_types::stow_error!(
+            "unshareable dependency {}: generated files or build-script directives differ",
+            parsed.crate_name
+        ));
+    }
+    for dep in &bundle.inner.env_deps {
+        let matches = match (std::env::var(&dep.name), &dep.value) {
+            (Err(std::env::VarError::NotPresent), None) => true,
+            (Ok(value), Some(expected)) => {
+                value == *expected
+                    || stow_types::rustc::normalize_out_dir_env_value(
+                        &value,
+                        parsed.build_script_out_dir.as_deref(),
+                    ) == *expected
+            }
+            _ => false,
+        };
+        if !matches {
+            return Err(stow_types::stow_error!(
+                "unshareable dependency {}: rustc environment {} differs",
+                parsed.crate_name,
+                dep.name
+            ));
+        }
+    }
     inject::write_artifacts(
         parsed,
         &bundle.inner,
@@ -311,4 +347,136 @@ pub async fn serve_bundle_outputs(
         inject::OutputDirWriters::UntrustedCodeToo,
     )
     .await
+}
+
+/// Only erase an output path that rustc used exclusively to locate input
+/// files.
+///
+/// Even when no path bytes survive codegen, its length or hash can.
+/// Unknown macro expansions and unreadable source pin the invocation.
+#[must_use]
+pub fn relocatable_env_paths(dep_info: &str, out_dir: &Path, cwd: Option<&Path>) -> bool {
+    let deps = stow_types::rustc::parse_dep_info_env_deps(dep_info);
+    let mut paths = std::collections::BTreeMap::new();
+    for dep in deps {
+        if let Some(value) = dep.value {
+            if stow_types::rustc::is_ephemeral_out_dir_env(&dep.name) {
+                if Path::new(&value) != out_dir {
+                    return false;
+                }
+            } else if !Path::new(&value).starts_with(out_dir) {
+                continue;
+            }
+            paths.insert(dep.name, false);
+        }
+    }
+    if paths.is_empty() {
+        return true;
+    }
+    let Ok(info) = crate::dep_info::parse_rustc_dep_info_content(dep_info) else {
+        return false;
+    };
+    if !info.files.iter().any(|path| path.starts_with(out_dir)) {
+        return false;
+    }
+    for path in info.files {
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let path = if path.is_absolute() {
+            path
+        } else if let Some(cwd) = cwd {
+            cwd.join(path)
+        } else {
+            return false;
+        };
+        let Ok(source) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        if !source.contains('!') {
+            continue;
+        }
+        let Ok(tokens) = source.parse::<proc_macro2::TokenStream>() else {
+            return false;
+        };
+        if !check_path_uses(tokens, &mut paths) {
+            return false;
+        }
+    }
+    paths.values().all(|used| *used)
+}
+
+fn check_path_uses(
+    tokens: proc_macro2::TokenStream,
+    paths: &mut std::collections::BTreeMap<String, bool>,
+) -> bool {
+    use proc_macro2::TokenTree::{Group, Ident, Literal, Punct};
+    let tokens: Vec<_> = tokens.into_iter().collect();
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            Literal(lit) if literal_name(lit).is_some_and(|key| paths.contains_key(&key)) => {
+                return false;
+            }
+            Group(group) => {
+                if let [.., Ident(name), Punct(bang)] = &tokens[..i]
+                    && bang.as_char() == '!'
+                    && (*name == "include" || *name == "include_bytes" || *name == "include_str")
+                    && let Some(key) = include_env_name(group.stream())
+                    && let Some(used) = paths.get_mut(&key)
+                {
+                    *used = true;
+                    continue;
+                }
+                if let [.., Ident(name), Punct(bang)] = &tokens[..i]
+                    && bang.as_char() == '!'
+                    && (*name == "env" || *name == "option_env")
+                    && !matches!(group.stream().into_iter().next(), Some(Literal(_)))
+                {
+                    return false;
+                }
+                if !check_path_uses(group.stream(), paths) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn include_env_name(tokens: proc_macro2::TokenStream) -> Option<String> {
+    use proc_macro2::TokenTree::{Group, Ident, Literal, Punct};
+    let mut tokens: Vec<_> = tokens.into_iter().collect();
+    if let [Ident(name), Punct(bang), Group(group)] = tokens.as_slice()
+        && *name == "concat"
+        && bang.as_char() == '!'
+    {
+        tokens = group.stream().into_iter().collect();
+    }
+    let [Ident(name), Punct(bang), Group(group), suffix @ ..] = tokens.as_slice() else {
+        return None;
+    };
+    if *name != "env"
+        || bang.as_char() != '!'
+        || !suffix.iter().enumerate().all(|(i, token)| {
+            if i % 2 == 0 {
+                matches!(token, Punct(comma) if comma.as_char() == ',')
+            } else {
+                matches!(token, Literal(_))
+            }
+        })
+    {
+        return None;
+    }
+    let args: Vec<_> = group.stream().into_iter().collect();
+    let [Literal(key)] = args.as_slice() else {
+        return None;
+    };
+    literal_name(key)
+}
+
+fn literal_name(key: &proc_macro2::Literal) -> Option<String> {
+    litrs::StringLit::parse(key.to_string())
+        .ok()
+        .map(|lit| lit.value().to_owned())
 }

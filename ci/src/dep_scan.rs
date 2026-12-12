@@ -276,11 +276,6 @@ pub async fn scan_artifacts(
         artifact
             .outputs
             .sort_by(|left, right| left.path.cmp(&right.path));
-        let crate_name = artifact.crate_name.clone();
-        let out_dir = artifact.build_script_out_dir.clone();
-        artifact.native =
-            smol::unblock(move || capture_build_script_directives(&crate_name, out_dir.as_deref()))
-                .await?;
     }
     artifacts.sort_by(|left, right| {
         left.crate_name
@@ -300,30 +295,6 @@ pub async fn scan_artifacts(
         artifacts,
         consumed,
     })
-}
-
-/// Record only the build script's `cargo:` directives for semantic superset
-/// checks (`stow#1047`); `OUT_DIR` files are never captured or packed
-/// (`stow#678`).
-fn capture_build_script_directives(
-    crate_name: &str,
-    out_dir: Option<&Path>,
-) -> stow_types::error::Result<Option<NativeArtifacts>> {
-    let Some(out_dir) = out_dir else {
-        return Ok(None);
-    };
-    let cargo_directives =
-        stow_types::native_capture::read_build_script_directives(crate_name, out_dir)?;
-    if cargo_directives.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(NativeArtifacts {
-        static_libs: Vec::new(),
-        cargo_directives,
-        dep_env_vars: BTreeMap::new(),
-        out_dir_files: Vec::new(),
-        original_out_dir: PathBuf::new(),
-    }))
 }
 
 async fn plan_selected(
@@ -713,6 +684,8 @@ fn same_captured_unit(
         && left.crate_types == right.crate_types
         && left.target.as_deref().unwrap_or(host_target)
             == right.target.as_deref().unwrap_or(host_target)
+        && left.native == right.native
+        && left.env_deps == right.env_deps
         && left.compile_key == right.compile_key
         && left.extra_filename == right.extra_filename
         && left.profile == right.profile
@@ -1344,8 +1317,7 @@ async fn build_scanned_artifact(
         // the emit set's link membership.
         unit_shape: unit_shape(task, artifact)?,
         shared_invocations: artifact.shared_invocations,
-        build_script_out_dir: artifact.captured.build_script_out_dir.clone(),
-        native: None,
+        native: artifact.captured.native.clone(),
         env_deps: artifact.captured.env_deps.clone(),
     })
 }
@@ -2046,9 +2018,6 @@ pub struct ScannedArtifact {
     pub unit_shape: stow_types::public_cache::UnitShape,
     /// Verified captures covered both outer Cargo invocations.
     pub shared_invocations: bool,
-    /// Exact build-script `OUT_DIR` recorded at capture time, when the crate
-    /// has a build script.
-    pub build_script_out_dir: Option<PathBuf>,
     pub native: Option<NativeArtifacts>,
     /// All `# env-dep:` environment-variable dependencies recorded in rustc's
     /// `.d` dep-info (excluding ephemeral `OUT_DIR`).
@@ -2317,6 +2286,7 @@ mod tests {
             compile_millis: 0,
             package: None,
             reads_manifest_dir: false,
+            native: None,
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
@@ -3636,6 +3606,7 @@ mod tests {
             compile_millis: 0,
             package: None,
             reads_manifest_dir: false,
+            native: None,
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
@@ -3930,6 +3901,7 @@ mod tests {
             compile_millis: 0,
             package: None,
             reads_manifest_dir: false,
+            native: None,
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
@@ -3978,6 +3950,7 @@ mod tests {
                 compile_millis: 0,
                 package: None,
                 reads_manifest_dir: false,
+                native: None,
                 env_deps: Vec::new(),
                 cargo_bin_name: None,
             },

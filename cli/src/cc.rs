@@ -723,7 +723,7 @@ pub fn collect_compiler_ambient_env() -> Vec<(OsString, OsString)> {
 const FILE_MEMO_MIN_AGE: Duration = Duration::from_secs(2);
 const MAX_CACHED_FINGERPRINTS: usize = 256;
 const MAX_CACHED_FILE_HASHES: usize = 16_384;
-const DIRECT_MANIFEST_SCHEMA_VERSION: u32 = 3;
+const DIRECT_MANIFEST_SCHEMA_VERSION: u32 = 4;
 const MAX_DIRECT_MANIFEST_ENTRIES: usize = 16;
 const MAX_DIRECT_DEPFILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIRECT_MANIFEST_FILES: usize = 8_192;
@@ -1514,7 +1514,7 @@ fn compute_direct_key(
     source_sha256: &[u8; 32],
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"stow-cc-direct-v2");
+    hasher.update(b"stow-cc-direct-v3");
     hash_bytes(&mut hasher, compiler_fingerprint);
     hasher.update(b"input-language");
     hash_str(&mut hasher, parsed.input_language.tag());
@@ -2096,6 +2096,15 @@ fn bytes_contains_incbin(bytes: &[u8]) -> bool {
     bytes_contains_asm_directive(bytes, b".incbin")
 }
 
+// Inline assembly is assembled after preprocessing. Its file reads
+// never enter the preprocessor's dependency list.
+fn may_assemble(bytes: &[u8], language: &InputLanguage) -> bool {
+    language.is_assembly()
+        || bytes
+            .split(|&b| !is_ident_continue(b))
+            .any(|word| matches!(word, b"asm" | b"__asm" | b"__asm__"))
+}
+
 fn bytes_contains_asm_include(bytes: &[u8]) -> bool {
     bytes_contains_asm_directive(bytes, b".include")
 }
@@ -2438,15 +2447,15 @@ fn scan_directive_line(line: &[u8], out: &mut Vec<ScannedInclude>) -> bool {
 /// `#include_next`, `__has_include`, and `__has_include_next` references,
 /// stripping comments and splicing line continuations first. Bails to
 /// [`ScanFileIncludes::Computed`] on `#embed`, `__has_embed`, `.incbin`,
-/// assembler `.include` (when `input_language.is_assembly()`), computed
+/// standalone or inline assembler `.include`, computed
 /// includes, or macro definitions mentioning
 /// `__has_include`/`__has_include_next`/`__has_embed`.
 fn scan_file_includes(bytes: &[u8], input_language: &InputLanguage) -> ScanFileIncludes {
     let stripped = strip_comments_and_continuations_with_meta(bytes);
     if stripped.saw_raw_incbin
         || bytes_contains_incbin(&stripped.bytes)
-        || (input_language.is_assembly()
-            && (stripped.saw_raw_asm_include || bytes_contains_asm_include(&stripped.bytes)))
+        || ((stripped.saw_raw_asm_include || bytes_contains_asm_include(&stripped.bytes))
+            && may_assemble(&stripped.bytes, input_language))
     {
         return ScanFileIncludes::Computed;
     }
@@ -3246,10 +3255,18 @@ async fn prepare_preprocessed_key_input(
         );
         return Ok(None);
     }
-    if bytes_contains_incbin(&preprocessed) {
+    // -E discards columns in headers and macro expansions. A source
+    // digest alone cannot recover those locations.
+    if preprocessed
+        .split(|&b| !is_ident_continue(b))
+        .any(|word| matches!(word, b"__builtin_COLUMN" | b"__builtin_source_location"))
+        || bytes_contains_incbin(&preprocessed)
+    {
         return Ok(None);
     }
-    if parsed.input_language.is_assembly() && bytes_contains_asm_include(&preprocessed) {
+    if bytes_contains_asm_include(&preprocessed)
+        && may_assemble(&preprocessed, &parsed.input_language)
+    {
         return Ok(None);
     }
 
@@ -3297,7 +3314,8 @@ async fn prepare_raw_key_input(
     if bytes_contains_incbin(&raw_source) {
         return Ok(None);
     }
-    if parsed.input_language.is_assembly() && bytes_contains_asm_include(&raw_source) {
+    if bytes_contains_asm_include(&raw_source) && may_assemble(&raw_source, &parsed.input_language)
+    {
         return Ok(None);
     }
     let (fingerprint, learned_fingerprint) = if let Some(fp) = cached_fingerprint {
@@ -3404,6 +3422,7 @@ pub async fn preprocess_for_daemon(
         &parsed,
         working_dir,
         &key_input,
+        &source_sha256,
         &out_dir_prefixes,
         embeds_out_dir,
     );
@@ -5253,6 +5272,7 @@ fn cache_key(
     parsed: &ParsedCcInvocation,
     working_dir: &Path,
     key_input: &[u8],
+    source_sha256: &[u8; 32],
     out_dir_prefixes: &[String],
     embeds_out_dir: bool,
 ) -> String {
@@ -5262,7 +5282,8 @@ fn cache_key(
         out_dir_prefixes
     };
     let mut hasher = Sha256::new();
-    hasher.update(b"stow-cc-v5");
+    hasher.update(b"stow-cc-v6");
+    hasher.update(source_sha256);
     hash_bytes(&mut hasher, compiler_fingerprint);
     hasher.update(b"input-language");
     hash_str(&mut hasher, parsed.input_language.tag());
@@ -6335,6 +6356,7 @@ mod tests {
                 &parsed,
                 std::path::Path::new(dir),
                 b"int x;",
+                &[0; 32],
                 &[],
                 false,
             )
@@ -6433,6 +6455,7 @@ mod tests {
                 &parsed,
                 &cwd,
                 preprocessed.as_bytes(),
+                &[0; 32],
                 &prefixes,
                 embeds_out_dir,
             )
@@ -6524,6 +6547,7 @@ mod tests {
                 &parsed,
                 &work,
                 &preprocessed,
+                &[0; 32],
                 &prefixes,
                 embeds_out_dir,
             ));
@@ -7212,6 +7236,7 @@ mod tests {
                 &parsed,
                 std::path::Path::new("/work"),
                 b"int f(void) { return 1; }\n",
+                &[0; 32],
                 &[],
                 false,
             )
@@ -8847,6 +8872,7 @@ mod tests {
                 &parsed,
                 &fx.dir,
                 b"int e(void) { return 1; }\n",
+                &[0; 32],
                 &[],
                 false,
             );
@@ -8857,6 +8883,7 @@ mod tests {
                 &parsed,
                 &fx.dir,
                 b"int e(void) { return 1; }\n",
+                &[0; 32],
                 &[],
                 false,
             );
@@ -8873,6 +8900,8 @@ mod tests {
             b"#if __has_embed(\"blob.bin\")\n#endif\n".as_slice(),
             b"__asm__(\".incbin \\\"blob.bin\\\"\");\n".as_slice(),
             b"asm(R\"(.incbin \"blob.bin\")\");\n".as_slice(),
+            b"__asm__(\".include \\\"defs.inc\\\"\");\n".as_slice(),
+            b"asm(R\"(.include \"defs.inc\")\");\n".as_slice(),
             b"#define HAS_INC __has_include\n".as_slice(),
             b"#define HAS_NEXT __has_include_next\n".as_slice(),
             b"#define HAS_EMB __has_embed\n".as_slice(),
@@ -9117,6 +9146,17 @@ mod tests {
         let obj = fx.dir.join("out.o");
 
         for (file, body, extra) in [
+            (
+                "inline.c",
+                "__asm__(\".include \\\"defs.inc\\\"\");\n",
+                &[][..],
+            ),
+            (
+                "inline.i",
+                "__asm__(\".include \\\"defs.inc\\\"\");\n",
+                &[][..],
+            ),
+            ("column.c", "int col = __builtin_COLUMN();\n", &[][..]),
             ("literal.S", ".text\n.include \"defs.inc\"\n", &[][..]),
             (
                 "macro_inc.S",
@@ -9259,6 +9299,7 @@ mod tests {
                 &parsed,
                 std::path::Path::new("/work"),
                 preprocessed.as_bytes(),
+                &[0; 32],
                 &prefixes,
                 embeds_out_dir,
             );
@@ -9350,6 +9391,7 @@ mod tests {
                     &parsed,
                     std::path::Path::new("/work"),
                     body.as_bytes(),
+                    &[0; 32],
                     &prefixes,
                     embeds_out_dir,
                 );

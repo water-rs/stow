@@ -44,8 +44,7 @@
 //!     unavailable (e.g. Windows), the daemon leaves `OUT_DIR` untouched and
 //!     fails closed to `Passthrough`.
 //! - `OUT_DIR` relocation safety: occurrences of `OUT_DIR` (raw and canonical)
-//!   in `stdout` and `stderr` are rewritten to `__STOW_BS_OUT_DIR__` and
-//!   expanded on hit. Every regular file and symlink created in `OUT_DIR` is
+//!   split stdout and stderr into literal byte segments joined on replay. Every regular file and symlink created in `OUT_DIR` is
 //!   scanned for raw, canonical, forward-slash, double-backslash, and UTF-16LE
 //!   spellings of `OUT_DIR`, and relative symlinks escaping `OUT_DIR` mark the
 //!   entry `out_dir_pinned = true` so only genuinely relocatable outputs land
@@ -75,10 +74,10 @@ use crate::toolchain::{BuildToolchain, FileStatKey};
 
 /// Current on-disk format version for build-script execution cache manifests.
 /// Entries carrying any other version are rejected immediately (`stow#1881`).
-const BUILD_SCRIPT_CACHE_FORMAT_VERSION: u32 = 3;
+const BUILD_SCRIPT_CACHE_FORMAT_VERSION: u32 = 4;
 
 /// Domain tag mixed into every build-script execution cache key (`stow#1881`, `stow#1924`).
-const CACHE_KEY_DOMAIN: &[u8] = b"stow-build-script-exec-v4\0";
+const CACHE_KEY_DOMAIN: &[u8] = b"stow-build-script-exec-v5\0";
 
 /// Linux `/usr` prefix containing system C headers (`/usr/include`) and
 /// `pkgconfig` trees (`/usr/share/pkgconfig`, `/usr/lib/pkgconfig`,
@@ -94,9 +93,6 @@ const LINUX_SYSTEM_USR_DIR: &str = "/usr";
 /// (`stow#1924`).
 #[cfg(target_os = "linux")]
 const LINUX_SYSTEM_HEADERS_TTL: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Sentinel replacing literal `OUT_DIR` occurrences inside stored stdout/stderr bytes.
-const OUT_DIR_SENTINEL: &[u8] = b"__STOW_BS_OUT_DIR__";
 
 /// Maximum captured bytes per output stream (`stdout` and `stderr` independently).
 /// Streams exceeding this cap mark the execution truncated and fail closed without caching.
@@ -514,8 +510,8 @@ struct BuildScriptCacheManifest {
     pkg_name: String,
     pkg_version: String,
     real_binary_sha256: String,
-    stdout_template: Vec<u8>,
-    stderr_template: Vec<u8>,
+    stdout_template: StreamTemplate,
+    stderr_template: StreamTemplate,
     out_dir_pinned: bool,
     recorded_out_dir: String,
     external_rerun_files: Vec<RecordedExternalFile>,
@@ -1339,7 +1335,8 @@ fn try_materialize_hit(
     if manifest.out_dir_pinned && manifest.recorded_out_dir != current_out_dir_str {
         return Ok(None);
     }
-    if has_cargo_error_directive(&manifest.stdout_template) {
+    let stdout = manifest.stdout_template.render(current_out_dir_str);
+    if has_cargo_error_directive(&stdout) {
         return Ok(None);
     }
     for recorded in &manifest.rerun_env_vars {
@@ -1380,16 +1377,7 @@ fn try_materialize_hit(
         &manifest.entries,
         bs_cache.exec_write_gate(),
     )?;
-    let stdout = replace_bytes(
-        &manifest.stdout_template,
-        OUT_DIR_SENTINEL,
-        current_out_dir_str.as_bytes(),
-    );
-    let stderr = replace_bytes(
-        &manifest.stderr_template,
-        OUT_DIR_SENTINEL,
-        current_out_dir_str.as_bytes(),
-    );
+    let stderr = manifest.stderr_template.render(current_out_dir_str);
     Ok(Some((stdout, stderr)))
 }
 
@@ -1792,12 +1780,35 @@ pub fn out_dir_needles_for_strings(candidates: &[String]) -> Vec<Vec<u8>> {
     needles
 }
 
-fn rewrite_out_dir_in_stream(bytes: &[u8], spellings: &[String]) -> Vec<u8> {
-    let mut current = bytes.to_vec();
-    for spelling in spellings {
-        current = replace_bytes(&current, spelling.as_bytes(), OUT_DIR_SENTINEL);
+/// Literal byte runs separated by an occurrence of the original `OUT_DIR`.
+/// No byte sequence in a script's output is reserved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StreamTemplate(Vec<Vec<u8>>);
+
+impl StreamTemplate {
+    fn render(&self, out_dir: &str) -> Vec<u8> {
+        self.0.join(out_dir.as_bytes())
     }
-    current
+}
+
+fn rewrite_out_dir_in_stream(bytes: &[u8], spellings: &[String]) -> StreamTemplate {
+    let mut segments = Vec::new();
+    let mut remaining = bytes;
+    let mut pos = 0;
+    while pos < remaining.len() {
+        if let Some(path) = spellings
+            .iter()
+            .find(|s| remaining[pos..].starts_with(s.as_bytes()))
+        {
+            segments.push(remaining[..pos].to_vec());
+            remaining = &remaining[pos + path.len()..];
+            pos = 0;
+        } else {
+            pos += 1;
+        }
+    }
+    segments.push(remaining.to_vec());
+    StreamTemplate(segments)
 }
 
 #[cfg(unix)]
@@ -3925,26 +3936,6 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn replace_bytes(input: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    if from.is_empty() || from.len() > input.len() {
-        return input.to_vec();
-    }
-    let mut out = Vec::with_capacity(input.len());
-    let mut idx = 0;
-    let last_start = input.len() - from.len();
-    while idx <= last_start {
-        if input[idx] == from[0] && &input[idx..idx + from.len()] == from {
-            out.extend_from_slice(to);
-            idx += from.len();
-        } else {
-            out.push(input[idx]);
-            idx += 1;
-        }
-    }
-    out.extend_from_slice(&input[idx..]);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -3953,9 +3944,9 @@ mod tests {
 
     use super::{
         BuildScriptDaemonCache, BuildScriptPlanDecision, LookupOutcome, NativeToolchainProbes,
-        OUT_DIR_SENTINEL, contains_bytes, is_excluded_env_var, is_excluded_env_var_name,
+        contains_bytes, is_excluded_env_var, is_excluded_env_var_name,
         lookup_build_script_blocking, out_dir_needles_for_strings, parse_rerun_directives,
-        record_build_script_blocking, relative_symlink_escapes_out_dir, replace_bytes,
+        record_build_script_blocking, relative_symlink_escapes_out_dir, rewrite_out_dir_in_stream,
     };
     use crate::RegistrySources;
     use crate::cc::CcDaemonCache;
@@ -4059,10 +4050,14 @@ mod tests {
     fn bytes_helpers_env_exclusion_and_symlink_escape_checks() {
         assert!(contains_bytes(b"hello /tmp/out/lib.a world", b"/tmp/out"));
         assert!(!contains_bytes(b"hello world", b"/tmp/out"));
-        let replaced = replace_bytes(b"a=/tmp/out/x b=/tmp/out/y", b"/tmp/out", OUT_DIR_SENTINEL);
+        let literal = b"\xff__STOW_BS_OUT_DIR__";
+        let stream = rewrite_out_dir_in_stream(
+            &[b"/tmp/out/tmp/out".as_slice(), literal, b"/tmp/out"].concat(),
+            &["/tmp/out".to_owned()],
+        );
         assert_eq!(
-            replace_bytes(&replaced, OUT_DIR_SENTINEL, b"/var/out"),
-            b"a=/var/out/x b=/var/out/y"
+            stream.render("/new"),
+            b"/new/new\xff__STOW_BS_OUT_DIR__/new"
         );
 
         let directives = parse_rerun_directives(

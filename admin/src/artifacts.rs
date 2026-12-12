@@ -22,6 +22,15 @@ pub struct ArtifactsArgs {
 pub enum ArtifactsCommand {
     /// The index row for one `(target, rustc, c_metadata)` identity.
     Inspect(InspectArgs),
+    /// Trace the affected task closure of a crate across a signed slice.
+    Audit {
+        /// Crate name, optionally scoped to an exact version with @.
+        crate_spec: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        rustc: String,
+    },
 }
 
 #[derive(Args)]
@@ -39,6 +48,11 @@ pub struct InspectArgs {
 pub async fn run(args: ArtifactsArgs, output: Output) -> stow_types::error::Result<()> {
     match args.command {
         ArtifactsCommand::Inspect(args) => inspect(args, output).await,
+        ArtifactsCommand::Audit {
+            crate_spec,
+            target,
+            rustc,
+        } => audit(&crate_spec, &target, &rustc, output).await,
     }
 }
 
@@ -83,5 +97,74 @@ async fn inspect(args: InspectArgs, output: Output) -> stow_types::error::Result
             row.artifact_kind, dependency_identity
         );
         out
+    })
+}
+
+#[derive(serde::Serialize)]
+struct Exposure<'a> {
+    target: &'a str,
+    rustc: &'a str,
+    rows: usize,
+    roots: std::collections::BTreeMap<String, Vec<&'a stow_types::index::ArtifactIndexRow>>,
+    dependents: std::collections::BTreeSet<String>,
+}
+
+async fn audit(
+    spec: &str,
+    target: &str,
+    rustc: &str,
+    output: Output,
+) -> stow_types::error::Result<()> {
+    let (name, version) = crate::coverage::parse_crate_spec(spec)?;
+    let triple = TargetTriple::parse(target).map_err(|e| stow_error!("--target: {e}"))?;
+    let compiler = WireRustcVersion::parse(rustc).map_err(|e| stow_error!("--rustc: {e}"))?;
+    let index = IndexSource::new(&compiler)
+        .await?
+        .verified_index_slice(triple.as_str())
+        .await?
+        .ok_or_else(|| stow_error!("no signed slice for {target} {rustc}"))?;
+    let mut report = Exposure {
+        target,
+        rustc,
+        rows: index.rows.len(),
+        roots: std::collections::BTreeMap::new(),
+        dependents: std::collections::BTreeSet::new(),
+    };
+    for row in &index.rows {
+        if row.crate_name == name && version.as_ref().is_none_or(|v| v == &row.version) {
+            report
+                .roots
+                .entry(index.row_task_id(row)?)
+                .or_default()
+                .push(row);
+        }
+    }
+    if !report.roots.is_empty() {
+        loop {
+            let before = report.dependents.len();
+            for row in &index.rows {
+                if row
+                    .dependency_task_ids
+                    .iter()
+                    .any(|id| report.roots.contains_key(id) || report.dependents.contains(id))
+                {
+                    let id = index.row_task_id(row)?;
+                    if !report.roots.contains_key(&id) {
+                        report.dependents.insert(id);
+                    }
+                }
+            }
+            if before == report.dependents.len() {
+                break;
+            }
+        }
+    }
+    render::emit(output, &report, |r| {
+        format!(
+            "{target} {rustc}  {} rows, {} matching tasks, {} downstream tasks",
+            r.rows,
+            r.roots.len(),
+            r.dependents.len()
+        )
     })
 }

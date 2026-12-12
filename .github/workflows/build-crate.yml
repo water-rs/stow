@@ -113,6 +113,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  STOW_WITHDRAWN_BUNDLES: ${{ vars.STOW_WITHDRAWN_BUNDLES }}
 
 # Every target `stow_types::CI_TARGET_TRIPLES` builds for, mapped to the
 # runner that carries its toolchain: Apple triples on macOS, native Linux

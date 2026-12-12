@@ -83,6 +83,8 @@ pub struct CapturedRustcArtifact {
     /// invocation.
     #[serde(default)]
     pub build_script_out_dir: Option<PathBuf>,
+    /// Inputs observed on both sides of this rustc invocation.
+    pub native: Option<crate::artifact::NativeArtifacts>,
     /// The outputs rustc wrote, each with the digest taken as rustc exited.
     pub outputs: Vec<CapturedRustcOutput>,
     /// `true` when this unit's outputs are artifacts the pipeline plans and

@@ -917,6 +917,7 @@ fn fold_row(rows: &mut RowsByIdentity, row: ArtifactIndexRow) -> stow_types::err
 /// Options controlling [`export_pass_with`].
 #[derive(Debug, Clone, Copy, Default)]
 struct ExportOptions<'a> {
+    withdrawals: Option<&'a stow_types::records::Withdrawals>,
     /// Ignore published folded sets and re-pull every records tag for `rustc`.
     full: bool,
     /// Target namespace: live `index.*`/`folded.*` or provisional
@@ -1098,6 +1099,12 @@ fn fold_pulled_records(
                 .local_programs
                 .extend(records.local_programs);
         }
+    }
+    if let Some(withdrawals) = options.withdrawals {
+        delta
+            .new_records
+            .artifacts
+            .retain(|record| !withdrawals.contains(&record.bundle_digest));
     }
     Ok(delta)
 }
@@ -1317,6 +1324,20 @@ fn merge_exports(
 ) -> stow_types::error::Result<Vec<SliceExport>> {
     let mut slices = Vec::new();
     let published: BTreeSet<(TargetTriple, WireRustcVersion)> = prev.keys().cloned().collect();
+    let empty = stow_types::records::Withdrawals::default();
+    let withdrawals = options.withdrawals.unwrap_or(&empty);
+    let withdrawn_slices: Vec<_> = prev
+        .iter()
+        .filter(|(_, slice)| {
+            slice
+                .index
+                .rows
+                .iter()
+                .chain(&slice.index.build_scripts)
+                .any(|r| withdrawals.contains(&r.bundle_digest))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
     let mut push_slice = |key: &(TargetTriple, WireRustcVersion)| {
         let prev_slice = prev.remove(key);
         let reset = reset_slices.contains(key);
@@ -1340,7 +1361,12 @@ fn merge_exports(
         slices.push(MergedSliceInput {
             target: key.0.clone(),
             rustc_version: key.1.clone(),
-            rows: merged.into_values().collect(),
+            // Filter after folding. Removing a replacement must never
+            // resurrect an older occupant of the same tag.
+            rows: merged
+                .into_values()
+                .filter(|r| !withdrawals.contains(&r.bundle_digest))
+                .collect(),
             folded: folded.into_iter().collect(),
             prev_slice,
             reset,
@@ -1348,6 +1374,7 @@ fn merge_exports(
         Ok::<(), stow_types::error::Error>(())
     };
     let mut touched: BTreeSet<&(TargetTriple, WireRustcVersion)> = BTreeSet::new();
+    touched.extend(&withdrawn_slices);
     touched.extend(new_rows.keys());
     touched.extend(new_folded.keys());
     touched.extend(reset_slices.iter());
@@ -1434,7 +1461,9 @@ async fn index_export(args: IndexExportArgs) -> stow_types::error::Result<()> {
     } else {
         IndexChannel::Live
     };
+    let withdrawals = stow_types::records::Withdrawals::load()?;
     let options = ExportOptions {
+        withdrawals: Some(&withdrawals),
         full: args.full,
         channel,
         rustc_full_version: args.rustc_full_version.as_deref(),
@@ -1690,11 +1719,25 @@ fn promote_pass(
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|error| stow_error!("format generated_at: {error}"))?;
 
+    let withdrawals = stow_types::records::Withdrawals::load()?;
     let mut promoted_rows = 0u64;
     let mut discarded_rows = 0u64;
     let mut slices = Vec::with_capacity(ordered_targets.len());
     for target in ordered_targets {
-        let prev = by_target.remove(&target);
+        let mut prev = by_target.remove(&target);
+        if all_match && let Some(slice) = &mut prev {
+            slice
+                .index
+                .rows
+                .retain(|row| !withdrawals.contains(&row.bundle_digest));
+            slice
+                .index
+                .build_scripts
+                .retain(|row| !withdrawals.contains(&row.bundle_digest));
+            let count = u64::try_from(slice.index.rows.len()).expect("slice length fits u64");
+            discarded_rows += slice.index.header.row_count - count;
+            slice.index.header.row_count = count;
+        }
         let (slice, promoted, discarded) = build_promoted_slice(
             target,
             rustc,
@@ -3440,6 +3483,58 @@ mod tests {
             rows,
             build_scripts: Vec::new(),
             local_programs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn withdraw_from_idle_slice_and_full_fold_without_resurrecting_previous_bytes() {
+        let rustc = WireRustcVersion::parse(RUSTC).unwrap();
+        let key = (TargetTriple::parse(TARGET).unwrap(), rustc.clone());
+        let mut bad = record_to_index_row(&record("bbbb2222"));
+        bad.bundle_digest = stow_types::registry::sha256_digest(b"withdrawn");
+        let withdrawals = stow_types::records::Withdrawals::parse(&bad.bundle_digest).unwrap();
+        let good = record_to_index_row(&record("cccc3333"));
+        for full in [false, true] {
+            let prev = BTreeMap::from([(
+                key.clone(),
+                PrevSlice {
+                    index: prev_index(vec![bad.clone(), good.clone()], 3),
+                    folded: BTreeSet::new(),
+                },
+            )]);
+            let mut incoming = BTreeMap::new();
+            let mut reset = BTreeSet::new();
+            if full {
+                let mut rows = RowsByIdentity::default();
+                let mut older = bad.clone();
+                older.bundle_digest = stow_types::registry::sha256_digest(b"older");
+                for row in [older, bad.clone(), good.clone()] {
+                    fold_row(&mut rows, row).unwrap();
+                }
+                incoming.insert(key.clone(), rows);
+                reset.insert(key.clone());
+            }
+            let slices = merge_exports(
+                prev,
+                &reset,
+                &incoming,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &rustc,
+                ExportOptions {
+                    full,
+                    withdrawals: Some(&withdrawals),
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+            let slice = slices
+                .iter()
+                .find(|slice| slice.target.as_str() == TARGET)
+                .unwrap();
+            assert_eq!(slice.index.header.row_count, 1);
+            assert_eq!(slice.index.rows[0].bundle_digest, good.bundle_digest);
+            assert_eq!(slice.index.header.generation, 4);
         }
     }
 
@@ -5837,6 +5932,7 @@ mod tests {
             no_prev,
             pull_records,
             ExportOptions {
+                withdrawals: None,
                 full: false,
                 channel: IndexChannel::Provisional,
                 rustc_full_version: Some(PRERELEASE_A),
@@ -5912,6 +6008,7 @@ mod tests {
             pull_prev,
             pull_records_2,
             ExportOptions {
+                withdrawals: None,
                 full: false,
                 channel: IndexChannel::Provisional,
                 rustc_full_version: Some(PRERELEASE_B),
@@ -6074,6 +6171,7 @@ mod tests {
             no_prev,
             pull_records,
             ExportOptions {
+                withdrawals: None,
                 full: false,
                 channel: IndexChannel::Live,
                 rustc_full_version: Some(PRERELEASE_B),

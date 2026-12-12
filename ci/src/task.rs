@@ -1775,6 +1775,13 @@ pub struct PhaseRun<'a> {
     pub msvc: &'a MsvcToolchain,
 }
 
+async fn read_phase_inputs(setup: &PhaseSetup<'_>) -> std::io::Result<(String, Vec<u8>)> {
+    tokio::try_join!(
+        async_fs::read_to_string(setup.workspace.workspace_root().join("Cargo.lock")),
+        async_fs::read(setup.workspace.manifest_path()),
+    )
+}
+
 /// Run one cargo phase inside the build's sandbox, then absorb the capture
 /// records it delivered. A duplicate identity is fatal, and so is cargo
 /// exiting non-zero — the build compiles one crate, and a phase that
@@ -1849,10 +1856,8 @@ async fn run_phase(
     let passes_target = invocation_passes_target(task, invocation).await?;
     let mut args = cargo_phase_args(setup.workspace, task, phase, invocation, passes_target)?;
     args.push("--message-format=json".to_owned());
-    let lockfile =
-        async_fs::read_to_string(setup.workspace.workspace_root().join("Cargo.lock")).await?;
+    let (lockfile, manifest) = read_phase_inputs(setup).await?;
     let rustflags = phase_rustflags(setup.rustflags, task.target.as_str(), target_dir);
-    let manifest = async_fs::read(setup.workspace.manifest_path()).await?;
     let inputs = compilation_inputs(
         setup, task, target_dir, &args, &lockfile, &manifest, &rustflags,
     );
@@ -1878,6 +1883,7 @@ async fn run_phase(
         .command("cargo")
         .args(args)
         .envs(invocation.environment())
+        .env("LANG", phase.probe_locale())
         .env("RUSTUP_TOOLCHAIN", run_toolchain(task))
         .env("RUSTFLAGS", rustflags)
         .env(
@@ -2875,6 +2881,17 @@ pub enum CargoSubcommand {
     Build,
     Check,
     Test,
+}
+
+impl CargoSubcommand {
+    // Exercise locale-sensitive generators across independent output
+    // trees. The publisher compares their manifests before signing.
+    const fn probe_locale(self) -> &'static str {
+        match self {
+            Self::Check => "fr_FR.UTF-8",
+            Self::Build | Self::Test => "en_US.UTF-8",
+        }
+    }
 }
 
 pub const fn cargo_phases(cargo_subcommand: CargoSubcommand) -> &'static [CargoSubcommand] {

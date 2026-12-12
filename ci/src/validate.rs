@@ -18,6 +18,85 @@ use crate::closure::DependencyClosure;
 use crate::dep_scan::ConsumedArtifact;
 use crate::plan::planned_artifact_key;
 
+fn validate_native_inputs(
+    task: &BuildTaskPayload,
+    plan: &[PlannedArtifact],
+) -> stow_types::error::Result<()> {
+    let mut generated = BTreeMap::new();
+    for artifact in plan {
+        if artifact.kind != stow_types::artifact::ArtifactKind::BuildScript {
+            let files = artifact
+                .native
+                .as_ref()
+                .map_or(&[][..], |n| n.out_dir_files.as_slice());
+            validate_generated_files(files)?;
+            let archives = artifact
+                .native
+                .as_ref()
+                .map_or(&[][..], |n| n.static_libs.as_slice());
+            let mut names = BTreeSet::new();
+            for lib in archives {
+                if lib.name.is_empty()
+                    || lib.name.contains(['/', '\\', ':'])
+                    || !names.insert(&lib.name)
+                    || !valid_sha256(&lib.bytes_sha256)
+                {
+                    return Err(stow_types::stow_error!(
+                        "invalid or duplicate native archive {:?}",
+                        lib.name
+                    ));
+                }
+            }
+            let unit = (
+                &artifact.crate_name,
+                &artifact.crate_version,
+                &artifact.target,
+                artifact.unit_shape.side,
+            );
+            let inputs = (files, archives);
+            if generated
+                .insert(unit, inputs)
+                .is_some_and(|prior| prior != inputs)
+            {
+                return Err(stow_types::stow_error!(
+                    "unshareable node {}: generated inputs differ between captures",
+                    task.task_id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn validate_generated_files(
+    files: &[stow_types::artifact::OutDirFile],
+) -> stow_types::error::Result<()> {
+    let mut previous = None;
+    for file in files {
+        let path = file.relative_path.as_str();
+        if previous.is_some_and(|name| name >= path)
+            || path.contains(['\\', ':'])
+            || path
+                .split('/')
+                .any(|component| matches!(component, "" | "." | ".."))
+            || !valid_sha256(&file.sha256)
+        {
+            return Err(stow_types::stow_error!(
+                "invalid or duplicate generated input {path:?}"
+            ));
+        }
+        previous = Some(path);
+    }
+    Ok(())
+}
+
 /// A planned artifact belongs to the task's own node, so it carries the
 /// profile the task was dispatched with.
 fn validate_profile(
@@ -78,6 +157,7 @@ pub fn validate_plan(
     let host_triple = stow_types::api::runner_family(task.target.as_str())
         .map(stow_types::api::RunnerFamily::host_triple);
     let mut references = BTreeMap::<&str, &PlannedArtifact>::new();
+    validate_native_inputs(task, plan)?;
     for artifact in plan {
         if artifact.target != task.target && Some(artifact.target.as_str()) != host_triple {
             return Err(stow_types::stow_error!(
@@ -936,6 +1016,37 @@ pub mod tests {
             &[],
             &crate::dep_scan::ProgramClaims::default(),
         )
+    }
+
+    #[test]
+    fn refuse_divergent_generated_inputs_before_publication() {
+        let task = nix_task(stow_types::public_cache::ExplicitSpelling::KeysAsNative);
+        let mut plan = own_libraries(&task);
+        let file = stow_types::artifact::OutDirFile {
+            relative_path: "embedded_locales.rs".to_owned(),
+            sha256: "a".repeat(64),
+        };
+        for row in &mut plan {
+            row.native = Some(stow_types::artifact::NativeArtifacts {
+                static_libs: Vec::new(),
+                cargo_directives: Vec::new(),
+                dep_env_vars: std::collections::BTreeMap::new(),
+                out_dir_files: vec![file.clone()],
+                original_out_dir: std::path::PathBuf::new(),
+            });
+        }
+        validate_with(&task, &plan, owed(&task, &[])).expect("identical generated inputs");
+        plan[0].native.as_mut().unwrap().out_dir_files[0].sha256 = "b".repeat(64);
+        let err =
+            validate_with(&task, &plan, owed(&task, &[])).expect_err("check and build disagree");
+        assert!(err.to_string().contains("unshareable node"), "{err}");
+        assert!(super::validate_generated_files(&[file.clone(), file.clone()]).is_err());
+        let mut invalid = file;
+        invalid.relative_path = "../input".to_owned();
+        assert!(super::validate_generated_files(&[invalid.clone()]).is_err());
+        invalid.relative_path = "input".to_owned();
+        invalid.sha256 = "g".repeat(64);
+        assert!(super::validate_generated_files(&[invalid]).is_err());
     }
 
     pub const NATIVE_SCRIPT: &str = "22aac6cb837ae789";

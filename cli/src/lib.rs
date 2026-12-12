@@ -934,7 +934,13 @@ async fn finish_rustc_compile(
                     build.replace_existing =
                         post.local_store_mode == LocalStoreMode::ReplaceExisting;
                     let mut has_dep_info = false;
-                    match read_tracked_env_deps(parsed, &build.outputs).await {
+                    match read_tracked_env_deps(
+                        parsed,
+                        &build.outputs,
+                        post.env.cwd().ok().flatten(),
+                    )
+                    .await
+                    {
                         Ok(Some(env_deps)) => {
                             build.env_deps = env_deps;
                             has_dep_info = true;
@@ -1064,7 +1070,7 @@ async fn store_local_build(
     build: &mut artifact_cache::LocalBuildArtifact,
     host: &str,
 ) -> stow_types::error::Result<()> {
-    let Some(env_deps) = read_tracked_env_deps(parsed, &build.outputs).await? else {
+    let Some(env_deps) = read_tracked_env_deps(parsed, &build.outputs, None).await? else {
         tracing::debug!(
             crate_name = %parsed.crate_name,
             "skipping local cache store because invocation did not emit dep-info"
@@ -1115,6 +1121,7 @@ async fn store_local_build_prepared(
 async fn read_tracked_env_deps(
     parsed: &rustc_args::ParsedRustcArgs,
     outputs: &[artifact_cache::LocalBuildOutput],
+    cwd: Option<PathBuf>,
 ) -> stow_types::error::Result<Option<Vec<stow_types::rustc::EnvDep>>> {
     if !parsed.emit.contains("dep-info") {
         return Ok(None);
@@ -1155,7 +1162,12 @@ async fn read_tracked_env_deps(
         .filter_map(|dep| dep.value.as_ref().filter(|v| !v.is_empty()).cloned())
         .collect();
     let output_paths: Vec<PathBuf> = outputs.iter().map(|output| output.source.clone()).collect();
-    let embeds_out_dir = tokio::task::spawn_blocking(move || {
+    let normalized =
+        stow_types::rustc::parse_tracked_env_deps_with_out_dir(&dep_info, Some(out_dir));
+    let pinned = tokio::task::spawn_blocking(move || {
+        if !build_consume::relocatable_env_paths(&dep_info, &out_dir_owned, cwd.as_deref()) {
+            return true;
+        }
         let mut candidates = Vec::with_capacity(2 + recorded_out_dir_values.len() * 2);
         candidates.push(out_dir_owned.to_string_lossy().into_owned());
         if let Ok(canonical) = std::fs::canonicalize(&out_dir_owned) {
@@ -1188,17 +1200,15 @@ async fn read_tracked_env_deps(
     .await
     .wrap_err("join rustc OUT_DIR portability scan")?;
 
-    if embeds_out_dir {
+    if pinned {
         tracing::debug!(
             crate_name = %parsed.crate_name,
-            "pinning local cache entry to OUT_DIR because compiled outputs embed raw OUT_DIR bytes"
+            "pinning local cache entry to OUT_DIR because its use is not relocatable"
         );
         return Ok(Some(raw_env_deps));
     }
 
-    Ok(Some(
-        stow_types::rustc::parse_tracked_env_deps_with_out_dir(&dep_info, Some(out_dir)),
-    ))
+    Ok(Some(normalized))
 }
 
 /// A compiled build script must leave its binary behind for cargo's run
@@ -3754,7 +3764,7 @@ async fn hash_bundled_static_libs(
     file_hashes: &toolchain::ToolchainFileHashCache,
     invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Result<(), String> {
-    if parsed.bundled_static_libs.is_empty() {
+    if parsed.bundled_static_libs.is_empty() && parsed.native_link_search_dirs.is_empty() {
         hasher.update(b"no-bundled-static-libs\0");
         return Ok(());
     }
@@ -3764,6 +3774,7 @@ async fn hash_bundled_static_libs(
     let target = effective_target.to_owned();
     let file_hashes = file_hashes.clone();
     let archive_digests = tokio::task::spawn_blocking(move || {
+        let archives = stow_types::native_capture::archive_paths(&search_dirs,cwd.as_deref()).map_err(|e| e.to_string())?;
         let resolved_dirs: Vec<PathBuf> = search_dirs
             .into_iter()
             .map(|dir| {
@@ -3778,7 +3789,11 @@ async fn hash_bundled_static_libs(
                 }
             })
             .collect();
-        let mut results = Vec::with_capacity(specs.len());
+        let mut results = Vec::with_capacity(specs.len()+archives.len());
+        for (name,path) in archives {
+            let digest = file_hashes.hash_file(&path).map_err(|e| format!("hash {}: {e}",path.display()))?;
+            results.push((format!("archive:{name}"),digest));
+        }
         for spec in specs {
             let parsed_spec = stow_types::rustc::parse_bundled_static_lib_spec(&spec)
                 .ok_or_else(|| format!("unparseable bundled staticlib specification `-l {spec}`"))?;
@@ -3799,6 +3814,7 @@ async fn hash_bundled_static_libs(
                     "could not locate bundled static library `-l {spec}` (candidates {candidates:?}) in {resolved_dirs:?}"
                 )
             })?;
+            stow_types::native_capture::reject_thin_archive(&archive_path).map_err(|e| e.to_string())?;
             let digest = file_hashes.hash_file(&archive_path).map_err(|error| {
                 format!(
                     "hash bundled static library {}: {error}",
@@ -4171,6 +4187,9 @@ pub(crate) async fn compute_local_fingerprint(
         }
     }
 
+    if parsed.build_script_out_dir.is_some() {
+        hasher.update(b"out-dir-usage-v2\0");
+    }
     // 6. Bundled static library archive bytes (`-l static:+bundle`, `stow#1880`).
     let effective_target = parsed
         .target
@@ -6735,7 +6754,8 @@ async fn local_cached_bundle_eligible(
         return false;
     }
     if cached_bundle.provenance == artifact_cache::ArtifactProvenance::Remote {
-        if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_ref()).await
+        if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_deref())
+            .await
         {
             return false;
         }
@@ -7072,6 +7092,53 @@ impl<'a> ClosureMemo<'a> {
         resolve::host_glibc()
     }
 
+    // A public object stays bound to its original target even when reached
+    // through a cross build. The session's signed slice is authoritative.
+    async fn still_published(
+        &self,
+        config: &StowConfig,
+        request: &FetchRequest<'_>,
+        bundle: &ClosureBundle,
+        lazy: &mut LazySlice,
+    ) -> stow_types::error::Result<bool> {
+        let ClosureBundle::Installed(entry) = bundle else {
+            return Ok(true);
+        };
+        if entry.provenance == artifact_cache::ArtifactProvenance::Local {
+            return Ok(true);
+        }
+        let Some(cache) = self.env_cache else {
+            return Ok(true);
+        };
+        let matches = |slice: &SliceIndex| {
+            slice.matches_toolchain(cache.toolchain.full_version())
+                && slice.exact_row(&entry.c_metadata).is_some_and(|row| {
+                    row.compile_key == entry.compile_key
+                        && Some(row.bundle_digest.as_str()) == entry.bundle_digest.as_deref()
+                })
+        };
+        if entry.target == request.target {
+            if let Some(slice) = self.slice {
+                return Ok(matches(slice));
+            }
+            return Ok(self
+                .resolve_slice(config, &entry.target, request.rustc_version, lazy)
+                .await?
+                .as_deref()
+                .is_some_and(matches));
+        }
+        Ok(self
+            .resolve_slice(
+                config,
+                &entry.target,
+                request.rustc_version,
+                &mut LazySlice::Unresolved,
+            )
+            .await?
+            .as_deref()
+            .is_some_and(matches))
+    }
+
     async fn resolve_slice(
         &self,
         config: &StowConfig,
@@ -7296,6 +7363,13 @@ async fn resolve_closure_dependency_bundles(
     enqueue_closure_deps(&cached_bundle, deps_memo, &mut pending)?;
     let mut visited = BTreeSet::new();
     let mut lazy_slice = LazySlice::Unresolved;
+    if !closure
+        .still_published(config, request, &cached_bundle, &mut lazy_slice)
+        .await?
+    {
+        tracing::debug!(crate_name=%parsed.crate_name,"public cache entry is absent from its signed slice");
+        return Ok(None);
+    }
     let expected_rustc_vv = closure
         .rustc_vv(cached_bundle.rustc_vv())
         .map(str::to_owned);
@@ -7361,6 +7435,13 @@ async fn resolve_closure_dependency_bundles(
                 .await?,
             )
         };
+        if !closure
+            .still_published(config, request, &dependency_bundle, &mut lazy_slice)
+            .await?
+        {
+            tracing::debug!(dependency=%dependency.crate_name,"dependency absent from its signed slice");
+            return Ok(None);
+        }
         enqueue_closure_deps(&dependency_bundle, deps_memo, &mut pending)?;
         bundles_by_compile_key.insert(dependency.compile_key, dependency_bundle);
     }
@@ -8057,28 +8138,29 @@ async fn exact_public_native_matches(
             }
         },
     };
-    if out_dir.is_none() && bundle_native.is_none() {
+    if out_dir.is_none() && bundle_native.is_none() && parsed.native_link_search_dirs.is_empty() {
         return true;
     }
-    let local_inputs = if let Some(out_dir) = out_dir {
-        let crate_name = parsed.crate_name.clone();
-        match smol::unblock(move || {
-            stow_types::upload_plan::BuildScriptInputs::of_out_dir(&crate_name, Some(&out_dir))
-        })
-        .await
-        {
-            Ok(inputs) => inputs,
-            Err(error) => {
-                tracing::debug!(
-                    error = %error,
-                    crate_name = %parsed.crate_name,
-                    "refusing public bundle serve: failed to read local build-script directives"
-                );
-                return false;
-            }
+    let Ok(cwd) = invocation_env.cwd() else {
+        return false;
+    };
+    let crate_name = parsed.crate_name.clone();
+    let dirs = parsed.native_link_search_dirs.clone();
+    let local_inputs = match smol::unblock(move || {
+        stow_types::native_capture::compiler_inputs(
+            &crate_name,
+            out_dir.as_deref(),
+            &dirs,
+            cwd.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(native) => stow_types::upload_plan::BuildScriptInputs::of(native.as_ref()),
+        Err(error) => {
+            tracing::debug!(%error,crate_name=%parsed.crate_name,"refusing unverified native inputs");
+            return false;
         }
-    } else {
-        stow_types::upload_plan::BuildScriptInputs::default()
     };
     let bundle_inputs = stow_types::upload_plan::BuildScriptInputs::of(bundle_native);
     if bundle_inputs.exact_matches(&local_inputs) {
@@ -8092,7 +8174,7 @@ async fn exact_public_native_matches(
         local_link_libs = ?local_inputs.link_libs,
         bundle_rustc_envs = ?bundle_inputs.rustc_envs,
         local_rustc_envs = ?local_inputs.rustc_envs,
-        "refusing public bundle serve whose build-script native directives differ from local OUT_DIR"
+        "refusing public bundle serve whose build-script inputs differ from local OUT_DIR"
     );
     false
 }
@@ -8524,7 +8606,7 @@ async fn try_serve_verified_downloaded_bundle(
         );
         return None;
     }
-    if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_ref()).await {
+    if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_deref()).await {
         return None;
     }
     if !remote_bundle_diagnostics_compatible(parsed, &env.source, &cached_bundle.cache_key) {
@@ -8740,35 +8822,30 @@ async fn build_semantic_fetch_request(
     let Some(table) = unit_nodes else {
         return Ok(None);
     };
-    let (build_script, build_script_features) =
-        if let Some(out_dir) = parsed.build_script_out_dir.clone() {
-            let crate_name = parsed.crate_name.clone();
-            match smol::unblock(move || {
-                stow_types::native_capture::read_build_script_directives(&crate_name, &out_dir)
-            })
-            .await
-            {
-                Ok(directives) => (
-                    Some(stow_types::upload_plan::BuildScriptInputs::from_directives(
-                        &directives,
-                    )),
-                    unit_node::BuildScriptFeatures::from_directives(&directives),
-                ),
-                Err(error) => {
-                    tracing::debug!(
-                        error = %error,
-                        crate_name = %parsed.crate_name,
-                        "failed to read build-script directives for semantic request"
-                    );
-                    (None, unit_node::BuildScriptFeatures::Unverified)
-                }
+    let out_dir = parsed.build_script_out_dir.clone();
+    let dirs = parsed.native_link_search_dirs.clone();
+    let name = parsed.crate_name.clone();
+    let native = if out_dir.is_some() || !dirs.is_empty() {
+        match smol::unblock(move || {
+            stow_types::native_capture::compiler_inputs(&name, out_dir.as_deref(), &dirs, None)
+        })
+        .await
+        {
+            Ok(native) => native,
+            Err(error) => {
+                tracing::debug!(%error,crate_name=%parsed.crate_name,"unverified semantic build inputs");
+                return Ok(None);
             }
-        } else {
-            (
-                Some(stow_types::upload_plan::BuildScriptInputs::default()),
-                unit_node::BuildScriptFeatures::None,
-            )
-        };
+        }
+    } else {
+        None
+    };
+    let build_script_features = native
+        .as_ref()
+        .map_or(unit_node::BuildScriptFeatures::None, |n| {
+            unit_node::BuildScriptFeatures::from_directives(&n.cargo_directives)
+        });
+    let build_script = stow_types::upload_plan::BuildScriptInputs::of(native.as_ref());
     let Some(features_json) = resolved_unit_features_json(
         table,
         &crate_name,
@@ -8778,9 +8855,6 @@ async fn build_semantic_fetch_request(
         target,
         rustc_version,
     ) else {
-        return Ok(None);
-    };
-    let Some(build_script) = build_script else {
         return Ok(None);
     };
     let dependency_c_metadata_json =
@@ -13657,6 +13731,7 @@ mod tests {
         row.crate_name = stow_types::identity::CrateName::parse(crate_name).expect("crate name");
         row.version = stow_types::identity::CrateVersion::new(version);
         row.compile_millis = compile_millis;
+        row.compile_key = c_metadata.repeat(4);
         let index = stow_types::index::ArtifactIndex {
             header: stow_types::index::ArtifactIndexHeader {
                 format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
@@ -15094,6 +15169,82 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn exact_public_serve_checks_generated_files_without_directives() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("debug/build/demo-0123456789abcdef/out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.parent().unwrap().join("output"), "").unwrap();
+        let (target, rustc_version, c_metadata) =
+            ("aarch64-apple-darwin", "1.91.1", "0123456789abcdef");
+        let mut parsed = demo_registry_parsed(
+            &dir.path().join("debug/deps"),
+            "demo",
+            "1.0.0",
+            c_metadata,
+            &[],
+        );
+        parsed.build_script_out_dir = Some(out.clone());
+        let mut matching = demo_bundle_for(&parsed, c_metadata);
+        let req = crate::fetch::FetchRequest {
+            target,
+            rustc_version,
+            c_metadata,
+        };
+        let source = super::UnitSource::CratesIo {
+            package: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+        let inv_env = crate::daemon::wrapper::InvocationEnv::default();
+        let mut tally = super::LookupTally::default();
+        let config = env_base_test_config(&dir);
+        let cache = test_cache().await;
+        let env = serve_env(&config, &cache, target, rustc_version, c_metadata).await;
+        let slice = single_row_slice(
+            target,
+            rustc_version,
+            "demo",
+            semver::Version::new(1, 0, 0),
+            c_metadata,
+            2000,
+        );
+        let generated = out.join("embedded_locales.rs");
+        std::fs::write(&generated, b"en").unwrap();
+        assert!(
+            !store_and_try_serve_cached_public(
+                &parsed, &source, &req, &matching, &inv_env, &mut tally
+            )
+            .await
+        );
+        matching.manifest.config.native =
+            stow_types::native_capture::compiler_inputs("demo", Some(&out), &[], None).unwrap();
+        assert!(
+            store_and_try_serve_cached_public(
+                &parsed, &source, &req, &matching, &inv_env, &mut tally
+            )
+            .await
+        );
+        std::fs::write(&generated, b"fr").unwrap();
+        assert!(
+            !store_and_try_serve_cached_public(
+                &parsed, &source, &req, &matching, &inv_env, &mut tally
+            )
+            .await
+        );
+        assert!(
+            super::try_serve_downloaded_bundle(
+                &env, &parsed, &req, &matching, &slice, &inv_env, &mut tally
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            tally.failures.is_empty(),
+            "input mismatch must not trip the circuit: {:?}",
+            tally.failures
+        );
+    }
+
     async fn store_prefetched_test_bundle(
         config: &crate::StowConfig,
         req: &crate::fetch::FetchRequest<'_>,
@@ -15369,7 +15520,7 @@ mod tests {
         std::fs::write(&rmeta, b"demo-rmeta").expect("write rmeta");
 
         assert!(
-            super::read_tracked_env_deps(&parsed, &[])
+            super::read_tracked_env_deps(&parsed, &[], None)
                 .await
                 .expect("read_tracked_env_deps")
                 .is_none(),
@@ -15543,10 +15694,48 @@ mod tests {
             )
             .expect("output specs");
             crate::artifact_cache::hash_local_build_outputs_sync(&mut outputs).expect("hash");
-            super::read_tracked_env_deps(&parsed, &outputs)
+            super::read_tracked_env_deps(&parsed, &outputs, None)
                 .await
                 .unwrap_or_else(|err| panic!("read {name} env deps: {err:?}"))
                 .expect("dep-info present")
+        }
+    }
+
+    #[tokio::test]
+    async fn read_tracked_env_deps_pins_computed_and_mixed_output_paths() {
+        let harness = TrackedEnvDepsHarness::new().await;
+        let first_out_dir = harness.out_a.to_str().unwrap().to_owned();
+        let env_a = crate::daemon::wrapper::InvocationEnv::for_tests()
+            .with_var("OUT_DIR", first_out_dir.clone());
+        let env_b = crate::daemon::wrapper::InvocationEnv::for_tests()
+            .with_var("OUT_DIR", harness.out_b.to_str().unwrap().to_owned());
+        for (name, source) in [
+            (
+                "computed",
+                r#"pub static LEN: usize = env!("OUT_DIR").len();"#,
+            ),
+            (
+                "mixed_raw",
+                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub static LEN: usize = env!(r"OUT_DIR").len();"#,
+            ),
+            (
+                "mixed_escape",
+                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub static LEN: usize = env!("OUT\x5fDIR").len();"#,
+            ),
+            (
+                "mixed_concat",
+                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub static LEN: usize = env!(concat!("OUT", "_DIR")).len();"#,
+            ),
+            (
+                "mixed",
+                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub static LEN: usize = env!("OUT_DIR").len();"#,
+            ),
+        ] {
+            let deps = harness
+                .compile_env_deps(name, source, &[("OUT_DIR", first_out_dir.clone())], true)
+                .await;
+            assert!(env_a.matches_env_deps(&deps));
+            assert!(!env_b.matches_env_deps(&deps));
         }
     }
 
@@ -16918,6 +17107,23 @@ mod tests {
             ParsedRustcArgs::parse(&os_argv).expect("parse")
         };
 
+        let implicit = parse_with(&[]);
+        let implicit_fp = || {
+            super::compute_local_fingerprint(
+                &crate::toolchain::InvocationDriver::Rustc,
+                &tc,
+                &hashes,
+                &implicit,
+                &inv_env,
+                None,
+            )
+        };
+        let before = implicit_fp().await.expect("implicit link attribute");
+        std::fs::write(first_dir.join(archive_name), b"changed archive").unwrap();
+        assert_ne!(before, implicit_fp().await.unwrap());
+        std::fs::write(first_dir.join(archive_name), b"!<thin>\n").unwrap();
+        assert!(implicit_fp().await.is_err());
+        std::fs::write(first_dir.join(archive_name), b"archive-v1").unwrap();
         let parsed = parse_with(&["-l", "static:+bundle=foo"]);
         let fp1 = super::compute_local_fingerprint(
             &crate::toolchain::InvocationDriver::Rustc,
