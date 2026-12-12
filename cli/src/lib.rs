@@ -597,7 +597,7 @@ fn run_rustc_passthrough_status(
 /// Exceeding the limit fails closed: live output still streams to Cargo, while
 /// the daemon refuses to store the entry so truncated diagnostics are never
 /// replayed.
-const MAX_CACHED_RUSTC_DIAGNOSTIC_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHED_RUSTC_DIAGNOSTIC_BYTES: usize = daemon::protocol::MAX_RUSTC_STREAM_BYTES;
 
 /// Run `rustc` or `clippy-driver` while forwarding every `stdout` and `stderr`
 /// byte live to this process's own streams (preserving Cargo's pipelined
@@ -656,7 +656,9 @@ fn run_rustc_capturing_output(
     let status = child.wait().wrap_err("wait for rustc")?;
     let (stdout, stdout_truncated) = stdout_res.wrap_err("capture rustc stdout")?;
     let (stderr, stderr_truncated) = stderr_res.wrap_err("capture rustc stderr")?;
-    let truncated = stdout_truncated || stderr_truncated;
+    let truncated = stdout_truncated
+        || stderr_truncated
+        || !daemon::protocol::rustc_output_fits(&stdout, &stderr);
     let diagnostics = if truncated {
         RustcDiagnostics::default()
     } else {
@@ -10287,10 +10289,7 @@ pub(crate) fn build_served_output(
 ) -> stow_types::error::Result<ServedOutput> {
     let wants_artifacts = parsed.requests_json_artifact_notifications();
     if !wants_artifacts {
-        return Ok(ServedOutput {
-            stdout: diagnostics.stdout.clone(),
-            stderr: diagnostics.stderr.clone(),
-        });
+        return checked_served_output(&diagnostics.stdout, diagnostics.stderr.clone());
     }
 
     let push_artifact = |stderr: &mut Vec<u8>,
@@ -10383,8 +10382,20 @@ pub(crate) fn build_served_output(
         }
         stderr.extend_from_slice(&tail_artifacts);
     }
+    checked_served_output(&diagnostics.stdout, stderr)
+}
+
+fn checked_served_output(
+    stdout: &[u8],
+    stderr: Vec<u8>,
+) -> stow_types::error::Result<ServedOutput> {
+    if !daemon::protocol::rustc_output_fits(stdout, &stderr) {
+        return Err(stow_types::stow_error!(
+            "compiler output exceeds the daemon frame budget"
+        ));
+    }
     Ok(ServedOutput {
-        stdout: diagnostics.stdout.clone(),
+        stdout: stdout.to_vec(),
         stderr,
     })
 }

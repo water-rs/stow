@@ -83,6 +83,34 @@ const HEADER_BYTES: usize = LENGTH_BYTES + PROTOCOL_BYTES;
 /// becoming a multi-gigabyte allocation.
 const MAX_FRAME_BYTES: usize = 64 << 20;
 
+// The largest fixed envelope (Compiled with a u64 duration) and the
+// Served answer both fit in 256 bytes, including the protocol stamp and
+// array delimiters. The wire test below checks both serialized shapes.
+const RUSTC_OUTPUT_BUDGET: usize = MAX_FRAME_BYTES - 256;
+
+/// A decimal byte and its comma need at least two bytes in a JSON array.
+pub const MAX_RUSTC_STREAM_BYTES: usize = RUSTC_OUTPUT_BUDGET / 2;
+
+/// Count both byte arrays against one frame. Only unusually large compiler
+/// output needs a scan. Three decimal digits and a comma bound each byte.
+#[must_use]
+pub fn rustc_output_fits(stdout: &[u8], stderr: &[u8]) -> bool {
+    output_fits(stdout, stderr, RUSTC_OUTPUT_BUDGET)
+}
+
+fn output_fits(stdout: &[u8], stderr: &[u8], budget: usize) -> bool {
+    let total = stdout.len() + stderr.len();
+    total <= budget / 4
+        || (total <= budget / 2 && byte_array_cost(stdout) + byte_array_cost(stderr) <= budget)
+}
+
+fn byte_array_cost(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .map(|&b| 2 + usize::from(b >= 10) + usize::from(b >= 100))
+        .sum()
+}
+
 /// Whether this build reads frames stamped `protocol`.
 #[must_use]
 pub const fn speaks(protocol: u16) -> bool {
@@ -647,6 +675,41 @@ mod tests {
         encode, encode_at, negotiate, read_frame, read_response,
     };
     use crate::daemon::session::SessionFacts;
+
+    #[test]
+    fn compiler_streams_share_the_encoded_budget() {
+        assert!(super::output_fits(&[255], &[255], 8));
+        assert!(!super::output_fits(&[255], &[255], 7));
+        assert!(super::output_fits(&[0], &[99], 5));
+        assert!(!super::output_fits(&[0], &[100], 5));
+        assert!(!super::output_fits(&[0], &[0, 0], 5));
+    }
+
+    #[test]
+    fn compiler_output_budget_covers_the_request_and_the_replay() {
+        use crate::daemon::wrapper::{Answer, Compiled, Request, RustcDiagnostics, ServedOutput};
+        let stdout: Vec<u8> = (0..=255).collect();
+        let stderr = stdout.clone();
+        let cost = super::byte_array_cost(&stdout) + super::byte_array_cost(&stderr);
+        // Each array replaces a final comma with its closing bracket.
+        assert_eq!(cost + 2, serde_json::to_vec(&stdout).unwrap().len() * 2);
+        let request = Request::Compiled(Compiled {
+            success: false,
+            compile_millis: u64::MAX,
+            diagnostics: RustcDiagnostics {
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+            },
+            diagnostics_truncated: false,
+        });
+        let answer = Response::Answer(Answer::Served(ServedOutput { stdout, stderr }));
+        for frame in [
+            super::encode(&request).unwrap(),
+            super::encode(&answer).unwrap(),
+        ] {
+            assert!(frame.len() - cost + super::RUSTC_OUTPUT_BUDGET <= super::MAX_FRAME_BYTES);
+        }
+    }
 
     #[test]
     fn a_frame_is_length_then_protocol_then_json() {
