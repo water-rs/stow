@@ -597,7 +597,7 @@ fn run_rustc_passthrough_status(
 /// Exceeding the limit fails closed: live output still streams to Cargo, while
 /// the daemon refuses to store the entry so truncated diagnostics are never
 /// replayed.
-const MAX_CACHED_RUSTC_DIAGNOSTIC_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHED_RUSTC_DIAGNOSTIC_BYTES: usize = daemon::protocol::MAX_RUSTC_STREAM_BYTES;
 
 /// Run `rustc` or `clippy-driver` while forwarding every `stdout` and `stderr`
 /// byte live to this process's own streams (preserving Cargo's pipelined
@@ -656,7 +656,9 @@ fn run_rustc_capturing_output(
     let status = child.wait().wrap_err("wait for rustc")?;
     let (stdout, stdout_truncated) = stdout_res.wrap_err("capture rustc stdout")?;
     let (stderr, stderr_truncated) = stderr_res.wrap_err("capture rustc stderr")?;
-    let truncated = stdout_truncated || stderr_truncated;
+    let truncated = stdout_truncated
+        || stderr_truncated
+        || !daemon::protocol::rustc_output_fits(&stdout, &stderr);
     let diagnostics = if truncated {
         RustcDiagnostics::default()
     } else {
@@ -914,6 +916,21 @@ async fn finish_rustc_compile(
     };
     let mut artifact = None;
     if success {
+        if let Some(planned) = &post.env.custom_target {
+            let mut current = post.env.clone();
+            current.custom_target = None;
+            let actual = resolve_cache_target(
+                parsed,
+                &env_cache.toolchain,
+                env_cache.toolchain_file_hashes(),
+                &current,
+            )
+            .await;
+            if actual.as_ref().ok() != Some(planned.as_ref()) {
+                tracing::warn!(crate_name = %parsed.crate_name, "target specification changed during compilation, skipping local store");
+                return Ok(None);
+            }
+        }
         if let Some(base) = local_base {
             match resolve_local_build_artifact(
                 base,
@@ -1921,19 +1938,6 @@ fn run_decided(
     Ok(status)
 }
 
-/// The triple a unit's local-build mark is keyed under: its own `--target`,
-/// else the host of the build's rustc. A plain cargo's session has no
-/// configured consumer target, so a unit without `--target` still marks.
-fn compile_target<'a>(
-    parsed: &'a rustc_args::ParsedRustcArgs,
-    env_cache: &'a WrapperEnvCache,
-) -> &'a str {
-    parsed
-        .target
-        .as_deref()
-        .unwrap_or_else(|| env_cache.toolchain.host_target())
-}
-
 async fn decide_public_unit(
     parsed: &rustc_args::ParsedRustcArgs,
     driver: toolchain::InvocationDriver,
@@ -1977,6 +1981,23 @@ async fn decide_public_unit(
     .await
 }
 
+/// The target key shared by every path recording a local build.
+fn compile_target<'a>(
+    parsed: &'a rustc_args::ParsedRustcArgs,
+    env_cache: &'a WrapperEnvCache,
+    env: &'a daemon::wrapper::InvocationEnv,
+) -> &'a str {
+    env.custom_target.as_ref().map_or_else(
+        || {
+            parsed
+                .target
+                .as_deref()
+                .unwrap_or_else(|| env_cache.toolchain.host_target())
+        },
+        |spec| spec.cache_target.as_str(),
+    )
+}
+
 fn compile_with_default_target(
     parsed: &rustc_args::ParsedRustcArgs,
     driver: toolchain::InvocationDriver,
@@ -1989,7 +2010,7 @@ fn compile_with_default_target(
         parsed,
         driver,
         record_local_build,
-        Some(compile_target(parsed, env_cache)),
+        Some(compile_target(parsed, env_cache, invocation_env)),
         ctx.local_marks.as_deref(),
         invocation_env,
         None,
@@ -2178,6 +2199,13 @@ pub(crate) fn classify_with_invocation_env(
     invocation_env: &daemon::wrapper::InvocationEnv,
     target: &str,
 ) -> UnitClass {
+    // Apply the same eligibility rules to a bare name and a JSON path.
+    let target = invocation_env
+        .custom_target
+        .as_ref()
+        .and_then(|spec| spec.spec_path.as_deref())
+        .and_then(Path::to_str)
+        .unwrap_or(target);
     match parsed.unit_class(source, invocation_env.primary_package, target) {
         UnitClass::Keyed {
             source,
@@ -3580,6 +3608,7 @@ struct LocalOnlyPreparation {
 pub(crate) struct ResolvedCacheTarget {
     pub(crate) cache_target: String,
     pub(crate) custom_spec_digest: Option<[u8; 32]>,
+    spec_path: Option<PathBuf>,
 }
 
 fn resolve_custom_target_json_path(
@@ -3587,6 +3616,7 @@ fn resolve_custom_target_json_path(
     cwd: Option<&Path>,
     invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Result<PathBuf, String> {
+    let explicit = stow_types::rustc::is_custom_target_json(raw_target);
     let raw_path = Path::new(raw_target);
     if raw_path.is_absolute() {
         return if raw_path.is_file() {
@@ -3601,7 +3631,7 @@ fn resolve_custom_target_json_path(
     let has_separator = raw_target.contains('/') || raw_target.contains('\\');
     if let Some(cwd) = cwd {
         let candidate = cwd.join(raw_path);
-        if candidate.is_file() {
+        if explicit && candidate.is_file() {
             return Ok(candidate);
         }
         if has_separator {
@@ -3626,9 +3656,20 @@ fn resolve_custom_target_json_path(
             } else {
                 dir
             };
-            let candidate = dir.join(raw_path);
-            if candidate.is_file() {
-                return Ok(candidate);
+            let candidate = if explicit {
+                dir.join(raw_path)
+            } else {
+                dir.join(format!("{raw_target}.json"))
+            };
+            match candidate.try_exists() {
+                Ok(true) => return Ok(candidate),
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "inspect target spec {}: {error}",
+                        candidate.display()
+                    ));
+                }
             }
         }
     }
@@ -3639,39 +3680,49 @@ fn resolve_custom_target_json_path(
 
 pub(crate) async fn resolve_cache_target(
     parsed: &rustc_args::ParsedRustcArgs,
-    host_target: &str,
+    toolchain: &toolchain::BuildToolchain,
     file_hashes: &toolchain::ToolchainFileHashCache,
     invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Result<ResolvedCacheTarget, String> {
-    let Some(raw_target) = parsed.target.as_deref() else {
-        return Ok(ResolvedCacheTarget {
-            cache_target: host_target.to_owned(),
-            custom_spec_digest: None,
-        });
+    if let Some(snapshot) = &invocation_env.custom_target {
+        return Ok(snapshot.as_ref().clone());
+    }
+    let builtin = |name: &str| ResolvedCacheTarget {
+        cache_target: name.to_owned(),
+        custom_spec_digest: None,
+        spec_path: None,
     };
-    if !stow_types::rustc::is_custom_target_json(raw_target) {
-        return Ok(ResolvedCacheTarget {
-            cache_target: raw_target.to_owned(),
-            custom_spec_digest: None,
-        });
+    let Some(raw_target) = parsed.target.as_deref() else {
+        return Ok(builtin(toolchain.host_target()));
+    };
+    if stow_types::rustc::is_unsafe_target_triple(raw_target) {
+        return Err(format!("invalid target name `{raw_target}`"));
+    }
+    if !stow_types::rustc::is_custom_target_json(raw_target)
+        && (invocation_env.lookup_var("RUST_TARGET_PATH").is_none()
+            || toolchain.is_builtin_target(raw_target).await?)
+    {
+        return Ok(builtin(raw_target));
     }
     let raw_owned = raw_target.to_owned();
     let cwd = invocation_env.cwd()?;
     let env_clone = invocation_env.clone();
     let file_hashes = file_hashes.clone();
-    let digest = tokio::task::spawn_blocking(move || {
-        let spec_path = resolve_custom_target_json_path(&raw_owned, cwd.as_deref(), &env_clone)?;
-        file_hashes
-            .hash_file(&spec_path)
-            .map_err(|error| format!("hash custom target spec {}: {error}", spec_path.display()))
+    tokio::task::spawn_blocking(move || {
+        let path = resolve_custom_target_json_path(&raw_owned, cwd.as_deref(), &env_clone)?;
+        let digest = file_hashes
+            .hash_file(&path)
+            .map_err(|error| format!("hash custom target spec {}: {error}", path.display()))?;
+        path.to_str().ok_or("non-UTF-8 target path")?;
+        let hex_digest = hex::encode(digest);
+        Ok(ResolvedCacheTarget {
+            cache_target: format!("custom-{}", &hex_digest[..16]),
+            custom_spec_digest: Some(digest),
+            spec_path: Some(path),
+        })
     })
     .await
-    .map_err(|error| format!("custom target spec task failed: {error}"))??;
-    let hex_digest = hex::encode(digest);
-    Ok(ResolvedCacheTarget {
-        cache_target: format!("custom-{}", &hex_digest[..16]),
-        custom_spec_digest: Some(digest),
-    })
+    .map_err(|error| format!("custom target spec task failed: {error}"))?
 }
 
 /// Host-ephemeral `CARGO_*` path/job environment variables excluded when
@@ -4180,7 +4231,7 @@ pub(crate) async fn compute_local_fingerprint(
 
     // 5. Custom `--target *.json` specification bytes (`stow#1880`).
     let resolved_target =
-        resolve_cache_target(parsed, toolchain.host_target(), file_hashes, invocation_env).await?;
+        resolve_cache_target(parsed, toolchain, file_hashes, invocation_env).await?;
     match resolved_target.custom_spec_digest {
         Some(digest) => {
             hasher.update(b"custom-target-json\0");
@@ -4661,7 +4712,7 @@ async fn prepare_local_only<'a>(
     let local_base = env_cache.base().await?;
     let resolved_target = match resolve_cache_target(
         parsed,
-        local_base.host_target(),
+        &local_base.toolchain,
         env_cache.toolchain_file_hashes(),
         invocation_env,
     )
@@ -9184,7 +9235,7 @@ async fn resolve_local_build_artifact(
         .unwrap_or_else(|| base.host_target().to_owned());
     let resolved_target = match resolve_cache_target(
         parsed,
-        base.host_target(),
+        &base.toolchain,
         env_cache.toolchain_file_hashes(),
         invocation_env,
     )
@@ -9849,7 +9900,7 @@ async fn detect_unit_source_with_mode(
             if let Some(env_base) = env_cache.base().await
                 && let Ok(resolved_target) = resolve_cache_target(
                     parsed,
-                    env_base.host_target(),
+                    &env_base.toolchain,
                     env_cache.toolchain_file_hashes(),
                     invocation_env,
                 )
@@ -10241,10 +10292,7 @@ pub(crate) fn build_served_output(
 ) -> stow_types::error::Result<ServedOutput> {
     let wants_artifacts = parsed.requests_json_artifact_notifications();
     if !wants_artifacts {
-        return Ok(ServedOutput {
-            stdout: diagnostics.stdout.clone(),
-            stderr: diagnostics.stderr.clone(),
-        });
+        return checked_served_output(&diagnostics.stdout, diagnostics.stderr.clone());
     }
 
     let push_artifact = |stderr: &mut Vec<u8>,
@@ -10337,8 +10385,20 @@ pub(crate) fn build_served_output(
         }
         stderr.extend_from_slice(&tail_artifacts);
     }
+    checked_served_output(&diagnostics.stdout, stderr)
+}
+
+fn checked_served_output(
+    stdout: &[u8],
+    stderr: Vec<u8>,
+) -> stow_types::error::Result<ServedOutput> {
+    if !daemon::protocol::rustc_output_fits(stdout, &stderr) {
+        return Err(stow_types::stow_error!(
+            "compiler output exceeds the daemon frame budget"
+        ));
+    }
     Ok(ServedOutput {
-        stdout: diagnostics.stdout.clone(),
+        stdout: stdout.to_vec(),
         stderr,
     })
 }
@@ -17276,7 +17336,7 @@ mod tests {
         ]))
         .expect("parse");
 
-        let resolved1 = super::resolve_cache_target(&parsed, tc.host_target(), &hashes, &inv_env)
+        let resolved1 = super::resolve_cache_target(&parsed, &tc, &hashes, &inv_env)
             .await
             .expect("resolve v1");
         assert!(
@@ -17321,10 +17381,14 @@ mod tests {
             dir.path().join("specs").to_str().unwrap(),
         );
         let resolved_bare =
-            super::resolve_cache_target(&bare_parsed, tc.host_target(), &hashes, &target_path_env)
+            super::resolve_cache_target(&bare_parsed, &tc, &hashes, &target_path_env)
                 .await
                 .expect("resolve via RUST_TARGET_PATH");
-        assert_eq!(resolved1, resolved_bare);
+        assert_eq!(resolved1.cache_target, resolved_bare.cache_target);
+        assert_eq!(
+            resolved1.custom_spec_digest,
+            resolved_bare.custom_spec_digest
+        );
 
         // Editing the `.json` spec changes BOTH the sanitized target slug AND `local_fingerprint`.
         std::fs::write(
@@ -17332,7 +17396,7 @@ mod tests {
             r#"{"llvm-target":"aarch64-unknown-none","arch":"aarch64","features":"+neon"}"#,
         )
         .expect("write spec v2");
-        let resolved2 = super::resolve_cache_target(&parsed, tc.host_target(), &hashes, &inv_env)
+        let resolved2 = super::resolve_cache_target(&parsed, &tc, &hashes, &inv_env)
             .await
             .expect("resolve v2");
         assert_ne!(resolved1.cache_target, resolved2.cache_target);
@@ -17363,9 +17427,86 @@ mod tests {
         ]))
         .expect("parse missing");
         assert!(
-            super::resolve_cache_target(&missing_parsed, tc.host_target(), &hashes, &inv_env)
+            super::resolve_cache_target(&missing_parsed, &tc, &hashes, &inv_env)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_target_search_uses_rustc_precedence_and_tracks_edits() {
+        let root = tempfile::tempdir().expect("root");
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let tc = crate::toolchain::BuildToolchain::for_tests().await;
+        let hashes = crate::toolchain::ToolchainFileHashCache::default();
+        let spec = first.join("helios.v1.json");
+        std::fs::write(&spec, r#"{"arch":"x86_64"}"#).unwrap();
+        std::fs::write(second.join("helios.v1.json"), r#"{"arch":"arm"}"#).unwrap();
+        std::fs::write(first.join(format!("{}.json", tc.host_target())), "{}").unwrap();
+        let paths = std::env::join_paths(["first", "second"]).unwrap();
+        let env = crate::daemon::wrapper::InvocationEnv::in_dir(root.path())
+            .with_var("RUST_TARGET_PATH", paths.to_str().unwrap());
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "rlib",
+            "--target=helios.v1",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "metadata=abc123",
+            "--out-dir",
+            "target/release/deps",
+        ]))
+        .expect("parse");
+        let resolve = async |name: &str| {
+            let mut args = parsed.clone();
+            args.target = Some(name.to_owned());
+            super::resolve_cache_target(&args, &tc, &hashes, &env).await
+        };
+        let bare = resolve("helios.v1").await.unwrap();
+        assert_eq!(bare, resolve(spec.to_str().unwrap()).await.unwrap());
+        assert_eq!(bare, resolve("first/helios.v1.json").await.unwrap());
+        assert_ne!(
+            bare.cache_target,
+            resolve("second/helios.v1.json").await.unwrap().cache_target
+        );
+        assert_eq!(
+            resolve(tc.host_target()).await.unwrap().custom_spec_digest,
+            None
+        );
+        for name in ["..", "../helios", "missing.json", "first/../missing.json"] {
+            assert!(resolve(name).await.is_err(), "{name}");
+        }
+        let mut planned = env.clone();
+        planned.custom_target = Some(std::sync::Arc::new(bare.clone()));
+        let fingerprint = async || {
+            super::compute_local_fingerprint(
+                &crate::toolchain::InvocationDriver::Rustc,
+                &tc,
+                &hashes,
+                &parsed,
+                &env,
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        let before = fingerprint().await;
+        std::fs::write(&spec, r#"{"arch":"mips64"}"#).unwrap();
+        assert_ne!(before, fingerprint().await);
+        assert_ne!(
+            bare.cache_target,
+            resolve("helios.v1").await.unwrap().cache_target
+        );
+        assert_eq!(
+            bare,
+            super::resolve_cache_target(&parsed, &tc, &hashes, &planned)
+                .await
+                .unwrap()
         );
     }
 

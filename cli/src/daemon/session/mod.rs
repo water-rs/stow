@@ -850,6 +850,29 @@ impl<O: Origin> Session<O> {
         }
     }
 
+    async fn snapshot_target(
+        &self,
+        parsed: &rustc_args::ParsedRustcArgs,
+        env: &mut InvocationEnv,
+    ) -> std::result::Result<(), String> {
+        if let Some(target) = parsed.target.as_deref()
+            && (stow_types::rustc::is_custom_target_spec(target)
+                || env.lookup_var("RUST_TARGET_PATH").is_some())
+        {
+            let spec = crate::resolve_cache_target(
+                parsed,
+                &self.env_cache.toolchain,
+                self.env_cache.toolchain_file_hashes(),
+                env,
+            )
+            .await?;
+            if spec.custom_spec_digest.is_some() {
+                env.custom_target = Some(Arc::new(spec));
+            }
+        }
+        Ok(())
+    }
+
     async fn plan_with_probe(
         self: &Arc<Self>,
         invocation: VerifiedInvocation,
@@ -867,21 +890,22 @@ impl<O: Origin> Session<O> {
         if !self.resolution_done.has_completed() && describes_compile_unit(&classified) {
             self.resolution_done.complete();
         }
-        if matches!(driver, InvocationDriver::CustomWorkspaceWrapper(_)) {
-            if let Some(parsed) = classify_or_log(classified, rustc_args) {
-                let target = parsed
-                    .target
-                    .clone()
-                    .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
-                record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
-            }
-            return Decision::Compile(Box::new(PostCompile::raw()));
-        }
         let Some(parsed) = classify_or_log(classified, rustc_args) else {
             return Decision::Compile(Box::new(PostCompile::raw()));
         };
+        let mut invocation_env = invocation_env;
+        if let Err(error) = self.snapshot_target(&parsed, &mut invocation_env).await {
+            tracing::warn!(%error, "cannot resolve target specification, compiling uncached");
+            return Decision::Compile(Box::new(PostCompile::raw()));
+        }
+        let target = crate::compile_target(&parsed, &self.env_cache, &invocation_env);
+        if matches!(driver, InvocationDriver::CustomWorkspaceWrapper(_)) {
+            record_local_build_mark(&parsed, target, self.ctx.local_marks.as_deref());
+            return Decision::Compile(Box::new(PostCompile::raw()));
+        }
         if probed_dep_info.is_none()
             && matches!(driver, InvocationDriver::Rustc)
+            && invocation_env.custom_target.is_none()
             && self.serve_map_rules_out(&parsed).await
         {
             // The map ruled the unit out: no lookup runs, so nothing
@@ -889,11 +913,7 @@ impl<O: Origin> Session<O> {
             // The marker is the one a `Compile` decision writes before
             // rustc runs, for the reason `compile` states.
             self.unwrap_build_script_before_compile(&parsed, &invocation_env);
-            let target = parsed
-                .target
-                .clone()
-                .unwrap_or_else(|| self.env_cache.toolchain.host_target().to_owned());
-            record_local_build_mark(&parsed, &target, self.ctx.local_marks.as_deref());
+            record_local_build_mark(&parsed, target, self.ctx.local_marks.as_deref());
             let capture_diagnostics = parsed.is_restorable_artifact();
             return Decision::Compile(Box::new(PostCompile {
                 parsed: Some(parsed),

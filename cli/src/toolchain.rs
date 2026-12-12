@@ -535,6 +535,7 @@ pub struct BuildToolchain {
     native_cpu: tokio::sync::OnceCell<Option<String>>,
     /// Resolved `rustc --print sysroot` directory, probed lazily once per toolchain.
     sysroot_dir: tokio::sync::OnceCell<Result<PathBuf, String>>,
+    builtin_targets: tokio::sync::OnceCell<Result<String, String>>,
     /// Portable BLAKE3 digest of `rustc` and its sysroot shared libraries,
     /// computed lazily on first local/bucket fingerprint lookup or store.
     sysroot_digest: tokio::sync::OnceCell<Result<String, String>>,
@@ -666,6 +667,7 @@ impl BuildToolchain {
             vv: vv.to_owned(),
             native_cpu: tokio::sync::OnceCell::new(),
             sysroot_dir: tokio::sync::OnceCell::new(),
+            builtin_targets: tokio::sync::OnceCell::new(),
             sysroot_digest: tokio::sync::OnceCell::new(),
         })
     }
@@ -674,6 +676,19 @@ impl BuildToolchain {
     #[must_use]
     pub fn host_target(&self) -> &str {
         &self.host_target
+    }
+
+    /// Built-in targets take precedence over the invocation's `RUST_TARGET_PATH`.
+    pub(super) async fn is_builtin_target(&self, name: &str) -> Result<bool, String> {
+        let targets = self
+            .builtin_targets
+            .get_or_init(|| {
+                rustc_args::rustc_print(self.rustc.as_os_str(), &self.env, "target-list")
+            })
+            .await
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(targets.lines().any(|target| target == name))
     }
 
     /// The compiling rustc's release version.
@@ -955,6 +970,7 @@ impl BuildToolchain {
                 vv: facts.vv,
                 native_cpu: tokio::sync::OnceCell::new(),
                 sysroot_dir: tokio::sync::OnceCell::new(),
+                builtin_targets: tokio::sync::OnceCell::new(),
                 sysroot_digest: tokio::sync::OnceCell::new(),
             })
         })
