@@ -242,7 +242,7 @@ pub async fn stage_bundle_bytes(
     // Past this point the bytes are in hand and the index vouched for
     // them, so every remaining failure is a statement about the artifact
     // rather than about reachability.
-    let bundle = fetch::parse_downloaded_bundle(bytes)
+    let bundle = fetch::parse_downloaded_bundle(bytes, &row.bundle_digest)
         .await
         .map_err(StageFailure::Unverifiable)?;
     fetch::validate_bundle_identity(
@@ -313,7 +313,7 @@ pub async fn serve_bundle_outputs(
     })
     .await?;
     let actual = stow_types::upload_plan::BuildScriptInputs::of(native.as_ref());
-    let expected = stow_types::upload_plan::BuildScriptInputs::of(bundle.inner.native.as_ref());
+    let expected = stow_types::upload_plan::BuildScriptInputs::of(bundle.inner.native.as_deref());
     if !expected.exact_matches(&actual) {
         return Err(stow_types::stow_error!(
             "unshareable dependency {}: generated files or build-script directives differ",
@@ -367,7 +367,7 @@ pub fn relocatable_env_paths(dep_info: &str, out_dir: &Path, cwd: Option<&Path>)
             } else if !Path::new(&value).starts_with(out_dir) {
                 continue;
             }
-            paths.insert(format!("{:?}", dep.name), false);
+            paths.insert(dep.name, false);
         }
     }
     if paths.is_empty() {
@@ -393,7 +393,7 @@ pub fn relocatable_env_paths(dep_info: &str, out_dir: &Path, cwd: Option<&Path>)
         let Ok(source) = std::fs::read_to_string(path) else {
             return false;
         };
-        if !paths.keys().any(|name| source.contains(name)) {
+        if !source.contains('!') {
             continue;
         }
         let Ok(tokens) = source.parse::<proc_macro2::TokenStream>() else {
@@ -414,7 +414,9 @@ fn check_path_uses(
     let tokens: Vec<_> = tokens.into_iter().collect();
     for (i, token) in tokens.iter().enumerate() {
         match token {
-            Literal(lit) if paths.contains_key(&lit.to_string()) => return false,
+            Literal(lit) if literal_name(lit).is_some_and(|key| paths.contains_key(&key)) => {
+                return false;
+            }
             Group(group) => {
                 if let [.., Ident(name), Punct(bang)] = &tokens[..i]
                     && bang.as_char() == '!'
@@ -424,6 +426,13 @@ fn check_path_uses(
                 {
                     *used = true;
                     continue;
+                }
+                if let [.., Ident(name), Punct(bang)] = &tokens[..i]
+                    && bang.as_char() == '!'
+                    && (*name == "env" || *name == "option_env")
+                    && !matches!(group.stream().into_iter().next(), Some(Literal(_)))
+                {
+                    return false;
                 }
                 if !check_path_uses(group.stream(), paths) {
                     return false;
@@ -463,5 +472,11 @@ fn include_env_name(tokens: proc_macro2::TokenStream) -> Option<String> {
     let [Literal(key)] = args.as_slice() else {
         return None;
     };
-    Some(key.to_string())
+    literal_name(key)
+}
+
+fn literal_name(key: &proc_macro2::Literal) -> Option<String> {
+    litrs::StringLit::parse(key.to_string())
+        .ok()
+        .map(|lit| lit.value().to_owned())
 }

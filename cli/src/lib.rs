@@ -6754,7 +6754,8 @@ async fn local_cached_bundle_eligible(
         return false;
     }
     if cached_bundle.provenance == artifact_cache::ArtifactProvenance::Remote {
-        if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_ref()).await
+        if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_deref())
+            .await
         {
             return false;
         }
@@ -7111,9 +7112,10 @@ impl<'a> ClosureMemo<'a> {
         };
         let matches = |slice: &SliceIndex| {
             slice.matches_toolchain(cache.toolchain.full_version())
-                && slice
-                    .exact_row(&entry.c_metadata)
-                    .is_some_and(|row| row.compile_key == entry.compile_key)
+                && slice.exact_row(&entry.c_metadata).is_some_and(|row| {
+                    row.compile_key == entry.compile_key
+                        && Some(row.bundle_digest.as_str()) == entry.bundle_digest.as_deref()
+                })
         };
         if entry.target == request.target {
             if let Some(slice) = self.slice {
@@ -8604,7 +8606,7 @@ async fn try_serve_verified_downloaded_bundle(
         );
         return None;
     }
-    if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_ref()).await {
+    if !exact_public_native_matches(parsed, invocation_env, cached_bundle.native.as_deref()).await {
         return None;
     }
     if !remote_bundle_diagnostics_compatible(parsed, &env.source, &cached_bundle.cache_key) {
@@ -13729,6 +13731,7 @@ mod tests {
         row.crate_name = stow_types::identity::CrateName::parse(crate_name).expect("crate name");
         row.version = stow_types::identity::CrateVersion::new(version);
         row.compile_millis = compile_millis;
+        row.compile_key = c_metadata.repeat(4);
         let index = stow_types::index::ArtifactIndex {
             header: stow_types::index::ArtifactIndexHeader {
                 format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
@@ -15699,6 +15702,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_tracked_env_deps_pins_computed_and_mixed_output_paths() {
+        let harness = TrackedEnvDepsHarness::new().await;
+        let first_out_dir = harness.out_a.to_str().unwrap().to_owned();
+        let env_a = crate::daemon::wrapper::InvocationEnv::for_tests()
+            .with_var("OUT_DIR", first_out_dir.clone());
+        let env_b = crate::daemon::wrapper::InvocationEnv::for_tests()
+            .with_var("OUT_DIR", harness.out_b.to_str().unwrap().to_owned());
+        for (name, source) in [
+            (
+                "computed",
+                r#"pub static LEN: usize = env!("OUT_DIR").len();"#,
+            ),
+            (
+                "mixed_raw",
+                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub static LEN: usize = env!(r"OUT_DIR").len();"#,
+            ),
+            (
+                "mixed_escape",
+                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub static LEN: usize = env!("OUT\x5fDIR").len();"#,
+            ),
+            (
+                "mixed_concat",
+                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub static LEN: usize = env!(concat!("OUT", "_DIR")).len();"#,
+            ),
+            (
+                "mixed",
+                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub static LEN: usize = env!("OUT_DIR").len();"#,
+            ),
+        ] {
+            let deps = harness
+                .compile_env_deps(name, source, &[("OUT_DIR", first_out_dir.clone())], true)
+                .await;
+            assert!(env_a.matches_env_deps(&deps));
+            assert!(!env_b.matches_env_deps(&deps));
+        }
+    }
+
+    #[tokio::test]
     async fn read_tracked_env_deps_pins_embedded_out_dir_and_keeps_remapped_include_portable() {
         let harness = TrackedEnvDepsHarness::new().await;
         let first_out_dir = harness.out_a.to_str().expect("out_a utf8").to_owned();
@@ -15736,23 +15777,6 @@ mod tests {
             !env_b.matches_env_deps(&embed_deps),
             "relocated OUT_DIR must not match artifact embedding previous OUT_DIR"
         );
-
-        for (name, source) in [
-            (
-                "computed",
-                r#"pub static LEN: usize = env!("OUT_DIR").len();"#,
-            ),
-            (
-                "mixed",
-                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub static LEN: usize = env!("OUT_DIR").len();"#,
-            ),
-        ] {
-            let deps = harness
-                .compile_env_deps(name, source, &[("OUT_DIR", first_out_dir.clone())], true)
-                .await;
-            assert!(env_a.matches_env_deps(&deps));
-            assert!(!env_b.matches_env_deps(&deps));
-        }
 
         // 2. Remapped include!(concat!(env!("OUT_DIR"), "/gen.rs")) leaves no raw OUT_DIR bytes:
         //    ephemeral OUT_DIR is stripped so the entry stays relocatable and bucket-portable.

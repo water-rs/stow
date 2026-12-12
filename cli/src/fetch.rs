@@ -179,6 +179,8 @@ impl SemanticFetchRequest {
 
 #[derive(Debug, Clone)]
 pub struct ArtifactBundle {
+    /// SHA-256 of the wire bytes, checked before parsing.
+    pub bundle_digest: String,
     pub manifest: ArtifactBundleManifest,
     pub files: BTreeMap<String, Vec<u8>>,
 }
@@ -281,7 +283,9 @@ pub async fn download_bundle(
     bundle: &BundleRef<'_>,
 ) -> Result<ArtifactBundle, FetchError> {
     let bytes = download_bundle_bytes(config, bundle).await?;
-    parse_bundle(bytes).await.map_err(FetchError::Bundle)
+    parse_downloaded_bundle(bytes, bundle.bundle_digest)
+        .await
+        .map_err(FetchError::Bundle)
 }
 
 fn classify_transport_error(error: zenwave::Error) -> FetchError {
@@ -428,16 +432,16 @@ impl std::fmt::Display for FetchError {
 
 impl std::error::Error for FetchError {}
 
-async fn parse_bundle(bytes: Vec<u8>) -> stow_types::error::Result<ArtifactBundle> {
+pub async fn parse_downloaded_bundle(
+    bytes: Vec<u8>,
+    digest: &str,
+) -> stow_types::error::Result<ArtifactBundle> {
     // CPU-bound tar walk over owned bytes: keep it off the async workers so
     // concurrent prefetch futures are not stalled behind unpacking.
-    tokio::task::spawn_blocking(move || parse_bundle_sync(bytes))
+    let digest = digest.to_owned();
+    tokio::task::spawn_blocking(move || parse_bundle_sync(bytes, digest))
         .await
         .wrap_err("join bundle parse task")?
-}
-
-pub async fn parse_downloaded_bundle(bytes: Vec<u8>) -> stow_types::error::Result<ArtifactBundle> {
-    parse_bundle(bytes).await
 }
 
 pub fn validate_bundle_identity(
@@ -642,7 +646,10 @@ fn validate_semantic_bundle_version(
     ))
 }
 
-fn parse_bundle_sync(bytes: Vec<u8>) -> stow_types::error::Result<ArtifactBundle> {
+fn parse_bundle_sync(
+    bytes: Vec<u8>,
+    bundle_digest: String,
+) -> stow_types::error::Result<ArtifactBundle> {
     let mut archive = Archive::new(Cursor::new(bytes));
     let mut manifest: Option<ArtifactBundleManifest> = None;
     let mut files = BTreeMap::new();
@@ -676,10 +683,11 @@ fn parse_bundle_sync(bytes: Vec<u8>) -> stow_types::error::Result<ArtifactBundle
         }
     }
 
-    finalize_bundle(manifest, files)
+    finalize_bundle(bundle_digest, manifest, files)
 }
 
 fn finalize_bundle(
+    bundle_digest: String,
     manifest: Option<ArtifactBundleManifest>,
     mut files: BTreeMap<String, Vec<u8>>,
 ) -> stow_types::error::Result<ArtifactBundle> {
@@ -695,7 +703,11 @@ fn finalize_bundle(
         manifest.config.native_archive.as_ref(),
         &files,
     )?;
-    Ok(ArtifactBundle { manifest, files })
+    Ok(ArtifactBundle {
+        bundle_digest,
+        manifest,
+        files,
+    })
 }
 
 /// The exact set of tar entry paths a bundle may carry besides
@@ -1302,7 +1314,8 @@ pub mod tests {
     #[test]
     fn bundle_with_exactly_declared_entries_is_accepted() {
         let (manifest, files) = declared_bundle_parts();
-        let bundle = finalize_bundle(Some(manifest), files).expect("declared bundle must pass");
+        let bundle = finalize_bundle(String::new(), Some(manifest), files)
+            .expect("declared bundle must pass");
         assert_eq!(
             bundle
                 .files
@@ -1322,7 +1335,8 @@ pub mod tests {
     #[test]
     fn an_empty_declared_output_is_accepted() {
         let (manifest, files) = bundle_parts(b"", b"");
-        let bundle = finalize_bundle(Some(manifest), files).expect("empty output must pass");
+        let bundle =
+            finalize_bundle(String::new(), Some(manifest), files).expect("empty output must pass");
         assert_eq!(
             bundle
                 .files
@@ -1337,7 +1351,8 @@ pub mod tests {
     #[test]
     fn a_packed_file_that_differs_from_the_config_hash_is_rejected() {
         let (manifest, files) = bundle_parts(b"demo-artifact", b"tampered-artifact");
-        let error = finalize_bundle(Some(manifest), files).expect_err("hash mismatch must fail");
+        let error = finalize_bundle(String::new(), Some(manifest), files)
+            .expect_err("hash mismatch must fail");
         assert!(error.to_string().contains("hashes to"), "{error}");
     }
 
@@ -1363,7 +1378,8 @@ pub mod tests {
         let mut manifest = manifest;
         manifest.oci_digest = sha256_prefixed(&manifest_bytes);
         files.insert(STOW_OCI_MANIFEST_PATH.to_owned(), manifest_bytes);
-        let error = finalize_bundle(Some(manifest), files).expect_err("old layout must fail");
+        let error = finalize_bundle(String::new(), Some(manifest), files)
+            .expect_err("old layout must fail");
         assert!(
             error
                 .to_string()
@@ -1376,7 +1392,8 @@ pub mod tests {
     fn traversing_output_file_name_is_rejected() {
         let (mut manifest, files) = declared_bundle_parts();
         manifest.config.outputs[0].file_name = "../escape.rlib".to_owned();
-        let error = finalize_bundle(Some(manifest), files).expect_err("traversal must fail");
+        let error =
+            finalize_bundle(String::new(), Some(manifest), files).expect_err("traversal must fail");
         assert!(
             error.to_string().contains("is not a single path component"),
             "{error}"
@@ -1387,7 +1404,8 @@ pub mod tests {
     fn undeclared_bundle_entry_is_rejected() {
         let (manifest, mut files) = declared_bundle_parts();
         files.insert("files/extra.txt".to_owned(), b"canary".to_vec());
-        let error = finalize_bundle(Some(manifest), files).expect_err("undeclared entry must fail");
+        let error = finalize_bundle(String::new(), Some(manifest), files)
+            .expect_err("undeclared entry must fail");
         assert_eq!(
             error.to_string(),
             "artifact bundle contains undeclared entry files/extra.txt"
@@ -1404,7 +1422,8 @@ pub mod tests {
             "files/./libdemo-aabbccddeeff0011.rmeta".to_owned(),
             b"canary".to_vec(),
         );
-        let error = finalize_bundle(Some(manifest), files).expect_err("aliased entry must fail");
+        let error = finalize_bundle(String::new(), Some(manifest), files)
+            .expect_err("aliased entry must fail");
         assert_eq!(
             error.to_string(),
             "artifact bundle contains undeclared entry files/./libdemo-aabbccddeeff0011.rmeta"
@@ -1420,7 +1439,7 @@ pub mod tests {
                 .expect("sigstore payload entry");
             manifest.sigstore_signatures[0].payload_path = payload_path.to_owned();
             files.insert(payload_path.to_owned(), payload);
-            let error = finalize_bundle(Some(manifest), files)
+            let error = finalize_bundle(String::new(), Some(manifest), files)
                 .expect_err("payload path outside sigstore/ must fail");
             assert!(
                 error.to_string().contains("sigstore payload path"),
@@ -1452,7 +1471,11 @@ pub mod tests {
     #[test]
     fn validate_bundle_identity_matches_the_package_name() {
         let (manifest, files) = declared_bundle_parts();
-        let bundle = super::ArtifactBundle { manifest, files };
+        let bundle = super::ArtifactBundle {
+            bundle_digest: String::new(),
+            manifest,
+            files,
+        };
 
         super::validate_bundle_identity(
             &bundle,
@@ -1630,8 +1653,8 @@ pub mod tests {
         new_manifest.oci_digest = sha256_prefixed(&new_oci_manifest);
         new_files.insert(STOW_OCI_CONFIG_PATH.to_owned(), new_config_bytes);
         new_files.insert(STOW_OCI_MANIFEST_PATH.to_owned(), new_oci_manifest);
-        let finalized_new =
-            finalize_bundle(Some(new_manifest), new_files).expect("finalize new bundle");
+        let finalized_new = finalize_bundle(String::new(), Some(new_manifest), new_files)
+            .expect("finalize new bundle");
         assert!(finalized_new.manifest.config.native_archive.is_none());
         assert_eq!(
             stow_types::upload_plan::BuildScriptInputs::of(
@@ -1693,8 +1716,8 @@ pub mod tests {
         legacy_files.insert(STOW_OCI_CONFIG_PATH.to_owned(), legacy_config_bytes);
         legacy_files.insert(STOW_OCI_MANIFEST_PATH.to_owned(), legacy_oci_manifest);
         legacy_files.insert(STOW_BUNDLE_PACK_PATH.to_owned(), legacy_pack);
-        let finalized_legacy =
-            finalize_bundle(Some(legacy_manifest), legacy_files).expect("finalize legacy bundle");
+        let finalized_legacy = finalize_bundle(String::new(), Some(legacy_manifest), legacy_files)
+            .expect("finalize legacy bundle");
         assert!(finalized_legacy.manifest.config.native_archive.is_some());
         assert_eq!(
             finalized_legacy

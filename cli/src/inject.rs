@@ -1355,6 +1355,7 @@ mod tests {
         let kind = manifest.config.kind.clone();
         let crate_types = manifest.config.crate_types.clone();
         CachedArtifactBundle {
+            bundle_digest: None,
             target: "aarch64-apple-darwin".to_owned(),
             provenance: crate::artifact_cache::ArtifactProvenance::Remote,
             reach: stow_types::public_cache::Reach::Public,
