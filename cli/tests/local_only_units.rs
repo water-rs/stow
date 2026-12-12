@@ -617,9 +617,13 @@ fn write_path_and_workspace_checkout(
 // Map both spellings when the checkout root crosses a symlink.
 fn checkout_flags(root: &Path) -> String {
     let canonical = root.canonicalize().unwrap();
-    [root, canonical.as_path()]
+    // Windows expands an 8.3 name such as RUNNER~1 and prefixes the
+    // canonical path with \\?\. Cargo passes rustc the expanded DOS path.
+    let expanded = canonical.to_str().unwrap();
+    let expanded = expanded.strip_prefix(r"\\?\").unwrap_or(expanded);
+    [root.to_str().unwrap(), expanded]
         .into_iter()
-        .map(|path| format!("--remap-path-prefix={}=stow-ci://workspace", path.display()))
+        .map(|path| format!("--remap-path-prefix={path}=stow-ci://workspace"))
         .collect::<Vec<_>>()
         .join("\x1f")
 }
