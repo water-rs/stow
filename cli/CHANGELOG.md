@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.20](https://github.com/water-rs/stow/compare/stow-cli/v0.22.19...stow-cli/v0.22.20) - 2026-12-12
+
+### Fixed
+
+- *(cli)* fall back to passthrough when confined build script emits cargo::error=
+- *(shim,cli)* gate daemon heel sandbox and cargo spawns through ExecWriteGate
+- *(cli)* unify build_script_cache StatKey onto hardened FileStatKey
+- *(cli)* run dep-info probes in wrapper sandbox, guard E0761 snapshots, and harden Windows FileStatKey
+- *(cli)* keep dep-info snapshot env_deps aligned with local_fingerprint
+- *(cli)* bind bucket object key prefixes to manifest schema versions
+- *(cli)* require explicit InvocationEnv snapshot and bump daemon protocol floor to 8
+- *(cli)* pin local rustc cache entries when outputs embed raw OUT_DIR
+
+### Other
+
+- Merge pull request #1938 from water-rs/fix/build-script-cargo-error-passthrough
+- *(cli)* isolate probe session facts and strip Windows verbatim prefix
+- Merge pull request #1928 from water-rs/fix/1922-out-dir-protocol-bucket-schema
+- *(cli)* expose output source and snapshot env_deps and split OUT_DIR env-dep tests
+
 ## [0.22.19](https://github.com/water-rs/stow/compare/stow-cli/v0.22.18...stow-cli/v0.22.19) - 2026-12-11
 
 ### Fixed
