@@ -706,6 +706,9 @@ fn release_gate_projects_monthly_cloudflare_quotas() {
     for (index, name) in wave_shards.iter().enumerate().skip(1) {
         assert_eq!(name, &format!("projects-{index}"));
     }
+    for step in steps_of(&wf, "jobs.production-wave.steps") {
+        assert!(at(step, "env.STOW_RESOLVE_CONCURRENCY").is_none());
+    }
     let projection = steps_of(&wf, "jobs.projection.steps");
     let download = projection
         .iter()
