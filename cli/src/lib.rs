@@ -3883,7 +3883,9 @@ async fn hash_bundled_static_libs(
     .await
     .map_err(|error| format!("bundled staticlib hashing task failed: {error}"))??;
 
-    hasher.update(b"bundled-static-libs\0");
+    // Older entries omitted verbatim archives, including when the
+    // previously linked file has since disappeared.
+    hasher.update(b"bundled-static-libs-v2\0");
     let count = u64::try_from(archive_digests.len()).expect("staticlib count fits in u64");
     hasher.update(&count.to_le_bytes());
     for (spec, digest) in archive_digests {
@@ -9158,6 +9160,9 @@ async fn detect_and_classify_local_build(
     let cwd = invocation_env
         .cwd()
         .map_err(stow_types::error::Error::msg)?;
+    // A probe can expand macros against a different set of files than
+    // the actual compile. Store the inputs rustc emitted for this artifact.
+    let pre_discovered = pre_discovered.filter(|_| parsed.extern_crates.is_empty());
     let (source, discovered) = detect_unit_source_post_compile(
         parsed,
         manifest_dir.as_deref(),

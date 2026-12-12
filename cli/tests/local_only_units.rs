@@ -613,6 +613,42 @@ fn write_path_and_workspace_checkout(
     project
 }
 
+// Cargo passes an absolute path for dependencies outside the workspace.
+// Map both spellings when the checkout root crosses a symlink.
+fn checkout_flags(root: &Path) -> String {
+    let canonical = root.canonicalize().unwrap();
+    [root, canonical.as_path()]
+        .into_iter()
+        .map(|path| format!("--remap-path-prefix={}=stow-ci://workspace", path.display()))
+        .collect::<Vec<_>>()
+        .join("\x1f")
+}
+
+#[test]
+fn absolute_path_dependencies_observe_the_current_checkout() {
+    let scenario = Scenario::new();
+    for name in ["checkout-a", "checkout-b"] {
+        let checkout = scenario.project_dir(name);
+        let project = write_path_and_workspace_checkout(
+            &checkout,
+            scenario.cargo_home.path(),
+            include_str!("fixtures/cache-inputs/absolute.rs"),
+        );
+        std::fs::write(
+            project.join("src/main.rs"),
+            "fn main() { println!(\"{}\", pathdep::source()); }",
+        )
+        .unwrap();
+        let (build, target) = scenario.build(&project, &["build", "--offline"], &[]);
+        let source = run_built_bin(&target, "debug", "probe");
+        assert!(
+            Path::new(&source).ends_with(Path::new(name).join("pathdep/src/lib.rs")),
+            "{source}"
+        );
+        assert!(!logged(&stderr_of(&build), SERVED_LOCALLY, "pathdep"));
+    }
+}
+
 /// Path dependencies and non-primary workspace members are stored in `local/`,
 /// hit across clean target directories AND across separate checkouts (binding
 /// dependents via materialized outputs), invalidate when source content
@@ -629,7 +665,9 @@ fn path_dependencies_and_workspace_members_hit_local_cache_across_checkouts() {
 
     // Build root package `probe` (non-primary `pathdep` and `member` are
     // compiled as dependencies without incremental compilation).
-    let (first_build, first_target) = scenario.build(&project_a, &["build", "--offline"], &[]);
+    let flags_a = checkout_flags(&checkout_a);
+    let env_a = [("CARGO_ENCODED_RUSTFLAGS", flags_a.as_str())];
+    let (first_build, first_target) = scenario.build(&project_a, &["build", "--offline"], &env_a);
     let first_stderr = stderr_of(&first_build);
     let stored = scenario.entries();
     for package in ["pathdep", "member"] {
@@ -659,7 +697,9 @@ fn path_dependencies_and_workspace_members_hit_local_cache_across_checkouts() {
         scenario.cargo_home.path(),
         "pub fn leaf() -> u32 { 41 }\n",
     );
-    let (second_build, second_target) = scenario.build(&project_b, &["build", "--offline"], &[]);
+    let flags_b = checkout_flags(&checkout_b);
+    let env_b = [("CARGO_ENCODED_RUSTFLAGS", flags_b.as_str())];
+    let (second_build, second_target) = scenario.build(&project_b, &["build", "--offline"], &env_b);
     let second_stderr = stderr_of(&second_build);
     for package in ["pathdep", "member"] {
         assert!(
@@ -679,7 +719,7 @@ fn path_dependencies_and_workspace_members_hit_local_cache_across_checkouts() {
         "pub fn leaf() -> u32 { 99 }\n",
     )
     .expect("edit pathdep lib.rs");
-    let (edited_build, edited_target) = scenario.build(&project_b, &["build", "--offline"], &[]);
+    let (edited_build, edited_target) = scenario.build(&project_b, &["build", "--offline"], &env_b);
     let edited_stderr = stderr_of(&edited_build);
     for package in ["pathdep", "member"] {
         assert!(
@@ -701,7 +741,7 @@ fn path_dependencies_and_workspace_members_hit_local_cache_across_checkouts() {
     }
 
     // Rebuilding with the edited source in a fresh target dir hits the new entries.
-    let (repeat_build, repeat_target) = scenario.build(&project_b, &["build", "--offline"], &[]);
+    let (repeat_build, repeat_target) = scenario.build(&project_b, &["build", "--offline"], &env_b);
     let repeat_stderr = stderr_of(&repeat_build);
     for package in ["pathdep", "member"] {
         assert!(
@@ -710,7 +750,7 @@ fn path_dependencies_and_workspace_members_hit_local_cache_across_checkouts() {
         );
     }
 
-    let (_remote, remote_target) = scenario.remote_index_build(&project_b, &after_edit, &[]);
+    let (_remote, remote_target) = scenario.remote_index_build(&project_b, &after_edit, &env_b);
     scenario.assert_nothing_reported(
         &after_edit,
         &[
@@ -2331,11 +2371,113 @@ fn git_dependency_out_dir_codegen_changes_invalidate_local_cache() {
     );
 }
 
+#[test]
+fn reexported_macro_rediscovers_directory_members() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("embedded");
+    write_project(
+        &project,
+        scenario.cargo_home.path(),
+        "embedded",
+        "include_dir = \"=0.7.4\"",
+        "",
+    );
+    let assets = project.join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    std::fs::write(
+        project.join("src/lib.rs"),
+        include_str!("fixtures/cache-inputs/assets.rs"),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/main.rs"),
+        "fn main() { println!(\"{}\", embedded::count()); }",
+    )
+    .unwrap();
+    let check = |count: &str, hit: bool| {
+        let (output, target) = scenario.build(
+            &project,
+            &["build", "--offline"],
+            &[("CARGO_INCREMENTAL", "0")],
+        );
+        assert_eq!(run_built_bin(&target, "debug", "embedded"), count);
+        let log = stderr_of(&output);
+        assert_eq!(logged(&log, SERVED_LOCALLY, "embedded"), hit, "{log}");
+    };
+    check("0", false);
+    check("0", true);
+    std::fs::write(assets.join("index.html"), "one").unwrap();
+    check("1", false);
+    std::fs::write(assets.join("app.js"), "two").unwrap();
+    check("2", false);
+    check("2", true);
+    std::fs::remove_file(assets.join("app.js")).unwrap();
+    check("1", true);
+}
+
+#[test]
+fn moving_a_path_dependency_updates_file_macro() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("paths");
+    let old = project.join("old");
+    std::fs::create_dir_all(old.join("src")).unwrap();
+    std::fs::write(
+        old.join("Cargo.toml"),
+        include_str!("fixtures/cache-inputs/path.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        old.join("src/lib.rs"),
+        "pub fn source() -> &'static str { file!() }",
+    )
+    .unwrap();
+    write_project(
+        &project,
+        scenario.cargo_home.path(),
+        "paths",
+        "source = { path = \"old\" }",
+        "[workspace]",
+    );
+    std::fs::write(
+        project.join("src/main.rs"),
+        "fn main() { println!(\"{}\", source::source()); }",
+    )
+    .unwrap();
+    let check = |expected: &str, hit: bool| {
+        let (output, target) = scenario.build(
+            &project,
+            &["build", "--offline"],
+            &[("CARGO_INCREMENTAL", "0")],
+        );
+        let actual = run_built_bin(&target, "debug", "paths");
+        assert!(Path::new(&actual).ends_with(expected), "{actual}");
+        let log = stderr_of(&output);
+        assert_eq!(logged(&log, SERVED_LOCALLY, "source"), hit, "{log}");
+    };
+    check("old/src/lib.rs", false);
+    std::fs::rename(old, project.join("new")).unwrap();
+    let manifest = project.join("Cargo.toml");
+    let contents = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(manifest, contents.replace("\"old\"", "\"new\"")).unwrap();
+    check("new/src/lib.rs", false);
+    check("new/src/lib.rs", true);
+}
+
 /// Issue #1880: modifying a native static archive linked via
 /// `-l static:+bundle=<name>` invalidates the local cache and produces the
 /// updated linked symbol in the consumer binary.
 #[test]
 fn bundled_static_lib_archive_modification_invalidates_local_cache() {
+    check_static_archive(false);
+}
+
+#[test]
+fn verbatim_static_archive_replacement_and_removal_invalidate_local_cache() {
+    check_static_archive(true);
+}
+
+#[allow(clippy::too_many_lines)]
+fn check_static_archive(verbatim: bool) {
     let scenario = Scenario::new();
     let native_dir = scenario.project_dir("native_libs");
     let native_src = native_dir.join("native.rs");
@@ -2348,15 +2490,19 @@ fn bundled_static_lib_archive_modification_invalidates_local_cache() {
             ),
         )
         .unwrap();
-        let status = std::process::Command::new("rustc")
+        let mut compiler = std::process::Command::new("rustc");
+        if verbatim {
+            compiler.arg("-o").arg(native_dir.join("Catalog"));
+        } else {
+            compiler.arg("--out-dir").arg(&native_dir);
+        }
+        let status = compiler
             .args([
                 "--crate-name",
                 "stow_native",
                 "--crate-type",
                 "staticlib",
                 "--edition=2024",
-                "--out-dir",
-                native_dir.to_str().unwrap(),
                 native_src.to_str().unwrap(),
             ])
             .status()
@@ -2378,23 +2524,15 @@ fn bundled_static_lib_archive_modification_invalidates_local_cache() {
         "[package]\nname = \"bundled_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    std::fs::write(
-        project.join("bundled_dep/build.rs"),
-        format!(
-            "fn main() {{\n\
-                 println!(\"cargo:rustc-link-search=native={}\");\n\
-                 println!(\"cargo:rustc-link-lib=static:+bundle=stow_native\");\n\
-             }}\n",
-            native_dir.display().to_string().replace('\\', "\\\\")
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        project.join("bundled_dep/src/lib.rs"),
-        "extern \"C\" { fn stow_native_num() -> i32; }\n\
-         pub fn value() -> i32 { unsafe { stow_native_num() } }\n",
-    )
-    .unwrap();
+    let build = include_str!("fixtures/cache-inputs/native-build.rs");
+    std::fs::write(project.join("bundled_dep/build.rs"), build).unwrap();
+    let source = include_str!("fixtures/cache-inputs/link.rs");
+    std::fs::write(project.join("bundled_dep/src/lib.rs"), source).unwrap();
+    let env = [
+        ("CARGO_INCREMENTAL", "0"),
+        ("NATIVE_PATH", native_dir.to_str().unwrap()),
+        ("VERBATIM", if verbatim { "1" } else { "0" }),
+    ];
     std::fs::write(
         project.join("app/Cargo.toml"),
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
@@ -2409,20 +2547,12 @@ fn bundled_static_lib_archive_modification_invalidates_local_cache() {
     stow_setup_in(&project, scenario.cargo_home.path());
 
     // Build 1: cold compile -> outputs 111.
-    let (run1, target1) = scenario.build(
-        &project,
-        &["build", "--offline"],
-        &[("CARGO_INCREMENTAL", "0")],
-    );
+    let (run1, target1) = scenario.build(&project, &["build", "--offline"], &env);
     assert!(!logged(&stderr_of(&run1), SERVED_LOCALLY, "bundled_dep"));
     assert_eq!(run_built_bin(&target1, "debug", "app"), "111");
 
     // Build 2: clean target dir, unchanged static archive -> HIT!
-    let (run2, target2) = scenario.build(
-        &project,
-        &["build", "--offline"],
-        &[("CARGO_INCREMENTAL", "0")],
-    );
+    let (run2, target2) = scenario.build(&project, &["build", "--offline"], &env);
     assert!(
         logged(&stderr_of(&run2), SERVED_LOCALLY, "bundled_dep"),
         "unchanged bundled staticlib must hit local cache:\n{}",
@@ -2432,17 +2562,23 @@ fn bundled_static_lib_archive_modification_invalidates_local_cache() {
 
     // Replace the static archive bytes with a new return value -> MUST MISS!
     build_native_archive(222);
-    let (run3, target3) = scenario.build(
-        &project,
-        &["build", "--offline"],
-        &[("CARGO_INCREMENTAL", "0")],
-    );
+    let (run3, target3) = scenario.build(&project, &["build", "--offline"], &env);
     assert!(
         !logged(&stderr_of(&run3), SERVED_LOCALLY, "bundled_dep"),
         "modified bundled staticlib archive must invalidate local cache:\n{}",
         stderr_of(&run3)
     );
     assert_eq!(run_built_bin(&target3, "debug", "app"), "222");
+    if verbatim {
+        std::fs::remove_file(native_dir.join("Catalog")).unwrap();
+        let (output, _) = scenario.run_unchecked(&project, &["build", "--offline"], &env);
+        assert!(!output.status.success());
+        assert!(
+            stderr_of(&output).contains("Catalog"),
+            "{}",
+            stderr_of(&output)
+        );
+    }
 }
 
 /// Issue #1880: a proc-macro reading `CARGO_PKG_*` via `std::env::var` (without

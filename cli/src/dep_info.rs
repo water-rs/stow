@@ -634,13 +634,38 @@ enum EntryHash {
     Missing,
 }
 
+// file!() and caller locations use the lexical crate root, even when
+// two roots have identical package-relative names and source bytes.
+// Only stow's virtual remaps are absent from the regular argv identity.
+fn visible_crate_root(parsed: &ParsedRustcArgs) -> Option<PathBuf> {
+    let input = parsed.input_path.as_ref()?;
+    let scoped = parsed
+        .extra_codegen
+        .iter()
+        .any(|arg| arg.starts_with("--remap-path-scope="));
+    if !scoped {
+        for (from, to) in parsed.virtual_path_remaps.iter().rev() {
+            if let Ok(rest) = input.strip_prefix(from) {
+                return Some(Path::new(to).join(rest));
+            }
+        }
+    }
+    Some(input.clone())
+}
+
 fn hash_entry_map(
     domain: &[u8],
+    crate_root: Option<&Path>,
     entries: &BTreeMap<String, EntryHash>,
     rustc_envs: &[String],
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
+    if let Some(root) = crate_root {
+        let bytes = root.as_os_str().as_encoded_bytes();
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
     hasher.update(&(entries.len() as u64).to_le_bytes());
     for (label, entry) in entries {
         hasher.update(&(label.len() as u64).to_le_bytes());
@@ -1004,30 +1029,14 @@ fn hash_probe_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
     }
 }
 
-fn compute_dep_info_probe_key(
-    rustc_vv: &str,
-    parsed: &ParsedRustcArgs,
-    file_hashes: &ToolchainFileHashCache,
-    canonical_manifest_dir: Option<&Path>,
-    cwd: Option<&Path>,
-) -> Result<String, String> {
-    let input_path = parsed
-        .input_path
-        .as_ref()
+fn compute_dep_info_probe_key(rustc_vv: &str, parsed: &ParsedRustcArgs) -> Result<String, String> {
+    let input = visible_crate_root(parsed)
         .ok_or_else(|| format!("unit `{}` has no input .rs path", parsed.crate_name))?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"stow-dep-info-probe-key-v1\0");
+    hasher.update(b"stow-dep-info-probe-key-v2\0");
     hash_probe_str(&mut hasher, rustc_vv);
     hash_probe_str(&mut hasher, &parsed.crate_name);
-
-    let resolved_input = if input_path.is_relative() {
-        cwd.map_or_else(|| input_path.clone(), |base| base.join(input_path))
-    } else {
-        input_path.clone()
-    };
-    let canonical_input = std::fs::canonicalize(&resolved_input).unwrap_or(resolved_input);
-    let input_label = normalize_path_label(&canonical_input, None, canonical_manifest_dir)?;
-    hash_probe_str(&mut hasher, &input_label);
+    hash_probe_str(&mut hasher, input.to_str().ok_or("non-UTF8 crate root")?);
 
     hasher.update(&(parsed.crate_types.len() as u64).to_le_bytes());
     for crate_type in &parsed.crate_types {
@@ -1089,20 +1098,6 @@ fn compute_dep_info_probe_key(
     hasher.update(&(relevant_codegen.len() as u64).to_le_bytes());
     for opt in relevant_codegen {
         hash_probe_str(&mut hasher, opt);
-    }
-
-    hasher.update(&(parsed.extern_crates.len() as u64).to_le_bytes());
-    for ext in &parsed.extern_crates {
-        hash_probe_str(&mut hasher, &ext.crate_name);
-        let ext_resolved = if ext.path.is_relative() {
-            cwd.map_or_else(|| ext.path.clone(), |base| base.join(&ext.path))
-        } else {
-            ext.path.clone()
-        };
-        let digest = file_hashes
-            .hash_file(&ext_resolved)
-            .map_err(|error| format!("hash extern {}: {error}", ext_resolved.display()))?;
-        hasher.update(&digest);
     }
 
     Ok(hasher.finalize().to_hex().to_string())
@@ -1283,6 +1278,12 @@ pub fn try_match_dep_info_snapshots_blocking(
     if entry_dirs.is_empty() {
         return DirectSnapshotLookup::AllMismatched;
     }
+    // An ordinary rlib can re-export a procedural macro. Checking the
+    // old files (even with identical externs) cannot discover a new file
+    // selected during expansion. Ask rustc inside the wrapper sandbox.
+    if !parsed.extern_crates.is_empty() {
+        return DirectSnapshotLookup::NeedProbe;
+    }
     let resolved_manifest_dir = manifest_dir.map(|dir| {
         if dir.is_relative() {
             cwd.map_or_else(|| dir.to_path_buf(), |base| base.join(dir))
@@ -1308,13 +1309,7 @@ pub fn try_match_dep_info_snapshots_blocking(
         canonical_manifest: canonical_manifest_dir.as_deref(),
     };
 
-    let Ok(probe_key) = compute_dep_info_probe_key(
-        rustc_vv,
-        parsed,
-        file_hashes,
-        canonical_manifest_dir.as_deref(),
-        cwd,
-    ) else {
+    let Ok(probe_key) = compute_dep_info_probe_key(rustc_vv, parsed) else {
         return DirectSnapshotLookup::NeedProbe;
     };
 
@@ -1421,7 +1416,7 @@ fn finalize_discovered_inputs(
         Vec::with_capacity(parsed_dep_info.files.len());
     let mut absent_module_siblings: Vec<SnapshotPath> = Vec::new();
     let mut absent_sibling_seen: HashSet<SnapshotPath> = HashSet::new();
-    let mut snapshot_complete = rustc_vv.is_some();
+    let mut snapshot_complete = rustc_vv.is_some() && parsed.extern_crates.is_empty();
 
     for raw_path in parsed_dep_info.files {
         if escape_dep_info_path(&raw_path).is_none() {
@@ -1643,7 +1638,8 @@ fn finalize_discovered_inputs(
     }
 
     let source_digest = hash_entry_map(
-        b"stow-dep-info-source-v1\0",
+        b"stow-dep-info-source-v2\0",
+        visible_crate_root(parsed).as_deref(),
         &all_entries,
         &build_script_rustc_envs,
     );
@@ -1653,6 +1649,7 @@ fn finalize_discovered_inputs(
     {
         Some(hash_entry_map(
             b"stow-dep-info-out-ext-v1\0",
+            None,
             &out_or_ext_entries,
             &build_script_rustc_envs,
         ))
@@ -1662,14 +1659,7 @@ fn finalize_discovered_inputs(
 
     let snapshot = if snapshot_complete {
         rustc_vv.and_then(|vv| {
-            let probe_key = compute_dep_info_probe_key(
-                vv,
-                parsed,
-                file_hashes,
-                canonical_manifest_dir.as_deref(),
-                cwd,
-            )
-            .ok()?;
+            let probe_key = compute_dep_info_probe_key(vv, parsed).ok()?;
             Some(DepInfoInputSnapshot {
                 version: DEP_INFO_INPUTS_SNAPSHOT_VERSION,
                 probe_key,
@@ -1711,6 +1701,25 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn virtual_crate_roots_share_only_the_same_visible_path() {
+        let key = |root: &str, source: &str| {
+            let parsed = ParsedRustcArgs::parse(&args(&[
+                "--crate-name",
+                "demo",
+                "--crate-type",
+                "lib",
+                &format!("--remap-path-prefix={root}=stow-ci://workspace"),
+                source,
+            ]))
+            .unwrap();
+            super::compute_dep_info_probe_key("rustc", &parsed).unwrap()
+        };
+        let a = key("/work/a", "/work/a/old/src/lib.rs");
+        assert_eq!(a, key("/work/b", "/work/b/old/src/lib.rs"));
+        assert_ne!(a, key("/work/a", "/work/a/new/src/lib.rs"));
     }
 
     #[test]

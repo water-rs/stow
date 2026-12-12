@@ -50,19 +50,32 @@ pub fn archive_paths(
         };
         let start = result.len();
         for entry in entries {
-            let path = entry.wrap_err("read native search entry")?.path();
-            if !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("a") || ext.eq_ignore_ascii_case("lib"))
-            {
-                continue;
-            }
+            let entry = entry.wrap_err("read native search entry")?;
+            let path = entry.path();
             let name = path
                 .file_name()
                 .and_then(OsStr::to_str)
-                .ok_or_else(|| crate::stow_error!("non-UTF8 archive name"))?;
-            if seen.insert(name.to_owned()) {
-                reject_thin_archive(&path)?;
+                .ok_or_else(|| crate::stow_error!("non-UTF8 native input name"))?;
+            if !seen.insert(name.to_owned()) {
+                continue;
+            }
+            let kind = entry.file_type().wrap_err("stat native search entry")?;
+            if kind.is_dir() {
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(crate::stow_error!(
+                    "unverifiable native input {}",
+                    path.display()
+                ));
+            }
+            // A source-level #[link(modifiers = "+verbatim")] need not
+            // supply a -l argument or use a platform archive suffix.
+            if has_archive_header(&path)?
+                || path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("a") || ext.eq_ignore_ascii_case("lib")
+                })
+            {
                 result.push((name.to_owned(), path));
             }
         }
@@ -76,6 +89,10 @@ pub fn archive_paths(
 /// # Errors
 /// Rejects an unreadable archive or a GNU thin archive.
 pub fn reject_thin_archive(path: &Path) -> crate::error::Result<()> {
+    has_archive_header(path).map(drop)
+}
+
+fn has_archive_header(path: &Path) -> crate::error::Result<bool> {
     let mut file = open_regular_nofollow(path)?;
     let mut magic = [0; 8];
     match file.read_exact(&mut magic) {
@@ -83,8 +100,11 @@ pub fn reject_thin_archive(path: &Path) -> crate::error::Result<()> {
             "unshareable thin archive {}",
             path.display()
         )),
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
+        // ar (including COFF) and Darwin universal archives, 32- and
+        // 64-bit fat headers as defined by mach-o/fat.h.
+        Ok(()) => Ok(&magic == b"!<arch>\n"
+            || matches!(&magic[..4], b"\xca\xfe\xba\xbe" | b"\xca\xfe\xba\xbf")),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
         Err(e) => Err(crate::stow_error!("read archive {}: {e}", path.display())),
     }
 }
@@ -396,6 +416,29 @@ mod tests {
     use sha2::Digest as _;
 
     use super::read_build_script_directives;
+
+    #[test]
+    fn verbatim_archives_follow_search_order_and_bind_their_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = [root.path().join("first"), root.path().join("second")];
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("Catalog"), b"!<arch>\none").unwrap();
+        }
+        let inputs = || super::compiler_inputs("demo", None, &dirs, None);
+        let original = inputs().unwrap().unwrap().static_libs;
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].name, "Catalog");
+        let second = dirs[1].join("Catalog");
+        std::fs::write(&second, b"!<arch>\ntwo").unwrap();
+        assert_eq!(inputs().unwrap().unwrap().static_libs, original);
+        std::fs::remove_file(dirs[0].join("Catalog")).unwrap();
+        assert_ne!(inputs().unwrap().unwrap().static_libs, original);
+        std::fs::write(&second, b"!<thin>\n").unwrap();
+        assert!(inputs().is_err());
+        std::fs::remove_file(second).unwrap();
+        assert!(inputs().unwrap().is_none());
+    }
 
     #[test]
     fn generated_inputs_bind_names_contents_and_membership() {
