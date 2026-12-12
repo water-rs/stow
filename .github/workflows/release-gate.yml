@@ -503,8 +503,9 @@ jobs:
   # the production preheat lanes submit, which the monthly projection scales
   # the sharded preheat-cost reports' measured per-node costs to. Sharded
   # across `top-binaries` plus disjoint round-robin slices of
-  # `preheat/projects.toml` so every project resolves concurrently and the
-  # projection merges and deduplicates all lanes identically.
+  # `preheat/projects.toml`. Fifteen lanes spread consecutive projects
+  # across hosts and break up the groups formed by the old stride of eight.
+  # Let the resolver size its pool to the host and reuse worker Cargo homes.
   production-wave:
     needs: [resolve, scope, tools]
     if: github.ref_type != 'tag' && needs.scope.outputs.run-production-wave == 'true'
@@ -514,7 +515,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [top-binaries, projects-1, projects-2, projects-3, projects-4, projects-5, projects-6, projects-7, projects-8]
+        shard: [top-binaries, projects-1, projects-2, projects-3, projects-4, projects-5, projects-6, projects-7, projects-8, projects-9, projects-10, projects-11, projects-12, projects-13, projects-14, projects-15]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -532,7 +533,6 @@ jobs:
       - run: scripts/production-wave.sh --shard "${{ matrix.shard }}"
         env:
           STOW_PRODUCTION_WAVE_WORK_DIR: ${{ runner.temp }}/stow-production-wave
-          STOW_RESOLVE_CONCURRENCY: 16
       # Each shard uploads its single lane's `plan.json` and `exit`; the
       # monthly projection job downloads them into `lanes/<NN>-<lane>/` and
       # runs `stow-admin preheat cost production` to deduplicate across them.
