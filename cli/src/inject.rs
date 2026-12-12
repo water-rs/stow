@@ -174,11 +174,7 @@ pub async fn materialize_original_outputs_gated(
         let original_path = closure_output_path(out_dir, bundle, file)?;
         #[cfg(unix)]
         if let Some(copies) = copies
-            && matches!(
-                file.media_type.as_str(),
-                stow_types::bundle::STOW_RLIB_MEDIA_TYPE
-                    | stow_types::bundle::STOW_RMETA_MEDIA_TYPE
-            )
+            && !is_build_script(file)
             && let Ok(unit) = stow_types::cargo_layout::UnitDir::new(out_dir)
             && unit.layout() == stow_types::cargo_layout::Layout::BuildUnit
         {
@@ -1439,6 +1435,62 @@ mod tests {
         fs::remove_file(&source).unwrap();
         assert_eq!(fs::read(&first).unwrap(), b"first");
         assert_eq!(fs::read(units[1].join(name)).unwrap(), b"other");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closure_shares_linked_libraries_but_stages_scripts_as_executables() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use stow_types::bundle::{
+            STOW_BUILD_SCRIPT_MEDIA_TYPE, STOW_CDYLIB_MEDIA_TYPE, STOW_DYLIB_MEDIA_TYPE,
+            STOW_PROC_MACRO_MEDIA_TYPE, STOW_STATICLIB_MEDIA_TYPE,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let copies = super::closure::ClosureCopies::default();
+        let gate = crate::wrapper_shim::ExecWriteGate::default();
+        for (name, media) in [
+            ("libderive-0123abcd.so", STOW_PROC_MACRO_MEDIA_TYPE),
+            ("libdep-0123abcd.dylib", STOW_DYLIB_MEDIA_TYPE),
+            ("libffi-0123abcd.so", STOW_CDYLIB_MEDIA_TYPE),
+            ("libdep-0123abcd.a", STOW_STATICLIB_MEDIA_TYPE),
+            ("build-script-0123abcd", STOW_BUILD_SCRIPT_MEDIA_TYPE),
+        ] {
+            let mut bundle = semantic_test_bundle(root.path().join("cache"), root.path(), name);
+            let source = bundle.output_source_path(&bundle.outputs[0]);
+            std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+            std::fs::write(&source, name).unwrap();
+            bundle.outputs[0].sha256 = hex::encode(sha2::Sha256::digest(name.as_bytes()));
+            bundle.outputs[0].media_type = media.to_owned();
+            let mut files = BTreeSet::new();
+            for unit in ["first", "second"] {
+                let out = root
+                    .path()
+                    .join("debug/build")
+                    .join(unit)
+                    .join("0123456789abcdef/out");
+                super::materialize_original_outputs_gated(&out, &bundle, Some(&copies), &gate)
+                    .await
+                    .unwrap();
+                let file = out.join(name);
+                let metadata = std::fs::symlink_metadata(&file).unwrap();
+                if media == STOW_BUILD_SCRIPT_MEDIA_TYPE {
+                    assert!(metadata.is_file());
+                    assert_eq!(metadata.permissions().mode() & 0o111, 0o111);
+                } else {
+                    assert!(metadata.is_symlink());
+                }
+                files.insert(file.canonicalize().unwrap());
+            }
+            assert_eq!(
+                files.len(),
+                if media == STOW_BUILD_SCRIPT_MEDIA_TYPE {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
     }
 
     #[cfg(unix)]
