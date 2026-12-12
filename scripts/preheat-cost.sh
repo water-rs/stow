@@ -567,8 +567,8 @@ start_lanes() {
     log "started the $phase lanes (pid $LANES_PID), log: $LOG_DIR/lanes-$log_name.log"
 }
 
-# The local CI's `build-crate.yml` runs, as four counts: runs still in
-# flight, runs, tasks across them, and tasks that succeeded. One task is
+# The local CI's `build-crate.yml` runs, as three counts: runs in
+# flight, all runs, and runs that succeeded. One task is
 # one run, so the run count is both the completions the scheduler paid
 # and the builds; successes count per task, which is
 # the task.
@@ -693,14 +693,20 @@ drive_phase() {
         [ "$SECONDS" -lt "$deadline" ] || die "$phase phase passed its ${PHASE_DEADLINE}s deadline"
         lanes_done=0
         kill -0 "$LANES_PID" 2>/dev/null || lanes_done=1
-        counts="$(local_ci_counts)" || die "local CI /tasks unreadable"
-        read -r inflight tasks succeeded <<<"$counts"
-        status="$(curl -fsS --max-time 30 "$SCHEDULER_URL/status")" || die "scheduler status unreadable"
-        pending="$(jq -r .pending <<<"$status")"
-        dispatched="$(jq -r .dispatched <<<"$status")"
-        running="$(jq -r .running <<<"$status")"
-        failed="$(jq -r .failed <<<"$status")"
-        if [ "$inflight" -eq 0 ] && [ "$dispatched" -eq 0 ] && [ "$running" -eq 0 ]; then
+        # /tasks serializes the whole run history. It can only change
+        # the decision at a layer boundary, when the scheduler is idle.
+        status="$(curl -fsS --max-time 30 "$SCHEDULER_URL/status" |
+            jq -er '[.pending, .dispatched, .running, .failed] |
+                if all(type == "number") then @tsv else error("invalid scheduler counts") end')" \
+            || die "scheduler status unreadable"
+        read -r pending dispatched running failed <<<"$status"
+        if [ "$dispatched" -eq 0 ] && [ "$running" -eq 0 ]; then
+            counts="$(local_ci_counts)" || die "local CI /tasks unreadable"
+            read -r inflight tasks succeeded <<<"$counts"
+            if [ "$inflight" -ne 0 ]; then
+                sleep "$POLL_SECS"
+                continue
+            fi
             if [ "$succeeded" -gt "$PUBLISHED_SUCCESSES" ]; then
                 # The only idle point with no submit in flight: the
                 # lanes are done and no build is running.
