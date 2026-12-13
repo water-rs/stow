@@ -29,7 +29,7 @@ pub const DEP_INFO_INPUTS_FILE_NAME: &str = "dep-info-inputs.json";
 /// `rustc --emit=dep-info` probe before failing closed.
 pub const MAX_DEP_INFO_PROBE_BYTES: usize = 16 * 1024 * 1024;
 
-const DEP_INFO_INPUTS_SNAPSHOT_VERSION: u32 = 2;
+const DEP_INFO_INPUTS_SNAPSHOT_VERSION: u32 = 3;
 
 /// Serializable direct-mode input snapshot captured from a compiled `.d` file
 /// (or pre-compile probe) and stored inside a local cache entry directory.
@@ -1174,11 +1174,11 @@ fn join_relative_unix_path(base: &Path, rel: &str) -> PathBuf {
     path
 }
 
+// Relocate only lexical prefixes. A canonical match can traverse a directory
+// alias, losing the name the compiler opened and the path to revalidate.
 fn encode_snapshot_path(
     raw_path: &Path,
     resolved: &Path,
-    canonical: &Path,
-    is_symlink: bool,
     roots: &SnapshotRoots<'_>,
 ) -> Result<SnapshotPath, String> {
     if let Some(out_dir) = roots.resolved_out
@@ -1186,20 +1186,8 @@ fn encode_snapshot_path(
     {
         return Ok(SnapshotPath::OutDirRel(rel));
     }
-    if !is_symlink
-        && let Some(out_dir) = roots.canonical_out
-        && let Some(rel) = relative_unix_path(out_dir, canonical)?
-    {
-        return Ok(SnapshotPath::OutDirRel(rel));
-    }
     if let Some(manifest_dir) = roots.resolved_manifest
         && let Some(rel) = relative_unix_path(manifest_dir, resolved)?
-    {
-        return Ok(SnapshotPath::ManifestDirRel(rel));
-    }
-    if !is_symlink
-        && let Some(manifest_dir) = roots.canonical_manifest
-        && let Some(rel) = relative_unix_path(manifest_dir, canonical)?
     {
         return Ok(SnapshotPath::ManifestDirRel(rel));
     }
@@ -1237,49 +1225,12 @@ fn module_sibling_counterpart(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn encode_snapshot_path_for_absent(
-    raw_path: &Path,
-    resolved: &Path,
-    roots: &SnapshotRoots<'_>,
-) -> Result<SnapshotPath, String> {
-    if let Some(out_dir) = roots.resolved_out
-        && let Some(rel) = relative_unix_path(out_dir, resolved)?
-    {
-        return Ok(SnapshotPath::OutDirRel(rel));
-    }
-    let canonical = resolve_missing_path(resolved);
-    if let Some(out_dir) = roots.canonical_out
-        && let Some(rel) = relative_unix_path(out_dir, &canonical)?
-    {
-        return Ok(SnapshotPath::OutDirRel(rel));
-    }
-    if let Some(manifest_dir) = roots.resolved_manifest
-        && let Some(rel) = relative_unix_path(manifest_dir, resolved)?
-    {
-        return Ok(SnapshotPath::ManifestDirRel(rel));
-    }
-    if let Some(manifest_dir) = roots.canonical_manifest
-        && let Some(rel) = relative_unix_path(manifest_dir, &canonical)?
-    {
-        return Ok(SnapshotPath::ManifestDirRel(rel));
-    }
-    let raw_str = raw_path
-        .to_str()
-        .ok_or_else(|| format!("dep-info path {} is not valid UTF-8", raw_path.display()))?;
-    if raw_path.is_relative() {
-        Ok(SnapshotPath::CwdRelative(raw_str.to_owned()))
-    } else {
-        Ok(SnapshotPath::Absolute(raw_str.to_owned()))
-    }
-}
-
 fn decode_snapshot_path(encoded: &SnapshotPath, roots: &SnapshotRoots<'_>) -> Option<PathBuf> {
     match encoded {
         SnapshotPath::OutDirRel(rel) => Some(join_relative_unix_path(roots.resolved_out?, rel)),
-        SnapshotPath::ManifestDirRel(rel) => Some(join_relative_unix_path(
-            roots.resolved_manifest.or(roots.canonical_manifest)?,
-            rel,
-        )),
+        SnapshotPath::ManifestDirRel(rel) => {
+            Some(join_relative_unix_path(roots.resolved_manifest?, rel))
+        }
         SnapshotPath::CwdRelative(raw) | SnapshotPath::Absolute(raw) => Some(PathBuf::from(raw)),
     }
 }
@@ -1497,8 +1448,6 @@ fn finalize_discovered_inputs(
         } else {
             raw_path.clone()
         };
-        let sym_meta = std::fs::symlink_metadata(&resolved)
-            .map_err(|error| format!("stat discovered source {}: {error}", resolved.display()))?;
         let canonical = std::fs::canonicalize(&resolved).map_err(|error| {
             format!(
                 "resolve discovered source {} (broken symlink or missing): {error}",
@@ -1514,13 +1463,7 @@ fn finalize_discovered_inputs(
             canonical_manifest_dir.as_deref(),
         )?;
         if snapshot_complete {
-            match encode_snapshot_path(
-                &raw_path,
-                &resolved,
-                &canonical,
-                sym_meta.file_type().is_symlink(),
-                &roots,
-            ) {
+            match encode_snapshot_path(&raw_path, &resolved, &roots) {
                 Ok(encoded_raw) => snapshot_files.push(SnapshotFileEntry {
                     raw_path: encoded_raw,
                     canonical_label: label.clone(),
@@ -1538,11 +1481,7 @@ fn finalize_discovered_inputs(
                 {
                     let raw_counterpart = module_sibling_counterpart(&raw_path)
                         .unwrap_or_else(|| resolved_counterpart.clone());
-                    match encode_snapshot_path_for_absent(
-                        &raw_counterpart,
-                        &resolved_counterpart,
-                        &roots,
-                    ) {
+                    match encode_snapshot_path(&raw_counterpart, &resolved_counterpart, &roots) {
                         Ok(encoded_sibling) => {
                             if absent_sibling_seen.insert(encoded_sibling.clone()) {
                                 absent_module_siblings.push(encoded_sibling);
@@ -2222,6 +2161,69 @@ mod tests {
             &gate,
         );
         assert!(err.is_err(), "broken symlink must fail closed: {err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_snapshot_rechecks_an_alias_into_the_manifest_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let pkg = root.join("pkg");
+        let other = root.join("other");
+        let alias = root.join("alias");
+        for path in [&pkg, &other] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("input.rs"), "42").unwrap();
+        }
+        std::os::unix::fs::symlink(&pkg, &alias).unwrap();
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "pkg",
+            "--crate-type",
+            "lib",
+            "lib.rs",
+        ]))
+        .unwrap();
+        let hashes = ToolchainFileHashCache::default();
+        let original = super::finalize_discovered_inputs(
+            super::ParsedDepInfo {
+                files: vec![alias.join("input.rs")],
+                env_deps: Vec::new(),
+            },
+            &parsed,
+            Some("rustc"),
+            &hashes,
+            Some(&pkg),
+            Some(&root),
+        )
+        .unwrap();
+        let super::InputEvidence::Direct(snapshot) = &original.evidence else {
+            panic!("expected a direct snapshot");
+        };
+        std::fs::write(
+            root.join(DEP_INFO_INPUTS_FILE_NAME),
+            serde_json::to_vec(snapshot).unwrap(),
+        )
+        .unwrap();
+        let replay = || {
+            try_match_dep_info_snapshots_blocking(
+                std::slice::from_ref(&root),
+                "rustc",
+                &parsed,
+                &InvocationEnv::in_dir(&root),
+                &hashes,
+                Some(&pkg),
+                Some(&root),
+            )
+        };
+        let DirectSnapshotLookup::Matched(matched) = replay() else {
+            panic!("unchanged alias must match");
+        };
+        assert_eq!(matched.source_digest, original.source_digest);
+        assert_eq!(matched.tracked_files, original.tracked_files);
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        assert!(matches!(replay(), DirectSnapshotLookup::AllMismatched));
     }
 
     #[allow(clippy::too_many_lines)]
