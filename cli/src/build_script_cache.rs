@@ -5231,6 +5231,16 @@ mod tests {
         }
     }
 
+    // A cold scan can outlast the script progress deadline on a busy
+    // runner. Populate the real runtime memo before timing either test.
+    #[cfg(target_os = "linux")]
+    async fn scan_system_headers(cache: &BuildScriptDaemonCache) {
+        let cache = cache.clone();
+        smol::unblock(move || cache.probe_linux_system_headers())
+            .await
+            .expect("scan Linux system headers");
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_build_script_disconnect_reaps_the_runner_and_restores_output() {
@@ -5284,8 +5294,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        // Preparation can include a cold system-header scan. Start the
-        // teardown clock only once the script is running.
+        scan_system_headers(&cache).await;
         let serving = while_script_connected(
             &mut daemon,
             Negotiated::for_tests(),
@@ -5379,6 +5388,7 @@ mod tests {
         // Bound stalls, including a single runner left at the tail. A busy
         // host can take several waves to drain the admitted work.
         let mut pending: FuturesUnordered<_> = runs.collect();
+        scan_system_headers(caches[0].1.build_script_cache()).await;
         while !pending.is_empty() {
             let remaining = pending.len();
             tokio::time::timeout(Duration::from_secs(60), pending.next())

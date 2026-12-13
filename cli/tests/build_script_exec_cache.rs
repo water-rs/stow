@@ -176,7 +176,14 @@ impl InstrumentedProject {
             ));
         }
         full_env.extend_from_slice(env);
-        stow_build_in_default_isolation(
+        // Only denial-tracking platforms cache script executions. Elsewhere
+        // exercise passthrough with the fixture's BS_TEST_* environment.
+        let build = if cfg!(any(target_os = "linux", target_os = "macos")) {
+            stow_build_in_default_isolation
+        } else {
+            build_fixture::stow_build_in_with_env
+        };
+        build(
             self.dir.path(),
             &full_args,
             &self.url,
