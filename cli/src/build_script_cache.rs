@@ -120,6 +120,33 @@ type AppleSdkProbeMemo = HashMap<AppleSdkProbeKey, (Vec<u8>, Vec<u8>)>;
 #[cfg(target_os = "linux")]
 type LinuxSystemHeadersMemo = Option<(PathBuf, std::time::Instant, Option<[u8; 32]>)>;
 
+/// Shared by all cache directories in one daemon. Each concurrent Linux
+/// sandbox starts its own runner and a pool of broker workers.
+#[derive(Debug)]
+pub(crate) struct BuildScriptRuntime {
+    pub(crate) exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+    #[cfg(target_os = "linux")]
+    slots: tokio::sync::Semaphore,
+}
+
+impl BuildScriptRuntime {
+    pub(crate) fn new(exec_write_gate: crate::wrapper_shim::ExecWriteGate) -> Self {
+        Self {
+            exec_write_gate,
+            #[cfg(target_os = "linux")]
+            slots: tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, usize::from),
+            ),
+        }
+    }
+}
+
+impl Default for BuildScriptRuntime {
+    fn default() -> Self {
+        Self::new(crate::wrapper_shim::ExecWriteGate::default())
+    }
+}
+
 /// Daemon-shared in-memory memo for build-script binary digests, external file
 /// digests, `rustc -vV`, native build tools, Apple SDK probes, and Linux
 /// system header / `pkgconfig` fingerprints.
@@ -133,25 +160,28 @@ pub struct BuildScriptDaemonCache {
     apple_sdk_probes: Arc<Mutex<AppleSdkProbeMemo>>,
     #[cfg(target_os = "linux")]
     linux_system_headers: Arc<Mutex<LinuxSystemHeadersMemo>>,
-    exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+    runtime: Arc<BuildScriptRuntime>,
 }
 
 impl BuildScriptDaemonCache {
-    /// Create a daemon cache sharing `exec_write_gate` so compiler/tool probes
-    /// cannot race with executable writes in the same daemon process on Unix.
-    #[must_use]
-    pub fn with_exec_write_gate(exec_write_gate: crate::wrapper_shim::ExecWriteGate) -> Self {
+    pub(crate) fn new(runtime: Arc<BuildScriptRuntime>) -> Self {
         Self {
-            exec_write_gate,
-            ..Self::default()
+            runtime,
+            binary_hashes: Arc::default(),
+            file_hashes: Arc::default(),
+            rustc_verbose: Arc::default(),
+            tool_probes: Arc::default(),
+            apple_sdk_probes: Arc::default(),
+            #[cfg(target_os = "linux")]
+            linux_system_headers: Arc::default(),
         }
     }
 
     /// Process-wide daemon gate coordinating executable writes with subprocess
     /// spawns on Unix.
     #[must_use]
-    pub const fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
-        &self.exec_write_gate
+    pub fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
+        &self.runtime.exec_write_gate
     }
     /// Compute or reuse the BLAKE3 hex digest of an immutable build-script
     /// binary at `path` (`.stow-real`, atomically renamed once and never edited
@@ -247,7 +277,7 @@ impl BuildScriptDaemonCache {
             .env_clear()
             .envs(invocation_env.iter().cloned())
             .current_dir(cwd);
-        let output = self.exec_write_gate.output_command(&mut cmd).ok()?;
+        let output = self.exec_write_gate().output_command(&mut cmd).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -293,7 +323,7 @@ impl BuildScriptDaemonCache {
             .env_clear()
             .envs(invocation_env.iter().cloned())
             .current_dir(cwd);
-        let output = self.exec_write_gate.output_command(&mut cmd).ok()?;
+        let output = self.exec_write_gate().output_command(&mut cmd).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -353,7 +383,7 @@ impl BuildScriptDaemonCache {
                 .env_clear()
                 .envs(invocation_env.iter().cloned())
                 .current_dir(cwd);
-            let out = self.exec_write_gate.output_command(&mut cmd).ok()?;
+            let out = self.exec_write_gate().output_command(&mut cmd).ok()?;
             if !out.status.success() {
                 return None;
             }
@@ -649,14 +679,25 @@ pub async fn handle_build_script_plan(
         LookupOutcome::Miss(prepared) => *prepared,
     };
 
-    match run_confined_build_script(
-        &prepared,
-        &toolchain,
-        &output_roots,
-        bs_cache.exec_write_gate(),
-    )
-    .await
-    {
+    let result = {
+        // Queue only misses. Leave OUT_DIR untouched until admitted and
+        // release capacity after runner teardown, before recording the entry.
+        #[cfg(target_os = "linux")]
+        let _permit = bs_cache
+            .runtime
+            .slots
+            .acquire()
+            .await
+            .expect("the daemon never closes sandbox admission");
+        run_confined_build_script(
+            &prepared,
+            &toolchain,
+            &output_roots,
+            bs_cache.exec_write_gate(),
+        )
+        .await
+    };
+    match result {
         ConfinedRunResult::Executed {
             status,
             stdout,
@@ -5277,6 +5318,75 @@ mod tests {
             }
             other => format!("lookup={other:?}"),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_build_script_burst_drains_across_cache_directories() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        // The reported workload had about sixty simultaneous build scripts.
+        const SCRIPTS: usize = 64;
+        let tmp = tempfile::tempdir().expect("burst fixture");
+        let manifest = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        std::fs::create_dir_all(&manifest).expect("registry");
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&target).expect("target");
+        let exe = target.join("build_script_build.stow-real");
+        write_executable_shell_script(
+            &exe,
+            "#!/bin/sh\nset -e\necho \"$JOB\" > \"$OUT_DIR/job\"\necho \"$JOB\"\n",
+        );
+        let toolchain = Arc::new(test_toolchain_async(tmp.path()).await);
+        let mut resources = crate::daemon::session::Resources::default();
+        let caches = ["a", "b"].map(|dir| {
+            let path = tmp.path().join(dir);
+            (test_config(&path, true), resources.handles_for(&path))
+        });
+        let runtime = &caches[0].1.build_script_cache().runtime;
+        assert!(Arc::ptr_eq(
+            runtime,
+            &caches[1].1.build_script_cache().runtime
+        ));
+        let slots = runtime.slots.available_permits();
+        let runs = (0..SCRIPTS).map(|job| {
+            let (config, handles) = &caches[job % caches.len()];
+            let out = target.join(format!("build/{job}/out"));
+            std::fs::create_dir_all(&out).expect("output directory");
+            let mut env = base_env(&manifest, &out);
+            env.push(("PATH".into(), "/usr/bin:/bin".into()));
+            env.push(("JOB".into(), job.to_string().into()));
+            let plan = super::handle_build_script_plan(
+                config.clone(),
+                handles.build_script_cache().clone(),
+                handles.cc_cache().clone(),
+                Arc::clone(&toolchain),
+                registry_sources(),
+                OutputRoots::new(target.clone(), None),
+                exe.clone(),
+                Vec::new(),
+                env,
+                manifest.clone(),
+            );
+            async move {
+                let BuildScriptPlanDecision::Hit { stdout, stderr } = plan.await else {
+                    panic!("script {job} did not complete in confinement")
+                };
+                assert_eq!(stdout, format!("{job}\n").as_bytes());
+                assert!(stderr.is_empty());
+                assert_eq!(std::fs::read(out.join("job")).expect("job output"), stdout);
+            }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            futures_util::future::join_all(runs),
+        )
+        .await
+        .expect("the burst must drain without a stuck runner");
+        assert_eq!(runtime.slots.available_permits(), slots);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

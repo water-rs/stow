@@ -667,7 +667,10 @@ async fn hydrate_mirror_crate_sources(
         .stdout(async_process::Stdio::null())
         .stderr(async_process::Stdio::piped())
         .kill_on_drop(true);
-    let spawned = env.exec_write_gate().spawn_process(|| command.spawn());
+    let spawned = env
+        .exec_write_gate()
+        .spawn_process_async(async { command.spawn() })
+        .await;
     let result = match spawned {
         Ok(child) => child.output().await,
         Err(error) => Err(error),
@@ -5118,7 +5121,8 @@ async fn validate_pinned_lockfile(
         .stderr(async_process::Stdio::piped());
     let child = env
         .exec_write_gate()
-        .spawn_process(|| command.spawn())
+        .spawn_process_async(async { command.spawn() })
+        .await
         .map_err(|error| {
             stow_types::stow_error!("invoke cargo metadata --locked dry-run: {error}")
         })?;

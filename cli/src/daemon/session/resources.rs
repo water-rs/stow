@@ -16,6 +16,7 @@ use tokio::sync::OnceCell;
 
 use crate::artifact_cache::SharedVersionLeases;
 use crate::bucket_cache::BucketCacheHandles;
+use crate::build_script_cache::{BuildScriptDaemonCache, BuildScriptRuntime};
 use crate::config::{NonAdditiveCache, StowConfig, TierStaging, default_tier_staging};
 use crate::fuse_cow::FuseMount;
 use crate::index::{HeldSlices, SliceFetches};
@@ -34,7 +35,7 @@ pub struct CacheDirHandles {
     bucket_handles: BucketCacheHandles,
     fuse_mount: Arc<std::sync::Mutex<Option<Arc<FuseMount>>>>,
     cc_cache: crate::cc::CcDaemonCache,
-    build_script_cache: crate::build_script_cache::BuildScriptDaemonCache,
+    build_script_cache: BuildScriptDaemonCache,
     toolchain_hashes: crate::toolchain::ToolchainFileHashCache,
     non_additive_cache: NonAdditiveCache,
     stats_buffer: Arc<std::sync::Mutex<StatsDelta>>,
@@ -44,15 +45,13 @@ pub struct CacheDirHandles {
 
 impl Default for CacheDirHandles {
     fn default() -> Self {
-        Self::with_exec_write_gate(crate::wrapper_shim::ExecWriteGate::default())
+        Self::new(Arc::default())
     }
 }
 
 impl CacheDirHandles {
-    /// Create handles for one cache directory sharing the daemon's
-    /// process-wide `exec_write_gate`.
-    #[must_use]
-    pub fn with_exec_write_gate(exec_write_gate: crate::wrapper_shim::ExecWriteGate) -> Self {
+    fn new(runtime: Arc<BuildScriptRuntime>) -> Self {
+        let exec_write_gate = runtime.exec_write_gate.clone();
         Self {
             state_db: StateDb::default(),
             trust_material: Arc::default(),
@@ -63,10 +62,7 @@ impl CacheDirHandles {
             bucket_handles: BucketCacheHandles::default(),
             fuse_mount: Arc::default(),
             cc_cache: crate::cc::CcDaemonCache::with_exec_write_gate(exec_write_gate.clone()),
-            build_script_cache:
-                crate::build_script_cache::BuildScriptDaemonCache::with_exec_write_gate(
-                    exec_write_gate.clone(),
-                ),
+            build_script_cache: BuildScriptDaemonCache::new(runtime),
             toolchain_hashes: crate::toolchain::ToolchainFileHashCache::default(),
             non_additive_cache: Arc::default(),
             stats_buffer: Arc::default(),
@@ -170,7 +166,7 @@ impl CacheDirHandles {
     /// Daemon-shared build-script binary/header hash and `rustc -vV` memo for
     /// this cache directory.
     #[must_use]
-    pub const fn build_script_cache(&self) -> &crate::build_script_cache::BuildScriptDaemonCache {
+    pub const fn build_script_cache(&self) -> &BuildScriptDaemonCache {
         &self.build_script_cache
     }
 
@@ -195,7 +191,7 @@ impl CacheDirHandles {
 #[derive(Debug, Default)]
 pub struct Resources {
     by_cache_dir: HashMap<PathBuf, CacheDirHandles>,
-    exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+    runtime: Arc<BuildScriptRuntime>,
 }
 
 impl Resources {
@@ -205,16 +201,15 @@ impl Resources {
     pub fn with_exec_write_gate(exec_write_gate: crate::wrapper_shim::ExecWriteGate) -> Self {
         Self {
             by_cache_dir: HashMap::new(),
-            exec_write_gate,
+            runtime: Arc::new(BuildScriptRuntime::new(exec_write_gate)),
         }
     }
 
     /// The handles of `cache_dir`, created the first time it is asked for.
     pub fn handles_for(&mut self, cache_dir: &Path) -> CacheDirHandles {
-        let gate = self.exec_write_gate.clone();
         self.by_cache_dir
             .entry(cache_dir.to_owned())
-            .or_insert_with(|| CacheDirHandles::with_exec_write_gate(gate))
+            .or_insert_with(|| CacheDirHandles::new(Arc::clone(&self.runtime)))
             .clone()
     }
 

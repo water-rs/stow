@@ -522,7 +522,8 @@ pub async fn resolve_exact_dependency_graph_stoppable(
         .stderr(async_process::Stdio::piped());
     let mut child = env
         .exec_write_gate()
-        .spawn_process(|| unit_graph.spawn())
+        .spawn_process_async(async { unit_graph.spawn() })
+        .await
         .wrap_err("spawn cargo --unit-graph")?;
     match run_stoppable_child(&mut child, slot).await? {
         Some(output) => {
