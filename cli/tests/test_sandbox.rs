@@ -35,6 +35,7 @@ fn probe_conf() -> BTreeMap<String, String> {
 
 #[test]
 fn loopback_and_temp_work() {
+    test_sandbox_probe::assert_target_env();
     let conf = probe_conf();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");
@@ -138,22 +139,13 @@ fn write_probe_workspace(dir: &Path) {
     .expect("write Cargo.toml");
     std::fs::write(
         dir.join("src/lib.rs"),
-        r#"#[cfg(test)]
-mod tests {
-    #[test]
-    fn unit_test_is_sandboxed() {
-        assert!(
-            std::env::var("STOW_PROBE_SECRET_TOKEN").is_err(),
-            "credential env var leaked into unit test binary"
-        );
-    }
-}
-"#,
+        include_str!("fixtures/runner_probe.rs"),
     )
     .expect("write src/lib.rs");
     std::fs::write(
         dir.join("src/main.rs"),
         r#"fn main() {
+    test_sandbox_probe::assert_target_env();
     let target = std::env::var("PROBE_RUN_WRITE").expect("PROBE_RUN_WRITE");
     std::fs::write(&target, "from-cargo-run\n").expect("cargo run must remain writable");
 }
@@ -255,6 +247,10 @@ impl ProbeFixture {
         let cfg_path = cargo_home.join("config.toml");
         let cfg_text = std::fs::read_to_string(&cfg_path).expect("read cargo config");
         let mut doc: toml_edit::DocumentMut = cfg_text.parse().expect("parse cargo config");
+        for key in ["CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"] {
+            let launcher = doc["env"][key]["value"].as_str().expect("launcher path");
+            assert!(launcher.contains("stow-cc-launcher"), "{key}={launcher}");
+        }
         if let Some(build) = doc.get_mut("build").and_then(toml_edit::Item::as_table_mut) {
             build.remove("rustc-wrapper");
         }
@@ -349,6 +345,10 @@ fn assert_unsandboxed_secret_visible(fx: &ProbeFixture, mode: Option<&str>, reas
 #[test]
 fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_through() {
     let fx = ProbeFixture::new();
+    assert_ok(
+        "default cargo test target environment",
+        &fx.run_cargo(None, &["test", "--lib", "target_environment"]),
+    );
 
     // 1. Default mode is `off`: `STOW_PROBE_SECRET_TOKEN` passes through
     // unconfined so `credentials_and_persistence_are_blocked` fails.
