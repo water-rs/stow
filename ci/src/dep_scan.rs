@@ -71,6 +71,7 @@ pub struct LocalScript {
 /// resolved closure is still refused.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConsumedArtifact {
+    pub bundle_digest: String,
     /// Distinguishes library coverage from a served build-script output.
     pub kind: ArtifactKind,
     /// Canonical package name the capture attributed to.
@@ -202,8 +203,12 @@ pub async fn scan_artifacts(
     verify_rlib_pairs_agree(&selected.rlib_pairs).await?;
     let plan_eligible_captures = restorable_captures - selected.absorbed_duplicates;
     let selected = selected.artifacts;
-    let consumed_captures =
-        collect_consumed_captures(&package_index, captured_artifacts, &rustc_version)?;
+    let consumed_captures = collect_consumed_captures(
+        &built.staged,
+        &package_index,
+        captured_artifacts,
+        &rustc_version,
+    )?;
     // Every output about to be planned — and every output a served artifact
     // claims — must still be the bytes the wrapper hashed the moment rustc
     // exited or the verified bundle was injected. A build script that ran
@@ -1137,6 +1142,7 @@ fn reject_foreign_compiled_units(
 /// resolved closure, and two records naming different identities under one
 /// compile key is a forged or colliding record, never a merge.
 fn collect_consumed_captures(
+    staged: &crate::consume::StagedBundles,
     package_index: &PackageIndex,
     captured_artifacts: &[CapturedRustcArtifact],
     rustc_version: &str,
@@ -1163,10 +1169,23 @@ fn collect_consumed_captures(
                 captured.crate_name
             ));
         }
+        let target = captured.target.as_ref().ok_or_else(|| {
+            stow_types::stow_error!("consumed capture {} has no target", captured.crate_name)
+        })?;
+        let digest = staged
+            .get(&(target.clone(), captured.compile_key.clone()))
+            .ok_or_else(|| {
+                stow_types::stow_error!(
+                    "no verified bundle staged for {} on {target}",
+                    captured.compile_key
+                )
+            })?;
         let index = if let Some(index) = by_compile_key.get(&captured.compile_key) {
             let existing = &captures[*index].artifact;
             let package_name = &package.name;
-            if existing.c_metadata != captured.c_metadata
+            if existing.bundle_digest != *digest
+                || existing.target != *target
+                || existing.c_metadata != captured.c_metadata
                 || existing.crate_name != *package_name
                 || existing.crate_version != package.version.to_string()
             {
@@ -1183,6 +1202,7 @@ fn collect_consumed_captures(
             let index = captures.len();
             captures.push(ConsumedCapture {
                 artifact: ConsumedArtifact {
+                    bundle_digest: digest.clone(),
                     kind: artifact_kind_for_capture(captured).ok_or_else(|| {
                         stow_types::stow_error!("consumed capture has no artifact kind")
                     })?,
@@ -1198,13 +1218,7 @@ fn collect_consumed_captures(
                     // contain it. The wrapper resolves the real triple and
                     // records it; a record without one never came from the
                     // serve path.
-                    target: captured.target.clone().ok_or_else(|| {
-                        stow_types::stow_error!(
-                            "consumed capture {} (compile_key {}) carries no target",
-                            captured.crate_name,
-                            captured.compile_key
-                        )
-                    })?,
+                    target: target.clone(),
                     rustc_version: rustc_version.to_owned(),
                     emit: captured.emit.clone(),
                     invocations: std::collections::BTreeSet::new(),
@@ -3462,6 +3476,7 @@ mod tests {
         record.consumed = true;
         super::ConsumedCapture {
             artifact: super::ConsumedArtifact {
+                bundle_digest: stow_types::registry::sha256_digest(b"test"),
                 kind: ArtifactKind::Rlib,
                 crate_name: name.to_owned(),
                 crate_version: version.to_owned(),
@@ -4200,6 +4215,7 @@ mod tests {
         }];
         let consumed = vec![ConsumedCapture {
             artifact: super::ConsumedArtifact {
+                bundle_digest: stow_types::registry::sha256_digest(b"test"),
                 kind: ArtifactKind::ProcMacro,
                 crate_name: "derive".to_owned(),
                 crate_version: "1.0.0".to_owned(),

@@ -18,8 +18,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
+use tempfile::TempDir;
 
 use futures_util::StreamExt;
 use stow_cli::build_consume::{self, ConsumeConfig, IndexSlice};
@@ -41,15 +42,19 @@ use crate::dep_scan;
 /// registry refused nothing at any level.
 const PREFETCH_CONCURRENCY: usize = 16;
 
+/// Verified bundle digest by (slice target, compile key), exactly as staged on disk.
+pub type StagedBundles = BTreeMap<(String, String), String>;
+
 /// What [`prefetch`] staged for the capture wrapper to serve: the read-only
-/// store the sandbox grant covers and how many verified bundles it holds.
+/// store the sandbox grant covers and the verified bundles it holds.
+#[derive(Default)]
 pub struct Consumption {
     /// Signed declarations permitting dependency proc macros to compile locally.
     pub local_programs: Vec<stow_types::records::LocalProcMacro>,
     /// Compile-key-addressed bundle store, ready to grant the phases.
-    pub store_dir: PathBuf,
+    pub store_dir: Option<TempDir>,
     /// Verified bundles staged under `store_dir`.
-    pub artifacts: usize,
+    pub artifacts: StagedBundles,
 }
 
 /// The signed index slices this task's dependency nodes were published
@@ -135,7 +140,6 @@ pub async fn slices_for_task_with<'s>(
 pub async fn prefetch(
     task: &BuildTaskPayload,
     scripts: Vec<dep_scan::ConsumablePackage>,
-    store_dir: &Path,
     provisional: bool,
     rustc_full_version: &str,
 ) -> stow_types::error::Result<Consumption> {
@@ -146,17 +150,9 @@ pub async fn prefetch(
     // thread, rather than the whole build stage being moved onto Tokio to
     // suit one step of it.
     let task = task.clone();
-    let store_dir = store_dir.to_path_buf();
     let rustc_full_version = rustc_full_version.to_owned();
     on_a_tokio_runtime(move || async move {
-        stage_candidates(
-            &task,
-            &scripts,
-            &store_dir,
-            provisional,
-            &rustc_full_version,
-        )
-        .await
+        stage_candidates(&task, &scripts, provisional, &rustc_full_version).await
     })
     .await?
 }
@@ -197,7 +193,6 @@ where
 async fn stage_candidates(
     task: &BuildTaskPayload,
     scripts: &[dep_scan::ConsumablePackage],
-    store_dir: &Path,
     provisional: bool,
     rustc_full_version: &str,
 ) -> stow_types::error::Result<Consumption> {
@@ -233,25 +228,32 @@ async fn stage_candidates(
         &http,
     );
 
-    let distinct = dedup_candidates(candidates);
+    let withdrawals = stow_types::records::Withdrawals::load()?;
+    let distinct = dedup_candidates(
+        candidates
+            .into_iter()
+            .filter(|(_, row)| !withdrawals.contains(&row.bundle_digest))
+            .collect(),
+    );
     let candidate_count = distinct.len();
 
     let started = Instant::now();
+    let store_dir = TempDir::new()?;
     let staged = stage_all(distinct, |slice, row| {
-        fetch_and_stage(&config, &session, slice, row, store_dir)
+        fetch_and_stage(&config, &session, slice, row, store_dir.path())
     })
     .await?;
 
     tracing::info!(
         task_id = %task.task_id,
-        staged,
+        staged = staged.len(),
         candidates = candidate_count,
         elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "cache-consumption prefetch staged verified bundles"
     );
     Ok(Consumption {
         local_programs,
-        store_dir: store_dir.to_path_buf(),
+        store_dir: (!staged.is_empty()).then_some(store_dir),
         artifacts: staged,
     })
 }
@@ -285,21 +287,26 @@ fn dedup_candidates<'a>(
 async fn stage_all<'a, Stage, Staging>(
     candidates: Vec<(&'a IndexSlice, &'a ArtifactIndexRow)>,
     stage: Stage,
-) -> stow_types::error::Result<usize>
+) -> stow_types::error::Result<StagedBundles>
 where
     Stage: Fn(&'a IndexSlice, &'a ArtifactIndexRow) -> Staging + Send + Sync,
     Staging: Future<Output = Result<(), build_consume::StageFailure>> + Send,
 {
-    let mut staged = 0usize;
+    let mut staged = StagedBundles::new();
     let mut in_flight = futures_util::stream::iter(candidates)
         .map(|(slice, row)| {
             let staging = stage(slice, row);
-            async move { (row, staging.await) }
+            async move { (slice.index.header.target.as_str(), row, staging.await) }
         })
         .buffer_unordered(PREFETCH_CONCURRENCY);
-    while let Some((row, outcome)) = in_flight.next().await {
+    while let Some((target, row, outcome)) = in_flight.next().await {
         match outcome {
-            Ok(()) => staged += 1,
+            Ok(()) => {
+                staged.insert(
+                    (target.to_owned(), row.compile_key.clone()),
+                    row.bundle_digest.clone(),
+                );
+            }
             Err(build_consume::StageFailure::Unavailable(error)) => {
                 tracing::warn!(
                     crate_name = %row.crate_name.as_str(),
@@ -803,7 +810,7 @@ mod tests {
             .await
             .expect("every candidate stages");
 
-            assert_eq!(staged, COUNT);
+            assert_eq!(staged.len(), COUNT);
             assert_eq!(
                 most_in_flight.load(Ordering::SeqCst),
                 super::PREFETCH_CONCURRENCY
@@ -852,7 +859,7 @@ mod tests {
             .await
             .expect("a missing bundle does not fail the stage");
 
-            assert_eq!(staged, 2);
+            assert_eq!(staged.len(), 2);
         });
     }
 

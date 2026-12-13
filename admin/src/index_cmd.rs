@@ -1053,6 +1053,7 @@ impl FoldedDelta {
         &mut self,
         tag: &str,
         records: BuildRecords,
+        replay: bool,
         options: ExportOptions<'_>,
     ) -> stow_types::error::Result<()> {
         let disposition = classify_records(&records, options);
@@ -1086,6 +1087,9 @@ impl FoldedDelta {
                     .push(program.clone());
             }
         }
+        if replay {
+            return Ok(());
+        }
         if named.len() > 1 {
             self.shared_tags.insert(
                 tag.to_owned(),
@@ -1111,6 +1115,41 @@ impl FoldedDelta {
         }
         Ok(())
     }
+}
+
+/// Build order is numeric within each task. A previously folded run
+/// may have to win again when an older tag first appears.
+fn ordered_record_tags<'a>(
+    tags: &'a [String],
+    folded: &BTreeSet<&'a str>,
+    rustc: &WireRustcVersion,
+) -> Vec<&'a str> {
+    let mut missing: Vec<_> =
+        tags.iter()
+            .filter_map(|tag| {
+                let parsed = parse_records_tag(tag)?;
+                (parsed.rustc_version == rustc.as_str() && !folded.contains(tag.as_str()))
+                    .then_some((parsed.task_hash, parsed.build, tag.as_str()))
+            })
+            .collect();
+    // Reapply the suffix of a task's history when an older run first appears
+    // after a newer one. This preserves distinct shapes from the late run
+    // while letting the same record win as in a full ordered fold.
+    if !missing.is_empty() && !folded.is_empty() {
+        let mut earliest = BTreeMap::new();
+        for &(task, build, _) in &missing {
+            let first = earliest.entry(task).or_insert(build);
+            *first = (*first).min(build);
+        }
+        missing.extend(folded.iter().filter_map(|&tag| {
+            let parsed = parse_records_tag(tag)?;
+            (parsed.rustc_version == rustc.as_str()
+                && parsed.build > *earliest.get(parsed.task_hash)?)
+            .then_some((parsed.task_hash, parsed.build, tag))
+        }));
+    }
+    missing.sort_unstable();
+    missing.into_iter().map(|(_, _, tag)| tag).collect()
 }
 
 async fn export_pass_with<P, R>(
@@ -1183,29 +1222,20 @@ where
         .values()
         .flat_map(|slice| slice.folded.iter().map(String::as_str))
         .collect();
-    let mut missing: Vec<(&str, Option<stow_types::records::BuildRun>, &str)> = tags
-        .iter()
-        .filter_map(|tag| {
-            let parsed = parse_records_tag(tag)?;
-            (parsed.rustc_version == rustc.as_str()
-                && (options.full || !folded_union.contains(tag.as_str())))
-            .then_some((parsed.task_hash, parsed.build, tag.as_str()))
-        })
-        .collect();
-    missing.sort_unstable();
-    let pulled_count = missing.len();
+    let order = ordered_record_tags(tags, &folded_union, rustc);
+    let pulled_count = order.len();
     // The sorted order determines which build supersedes a tag. Bound
     // completed records waiting for an earlier pull by the same window.
-    let mut pulls = futures_util::stream::iter(missing.iter().map(|entry| {
-        let tag = entry.2;
+    let mut pulls = futures_util::stream::iter(order.into_iter().map(|tag| {
         let pull = pull_records(tag);
         async move { pull.await.map(|records| (tag, records)) }
     }))
     .buffered(RECORDS_PULL_CONCURRENCY);
     let mut delta = FoldedDelta::default();
     while let Some((tag, records)) = pulls.try_next().await? {
-        delta.fold(tag, records, options)?;
+        delta.fold(tag, records, folded_union.contains(tag), options)?;
     }
+    drop(pulls);
     if let Some(withdrawals) = options.withdrawals {
         delta
             .new_records
@@ -4016,6 +4046,51 @@ mod tests {
             .expect("row");
         assert_eq!(row.bundle_size, 2, "build 2's row replaced build 1's");
         assert_eq!(slice.folded.len(), 2, "both builds' tags are folded");
+    }
+
+    #[test]
+    fn a_late_older_run_cannot_roll_back_the_incremental_index() {
+        let rustc = WireRustcVersion::parse(RUSTC).unwrap();
+        let k = "aaaa1111";
+        let a = records_tag(RUSTC, k, build(9));
+        let b = records_tag(RUSTC, k, build(10));
+        let tags = vec![folded_tag(TARGET, RUSTC), a.clone(), b.clone()];
+        let mut old = record(k);
+        let mut new = record(k);
+        old.bundle_size = 9;
+        new.bundle_size = 10;
+        old.bundle_digest = stow_types::registry::sha256_digest(b"previous");
+        new.bundle_digest = stow_types::registry::sha256_digest(b"new");
+        let prev = pull_only_prev(
+            prev_index(vec![record_to_index_row(&new)], 7),
+            [b.clone()].into(),
+        );
+        let mut other = record("bbbb2222");
+        other.unit_shape.kind = stow_types::public_cache::UnitKind::Unlinked;
+        other.emit = vec!["metadata".to_owned()];
+        let by_tag = BTreeMap::from([(a, vec![old, other]), (b, vec![new])]);
+        let full = block_on(export_pass(
+            &tags,
+            pull_no_prev(),
+            pull_records_by_tag(by_tag.clone()),
+            true,
+            &rustc,
+        ))
+        .unwrap();
+        let inc = block_on(export_pass(
+            &tags,
+            prev,
+            pull_records_by_tag(by_tag),
+            false,
+            &rustc,
+        ))
+        .unwrap();
+        assert_eq!(inc.pulled, 2);
+        assert_eq!(inc.new_records.artifacts.len(), 2);
+        let expected = &target_slice(&full).index.rows;
+        assert_eq!(expected.len(), 2);
+        assert!(expected.iter().any(|row| row.bundle_size == 10));
+        assert_eq!(&target_slice(&inc).index.rows, expected);
     }
 
     /// Two builds of one task pulled in the same pass fold in build
