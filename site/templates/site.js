@@ -284,12 +284,8 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
       resolvedCrate = crateName;
       crateNameInput.setAttribute("aria-invalid", "false");
       setNote(crateNote, `${body.versions.length} published versions`, null);
-      // Submitting with no version resolves to the newest non-prerelease
-      // release, so that is the one the default option names and the one
-      // whose features are listed. A crate whose only releases are
-      // prereleases gets no default option at all: the empty value would
-      // resolve to nothing and the request would 404.
-      const latestStable = body.versions.find((version) => !version.includes("-"));
+      // A hyphen in SemVer build metadata is not a prerelease marker.
+      const latestStable = body.versions.find((version) => !version.split("+", 1)[0].includes("-"));
       latestStableVersion = latestStable ?? null;
       const options = body.versions.map((version) => new Option(version, version));
       if (latestStable !== undefined) {
@@ -500,12 +496,10 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
     ].sort();
     const payload = {
       crate_name: resolvedCrate,
+      version: selectedVersion(),
       features_json: JSON.stringify(features),
       turnstile_token: token,
     };
-    if (versionSelect.value !== "") {
-      payload.version = versionSelect.value;
-    }
     try {
       const response = await fetch("/api/v1/requests", {
         method: "POST",
@@ -631,10 +625,7 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
   let lookupTicket = 0;
   let lookupTimer = null;
 
-  // One lookup fetch per target, armed lazily on the first query — the
-  // landing page never pays for data nobody asked about. A rejected
-  // fetch retires the request so the next keystroke retries; a lookup
-  // index that fails to load shows an error, never an empty result.
+  // Share in-flight work and the parsed index for its remaining HTTP freshness.
   let sliceRequest = null;
 
   const setNote = (element, message, kind) => {
@@ -650,6 +641,7 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
   // Worker invocations, edge-compressed JSON carrying only the
   // deduplicated `(crate, version, features) -> bundle_size` map.
   const fetchSlice = async (target) => {
+    const started = Date.now();
     const url = `${LOOKUP_BASE_URL}/v1/lookup/${encodeURIComponent(target)}.json`;
     const response = await fetch(url, { headers: { accept: "application/json" } });
     if (!response.ok) {
@@ -669,14 +661,19 @@ const createCombobox = ({ input, list, fetchHits, renderItem, onChoose }) => {
     if (header.crate_count !== crateNames.length) {
       throw new Error("the lookup index's crate count does not match its crates");
     }
-    return index;
+    const control = response.headers.get("cache-control") ?? "";
+    const maxAge = /(?:^|,)\s*max-age=(\d+)\s*(?:,|$)/i.exec(control);
+    const age = Number(response.headers.get("age") ?? 0);
+    const ttl = maxAge && !/no-cache|no-store/i.test(control) ? Number(maxAge[1]) - age : 0;
+    return { index, expires: started + (Number.isFinite(ttl) ? ttl : 0) * 1000 };
   };
 
   const ensureSlice = () => {
     const target = targetSelect.value;
-    if (sliceRequest === null || sliceRequest.target !== target) {
-      const request = { target, promise: null };
-      request.promise = fetchSlice(target).then((index) => {
+    if (sliceRequest === null || sliceRequest.target !== target || Date.now() >= sliceRequest.expires) {
+      const request = { target, promise: null, expires: Infinity };
+      request.promise = fetchSlice(target).then(({ index, expires }) => {
+        request.expires = expires;
         // Only the live request writes the label — a slow fetch for a
         // target the user has already left must not overwrite the new
         // target's label.

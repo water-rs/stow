@@ -92,6 +92,7 @@ impl BuildWorkspace {
 /// invocation it ran under, and that graph's units carry the resolved
 /// feature set the published row is labelled with (stow#611).
 pub struct BuiltWorkspace {
+    pub staged: consume::StagedBundles,
     local_programs: Vec<stow_types::records::LocalProcMacro>,
     workspace: BuildWorkspace,
     run_dir: TempDir,
@@ -752,9 +753,7 @@ fn lockfile_packages(
 /// compiles. The store stays out of `output_dir`: that directory is the
 /// publish job's hand-off, and staged bundles are not its contents.
 ///
-/// Returns the store `TempDir` — the lifetime owner the caller must hold
-/// for the build — plus the staged store path, or `(None, None)` when
-/// nothing verified or the task has no dependency to consume.
+/// The returned consumption owns the store for the lifetime of the build.
 ///
 /// A task with dependencies was dispatched because every one of them is
 /// published, so a slice, config or registry failure here is not a cold
@@ -767,36 +766,16 @@ fn lockfile_packages(
 async fn stage_consumption_store(
     task: &BuildTaskPayload,
     unit_graphs: &[PhaseUnitGraph],
-) -> stow_types::error::Result<(
-    Option<TempDir>,
-    Option<PathBuf>,
-    Vec<stow_types::records::LocalProcMacro>,
-)> {
+) -> stow_types::error::Result<consume::Consumption> {
     let scripts = consumption_scripts(task, unit_graphs)?;
     if task.dependency_subgraph.nodes.is_empty() && scripts.is_empty() {
-        return Ok((None, None, Vec::new()));
+        return Ok(consume::Consumption::default());
     }
-    let store_dir = TempDir::new()?;
     let provisional = provisional_build_from_env()?;
     let verified = probe_run_toolchain(task).await?;
-    let consumption = consume::prefetch(
-        task,
-        scripts,
-        store_dir.path(),
-        provisional,
-        &verified.full_version,
-    )
-    .await
-    .map_err(|error| error.wrap_err("stage cache consumption"))?;
-    Ok(if consumption.artifacts > 0 {
-        (
-            Some(store_dir),
-            Some(consumption.store_dir),
-            consumption.local_programs,
-        )
-    } else {
-        (None, None, consumption.local_programs)
-    })
+    consume::prefetch(task, scripts, provisional, &verified.full_version)
+        .await
+        .map_err(|error| error.wrap_err("stage cache consumption"))
 }
 
 /// One cargo `--unit-graph` answer for one phase×invocation spelling,
@@ -1299,13 +1278,7 @@ trait CompilationMode: Sync {
         &self,
         task: &BuildTaskPayload,
         graphs: &[PhaseUnitGraph],
-    ) -> impl std::future::Future<
-        Output = stow_types::error::Result<(
-            Option<TempDir>,
-            Option<PathBuf>,
-            Vec<stow_types::records::LocalProcMacro>,
-        )>,
-    > + Send;
+    ) -> impl std::future::Future<Output = stow_types::error::Result<consume::Consumption>> + Send;
     fn wrapper<'a>(&self, setup: &'a PhaseSetup<'_>) -> Option<&'a Path>;
 }
 
@@ -1330,11 +1303,7 @@ impl CompilationMode for CachedCompilation {
         &self,
         task: &BuildTaskPayload,
         graphs: &[PhaseUnitGraph],
-    ) -> stow_types::error::Result<(
-        Option<TempDir>,
-        Option<PathBuf>,
-        Vec<stow_types::records::LocalProcMacro>,
-    )> {
+    ) -> stow_types::error::Result<consume::Consumption> {
         stage_consumption_store(task, graphs).await
     }
 
@@ -1380,14 +1349,9 @@ impl CompilationMode for CleanCompilation<'_> {
         &self,
         _task: &BuildTaskPayload,
         _graphs: &[PhaseUnitGraph],
-    ) -> impl std::future::Future<
-        Output = stow_types::error::Result<(
-            Option<TempDir>,
-            Option<PathBuf>,
-            Vec<stow_types::records::LocalProcMacro>,
-        )>,
-    > + Send {
-        std::future::ready(Ok((None, None, Vec::new())))
+    ) -> impl std::future::Future<Output = stow_types::error::Result<consume::Consumption>> + Send
+    {
+        std::future::ready(Ok(consume::Consumption::default()))
     }
 
     fn wrapper<'a>(&self, _setup: &'a PhaseSetup<'_>) -> Option<&'a Path> {
@@ -1447,8 +1411,11 @@ async fn compile_task(
     // not just the cache path.
     let unit_graphs = phase_unit_graphs(&cargo_home, task, &workspace, cargo_subcommand).await?;
     verify_dependency_context(task, &unit_graphs)?;
-    let (_consume_store_dir, consume_store, local_programs) =
-        mode.consumption(task, &unit_graphs).await?;
+    let consume::Consumption {
+        store_dir,
+        local_programs,
+        artifacts: staged,
+    } = mode.consumption(task, &unit_graphs).await?;
 
     let remap_flag = format!(
         "--remap-path-prefix={}={}",
@@ -1484,7 +1451,7 @@ async fn compile_task(
         capture_command: &capture_command,
         rustflags: &rustflags,
         target: task.target.as_str(),
-        consume_store: consume_store.as_deref(),
+        consume_store: store_dir.as_ref().map(TempDir::path),
     };
     // One sandbox carries every phase and invocation. On Windows building
     // it means a recursive ACL pass over every granted tree — the registry
@@ -1532,6 +1499,7 @@ async fn compile_task(
     );
 
     Ok(Ok(BuiltWorkspace {
+        staged,
         local_programs,
         workspace,
         run_dir,
@@ -3576,13 +3544,14 @@ mod tests {
     #[test]
     fn a_task_without_dependencies_consumes_nothing() {
         let cache_dir = TempDir::new().expect("cache dir");
-        let (store, path, programs) = smol::block_on(super::stage_consumption_store(
+        let consumption = smol::block_on(super::stage_consumption_store(
             &task_with_features(&[]),
             &[],
         ))
         .expect("nothing to consume is not a failure");
-        assert!(store.is_none() && path.is_none());
-        assert_eq!(programs, []);
+        assert!(consumption.store_dir.is_none());
+        assert!(consumption.artifacts.is_empty());
+        assert_eq!(consumption.local_programs, []);
         assert!(
             std::fs::read_dir(cache_dir.path())
                 .expect("cache dir")

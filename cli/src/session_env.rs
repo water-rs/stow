@@ -193,7 +193,7 @@ pub async fn output_async_command(
         .stdin(async_process::Stdio::null())
         .stdout(async_process::Stdio::piped())
         .stderr(async_process::Stdio::piped());
-    let child = gate.spawn_process(|| command.spawn())?;
+    let child = gate.spawn_process_async(async { command.spawn() }).await?;
     child.output().await
 }
 
@@ -313,6 +313,34 @@ mod tests {
             .expect("copy an executable");
             program
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_probe_waiting_for_an_executable_write_yields_the_runtime() {
+        use std::time::Duration;
+
+        let gate = crate::wrapper_shim::ExecWriteGate::default();
+        let writer = gate.clone();
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let writing = tokio::task::spawn_blocking(move || {
+            writer.write_executable(|| {
+                entered.send(()).expect("notify probe");
+                wait.recv_timeout(Duration::from_secs(5))
+                    .expect("probe must yield before the write finishes");
+            });
+        });
+        ready.await.expect("writer holds the gate");
+        let mut command = async_process::Command::new("/bin/sh");
+        command.args(["-c", "echo ready"]);
+        let mut probe = std::pin::pin!(super::output_async_command(&gate, &mut command));
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        release.send(()).expect("release writer");
+        writing.await.expect("writer finished");
+        let output = probe.await.expect("run probe");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ready\n");
     }
 
     /// A bare name resolves through the environment's `PATH`, which here

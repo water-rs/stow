@@ -123,10 +123,9 @@ impl SessionTable {
     #[must_use]
     pub fn start() -> Self {
         let (commands, mut inbox) = mpsc::unbounded_channel();
-        let exec_write_gate = crate::wrapper_shim::ExecWriteGate::default();
-        let resources_gate = exec_write_gate.clone();
+        let mut resources = Resources::default();
+        let exec_write_gate = resources.exec_write_gate();
         tokio::spawn(async move {
-            let mut resources = Resources::with_exec_write_gate(resources_gate);
             let mut sessions: HashMap<SessionId, Arc<Session>> = HashMap::new();
             let mut cargos: HashMap<CargoOwner, Arc<CargoSlot>> = HashMap::new();
             let mut probes: HashMap<ToolchainKey, Arc<String>> = HashMap::new();

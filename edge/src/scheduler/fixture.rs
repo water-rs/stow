@@ -713,9 +713,9 @@ async fn merge<S: SeedStore>(
     at: i64,
     ledger: &mut Ledger<S>,
 ) -> Result<(), QueueError> {
-    let validated = ValidatedSubmission::new(tree)?;
+    let mut validated = ValidatedSubmission::new(tree)?;
     let mut needs = PublishedNeeds::default();
-    graph.merge_needs(&validated, &mut needs);
+    graph.merge_needs(&mut validated, &mut needs);
     let mut base = ledger.sink.read_published(&needs).await?;
     ledger
         .held

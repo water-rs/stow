@@ -1216,9 +1216,9 @@ impl TailReplay {
             roots: p.roots,
             nodes: p.nodes,
         };
-        let validated = ValidatedSubmission::logged(&tree)?;
+        let mut validated = ValidatedSubmission::logged(&tree)?;
         let mut needs = PublishedNeeds::default();
-        graph.merge_needs(&validated, &mut needs);
+        graph.merge_needs(&mut validated, &mut needs);
         let mut base = read_published(db, &needs).await?;
         graph.merge_validated(&validated, p.at, &mut base)?;
         Ok(())

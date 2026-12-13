@@ -55,6 +55,7 @@ pub mod msvc;
 #[cfg(test)]
 mod network_gate;
 mod prefetch;
+mod probe_memo;
 mod profile_guard;
 mod provenance;
 mod reclaimable;
@@ -714,7 +715,7 @@ pub(crate) struct DepInfoProbeRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProbedDepInfo {
     /// Raw UTF-8 `.d` contents emitted by the wrapper's sandboxed `rustc`.
-    Content(String),
+    Content(String, Option<[u8; 32]>),
     /// Probe could not execute or `rustc` exited non-zero.
     Failed(String),
 }
@@ -1893,11 +1894,13 @@ fn run_decided(
         } => {
             let probed =
                 match dep_info::run_dep_info_probe_in_wrapper(&executable, &args, &temp_dir) {
-                    Ok(dep_info) => daemon::wrapper::DepInfoProbed {
+                    Ok((dep_info, mir_digest)) => daemon::wrapper::DepInfoProbed {
+                        mir_digest,
                         dep_info: Some(dep_info),
                         error: None,
                     },
                     Err(error) => daemon::wrapper::DepInfoProbed {
+                        mir_digest: None,
                         dep_info: None,
                         error: Some(error),
                     },
@@ -3947,6 +3950,10 @@ fn hash_discovered_dep_info_into_fingerprint(
     match discovered {
         Some(discovered) => {
             hasher.update(b"discovered-dep-info\0");
+            if let dep_info::InputEvidence::Expanded(digest) = &discovered.evidence {
+                hasher.update(b"expanded-mir\0");
+                hasher.update(digest);
+            }
             hash_opt_str(hasher, discovered.out_dir_digest.as_deref());
             let env_count = u64::try_from(discovered.env_deps.len()).expect("env count fits");
             hasher.update(&env_count.to_le_bytes());
@@ -4401,16 +4408,23 @@ async fn discover_local_unit_inputs_direct_or_probe(
 ) -> Result<LocalInputDiscovery, String> {
     if let Some(probed) = probed_dep_info {
         return match probed {
-            ProbedDepInfo::Content(dep_info_content) => dep_info::finalize_probed_unit_inputs(
-                dep_info_content,
-                parsed,
-                Some(toolchain.vv()),
-                file_hashes,
-                manifest_dir,
-                cwd,
-            )
-            .await
-            .map(LocalInputDiscovery::Discovered),
+            ProbedDepInfo::Content(dep_info_content, mir_digest) => {
+                dep_info::finalize_probed_unit_inputs(
+                    dep_info_content,
+                    parsed,
+                    Some(toolchain.vv()),
+                    file_hashes,
+                    manifest_dir,
+                    cwd,
+                )
+                .await
+                .map(|mut discovered| {
+                    if let Some(digest) = mir_digest {
+                        discovered.evidence = dep_info::InputEvidence::Expanded(digest);
+                    }
+                    LocalInputDiscovery::Discovered(discovered)
+                })
+            }
             ProbedDepInfo::Failed(error) => Err(error),
         };
     }
@@ -9168,7 +9182,7 @@ async fn detect_and_classify_local_build(
         .map_err(stow_types::error::Error::msg)?;
     // A probe can expand macros against a different set of files than
     // the actual compile. Store the inputs rustc emitted for this artifact.
-    let pre_discovered = pre_discovered.filter(|_| parsed.extern_crates.is_empty());
+    let reusable = pre_discovered.filter(|_| parsed.extern_crates.is_empty());
     let (source, discovered) = detect_unit_source_post_compile(
         parsed,
         manifest_dir.as_deref(),
@@ -9177,7 +9191,7 @@ async fn detect_and_classify_local_build(
         ctx,
         invocation_env,
         true,
-        pre_discovered,
+        reusable,
     )
     .await?;
     let is_clippy = matches!(driver, toolchain::InvocationDriver::ClippyDriver(_));
@@ -9193,7 +9207,23 @@ async fn detect_and_classify_local_build(
         }
         return Ok(None);
     };
-    let discovered = discovered.or_else(|| pre_discovered.cloned());
+    let mut discovered = discovered.or_else(|| reusable.cloned());
+    if matches!(source, UnitSource::Path { .. }) && !parsed.extern_crates.is_empty() {
+        let (Some(pre), Some(post)) = (pre_discovered, discovered.as_mut()) else {
+            return Ok(None);
+        };
+        let dep_info::InputEvidence::Expanded(digest) = pre.evidence else {
+            return Ok(None);
+        };
+        if pre.source_digest != post.source_digest
+            || pre.out_dir_digest != post.out_dir_digest
+            || pre.env_deps != post.env_deps
+        {
+            tracing::debug!(crate_name = %parsed.crate_name, "path inputs changed during compilation");
+            return Ok(None);
+        }
+        post.evidence = dep_info::InputEvidence::Expanded(digest);
+    }
     Ok(Some((source, local_only, discovered)))
 }
 
@@ -9396,7 +9426,7 @@ async fn resolve_local_build_artifact(
             bucket_eligible: bucket_eligible && !is_apple_dylib && !is_custom_target,
             replace_existing: false,
             resolved_entry_key: None,
-            dep_info_snapshot: discovered.and_then(|d| d.snapshot),
+            dep_info_snapshot: discovered.and_then(dep_info::DiscoveredInputs::into_snapshot),
         },
     )))
 }
@@ -9882,6 +9912,7 @@ async fn detect_unit_source_with_mode(
         ));
     }
 
+    let pre_compile = matches!(mode, DepInfoDiscoveryMode::PreCompileProbe(_));
     let discovery = match mode {
         DepInfoDiscoveryMode::PostCompileNoProbe => {
             return Ok(PreCompileSource::Resolved(
@@ -9918,6 +9949,17 @@ async fn detect_unit_source_with_mode(
                 .await
             {
                 let cache_target = resolved_target.cache_target;
+                // Ordinary rlibs can re-export arbitrary procedural macros.
+                // File dependencies alone miss directory entries and metadata
+                // embedded as constants. Probe even on the first path build so
+                // the stored key and the lookup always have the same evidence.
+                if !parsed.extern_crates.is_empty() && probed_dep_info.is_none() {
+                    let mut request =
+                        build_dep_info_probe_request(&env_base.toolchain, parsed, cwd)
+                            .map_err(stow_types::error::Error::msg)?;
+                    request.args.push(OsString::from("--emit=mir=-"));
+                    return Ok(PreCompileSource::NeedProbe(Box::new(request)));
+                }
                 match discover_local_unit_inputs_direct_or_probe(
                     &env_base.config,
                     state_db::CacheTier::Local,
@@ -9960,6 +10002,15 @@ async fn detect_unit_source_with_mode(
 
     match discovery {
         Ok(discovered) => {
+            if pre_compile
+                && !parsed.extern_crates.is_empty()
+                && !matches!(discovered.evidence, dep_info::InputEvidence::Expanded(_))
+            {
+                return Ok(PreCompileSource::Resolved(
+                    Err(UncachedReason::PathSource),
+                    None,
+                ));
+            }
             let source_digest = discovered.source_digest.clone();
             Ok(PreCompileSource::Resolved(
                 Ok(UnitSource::Path { source_digest }),
@@ -14303,7 +14354,7 @@ mod tests {
         let base_args = crate::dep_info::build_dep_info_probe_base_args(&parsed)
             .expect("build dep-info probe base args");
 
-        let content1 =
+        let (content1, _) =
             crate::dep_info::run_dep_info_probe_in_wrapper(tc.rustc(), &base_args, &deps_dir)
                 .expect("probe v1");
         let first = crate::dep_info::finalize_probed_unit_inputs(
@@ -14335,7 +14386,7 @@ mod tests {
         std::fs::write(&ext_target_v2, "v2").expect("write ext_target_v2");
         std::fs::remove_file(&ext_link).expect("remove old symlink");
         std::os::unix::fs::symlink(&ext_target_v2, &ext_link).expect("retarget symlink");
-        let content2 =
+        let (content2, _) =
             crate::dep_info::run_dep_info_probe_in_wrapper(tc.rustc(), &base_args, &deps_dir)
                 .expect("probe v2");
         let second = crate::dep_info::finalize_probed_unit_inputs(
@@ -17809,7 +17860,10 @@ mod tests {
             &probe.temp_dir,
         )
         .expect("run wrapper dep-info probe");
-        let mut probed = Some(super::ProbedDepInfo::Content(probed_content));
+        let mut probed = Some(super::ProbedDepInfo::Content(
+            probed_content.0,
+            probed_content.1,
+        ));
         let super::PreCompileSource::Resolved(src_mod, _) = super::detect_unit_source(
             &mod_parsed,
             Some(&mod_slot),

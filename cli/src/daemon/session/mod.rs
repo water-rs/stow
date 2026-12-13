@@ -1063,7 +1063,7 @@ impl<O: Origin> Handler for Session<O> {
         probed: DepInfoProbed,
     ) -> Decision<Self::Pending> {
         let probed_dep_info = match (probed.dep_info, probed.error) {
-            (Some(content), _) => crate::ProbedDepInfo::Content(content),
+            (Some(content), _) => crate::ProbedDepInfo::Content(content, probed.mir_digest),
             (None, Some(error)) => crate::ProbedDepInfo::Failed(error),
             (None, None) => crate::ProbedDepInfo::Failed(
                 "wrapper dep-info probe returned neither content nor error".to_owned(),
@@ -2492,7 +2492,8 @@ mod tests {
             &in_flight,
             &mut hit_flight,
             Request::DepInfoProbed(DepInfoProbed {
-                dep_info: Some(dep_info_content),
+                mir_digest: dep_info_content.1,
+                dep_info: Some(dep_info_content.0),
                 error: None,
             }),
         )
@@ -2531,6 +2532,7 @@ mod tests {
             &in_flight,
             &mut err_flight,
             Request::DepInfoProbed(DepInfoProbed {
+                mir_digest: None,
                 dep_info: None,
                 error: Some("sandbox denied probe".to_owned()),
             }),
@@ -2559,6 +2561,7 @@ mod tests {
         // 4. Unexpected DepInfoProbed without an in-flight probe is refused, and never opens a session.
         let mut idle_flight = None;
         let unexpected = Request::DepInfoProbed(DepInfoProbed {
+            mir_digest: None,
             dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
             error: None,
         });
@@ -2665,7 +2668,8 @@ mod tests {
             &in_flight,
             &mut flight,
             Request::DepInfoProbed(DepInfoProbed {
-                dep_info: Some(dep_info_content),
+                mir_digest: dep_info_content.1,
+                dep_info: Some(dep_info_content.0),
                 error: None,
             }),
         )

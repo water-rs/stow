@@ -460,13 +460,19 @@ impl Graph {
         base: &mut impl super::PublishedSource,
         unpublished: &mut Vec<String>,
     ) -> Result<Growth, crate::errors::QueueError> {
-        let super::ValidatedSubmission { tree, ids } = validated;
+        let super::ValidatedSubmission { tree, ids, covered } = validated;
         let mut growth = Growth::default();
         let mut seen = std::collections::HashSet::new();
         let mut strings = std::collections::HashSet::new();
         for (sub, keys) in tree.nodes.iter().zip(ids) {
             if let Some(ix) = self.find_key(keys.key) {
-                if self.node(ix).status != Status::Published {
+                if !covered.contains(&keys.key)
+                    && self.needs_rebuild(ix, &keys.key, base)?
+                    && seen.insert(keys.key)
+                {
+                    growth.stateful += 1;
+                    unpublished.push(sub.task_id.clone());
+                } else if self.node(ix).status != Status::Published {
                     unpublished.push(sub.task_id.clone());
                 }
                 continue;

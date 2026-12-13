@@ -44,7 +44,7 @@ const LOCK_FILE: &str = "slice.lock";
 /// The cached-slice pointer: which verified blob `current` selects, when
 /// the registry last confirmed it, and the row count it decoded to so
 /// `stow index status` never pays a decode.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SlicePointer {
     manifest_digest: String,
     fetched_at: u64,
@@ -866,6 +866,24 @@ pub async fn cached_slices(
     Ok(slices)
 }
 
+async fn retire_pointer(
+    dir: &Path,
+    observed: Option<SlicePointer>,
+) -> stow_types::error::Result<()> {
+    let Some(observed) = observed else {
+        return Ok(());
+    };
+    write_slice(dir, move |slice| {
+        // A refresh of a different generation may have won the race with this request.
+        if slice.pointer().as_ref() == Some(&observed) {
+            std::fs::remove_file(slice.dir.join(POINTER_FILE))
+                .wrap_err("retire missing index package")?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal slice fetch parameters")]
 async fn fetch_slice(
     config: &StowConfig,
@@ -916,6 +934,7 @@ async fn fetch_slice(
             // answer is an empty index; even a cached slice names
             // artifacts a package reset took away.
             Err(error) if error.is_package_missing() => {
+                retire_pointer(&dir, pointer).await?;
                 return empty_slice(target, rustc_version, channel, expected_rustc_full_version)
                     .map_err(Into::into);
             }
@@ -985,6 +1004,7 @@ async fn fetch_slice(
     )
     .await?
     else {
+        retire_pointer(&dir, pointer).await?;
         return empty_slice(target, rustc_version, channel, expected_rustc_full_version)
             .map_err(Into::into);
     };
@@ -2272,6 +2292,27 @@ mod tests {
     /// slice it resolves to is the empty index, not an error, on every
     /// pull path.
     #[tokio::test]
+    async fn missing_package_response_cannot_retire_a_concurrent_refresh() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let dir = tempdir.path();
+        let blob = stow_shim::encode_index(&test_index(vec![test_row("aaaa")])).unwrap();
+        commit_slice(dir, "sha256:aaaa", blob.clone(), 1)
+            .await
+            .unwrap();
+        let observed = super::read_pointer(dir).await.unwrap();
+        commit_slice(dir, "sha256:bbbb", blob, 1).await.unwrap();
+        super::retire_pointer(dir, observed).await.unwrap();
+        assert_eq!(
+            super::read_pointer(dir)
+                .await
+                .unwrap()
+                .unwrap()
+                .manifest_digest,
+            "sha256:bbbb"
+        );
+    }
+
+    #[tokio::test]
     async fn a_missing_package_serves_the_empty_index() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -2317,6 +2358,23 @@ mod tests {
             ..test_config(tempdir.path())
         };
 
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice");
+        let blob = stow_shim::encode_index(&test_index(vec![test_row("aaaa")])).expect("encode");
+        commit_slice(&dir, "sha256:aaaa", blob, 1)
+            .await
+            .expect("first generation");
+        let now = refresh_slice(&config, TARGET, RUSTC)
+            .await
+            .expect("refresh");
+        assert_eq!(now.index.rows.len(), 0);
+        let after = ensure_slice(&config, TARGET, RUSTC)
+            .await
+            .expect("next build");
+        assert_eq!(
+            after.index.rows.len(),
+            0,
+            "registry returned empty but next build saw old rows"
+        );
         let slice = refresh_slice(&config, TARGET, RUSTC)
             .await
             .expect("a missing package serves the empty index");
