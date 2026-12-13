@@ -1074,17 +1074,44 @@ fn open_lease(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Bounded retries when Windows reports `PermissionDenied` on a lease file
+/// that a collector marked delete-pending while closing its exclusive lock.
+/// Keeps a genuinely unwritable parent directory failing fast.
+const LEASE_RECLAIM_RETRIES: u32 = 32;
+/// Pause between Windows delete-pending lease open retries (32 × 5 ms = 160 ms
+/// ceiling, well above handle-close latency and well below perceptible delay).
+const LEASE_RECLAIM_PAUSE: Duration = Duration::from_millis(5);
+
+/// Whether opening a lock file failed because a collector just unlinked it.
+/// On Unix the path is gone; on Windows a file unlinked while a handle is open
+/// stays listed in delete-pending state and refuses opens with access denied
+/// until that handle closes.
+fn is_being_reclaimed(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || (cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 /// A driver opens its session before Cargo takes any profile locks.
 /// Share a workspace lease with other sessions through end or abort.
 pub fn lease(dir: &Path) -> Result<FileLock> {
     let path = lease_path(dir);
     let parent = dir.parent().expect("a placed directory has a parent");
+    let mut reclaim_retries = 0u32;
     loop {
         std::fs::create_dir_all(parent).wrap_err_with(|| format!("create {}", parent.display()))?;
         let file = match open_lease(&path) {
             Ok(file) => file,
             // Clean can remove an empty shard before the open.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == std::io::ErrorKind::PermissionDenied
+                    && reclaim_retries < LEASE_RECLAIM_RETRIES =>
+            {
+                reclaim_retries += 1;
+                std::thread::sleep(LEASE_RECLAIM_PAUSE);
+                continue;
+            }
             Err(error) => return Err(error).wrap_err_with(|| format!("open {}", path.display())),
         };
         let lock = FileLock::shared(file).wrap_err_with(|| format!("lease {}", dir.display()))?;
@@ -1107,7 +1134,7 @@ fn clean_file(path: &Path) -> Result<()> {
     }
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if is_being_reclaimed(&error) => return Ok(()),
         Err(error) => return Err(error).wrap_err_with(|| format!("open {}", path.display())),
     };
     if let Some(lock) = FileLock::try_exclusive(file)?
@@ -1148,7 +1175,7 @@ pub fn has_active_build_lock(root: &Path) -> Result<bool> {
         }
         let file = match std::fs::File::open(entry.path()) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if is_being_reclaimed(&error) => continue,
             Err(error) => {
                 return Err(error).wrap_err_with(|| format!("open {}", entry.path().display()));
             }
@@ -1170,6 +1197,9 @@ fn remove_unlocked(dir: &Path) -> Result<bool> {
     let file = match open_lease(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(false);
+        }
         Err(error) => return Err(error).wrap_err_with(|| format!("open {}", path.display())),
     };
     let Some(lock) = FileLock::try_exclusive(file)? else {
@@ -1240,7 +1270,7 @@ fn lock_cargo_profiles(dir: &Path) -> Result<Option<Vec<(PathBuf, FileLock)>>> {
         }
         let file = match std::fs::File::open(entry.path()) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if is_being_reclaimed(&error) => continue,
             Err(error) => {
                 return Err(error).wrap_err_with(|| format!("open {}", entry.path().display()));
             }

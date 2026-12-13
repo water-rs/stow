@@ -73,7 +73,14 @@ impl FileLock {
     pub fn guards_path(&self, path: &std::path::Path) -> std::io::Result<bool> {
         match same_file::Handle::from_path(path) {
             Ok(current) => Ok(current == same_file::Handle::from_file(self.file.try_clone()?)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            // On Windows, a file unlinked while our handle is still open stays
+            // listed in delete-pending state and refuses opens with access denied.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || (cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
