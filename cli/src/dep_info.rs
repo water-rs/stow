@@ -80,6 +80,24 @@ pub enum DirectSnapshotLookup {
     NeedProbe,
 }
 
+/// A direct snapshot is safe only without externs. With externs a
+/// path build must observe macro expansion again on each lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputEvidence {
+    Direct(DepInfoInputSnapshot),
+    Expanded([u8; 32]),
+    DepInfoOnly,
+}
+
+impl DiscoveredInputs {
+    pub(crate) fn into_snapshot(self) -> Option<DepInfoInputSnapshot> {
+        match self.evidence {
+            InputEvidence::Direct(snapshot) => Some(snapshot),
+            InputEvidence::Expanded(_) | InputEvidence::DepInfoOnly => None,
+        }
+    }
+}
+
 /// Result of one compiler-driven `rustc --emit=dep-info` input discovery pass
 /// (plus build-script `rerun-if-changed` / `rustc-env` directives when
 /// `OUT_DIR` is present).
@@ -102,9 +120,7 @@ pub struct DiscoveredInputs {
     /// Tracked `# env-dep:` entries reported by `rustc` (excluding ephemeral
     /// `OUT_DIR`), sorted and deduplicated.
     pub(crate) env_deps: Vec<EnvDep>,
-    /// Direct-mode input snapshot persisted beside the local cache entry so
-    /// subsequent lookups avoid spawning `rustc --emit=dep-info`.
-    pub(crate) snapshot: Option<DepInfoInputSnapshot>,
+    pub(crate) evidence: InputEvidence,
 }
 
 /// Parsed rules and `# env-dep:` entries from a rustc `.d` dep-info file.
@@ -361,7 +377,7 @@ pub fn run_dep_info_probe_in_wrapper(
     rustc: &Path,
     base_args: &[OsString],
     temp_dir: &Path,
-) -> Result<String, String> {
+) -> Result<(String, Option<[u8; 32]>), String> {
     std::fs::create_dir_all(temp_dir).map_err(|error| {
         format!(
             "create dep-info probe temp directory {}: {error}",
@@ -383,11 +399,25 @@ pub fn run_dep_info_probe_in_wrapper(
     let mut emit_arg = OsString::from("--emit=dep-info=");
     emit_arg.push(temp_path.as_os_str());
 
+    // Keep potentially large compiler output off the control socket and
+    // out of memory. Only the daemon requests MIR, via --emit=mir=-.
+    let mut mir = base_args
+        .iter()
+        .any(|arg| arg == "--emit=mir=-")
+        .then(|| tempfile::tempfile_in(temp_dir))
+        .transpose()
+        .map_err(|error| format!("open MIR probe output: {error}"))?;
+    let stdout = mir
+        .as_ref()
+        .map(std::fs::File::try_clone)
+        .transpose()
+        .map_err(|error| format!("redirect MIR probe output: {error}"))?
+        .map_or_else(Stdio::null, Stdio::from);
     let child = std::process::Command::new(rustc)
         .arg(&emit_arg)
         .args(base_args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("spawn rustc dep-info probe `{}`: {error}", rustc.display()))?;
@@ -429,12 +459,26 @@ pub fn run_dep_info_probe_in_wrapper(
             temp_path.display()
         ));
     }
-    String::from_utf8(bytes).map_err(|error| {
+    let content = String::from_utf8(bytes).map_err(|error| {
         format!(
             "rustc dep-info probe output {} is not valid UTF-8: {error}",
             temp_path.display()
         )
-    })
+    })?;
+    let digest = if let Some(file) = mir.as_mut() {
+        use std::io::Seek as _;
+        let mut hash = blake3::Hasher::new();
+        file.rewind()
+            .and_then(|()| hash.update_reader(file))
+            .map_err(|error| format!("hash MIR probe output: {error}"))?;
+        if hash.count() == 0 {
+            return Err("rustc emitted no MIR".to_owned());
+        }
+        Some(*hash.finalize().as_bytes())
+    } else {
+        None
+    };
+    Ok((content, digest))
 }
 
 /// Locate the build-script stdout file beside `out_dir` under either Cargo
@@ -653,10 +697,25 @@ fn visible_crate_root(parsed: &ParsedRustcArgs) -> Option<PathBuf> {
     Some(input.clone())
 }
 
+// Bind the name the compiler opened to the file it reached. A set of
+// canonical names alone cannot distinguish two aliases swapping targets.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct InputPath {
+    logical: String,
+    canonical: String,
+}
+
+impl SnapshotRoots<'_> {
+    fn input_path(&self, declared: &Path, canonical: String) -> Result<InputPath, String> {
+        let logical = normalize_path_label(declared, self.resolved_out, self.resolved_manifest)?;
+        Ok(InputPath { logical, canonical })
+    }
+}
+
 fn hash_entry_map(
     domain: &[u8],
     crate_root: Option<&Path>,
-    entries: &BTreeMap<String, EntryHash>,
+    entries: &BTreeMap<InputPath, EntryHash>,
     rustc_envs: &[String],
 ) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -667,9 +726,11 @@ fn hash_entry_map(
         hasher.update(bytes);
     }
     hasher.update(&(entries.len() as u64).to_le_bytes());
-    for (label, entry) in entries {
-        hasher.update(&(label.len() as u64).to_le_bytes());
-        hasher.update(label.as_bytes());
+    for (path, entry) in entries {
+        for label in [&path.logical, &path.canonical] {
+            hasher.update(&(label.len() as u64).to_le_bytes());
+            hasher.update(label.as_bytes());
+        }
         match entry {
             EntryHash::File(digest) => {
                 hasher.update(&[1]);
@@ -1407,8 +1468,8 @@ fn finalize_discovered_inputs(
         }
     }
 
-    let mut all_entries: BTreeMap<String, EntryHash> = BTreeMap::new();
-    let mut out_or_ext_entries: BTreeMap<String, EntryHash> = BTreeMap::new();
+    let mut all_entries: BTreeMap<InputPath, EntryHash> = BTreeMap::new();
+    let mut out_or_ext_entries: BTreeMap<InputPath, EntryHash> = BTreeMap::new();
     let mut tracked_files: Vec<PathBuf> = Vec::with_capacity(parsed_dep_info.files.len() + 4);
     let mut tracked_seen: HashSet<PathBuf> =
         HashSet::with_capacity(parsed_dep_info.files.len() + 4);
@@ -1494,7 +1555,9 @@ fn finalize_discovered_inputs(
                 Err(_) => snapshot_complete = false,
             }
         }
-        let is_out_or_external = !label.starts_with("pkg/");
+        let label = roots.input_path(&resolved, label)?;
+        let is_out_or_external =
+            !label.canonical.starts_with("pkg/") || !label.logical.starts_with("pkg/");
         all_entries.insert(label.clone(), EntryHash::File(digest));
         if is_out_or_external {
             out_or_ext_entries.insert(label, EntryHash::File(digest));
@@ -1515,7 +1578,7 @@ fn finalize_discovered_inputs(
                 for raw in parse_rerun_if_changed_paths(&stdout_text) {
                     let candidate = Path::new(&raw);
                     let declared = if candidate.is_relative() {
-                        let base = canonical_manifest_dir.as_deref().ok_or_else(|| {
+                        let base = resolved_manifest_dir.as_deref().ok_or_else(|| {
                             format!(
                                 "relative rerun-if-changed path `{raw}` requires CARGO_MANIFEST_DIR"
                             )
@@ -1542,7 +1605,7 @@ fn finalize_discovered_inputs(
                                 canonical_out_dir.as_deref(),
                                 canonical_manifest_dir.as_deref(),
                             )?;
-                            let key = format!("rerun:{label}");
+                            let key = roots.input_path(&declared, format!("rerun:{label}"))?;
                             all_entries.insert(key.clone(), EntryHash::Missing);
                             out_or_ext_entries.insert(key, EntryHash::Missing);
                             if tracked_seen.insert(declared.clone()) {
@@ -1573,7 +1636,7 @@ fn finalize_discovered_inputs(
                                 canonical_out_dir.as_deref(),
                                 canonical_manifest_dir.as_deref(),
                             )?;
-                            let key = format!("rerun:{label}");
+                            let key = roots.input_path(&declared, format!("rerun:{label}"))?;
                             if meta.is_file() {
                                 let digest =
                                     file_hashes.hash_file(&canonical).map_err(|error| {
@@ -1607,7 +1670,10 @@ fn finalize_discovered_inputs(
                                         canonical_out_dir.as_deref(),
                                         canonical_manifest_dir.as_deref(),
                                     )?;
-                                    let child_key = format!("rerun:{child_label}");
+                                    let child_key = roots.input_path(
+                                        &child_declared,
+                                        format!("rerun:{child_label}"),
+                                    )?;
                                     all_entries
                                         .insert(child_key.clone(), EntryHash::File(child_digest));
                                     out_or_ext_entries
@@ -1638,7 +1704,7 @@ fn finalize_discovered_inputs(
     }
 
     let source_digest = hash_entry_map(
-        b"stow-dep-info-source-v2\0",
+        b"stow-dep-info-source-v3\0",
         visible_crate_root(parsed).as_deref(),
         &all_entries,
         &build_script_rustc_envs,
@@ -1648,7 +1714,7 @@ fn finalize_discovered_inputs(
         || !build_script_rustc_envs.is_empty()
     {
         Some(hash_entry_map(
-            b"stow-dep-info-out-ext-v1\0",
+            b"stow-dep-info-out-ext-v2\0",
             None,
             &out_or_ext_entries,
             &build_script_rustc_envs,
@@ -1673,11 +1739,11 @@ fn finalize_discovered_inputs(
     };
 
     Ok(DiscoveredInputs {
+        evidence: snapshot.map_or(InputEvidence::DepInfoOnly, InputEvidence::Direct),
         source_digest,
         out_dir_digest,
         tracked_files,
         env_deps: parsed_dep_info.env_deps,
-        snapshot,
     })
 }
 
@@ -1995,6 +2061,78 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn logical_paths_bind_aliases_to_contents_in_sources_and_rerun_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let inputs = root.join("inputs");
+        std::fs::create_dir(&inputs).unwrap();
+        std::fs::write(root.join("first"), "Alpha").unwrap();
+        std::fs::write(root.join("second"), "Beta").unwrap();
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "pkg",
+            "--crate-type",
+            "lib",
+            "lib.rs",
+        ]))
+        .unwrap();
+        let out = root.join("target/debug/build/pkg-0123456789abcdef/out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(
+            super::resolve_build_script_stdout_path(&out).unwrap(),
+            "cargo::rerun-if-changed=inputs",
+        )
+        .unwrap();
+        let hashes = ToolchainFileHashCache::default();
+        let discover = |parsed: &ParsedRustcArgs, files| {
+            super::finalize_discovered_inputs(
+                super::ParsedDepInfo {
+                    files,
+                    env_deps: Vec::new(),
+                },
+                parsed,
+                None,
+                &hashes,
+                Some(&root),
+                Some(&root),
+            )
+            .unwrap()
+        };
+        let a = inputs.join("a");
+        let b = inputs.join("b");
+        let bind = |first: &str, second: &str| {
+            for (name, target) in [(&a, first), (&b, second)] {
+                if name.is_symlink() {
+                    std::fs::remove_file(name).unwrap();
+                }
+                std::os::unix::fs::symlink(root.join(target), name).unwrap();
+            }
+        };
+        bind("first", "second");
+        let before = discover(&parsed, vec![a.clone(), b.clone()]);
+        let mut rerun = parsed.clone();
+        rerun.build_script_out_dir = Some(out);
+        let directory = discover(&rerun, Vec::new());
+        assert!(directory.tracked_files.contains(&a));
+        assert!(directory.tracked_files.contains(&b));
+        bind("second", "first");
+        assert_ne!(
+            before.source_digest,
+            discover(&parsed, vec![a.clone(), b.clone()]).source_digest
+        );
+        assert_ne!(
+            directory.out_dir_digest,
+            discover(&rerun, Vec::new()).out_dir_digest
+        );
+        bind("first", "first");
+        assert_ne!(
+            discover(&parsed, vec![a.clone()]).source_digest,
+            discover(&parsed, vec![a, b]).source_digest
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn discover_unit_inputs_tracks_lexical_symlink_and_fails_closed_on_broken_symlink() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(temp.path()).expect("canonicalize");
@@ -2159,7 +2297,9 @@ mod tests {
             Some(&root),
         )
         .expect("discover from .d");
-        let snapshot = discovered.snapshot.as_ref().expect("snapshot recorded");
+        let super::InputEvidence::Direct(snapshot) = &discovered.evidence else {
+            panic!("snapshot recorded")
+        };
 
         let entry_dir = root.join("cache-entry");
         std::fs::create_dir_all(&entry_dir).expect("entry dir");
@@ -2279,7 +2419,7 @@ mod tests {
         .expect("parse");
         let base_args = build_dep_info_probe_base_args(&parsed).expect("base probe args");
         let probe_tmp = root.join("probe-tmp");
-        let dep_info_content =
+        let (dep_info_content, _) =
             run_dep_info_probe_in_wrapper(rustc, &base_args, &probe_tmp).expect("wrapper probe");
         let parsed_dep_info =
             parse_rustc_dep_info_content(&dep_info_content).expect("parse dep-info");
@@ -2293,7 +2433,9 @@ mod tests {
             Some(root),
         )
         .expect("finalize discovered inputs");
-        let snapshot = discovered.snapshot.as_ref().expect("snapshot created");
+        let super::InputEvidence::Direct(snapshot) = &discovered.evidence else {
+            panic!("snapshot created")
+        };
         std::fs::create_dir_all(entry_dir).expect("entry dir");
         std::fs::write(
             entry_dir.join(DEP_INFO_INPUTS_FILE_NAME),
@@ -2503,7 +2645,7 @@ mod tests {
         );
 
         let probe_dir = root.join("nested/probe-tmp");
-        let dep_info_content =
+        let (dep_info_content, _) =
             run_dep_info_probe_in_wrapper(&rustc, &base_args, &probe_dir).expect("wrapper probe");
         assert!(
             std::fs::read_dir(&probe_dir)
@@ -2526,7 +2668,7 @@ mod tests {
         .expect("finalize probed inputs");
         assert!(discovered.tracked_files.contains(&src.join("lib.rs")));
         assert!(discovered.tracked_files.contains(&src.join("item.rs")));
-        let snapshot = discovered.snapshot.expect("snapshot built");
+        let snapshot = discovered.into_snapshot().expect("snapshot built");
         assert_eq!(snapshot.version, super::DEP_INFO_INPUTS_SNAPSHOT_VERSION);
         assert_ne!(snapshot.absent_module_siblings, Vec::new());
 
