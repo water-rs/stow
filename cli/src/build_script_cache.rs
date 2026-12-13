@@ -50,7 +50,7 @@
 //!   entry `out_dir_pinned = true` so only genuinely relocatable outputs land
 //!   in `<key>/portable/`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Read as _;
@@ -69,6 +69,7 @@ use crate::cc::CcDaemonCache;
 use crate::config::StowConfig;
 use crate::daemon::session::invocation::OutputRoots;
 use crate::file_lock::FileLock;
+use crate::probe_memo::ProbeMemo;
 use crate::state_db::CacheTier;
 use crate::toolchain::{BuildToolchain, FileStatKey};
 
@@ -114,11 +115,37 @@ struct AppleSdkProbeKey {
     sdk_arg: Option<String>,
 }
 
-type RustcVerboseMemo = HashMap<(FileStatKey, [u8; 32]), Vec<u8>>;
-type ToolProbeMemo = HashMap<(String, FileStatKey), Vec<u8>>;
-type AppleSdkProbeMemo = HashMap<AppleSdkProbeKey, (Vec<u8>, Vec<u8>)>;
+type RustcVerboseMemo = ProbeMemo<(FileStatKey, [u8; 32]), Vec<u8>>;
+type ToolProbeMemo = ProbeMemo<(String, FileStatKey), Vec<u8>>;
+type AppleSdkProbeMemo = ProbeMemo<AppleSdkProbeKey, (Vec<u8>, Vec<u8>)>;
 #[cfg(target_os = "linux")]
 type LinuxSystemHeadersMemo = Option<(PathBuf, std::time::Instant, Option<[u8; 32]>)>;
+
+/// Shared by all cache directories in one daemon. Each concurrent Linux
+/// sandbox starts its own runner and a pool of broker workers.
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "linux"), derive(Default))]
+pub struct BuildScriptRuntime {
+    pub exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+    #[cfg(target_os = "linux")]
+    slots: tokio::sync::Semaphore,
+    // Every cache served by this process sees the same system include tree.
+    #[cfg(target_os = "linux")]
+    linux_system_headers: Mutex<LinuxSystemHeadersMemo>,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for BuildScriptRuntime {
+    fn default() -> Self {
+        Self {
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
+            linux_system_headers: Mutex::default(),
+            slots: tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, usize::from),
+            ),
+        }
+    }
+}
 
 /// Daemon-shared in-memory memo for build-script binary digests, external file
 /// digests, `rustc -vV`, native build tools, Apple SDK probes, and Linux
@@ -126,32 +153,31 @@ type LinuxSystemHeadersMemo = Option<(PathBuf, std::time::Instant, Option<[u8; 3
 /// Held inside `CacheDirHandles` (no global state).
 #[derive(Debug, Clone, Default)]
 pub struct BuildScriptDaemonCache {
-    binary_hashes: Arc<Mutex<HashMap<FileStatKey, String>>>,
-    file_hashes: Arc<Mutex<HashMap<FileStatKey, String>>>,
-    rustc_verbose: Arc<Mutex<RustcVerboseMemo>>,
-    tool_probes: Arc<Mutex<ToolProbeMemo>>,
-    apple_sdk_probes: Arc<Mutex<AppleSdkProbeMemo>>,
-    #[cfg(target_os = "linux")]
-    linux_system_headers: Arc<Mutex<LinuxSystemHeadersMemo>>,
-    exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+    binary_hashes: Arc<ProbeMemo<FileStatKey, String>>,
+    file_hashes: Arc<ProbeMemo<FileStatKey, String>>,
+    rustc_verbose: Arc<RustcVerboseMemo>,
+    tool_probes: Arc<ToolProbeMemo>,
+    apple_sdk_probes: Arc<AppleSdkProbeMemo>,
+    runtime: Arc<BuildScriptRuntime>,
 }
 
 impl BuildScriptDaemonCache {
-    /// Create a daemon cache sharing `exec_write_gate` so compiler/tool probes
-    /// cannot race with executable writes in the same daemon process on Unix.
-    #[must_use]
-    pub fn with_exec_write_gate(exec_write_gate: crate::wrapper_shim::ExecWriteGate) -> Self {
+    pub fn new(runtime: Arc<BuildScriptRuntime>) -> Self {
         Self {
-            exec_write_gate,
-            ..Self::default()
+            runtime,
+            binary_hashes: Arc::default(),
+            file_hashes: Arc::default(),
+            rustc_verbose: Arc::default(),
+            tool_probes: Arc::default(),
+            apple_sdk_probes: Arc::default(),
         }
     }
 
     /// Process-wide daemon gate coordinating executable writes with subprocess
     /// spawns on Unix.
     #[must_use]
-    pub const fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
-        &self.exec_write_gate
+    pub fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
+        &self.runtime.exec_write_gate
     }
     /// Compute or reuse the BLAKE3 hex digest of an immutable build-script
     /// binary at `path` (`.stow-real`, atomically renamed once and never edited
@@ -165,24 +191,7 @@ impl BuildScriptDaemonCache {
             ));
         }
         let key = FileStatKey::settled_from_path(path)?;
-        if let Some(key) = key.as_ref()
-            && let Some(cached) = self
-                .binary_hashes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(key)
-                .cloned()
-        {
-            return Ok(cached);
-        }
-        let digest = blake3_file_uncached(path)?;
-        if let Some(key) = key {
-            self.binary_hashes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, digest.clone());
-        }
-        Ok(digest)
+        self.binary_hashes.probe(key, || blake3_file_uncached(path))
     }
 
     /// Compute or reuse the SHA-256 hex digest of a regular file at `path`.
@@ -195,24 +204,7 @@ impl BuildScriptDaemonCache {
             ));
         }
         let key = FileStatKey::settled_from_path(path)?;
-        if let Some(key) = key.as_ref()
-            && let Some(cached) = self
-                .file_hashes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(key)
-                .cloned()
-        {
-            return Ok(cached);
-        }
-        let digest = sha256_file_uncached(path)?;
-        if let Some(key) = key {
-            self.file_hashes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, digest.clone());
-        }
-        Ok(digest)
+        self.file_hashes.probe(key, || sha256_file_uncached(path))
     }
 
     /// Run `rustc -vV` strictly under `invocation_env` in `cwd`, memoized by
@@ -232,32 +224,23 @@ impl BuildScriptDaemonCache {
             .ok()
             .flatten()
             .map(|stat| (stat, env_hash));
-        if let Some(cache_key) = cache_key.as_ref()
-            && let Some(cached) = self
-                .rustc_verbose
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(cache_key)
-                .cloned()
-        {
-            return Some(cached);
-        }
-        let mut cmd = std::process::Command::new(rustc);
-        cmd.arg("-vV")
-            .env_clear()
-            .envs(invocation_env.iter().cloned())
-            .current_dir(cwd);
-        let output = self.exec_write_gate.output_command(&mut cmd).ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        if let Some(cache_key) = cache_key {
-            self.rustc_verbose
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(cache_key, output.stdout.clone());
-        }
-        Some(output.stdout)
+        self.rustc_verbose
+            .probe(cache_key, || {
+                let mut cmd = std::process::Command::new(rustc);
+                cmd.arg("-vV")
+                    .env_clear()
+                    .envs(invocation_env.iter().cloned())
+                    .current_dir(cwd);
+                let output = self
+                    .exec_write_gate()
+                    .output_command(&mut cmd)
+                    .map_err(|_| ())?;
+                if !output.status.success() {
+                    return Err(());
+                }
+                Ok(output.stdout)
+            })
+            .ok()
     }
 
     /// Run `<tool> --version` strictly under `invocation_env` in `cwd`,
@@ -278,36 +261,27 @@ impl BuildScriptDaemonCache {
             .ok()
             .flatten()
             .map(|stat| (label.to_owned(), stat));
-        if let Some(cache_key) = cache_key.as_ref()
-            && let Some(cached) = self
-                .tool_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(cache_key)
-                .cloned()
-        {
-            return Some(cached);
-        }
-        let mut cmd = std::process::Command::new(program);
-        cmd.arg("--version")
-            .env_clear()
-            .envs(invocation_env.iter().cloned())
-            .current_dir(cwd);
-        let output = self.exec_write_gate.output_command(&mut cmd).ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let mut combined = output.stdout;
-        if combined.is_empty() {
-            combined = output.stderr;
-        }
-        if let Some(cache_key) = cache_key {
-            self.tool_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(cache_key, combined.clone());
-        }
-        Some(combined)
+        self.tool_probes
+            .probe(cache_key, || {
+                let mut cmd = std::process::Command::new(program);
+                cmd.arg("--version")
+                    .env_clear()
+                    .envs(invocation_env.iter().cloned())
+                    .current_dir(cwd);
+                let output = self
+                    .exec_write_gate()
+                    .output_command(&mut cmd)
+                    .map_err(|_| ())?;
+                if !output.status.success() {
+                    return Err(());
+                }
+                let mut combined = output.stdout;
+                if combined.is_empty() {
+                    combined = output.stderr;
+                }
+                Ok(combined)
+            })
+            .ok()
     }
 
     /// Run `xcrun [--sdk <name>] --show-sdk-version` and `--show-sdk-path`
@@ -334,41 +308,32 @@ impl BuildScriptDaemonCache {
                 toolchains: lookup_env(invocation_env, "TOOLCHAINS").map(os_to_bytes),
                 sdk_arg: sdk_arg.map(str::to_owned),
             });
-        if let Some(cache_key) = cache_key.as_ref()
-            && let Some(cached) = self
-                .apple_sdk_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(cache_key)
-                .cloned()
-        {
-            return Some(cached);
-        }
-        let run_xcrun = |flag: &str| -> Option<Vec<u8>> {
-            let mut cmd = std::process::Command::new(xcrun);
-            if let Some(sdk) = sdk_arg {
-                cmd.arg("--sdk").arg(sdk);
-            }
-            cmd.arg(flag)
-                .env_clear()
-                .envs(invocation_env.iter().cloned())
-                .current_dir(cwd);
-            let out = self.exec_write_gate.output_command(&mut cmd).ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            Some(trim_ascii_bytes(&out.stdout).to_vec())
-        };
-        let sdk_version = run_xcrun("--show-sdk-version")?;
-        let sdk_path = run_xcrun("--show-sdk-path")?;
-        let result = (sdk_version, sdk_path);
-        if let Some(cache_key) = cache_key {
-            self.apple_sdk_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(cache_key, result.clone());
-        }
-        Some(result)
+        self.apple_sdk_probes
+            .probe(cache_key, || {
+                let run_xcrun = |flag: &str| -> Result<Vec<u8>, ()> {
+                    let mut cmd = std::process::Command::new(xcrun);
+                    if let Some(sdk) = sdk_arg {
+                        cmd.arg("--sdk").arg(sdk);
+                    }
+                    cmd.arg(flag)
+                        .env_clear()
+                        .envs(invocation_env.iter().cloned())
+                        .current_dir(cwd);
+                    let out = self
+                        .exec_write_gate()
+                        .output_command(&mut cmd)
+                        .map_err(|_| ())?;
+                    if !out.status.success() {
+                        return Err(());
+                    }
+                    Ok(trim_ascii_bytes(&out.stdout).to_vec())
+                };
+                let sdk_version = run_xcrun("--show-sdk-version")?;
+                let sdk_path = run_xcrun("--show-sdk-path")?;
+
+                Ok::<_, ()>((sdk_version, sdk_path))
+            })
+            .ok()
     }
 
     /// Fingerprint Linux `/usr/include` and system `pkgconfig` directories
@@ -392,6 +357,7 @@ impl BuildScriptDaemonCache {
         ttl: std::time::Duration,
     ) -> Result<Option<[u8; 32]>, String> {
         let mut guard = self
+            .runtime
             .linux_system_headers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -649,14 +615,7 @@ pub async fn handle_build_script_plan(
         LookupOutcome::Miss(prepared) => *prepared,
     };
 
-    match run_confined_build_script(
-        &prepared,
-        &toolchain,
-        &output_roots,
-        bs_cache.exec_write_gate(),
-    )
-    .await
-    {
+    match run_confined_build_script(&prepared, &toolchain, &output_roots, &bs_cache.runtime).await {
         ConfinedRunResult::Executed {
             status,
             stdout,
@@ -2214,18 +2173,7 @@ fn probe_c_compilers_under_env(
             path_env,
             cwd,
         ) {
-            let fp = cc_cache.get_fingerprint(&key).or_else(|| {
-                crate::cc::probe_compiler_fingerprint_blocking(
-                    &key,
-                    &prog,
-                    &[],
-                    invocation_env,
-                    cwd,
-                    cc_cache.exec_write_gate(),
-                )
-                .ok()
-                .inspect(|fp| cc_cache.insert_fingerprint(key.clone(), fp.clone()))
-            });
+            let fp = cc_cache.probe_fingerprint(&key, &prog, &[], invocation_env, cwd);
             if let Some(fp) = fp {
                 probes.compiler_fingerprints.push((label, fp));
                 probes
@@ -2253,18 +2201,13 @@ fn probe_c_compilers_under_env(
                 cwd,
             )
         {
-            let fp = cc_cache.get_fingerprint(&key).or_else(|| {
-                crate::cc::probe_compiler_fingerprint_blocking(
-                    &key,
-                    &resolved.program,
-                    &resolved.env,
-                    invocation_env,
-                    cwd,
-                    cc_cache.exec_write_gate(),
-                )
-                .ok()
-                .inspect(|fp| cc_cache.insert_fingerprint(key.clone(), fp.clone()))
-            });
+            let fp = cc_cache.probe_fingerprint(
+                &key,
+                &resolved.program,
+                &resolved.env,
+                invocation_env,
+                cwd,
+            );
             if let Some(fp) = fp {
                 probes
                     .compiler_fingerprints
@@ -3296,7 +3239,7 @@ async fn run_confined_build_script(
     prepared: &PreparedBuildScript,
     toolchain: &BuildToolchain,
     output_roots: &OutputRoots,
-    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
+    runtime: &BuildScriptRuntime,
 ) -> ConfinedRunResult {
     let Some(real_exe_str) = prepared.real_exe.to_str().map(str::to_owned) else {
         return ConfinedRunResult::Unavailable {
@@ -3304,6 +3247,14 @@ async fn run_confined_build_script(
         };
     };
 
+    // Only misses queue. Leave OUT_DIR untouched until admitted, and
+    // keep the permit through runner teardown and output restoration.
+    #[cfg(target_os = "linux")]
+    let _permit = runtime
+        .slots
+        .acquire()
+        .await
+        .expect("the daemon never closes sandbox admission");
     let out_dir_for_prepare = prepared.out_dir.clone();
     let out_dir_backup =
         match smol::unblock(move || OutDirBackup::prepare(&out_dir_for_prepare)).await {
@@ -3320,7 +3271,7 @@ async fn run_confined_build_script(
         toolchain,
         output_roots,
         real_exe_str,
-        exec_write_gate,
+        &runtime.exec_write_gate,
     )
     .await;
     let succeeded_cleanly = matches!(
@@ -3545,7 +3496,7 @@ async fn run_confined_build_script(
     _prepared: &PreparedBuildScript,
     _toolchain: &BuildToolchain,
     _output_roots: &OutputRoots,
-    _exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
+    _runtime: &BuildScriptRuntime,
 ) -> ConfinedRunResult {
     ConfinedRunResult::Unavailable {
         reason: "sandbox denial recording is unsupported on this platform".to_owned(),
@@ -3952,6 +3903,7 @@ mod tests {
     use crate::cc::CcDaemonCache;
     use crate::config::StowConfig;
     use crate::daemon::session::invocation::OutputRoots;
+
     use crate::toolchain::{BuildToolchain, ToolchainFacts};
 
     fn test_toolchain(dir: &Path) -> BuildToolchain {
@@ -5255,7 +5207,7 @@ mod tests {
                     &prepared,
                     toolchain,
                     roots,
-                    bs_cache.exec_write_gate(),
+                    &bs_cache.runtime,
                 )
                 .await
                 {
@@ -5277,6 +5229,166 @@ mod tests {
             }
             other => format!("lookup={other:?}"),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_build_script_disconnect_reaps_the_runner_and_restores_output() {
+        use crate::daemon::{protocol::Negotiated, while_script_connected};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().expect("fixture");
+        let manifest = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let target = tmp.path().join("target");
+        let out = target.join("build/demo/out");
+        std::fs::create_dir_all(&manifest).expect("registry");
+        std::fs::create_dir_all(&out).expect("output");
+        std::fs::write(out.join("prior"), b"original").expect("seed prior output");
+        let exe = target.join("build_script_build.stow-real");
+        write_executable_shell_script(
+            &exe,
+            "#!/bin/sh\nset -e\necho \"$$ $PPID\" > \"$OUT_DIR/pids\"\nexec sleep 60\n",
+        );
+        let mut env = base_env(&manifest, &out);
+        env.push(("PATH".into(), "/usr/bin:/bin".into()));
+        let cache = BuildScriptDaemonCache::default();
+        let permits = cache.runtime.slots.available_permits();
+        let plan = super::handle_build_script_plan(
+            test_config(&tmp.path().join("cache"), true),
+            cache.clone(),
+            CcDaemonCache::default(),
+            Arc::new(test_toolchain_async(tmp.path()).await),
+            registry_sources(),
+            OutputRoots::new(target, None),
+            exe,
+            Vec::new(),
+            env,
+            manifest,
+        );
+        let (wrapper, mut daemon) = tokio::net::UnixStream::pair().expect("socket pair");
+        let disconnect = async {
+            loop {
+                if let Ok(line) = std::fs::read_to_string(out.join("pids"))
+                    && line.ends_with('\n')
+                {
+                    let pids = line.trim().split_once(' ').expect("script and runner");
+                    let processes =
+                        <[&str; 2]>::from(pids).map(|pid| PathBuf::from("/proc").join(pid));
+                    assert!(processes.iter().all(|proc| proc.exists()));
+                    assert!(!out.join("prior").exists());
+                    break processes;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // Preparation can include a cold system-header scan. Start the
+        // teardown clock only once the script is running.
+        let serving = while_script_connected(
+            &mut daemon,
+            Negotiated::for_tests(),
+            Duration::from_secs(60),
+            Box::pin(plan),
+        );
+        tokio::pin!(serving);
+        let processes = tokio::select! {
+            result = &mut serving => panic!("script stopped before disconnect: {result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(60), disconnect) => {
+                ready.expect("script did not start")
+            }
+        };
+        drop(wrapper);
+        let result = tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("wrapper disconnect should cancel a live sandbox");
+        assert!(result.expect("serve").is_none());
+        assert!(processes.iter().all(|proc| !proc.exists()), "{processes:?}");
+        assert_eq!(
+            std::fs::read(out.join("prior")).expect("restored"),
+            b"original"
+        );
+        assert!(!out.join("pids").exists());
+        assert!(!has_out_dir_backup_sibling(&out));
+        assert_eq!(cache.runtime.slots.available_permits(), permits);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_build_script_burst_drains_across_cache_directories() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use futures_util::stream::{FuturesUnordered, StreamExt as _};
+
+        // The reported workload had about sixty simultaneous build scripts.
+        const SCRIPTS: usize = 64;
+        let tmp = tempfile::tempdir().expect("burst fixture");
+        let manifest = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        std::fs::create_dir_all(&manifest).expect("registry");
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&target).expect("target");
+        let exe = target.join("build_script_build.stow-real");
+        write_executable_shell_script(
+            &exe,
+            "#!/bin/sh\nset -e\necho \"$JOB\" > \"$OUT_DIR/job\"\necho \"$JOB\"\n",
+        );
+        let toolchain = Arc::new(test_toolchain_async(tmp.path()).await);
+        let mut resources = crate::daemon::session::Resources::default();
+        let caches = ["a", "b"].map(|dir| {
+            let path = tmp.path().join(dir);
+            (test_config(&path, true), resources.handles_for(&path))
+        });
+        let runtime = &caches[0].1.build_script_cache().runtime;
+        assert!(Arc::ptr_eq(
+            runtime,
+            &caches[1].1.build_script_cache().runtime
+        ));
+        let slots = runtime.slots.available_permits();
+        let runs = (0..SCRIPTS).map(|job| {
+            let (config, handles) = &caches[job % caches.len()];
+            let out = target.join(format!("build/{job}/out"));
+            std::fs::create_dir_all(&out).expect("output directory");
+            let mut env = base_env(&manifest, &out);
+            env.push(("PATH".into(), "/usr/bin:/bin".into()));
+            env.push(("JOB".into(), job.to_string().into()));
+            let plan = super::handle_build_script_plan(
+                config.clone(),
+                handles.build_script_cache().clone(),
+                handles.cc_cache().clone(),
+                Arc::clone(&toolchain),
+                registry_sources(),
+                OutputRoots::new(target.clone(), None),
+                exe.clone(),
+                Vec::new(),
+                env,
+                manifest.clone(),
+            );
+            async move {
+                let BuildScriptPlanDecision::Hit { stdout, stderr } = plan.await else {
+                    panic!("script {job} did not complete in confinement")
+                };
+                assert_eq!(stdout, format!("{job}\n").as_bytes());
+                assert_eq!(stderr, [] as [u8; 0]);
+                assert_eq!(std::fs::read(out.join("job")).expect("job output"), stdout);
+            }
+        });
+        // Bound stalls, including a single runner left at the tail. A busy
+        // host can take several waves to drain the admitted work.
+        let mut pending: FuturesUnordered<_> = runs.collect();
+        while !pending.is_empty() {
+            let remaining = pending.len();
+            tokio::time::timeout(Duration::from_secs(60), pending.next())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{remaining} scripts still pending after 60 s without progress")
+                })
+                .expect("a pending script must finish");
+        }
+        assert_eq!(runtime.slots.available_permits(), slots);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -51,6 +51,8 @@ mod retire;
 #[cfg(windows)]
 pub mod scheduled_task;
 mod serve;
+#[cfg(all(test, target_os = "linux"))]
+pub use serve::while_script_connected;
 pub mod session;
 mod start;
 #[cfg(any(test, windows))]

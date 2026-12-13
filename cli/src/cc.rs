@@ -857,7 +857,8 @@ pub struct CcDaemonCache {
 
 #[derive(Debug, Default)]
 struct CcDaemonCacheInner {
-    fingerprints: RwLock<HashMap<CompilerFingerprintKey, Vec<u8>>>,
+    fingerprints:
+        crate::probe_memo::ProbeMemo<CompilerFingerprintKey, Vec<u8>, MAX_CACHED_FINGERPRINTS>,
     file_hashes: RwLock<HashMap<PathBuf, FileHashMemo>>,
     #[cfg(target_os = "macos")]
     xcrun_resolutions: RwLock<HashMap<XcrunCacheKey, XcrunResolution>>,
@@ -887,25 +888,35 @@ impl CcDaemonCache {
     /// Look up a previously cached compiler fingerprint.
     #[must_use]
     pub fn get_fingerprint(&self, key: &CompilerFingerprintKey) -> Option<Vec<u8>> {
-        self.inner
-            .fingerprints
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-            .cloned()
+        self.inner.fingerprints.get(key)
     }
 
     /// Record a compiler fingerprint in the daemon cache.
     pub fn insert_fingerprint(&self, key: CompilerFingerprintKey, fingerprint: Vec<u8>) {
-        let mut map = self
-            .inner
+        self.inner.fingerprints.insert(key, fingerprint);
+    }
+
+    pub(crate) fn probe_fingerprint(
+        &self,
+        key: &CompilerFingerprintKey,
+        compiler: &OsStr,
+        compiler_env: &[(OsString, OsString)],
+        ambient_env: &[(OsString, OsString)],
+        cwd: &Path,
+    ) -> Option<Vec<u8>> {
+        self.inner
             .fingerprints
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.len() >= MAX_CACHED_FINGERPRINTS && !map.contains_key(&key) {
-            map.clear();
-        }
-        map.insert(key, fingerprint);
+            .probe(Some(key.clone()), || {
+                probe_compiler_fingerprint_blocking(
+                    key,
+                    compiler,
+                    compiler_env,
+                    ambient_env,
+                    cwd,
+                    self.exec_write_gate(),
+                )
+            })
+            .ok()
     }
 
     #[cfg(target_os = "macos")]
