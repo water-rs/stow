@@ -16,8 +16,8 @@ mod build_fixture;
 use std::path::{Path, PathBuf};
 
 use build_fixture::{
-    refused_url, stow_build_in_default_isolation, stow_build_in_with_env, stow_setup_in,
-    write_fixture, write_fixture_config,
+    refused_url, stow_build_in_default_isolation, stow_setup_in, write_fixture,
+    write_fixture_config,
 };
 
 const REMOTE_OFF: &str = "[cache]\nremote = false\n";
@@ -176,7 +176,7 @@ impl InstrumentedProject {
             ));
         }
         full_env.extend_from_slice(env);
-        stow_build_in_with_env(
+        stow_build_in_default_isolation(
             self.dir.path(),
             &full_args,
             &self.url,
@@ -187,6 +187,38 @@ impl InstrumentedProject {
             &full_env,
         )
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn isolation_off_neither_replays_nor_publishes_build_script_executions() {
+    let project = InstrumentedProject::new();
+    let target = support::tempdir().expect("target");
+    let run = |args: &[&str]| {
+        let output = project.build_clean(target.path(), args, &[]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        read_probe_nonce(target.path()).0
+    };
+    let first = run(&["--isolation", "off"]);
+    assert!(
+        !project
+            .cache
+            .path()
+            .join("local-crates-io/build-scripts")
+            .exists()
+    );
+    let confined = run(&[]);
+    assert_ne!(confined, first);
+    write_fixture_config(
+        project.dir.path(),
+        "[cache]\nremote = false\n[isolation]\nlevel = \"off\"\n",
+    );
+    assert_ne!(run(&[]), confined);
+    assert_eq!(run(&["--isolation", "protect"]), confined);
 }
 
 #[test]

@@ -654,14 +654,27 @@ impl StowConfig {
     /// A config file that cannot be read or parsed, or a value that does
     /// not parse.
     pub fn load_in(env: &SessionEnv, state_db: StateDb) -> stow_types::error::Result<Self> {
+        Self::load_for_build(env, state_db).map(|(config, _)| config)
+    }
+
+    /// Read the implicit Cargo session's isolation level from the same
+    /// config snapshot as its cache settings.
+    pub(crate) fn load_for_build(
+        env: &SessionEnv,
+        state_db: StateDb,
+    ) -> stow_types::error::Result<(Self, crate::isolation::Level)> {
         let file_config = load_user_config(env)?;
+        let isolation = file_config
+            .as_ref()
+            .and_then(|file| file.isolation.as_ref())
+            .map_or_default(|config| config.level);
         let verify_mode = load_verify_mode(env, file_config.as_ref())?;
         let cache = file_config
             .as_ref()
             .and_then(|config| config.cache.as_ref())
             .map_or_default(CacheUserConfig::layers);
         let bucket = resolve_bucket_config(env, file_config.as_ref())?.map(Box::new);
-        Ok(Self {
+        let config = Self {
             switches: Switches::of_environ(env.environ()),
             cache,
             bucket,
@@ -721,7 +734,8 @@ impl StowConfig {
             stats_buffer: None,
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
             exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
-        })
+        };
+        Ok((config, isolation))
     }
 
     /// Whether the configured remote bucket backs `tier`.
@@ -1729,6 +1743,7 @@ operation_timeout_secs = 45
     #[test]
     fn isolation_config_loads_audit_file_read_denials() {
         use crate::session_env::SessionEnv;
+        use crate::state_db::StateDb;
 
         let home = tempfile::tempdir().expect("home");
         let bare = SessionEnv::for_tests([("HOME", home.path().as_os_str())]);
@@ -1743,6 +1758,13 @@ operation_timeout_secs = 45
         let configured =
             super::load_isolation_config(&bare).expect("load configured isolation config");
         assert!(configured.audit_file_read_denials);
+        let (_, level) =
+            super::StowConfig::load_for_build(&bare, StateDb::closed()).expect("implicit config");
+        assert_eq!(level, crate::isolation::Level::default());
+        std::fs::write(&file, "[isolation]\nlevel = \"off\"\n").expect("disable isolation");
+        let (_, level) =
+            super::StowConfig::load_for_build(&bare, StateDb::closed()).expect("implicit config");
+        assert_eq!(level, crate::isolation::Level::Off);
     }
 
     #[cfg(unix)]

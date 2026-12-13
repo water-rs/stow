@@ -188,6 +188,12 @@ fn try_run() -> stow_types::error::Result<()> {
     // The daemon drops what it inherited before anything of its own is
     // opened, so this runs first.
     let args = process_args();
+    #[cfg(target_os = "linux")]
+    if let [_, role, cache_dir] = args.as_slice()
+        && role == fuse_cow::SERVE_FUSE
+    {
+        return fuse_cow::serve(Path::new(cache_dir)).wrap_err("serve build-dir FUSE mount");
+    }
     if daemon::is_serving(&args) {
         daemon::prepare_process(&args)?;
     }
