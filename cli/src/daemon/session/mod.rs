@@ -1864,20 +1864,28 @@ mod tests {
     async fn placed_build_directory_is_leased_until_end_or_abort() {
         let sessions = tempfile::tempdir().expect("sessions");
         let cache = tempfile::tempdir().expect("cache");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let manifest = workspace.path().join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("manifest");
         let handles = CacheDirHandles::default();
         let root = cache.path().join(crate::build_dirs::BUILD_DIR_PARENT);
         let dir = root.join("a0/11111111111111");
         let mut config = config_in(cache.path());
+        config.build_dir_max_bytes = u64::MAX;
         config.build_dir_min_free_bytes = 0;
         for abort in [false, true] {
-            let session = Session::open(
-                SessionId::mint(),
-                facts(&dir, Some(config.clone())).await,
-                &handles,
-                sessions.path(),
-            )
-            .await
-            .expect("open");
+            let mut session_facts = facts(&dir, Some(config.clone())).await;
+            session_facts.driver.project.workspace_root = workspace.path().to_path_buf();
+            session_facts.driver.project.current_dir = workspace.path().to_path_buf();
+            session_facts.driver.project.manifest_path = manifest.clone();
+            let session =
+                Session::open(SessionId::mint(), session_facts, &handles, sessions.path())
+                    .await
+                    .expect("open");
             assert!(crate::build_dirs::has_active_build_lock(&root).expect("leased"));
             if abort {
                 session.abort().await.expect("abort");
