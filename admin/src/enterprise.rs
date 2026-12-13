@@ -13,7 +13,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand};
-use futures_util::stream::{self, StreamExt as _};
+use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use keyring_core::api::CredentialStoreApi;
 use serde::{Deserialize, Serialize};
@@ -263,12 +263,9 @@ where
     let mut pages = 0usize;
     while let Some(url) = next_url {
         if pages >= MAX_PAGES {
-            tracing::warn!(
-                url,
-                MAX_PAGES,
-                "pagination cap reached while polling enterprise occupancy"
-            );
-            break;
+            return Err(stow_error!(
+                "incomplete enterprise occupancy after {pages} pages at {url}"
+            ));
         }
         pages += 1;
         let response = github::send_get(
@@ -364,13 +361,13 @@ async fn scan_installation(
             let api_base = api_base.to_owned();
             let token = token.clone();
             async move {
-                let ids = list_active_run_ids(&api_base, &token, &repo.full_name).await;
-                (repo.full_name, ids)
+                let ids = list_active_run_ids(&api_base, &token, &repo.full_name).await?;
+                Ok::<_, stow_types::error::Error>((repo.full_name, ids))
             }
         })
         .buffer_unordered(POLL_CONCURRENCY)
-        .collect()
-        .await;
+        .try_collect()
+        .await?;
     for (full_name, ids) in repo_runs {
         for id in ids {
             run_targets.push((full_name.clone(), id));
@@ -385,8 +382,8 @@ async fn scan_installation(
             async move { tally_run_jobs(&api_base, &token, &full_name, run_id).await }
         })
         .buffer_unordered(POLL_CONCURRENCY)
-        .collect()
-        .await;
+        .try_collect()
+        .await?;
 
     let mut scan = InstallationScan {
         repositories: repo_count,
@@ -401,7 +398,11 @@ async fn scan_installation(
     Ok(scan)
 }
 
-async fn list_active_run_ids(api_base: &str, token: &str, full_name: &str) -> Vec<u64> {
+async fn list_active_run_ids(
+    api_base: &str,
+    token: &str,
+    full_name: &str,
+) -> stow_types::error::Result<Vec<u64>> {
     let mut ids = Vec::new();
     let (in_progress, queued) = tokio::join!(
         get_paginated(
@@ -415,22 +416,12 @@ async fn list_active_run_ids(api_base: &str, token: &str, full_name: &str) -> Ve
             |page: WorkflowRunsPage| page.workflow_runs,
         ),
     );
-    for (status, res) in [("in_progress", in_progress), ("queued", queued)] {
-        match res {
-            Ok(runs) => ids.extend(runs.into_iter().map(|run| run.id)),
-            Err(error) => {
-                tracing::debug!(
-                    repo = full_name,
-                    status,
-                    %error,
-                    "skipping active workflow runs listing for repository"
-                );
-            }
-        }
+    for runs in [in_progress?, queued?] {
+        ids.extend(runs.into_iter().map(|run| run.id));
     }
     ids.sort_unstable();
     ids.dedup();
-    ids
+    Ok(ids)
 }
 
 async fn tally_run_jobs(
@@ -438,25 +429,13 @@ async fn tally_run_jobs(
     token: &str,
     full_name: &str,
     run_id: u64,
-) -> (u32, u32, bool) {
-    let jobs: Vec<JobSummary> = match get_paginated(
+) -> stow_types::error::Result<(u32, u32, bool)> {
+    let jobs: Vec<JobSummary> = get_paginated(
         token,
         format!("{api_base}/repos/{full_name}/actions/runs/{run_id}/jobs?per_page=100"),
         |page: RunJobsPage| page.jobs,
     )
-    .await
-    {
-        Ok(jobs) => jobs,
-        Err(error) => {
-            tracing::debug!(
-                repo = full_name,
-                run_id,
-                %error,
-                "skipping jobs listing for active workflow run"
-            );
-            return (0, 0, false);
-        }
-    };
+    .await?;
     let mut total = 0u32;
     let mut macos = 0u32;
     let mut has_queued = false;
@@ -477,7 +456,7 @@ async fn tally_run_jobs(
             has_queued = true;
         }
     }
-    (total, macos, has_queued)
+    Ok((total, macos, has_queued))
 }
 
 async fn poll_enterprise_occupancy(
@@ -559,6 +538,33 @@ mod tests {
             hosted_runner_family(&["ubuntu-latest".to_owned()]),
             Some(RunnerFamily::Linux)
         );
+    }
+
+    #[tokio::test]
+    async fn a_partial_poll_cannot_clear_the_queue() {
+        use axum::{Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/repos/org/lib/actions/runs",
+                get(|| async { axum::http::StatusCode::FORBIDDEN }),
+            )
+            .route(
+                "/repos/org/lib/actions/runs/101/jobs",
+                get(|| async { axum::http::StatusCode::FORBIDDEN }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let (runs, jobs) = tokio::join!(
+            super::list_active_run_ids(&base, "test", "org/lib"),
+            super::tally_run_jobs(&base, "test", "org/lib", 101),
+        );
+        server.abort();
+        assert!(runs.is_err());
+        assert!(jobs.is_err());
     }
 
     #[tokio::test]

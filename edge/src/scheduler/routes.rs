@@ -125,8 +125,8 @@ pub(super) async fn commit_trees(
     actor: Option<&str>,
     now: i64,
 ) -> Result<(u32, Vec<String>), QueueError> {
-    let validated = validate_trees(trees)?;
-    let mut base = read_base(graph, db, &validated).await?;
+    let mut validated = validate_trees(trees)?;
+    let mut base = read_base(graph, db, &mut validated).await?;
     let all: Vec<usize> = (0..trees.len()).collect();
     merge_trees(graph, db, trees, &validated, &all, &mut base, actor, now).await
 }
@@ -140,7 +140,7 @@ fn validate_trees(trees: &[SubmissionTree]) -> Result<Vec<ValidatedSubmission<'_
 async fn read_base(
     graph: LoadedGraph<'_>,
     db: &DurableDb,
-    validated: &[ValidatedSubmission<'_>],
+    validated: &mut [ValidatedSubmission<'_>],
 ) -> Result<Fetched, QueueError> {
     let needs = graph.with(|graph| {
         let mut needs = PublishedNeeds::default();
@@ -170,9 +170,9 @@ async fn merge_trees(
 ) -> Result<(u32, Vec<String>), QueueError> {
     let changing = graph.with(|graph| {
         fit.iter()
-            .map(|&at| graph.merge_changes(&validated[at]))
-            .collect::<Vec<_>>()
-    });
+            .map(|&at| graph.merge_changes(&validated[at], base))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
     let mut parts = Vec::new();
     for (&at, &changes) in fit.iter().zip(&changing) {
         if changes {
@@ -241,8 +241,8 @@ pub(super) async fn submit_trees(
     actor: Option<&str>,
     now: i64,
 ) -> Result<Submitted, QueueError> {
-    let validated = validate_trees(trees)?;
-    let mut base = read_base(graph, db, &validated).await?;
+    let mut validated = validate_trees(trees)?;
+    let mut base = read_base(graph, db, &mut validated).await?;
     let (fit, backlogged, waiting) = graph.with(|graph| -> Result<_, QueueError> {
         let mut room = Room::of(graph);
         let (mut fit, mut backlogged, mut waiting) = (Vec::new(), Vec::new(), Vec::new());
@@ -333,8 +333,8 @@ pub(super) async fn admit_backlog(
             )));
         };
         let trees = std::slice::from_ref(&entry.tree);
-        let validated = [ValidatedSubmission::logged(&entry.tree)?];
-        let mut base = read_base(graph, db, &validated).await?;
+        let mut validated = [ValidatedSubmission::logged(&entry.tree)?];
+        let mut base = read_base(graph, db, &mut validated).await?;
         let fits = graph.with(|graph| -> Result<bool, QueueError> {
             let mut room = Room::of(graph);
             let growth = graph.merge_growth(&validated[0], &mut base, &mut Vec::new())?;
@@ -2149,7 +2149,7 @@ mod eviction_tests {
                 fixture::fixture_node(published + 5 + 100 * targets, vec![0]),
             ],
         };
-        commit_trees(live, &db, &[tree], None, HOST_NOW_MS)
+        commit_trees(live, &db, std::slice::from_ref(&tree), None, HOST_NOW_MS)
             .await
             .expect("tree");
         let woken_owner = wake(&db).await;
@@ -2158,6 +2158,35 @@ mod eviction_tests {
             live.with(|graph| graph.shape_by_key()),
             woken.with(|graph| graph.shape_by_key()),
             "the woken graph holds the live graph's edges and states"
+        );
+
+        // Retire the retained dependency, then exercise the same submit
+        // path twice. Only the first merge should append a new queue row.
+        let mut reports =
+            live.with(|graph| fixture::slice_reports(graph, published + 5, published + 5));
+        let [SchedulerEvent::SliceReport { added, retired, .. }] = reports.as_mut_slice() else {
+            panic!("one slice report");
+        };
+        std::mem::swap(added, retired);
+        commit(live, &db, &reports, HOST_NOW_MS)
+            .await
+            .expect("withdraw");
+        for count in [1, 0] {
+            let (inserted, _) =
+                commit_trees(live, &db, std::slice::from_ref(&tree), None, HOST_NOW_MS)
+                    .await
+                    .expect("resubmit");
+            assert_eq!(inserted, count);
+        }
+        let restored = wake(&db).await;
+        let restored = restored.loaded().expect("replayed");
+        assert_eq!(
+            live.with(|graph| graph.shape_by_key()),
+            restored.with(|graph| graph.shape_by_key())
+        );
+        assert_eq!(
+            verify_rows(&db, live).await,
+            verify_rows(&db, restored).await
         );
     }
 
