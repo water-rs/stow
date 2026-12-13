@@ -55,6 +55,7 @@ pub mod msvc;
 #[cfg(test)]
 mod network_gate;
 mod prefetch;
+mod probe_memo;
 mod profile_guard;
 mod provenance;
 mod reclaimable;

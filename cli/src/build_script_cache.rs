@@ -50,7 +50,7 @@
 //!   entry `out_dir_pinned = true` so only genuinely relocatable outputs land
 //!   in `<key>/portable/`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Read as _;
@@ -69,6 +69,7 @@ use crate::cc::CcDaemonCache;
 use crate::config::StowConfig;
 use crate::daemon::session::invocation::OutputRoots;
 use crate::file_lock::FileLock;
+use crate::probe_memo::ProbeMemo;
 use crate::state_db::CacheTier;
 use crate::toolchain::{BuildToolchain, FileStatKey};
 
@@ -114,9 +115,9 @@ struct AppleSdkProbeKey {
     sdk_arg: Option<String>,
 }
 
-type RustcVerboseMemo = HashMap<(FileStatKey, [u8; 32]), Vec<u8>>;
-type ToolProbeMemo = HashMap<(String, FileStatKey), Vec<u8>>;
-type AppleSdkProbeMemo = HashMap<AppleSdkProbeKey, (Vec<u8>, Vec<u8>)>;
+type RustcVerboseMemo = ProbeMemo<(FileStatKey, [u8; 32]), Vec<u8>>;
+type ToolProbeMemo = ProbeMemo<(String, FileStatKey), Vec<u8>>;
+type AppleSdkProbeMemo = ProbeMemo<AppleSdkProbeKey, (Vec<u8>, Vec<u8>)>;
 #[cfg(target_os = "linux")]
 type LinuxSystemHeadersMemo = Option<(PathBuf, std::time::Instant, Option<[u8; 32]>)>;
 
@@ -152,11 +153,11 @@ impl Default for BuildScriptRuntime {
 /// Held inside `CacheDirHandles` (no global state).
 #[derive(Debug, Clone, Default)]
 pub struct BuildScriptDaemonCache {
-    binary_hashes: Arc<Mutex<HashMap<FileStatKey, String>>>,
-    file_hashes: Arc<Mutex<HashMap<FileStatKey, String>>>,
-    rustc_verbose: Arc<Mutex<RustcVerboseMemo>>,
-    tool_probes: Arc<Mutex<ToolProbeMemo>>,
-    apple_sdk_probes: Arc<Mutex<AppleSdkProbeMemo>>,
+    binary_hashes: Arc<ProbeMemo<FileStatKey, String>>,
+    file_hashes: Arc<ProbeMemo<FileStatKey, String>>,
+    rustc_verbose: Arc<RustcVerboseMemo>,
+    tool_probes: Arc<ToolProbeMemo>,
+    apple_sdk_probes: Arc<AppleSdkProbeMemo>,
     runtime: Arc<BuildScriptRuntime>,
 }
 
@@ -190,24 +191,7 @@ impl BuildScriptDaemonCache {
             ));
         }
         let key = FileStatKey::settled_from_path(path)?;
-        if let Some(key) = key.as_ref()
-            && let Some(cached) = self
-                .binary_hashes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(key)
-                .cloned()
-        {
-            return Ok(cached);
-        }
-        let digest = blake3_file_uncached(path)?;
-        if let Some(key) = key {
-            self.binary_hashes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, digest.clone());
-        }
-        Ok(digest)
+        self.binary_hashes.probe(key, || blake3_file_uncached(path))
     }
 
     /// Compute or reuse the SHA-256 hex digest of a regular file at `path`.
@@ -220,24 +204,7 @@ impl BuildScriptDaemonCache {
             ));
         }
         let key = FileStatKey::settled_from_path(path)?;
-        if let Some(key) = key.as_ref()
-            && let Some(cached) = self
-                .file_hashes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(key)
-                .cloned()
-        {
-            return Ok(cached);
-        }
-        let digest = sha256_file_uncached(path)?;
-        if let Some(key) = key {
-            self.file_hashes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, digest.clone());
-        }
-        Ok(digest)
+        self.file_hashes.probe(key, || sha256_file_uncached(path))
     }
 
     /// Run `rustc -vV` strictly under `invocation_env` in `cwd`, memoized by
@@ -257,32 +224,23 @@ impl BuildScriptDaemonCache {
             .ok()
             .flatten()
             .map(|stat| (stat, env_hash));
-        if let Some(cache_key) = cache_key.as_ref()
-            && let Some(cached) = self
-                .rustc_verbose
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(cache_key)
-                .cloned()
-        {
-            return Some(cached);
-        }
-        let mut cmd = std::process::Command::new(rustc);
-        cmd.arg("-vV")
-            .env_clear()
-            .envs(invocation_env.iter().cloned())
-            .current_dir(cwd);
-        let output = self.exec_write_gate().output_command(&mut cmd).ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        if let Some(cache_key) = cache_key {
-            self.rustc_verbose
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(cache_key, output.stdout.clone());
-        }
-        Some(output.stdout)
+        self.rustc_verbose
+            .probe(cache_key, || {
+                let mut cmd = std::process::Command::new(rustc);
+                cmd.arg("-vV")
+                    .env_clear()
+                    .envs(invocation_env.iter().cloned())
+                    .current_dir(cwd);
+                let output = self
+                    .exec_write_gate()
+                    .output_command(&mut cmd)
+                    .map_err(|_| ())?;
+                if !output.status.success() {
+                    return Err(());
+                }
+                Ok(output.stdout)
+            })
+            .ok()
     }
 
     /// Run `<tool> --version` strictly under `invocation_env` in `cwd`,
@@ -303,36 +261,27 @@ impl BuildScriptDaemonCache {
             .ok()
             .flatten()
             .map(|stat| (label.to_owned(), stat));
-        if let Some(cache_key) = cache_key.as_ref()
-            && let Some(cached) = self
-                .tool_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(cache_key)
-                .cloned()
-        {
-            return Some(cached);
-        }
-        let mut cmd = std::process::Command::new(program);
-        cmd.arg("--version")
-            .env_clear()
-            .envs(invocation_env.iter().cloned())
-            .current_dir(cwd);
-        let output = self.exec_write_gate().output_command(&mut cmd).ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let mut combined = output.stdout;
-        if combined.is_empty() {
-            combined = output.stderr;
-        }
-        if let Some(cache_key) = cache_key {
-            self.tool_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(cache_key, combined.clone());
-        }
-        Some(combined)
+        self.tool_probes
+            .probe(cache_key, || {
+                let mut cmd = std::process::Command::new(program);
+                cmd.arg("--version")
+                    .env_clear()
+                    .envs(invocation_env.iter().cloned())
+                    .current_dir(cwd);
+                let output = self
+                    .exec_write_gate()
+                    .output_command(&mut cmd)
+                    .map_err(|_| ())?;
+                if !output.status.success() {
+                    return Err(());
+                }
+                let mut combined = output.stdout;
+                if combined.is_empty() {
+                    combined = output.stderr;
+                }
+                Ok(combined)
+            })
+            .ok()
     }
 
     /// Run `xcrun [--sdk <name>] --show-sdk-version` and `--show-sdk-path`
@@ -359,41 +308,32 @@ impl BuildScriptDaemonCache {
                 toolchains: lookup_env(invocation_env, "TOOLCHAINS").map(os_to_bytes),
                 sdk_arg: sdk_arg.map(str::to_owned),
             });
-        if let Some(cache_key) = cache_key.as_ref()
-            && let Some(cached) = self
-                .apple_sdk_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(cache_key)
-                .cloned()
-        {
-            return Some(cached);
-        }
-        let run_xcrun = |flag: &str| -> Option<Vec<u8>> {
-            let mut cmd = std::process::Command::new(xcrun);
-            if let Some(sdk) = sdk_arg {
-                cmd.arg("--sdk").arg(sdk);
-            }
-            cmd.arg(flag)
-                .env_clear()
-                .envs(invocation_env.iter().cloned())
-                .current_dir(cwd);
-            let out = self.exec_write_gate().output_command(&mut cmd).ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            Some(trim_ascii_bytes(&out.stdout).to_vec())
-        };
-        let sdk_version = run_xcrun("--show-sdk-version")?;
-        let sdk_path = run_xcrun("--show-sdk-path")?;
-        let result = (sdk_version, sdk_path);
-        if let Some(cache_key) = cache_key {
-            self.apple_sdk_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(cache_key, result.clone());
-        }
-        Some(result)
+        self.apple_sdk_probes
+            .probe(cache_key, || {
+                let run_xcrun = |flag: &str| -> Result<Vec<u8>, ()> {
+                    let mut cmd = std::process::Command::new(xcrun);
+                    if let Some(sdk) = sdk_arg {
+                        cmd.arg("--sdk").arg(sdk);
+                    }
+                    cmd.arg(flag)
+                        .env_clear()
+                        .envs(invocation_env.iter().cloned())
+                        .current_dir(cwd);
+                    let out = self
+                        .exec_write_gate()
+                        .output_command(&mut cmd)
+                        .map_err(|_| ())?;
+                    if !out.status.success() {
+                        return Err(());
+                    }
+                    Ok(trim_ascii_bytes(&out.stdout).to_vec())
+                };
+                let sdk_version = run_xcrun("--show-sdk-version")?;
+                let sdk_path = run_xcrun("--show-sdk-path")?;
+
+                Ok::<_, ()>((sdk_version, sdk_path))
+            })
+            .ok()
     }
 
     /// Fingerprint Linux `/usr/include` and system `pkgconfig` directories
@@ -2233,18 +2173,7 @@ fn probe_c_compilers_under_env(
             path_env,
             cwd,
         ) {
-            let fp = cc_cache.get_fingerprint(&key).or_else(|| {
-                crate::cc::probe_compiler_fingerprint_blocking(
-                    &key,
-                    &prog,
-                    &[],
-                    invocation_env,
-                    cwd,
-                    cc_cache.exec_write_gate(),
-                )
-                .ok()
-                .inspect(|fp| cc_cache.insert_fingerprint(key.clone(), fp.clone()))
-            });
+            let fp = cc_cache.probe_fingerprint(&key, &prog, &[], invocation_env, cwd);
             if let Some(fp) = fp {
                 probes.compiler_fingerprints.push((label, fp));
                 probes
@@ -2272,18 +2201,13 @@ fn probe_c_compilers_under_env(
                 cwd,
             )
         {
-            let fp = cc_cache.get_fingerprint(&key).or_else(|| {
-                crate::cc::probe_compiler_fingerprint_blocking(
-                    &key,
-                    &resolved.program,
-                    &resolved.env,
-                    invocation_env,
-                    cwd,
-                    cc_cache.exec_write_gate(),
-                )
-                .ok()
-                .inspect(|fp| cc_cache.insert_fingerprint(key.clone(), fp.clone()))
-            });
+            let fp = cc_cache.probe_fingerprint(
+                &key,
+                &resolved.program,
+                &resolved.env,
+                invocation_env,
+                cwd,
+            );
             if let Some(fp) = fp {
                 probes
                     .compiler_fingerprints
@@ -3979,6 +3903,7 @@ mod tests {
     use crate::cc::CcDaemonCache;
     use crate::config::StowConfig;
     use crate::daemon::session::invocation::OutputRoots;
+
     use crate::toolchain::{BuildToolchain, ToolchainFacts};
 
     fn test_toolchain(dir: &Path) -> BuildToolchain {
