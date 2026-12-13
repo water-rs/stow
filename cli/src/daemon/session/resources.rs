@@ -40,7 +40,6 @@ pub struct CacheDirHandles {
     non_additive_cache: NonAdditiveCache,
     stats_buffer: Arc<std::sync::Mutex<StatsDelta>>,
     inflight_prefetches: crate::prefetch::InflightPrefetches,
-    exec_write_gate: crate::wrapper_shim::ExecWriteGate,
 }
 
 impl Default for CacheDirHandles {
@@ -51,7 +50,6 @@ impl Default for CacheDirHandles {
 
 impl CacheDirHandles {
     fn new(runtime: Arc<BuildScriptRuntime>) -> Self {
-        let exec_write_gate = runtime.exec_write_gate.clone();
         Self {
             state_db: StateDb::default(),
             trust_material: Arc::default(),
@@ -61,13 +59,14 @@ impl CacheDirHandles {
             slices: HeldSlices::default(),
             bucket_handles: BucketCacheHandles::default(),
             fuse_mount: Arc::default(),
-            cc_cache: crate::cc::CcDaemonCache::with_exec_write_gate(exec_write_gate.clone()),
+            cc_cache: crate::cc::CcDaemonCache::with_exec_write_gate(
+                runtime.exec_write_gate.clone(),
+            ),
             build_script_cache: BuildScriptDaemonCache::new(runtime),
             toolchain_hashes: crate::toolchain::ToolchainFileHashCache::default(),
             non_additive_cache: Arc::default(),
             stats_buffer: Arc::default(),
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
-            exec_write_gate,
         }
     }
 
@@ -82,7 +81,7 @@ impl CacheDirHandles {
         config.non_additive_cache = Arc::clone(&self.non_additive_cache);
         config.stats_buffer = Some(Arc::clone(&self.stats_buffer));
         config.inflight_prefetches = self.inflight_prefetches.clone();
-        config.exec_write_gate = self.exec_write_gate.clone();
+        config.exec_write_gate = self.exec_write_gate().clone();
     }
 
     /// Flush buffered local usage statistics for this cache directory to
@@ -111,7 +110,7 @@ impl CacheDirHandles {
             }
         }
         let cache_dir = cache_dir.to_path_buf();
-        let gate = self.exec_write_gate.clone();
+        let gate = self.exec_write_gate().clone();
         let mount = tokio::task::spawn_blocking(move || {
             crate::fuse_cow::ensure_mounted_with_gate(&cache_dir, enabled, gate)
         })
@@ -180,8 +179,8 @@ impl CacheDirHandles {
     /// Process-wide daemon gate coordinating executable writes with subprocess
     /// spawns on Unix.
     #[must_use]
-    pub const fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
-        &self.exec_write_gate
+    pub fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
+        self.build_script_cache.exec_write_gate()
     }
 }
 
@@ -195,14 +194,10 @@ pub struct Resources {
 }
 
 impl Resources {
-    /// Create a resource table sharing `exec_write_gate` across every cache
-    /// directory opened inside this daemon process.
+    /// Share the daemon's spawn gate with sessions before their cache directory is known.
     #[must_use]
-    pub fn with_exec_write_gate(exec_write_gate: crate::wrapper_shim::ExecWriteGate) -> Self {
-        Self {
-            by_cache_dir: HashMap::new(),
-            runtime: Arc::new(BuildScriptRuntime::new(exec_write_gate)),
-        }
+    pub fn exec_write_gate(&self) -> crate::wrapper_shim::ExecWriteGate {
+        self.runtime.exec_write_gate.clone()
     }
 
     /// The handles of `cache_dir`, created the first time it is asked for.

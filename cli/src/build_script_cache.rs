@@ -123,27 +123,22 @@ type LinuxSystemHeadersMemo = Option<(PathBuf, std::time::Instant, Option<[u8; 3
 /// Shared by all cache directories in one daemon. Each concurrent Linux
 /// sandbox starts its own runner and a pool of broker workers.
 #[derive(Debug)]
-pub(crate) struct BuildScriptRuntime {
-    pub(crate) exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+#[cfg_attr(not(target_os = "linux"), derive(Default))]
+pub struct BuildScriptRuntime {
+    pub exec_write_gate: crate::wrapper_shim::ExecWriteGate,
     #[cfg(target_os = "linux")]
     slots: tokio::sync::Semaphore,
 }
 
-impl BuildScriptRuntime {
-    pub(crate) fn new(exec_write_gate: crate::wrapper_shim::ExecWriteGate) -> Self {
+#[cfg(target_os = "linux")]
+impl Default for BuildScriptRuntime {
+    fn default() -> Self {
         Self {
-            exec_write_gate,
-            #[cfg(target_os = "linux")]
+            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
             slots: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, usize::from),
             ),
         }
-    }
-}
-
-impl Default for BuildScriptRuntime {
-    fn default() -> Self {
-        Self::new(crate::wrapper_shim::ExecWriteGate::default())
     }
 }
 
@@ -164,7 +159,7 @@ pub struct BuildScriptDaemonCache {
 }
 
 impl BuildScriptDaemonCache {
-    pub(crate) fn new(runtime: Arc<BuildScriptRuntime>) -> Self {
+    pub fn new(runtime: Arc<BuildScriptRuntime>) -> Self {
         Self {
             runtime,
             binary_hashes: Arc::default(),
@@ -679,25 +674,7 @@ pub async fn handle_build_script_plan(
         LookupOutcome::Miss(prepared) => *prepared,
     };
 
-    let result = {
-        // Queue only misses. Leave OUT_DIR untouched until admitted and
-        // release capacity after runner teardown, before recording the entry.
-        #[cfg(target_os = "linux")]
-        let _permit = bs_cache
-            .runtime
-            .slots
-            .acquire()
-            .await
-            .expect("the daemon never closes sandbox admission");
-        run_confined_build_script(
-            &prepared,
-            &toolchain,
-            &output_roots,
-            bs_cache.exec_write_gate(),
-        )
-        .await
-    };
-    match result {
+    match run_confined_build_script(&prepared, &toolchain, &output_roots, &bs_cache.runtime).await {
         ConfinedRunResult::Executed {
             status,
             stdout,
@@ -3337,7 +3314,7 @@ async fn run_confined_build_script(
     prepared: &PreparedBuildScript,
     toolchain: &BuildToolchain,
     output_roots: &OutputRoots,
-    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
+    runtime: &BuildScriptRuntime,
 ) -> ConfinedRunResult {
     let Some(real_exe_str) = prepared.real_exe.to_str().map(str::to_owned) else {
         return ConfinedRunResult::Unavailable {
@@ -3345,6 +3322,14 @@ async fn run_confined_build_script(
         };
     };
 
+    // Only misses queue. Leave OUT_DIR untouched until admitted, and
+    // keep the permit through runner teardown and output restoration.
+    #[cfg(target_os = "linux")]
+    let _permit = runtime
+        .slots
+        .acquire()
+        .await
+        .expect("the daemon never closes sandbox admission");
     let out_dir_for_prepare = prepared.out_dir.clone();
     let out_dir_backup =
         match smol::unblock(move || OutDirBackup::prepare(&out_dir_for_prepare)).await {
@@ -3361,7 +3346,7 @@ async fn run_confined_build_script(
         toolchain,
         output_roots,
         real_exe_str,
-        exec_write_gate,
+        &runtime.exec_write_gate,
     )
     .await;
     let succeeded_cleanly = matches!(
@@ -3586,7 +3571,7 @@ async fn run_confined_build_script(
     _prepared: &PreparedBuildScript,
     _toolchain: &BuildToolchain,
     _output_roots: &OutputRoots,
-    _exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
+    _runtime: &BuildScriptRuntime,
 ) -> ConfinedRunResult {
     ConfinedRunResult::Unavailable {
         reason: "sandbox denial recording is unsupported on this platform".to_owned(),
@@ -5296,7 +5281,7 @@ mod tests {
                     &prepared,
                     toolchain,
                     roots,
-                    bs_cache.exec_write_gate(),
+                    &bs_cache.runtime,
                 )
                 .await
                 {
@@ -5376,7 +5361,7 @@ mod tests {
                     panic!("script {job} did not complete in confinement")
                 };
                 assert_eq!(stdout, format!("{job}\n").as_bytes());
-                assert!(stderr.is_empty());
+                assert_eq!(stderr, [] as [u8; 0]);
                 assert_eq!(std::fs::read(out.join("job")).expect("job output"), stdout);
             }
         });
