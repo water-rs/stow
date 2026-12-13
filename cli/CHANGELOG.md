@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.2](https://github.com/water-rs/stow/compare/stow-cli/v0.23.1...stow-cli/v0.23.2) - 2026-12-13
+
+### Fixed
+
+- *(cli)* handle Windows delete-pending lease opens and stabilize lease test
+- *(cli)* keep unlinked files private to each draining FUSE mount
+- *(cli)* honor build isolation and serve Linux FUSE outside the daemon
+- *(cache)* bind Rust hits to verbatim archives, expanded inputs and visible crate paths
+
+### Other
+
+- Merge pull request #1967 from water-rs/fix/build-dir-lease
+- *(cli)* distinguish first script readiness from stalled execution
+- *(cli)* separate Linux header preparation from script progress checks
+- Merge main to exercise the Linux build script lifecycle tests
+- *(cli)* map the expanded Windows checkout path passed to rustc
+
 ## [0.23.1](https://github.com/water-rs/stow/compare/stow-cli/v0.23.0...stow-cli/v0.23.1) - 2026-12-12
 
 ### Other
