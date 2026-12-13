@@ -329,11 +329,11 @@ mod linux {
         }
 
         if mountpoint.exists() {
-            match crate::build_dirs::has_active_cargo_lock(&mountpoint) {
+            match crate::build_dirs::has_active_build_lock(&mountpoint) {
                 Ok(true) => {
                     tracing::debug!(
                         mountpoint = %mountpoint.display(),
-                        "a running cargo build holds a lock in unmounted build-dir; deferring FUSE mount"
+                        "a build holds a lock in unmounted build-dir; deferring FUSE mount"
                     );
                     return None;
                 }

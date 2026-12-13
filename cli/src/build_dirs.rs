@@ -11,8 +11,10 @@
 //! nothing, so only the idle rule applies to it, judged by the newest
 //! modification time near its top.
 //!
-//! A directory is removed only while cargo's own build-directory lock is
-//! held: cargo takes `.cargo-build-lock` exclusively in each
+//! A session leases its directory before sandbox setup. Collectors take
+//! that lease exclusively as well as cargo's own locks, which cover
+//! builds running without a session. Cargo takes `.cargo-build-lock`
+//! exclusively in each
 //! `<build-dir>[/<triple>]/<profile>` directory for the length of a build
 //! (shared under `-Zfine-grain-locking`, which an exclusive try-lock also
 //! finds held), so a lock that cannot be taken without blocking is a
@@ -35,6 +37,9 @@ pub const BUILD_DIR_PARENT: &str = "build-dir";
 
 /// The file cargo locks a build directory's profile directory with.
 const CARGO_BUILD_LOCK: &str = ".cargo-build-lock";
+
+/// Beside the workspace so the lease survives a rename or recursive clean.
+const LEASE_PREFIX: &str = ".stow-build-lock-";
 
 /// The prefix of a directory being deleted after it was moved aside.
 const COLLECTING_PREFIX: &str = ".collecting-";
@@ -104,7 +109,7 @@ pub enum Reason {
 pub struct Collected {
     /// The directories removed.
     pub removed: Vec<(PathBuf, Reason)>,
-    /// The directories due for removal whose cargo lock is held: a build
+    /// The directories due for removal whose lease or cargo lock is held: a build
     /// is running in them.
     pub locked: Vec<PathBuf>,
     /// Private filesystem bytes reclaimed by [`Self::removed`].
@@ -733,7 +738,7 @@ fn evict_survivors_for_bounds(
         } else {
             tracing::debug!(
                 build_dir = %survivor.dir.display(),
-                "a build holds the build directory's cargo lock; skipping LRU eviction"
+                "the build directory is in use; skipping LRU eviction"
             );
             swept.collected.locked.push(survivor.dir);
         }
@@ -867,7 +872,7 @@ fn sweep_dir(
     } else {
         tracing::debug!(
             build_dir = %dir.display(),
-            "a build holds the build directory's cargo lock; not collecting it"
+            "the build directory is in use; not collecting it"
         );
         swept.collected.locked.push(dir);
     }
@@ -943,7 +948,7 @@ fn newest_modification_ms(dir: &Path) -> Result<u64> {
 }
 
 /// Remove every idle workspace build directory under `root`, skipping any
-/// whose `.cargo-build-lock` is held by a running `cargo` build. Returns
+/// held by a session or a running `cargo` build. Returns
 /// the number of active build directories skipped.
 ///
 /// Cargo's `{workspace-path-hash}` template shards workspaces into two-hex
@@ -977,7 +982,7 @@ pub fn clean_all(root: &Path) -> Result<usize> {
             Err(error) => return Err(error).wrap_err_with(|| format!("stat {}", path.display())),
         };
         if !kind.is_dir() {
-            remove_path(&path)?;
+            clean_file(&path)?;
             continue;
         }
         if is_hash_shard_name(&name_str) {
@@ -986,7 +991,7 @@ pub fn clean_all(root: &Path) -> Result<usize> {
         } else if !remove_unlocked(&path)? {
             tracing::info!(
                 build_dir = %path.display(),
-                "skipping active build directory held by a running cargo build"
+                "skipping active build directory"
             );
             skipped += 1;
         }
@@ -1019,13 +1024,13 @@ fn clean_shard(shard: &Path) -> Result<usize> {
             Err(error) => return Err(error).wrap_err_with(|| format!("stat {}", path.display())),
         };
         if !kind.is_dir() {
-            remove_path(&path)?;
+            clean_file(&path)?;
             continue;
         }
         if !remove_unlocked(&path)? {
             tracing::info!(
                 build_dir = %path.display(),
-                "skipping active build directory held by a running cargo build"
+                "skipping active build directory"
             );
             skipped += 1;
         }
@@ -1054,14 +1059,73 @@ fn remove_empty_dir(dir: &Path) -> Result<()> {
     }
 }
 
+fn lease_path(dir: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(LEASE_PREFIX);
+    name.push(dir.file_name().expect("a workspace directory has a name"));
+    dir.with_file_name(name)
+}
+
+fn open_lease(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}
+
+/// A driver opens its session before Cargo takes any profile locks.
+/// Share a workspace lease with other sessions through end or abort.
+pub fn lease(dir: &Path) -> Result<FileLock> {
+    let path = lease_path(dir);
+    let parent = dir.parent().expect("a placed directory has a parent");
+    loop {
+        std::fs::create_dir_all(parent).wrap_err_with(|| format!("create {}", parent.display()))?;
+        let file = match open_lease(&path) {
+            Ok(file) => file,
+            // Clean can remove an empty shard before the open.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).wrap_err_with(|| format!("open {}", path.display())),
+        };
+        let lock = FileLock::shared(file).wrap_err_with(|| format!("lease {}", dir.display()))?;
+        if lock.guards_path(&path)? {
+            std::fs::create_dir_all(dir).wrap_err_with(|| format!("create {}", dir.display()))?;
+            return Ok(lock);
+        }
+    }
+}
+
+fn is_lease(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(LEASE_PREFIX.as_bytes())
+}
+
+/// An orphaned lease may be all that remains after Cargo cleaned a
+/// workspace or the collector died. Never unlink another holder's lock.
+fn clean_file(path: &Path) -> Result<()> {
+    if !path.file_name().is_some_and(is_lease) {
+        return remove_path(path);
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).wrap_err_with(|| format!("open {}", path.display())),
+    };
+    if let Some(lock) = FileLock::try_exclusive(file)?
+        && lock.guards_path(path)?
+    {
+        remove_path(path)?;
+    }
+    Ok(())
+}
+
 /// Whether any build directory under `root` currently has its
-/// `.cargo-build-lock` held by a running `cargo` build.
+/// workspace lease or a profile lock held by Cargo.
 ///
 /// # Errors
 ///
 /// Walking `root` or opening a lock file failed.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn has_active_cargo_lock(root: &Path) -> Result<bool> {
+pub fn has_active_build_lock(root: &Path) -> Result<bool> {
     if !root.exists() {
         return Ok(false);
     }
@@ -1077,7 +1141,9 @@ pub fn has_active_cargo_lock(root: &Path) -> Result<bool> {
             }
             Err(error) => return Err(error).wrap_err_with(|| format!("walk {}", root.display())),
         };
-        if entry.file_name() != OsStr::new(CARGO_BUILD_LOCK) || !entry.file_type().is_file() {
+        if (!is_lease(entry.file_name()) && entry.file_name() != OsStr::new(CARGO_BUILD_LOCK))
+            || !entry.file_type().is_file()
+        {
             continue;
         }
         let file = match std::fs::File::open(entry.path()) {
@@ -1100,6 +1166,59 @@ pub fn has_active_cargo_lock(root: &Path) -> Result<bool> {
 /// Remove `dir` with every cargo build lock inside it held; `false`, with
 /// nothing removed, when a lock is held by a build.
 fn remove_unlocked(dir: &Path) -> Result<bool> {
+    let path = lease_path(dir);
+    let file = match open_lease(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error).wrap_err_with(|| format!("open {}", path.display())),
+    };
+    let Some(lock) = FileLock::try_exclusive(file)? else {
+        return Ok(false);
+    };
+    if !lock.guards_path(&path)? {
+        return Ok(false);
+    }
+    let Some(locks) = lock_cargo_profiles(dir)? else {
+        remove_path(&path)?;
+        return Ok(false);
+    };
+    // Unix renames the directory away while the locks are held — one
+    // atomic step on the cache's filesystem — then releases them and
+    // deletes the renamed tree: a build that starts afterwards finds no
+    // directory and creates a fresh one.
+    #[cfg(unix)]
+    {
+        let hidden = hidden_sibling(dir);
+        match std::fs::rename(dir, &hidden) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).wrap_err_with(|| format!("move {} aside", dir.display()));
+            }
+        }
+        drop(locks);
+        remove_path(&path)?;
+        drop(lock);
+        remove_path(&hidden)?;
+        Ok(true)
+    }
+    // Windows cannot rename a directory with open handles inside it, and
+    // cannot delete a locked file. Everything but the held lock files
+    // goes while the locks are held, so a build that starts meanwhile
+    // waits on cargo's lock; the empty shell, lock files included, goes
+    // after they are released. The workspace lease covers that last
+    // removal for builds with a session.
+    #[cfg(not(unix))]
+    {
+        remove_all_but_locks(&locks)?;
+        drop(locks);
+        remove_path(dir)?;
+        remove_path(&path)?;
+        Ok(true)
+    }
+}
+
+fn lock_cargo_profiles(dir: &Path) -> Result<Option<Vec<(PathBuf, FileLock)>>> {
     let mut locks = Vec::new();
     // Depth 3 covers both `<ws>/<profile>/.cargo-build-lock` and
     // `<ws>/<triple>/<profile>/.cargo-build-lock` on the leaf workspace
@@ -1129,41 +1248,11 @@ fn remove_unlocked(dir: &Path) -> Result<bool> {
         let Some(lock) = FileLock::try_exclusive(file)
             .wrap_err_with(|| format!("lock {}", entry.path().display()))?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         locks.push((entry.into_path(), lock));
     }
-    // Unix renames the directory away while the locks are held — one
-    // atomic step on the cache's filesystem — then releases them and
-    // deletes the renamed tree: a build that starts afterwards finds no
-    // directory and creates a fresh one.
-    #[cfg(unix)]
-    {
-        let hidden = hidden_sibling(dir);
-        match std::fs::rename(dir, &hidden) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            Err(error) => {
-                return Err(error).wrap_err_with(|| format!("move {} aside", dir.display()));
-            }
-        }
-        drop(locks);
-        remove_path(&hidden)?;
-        Ok(true)
-    }
-    // Windows cannot rename a directory with open handles inside it, and
-    // cannot delete a locked file. Everything but the held lock files
-    // goes while the locks are held, so a build that starts meanwhile
-    // waits on cargo's lock; the empty shell, lock files included, goes
-    // after they are released. A build starting between the release and
-    // the last removal is not excluded.
-    #[cfg(not(unix))]
-    {
-        remove_all_but_locks(&locks)?;
-        drop(locks);
-        remove_path(dir)?;
-        Ok(true)
-    }
+    Ok(Some(locks))
 }
 
 /// The name a build directory is moved to for deletion: hidden, beside
@@ -1415,6 +1504,43 @@ mod tests {
         assert!(!stale.exists());
         assert!(fresh.exists());
         assert!(building.exists());
+    }
+
+    #[test]
+    fn pressure_and_clean_skip_every_session_before_cargo_starts() {
+        let fixture = Fixture::new();
+        let root = fixture.cache.path().join(super::BUILD_DIR_PARENT);
+        let dir = root.join("a0/11111111111111");
+        let first = super::lease(&dir).expect("first session");
+        let second = super::lease(&dir).expect("second session");
+        let idle = fixture.build_dir("a0/22222222222222");
+        let policy = super::Policy {
+            min_free_bytes: u64::MAX,
+            ..super::Policy::unbounded(IDLE)
+        };
+        let sweep = || {
+            super::sweep(
+                fixture.cache.path(),
+                &std::collections::HashMap::new(),
+                policy,
+                now_millis(),
+                Some(0),
+            )
+            .expect("pressure sweep")
+            .collected
+        };
+        assert!(super::has_active_build_lock(&root).expect("pre-mount check"));
+        let collected = sweep();
+        assert_eq!(collected.removed, [(idle, Reason::LowDisk)]);
+        assert_eq!(collected.locked, std::slice::from_ref(&dir));
+        drop(first);
+        assert_eq!(clean_all(&root).expect("clean"), 1);
+        assert!(dir.is_dir());
+        drop(second);
+        assert!(!super::has_active_build_lock(&root).expect("free to mount"));
+        assert_eq!(sweep().removed, [(dir.clone(), Reason::LowDisk)]);
+        assert!(!dir.exists());
+        assert!(!super::lease_path(&dir).exists());
     }
 
     #[tokio::test]

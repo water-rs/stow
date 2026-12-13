@@ -61,6 +61,8 @@ impl Machine {
         command
             .current_dir(self.dir())
             .env("CARGO_HOME", &self.cargo_home)
+            // Layout tests inspect intermediates after the session ends.
+            .env("STOW_BUILD_DIR_MIN_FREE_BYTES", "0")
             .env_remove("CARGO_BUILD_BUILD_DIR")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTC_WRAPPER");
@@ -173,7 +175,9 @@ fn setup_places_intermediates_under_stows_cache_and_artifacts_in_target() {
 
     let intermediates = files_under(&machine.cache.join("build-dir"));
     assert!(
-        !intermediates.is_empty(),
+        intermediates
+            .iter()
+            .any(|path| path.extension().is_some_and(|ext| ext == "rlib")),
         "no intermediates under {}",
         machine.cache.join("build-dir").display()
     );
@@ -196,6 +200,29 @@ fn setup_places_intermediates_under_stows_cache_and_artifacts_in_target() {
         leaked.is_empty(),
         "intermediates were written under target: {leaked:?}"
     );
+}
+
+#[test]
+fn low_space_collects_the_placed_directory_only_after_the_build() {
+    let machine = Machine::new();
+    machine.setup(|_| {});
+    let dir = machine.reported_build_dir(machine.dir());
+    let daemon = PrivateDaemon::in_home(&machine.home);
+    let mut build = Command::new(env!("CARGO_BIN_EXE_stow-cli"));
+    machine.hermetic(&mut build);
+    let output = build
+        .arg("build")
+        .env("STOW_BUILD_DIR_MIN_FREE_BYTES", u64::MAX.to_string())
+        .output()
+        .expect("run stow build under disk pressure");
+    assert!(
+        output.status.success(),
+        "stow build failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    daemon.wait_log_lines("collected build directories after session", 1);
+    assert!(!dir.exists());
+    assert!(machine.dir().join("target/debug/libplaced.rlib").is_file());
 }
 
 #[test]
