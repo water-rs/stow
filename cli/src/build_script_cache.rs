@@ -128,6 +128,9 @@ pub struct BuildScriptRuntime {
     pub exec_write_gate: crate::wrapper_shim::ExecWriteGate,
     #[cfg(target_os = "linux")]
     slots: tokio::sync::Semaphore,
+    // Every cache served by this process sees the same system include tree.
+    #[cfg(target_os = "linux")]
+    linux_system_headers: Mutex<LinuxSystemHeadersMemo>,
 }
 
 #[cfg(target_os = "linux")]
@@ -135,6 +138,7 @@ impl Default for BuildScriptRuntime {
     fn default() -> Self {
         Self {
             exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
+            linux_system_headers: Mutex::default(),
             slots: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, usize::from),
             ),
@@ -153,8 +157,6 @@ pub struct BuildScriptDaemonCache {
     rustc_verbose: Arc<Mutex<RustcVerboseMemo>>,
     tool_probes: Arc<Mutex<ToolProbeMemo>>,
     apple_sdk_probes: Arc<Mutex<AppleSdkProbeMemo>>,
-    #[cfg(target_os = "linux")]
-    linux_system_headers: Arc<Mutex<LinuxSystemHeadersMemo>>,
     runtime: Arc<BuildScriptRuntime>,
 }
 
@@ -167,8 +169,6 @@ impl BuildScriptDaemonCache {
             rustc_verbose: Arc::default(),
             tool_probes: Arc::default(),
             apple_sdk_probes: Arc::default(),
-            #[cfg(target_os = "linux")]
-            linux_system_headers: Arc::default(),
         }
     }
 
@@ -417,6 +417,7 @@ impl BuildScriptDaemonCache {
         ttl: std::time::Duration,
     ) -> Result<Option<[u8; 32]>, String> {
         let mut guard = self
+            .runtime
             .linux_system_headers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5307,9 +5308,94 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn linux_build_script_disconnect_reaps_the_runner_and_restores_output() {
+        use crate::daemon::{protocol::Negotiated, while_script_connected};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().expect("fixture");
+        let manifest = tmp
+            .path()
+            .join("cargo/registry/src/index.crates.io-0123abcd/demo-sys-1.2.3");
+        let target = tmp.path().join("target");
+        let out = target.join("build/demo/out");
+        std::fs::create_dir_all(&manifest).expect("registry");
+        std::fs::create_dir_all(&out).expect("output");
+        std::fs::write(out.join("prior"), b"original").expect("seed prior output");
+        let exe = target.join("build_script_build.stow-real");
+        write_executable_shell_script(
+            &exe,
+            "#!/bin/sh\nset -e\necho \"$$ $PPID\" > \"$OUT_DIR/pids\"\nexec sleep 60\n",
+        );
+        let mut env = base_env(&manifest, &out);
+        env.push(("PATH".into(), "/usr/bin:/bin".into()));
+        let cache = BuildScriptDaemonCache::default();
+        let permits = cache.runtime.slots.available_permits();
+        let plan = super::handle_build_script_plan(
+            test_config(&tmp.path().join("cache"), true),
+            cache.clone(),
+            CcDaemonCache::default(),
+            Arc::new(test_toolchain_async(tmp.path()).await),
+            registry_sources(),
+            OutputRoots::new(target, None),
+            exe,
+            Vec::new(),
+            env,
+            manifest,
+        );
+        let (wrapper, mut daemon) = tokio::net::UnixStream::pair().expect("socket pair");
+        let disconnect = async {
+            loop {
+                if let Ok(line) = std::fs::read_to_string(out.join("pids"))
+                    && line.ends_with('\n')
+                {
+                    let pids = line.trim().split_once(' ').expect("script and runner");
+                    let processes =
+                        <[&str; 2]>::from(pids).map(|pid| PathBuf::from("/proc").join(pid));
+                    assert!(processes.iter().all(|proc| proc.exists()));
+                    assert!(!out.join("prior").exists());
+                    break processes;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // Preparation can include a cold system-header scan. Start the
+        // teardown clock only once the script is running.
+        let serving = while_script_connected(
+            &mut daemon,
+            Negotiated::for_tests(),
+            Duration::from_secs(60),
+            Box::pin(plan),
+        );
+        tokio::pin!(serving);
+        let processes = tokio::select! {
+            result = &mut serving => panic!("script stopped before disconnect: {result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(60), disconnect) => {
+                ready.expect("script did not start")
+            }
+        };
+        drop(wrapper);
+        let result = tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("wrapper disconnect should cancel a live sandbox");
+        assert!(result.expect("serve").is_none());
+        assert!(processes.iter().all(|proc| !proc.exists()), "{processes:?}");
+        assert_eq!(
+            std::fs::read(out.join("prior")).expect("restored"),
+            b"original"
+        );
+        assert!(!out.join("pids").exists());
+        assert!(!has_out_dir_backup_sibling(&out));
+        assert_eq!(cache.runtime.slots.available_permits(), permits);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn linux_build_script_burst_drains_across_cache_directories() {
         use std::sync::Arc;
         use std::time::Duration;
+
+        use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
         // The reported workload had about sixty simultaneous build scripts.
         const SCRIPTS: usize = 64;
@@ -5365,12 +5451,18 @@ mod tests {
                 assert_eq!(std::fs::read(out.join("job")).expect("job output"), stdout);
             }
         });
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            futures_util::future::join_all(runs),
-        )
-        .await
-        .expect("the burst must drain without a stuck runner");
+        // Bound stalls, including a single runner left at the tail. A busy
+        // host can take several waves to drain the admitted work.
+        let mut pending: FuturesUnordered<_> = runs.collect();
+        while !pending.is_empty() {
+            let remaining = pending.len();
+            tokio::time::timeout(Duration::from_secs(60), pending.next())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{remaining} scripts still pending after 60 s without progress")
+                })
+                .expect("a pending script must finish");
+        }
         assert_eq!(runtime.slots.available_permits(), slots);
     }
 

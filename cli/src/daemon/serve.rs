@@ -1570,6 +1570,7 @@ where
                 },
             };
             // The decision path's future is large and lives for one unit.
+            let build_script = matches!(request, WrapperRequest::BuildScriptPlan(_));
             let answering = Box::pin(answer_and_book(
                 session,
                 session.in_flight(),
@@ -1577,7 +1578,15 @@ where
                 &mut flight,
                 request,
             ));
-            let answer = working_meanwhile(stream, at, every, answering).await?;
+            let answer = if build_script {
+                let Some(answer) = while_script_connected(stream, at, every, answering).await?
+                else {
+                    return Ok(());
+                };
+                answer
+            } else {
+                working_meanwhile(stream, at, every, answering).await?
+            };
             if let Some(events) = events.as_mut() {
                 while let Ok(event) = events.try_recv() {
                     write_frame_async(stream, at, &Response::Event(event)).await?;
@@ -1588,6 +1597,35 @@ where
     }
     .instrument(span)
     .await
+}
+
+/// A build-script wrapper waits for exactly one decision. Watch its read
+/// side while the sandbox runs so a killed wrapper drops the sandbox and
+/// restores `OUT_DIR` without waiting for the next heartbeat. Other requests
+/// can own post-compile bookkeeping that must survive the client.
+pub async fn while_script_connected<S, T>(
+    stream: &mut S,
+    at: Negotiated,
+    every: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> Result<Option<T>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let (mut read, mut write) = tokio::io::split(stream);
+    let mut byte = [0];
+    tokio::select! {
+        biased;
+        received = read.read(&mut byte) => {
+            if received? != 0 {
+                reject(&mut write, at, "unexpected request during build-script execution".to_owned()).await?;
+            }
+            Ok(None)
+        }
+        answer = working_meanwhile(&mut write, at, every, work) => answer.map(Some),
+    }
 }
 
 /// Send `Response::Working` four times per wrapper answer timeout so one
