@@ -28,7 +28,7 @@
 //! - Any write (`write`, `O_WRONLY`/`O_RDWR`/`O_TRUNC`, `fallocate`) or
 //!   size-changing `setattr` copies up the stub into a private backing file
 //!   transparently. Unlinked-while-open regular files are parked in
-//!   `.stow-cow-unlinked/<ino>` (0 held file descriptors) until kernel `FORGET`.
+//!   `.stow-cow-unlinked/<mount>/<ino>` (0 held file descriptors) until kernel `FORGET`.
 
 #[cfg(not(target_os = "linux"))]
 use std::io;
@@ -136,6 +136,7 @@ mod linux {
 
     use super::BUILD_DIR_BACKING;
     use crate::build_dirs::BUILD_DIR_PARENT;
+    use crate::file_lock::FileLock;
 
     /// Hidden directory inside `build-dir-backing/` holding immutable hard
     /// links to cached artifact files referenced by copy-on-write stubs.
@@ -996,7 +997,7 @@ mod linux {
         ino: INodeNo,
         backing_ino: u64,
         /// Live relative paths under `backing_root` pointing at this inode, or
-        /// the hidden `.stow-cow-unlinked/<ino>` path when `unlinked` is true.
+        /// the hidden `.stow-cow-unlinked/<mount>/<ino>` path when `unlinked` is true.
         /// Usually length 1; holds multiple entries across `link` + `unlink`
         /// (`persist_noclobber`).
         paths: Vec<PathBuf>,
@@ -1600,7 +1601,9 @@ mod linux {
         mountpoint: PathBuf,
         backing_root: PathBuf,
         blobs_dir: PathBuf,
-        unlinked_dir: PathBuf,
+        unlinked_dir: tempfile::TempDir,
+        // Keep the lease until this mount's temporary files are gone.
+        _backing_lease: FileLock,
         notifier: Arc<OnceLock<Notifier>>,
         /// Negotiated in `init()` when the kernel supports `FUSE_WRITEBACK_CACHE`.
         writeback_cache: bool,
@@ -1622,12 +1625,6 @@ mod linux {
         copy_up_lock: Mutex<()>,
     }
 
-    impl Drop for StowCowFs {
-        fn drop(&mut self) {
-            let _ = stow_types::fs::remove_dir_all(&self.unlinked_dir);
-        }
-    }
-
     struct SetattrParams {
         mode: Option<u32>,
         uid: Option<u32>,
@@ -1647,15 +1644,22 @@ mod linux {
             let root_meta = std::fs::symlink_metadata(&backing_root)?;
             let blobs_dir = backing_root.join(COW_BLOBS_DIR);
             std::fs::create_dir_all(&blobs_dir)?;
-            let unlinked_dir = backing_root.join(COW_UNLINKED_DIR);
-            let _ = stow_types::fs::remove_dir_all(&unlinked_dir);
-            std::fs::create_dir_all(&unlinked_dir)?;
+            // A successor may start before the detached server finishes
+            // draining. Only sweep crash leftovers when no mount owns them.
+            let unlinked = backing_root.join(COW_UNLINKED_DIR);
+            if let Some(_exclusive) = FileLock::try_exclusive(File::open(&backing_root)?)? {
+                stow_types::fs::remove_dir_all(&unlinked)?;
+            }
+            let backing_lease = FileLock::shared(File::open(&backing_root)?)?;
+            std::fs::create_dir_all(&unlinked)?;
+            let unlinked_dir = tempfile::tempdir_in(unlinked)?;
             Ok(Self {
                 cache_dir,
                 mountpoint,
                 backing_root,
                 blobs_dir,
                 unlinked_dir,
+                _backing_lease: backing_lease,
                 notifier,
                 writeback_cache: false,
                 no_open: false,
@@ -1669,8 +1673,12 @@ mod linux {
             })
         }
 
-        fn unlinked_rel(ino: INodeNo) -> PathBuf {
-            PathBuf::from(COW_UNLINKED_DIR).join(ino.0.to_string())
+        fn unlinked_rel(&self, ino: INodeNo) -> PathBuf {
+            self.unlinked_dir
+                .path()
+                .strip_prefix(&self.backing_root)
+                .expect("mount scratch directory lives under its backing root")
+                .join(ino.0.to_string())
         }
 
         fn open_read_fd_cached(&self, ino: INodeNo) -> Result<Arc<CachedFd>, Errno> {
@@ -2575,7 +2583,7 @@ mod linux {
             };
             if let Some(ino) = candidate {
                 let _guard = RenameGuard::enter(self);
-                let unlinked_rel = Self::unlinked_rel(ino);
+                let unlinked_rel = self.unlinked_rel(ino);
                 let unlinked_full = self.backing_full(&unlinked_rel);
                 if let Err(err) = std::fs::rename(&full, &unlinked_full) {
                     reply.error(io_to_errno(&err));
@@ -2734,7 +2742,7 @@ mod linux {
                     table.unlinked_candidate(&new_rel, old_ino)
                 };
                 victim_ino.and_then(|ino| {
-                    let unlinked_rel = Self::unlinked_rel(ino);
+                    let unlinked_rel = self.unlinked_rel(ino);
                     let unlinked_full = self.backing_full(&unlinked_rel);
                     std::fs::hard_link(&new_full, &unlinked_full)
                         .ok()
@@ -4081,6 +4089,41 @@ mod linux {
             assert_flock_and_escape_guard(&mountpoint);
 
             drop(remount);
+        }
+
+        #[test]
+        fn retiring_a_mount_preserves_its_successors_unlinked_files() {
+            let root = tempfile::tempdir().expect("cache");
+            let backing = root.path().join(BUILD_DIR_BACKING);
+            std::fs::create_dir_all(&backing).expect("backing");
+            let open = || {
+                StowCowFs::new(
+                    root.path().to_owned(),
+                    root.path().join(BUILD_DIR_PARENT),
+                    backing.clone(),
+                    Arc::default(),
+                )
+                .expect("filesystem")
+            };
+            let first = open();
+            let previous = first.backing_full(&first.unlinked_rel(INodeNo(2)));
+            std::fs::write(&previous, b"old").expect("old open file");
+            let second = open();
+            let current = second.backing_full(&second.unlinked_rel(INodeNo(2)));
+            std::fs::write(&current, b"new").expect("new open file");
+            assert_eq!(std::fs::read(&previous).expect("still open"), b"old");
+            drop(first);
+            assert!(!previous.exists());
+            assert_eq!(std::fs::read(&current).expect("survives handoff"), b"new");
+            let abandoned = tempfile::tempdir_in(backing.join(COW_UNLINKED_DIR))
+                .expect("abandoned mount")
+                .keep();
+            drop(second);
+            let _third = open();
+            assert!(
+                !abandoned.exists(),
+                "next sole mount cleans up after a crash"
+            );
         }
 
         #[test]
