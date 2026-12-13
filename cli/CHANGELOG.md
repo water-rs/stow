@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.3](https://github.com/water-rs/stow/compare/stow-cli/v0.23.2...stow-cli/v0.23.3) - 2026-12-13
+
+### Fixed
+
+- *(cli)* keep build shims and sessions out of Cargo targets
+
+### Other
+
+- *(cli)* mark CMake as code in the runner comment
+
 ## [0.23.2](https://github.com/water-rs/stow/compare/stow-cli/v0.23.1...stow-cli/v0.23.2) - 2026-12-13
 
 ### Fixed
