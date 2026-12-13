@@ -291,7 +291,7 @@ pub fn run_test_runner(args: &WrapperCommandArgs) -> stow_types::error::Result<E
 }
 
 /// Cargo passes its build environment to targets too. A target can outlive
-/// Cargo, and CMake persists its launchers even beyond the target's lifetime.
+/// Cargo, and `CMake` persists its launchers even beyond the target's lifetime.
 fn build_only(name: &OsStr, value: &OsStr) -> bool {
     if env_name::eq_any(name, &[crate::STOW_SESSION_ENV, REAL_CC_ENV, REAL_CXX_ENV]) {
         return true;
