@@ -49,6 +49,8 @@ pub struct BuildFacts {
     /// The resolved config, run flags included. `None` for a build with no
     /// config: every unit compiles uncached.
     pub config: Option<StowConfig>,
+    /// Effective level for this build, including the driver's CLI override.
+    pub isolation: crate::isolation::Level,
     /// The public cache is off for this build (an unsupported toolchain, a
     /// profile the cache cannot key); local lookups still run.
     pub public_cache_disabled: bool,
@@ -139,6 +141,7 @@ impl SessionFacts {
                 public_cache_target: Some(project.target.clone()),
                 toolchain,
                 config: None,
+                isolation: crate::isolation::Level::default(),
                 public_cache_disabled: false,
                 roots,
                 refusal_policy,

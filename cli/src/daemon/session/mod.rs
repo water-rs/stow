@@ -990,7 +990,13 @@ impl<O: Origin> Handler for Session<O> {
     fn build_script_cache(
         self: &Arc<Self>,
     ) -> Option<&crate::build_script_cache::BuildScriptDaemonCache> {
-        Some(self.handles.build_script_cache())
+        // Only a confined execution can prove the script's inputs. At
+        // isolation off the wrapper runs the script normally, even when
+        // another session sharing these handles has populated the cache.
+        self.build
+            .isolation
+            .confinement()
+            .map(|_| self.handles.build_script_cache())
     }
 
     fn registry_sources(self: &Arc<Self>) -> Option<&crate::RegistrySources> {

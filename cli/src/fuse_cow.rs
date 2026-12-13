@@ -28,14 +28,12 @@
 //! - Any write (`write`, `O_WRONLY`/`O_RDWR`/`O_TRUNC`, `fallocate`) or
 //!   size-changing `setattr` copies up the stub into a private backing file
 //!   transparently. Unlinked-while-open regular files are parked in
-//!   `.stow-cow-unlinked/<ino>` (0 held file descriptors) until kernel `FORGET`.
+//!   `.stow-cow-unlinked/<mount>/<ino>` (0 held file descriptors) until kernel `FORGET`.
 
 #[cfg(not(target_os = "linux"))]
 use std::io;
 #[cfg(not(target_os = "linux"))]
 use std::path::Path;
-#[cfg(not(target_os = "linux"))]
-use std::sync::Arc;
 
 /// Backing directory sibling to `build-dir/` that stores real files,
 /// zero-byte copy-on-write stubs, and `.stow-cow-blobs/`.
@@ -47,27 +45,9 @@ pub const COW_INTERNAL_PREFIX: &str = ".stow-cow-";
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    FuseMount, ensure_mounted_with_gate, gc_unreferenced_blobs, is_fuse_mount, recover_stale_mount,
-    recover_stale_mount_with_gate, try_virtual_clone,
+    FuseMount, SERVE_FUSE, ensure_mounted_with_gate, gc_unreferenced_blobs, is_fuse_mount,
+    recover_stale_mount, recover_stale_mount_with_gate, serve, try_virtual_clone,
 };
-
-/// Handle to an active FUSE mount for one cache directory. Dropping it
-/// unmounts `<cache_dir>/build-dir/`.
-#[cfg(not(target_os = "linux"))]
-#[derive(Debug)]
-pub struct FuseMount;
-
-/// Mount `<cache_dir>/build-dir/` coordinating helper spawns through `gate`.
-/// Inert on non-Linux platforms.
-#[cfg(not(target_os = "linux"))]
-#[must_use]
-pub fn ensure_mounted_with_gate(
-    _cache_dir: &Path,
-    _enabled: bool,
-    _gate: crate::wrapper_shim::ExecWriteGate,
-) -> Option<Arc<FuseMount>> {
-    None
-}
 
 /// Whether `path` currently resides on a FUSE filesystem.
 #[cfg(not(target_os = "linux"))]
@@ -134,10 +114,12 @@ mod linux {
     use std::collections::{HashMap, HashSet};
     use std::ffi::{CString, OsStr, OsString};
     use std::fs::{File, OpenOptions};
-    use std::io::{self, Seek, SeekFrom};
+    use std::io::{self, Read as _, Seek, SeekFrom, Write as _};
     use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirEntryExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
     use std::path::{Component, Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -154,6 +136,7 @@ mod linux {
 
     use super::BUILD_DIR_BACKING;
     use crate::build_dirs::BUILD_DIR_PARENT;
+    use crate::file_lock::FileLock;
 
     /// Hidden directory inside `build-dir-backing/` holding immutable hard
     /// links to cached artifact files referenced by copy-on-write stubs.
@@ -179,112 +162,156 @@ mod linux {
     /// Linux `FUSE_SUPER_MAGIC` (`0x65735546`, from `<linux/magic.h>`).
     const FUSE_SUPER_MAGIC: libc::c_long = 0x6573_5546;
 
-    /// Handle to a live FUSE mount for one cache directory.
+    pub const SERVE_FUSE: &str = "__serve-fuse";
+    const MOUNTED: u8 = 1;
+
+    /// The daemon is a client of this mount. Its FUSE workers must remain
+    /// runnable while the kernel stops the daemon's threads for a core dump.
     #[derive(Debug)]
     pub struct FuseMount {
-        mountpoint: PathBuf,
-        session: Mutex<Option<BackgroundSession>>,
-        exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+        control: UnixStream,
+        server: async_process::Child,
+        drain: Duration,
     }
 
     impl FuseMount {
-        /// Mount a FUSE virtual copy-on-write overlay at `mountpoint` backed by
-        /// `backing_dir`, allowing virtual clones from files under `cache_dir`,
-        /// coordinating `fusermount` spawns through `exec_write_gate`.
-        ///
-        /// # Errors
-        ///
-        /// Returns an I/O error if directories cannot be prepared or the FUSE
-        /// session fails to mount.
-        pub fn mount_with_gate(
-            cache_dir: &Path,
-            mountpoint: &Path,
-            backing_dir: &Path,
-            exec_write_gate: crate::wrapper_shim::ExecWriteGate,
-        ) -> io::Result<Self> {
-            std::fs::create_dir_all(mountpoint)?;
-            std::fs::create_dir_all(backing_dir.join(COW_BLOBS_DIR))?;
-
-            let canonical_cache = std::fs::canonicalize(cache_dir)?;
-            let canonical_backing = std::fs::canonicalize(backing_dir)?;
-            let canonical_mount = std::fs::canonicalize(mountpoint)?;
-
-            let notifier = Arc::new(OnceLock::new());
-            let fs = StowCowFs::new(
-                canonical_cache,
-                canonical_mount,
-                canonical_backing,
-                Arc::clone(&notifier),
-            )?;
-
-            let mut config = Config::default();
-            config.mount_options = vec![
-                MountOption::FSName("stow-cow".to_owned()),
-                MountOption::Subtype("stow".to_owned()),
-                MountOption::DefaultPermissions,
-                MountOption::NoSuid,
-                MountOption::NoDev,
-                MountOption::RW,
-                MountOption::Exec,
-                MountOption::NoAtime,
-            ];
-            config.acl = SessionACL::Owner;
-            let threads =
-                std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-            config.n_threads = Some(threads);
-            config.clone_fd = true;
-
-            let session =
-                exec_write_gate.spawn_process(|| fuser::spawn_mount(fs, mountpoint, &config))?;
-            let _ = notifier.set(session.notifier());
+        fn start(cache_dir: &Path, gate: &crate::wrapper_shim::ExecWriteGate) -> io::Result<Self> {
+            let settings = crate::daemon::Settings::from_env()
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let (mut control, child) = UnixStream::pair()?;
+            control.set_read_timeout(Some(settings.start))?;
+            // Re-exec the running image even during an on-disk CLI update.
+            // The child has its own process group and inherits only its end
+            // of the control socket across exec.
+            let mut cmd = Command::new("/proc/self/exe");
+            cmd.arg(SERVE_FUSE)
+                .arg(std::fs::canonicalize(cache_dir)?)
+                .current_dir("/");
+            let mut server = gate.spawn_process(|| {
+                async_process::Command::from(cmd)
+                    .stdin(OwnedFd::from(child))
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+            })?;
+            let mut ready = [0];
+            if let Err(error) = control.read_exact(&mut ready) {
+                if error.kind() != io::ErrorKind::UnexpectedEof {
+                    let _ = server.kill();
+                }
+                return Err(error);
+            }
+            if ready != [MOUNTED] {
+                return Err(io::Error::other("invalid FUSE mount acknowledgement"));
+            }
             Ok(Self {
-                mountpoint: mountpoint.to_path_buf(),
-                session: Mutex::new(Some(session)),
-                exec_write_gate,
+                control,
+                server,
+                drain: settings.drain,
             })
         }
 
-        /// Explicitly unmount this FUSE session, falling back to lazy
-        /// `fusermount3 -uz` if the mountpoint is still busy after
-        /// `fuser::BackgroundSession::drop` finishes its bounded unmount wait.
-        pub fn unmount(&self) {
-            let session = self
-                .session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(session) = session {
-                drop(session);
+        pub(crate) fn is_running(&mut self) -> bool {
+            match self.server.try_status() {
+                Ok(None) => true,
+                Ok(Some(status)) => {
+                    tracing::warn!(%status, "FUSE server exited before unmount");
+                    false
+                }
+                Err(error) => {
+                    tracing::error!(%error, "failed to check FUSE server status");
+                    false
+                }
             }
-            if is_fuse_mount(&self.mountpoint) || is_stale_fuse_mount(&self.mountpoint) {
-                let _ = lazy_unmount(&self.mountpoint, &self.exec_write_gate);
+        }
+
+        pub(crate) async fn unmount(mut self) {
+            drop(self.control);
+            match tokio::time::timeout(self.drain, self.server.status()).await {
+                Ok(Ok(status)) if status.success() => {}
+                Ok(Ok(status)) => tracing::warn!(%status, "FUSE server failed during unmount"),
+                Ok(Err(error)) => tracing::error!(%error, "wait for FUSE server"),
+                Err(_) => {
+                    tracing::error!("FUSE server did not exit after unmount");
+                    if let Err(error) = self.server.kill() {
+                        tracing::error!(%error, "terminate FUSE server");
+                    }
+                }
             }
         }
     }
 
-    impl Drop for FuseMount {
-        fn drop(&mut self) {
-            self.unmount();
+    /// The socket stays open until the daemon explicitly releases this
+    /// mount or the kernel closes its descriptors on process exit.
+    pub fn serve(cache_dir: &Path) -> io::Result<()> {
+        let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+        control.peer_addr()?;
+        // A stopped process group orphaned by daemon exit receives SIGHUP
+        // before it can handle EOF and unmount. Start a separate session.
+        // SAFETY: setsid takes no arguments and only changes this process.
+        if unsafe { libc::setsid() } == -1 {
+            return Err(io::Error::last_os_error());
         }
+        let session = mount_filesystem(cache_dir)?;
+        control.write_all(&[MOUNTED])?;
+        if control.read(&mut [0])? != 0 {
+            return Err(io::Error::other("unexpected FUSE control message"));
+        }
+        // fuser unmounts before waiting for outstanding references. Never
+        // look up the mountpoint here: a successor may have mounted it.
+        session.umount_and_join()
     }
 
-    /// Ensure `<cache_dir>/build-dir/` is mounted with FUSE virtual copy-on-write when
-    /// `enabled` is true and the underlying filesystem lacks native reflinks,
+    fn mount_filesystem(cache_dir: &Path) -> io::Result<BackgroundSession> {
+        let mountpoint = &cache_dir.join(BUILD_DIR_PARENT);
+        let backing_dir = &cache_dir.join(BUILD_DIR_BACKING);
+        std::fs::create_dir_all(mountpoint)?;
+        std::fs::create_dir_all(backing_dir.join(COW_BLOBS_DIR))?;
+
+        let canonical_cache = std::fs::canonicalize(cache_dir)?;
+        let canonical_backing = std::fs::canonicalize(backing_dir)?;
+        let canonical_mount = std::fs::canonicalize(mountpoint)?;
+
+        let notifier = Arc::new(OnceLock::new());
+        let fs = StowCowFs::new(
+            canonical_cache,
+            canonical_mount,
+            canonical_backing,
+            Arc::clone(&notifier),
+        )?;
+
+        let mut config = Config::default();
+        config.mount_options = vec![
+            MountOption::FSName("stow-cow".to_owned()),
+            MountOption::Subtype("stow".to_owned()),
+            MountOption::DefaultPermissions,
+            MountOption::NoSuid,
+            MountOption::NoDev,
+            MountOption::RW,
+            MountOption::Exec,
+            MountOption::NoAtime,
+        ];
+        config.acl = SessionACL::Owner;
+        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        config.n_threads = Some(threads);
+        config.clone_fd = true;
+
+        let session = fuser::spawn_mount(fs, mountpoint, &config)?;
+        let _ = notifier.set(session.notifier());
+        Ok(session)
+    }
+
+    /// Mount FUSE virtual copy-on-write when the filesystem lacks native reflinks,
     /// coordinating `fusermount` helper spawns through `exec_write_gate`.
     ///
-    /// Returns `None` when disabled, when the filesystem already supports
+    /// Returns `None` when the filesystem already supports
     /// native copy-on-write (`btrfs`/`xfs`), when a live `cargo` build already holds a
     /// lock on an unmounted `build-dir/`, or when `/dev/fuse` / `fusermount`
     /// is unavailable (logging a warning once and falling back to byte copies).
     #[must_use]
     pub fn ensure_mounted_with_gate(
         cache_dir: &Path,
-        enabled: bool,
-        exec_write_gate: crate::wrapper_shim::ExecWriteGate,
-    ) -> Option<Arc<FuseMount>> {
-        if !enabled {
-            return None;
-        }
+        exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
+    ) -> Option<FuseMount> {
         if let Err(error) = std::fs::create_dir_all(cache_dir) {
             tracing::warn!(
                 %error,
@@ -311,7 +338,7 @@ mod linux {
         let mountpoint = cache_dir.join(BUILD_DIR_PARENT);
         let backing_dir = cache_dir.join(BUILD_DIR_BACKING);
 
-        if let Err(error) = recover_stale_mount_with_gate(cache_dir, &exec_write_gate) {
+        if let Err(error) = recover_stale_mount_with_gate(cache_dir, exec_write_gate) {
             tracing::warn!(
                 %error,
                 mountpoint = %mountpoint.display(),
@@ -358,14 +385,15 @@ mod linux {
             }
         }
 
-        match FuseMount::mount_with_gate(cache_dir, &mountpoint, &backing_dir, exec_write_gate) {
+        match FuseMount::start(cache_dir, exec_write_gate) {
             Ok(mount) => {
                 tracing::info!(
                     mountpoint = %mountpoint.display(),
                     backing_dir = %backing_dir.display(),
+                    server_pid = mount.server.id(),
                     "mounted Linux FUSE virtual CoW layer for build-dir"
                 );
-                Some(Arc::new(mount))
+                Some(mount)
             }
             Err(error) => {
                 tracing::warn!(
@@ -969,7 +997,7 @@ mod linux {
         ino: INodeNo,
         backing_ino: u64,
         /// Live relative paths under `backing_root` pointing at this inode, or
-        /// the hidden `.stow-cow-unlinked/<ino>` path when `unlinked` is true.
+        /// the hidden `.stow-cow-unlinked/<mount>/<ino>` path when `unlinked` is true.
         /// Usually length 1; holds multiple entries across `link` + `unlink`
         /// (`persist_noclobber`).
         paths: Vec<PathBuf>,
@@ -1573,7 +1601,9 @@ mod linux {
         mountpoint: PathBuf,
         backing_root: PathBuf,
         blobs_dir: PathBuf,
-        unlinked_dir: PathBuf,
+        unlinked_dir: tempfile::TempDir,
+        // Keep the lease until this mount's temporary files are gone.
+        _backing_lease: FileLock,
         notifier: Arc<OnceLock<Notifier>>,
         /// Negotiated in `init()` when the kernel supports `FUSE_WRITEBACK_CACHE`.
         writeback_cache: bool,
@@ -1595,12 +1625,6 @@ mod linux {
         copy_up_lock: Mutex<()>,
     }
 
-    impl Drop for StowCowFs {
-        fn drop(&mut self) {
-            let _ = stow_types::fs::remove_dir_all(&self.unlinked_dir);
-        }
-    }
-
     struct SetattrParams {
         mode: Option<u32>,
         uid: Option<u32>,
@@ -1620,15 +1644,22 @@ mod linux {
             let root_meta = std::fs::symlink_metadata(&backing_root)?;
             let blobs_dir = backing_root.join(COW_BLOBS_DIR);
             std::fs::create_dir_all(&blobs_dir)?;
-            let unlinked_dir = backing_root.join(COW_UNLINKED_DIR);
-            let _ = stow_types::fs::remove_dir_all(&unlinked_dir);
-            std::fs::create_dir_all(&unlinked_dir)?;
+            // A successor may start before the detached server finishes
+            // draining. Only sweep crash leftovers when no mount owns them.
+            let unlinked = backing_root.join(COW_UNLINKED_DIR);
+            if let Some(_exclusive) = FileLock::try_exclusive(File::open(&backing_root)?)? {
+                stow_types::fs::remove_dir_all(&unlinked)?;
+            }
+            let backing_lease = FileLock::shared(File::open(&backing_root)?)?;
+            std::fs::create_dir_all(&unlinked)?;
+            let unlinked_dir = tempfile::tempdir_in(unlinked)?;
             Ok(Self {
                 cache_dir,
                 mountpoint,
                 backing_root,
                 blobs_dir,
                 unlinked_dir,
+                _backing_lease: backing_lease,
                 notifier,
                 writeback_cache: false,
                 no_open: false,
@@ -1642,8 +1673,12 @@ mod linux {
             })
         }
 
-        fn unlinked_rel(ino: INodeNo) -> PathBuf {
-            PathBuf::from(COW_UNLINKED_DIR).join(ino.0.to_string())
+        fn unlinked_rel(&self, ino: INodeNo) -> PathBuf {
+            self.unlinked_dir
+                .path()
+                .strip_prefix(&self.backing_root)
+                .expect("mount scratch directory lives under its backing root")
+                .join(ino.0.to_string())
         }
 
         fn open_read_fd_cached(&self, ino: INodeNo) -> Result<Arc<CachedFd>, Errno> {
@@ -2548,7 +2583,7 @@ mod linux {
             };
             if let Some(ino) = candidate {
                 let _guard = RenameGuard::enter(self);
-                let unlinked_rel = Self::unlinked_rel(ino);
+                let unlinked_rel = self.unlinked_rel(ino);
                 let unlinked_full = self.backing_full(&unlinked_rel);
                 if let Err(err) = std::fs::rename(&full, &unlinked_full) {
                     reply.error(io_to_errno(&err));
@@ -2707,7 +2742,7 @@ mod linux {
                     table.unlinked_candidate(&new_rel, old_ino)
                 };
                 victim_ino.and_then(|ino| {
-                    let unlinked_rel = Self::unlinked_rel(ino);
+                    let unlinked_rel = self.unlinked_rel(ino);
                     let unlinked_full = self.backing_full(&unlinked_rel);
                     std::fs::hard_link(&new_full, &unlinked_full)
                         .ok()
@@ -3966,13 +4001,7 @@ mod linux {
 
             let mountpoint = cache_dir.join(BUILD_DIR_PARENT);
             let backing_dir = cache_dir.join(BUILD_DIR_BACKING);
-            let mount = FuseMount::mount_with_gate(
-                cache_dir,
-                &mountpoint,
-                &backing_dir,
-                crate::wrapper_shim::ExecWriteGate::default(),
-            )
-            .expect("mount FUSE CoW");
+            let mount = mount_filesystem(cache_dir).expect("mount FUSE CoW");
             assert!(is_fuse_mount(&mountpoint));
 
             // Materialize the same cached artifact into two separate worktrees.
@@ -4045,15 +4074,9 @@ mod linux {
             assert_eq!(std::fs::read(&wt2).expect("wt2 survives eviction"), payload);
 
             // Daemon restart (unmount + remount) preserves wt2 and its mtime.
-            mount.unmount();
+            drop(mount);
             assert!(!is_fuse_mount(&mountpoint));
-            let remount = FuseMount::mount_with_gate(
-                cache_dir,
-                &mountpoint,
-                &backing_dir,
-                crate::wrapper_shim::ExecWriteGate::default(),
-            )
-            .expect("remount FUSE CoW");
+            let remount = mount_filesystem(cache_dir).expect("remount FUSE CoW");
             assert_eq!(std::fs::read(&wt2).expect("wt2 survives restart"), payload);
             assert_eq!(
                 std::fs::metadata(&wt2)
@@ -4065,7 +4088,42 @@ mod linux {
 
             assert_flock_and_escape_guard(&mountpoint);
 
-            remount.unmount();
+            drop(remount);
+        }
+
+        #[test]
+        fn retiring_a_mount_preserves_its_successors_unlinked_files() {
+            let root = tempfile::tempdir().expect("cache");
+            let backing = root.path().join(BUILD_DIR_BACKING);
+            std::fs::create_dir_all(&backing).expect("backing");
+            let open = || {
+                StowCowFs::new(
+                    root.path().to_owned(),
+                    root.path().join(BUILD_DIR_PARENT),
+                    backing.clone(),
+                    Arc::default(),
+                )
+                .expect("filesystem")
+            };
+            let first = open();
+            let previous = first.backing_full(&first.unlinked_rel(INodeNo(2)));
+            std::fs::write(&previous, b"old").expect("old open file");
+            let second = open();
+            let current = second.backing_full(&second.unlinked_rel(INodeNo(2)));
+            std::fs::write(&current, b"new").expect("new open file");
+            assert_eq!(std::fs::read(&previous).expect("still open"), b"old");
+            drop(first);
+            assert!(!previous.exists());
+            assert_eq!(std::fs::read(&current).expect("survives handoff"), b"new");
+            let abandoned = tempfile::tempdir_in(backing.join(COW_UNLINKED_DIR))
+                .expect("abandoned mount")
+                .keep();
+            drop(second);
+            let _third = open();
+            assert!(
+                !abandoned.exists(),
+                "next sole mount cleans up after a crash"
+            );
         }
 
         #[test]

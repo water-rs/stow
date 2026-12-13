@@ -6315,6 +6315,7 @@ fn session_facts(
             cwd: project.env.cwd().to_owned(),
             toolchain: toolchain.facts(),
             config: plan.config.cloned(),
+            isolation: plan.isolation.level,
             public_cache_disabled: !plan.public_cache_mode.is_enabled(),
             public_cache_target: Some(project.facts.target.clone()),
             roots,

@@ -281,9 +281,9 @@ pub async fn open_facts(
     let blocking_env = env.clone();
     let opener_manifest_dir = opener_env.var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
     let root_dirs = roots.dirs().to_vec();
-    let (config, wrapper, registry_sources, rustc_extra_args) =
+    let (config, isolation, wrapper, registry_sources, rustc_extra_args) =
         tokio::task::spawn_blocking(move || {
-            let config = StowConfig::load_in(&blocking_env, StateDb::default())
+            let (config, isolation) = StowConfig::load_for_build(&blocking_env, StateDb::default())
                 .map_err(|error| format!("load the build's configuration: {error:#}"))?;
             let cargo_config = load_cargo_config(&blocking_env)?;
             let wrapper = cargo_config.build.rustc_workspace_wrapper.clone();
@@ -308,7 +308,13 @@ pub async fn open_facts(
             } else {
                 Vec::new()
             };
-            Ok::<_, String>((config, wrapper, registry_sources, rustc_extra_args))
+            Ok::<_, String>((
+                config,
+                isolation,
+                wrapper,
+                registry_sources,
+                rustc_extra_args,
+            ))
         })
         .await
         .map_err(|error| format!("join the build's configuration load: {error}"))??;
@@ -323,6 +329,7 @@ pub async fn open_facts(
         toolchain: toolchain.facts(),
         public_cache_target: rustc_args::configured_public_cache_target(&env),
         config: Some(config),
+        isolation,
         public_cache_disabled,
         roots,
         // A refused request fails its own wrapper, which fails the build:

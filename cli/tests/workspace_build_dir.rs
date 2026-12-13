@@ -461,3 +461,84 @@ fn setup_only_touches_active_cargo_home_when_home_and_cargo_home_are_overridden(
         "stow setup did not write the isolated CARGO_HOME/config.toml"
     );
 }
+
+/// A fatal signal can freeze every daemon thread while a filesystem
+/// request is outstanding. An independent server must still complete it.
+#[cfg(target_os = "linux")]
+#[test]
+fn fuse_serves_a_stopped_daemon_and_detaches_after_its_death() {
+    use std::time::{Duration, Instant};
+    let mut machine = Machine::new();
+    machine.cache = machine.home.join(".stow");
+    let mount = machine.cache.join("build-dir");
+    std::fs::create_dir_all(&mount).expect("prepare daemon's default build directory");
+    machine.setup(|_| {});
+    let daemon = machine.cargo_build();
+    let mounted = || {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .expect("mountinfo")
+            .lines()
+            .any(|line| {
+                line.contains(" - fuse.stow ") && line.split_whitespace().nth(4) == mount.to_str()
+            })
+    };
+    // Native CoW and machines without FUSE do not use a server.
+    if !mounted() {
+        assert_eq!(
+            daemon.log_lines("failed to mount Linux FUSE"),
+            [] as [String; 0]
+        );
+        return;
+    }
+    let pids = daemon.serving_pids();
+    let [pid] = pids.as_slice() else {
+        panic!("expected one daemon, found {pids:?}")
+    };
+    let server: u32 = daemon.wait_log_lines("mounted Linux FUSE", 1)[0]
+        .split_once("server_pid=")
+        .expect("server pid")
+        .1
+        .split_whitespace()
+        .next()
+        .expect("pid")
+        .parse()
+        .expect("numeric pid");
+    let server_pid = libc::pid_t::try_from(server).expect("server pid fits");
+    // SAFETY: getsid only reads the session id of our mount server.
+    assert_eq!(unsafe { libc::getsid(server_pid) }, server_pid);
+    let signal = |sig| {
+        let pid = libc::pid_t::try_from(*pid).expect("daemon pid");
+        // SAFETY: this private daemon is owned by the test.
+        assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+    };
+    let path = mount.join("while-stopped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let limit = Duration::from_secs(10);
+    signal(libc::SIGSTOP);
+    let deadline = Instant::now() + limit;
+    while !std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .expect("daemon state")
+        .contains("State:\tT")
+    {
+        assert!(Instant::now() < deadline, "daemon did not stop");
+        std::thread::yield_now();
+    }
+    let write = std::thread::spawn(move || tx.send(std::fs::write(path, b"still served")));
+    let result = rx.recv_timeout(limit);
+    signal(libc::SIGCONT);
+    result
+        .expect("FUSE was frozen with the daemon")
+        .expect("FUSE write");
+    write.join().expect("writer").expect("send result");
+    daemon.crash();
+    let deadline = Instant::now() + limit;
+    while mounted() {
+        assert!(Instant::now() < deadline, "mount survived its owner");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::fs::read(machine.cache.join("build-dir-backing/while-stopped"))
+            .expect("persisted data"),
+        b"still served"
+    );
+}

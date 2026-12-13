@@ -1245,8 +1245,9 @@ async fn answer_build_script_plan<H: Handler>(
             "a build-script plan arrived on a connection whose invocation is unreported",
         );
     }
-    let (Some(config), Some(registry_sources), Some(output_roots)) = (
+    let (Some(config), Some(bs_cache), Some(registry_sources), Some(output_roots)) = (
         handler.cc_config(),
+        handler.build_script_cache(),
         handler.registry_sources(),
         handler.output_roots(),
     ) else {
@@ -1264,14 +1265,13 @@ async fn answer_build_script_plan<H: Handler>(
         };
 
     let config_owned = config.clone();
-    let bs_cache = handler.build_script_cache().cloned().unwrap_or_default();
     let cc_cache = handler.cc_cache().cloned().unwrap_or_default();
     let toolchain = Arc::clone(handler.toolchain());
     let registry_sources = registry_sources.clone();
     let output_roots = output_roots.clone();
     let decision = crate::build_script_cache::handle_build_script_plan(
         config_owned,
-        bs_cache,
+        bs_cache.clone(),
         cc_cache,
         toolchain,
         registry_sources,

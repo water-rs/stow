@@ -18,6 +18,7 @@ use crate::artifact_cache::SharedVersionLeases;
 use crate::bucket_cache::BucketCacheHandles;
 use crate::build_script_cache::{BuildScriptDaemonCache, BuildScriptRuntime};
 use crate::config::{NonAdditiveCache, StowConfig, TierStaging, default_tier_staging};
+#[cfg(target_os = "linux")]
 use crate::fuse_cow::FuseMount;
 use crate::index::{HeldSlices, SliceFetches};
 use crate::state_db::StateDb;
@@ -33,7 +34,8 @@ pub struct CacheDirHandles {
     version_leases: SharedVersionLeases,
     slices: HeldSlices,
     bucket_handles: BucketCacheHandles,
-    fuse_mount: Arc<std::sync::Mutex<Option<Arc<FuseMount>>>>,
+    #[cfg(target_os = "linux")]
+    fuse_mount: Arc<tokio::sync::Mutex<Option<FuseMount>>>,
     cc_cache: crate::cc::CcDaemonCache,
     build_script_cache: BuildScriptDaemonCache,
     toolchain_hashes: crate::toolchain::ToolchainFileHashCache,
@@ -58,6 +60,7 @@ impl CacheDirHandles {
             version_leases: SharedVersionLeases::default(),
             slices: HeldSlices::default(),
             bucket_handles: BucketCacheHandles::default(),
+            #[cfg(target_os = "linux")]
             fuse_mount: Arc::default(),
             cc_cache: crate::cc::CcDaemonCache::with_exec_write_gate(
                 runtime.exec_write_gate.clone(),
@@ -96,49 +99,30 @@ impl CacheDirHandles {
 
     /// Mount the Linux FUSE virtual copy-on-write layer over
     /// `<cache_dir>/build-dir/` when enabled and not yet mounted.
+    #[cfg(target_os = "linux")]
     pub async fn ensure_fuse_mounted(&self, cache_dir: &Path, enabled: bool) {
         if !enabled {
             return;
         }
-        {
-            let guard = self
-                .fuse_mount
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_some() {
-                return;
-            }
+        // Only one session may migrate and mount this directory. A deferred
+        // mount (e.g. Cargo holds its lock) must remain retryable.
+        let mut current = self.fuse_mount.lock().await;
+        if current.as_mut().is_some_and(FuseMount::is_running) {
+            return;
         }
         let cache_dir = cache_dir.to_path_buf();
         let gate = self.exec_write_gate().clone();
         let mount = tokio::task::spawn_blocking(move || {
-            crate::fuse_cow::ensure_mounted_with_gate(&cache_dir, enabled, gate)
+            crate::fuse_cow::ensure_mounted_with_gate(&cache_dir, &gate)
         })
         .await
-        .ok()
-        .flatten();
-        if let Some(mount) = mount {
-            let mut guard = self
-                .fuse_mount
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_none() {
-                *guard = Some(mount);
-            }
-        }
+        .expect("FUSE mount task failed");
+        *current = mount;
     }
 
-    /// Unmount any FUSE virtual copy-on-write layer held for this cache directory.
-    async fn unmount_fuse(&self) {
-        let mount = self
-            .fuse_mount
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(mount) = mount {
-            let _ = tokio::task::spawn_blocking(move || drop(mount)).await;
-        }
-    }
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::unused_async, clippy::unused_self)]
+    pub async fn ensure_fuse_mounted(&self, _cache_dir: &Path, _enabled: bool) {}
 
     /// A slice memo for one build, backed by the slices this directory's
     /// earlier builds fetched.
@@ -227,7 +211,13 @@ impl Resources {
                     "failed to flush buffered local usage statistics on shutdown"
                 );
             }
-            handle.unmount_fuse().await;
+            #[cfg(target_os = "linux")]
+            {
+                let mount = handle.fuse_mount.lock().await.take();
+                if let Some(mount) = mount {
+                    mount.unmount().await;
+                }
+            }
             handle.state_db.checkpoint_and_close().await;
         }))
         .await;

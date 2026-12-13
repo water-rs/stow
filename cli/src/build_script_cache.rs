@@ -5231,6 +5231,12 @@ mod tests {
         }
     }
 
+    // All scripts can be waiting for the first launch. Linux CI run
+    // 49061154469 took 84.198 s for a successful burst. Bound readiness
+    // separately from steady-state progress and disconnect cleanup.
+    #[cfg(target_os = "linux")]
+    const SCRIPT_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(85);
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_build_script_disconnect_reaps_the_runner_and_restores_output() {
@@ -5284,8 +5290,6 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        // Preparation can include a cold system-header scan. Start the
-        // teardown clock only once the script is running.
         let serving = while_script_connected(
             &mut daemon,
             Negotiated::for_tests(),
@@ -5295,8 +5299,11 @@ mod tests {
         tokio::pin!(serving);
         let processes = tokio::select! {
             result = &mut serving => panic!("script stopped before disconnect: {result:?}"),
-            ready = tokio::time::timeout(Duration::from_secs(60), disconnect) => {
-                ready.expect("script did not start")
+            ready = tokio::time::timeout(SCRIPT_START_LIMIT, disconnect) => {
+                ready.unwrap_or_else(|_| {
+                    let admitted = permits - cache.runtime.slots.available_permits();
+                    panic!("script did not start within {SCRIPT_START_LIMIT:?}, {admitted} admitted")
+                })
             }
         };
         drop(wrapper);
@@ -5379,14 +5386,19 @@ mod tests {
         // Bound stalls, including a single runner left at the tail. A busy
         // host can take several waves to drain the admitted work.
         let mut pending: FuturesUnordered<_> = runs.collect();
+        let mut limit = SCRIPT_START_LIMIT;
         while !pending.is_empty() {
             let remaining = pending.len();
-            tokio::time::timeout(Duration::from_secs(60), pending.next())
+            tokio::time::timeout(limit, pending.next())
                 .await
                 .unwrap_or_else(|_| {
-                    panic!("{remaining} scripts still pending after 60 s without progress")
+                    let admitted = slots - runtime.slots.available_permits();
+                    panic!(
+                        "{remaining} pending, {admitted} admitted after {limit:?} without progress"
+                    )
                 })
                 .expect("a pending script must finish");
+            limit = Duration::from_secs(60);
         }
         assert_eq!(runtime.slots.available_permits(), slots);
     }
