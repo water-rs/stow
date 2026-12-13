@@ -33,6 +33,7 @@ use heel::{
     SandboxConfigBuilder, SecurityConfigBuilder, WriteDenylist,
 };
 use serde::{Deserialize, Serialize};
+use stow_shim::{REAL_CC_ENV, REAL_CXX_ENV, WrapperRole};
 use stow_types::env_name;
 use stow_types::error::Context;
 
@@ -253,7 +254,7 @@ fn is_16_lower_hex(s: &str) -> bool {
 /// Execute `stow test-runner <executable> [args...]` (invoked via
 /// `stow-test-runner` as Cargo's `target.<triple>.runner`).
 ///
-/// Passes through directly with zero runtime overhead when already inside a
+/// Runs without an additional sandbox when already inside a
 /// stow sandbox, when invoked by a non-test command (`cargo run` / `cargo
 /// bench`), or when `[test_sandbox] mode = "off"` / `STOW_TEST_SANDBOX=off`.
 ///
@@ -265,15 +266,15 @@ pub fn run_test_runner(args: &WrapperCommandArgs) -> stow_types::error::Result<E
     let env = SessionEnv::of_this_process()?;
     let exe_path = PathBuf::from(&args.executable);
     if already_in_sandbox(&env) {
-        return run_passthrough(&args.executable, &args.wrapped_args);
+        return run_passthrough(args, &env);
     }
     let parent_image = parent_process_image();
     if !is_test_invocation(&exe_path, &args.wrapped_args, parent_image.as_deref()) {
-        return run_passthrough(&args.executable, &args.wrapped_args);
+        return run_passthrough(args, &env);
     }
     let config = crate::config::load_test_sandbox_config(&env)?;
     if config.mode == TestSandboxMode::Off {
-        return run_passthrough(&args.executable, &args.wrapped_args);
+        return run_passthrough(args, &env);
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -281,17 +282,57 @@ pub fn run_test_runner(args: &WrapperCommandArgs) -> stow_types::error::Result<E
         .enable_all()
         .build()
         .wrap_err("build runtime for test sandbox")?;
-    runtime.block_on(run_sandboxed_test(&exe_path, &args.wrapped_args, &config))
+    runtime.block_on(run_sandboxed_test(
+        &exe_path,
+        &args.wrapped_args,
+        &config,
+        &env,
+    ))
+}
+
+/// Cargo passes its build environment to targets too. A target can outlive
+/// Cargo, and `CMake` persists its launchers even beyond the target's lifetime.
+fn build_only(name: &OsStr, value: &OsStr) -> bool {
+    if env_name::eq_any(name, &[crate::STOW_SESSION_ENV, REAL_CC_ENV, REAL_CXX_ENV]) {
+        return true;
+    }
+    if env_name::eq(name, "COMPILER_PATH") {
+        // mold::write_linker_selection sets one directory. A search list
+        // belongs to the user even if it includes that directory.
+        return Path::new(value).ends_with("stow/tools/mold/bin")
+            && std::env::split_paths(value).count() == 1;
+    }
+    let role = if env_name::eq_any(
+        name,
+        &["CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"],
+    ) {
+        WrapperRole::CcLauncher
+    } else if env_name::eq(name, "CC") || env_name::starts_with(name, "CC_") {
+        WrapperRole::Cc
+    } else if env_name::eq(name, "CXX") || env_name::starts_with(name, "CXX_") {
+        WrapperRole::Cxx
+    } else if env_name::eq(name, "RUSTC_WRAPPER") {
+        WrapperRole::Rustc
+    } else {
+        return false;
+    };
+    WrapperRole::from_program(Path::new(value)) == Some(role)
 }
 
 fn run_passthrough(
-    executable: &OsString,
-    wrapped_args: &[OsString],
+    args: &WrapperCommandArgs,
+    env: &SessionEnv,
 ) -> stow_types::error::Result<ExitStatus> {
-    std::process::Command::new(executable)
-        .args(wrapped_args)
+    let mut command = std::process::Command::new(&args.executable);
+    for (name, value) in env.environ() {
+        if build_only(name, value) {
+            command.env_remove(name);
+        }
+    }
+    command
+        .args(&args.wrapped_args)
         .status()
-        .wrap_err_with(|| format!("spawn {}", Path::new(executable).display()))
+        .wrap_err_with(|| format!("spawn {}", Path::new(&args.executable).display()))
 }
 
 fn parent_process_image() -> Option<PathBuf> {
@@ -305,8 +346,9 @@ async fn run_sandboxed_test(
     exe: &Path,
     wrapped_args: &[OsString],
     config: &TestSandboxConfig,
+    env: &SessionEnv,
 ) -> stow_types::error::Result<ExitStatus> {
-    let cwd = std::env::current_dir().wrap_err("resolve current directory for test sandbox")?;
+    let cwd = env.cwd();
     let exe_str = exe
         .to_str()
         .ok_or_else(|| {
@@ -334,27 +376,27 @@ async fn run_sandboxed_test(
     })?;
 
     if config.offline {
-        let builder = configure_builder(SandboxConfigBuilder::default(), exe, &cwd, config)?;
+        let builder = configure_builder(SandboxConfigBuilder::default(), exe, env, config)?;
         let sandbox = create_sandbox(builder.build(), config.mode).await?;
-        run_in_sandbox(&sandbox, &exe_str, &args_str, &cwd, &audit_dir, config).await
+        run_in_sandbox(&sandbox, &exe_str, &args_str, cwd, &audit_dir, config).await
     } else {
         let log = NetworkAuditLog::rolling_daily(&audit_dir, config.audit_files)
             .map_err(|error| stow_types::stow_error!("open the network audit log: {error}"))?;
         let builder = configure_builder(
             SandboxConfigBuilder::default().network(Audited::new(AllowAll, log)),
             exe,
-            &cwd,
+            env,
             config,
         )?;
         let sandbox = create_sandbox(builder.build(), config.mode).await?;
-        run_in_sandbox(&sandbox, &exe_str, &args_str, &cwd, &audit_dir, config).await
+        run_in_sandbox(&sandbox, &exe_str, &args_str, cwd, &audit_dir, config).await
     }
 }
 
 fn configure_builder<N: NetworkPolicy>(
     mut builder: SandboxConfigBuilder<N, heel::IpcUnconfigured>,
     exe: &Path,
-    cwd: &Path,
+    env: &SessionEnv,
     config: &TestSandboxConfig,
 ) -> stow_types::error::Result<SandboxConfigBuilder<N, heel::IpcUnconfigured>> {
     builder = builder
@@ -364,18 +406,7 @@ fn configure_builder<N: NetworkPolicy>(
         .allow_loopback_outbound(!cfg!(windows) || !config.offline);
 
     let mut grants: Vec<(PathBuf, Access)> = Vec::new();
-    collect_common_test_grants(exe, cwd, config, &mut grants);
-
-    let mut env_names =
-        test_env_names(std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()));
-    for extra in &config.env {
-        if !env_names
-            .iter()
-            .any(|existing| env_name::eq(existing, extra))
-        {
-            env_names.push(extra.clone());
-        }
-    }
+    collect_common_test_grants(exe, env.cwd(), config, &mut grants);
 
     match config.mode {
         TestSandboxMode::Protect => {
@@ -422,9 +453,8 @@ fn configure_builder<N: NetworkPolicy>(
                     .writable_file_system(false)
                     .security(SecurityConfig::strict())
                     .identity(crate::sandbox::stow_identity()?);
-                collect_windows_read_grants(cwd, config, &mut grants);
+                collect_windows_read_grants(env.cwd(), config, &mut grants);
             }
-            let _ = cwd;
             collect_pure_write_grants(config, &mut grants)?;
         }
         TestSandboxMode::Off => {
@@ -432,7 +462,7 @@ fn configure_builder<N: NetworkPolicy>(
         }
     }
 
-    builder = builder.env_passthroughs(env_names);
+    builder = builder.env_passthroughs(test_env_names(env, &config.env));
 
     let requests = grants.into_iter().map(|(path, access)| {
         let req = if access.can_write() {
@@ -658,21 +688,22 @@ fn collect_windows_read_grants(
     }
 }
 
-/// Host variables passed through to a sandboxed test: everything except
-/// credential variables, proxy variables (heel sets its own proxy), and
-/// temporary-directory variables (heel directs `TMPDIR` to the sandbox's own
-/// writable working directory).
-fn test_env_names(names: impl Iterator<Item = String>) -> Vec<String> {
-    names
+/// Explicit passthroughs can extend the sandbox defaults, but must not
+/// reintroduce the outer build's session or compiler shims.
+fn test_env_names(env: &SessionEnv, extra: &[String]) -> Vec<String> {
+    env.environ()
+        .iter()
+        .filter(|(name, value)| !build_only(name, value))
+        .filter_map(|(name, _)| name.to_str())
         .filter(|name| {
-            !crate::isolation::is_credential_variable(name)
-                && !["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
-                    .iter()
-                    .any(|proxy| name.eq_ignore_ascii_case(proxy))
-                && !["TMPDIR", "TEMP", "TMP"]
-                    .iter()
-                    .any(|tmp| env_name::eq(name, tmp))
+            extra.iter().any(|key| env_name::eq(name, key))
+                || (!crate::isolation::is_credential_variable(name)
+                    && !["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
+                        .iter()
+                        .any(|proxy| name.eq_ignore_ascii_case(proxy))
+                    && !env_name::eq_any(name, &["TMPDIR", "TEMP", "TMP"]))
         })
+        .map(str::to_owned)
         .collect()
 }
 
@@ -830,8 +861,41 @@ mod tests {
     }
 
     #[test]
+    fn only_stow_build_wiring_is_removed_from_targets() {
+        let managed = "local/stow/tools/mold/bin";
+        let mixed = std::env::join_paths(["custom/bin", managed]).unwrap();
+        assert!(!build_only(OsStr::new("COMPILER_PATH"), &mixed));
+        for (name, value) in [
+            ("CC_aarch64_apple_darwin", "shims/stow-cc"),
+            ("CXX_x86_64_pc_windows_msvc", "shims/stow-cxx.exe"),
+            ("CMAKE_C_COMPILER_LAUNCHER", "shims/stow-cc-launcher"),
+            ("CMAKE_CXX_COMPILER_LAUNCHER", "shims/stow-cc-launcher.exe"),
+            ("COMPILER_PATH", managed),
+            ("RUSTC_WRAPPER", "shims/stow-rustc-wrapper"),
+            (REAL_CC_ENV, "clang"),
+            (REAL_CXX_ENV, "clang++"),
+            (crate::STOW_SESSION_ENV, "session"),
+        ] {
+            assert!(build_only(name.as_ref(), value.as_ref()), "{name}");
+        }
+        for (name, value) in [
+            ("CC_aarch64_apple_darwin", "clang"),
+            ("CXX", "clang++"),
+            ("CMAKE_C_COMPILER_LAUNCHER", "ccache"),
+            ("CMAKE_CXX_COMPILER_LAUNCHER", "sccache"),
+            ("COMPILER_PATH", "custom/bin"),
+            ("RUSTC_WRAPPER", "sccache"),
+            ("CARGO", "cargo"),
+            ("STOW_CACHE_DIR", "cache"),
+            ("OTHER", "shims/stow-cc"),
+        ] {
+            assert!(!build_only(name.as_ref(), value.as_ref()), "{name}");
+        }
+    }
+
+    #[test]
     fn test_env_names_strips_credentials_proxies_and_temp_vars_while_keeping_cargo_vars() {
-        let kept = test_env_names(
+        let env = SessionEnv::new(
             [
                 "HOME",
                 "PATH",
@@ -843,10 +907,15 @@ mod tests {
                 "HTTP_PROXY",
                 "https_proxy",
                 "TMPDIR",
+                "STOW_SESSION",
             ]
             .into_iter()
-            .map(str::to_owned),
+            .map(|name| (name.into(), OsString::new()))
+            .collect(),
+            PathBuf::new(),
         );
+        let kept = test_env_names(&env, &["STOW_SESSION".to_owned()]);
+        assert!(!kept.contains(&"STOW_SESSION".to_owned()));
         assert!(kept.contains(&"HOME".to_owned()));
         assert!(kept.contains(&"CARGO_MANIFEST_DIR".to_owned()));
         assert!(kept.contains(&"CARGO_BIN_EXE_stow".to_owned()));
