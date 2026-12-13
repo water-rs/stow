@@ -175,6 +175,7 @@ pub struct Session<O = DriverFacts> {
     build: BuildFacts,
     origin: O,
     dir: SessionDir,
+    build_dir_lease: Option<crate::file_lock::FileLock>,
     /// The bookkeeping tasks the build's reports spawned, drained when the
     /// session ends (stow#618, stow#1431).
     reports: Reports,
@@ -309,15 +310,18 @@ impl<O: Origin> Session<O> {
             .map(Arc::new)
             .map_err(stow_types::error::Error::msg)
             .wrap_err("reopen the build's toolchain")?;
-        let dir = SessionDir::create(sessions, id)?;
         let config = session_config(&build, handles, id);
-        if let Some(config) = config.as_ref()
-            && stow_build_dir(config, &build.roots).is_some()
+        let build_dir_lease = if let Some(config) = config.as_ref()
+            && let Some(dir) = stow_build_dir(config, &build.roots)
         {
             handles
                 .ensure_fuse_mounted(&config.cache_dir, config.fuse)
                 .await;
-        }
+            Some(smol::unblock(move || crate::build_dirs::lease(&dir)).await?)
+        } else {
+            None
+        };
+        let dir = SessionDir::create(sessions, id)?;
         let channels = SessionChannels::new(seed, config.is_some(), origin.driver().is_some());
         let resolution_done = ResolutionDone::pending();
         let ctx = BuildContext {
@@ -370,6 +374,7 @@ impl<O: Origin> Session<O> {
             build,
             origin,
             dir,
+            build_dir_lease,
             reports: Reports::default(),
             env_cache,
             ctx,
@@ -527,6 +532,9 @@ impl<O: Origin> Session<O> {
     }
 
     fn spawn_post_session_gc(&self) {
+        if let Some(lease) = &self.build_dir_lease {
+            lease.release();
+        }
         let Some(config) = self.env_cache.config() else {
             return;
         };
@@ -1386,6 +1394,7 @@ impl Session {
             origin: facts.driver,
             dir: SessionDir::create(sessions, id).expect("create the session directory"),
             reports: Reports::default(),
+            build_dir_lease: None,
             env_cache: parts.env_cache,
             ctx: parts.ctx,
             resolution_done: parts.resolution_done,
@@ -1849,6 +1858,34 @@ mod tests {
             journals.is_empty(),
             "no miss journal file should be created"
         );
+    }
+
+    #[tokio::test]
+    async fn placed_build_directory_is_leased_until_end_or_abort() {
+        let sessions = tempfile::tempdir().expect("sessions");
+        let cache = tempfile::tempdir().expect("cache");
+        let handles = CacheDirHandles::default();
+        let root = cache.path().join(crate::build_dirs::BUILD_DIR_PARENT);
+        let dir = root.join("a0/11111111111111");
+        let mut config = config_in(cache.path());
+        config.build_dir_min_free_bytes = 0;
+        for abort in [false, true] {
+            let session = Session::open(
+                SessionId::mint(),
+                facts(&dir, Some(config.clone())).await,
+                &handles,
+                sessions.path(),
+            )
+            .await
+            .expect("open");
+            assert!(crate::build_dirs::has_active_build_lock(&root).expect("leased"));
+            if abort {
+                session.abort().await.expect("abort");
+            } else {
+                session.end().await.expect("end");
+            }
+            assert!(!crate::build_dirs::has_active_build_lock(&root).expect("released"));
+        }
     }
 
     #[tokio::test]

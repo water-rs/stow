@@ -69,6 +69,15 @@ impl FileLock {
         }
     }
 
+    /// A collector may have unlinked this file between open and lock.
+    pub fn guards_path(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        match same_file::Handle::from_path(path) {
+            Ok(current) => Ok(current == same_file::Handle::from_file(self.file.try_clone()?)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Release the lock now, for a holder that outlives its claim. Later
     /// calls and the drop do nothing.
     pub fn release(&self) {
