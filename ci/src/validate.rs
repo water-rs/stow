@@ -478,6 +478,7 @@ fn vouching_rows<'a>(
             canonical_crate_name(row.crate_name.as_str())
                 == canonical_crate_name(claim.crate_name.as_str())
                 && row.version.as_semver() == claim_version
+                && row.bundle_digest == claim.bundle_digest
                 && row.compile_key == claim.compile_key
                 && row.c_metadata.as_str() == claim.c_metadata
                 // The claim's emit set is untrusted text and it is
@@ -505,6 +506,7 @@ fn validate_consumed_claims(
     consumed: &[ConsumedArtifact],
     index_slices: &[IndexSlice],
 ) -> stow_types::error::Result<()> {
+    let withdrawals = stow_types::records::Withdrawals::load()?;
     let mut seen_compile_keys = BTreeSet::<&str>::new();
     let pinned = if consumed
         .iter()
@@ -515,6 +517,13 @@ fn validate_consumed_claims(
         BTreeSet::new()
     };
     for claim in consumed {
+        if withdrawals.contains(&claim.bundle_digest) {
+            return Err(stow_types::stow_error!(
+                "consumed withdrawn bundle {} for {}",
+                claim.bundle_digest,
+                claim.crate_name
+            ));
+        }
         if !seen_compile_keys.insert(claim.compile_key.as_str()) {
             return Err(stow_types::stow_error!(
                 "consumed claims name compile key {} twice",
@@ -746,6 +755,7 @@ pub mod tests {
             min_glibc: None,
         };
         let claim = crate::dep_scan::ConsumedArtifact {
+            bundle_digest: row.bundle_digest.clone(),
             kind: ArtifactKind::BuildScript,
             crate_name: task.crate_name.to_string(),
             crate_version: task.version.to_string(),
@@ -807,6 +817,7 @@ pub mod tests {
     /// The claim a build makes for having been served `row`.
     fn claim_for(row: &stow_types::index::ArtifactIndexRow) -> crate::dep_scan::ConsumedArtifact {
         crate::dep_scan::ConsumedArtifact {
+            bundle_digest: row.bundle_digest.clone(),
             kind: row.artifact_kind.clone(),
             crate_name: row.crate_name.to_string(),
             crate_version: row.version.to_string(),
@@ -817,6 +828,21 @@ pub mod tests {
             emit: row.emit.clone(),
             invocations: [row.unit_shape.invocation].into(),
         }
+    }
+
+    #[test]
+    fn a_replacement_digest_cannot_vouch_for_a_consumed_bundle() {
+        use crate::consume::test_support::{index_slice, itoa_row, twin_row, twinned_host_task};
+        let old = itoa_row();
+        let mut new = itoa_row();
+        new.bundle_digest = stow_types::registry::sha256_digest(b"rebuilt");
+        assert_ne!(new.bundle_digest, old.bundle_digest);
+        let claims = [claim_for(&twin_row()), claim_for(&old)];
+        let closure = closure(&[("serde", "1.0.229"), ("itoa", "1.0.18")]);
+        let task = twinned_host_task();
+        let current = [index_slice(vec![twin_row(), new])];
+        super::validate_consumed_claims(&task, &closure, &claims, &current)
+            .expect_err("old dependency vouched for by different bundle bytes");
     }
 
     /// #1415 result A: the pinned twin's unit is claimed and the twin's own

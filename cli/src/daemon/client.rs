@@ -2067,6 +2067,7 @@ mod tests {
             assert_eq!(
                 probed,
                 super::WrapperRequest::DepInfoProbed(super::DepInfoProbed {
+                    mir_digest: None,
                     dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
                     error: None,
                 })
@@ -2120,6 +2121,7 @@ mod tests {
 
         let second = stream
             .dep_info_probed(super::DepInfoProbed {
+                mir_digest: None,
                 dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
                 error: None,
             })
@@ -2131,6 +2133,7 @@ mod tests {
 
         let rejected = stream
             .dep_info_probed(super::DepInfoProbed {
+                mir_digest: None,
                 dep_info: None,
                 error: Some("err".to_owned()),
             })

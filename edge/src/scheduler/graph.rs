@@ -796,6 +796,8 @@ pub struct MintedPass {
 pub(super) struct ValidatedSubmission<'a> {
     tree: &'a SubmissionTree,
     ids: Vec<IdKeys>,
+    /// Existing, met edges proving a retained node still has all its shapes.
+    covered: std::collections::HashSet<IdKey>,
 }
 
 impl<'a> ValidatedSubmission<'a> {
@@ -821,6 +823,7 @@ impl<'a> ValidatedSubmission<'a> {
     /// carries (stow#1481, stow#1593).
     pub(super) fn logged(tree: &'a SubmissionTree) -> Result<Self, QueueError> {
         Ok(Self {
+            covered: std::collections::HashSet::new(),
             tree,
             ids: Graph::validate_tree(tree)?,
         })
@@ -1735,21 +1738,45 @@ pub(super) const COMPACT_FLOOR: usize = 1_024;
 impl Graph {
     /// The published rows a merge of `validated` reads, added to
     /// `needs`: the key of every tree node the graph does not hold yet
-    /// and the key of every dependency of such a node, less the keys the
-    /// changes since the last snapshot already answer. A caller reads
+    /// and every dependency of such a node, plus retained publications
+    /// for which no met edge proves coverage. The overlay answers keys
+    /// changed since the last snapshot without a read. A caller reads
     /// them from the table and hands the answer to
     /// [`Self::merge_validated`] against the graph as it stands now.
     pub(super) fn merge_needs(
         &self,
-        validated: &ValidatedSubmission<'_>,
+        validated: &mut ValidatedSubmission<'_>,
         needs: &mut PublishedNeeds,
     ) {
-        let ValidatedSubmission { tree, ids } = validated;
+        let ValidatedSubmission { tree, ids, covered } = validated;
+        // A slice report maintains the met bits even after a dependency
+        // leaves the queue. Reuse those proofs on duplicate trees. Bound
+        // the walk by the submitted edges, including for bare task copies.
+        for (sub, keys) in tree.nodes.iter().zip(ids.iter()) {
+            let Some(owner) = self.find_key(keys.key) else {
+                continue;
+            };
+            if sub.deps.is_empty() || sub.deps.len() != usize::from(self.node(owner).edges_len) {
+                continue;
+            }
+            for edge in self.edge_range(owner) {
+                let dep = self.edges.dep(edge);
+                if self.edges.met(edge) && self.node(dep).status == Status::Published {
+                    let own = self.own_mask(dep);
+                    if self.edges.required(edge) & own == own {
+                        covered.insert(self.node(dep).key);
+                    }
+                }
+            }
+        }
         let slice_of = |sub: &SubmissionNode| {
             self.slice_lookup(sub.target.as_str(), sub.rustc_version.as_str())
         };
-        for (sub, keys) in tree.nodes.iter().zip(ids) {
-            if self.find_key(keys.key).is_some() {
+        for (sub, keys) in tree.nodes.iter().zip(ids.iter()) {
+            if let Some(ix) = self.find_key(keys.key) {
+                if self.node(ix).status == Status::Published && !covered.contains(&keys.key) {
+                    self.want_published(needs, keys.key, || slice_of(sub));
+                }
                 continue;
             }
             self.want_published(needs, keys.key, || slice_of(sub));
@@ -1787,6 +1814,24 @@ impl Graph {
         self.published
             .get(key)
             .map_or_else(|| base.mask(key, slice), Ok)
+    }
+
+    // Owners keep a published dependency alive after the index retires it.
+    // Reuse its edges, but restore queue state only on a validated submission
+    // that supplies its dependency digest again.
+    fn needs_rebuild(
+        &self,
+        ix: u32,
+        key: &IdKey,
+        base: &mut impl PublishedSource,
+    ) -> Result<bool, QueueError> {
+        let node = self.node(ix);
+        if node.status != Status::Published {
+            return Ok(false);
+        }
+        let mask = self.published_mask(key, base, || Some((node.target, node.rustc)))?;
+        let own = self.own_mask(ix);
+        Ok(mask & own != own)
     }
 
     /// The slice the index files `target` and `rustc` under, when the
@@ -1842,7 +1887,7 @@ impl Graph {
         now: i64,
         base: &mut impl PublishedSource,
     ) -> Result<MergeReport, QueueError> {
-        let ValidatedSubmission { tree, ids } = validated;
+        let ValidatedSubmission { tree, ids, covered } = validated;
         let lane = Lane::from_source(tree.source);
         let priority = queue::source_priority(tree.source);
         let mut report = MergeReport::default();
@@ -1852,6 +1897,24 @@ impl Graph {
         let mut fresh = Vec::new();
         for (sub, keys) in tree.nodes.iter().zip(ids) {
             if let Some(ix) = self.find_key(keys.key) {
+                if !covered.contains(&keys.key) && self.needs_rebuild(ix, &keys.key, base)? {
+                    let priority_id = self.priorities.intern(priority);
+                    let slot = self.alloc_state(State::new(now, now, priority_id, sub.downloads));
+                    let node = self.node_mut(ix);
+                    node.state = slot;
+                    node.flags.set_lane(lane);
+                    self.set_status(ix, Status::Pending);
+                    self.refresh_blocked(ix);
+                    report
+                        .digests
+                        .push((slot, digest_bytes(&sub.dependency_identity)));
+                    report.inserted += 1;
+                    report.unpublished.push(sub.task_id.clone());
+                    node_ixs.push(ix);
+                    is_fresh.push(false);
+                    continue;
+                }
+                report.merged += 1;
                 if self.node(ix).status.has_state() {
                     // A node reached from several entry points takes
                     // the highest priority; its first-requested instant
@@ -1874,7 +1937,6 @@ impl Graph {
                 }
                 node_ixs.push(ix);
                 is_fresh.push(false);
-                report.merged += 1;
                 if self.node(ix).status != Status::Published {
                     report.unpublished.push(sub.task_id.clone());
                 }
@@ -2002,24 +2064,31 @@ impl Graph {
         })
     }
 
-    /// Whether merging a validated tree adds a node or raises its
-    /// downloads or priority. A no-op resubmission needs no log row.
-    pub(super) fn merge_changes(&self, validated: &ValidatedSubmission<'_>) -> bool {
-        let ValidatedSubmission { tree, ids } = validated;
+    /// Whether merging a validated tree adds or requeues a node or
+    /// raises its downloads or priority. A no-op resubmission needs no log row.
+    pub(super) fn merge_changes(
+        &self,
+        validated: &ValidatedSubmission<'_>,
+        base: &mut impl PublishedSource,
+    ) -> Result<bool, QueueError> {
+        let ValidatedSubmission { tree, ids, covered } = validated;
         let priority = queue::source_priority(tree.source);
         for (sub, keys) in tree.nodes.iter().zip(ids) {
             let Some(ix) = self.find_key(keys.key) else {
-                return true;
+                return Ok(true);
             };
+            if !covered.contains(&keys.key) && self.needs_rebuild(ix, &keys.key, base)? {
+                return Ok(true);
+            }
             if !self.node(ix).status.has_state() {
                 continue;
             }
             let state = self.state(ix);
             if sub.downloads > state.downloads || self.priorities.at(state.priority) < priority {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     /// One fresh node's edge list — `merge`'s second pass.
@@ -8111,6 +8180,36 @@ mod tests {
             .expect("claim");
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].task_id, id("c"));
+    }
+
+    #[test]
+    fn resubmitting_a_retired_dependency_restores_one_claimable_slot() {
+        for base in [None, Some(1)] {
+            let mut graph = Graph::default();
+            let tree = chain();
+            graph.merge(&tree, 0).expect("merge");
+            publish(&mut graph, "c");
+            assert!(is_ready(&graph, "b"));
+            let retired = if base.is_some() { &["c"][..] } else { &[] };
+            report(&mut graph, base, 2, &[], retired).expect("withdraw");
+            assert!(!graph.is_published(&id("c")));
+            assert!(!is_ready(&graph, "b"));
+            let edges = graph.edges.len();
+            let revived = graph.merge(&tree, 50_000).expect("submit again");
+            assert_eq!(revived.inserted, 1);
+            assert_eq!(revived.digests.len(), 1);
+            assert_eq!(graph.merge(&tree, 50_001).expect("duplicate").inserted, 0);
+            assert_eq!(graph.edges.len(), edges);
+            let claimed = graph
+                .claim(&claim_settings(45, 16), 60_000, u32::MAX)
+                .expect("claim");
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].task_id, id("c"));
+            let payload = graph.claimed_payload(&claimed[0]).expect("restored digest");
+            assert_eq!(payload.task_id, tree.nodes[0].task_id);
+            publish(&mut graph, "c");
+            assert!(is_ready(&graph, "b"));
+        }
     }
 
     #[test]

@@ -408,6 +408,9 @@ pub struct Plan {
 /// probe requested by [`Answer::DepInfoProbe`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DepInfoProbed {
+    /// Digest of the compiler output requested alongside dep-info.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mir_digest: Option<[u8; 32]>,
     /// Raw UTF-8 contents of the `.d` dep-info file written by the
     /// sandboxed `rustc --emit=dep-info` probe, or `None` when the probe
     /// failed or could not run.
@@ -1179,12 +1182,14 @@ mod tests {
         assert_eq!(round_trip(&probe), probe);
 
         let ok_probed = Request::DepInfoProbed(DepInfoProbed {
+            mir_digest: None,
             dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
             error: None,
         });
         assert_eq!(round_trip(&ok_probed), ok_probed);
 
         let err_probed = Request::DepInfoProbed(DepInfoProbed {
+            mir_digest: None,
             dep_info: None,
             error: Some("probe exited with status 1".to_owned()),
         });

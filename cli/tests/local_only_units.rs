@@ -2410,6 +2410,11 @@ fn reexported_macro_rediscovers_directory_members() {
     };
     check("0", false);
     check("0", true);
+    std::fs::create_dir(assets.join("icons")).unwrap();
+    check("1", false);
+    check("1", true);
+    std::fs::remove_dir(assets.join("icons")).unwrap();
+    check("0", true);
     std::fs::write(assets.join("index.html"), "one").unwrap();
     check("1", false);
     std::fs::write(assets.join("app.js"), "two").unwrap();
@@ -2417,6 +2422,46 @@ fn reexported_macro_rediscovers_directory_members() {
     check("2", true);
     std::fs::remove_file(assets.join("app.js")).unwrap();
     check("1", true);
+}
+
+#[test]
+fn reexported_macro_observes_metadata_without_a_content_change() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("timestamps");
+    write_project(
+        &project,
+        scenario.cargo_home.path(),
+        "timestamps",
+        r#"include_dir = { version = "=0.7.4", features = ["metadata"] }"#,
+        "",
+    );
+    std::fs::create_dir(project.join("assets")).unwrap();
+    let input = std::fs::File::create(project.join("assets/index.html")).unwrap();
+    std::fs::write(
+        project.join("src/lib.rs"),
+        include_str!("fixtures/cache-inputs/asset_metadata.rs"),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/main.rs"),
+        r#"fn main() { println!("{}", timestamps::modified()); }"#,
+    )
+    .unwrap();
+    for seconds in [1_700_000_000, 1_700_100_000] {
+        input
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+        let (output, target) = scenario.build(
+            &project,
+            &["build", "--offline"],
+            &[("CARGO_INCREMENTAL", "0")],
+        );
+        assert_eq!(
+            run_built_bin(&target, "debug", "timestamps"),
+            seconds.to_string()
+        );
+        assert!(!logged(&stderr_of(&output), SERVED_LOCALLY, "timestamps"));
+    }
 }
 
 #[test]

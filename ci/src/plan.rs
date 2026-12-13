@@ -856,6 +856,7 @@ mod tests {
         let scanned = vec![rand_core];
 
         let served = vec![crate::dep_scan::ConsumedArtifact {
+            bundle_digest: stow_types::registry::sha256_digest(b"test"),
             kind: ArtifactKind::Rlib,
             crate_name: "getrandom".to_owned(),
             crate_version: "0.2.17".to_owned(),
