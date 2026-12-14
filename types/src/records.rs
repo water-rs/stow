@@ -49,6 +49,25 @@ impl Withdrawals {
         Ok(Self(digests))
     }
 
+    /// Whether a marker can still vouch for this artifact.
+    #[must_use]
+    pub fn excludes_record(&self, record: &ArtifactRecord) -> bool {
+        self.contains(&record.bundle_digest)
+            || (record.output_instance.is_none()
+                && (record.has_native
+                    || !record.dependency_c_metadata_json.entries().is_empty()
+                    || !record.dependency_task_ids.is_empty()))
+    }
+
+    /// Exclude an unbound dependency even on an otherwise idle slice.
+    #[must_use]
+    pub fn excludes_row(&self, row: &ArtifactIndexRow) -> bool {
+        self.contains(&row.bundle_digest)
+            || (row.output_instance.is_none()
+                && (!row.dependency_c_metadata_json.entries().is_empty()
+                    || !row.dependency_task_ids.is_empty()))
+    }
+
     /// Whether to exclude this digest from a signed slice or marker.
     #[must_use]
     pub fn contains(&self, digest: &str) -> bool {
@@ -421,6 +440,7 @@ pub fn missing_records_error(task_id: &str) -> String {
 #[must_use]
 pub fn record_to_index_row(record: &ArtifactRecord) -> ArtifactIndexRow {
     ArtifactIndexRow {
+        output_instance: record.output_instance.clone(),
         crate_name: record.crate_name.clone(),
         version: record.version.clone(),
         features_json: record.features_json.clone(),

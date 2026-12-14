@@ -502,6 +502,7 @@ pub fn seed_index_slice(
                 .get(&package)
                 .unwrap_or_else(|| panic!("{package} is not resolved by the project"));
             ArtifactIndexRow {
+                output_instance: None,
                 crate_name: CrateName::parse(package).expect("crate name"),
                 version: CrateVersion::new(resolved.version.clone()),
                 features_json: FeaturesJson::canonicalize(resolved.features.clone())

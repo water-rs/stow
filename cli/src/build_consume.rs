@@ -273,7 +273,11 @@ async fn verified_bundle(
     verify::verify_bundle_signature(&config.0, &bundle)
         .await
         .map_err(StageFailure::Unverifiable)?;
-    if bundle.manifest.config.compile_key != row.compile_key
+    if row
+        .output_instance
+        .as_ref()
+        .is_some_and(|digest| digest != &bundle.manifest.config.output_instance())
+        || bundle.manifest.config.compile_key != row.compile_key
         || bundle.manifest.config.dependency_c_metadata_json != row.dependency_c_metadata_json
     {
         return Err(StageFailure::Unverifiable(stow_types::stow_error!(

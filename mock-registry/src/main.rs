@@ -3255,6 +3255,7 @@ mod tests {
                 row_count: 1,
             },
             rows: vec![ArtifactIndexRow {
+                output_instance: None,
                 crate_name: CrateName::parse("serde").expect("name"),
                 version: "1.0.0".parse().expect("version"),
                 features_json: FeaturesJson::default(),

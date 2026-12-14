@@ -25,6 +25,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use stow_types::records::{BuildRecords, LocalProcMacro};
 
+pub mod rebuild;
+
 use clap::{Args, Subcommand};
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use keyring_core::api::CredentialStoreApi;
@@ -1269,7 +1271,7 @@ where
         delta
             .new_records
             .artifacts
-            .retain(|record| !withdrawals.contains(&record.bundle_digest));
+            .retain(|record| !withdrawals.excludes_record(record));
     }
     Ok(ExportPass {
         slices: merge_exports(
@@ -1409,7 +1411,7 @@ fn merge_exports(
                 .rows
                 .iter()
                 .chain(&slice.index.build_scripts)
-                .any(|r| withdrawals.contains(&r.bundle_digest))
+                .any(|r| withdrawals.excludes_row(r))
         })
         .map(|(key, _)| key.clone())
         .collect();
@@ -1474,7 +1476,7 @@ fn merge_exports(
             // resurrect an older occupant of the same tag.
             rows: merged
                 .into_values()
-                .filter(|r| !withdrawals.contains(&r.bundle_digest))
+                .filter(|r| !withdrawals.excludes_row(r))
                 .collect(),
             folded: folded.into_iter().collect(),
             prev_slice,
@@ -1813,11 +1815,11 @@ fn promote_pass(
             slice
                 .index
                 .rows
-                .retain(|row| !withdrawals.contains(&row.bundle_digest));
+                .retain(|row| !withdrawals.excludes_row(row));
             slice
                 .index
                 .build_scripts
-                .retain(|row| !withdrawals.contains(&row.bundle_digest));
+                .retain(|row| !withdrawals.excludes_row(row));
             let count = u64::try_from(slice.index.rows.len()).expect("slice length fits u64");
             discarded_rows += slice.index.header.row_count - count;
             slice.index.header.row_count = count;
@@ -3519,9 +3521,45 @@ mod tests {
         }
     }
 
-    fn record(task_id: &str) -> ArtifactRecord {
+    #[test]
+    fn unbound_dependencies_retire_on_idle_and_full_folds() {
+        let withdrawals = stow_types::records::Withdrawals::default();
+        let mut old = record("aaaa1111");
+        old.output_instance = None;
+        assert!(!withdrawals.excludes_record(&old));
+        assert!(!withdrawals.excludes_row(&record_to_index_row(&old)));
+        old.dependency_task_ids.push("child".to_owned());
+        assert!(withdrawals.excludes_record(&old));
+        assert!(withdrawals.excludes_row(&record_to_index_row(&old)));
+        let mut replacement = old.clone();
+        replacement.output_instance = Some("b".repeat(64));
+        assert!(!withdrawals.excludes_record(&replacement));
+        assert!(!withdrawals.excludes_row(&record_to_index_row(&replacement)));
+        let rustc = WireRustcVersion::parse(RUSTC).unwrap();
+        let tag = records_tag(RUSTC, "aaaa1111", build(10));
+        for full in [false, true] {
+            let prev = prev_index(vec![record_to_index_row(&old)], 7);
+            let pass = block_on(export_pass(
+                &[folded_tag(TARGET, RUSTC), tag.clone()],
+                pull_only_prev(prev, BTreeSet::from([tag.clone()])),
+                pull_records_by_tag(BTreeMap::from([(tag.clone(), vec![old.clone()])])),
+                full,
+                &rustc,
+            ))
+            .unwrap();
+            let slice = target_slice(&pass);
+            assert_eq!(
+                slice.index.rows,
+                [] as [stow_types::index::ArtifactIndexRow; 0]
+            );
+            assert_eq!(slice.index.header.generation, 8);
+        }
+    }
+
+    pub(super) fn record(task_id: &str) -> ArtifactRecord {
         let c_metadata = CMetadata::parse(task_id).expect("c_metadata");
         ArtifactRecord {
+            output_instance: Some("a".repeat(64)),
             dependency_task_ids: Vec::new(),
             compile_key: format!("key-{task_id}"),
             c_metadata,
@@ -3574,7 +3612,7 @@ mod tests {
         ArtifactIndex::decode(&base.encoded).unwrap()
     }
 
-    fn prev_index(rows: Vec<ArtifactIndexRow>, generation: i64) -> ArtifactIndex {
+    pub(super) fn prev_index(rows: Vec<ArtifactIndexRow>, generation: i64) -> ArtifactIndex {
         ArtifactIndex {
             header: ArtifactIndexHeader {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,

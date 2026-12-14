@@ -876,6 +876,7 @@ mod tests {
             .iter()
             .flat_map(|node| {
                 [UnitKind::Linked, UnitKind::Unlinked].map(|kind| ArtifactIndexRow {
+                    output_instance: None,
                     crate_name: node.crate_name.clone(),
                     version: node.version.clone(),
                     features_json: node.features_json.clone(),

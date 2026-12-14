@@ -148,6 +148,9 @@ pub fn build_artifact_records(
 
         for unit_shape in plan.unit_shape.invocation_shapes(plan.shared_invocations) {
             records.push(ArtifactRecord {
+                output_instance: Some(crate::bundle::outputs_instance_digest(
+                    plan.outputs.iter().map(|o| o.bundle_file.sha256.as_str()),
+                )),
                 compile_key: plan.compile_key.clone(),
                 c_metadata: plan.c_metadata.clone(),
                 extra_filename: plan.extra_filename.clone(),

@@ -232,7 +232,7 @@ async fn stage_candidates(
     let distinct = dedup_candidates(
         candidates
             .into_iter()
-            .filter(|(_, row)| !withdrawals.contains(&row.bundle_digest))
+            .filter(|(_, row)| !withdrawals.excludes_row(row))
             .collect(),
     );
     let candidate_count = distinct.len();
@@ -561,6 +561,7 @@ pub mod test_support {
         side: UnitSide,
     ) -> ArtifactIndexRow {
         ArtifactIndexRow {
+            output_instance: Some("a".repeat(64)),
             dependency_task_ids: Vec::new(),
             crate_name: CrateName::parse(name).unwrap(),
             version: CrateVersion::new(semver::Version::parse(version).unwrap()),

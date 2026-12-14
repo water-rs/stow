@@ -271,6 +271,10 @@ pub struct ArtifactIndexRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub min_glibc: Option<crate::glibc::GlibcVersion>,
+    /// Digest of the verified output set signed by the binding-aware
+    /// publisher. Only a unit with no dependency inputs may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_instance: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -815,6 +819,7 @@ mod tests {
 
     fn row(c_metadata: &str) -> ArtifactIndexRow {
         ArtifactIndexRow {
+            output_instance: None,
             crate_name: CrateName::parse("serde").expect("crate name"),
             version: CrateVersion::new(Version::new(1, 0, 219)),
             features_json: FeaturesJson::canonicalize(vec!["default".to_owned()])

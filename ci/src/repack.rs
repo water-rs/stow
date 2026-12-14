@@ -165,10 +165,7 @@ impl Sweeper<'_> {
             .filter(|record| seen.insert(record.oci_reference.as_str()))
             .collect::<Vec<_>>();
 
-        if live
-            .iter()
-            .any(|r| self.withdrawals.contains(&r.bundle_digest))
-        {
+        if live.iter().any(|r| self.withdrawals.excludes_record(r)) {
             tracing::warn!(%task_id,"refusing to repack withdrawn input");
             return Ok(0);
         }

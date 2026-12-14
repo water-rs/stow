@@ -654,7 +654,8 @@ fn validate_consumed_claims(
                 closure.package_count()
             ));
         }
-        let vouching = vouching_rows(claim, &claim_version, index_slices);
+        let mut vouching = vouching_rows(claim, &claim_version, index_slices);
+        vouching.retain(|(_, row)| !withdrawals.excludes_row(row));
         if vouching.is_empty() {
             return Err(stow_types::stow_error!(
                 "consumed artifact {} {} (compile_key {}, c_metadata {}, target {}) matches no row of the signed index — a cache hit the index does not vouch for is a dropped compile",
@@ -831,6 +832,7 @@ pub mod tests {
         let task = task();
         let library = planned("demo", "1.0.0");
         let row = stow_types::index::ArtifactIndexRow {
+            output_instance: Some("a".repeat(64)),
             crate_name: library.crate_name.clone(),
             version: library.crate_version.clone(),
             features_json: library.features_json.clone(),

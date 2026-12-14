@@ -526,6 +526,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
     // The index row: the unit's recorded identity, addressed by the
     // exact `c_metadata` the wrapper looks up.
     let row = ArtifactIndexRow {
+        output_instance: None,
         crate_name: unit.crate_name.parse().expect("crate name"),
         version: unit.crate_version.parse().expect("crate version"),
         features_json: wire_string(&unit.features_json),
@@ -824,6 +825,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
         .expect("assemble superset bundle");
         let superset_bundle_digest = sha256_digest(&superset_bundle_bytes);
         let superset_row = ArtifactIndexRow {
+            output_instance: None,
             crate_name: oc_unit.crate_name.parse().expect("crate name"),
             version: oc_unit.crate_version.parse().expect("crate version"),
             features_json: wire_string(&oc_unit.features_json),

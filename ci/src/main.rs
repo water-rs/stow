@@ -356,7 +356,7 @@ async fn published_manifest(
         .records
         .artifacts
         .iter()
-        .any(|a| withdrawals.contains(&a.bundle_digest))
+        .any(|a| withdrawals.excludes_record(a))
     {
         tracing::warn!(task_id=%task.task_id,"published marker references withdrawn bytes, rebuilding");
         return Ok(None);

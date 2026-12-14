@@ -194,6 +194,7 @@ pub fn traced(
         crate::Command::Maintenance(_) => &[],
         crate::Command::Watchdog(a) if !a.dry_run => &[],
         crate::Command::Preheat(a) => match &a.command {
+            crate::preheat::PreheatCommand::RebuildInputs(a) if a.yes => &[],
             crate::preheat::PreheatCommand::Binary(a) if a.yes => &[],
             crate::preheat::PreheatCommand::TopBinaries(a) if a.yes => &[],
             crate::preheat::PreheatCommand::Missed(a) if a.yes => &[],
