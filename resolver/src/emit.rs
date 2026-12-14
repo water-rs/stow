@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use cargo::CargoResult;
 use cargo::core::PackageId;
+use cargo::core::PackageIdSpecQuery;
 use cargo::core::compiler::CompileKind;
 use cargo::core::dependency::DepKind;
-use cargo::core::resolver::features::{FeaturesFor, PackageFeaturesKey};
+use cargo::core::resolver::features::FeaturesFor;
 use cargo::core::{Package, PackageSet, Workspace};
 
 use crate::edges::SideEdge;
@@ -74,7 +75,7 @@ fn dep_platform(
 pub fn emit_units(
     ws: &Workspace<'_>,
     pkg_set: &PackageSet<'_>,
-    specs_and_features: &[SpecsAndResolvedFeatures],
+    selection: &SpecsAndResolvedFeatures,
     requested_kinds: &[CompileKind],
     host_triple: &str,
     members_are_crates_io: bool,
@@ -126,24 +127,9 @@ pub fn emit_units(
             .ok_or_else(|| anyhow::format_err!("{id} was resolved but not downloaded"))
     };
 
-    // Multiple `specs` entries each produce their own `ResolvedFeatures`;
-    // union their activated sets and edges into one view.
-    let mut all_features: HashMap<PackageFeaturesKey, BTreeSet<String>> = HashMap::new();
-    let mut all_edges: HashMap<PackageFeaturesKey, Vec<SideEdge>> = HashMap::new();
-    for spec_f in specs_and_features {
-        for ((pkg, fk), feats) in &spec_f.resolved_features.activated_features {
-            all_features
-                .entry((*pkg, *fk))
-                .or_default()
-                .extend(feats.iter().map(std::string::ToString::to_string));
-        }
-        for (key, edges) in &spec_f.edges {
-            all_edges
-                .entry(*key)
-                .or_default()
-                .extend(edges.iter().cloned());
-        }
-    }
+    // Keep the activated features and edges of this selection together.
+    let all_features = &selection.resolved_features.activated_features;
+    let all_edges = &selection.edges;
 
     let mut visited: BTreeSet<UnitId> = BTreeSet::new();
     let mut units: Vec<StowUnit> = Vec::new();
@@ -157,6 +143,11 @@ pub fn emit_units(
 
     for member in ws.default_members() {
         let member_id = member.package_id();
+        if !selection.specs.is_empty()
+            && !selection.specs.iter().any(|spec| spec.matches(member_id))
+        {
+            continue;
+        }
         // cargo's unit graph keys a proc-macro member's lib on the host
         // with its `HostDep` features — `do_resolve` activates that side
         // whenever the resolver tracks a host split. Only the lib
@@ -225,7 +216,7 @@ pub fn emit_units(
         let pkg = pkg_by_id(pkg_id)?;
         let features: Vec<String> = all_features
             .get(&(pkg_id, fk))
-            .map_or_default(|set| set.iter().cloned().collect());
+            .map_or_default(|set| set.iter().map(ToString::to_string).collect());
         let edges: &[SideEdge] = all_edges.get(&(pkg_id, fk)).map_or(&[], Vec::as_slice);
 
         // Partition dep edges the way cargo's unit construction does:
