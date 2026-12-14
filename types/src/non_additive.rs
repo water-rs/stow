@@ -62,6 +62,10 @@ pub fn non_additive_features_in_sources(
     }
     for source in rust_sources {
         let stripped = strip_rust_comments(source);
+        scan_cfg_macros_in(&stripped, &manifest.declared, &mut direct);
+        // A conditional statement or nested helper changes an existing
+        // function even if both branches export exactly the same API.
+        scan_function_bodies(&stripped, &manifest.declared, &mut direct);
         scan_rust_source(&stripped, &manifest.declared, &mut direct);
     }
     transitive_activating_closure(&manifest.declared, direct)
@@ -286,6 +290,30 @@ fn scan_build_script_features(
             }
         }
         i += stripped[i..].chars().next().map_or(1, char::len_utf8);
+    }
+}
+
+fn scan_function_bodies(
+    source: &str,
+    declared: &BTreeMap<String, Vec<String>>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut pos = 0;
+    while pos < source.len() {
+        if starts_ident_at(source, pos, "fn")
+            && let Some(offset) = source[pos..].find(['{', ';'])
+            && let Some((body, end)) = balanced_slice(source, pos + offset, b'{', b'}')
+        {
+            for (index, _) in body.match_indices("#[") {
+                let (predicates, _, _) = consume_outer_attrs(body, index);
+                for predicate in predicates {
+                    collect_feature_literals(&predicate, declared, out);
+                }
+            }
+            pos = end;
+        } else {
+            pos += source[pos..].chars().next().map_or(1, char::len_utf8);
+        }
     }
 }
 
@@ -750,7 +778,9 @@ pub fn non_additive_features_in_package_dir(package_dir: &std::path::Path) -> BT
         build_sources.push(text);
     }
     let mut rust_sources = Vec::new();
-    collect_rs_files(package_dir, build_canon.as_deref(), &mut rust_sources);
+    if collect_rs_files(package_dir, build_canon.as_deref(), &mut rust_sources).is_err() {
+        return manifest.declared.into_keys().collect();
+    }
     let build_refs: Vec<&str> = build_sources.iter().map(String::as_str).collect();
     let rust_refs: Vec<&str> = rust_sources.iter().map(String::as_str).collect();
     non_additive_features_in_sources(&manifest_toml, &build_refs, &rust_refs)
@@ -761,15 +791,11 @@ fn collect_rs_files(
     dir: &std::path::Path,
     skip_file: Option<&std::path::Path>,
     out: &mut Vec<String>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
+        let file_type = entry.file_type()?;
         if file_type.is_dir() {
             let name = entry.file_name();
             if matches!(
@@ -778,16 +804,17 @@ fn collect_rs_files(
             ) {
                 continue;
             }
-            collect_rs_files(&path, skip_file, out);
+            collect_rs_files(&path, skip_file, out)?;
         } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
             let canon = std::fs::canonicalize(&path).ok();
             let same_as_skip =
                 skip_file.is_some_and(|skip| skip == path || canon.as_deref() == Some(skip));
-            if !same_as_skip && let Ok(text) = std::fs::read_to_string(&path) {
-                out.push(text);
+            if !same_as_skip {
+                out.push(std::fs::read_to_string(&path)?);
             }
         }
     }
+    Ok(())
 }
 
 /// Resolve unpacked `<cargo_home>/registry/src/*/<name>-<version>` directories
@@ -848,6 +875,24 @@ pub fn enclosing_package_dir(source_file: &std::path::Path) -> Option<std::path:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn features_switching_existing_functions_are_not_additive() {
+        let features = non_additive_features_in_sources(
+            "[features]\nunicode-perl=[]\nmode=[]\nextra=[]",
+            &[],
+            &[r#"pub fn parse() -> bool {
+                #[cfg(not(feature="unicode-perl"))] fn imp()->bool { false }
+                #[cfg(feature="unicode-perl")] fn imp()->bool { true }
+                imp() || cfg!(feature="mode")
+            }
+            #[cfg(feature="extra")] pub fn added() {}"#],
+        );
+        assert_eq!(
+            features,
+            BTreeSet::from(["mode".into(), "unicode-perl".into()])
+        );
+    }
 
     #[test]
     fn detects_yeslogic_fontconfig_sys_dlopen_pattern() {

@@ -365,6 +365,7 @@ fn stable_unit_identity_for_source(
         cfgs: &cfgs,
         embed_bitcode: parsed.embed_bitcode,
         link_options: &link_options,
+        link_libs: &parsed.link_libs,
         git_source,
         path_source,
         extra_codegen: &extra_codegen,
@@ -874,6 +875,7 @@ mod tests {
             cfgs: &[],
             embed_bitcode: true,
             link_options: &[],
+            link_libs: &[],
             git_source: None,
             path_source: None,
             extra_codegen: &[],
@@ -918,6 +920,7 @@ mod tests {
                 cfgs: &[],
                 embed_bitcode: true,
                 link_options,
+                link_libs: &[],
                 git_source: None,
                 path_source: None,
                 extra_codegen: &[],
@@ -963,6 +966,7 @@ mod tests {
                 cfgs: &[],
                 embed_bitcode: false,
                 link_options: &[],
+                link_libs: &[],
                 git_source: git.map(|(commit, manifest_path_in_repo)| {
                     crate::upload_plan::GitSourceInputs {
                         commit,
@@ -1161,6 +1165,13 @@ mod tests {
 
     /// stow#1066: `-O` is `-C opt-level=3` (rustc --help), and between it
     /// and `-C opt-level` the later flag wins.
+    #[test]
+    fn native_link_declarations_are_ordered_compile_inputs() {
+        assert_keys_apart(&[], &["-ldylib=sqlite3"]);
+        assert_keys_apart(&["-ldylib=sqlite3"], &["-lstatic:-bundle=sqlite3"]);
+        assert_keys_apart(&["-la", "-lb"], &["-lb", "-la"]);
+    }
+
     #[test]
     fn optimization_shorthand_keys_as_the_level_it_sets() {
         assert_keys_apart(&["-O"], &[]);
@@ -1622,6 +1633,7 @@ mod tests {
                     "link-arg=-fuse-ld=mold".to_owned(),
                     "linker=aarch64-linux-gnu-gcc".to_owned(),
                 ],
+                link_libs: &[],
                 git_source: None,
                 path_source: None,
                 extra_codegen: &[],

@@ -57,6 +57,9 @@ pub fn validate_bundle_schema(bytes: &[u8]) -> Result<(), BundleSchemaError> {
 }
 
 fn validate_bundle_config_identity(config: &ArtifactBlobConfig) -> Result<(), BundleSchemaError> {
+    config
+        .published_dependencies()
+        .map_err(|e| BundleSchemaError(e.to_string()))?;
     let stable_c_metadata =
         stable_c_metadata_for_compile_key(&config.compile_key).map_err(|error| {
             BundleSchemaError(format!(
@@ -330,10 +333,7 @@ mod tests {
     fn stable_config(outputs: Vec<ArtifactBundleFile>) -> ArtifactBlobConfig {
         let dependency_identity = DependencyCMetadataIdentity {
             crate_name: CrateName::parse("unicode_ident").unwrap(),
-            c_metadata: CMetadata::parse(
-                "0e63365407e7f07c2be3d7da23fc1e46fdf371b2b1e7030e54325461657e757f",
-            )
-            .unwrap(),
+            c_metadata: CMetadata::parse("0e63365407e7f07c").unwrap(),
         };
         ArtifactBlobConfig {
             compile_key: "df1c5df8d44a9ede068e852b56a99270d4d6b905ee849e7f4861e2c13699f43e"
@@ -351,11 +351,19 @@ mod tests {
                 "proc-macro".to_owned(),
             ])
             .unwrap(),
-            dependency_compile_keys_json: DependencyCMetadataJson::from_sorted(vec![
-                dependency_identity.clone(),
+            dependency_compile_keys_json: serde_json::to_string(&[
+                crate::bundle::PublishedDependency {
+                    key: crate::identity::DependencyCompileKeyIdentity {
+                        crate_name: dependency_identity.crate_name.clone(),
+                        compile_key:
+                            "0e63365407e7f07c2be3d7da23fc1e46fdf371b2b1e7030e54325461657e757f"
+                                .into(),
+                    },
+                    target: TargetTriple::parse("aarch64-apple-darwin").unwrap(),
+                    instance: Some("1".repeat(64)),
+                },
             ])
-            .unwrap()
-            .raw(),
+            .unwrap(),
             dependency_c_metadata_json: DependencyCMetadataJson::from_sorted(vec![
                 dependency_identity,
             ])
@@ -375,6 +383,19 @@ mod tests {
             env_deps: Vec::new(),
             native_archive: None,
         }
+    }
+
+    #[test]
+    fn published_edges_require_complete_bindings() {
+        let mut config = stable_config(Vec::new());
+        let mut edges = config.published_dependencies().unwrap();
+        config.dependency_compile_keys_json = serde_json::to_string(&[&edges[0].key]).unwrap();
+        assert!(config.published_dependencies().is_err());
+        edges[0].instance = Some("bad".into());
+        config.dependency_compile_keys_json = serde_json::to_string(&edges).unwrap();
+        assert!(config.published_dependencies().is_err());
+        config.dependency_compile_keys_json = "[]".into();
+        assert!(config.published_dependencies().is_err());
     }
 
     fn bundle_bytes(config: ArtifactBlobConfig) -> Vec<u8> {
