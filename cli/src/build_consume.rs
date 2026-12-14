@@ -237,6 +237,23 @@ pub async fn stage_bundle_bytes(
     entry_dir: &Path,
     bytes: Vec<u8>,
 ) -> Result<(), StageFailure> {
+    let bundle = verified_bundle(config, slice, row, bytes).await?;
+    // The store decodes and writes every output of the bundle, and the
+    // candidates stage concurrently on one async thread — run inline it
+    // made them take turns (stow#717).
+    let entry_dir = entry_dir.to_path_buf();
+    smol::unblock(move || artifact_cache::store_bundle_entry_dir(&entry_dir, &bundle))
+        .await
+        .map_err(StageFailure::Unverifiable)?;
+    Ok(())
+}
+
+async fn verified_bundle(
+    config: &ConsumeConfig,
+    slice: &IndexSlice,
+    row: &ArtifactIndexRow,
+    bytes: Vec<u8>,
+) -> Result<crate::fetch::ArtifactBundle, StageFailure> {
     let target = slice.index.header.target.as_str();
     let rustc_version = slice.index.header.rustc_version.as_str();
     // Past this point the bytes are in hand and the index vouched for
@@ -256,14 +273,33 @@ pub async fn stage_bundle_bytes(
     verify::verify_bundle_signature(&config.0, &bundle)
         .await
         .map_err(StageFailure::Unverifiable)?;
-    // The store decodes and writes every output of the bundle, and the
-    // candidates stage concurrently on one async thread — run inline it
-    // made them take turns (stow#717).
-    let entry_dir = entry_dir.to_path_buf();
-    smol::unblock(move || artifact_cache::store_bundle_entry_dir(&entry_dir, &bundle))
+    if bundle.manifest.config.compile_key != row.compile_key
+        || bundle.manifest.config.dependency_c_metadata_json != row.dependency_c_metadata_json
+    {
+        return Err(StageFailure::Unverifiable(stow_types::stow_error!(
+            "signed bundle identity differs from its index row for {}",
+            row.crate_name
+        )));
+    }
+    Ok(bundle)
+}
+
+/// Verify a consumed blob against its signed index row in the publisher.
+///
+/// # Errors
+/// Returns an error for any digest, identity or signature mismatch.
+pub async fn verified_config(
+    config: &ConsumeConfig,
+    slice: &IndexSlice,
+    row: &ArtifactIndexRow,
+    bytes: Vec<u8>,
+) -> stow_types::error::Result<stow_types::bundle::ArtifactBlobConfig> {
+    stow_types::registry::verify_oci_digest(&bytes, &row.bundle_digest)?;
+    Ok(verified_bundle(config, slice, row, bytes)
         .await
-        .map_err(StageFailure::Unverifiable)?;
-    Ok(())
+        .map_err(|error| stow_types::stow_error!("{error}"))?
+        .manifest
+        .config)
 }
 
 /// Load a bundle [`stage_verified_bundle`] staged under `store_dir`, when

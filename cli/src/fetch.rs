@@ -114,6 +114,8 @@ pub struct SemanticFetchRequest {
     /// Non-additive features of this package detected from its unpacked
     /// source directory (stow#1668).
     pub non_additive_features: BTreeSet<String>,
+    /// Only graph-approved candidates may change the requested feature set.
+    pub allowed_supersets: BTreeSet<String>,
 }
 
 /// The recorded identity of an artifact a semantic match proposes to
@@ -693,6 +695,7 @@ fn finalize_bundle(
 ) -> stow_types::error::Result<ArtifactBundle> {
     let manifest = manifest
         .ok_or_else(|| stow_types::stow_error!("artifact bundle is missing manifest.json"))?;
+    manifest.config.published_dependencies()?;
     validate_sigstore_payload_paths(&manifest.sigstore_signatures)?;
     validate_output_file_names(&manifest)?;
     validate_declared_bundle_entries(&manifest, &files)?;
@@ -986,6 +989,7 @@ pub mod tests {
             crate_types: config.crate_types.clone(),
             consumer,
             build_script,
+            allowed_supersets: std::collections::BTreeSet::new(),
             non_additive_features: std::collections::BTreeSet::new(),
         };
         super::validate_semantic_bundle_identity(&bundle, &request, false)

@@ -246,16 +246,7 @@ impl LocalBuildArtifact {
 /// deduplicated, so neither the output ordering of a bundle manifest nor a
 /// merged bundle's differently-named copy of the same bytes perturbs it
 /// (stow#1044).
-pub fn outputs_instance_digest<'a>(sha256s: impl IntoIterator<Item = &'a str>) -> String {
-    let mut sha256s: Vec<&str> = sha256s.into_iter().collect();
-    sha256s.sort_unstable();
-    sha256s.dedup();
-    let mut hasher = blake3::Hasher::new_derive_key("stow.unit-instance.v1");
-    for sha256 in &sha256s {
-        hasher.update(sha256.as_bytes());
-    }
-    hasher.finalize().to_hex().to_string()
-}
+pub use stow_types::bundle::outputs_instance_digest;
 
 /// One locally-compiled registry unit as one build's rustc invocations
 /// observed it: the identity the compile actually used — the argv
@@ -1145,6 +1136,12 @@ pub async fn load_semantic_cached_bundle_in_tiers(
         .fetch_all(&connection)
         .await?;
         for row in rows {
+            if row.dependency_c_metadata_json != request.dependency_c_metadata_json
+                || (row.features_json != request.features_json
+                    && !request.allowed_supersets.contains(&row.c_metadata))
+            {
+                continue;
+            }
             if tier != CacheTier::CratesIo
                 && expected_local_fingerprint != Some(row.local_fingerprint.as_str())
             {
@@ -2815,6 +2812,7 @@ async fn bind_dependency_instances(
             local_fingerprint: dep_entry.local_fingerprint.clone(),
         });
         dependency_instances.push(DependencyInstanceIdentity {
+            target: dep_entry.target.clone(),
             crate_name: extern_dep.crate_name.clone(),
             compile_key: dep_entry.compile_key.clone(),
             instance: extern_dep.instance.clone(),
@@ -4145,6 +4143,8 @@ pub struct DependencyBucketRef {
 /// still carries that instance (stow#836).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct DependencyInstanceIdentity {
+    /// The target that owns this direct edge (host for a macro).
+    pub target: String,
     /// Crate name as known to crates.io.
     pub crate_name: String,
     /// Blake3 compile key of the dependency's cache entry.
@@ -6550,8 +6550,8 @@ async fn delete_artifact_cache_entry(
 pub async fn filter_locally_cached_keys(
     config: &StowConfig,
     rustc_version: &str,
-    cache_keys: &[String],
-) -> stow_types::error::Result<std::collections::BTreeSet<String>> {
+    cache_keys: &[(String, String)],
+) -> stow_types::error::Result<std::collections::BTreeSet<(String, String)>> {
     // SQLite's default host-parameter limit is 999; stay well under it.
     const CHUNK: usize = 256;
 
@@ -6576,7 +6576,7 @@ pub async fn filter_locally_cached_keys(
         );
         let mut query =
             sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql)).bind(rustc_version);
-        for cache_key in chunk {
+        for (cache_key, _) in chunk {
             query = query.bind(cache_key);
         }
         let rows = query.fetch_all(&connection).await?;
@@ -6585,14 +6585,26 @@ pub async fn filter_locally_cached_keys(
         // of the build's graph, so the chunk's stats run on a blocking
         // thread (stow#624).
         let version_dir = version_dir.clone();
+        let requested = chunk
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
         present.extend(
             smol::unblock(move || {
-                rows.into_iter()
-                    .filter(|(_, relative_dir)| version_dir.join(relative_dir).exists())
-                    .map(|(cache_key, _)| cache_key)
-                    .collect::<Vec<_>>()
+                let mut matches = Vec::new();
+                for (key, dir) in rows {
+                    if let Some(digest) = read_entry_manifest(&version_dir.join(dir))?
+                        .and_then(|entry| entry.bundle_digest)
+                    {
+                        let candidate = (key, digest);
+                        if requested.contains(&candidate) {
+                            matches.push(candidate);
+                        }
+                    }
+                }
+                Ok::<_, stow_types::error::Error>(matches)
             })
-            .await,
+            .await?,
         );
     }
 
@@ -6601,7 +6613,7 @@ pub async fn filter_locally_cached_keys(
     {
         let now = now_millis();
         let last_accessed_ms = db_int::<_, i64>(now, "artifact cache entry last_accessed_ms")?;
-        let keys = present.iter().cloned().collect::<Vec<_>>();
+        let keys = present.iter().map(|(key, _)| key).collect::<Vec<_>>();
         for chunk in keys.chunks(CHUNK) {
             let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
@@ -7573,6 +7585,7 @@ pub mod tests {
             crate_types: config.crate_types.clone(),
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
+            allowed_supersets: std::collections::BTreeSet::new(),
             non_additive_features: std::collections::BTreeSet::new(),
         };
         (bundle, request)
@@ -7624,6 +7637,38 @@ pub mod tests {
         });
     }
 
+    #[test]
+    fn disk_candidates_require_graph_permission_and_matching_dependencies() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let config = test_config(tempdir.path());
+        let (bundle, mut request) = semantic_fixture(
+            &["default", "extra"],
+            &stow_types::upload_plan::BuildScriptInputs::default(),
+        );
+        run_async(async {
+            assert!(
+                store_and_load_semantic(&config, &bundle, &request)
+                    .await
+                    .is_none()
+            );
+            request.allowed_supersets.insert("11223344aabbccdd".into());
+            assert!(
+                load_semantic_cached_bundle(&config, &request)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            request.dependency_c_metadata_json =
+                r#"[{"crate_name":"other","c_metadata":"11223344aabbccdd"}]"#.into();
+            assert!(
+                load_semantic_cached_bundle(&config, &request)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+
     /// stow#1047: an entry compiled without the request's own `--cfg`
     /// answers the requests that carry none, never one that does.
     #[test]
@@ -7655,7 +7700,8 @@ pub mod tests {
         let own = stow_types::upload_plan::BuildScriptInputs::from_directives(&[
             "cargo:rustc-cfg=has_extra".to_owned(),
         ]);
-        let (mut bundle, request) = semantic_fixture(&["default", "extra"], &own);
+        let (mut bundle, mut request) = semantic_fixture(&["default", "extra"], &own);
+        request.allowed_supersets.insert("11223344aabbccdd".into());
         bundle.manifest.config.native = Some(stow_types::artifact::NativeArtifacts {
             static_libs: Vec::new(),
             cargo_directives: vec!["cargo:rustc-cfg=has_extra".to_owned()],
@@ -7815,11 +7861,18 @@ pub mod tests {
             let present = super::filter_locally_cached_keys(
                 &config,
                 "1.91.1",
-                &[present_key.clone(), missing_key],
+                &[
+                    (present_key.clone(), bundle.bundle_digest.clone()),
+                    (present_key.clone(), "replaced".into()),
+                    (missing_key, String::new()),
+                ],
             )
             .await
             .expect("filter_locally_cached_keys must use write pool for LRU update");
-            assert_eq!(present, BTreeSet::from([present_key.clone()]));
+            assert_eq!(
+                present,
+                BTreeSet::from([(present_key.clone(), bundle.bundle_digest.clone())])
+            );
 
             let updated = list_artifact_cache_entries(&pool, "1.91.1")
                 .await
@@ -8932,10 +8985,14 @@ pub mod tests {
         let remote_meta = "70a170a170a170a1";
         let mut remote = sample_bundle(remote_meta, "libtoml-70a170a170a170a1.rmeta");
         remote.manifest.config.dependency_compile_keys_json =
-            serde_json::to_string(&[stow_types::identity::DependencyCompileKeyIdentity {
-                crate_name: stow_types::identity::CrateName::parse("serde_core")
-                    .expect("crate name"),
-                compile_key: dep_build.identity.compile_key.clone(),
+            serde_json::to_string(&[stow_types::bundle::PublishedDependency {
+                key: stow_types::identity::DependencyCompileKeyIdentity {
+                    crate_name: stow_types::identity::CrateName::parse("serde_core")
+                        .expect("crate name"),
+                    compile_key: dep_build.identity.compile_key.clone(),
+                },
+                target: remote.manifest.config.target.clone(),
+                instance: Some("e".repeat(64)),
             }])
             .expect("serialize dependency compile keys");
 
@@ -9865,10 +9922,14 @@ pub mod tests {
         let remote_meta = "70a170a170a170a1";
         let mut remote = sample_bundle(remote_meta, "libtoml-70a170a170a170a1.rmeta");
         remote.manifest.config.dependency_compile_keys_json =
-            serde_json::to_string(&[stow_types::identity::DependencyCompileKeyIdentity {
-                crate_name: stow_types::identity::CrateName::parse("serde_core")
-                    .expect("crate name"),
-                compile_key: dep_build.identity.compile_key.clone(),
+            serde_json::to_string(&[stow_types::bundle::PublishedDependency {
+                key: stow_types::identity::DependencyCompileKeyIdentity {
+                    crate_name: stow_types::identity::CrateName::parse("serde_core")
+                        .expect("crate name"),
+                    compile_key: dep_build.identity.compile_key.clone(),
+                },
+                target: remote.manifest.config.target.clone(),
+                instance: Some("e".repeat(64)),
             }])
             .expect("serialize dependency compile keys");
         let remote_size =

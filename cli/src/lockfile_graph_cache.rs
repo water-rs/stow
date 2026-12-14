@@ -158,7 +158,7 @@ pub struct KeyInputs<'a> {
 /// the build and the drain's memo check call.
 pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     let mut hasher = Hasher::new();
-    hasher.update(b"stow-lockfile-graph-cache-v10");
+    hasher.update(b"stow-lockfile-graph-cache-v11");
     hasher.update(project.action.as_bytes());
     hasher.update(&[0]);
     for arg in normalized_args(project.action, project.cargo_args) {
@@ -183,7 +183,11 @@ pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     hasher.update(&[0]);
     let workspace_root = project.workspace_root;
     hash_file_if_present(&mut hasher, &workspace_root.join("Cargo.lock"))?;
-    hash_file_if_present(&mut hasher, &manifest_path)?;
+    let root_manifest = workspace_root.join("Cargo.toml");
+    if root_manifest != manifest_path {
+        hash_file_if_present(&mut hasher, &root_manifest)?;
+    }
+    hasher.update(crate::workspace_deps::manifest_fingerprint(&manifest_path)?.as_bytes());
     // Hash what `cargo <action> --unit-graph` reads, by name: the
     // effective rustflags, the rustc binary, the resolved target, the
     // resolver's settings and the profile — so a change misses rather
@@ -374,6 +378,38 @@ mod tests {
             rustc_version: "1.99.0".to_owned(),
             rustc_full_version: "rustc 1.99.0 (000000000 2026-01-01)".to_owned(),
         }
+    }
+
+    #[test]
+    fn inherited_features_and_discovered_targets_change_the_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let member = root.join("member");
+        std::fs::create_dir(&member).unwrap();
+        let manifest = member.join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname='member'\nversion='1.0.0'\n[dependencies]\ndep.workspace=true",
+        )
+        .unwrap();
+        let mut project = project(&member, &manifest);
+        project.workspace_root = root.to_owned();
+        let env = SessionEnv::of_this_process().unwrap();
+        let key = || cache_key(&project, &env).unwrap();
+        let workspace = root.join("Cargo.toml");
+        std::fs::write(&workspace, "[workspace.dependencies]\ndep='1'").unwrap();
+        let initial = key();
+        std::fs::write(
+            workspace,
+            "[workspace.dependencies]\ndep={version='1',features=['extra']}",
+        )
+        .unwrap();
+        let inherited = key();
+        assert_ne!(initial, inherited);
+        std::fs::write(member.join("build.rs"), "fn main() {}").unwrap();
+        assert_ne!(inherited, key());
+        std::fs::remove_file(member.join("build.rs")).unwrap();
+        assert_eq!(inherited, key());
     }
 
     /// `stow build` run in member `a/` and in member `b/` resolves a

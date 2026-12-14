@@ -652,6 +652,12 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
     let slice_dir = cache
         .path()
         .join("index")
+        .read_dir()
+        .expect("index namespaces")
+        .next()
+        .expect("mock namespace")
+        .unwrap()
+        .path()
         .join(&unit.target)
         .join(&unit.rustc_version);
     assert!(

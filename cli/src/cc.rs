@@ -1526,6 +1526,12 @@ fn compute_direct_key(
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"stow-cc-direct-v3");
+    if codegen_input_paths(&parsed.compile_hash_args)
+        .next()
+        .is_some()
+    {
+        hasher.update(b"codegen-files");
+    }
     hash_bytes(&mut hasher, compiler_fingerprint);
     hasher.update(b"input-language");
     hash_str(&mut hasher, parsed.input_language.tag());
@@ -1618,6 +1624,7 @@ pub struct PendingDirectManifest {
 /// `CcPreprocessed`, and `CcCompiled`.
 #[derive(Debug)]
 pub struct CcFlight {
+    codegen_inputs: Vec<(PathBuf, [u8; 32])>,
     pub fingerprint_key: Option<CompilerFingerprintKey>,
     pub compiler_fingerprint: Option<Vec<u8>>,
     pub parsed: ParsedCcInvocation,
@@ -1633,12 +1640,46 @@ pub struct CcFlight {
     pub pending_manifest: Option<PendingDirectManifest>,
 }
 
+impl CcFlight {
+    /// Bind the preprocessed key supplied by the compiler client to the
+    /// additional files read only during code generation.
+    pub fn bind_codegen_inputs(&self, key: &mut String) {
+        if self.codegen_inputs.is_empty() {
+            return;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"stow-cc-codegen-inputs-v1");
+        hash.update(key.as_bytes());
+        for (_, digest) in &self.codegen_inputs {
+            hash.update(digest);
+        }
+        *key = hex::encode(hash.finalize());
+    }
+
+    pub fn codegen_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.codegen_inputs.iter().map(|(path, _)| path.clone())
+    }
+}
+
+fn codegen_inputs(parsed: &ParsedCcInvocation, cwd: &Path) -> Option<Vec<(PathBuf, [u8; 32])>> {
+    codegen_input_paths(&parsed.compile_hash_args)
+        .map(|path| {
+            let abs = clean_join(cwd, &path);
+            let bytes = read_regular_file_bytes(&abs)?;
+            Some((abs, Sha256::digest(bytes).into()))
+        })
+        .collect()
+}
+
 /// Verify that the source file and every included header from `flight` remained
 /// unmodified across the `-E` -> `-c` compilation window. Returns `false` if
 /// any input was modified at or after `start_of_compilation_ns`, disappeared,
 /// or if the source file's SHA-256 changed.
 #[must_use]
 pub fn inputs_stable_after_compile(flight: &CcFlight) -> bool {
+    if codegen_inputs(&flight.parsed, &flight.cwd).as_ref() != Some(&flight.codegen_inputs) {
+        return false;
+    }
     let Some(start_ns) = flight.start_of_compilation_ns else {
         return true;
     };
@@ -1754,7 +1795,11 @@ pub fn plan_cc_in_daemon_blocking(
         None
     };
 
+    let Some(codegen_inputs) = codegen_inputs(&parsed, &cwd) else {
+        return DaemonCcPlan::Passthrough;
+    };
     let flight = Box::new(CcFlight {
+        codegen_inputs,
         fingerprint_key: Some(fingerprint_key),
         compiler_fingerprint: cached_fp,
         parsed,
@@ -5383,6 +5428,29 @@ fn is_passthrough_assembler_flag(opt: &str) -> bool {
         || opt.starts_with("-MD=")
 }
 
+fn codegen_input_paths(args: &[OsString]) -> impl Iterator<Item = PathBuf> + '_ {
+    args.iter().filter_map(|arg| {
+        let (flag, file) = arg.to_str()?.split_once('=')?;
+        matches!(
+            flag,
+            "-fsanitize-ignorelist"
+                | "-fsanitize-blacklist"
+                | "-fsanitize-system-ignorelist"
+                | "-fsanitize-coverage-allowlist"
+                | "-fsanitize-coverage-ignorelist"
+                | "-fprofile-list"
+                | "-fprofile-remapping-file"
+                | "-fprofile-instr-use"
+                | "-fpass-plugin"
+                | "-fspecial-case-list"
+                | "-fxray-always-instrument"
+                | "-fxray-never-instrument"
+                | "-fxray-attr-list"
+        )
+        .then(|| PathBuf::from(file))
+    })
+}
+
 const PASSTHROUGH_EXACT_FLAGS: &[&str] = &[
     "-P",
     "-gsplit-dwarf",
@@ -6808,6 +6876,30 @@ mod tests {
             &["/tmp/out-a".to_owned()],
         );
         assert!(embeds_literal);
+    }
+
+    #[test]
+    fn sanitizer_lists_are_codegen_inputs_even_without_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.txt");
+        let args = [
+            "-fsanitize=address",
+            "-fsanitize-ignorelist=list.txt",
+            "-c",
+            "a.c",
+            "-o",
+            "a.o",
+        ]
+        .map(std::ffi::OsString::from);
+        let parsed =
+            super::ParsedCcInvocation::parse_for_compiler(std::ffi::OsStr::new("clang"), &args)
+                .unwrap()
+                .unwrap();
+        assert!(super::codegen_inputs(&parsed, dir.path()).is_none());
+        std::fs::write(&path, "fun:read_header").unwrap();
+        let first = super::codegen_inputs(&parsed, dir.path()).unwrap();
+        std::fs::write(&path, "fun:other").unwrap();
+        assert_ne!(first, super::codegen_inputs(&parsed, dir.path()).unwrap());
     }
 
     #[test]

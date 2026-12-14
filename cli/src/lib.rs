@@ -75,6 +75,7 @@ mod test_sandbox;
 mod toolchain;
 mod unit_node;
 mod verify;
+pub use verify::github_index_namespace;
 mod workspace_deps;
 
 use stow_shim as wrapper_shim;
@@ -2862,7 +2863,12 @@ impl WrapperEnvironment<'_> {
                 )
                 .await
                 {
-                    Ok(request) => request.map(Box::new),
+                    Ok(request) => request.map(|mut request| {
+                        if let Some(allowed)=ctx.prefetch_candidates().and_then(|map|map.get(&canonical_crate_name(&request.crate_name))) {
+                            request.allowed_supersets.clone_from(allowed);
+                        }
+                        Box::new(request)
+                    }),
                     Err(error) => {
                         tracing::warn!(
                             error = %error,
@@ -2964,7 +2970,7 @@ pub(crate) struct WrapperEnvCache {
     /// warm local hits pay zero disk I/O and zero decompression while still
     /// picking up any fresh generation landed into `held_slices` mid-build.
     slice_toolchain_mismatch:
-        std::sync::Mutex<std::collections::HashMap<(String, String), (String, bool)>>,
+        std::sync::Mutex<std::collections::HashMap<index::SliceKey, (String, bool)>>,
     /// The circuit's tripped state, read once for the build and kept in
     /// step by the build's own recordings — plus the open broadcast an
     /// in-flight download abandons on (stow#977).
@@ -2993,7 +2999,7 @@ pub(crate) struct WrapperEnvCache {
 /// shared cell each wrapper task awaits.
 type MemoizedSliceMap = std::sync::Mutex<
     std::collections::HashMap<
-        (String, String),
+        index::SliceKey,
         std::sync::Arc<tokio::sync::OnceCell<std::sync::Arc<SliceMemo>>>,
     >,
 >;
@@ -3149,11 +3155,11 @@ impl WrapperEnvCache {
             .await
     }
 
-    /// Parse `dependency_compile_keys_json` at most once per `compile_key`
+    /// Parse each distinct serialized dependency list at most once
     /// across the session (stow#650).
     fn parse_dependency_compile_keys(
         &self,
-        compile_key: &str,
+        _compile_key: &str,
         json: &str,
     ) -> stow_types::error::Result<std::sync::Arc<[DependencyCompileKeyIdentity]>> {
         if json == "[]" {
@@ -3163,7 +3169,7 @@ impl WrapperEnvCache {
             .parsed_dep_compile_keys
             .lock()
             .expect("parsed dep compile keys mutex")
-            .get(compile_key)
+            .get(json)
             .cloned();
         if let Some(cached) = cached {
             return Ok(cached);
@@ -3173,7 +3179,7 @@ impl WrapperEnvCache {
         self.parsed_dep_compile_keys
             .lock()
             .expect("parsed dep compile keys mutex")
-            .insert(compile_key.to_owned(), std::sync::Arc::clone(&arc));
+            .insert(json.to_owned(), std::sync::Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -3245,7 +3251,7 @@ impl WrapperEnvCache {
         rustc_version: &str,
         serve_map_ready: &crate::facade::ServeMapSignal,
     ) -> stow_types::error::Result<std::sync::Arc<SliceMemo>> {
-        let key = (target.to_owned(), rustc_version.to_owned());
+        let key = index::slice_key(config, target, rustc_version);
         let cell = self
             .slices
             .lock()
@@ -3308,7 +3314,7 @@ impl WrapperEnvCache {
         rustc_version: &str,
     ) -> bool {
         let local_full_version = self.toolchain.full_version();
-        let key = (target.to_owned(), rustc_version.to_owned());
+        let key = index::slice_key(config, target, rustc_version);
         let memoized = self
             .slices
             .lock()
@@ -3328,7 +3334,7 @@ impl WrapperEnvCache {
             .get(&key)
             .cloned();
         if let Some((cached_digest, cached_mismatch)) = cached {
-            if let Some(held) = self.held_slices.held_slice(&key) {
+            if let Some(held) = self.held_slices.held_slice(config, target, rustc_version) {
                 if held.manifest_digest.as_deref() == Some(cached_digest.as_str()) {
                     return cached_mismatch;
                 }
@@ -3828,7 +3834,11 @@ async fn hash_bundled_static_libs(
     file_hashes: &toolchain::ToolchainFileHashCache,
     invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Result<(), String> {
-    if parsed.bundled_static_libs.is_empty() && parsed.native_link_search_dirs.is_empty() {
+    let link_inputs = parsed.link_input_files()?;
+    if parsed.bundled_static_libs.is_empty()
+        && parsed.native_link_search_dirs.is_empty()
+        && link_inputs.is_empty()
+    {
         hasher.update(b"no-bundled-static-libs\0");
         return Ok(());
     }
@@ -3854,6 +3864,16 @@ async fn hash_bundled_static_libs(
             })
             .collect();
         let mut results = Vec::with_capacity(specs.len()+archives.len());
+        for input in link_inputs {
+            let path = if input.is_absolute() {input} else {
+                cwd.as_ref().ok_or("missing working directory for linker input")?.join(input)
+            };
+            if path.extension().is_some_and(|ext|ext=="a" || ext=="lib") {
+                stow_types::native_capture::reject_thin_archive(&path).map_err(|e| e.to_string())?;
+            }
+            let digest=file_hashes.hash_file(&path).map_err(|e|format!("hash linker input {}: {e}",path.display()))?;
+            results.push((format!("link-input:{}",path.display()),digest));
+        }
         for (name,path) in archives {
             let digest = file_hashes.hash_file(&path).map_err(|e| format!("hash {}: {e}",path.display()))?;
             results.push((format!("archive:{name}"),digest));
@@ -3949,9 +3969,10 @@ fn hash_discovered_dep_info_into_fingerprint(
 ) {
     match discovered {
         Some(discovered) => {
-            hasher.update(b"discovered-dep-info\0");
+            hasher.update(b"discovered-dep-info-v2\0");
+            hash_len_str(hasher, &discovered.source_digest);
             if let dep_info::InputEvidence::Expanded(digest) = &discovered.evidence {
-                hasher.update(b"expanded-mir\0");
+                hasher.update(b"expanded-mir-and-metadata\0");
                 hasher.update(digest);
             }
             hash_opt_str(hasher, discovered.out_dir_digest.as_deref());
@@ -4196,10 +4217,10 @@ pub(crate) async fn compute_local_fingerprint(
     let mut hasher = blake3::Hasher::new();
     match driver {
         toolchain::InvocationDriver::Rustc => {
-            hasher.update(b"stow-local-rustc-v1\0");
+            hasher.update(b"stow-local-rustc-v2\0");
         }
         toolchain::InvocationDriver::ClippyDriver(_) => {
-            hasher.update(b"stow-local-clippy-v1\0");
+            hasher.update(b"stow-local-clippy-v2\0");
         }
         toolchain::InvocationDriver::CustomWorkspaceWrapper(_) => {
             return Err("custom workspace wrapper is never cached".to_owned());
@@ -6623,6 +6644,45 @@ async fn remote_slice_covers_unit(
         })
 }
 
+async fn prefetched_dependencies(
+    config: &StowConfig,
+    parsed: &rustc_args::ParsedRustcArgs,
+) -> Option<String> {
+    match resolve_dependency_c_metadata_json(config, parsed).await {
+        Ok(DependencyCMetadataResolution::Resolved(resolved)) => Some(resolved.c_metadata_json),
+        Ok(DependencyCMetadataResolution::Unrecorded(..)) => None,
+        Err(error) => {
+            tracing::debug!(%error, crate_name = %parsed.crate_name, "failed to resolve prefetched graph dependency identities");
+            None
+        }
+    }
+}
+
+// The graph cannot establish the invocation's ordinary cfgs, native links
+// or codegen options. Recompute with the candidate's covering emit set.
+fn matches_prefetched_identity(
+    parsed: &rustc_args::ParsedRustcArgs,
+    request: &FetchRequest<'_>,
+    bundle: &artifact_cache::CachedArtifactBundle,
+    dependencies: &str,
+) -> bool {
+    let mut invocation = parsed.clone();
+    invocation.emit = bundle.emit.iter().cloned().collect();
+    let Ok(features) = command_line_features_json(parsed) else {
+        return false;
+    };
+    stow_types::public_cache::stable_unit_identity_for_package(
+        &invocation,
+        &bundle.crate_name,
+        &bundle.crate_version,
+        request.target,
+        request.rustc_version,
+        &features,
+        dependencies,
+    )
+    .is_ok_and(|identity| identity.compile_key == bundle.compile_key)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_serve_local_prefetched_graph_bundle(
     config: &StowConfig,
@@ -6658,21 +6718,7 @@ async fn try_serve_local_prefetched_graph_bundle(
         target,
         rustc_version,
     )?;
-    let expected_dependency_c_metadata_json =
-        match resolve_dependency_c_metadata_json(config, parsed).await {
-            Ok(DependencyCMetadataResolution::Resolved(resolved)) => resolved.c_metadata_json,
-            Ok(DependencyCMetadataResolution::Unrecorded(..)) => return None,
-            Err(error) => {
-                tracing::debug!(
-                    error = %error,
-                    crate_name = %parsed.crate_name,
-                    target,
-                    rustc_version,
-                    "failed to resolve prefetched graph dependency identities"
-                );
-                return None;
-            }
-        };
+    let expected_dependency_c_metadata_json = prefetched_dependencies(config, parsed).await?;
     // The driver indexed its prefetch payload by canonical PACKAGE name
     // before cargo started; a crate name's candidates are one map lookup.
     // The registry path's name, never `parsed.crate_name` — `[lib] name`
@@ -6725,6 +6771,14 @@ async fn try_serve_local_prefetched_graph_bundle(
                 candidate_c_metadata = %c_metadata,
                 "skipping prefetched graph bundle that does not match current invocation"
             );
+            continue;
+        }
+        if !matches_prefetched_identity(
+            parsed,
+            &request,
+            &cached_bundle,
+            &expected_dependency_c_metadata_json,
+        ) {
             continue;
         }
         if let Some(output) = try_serve_loaded_local_cached_bundle_with_memo(
@@ -7117,6 +7171,26 @@ enum LazySlice {
 }
 
 impl<'a> ClosureMemo<'a> {
+    fn for_dependency<'b>(
+        self,
+        target: &str,
+        root: &str,
+        root_slice: &'b mut LazySlice,
+        other: &'b mut LazySlice,
+    ) -> (Self, &'b mut LazySlice) {
+        if target == root {
+            (self, root_slice)
+        } else {
+            (
+                Self {
+                    slice: None,
+                    ..self
+                },
+                other,
+            )
+        }
+    }
+
     const fn session(
         env_cache: &'a WrapperEnvCache,
         serve_map_ready: &'a crate::facade::ServeMapSignal,
@@ -7181,6 +7255,11 @@ impl<'a> ClosureMemo<'a> {
         let ClosureBundle::Installed(entry) = bundle else {
             return Ok(true);
         };
+        if let Some(required) = entry.min_glibc
+            && self.host_glibc().await.is_some_and(|host| host < required)
+        {
+            return Ok(false);
+        }
         if entry.provenance == artifact_cache::ArtifactProvenance::Local {
             return Ok(true);
         }
@@ -7189,7 +7268,7 @@ impl<'a> ClosureMemo<'a> {
         };
         let matches = |slice: &SliceIndex| {
             slice.matches_toolchain(cache.toolchain.full_version())
-                && slice.exact_row(&entry.c_metadata).is_some_and(|row| {
+                && slice.exact_rows(&entry.c_metadata).any(|row| {
                     row.compile_key == entry.compile_key
                         && Some(row.bundle_digest.as_str()) == entry.bundle_digest.as_deref()
                 })
@@ -7275,13 +7354,13 @@ impl<'a> ParsedDepsMemo<'a> {
         if json == "[]" {
             return Ok(std::sync::Arc::from([]));
         }
-        if let Some(cached) = self.local.get(compile_key) {
+        if let Some(cached) = self.local.get(json) {
             return Ok(std::sync::Arc::clone(cached));
         }
         let parsed: Vec<DependencyCompileKeyIdentity> = serde_json::from_str(json)?;
         let arc: std::sync::Arc<[DependencyCompileKeyIdentity]> = parsed.into();
         self.local
-            .insert(compile_key.to_owned(), std::sync::Arc::clone(&arc));
+            .insert(json.to_owned(), std::sync::Arc::clone(&arc));
         Ok(arc)
     }
 }
@@ -7348,6 +7427,13 @@ impl ClosureBundle {
         }
     }
 
+    const fn target(&self) -> &str {
+        match self {
+            Self::Installed(bundle) => bundle.target.as_str(),
+            Self::Staged(staged) => staged.manifest().target.as_str(),
+        }
+    }
+
     const fn dependency_instances_json(&self) -> &str {
         match self {
             Self::Installed(bundle) => bundle.dependency_instances_json.as_str(),
@@ -7382,48 +7468,53 @@ impl ClosureBundle {
 /// holds — this invocation compiles — with every stale local entry already
 /// evicted so a later local compile can store a consistent replacement;
 /// `Err` is a failure of the cache path itself.
-fn local_entry_expected_instances(
-    entry: &ClosureBundle,
-) -> stow_types::error::Result<
-    BTreeMap<String, (String, Option<artifact_cache::DependencyBucketRef>)>,
-> {
-    if entry.provenance() != artifact_cache::ArtifactProvenance::Local {
-        return Ok(BTreeMap::new());
-    }
-    let bound =
-        serde_json::from_str::<Vec<DependencyInstanceIdentity>>(entry.dependency_instances_json())?;
-    Ok(bound
-        .into_iter()
-        .map(|identity| {
-            (
-                identity.compile_key,
-                (identity.instance, identity.bucket_ref),
-            )
-        })
-        .collect())
+struct PendingClosureDep {
+    key: DependencyCompileKeyIdentity,
+    target: String,
+    expected_instance: Option<String>,
+    bucket_ref: Option<artifact_cache::DependencyBucketRef>,
 }
-
-type PendingClosureDep = (
-    stow_types::identity::DependencyCompileKeyIdentity,
-    Option<String>,
-    Option<artifact_cache::DependencyBucketRef>,
-);
 
 fn enqueue_closure_deps(
     bundle: &ClosureBundle,
     deps_memo: &mut ParsedDepsMemo<'_>,
     pending: &mut Vec<PendingClosureDep>,
 ) -> stow_types::error::Result<()> {
-    let expected_map = local_entry_expected_instances(bundle)?;
-    let deps = deps_memo.get(bundle.compile_key(), bundle.dependency_compile_keys_json())?;
-    pending.extend(deps.iter().cloned().map(|dep| {
-        let (expected, bucket_ref) = expected_map
-            .get(&dep.compile_key)
-            .map_or((None, None), |(instance, bucket_ref)| {
-                (Some(instance.clone()), bucket_ref.clone())
+    if bundle.provenance() == artifact_cache::ArtifactProvenance::Remote {
+        for edge in serde_json::from_str::<Vec<stow_types::bundle::PublishedDependency>>(
+            bundle.dependency_compile_keys_json(),
+        )? {
+            pending.push(PendingClosureDep {
+                key: edge.key,
+                target: edge.target.to_string(),
+                expected_instance: edge.instance,
+                bucket_ref: None,
             });
-        (dep, expected, bucket_ref)
-    }));
+        }
+    } else {
+        let bound: Vec<DependencyInstanceIdentity> =
+            serde_json::from_str(bundle.dependency_instances_json())?;
+        let mut by_key = bound
+            .into_iter()
+            .map(|edge| ((edge.compile_key.clone(), edge.crate_name.clone()), edge))
+            .collect::<BTreeMap<_, _>>();
+        let deps = deps_memo.get(bundle.compile_key(), bundle.dependency_compile_keys_json())?;
+        for key in deps.iter() {
+            let Some(edge) = by_key.remove(&(key.compile_key.clone(), key.crate_name.to_string()))
+            else {
+                return Err(stow_types::stow_error!(
+                    "missing binding for {}",
+                    key.compile_key
+                ));
+            };
+            pending.push(PendingClosureDep {
+                key: key.clone(),
+                target: edge.target,
+                expected_instance: Some(edge.instance),
+                bucket_ref: edge.bucket_ref,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -7451,7 +7542,13 @@ async fn resolve_closure_dependency_bundles(
         .rustc_vv(cached_bundle.rustc_vv())
         .map(str::to_owned);
     let mut cached_host_glibc = HostGlibcOverride::Unset;
-    while let Some((dependency, expected_instance, bucket_ref)) = pending.pop() {
+    while let Some(edge) = pending.pop() {
+        let dependency = &edge.key;
+        let target = edge.target.as_str();
+        // A nonrelocatable program has no downloadable instance.
+        let Some(expected) = edge.expected_instance.as_deref() else {
+            return Ok(None);
+        };
         if !visited.insert(dependency.compile_key.clone()) {
             continue;
         }
@@ -7460,17 +7557,17 @@ async fn resolve_closure_dependency_bundles(
                 config,
                 request.rustc_version,
                 &dependency.compile_key,
-                expected_instance.as_deref(),
+                Some(expected),
             )
             .await?
         {
             ClosureBundle::Installed(bundle)
         } else if let Some(staged_dep) = try_stage_missing_closure_dep_from_bucket(
             config,
-            bucket_ref.as_ref(),
+            edge.bucket_ref.as_ref(),
             request.rustc_version,
-            &dependency,
-            expected_instance.as_deref(),
+            dependency,
+            Some(expected),
             expected_rustc_vv.as_deref(),
             closure,
             &mut cached_host_glibc,
@@ -7479,36 +7576,40 @@ async fn resolve_closure_dependency_bundles(
         {
             ClosureBundle::Staged(staged_dep)
         } else {
+            let mut other = LazySlice::Unresolved;
+            let (dep_closure, dep_slice) =
+                closure.for_dependency(target, request.target, &mut lazy_slice, &mut other);
             if cached_bundle.provenance() == artifact_cache::ArtifactProvenance::Local
                 && (!config.cache.reaches_network()
                     || !remote_slice_has_compile_key(
                         config,
-                        request.target,
+                        target,
                         request.rustc_version,
                         &dependency.compile_key,
-                        closure,
-                        &mut lazy_slice,
+                        dep_closure,
+                        dep_slice,
                     )
                     .await)
             {
                 discard_incomplete_local_closure_bundle(
                     config,
                     &parsed.crate_name,
-                    &dependency,
+                    dependency,
                     cached_bundle,
                 )
                 .await;
                 return Ok(None);
             }
             ClosureBundle::Installed(
-                download_closure_dependency_bundle(
+                Box::pin(download_closure_dependency_bundle(
                     config,
-                    request.target,
+                    target,
                     request.rustc_version,
-                    &dependency,
-                    closure,
-                    &mut lazy_slice,
-                )
+                    dependency,
+                    expected,
+                    dep_closure,
+                    dep_slice,
+                ))
                 .await?,
             )
         };
@@ -7520,7 +7621,7 @@ async fn resolve_closure_dependency_bundles(
             return Ok(None);
         }
         enqueue_closure_deps(&dependency_bundle, deps_memo, &mut pending)?;
-        bundles_by_compile_key.insert(dependency.compile_key, dependency_bundle);
+        bundles_by_compile_key.insert(edge.key.compile_key, dependency_bundle);
     }
     Ok(Some((cached_bundle, bundles_by_compile_key)))
 }
@@ -7848,10 +7949,10 @@ fn check_served_closure_binding(
                 let bound = serde_json::from_str::<Vec<DependencyInstanceIdentity>>(
                     entry.dependency_instances_json(),
                 )?;
-                let bound_by_key: BTreeMap<&str, &str> = bound
+                let bound_by_key = bound
                     .iter()
-                    .map(|identity| (identity.compile_key.as_str(), identity.instance.as_str()))
-                    .collect();
+                    .map(|edge| ((edge.compile_key.as_str(), edge.crate_name.as_str()), edge))
+                    .collect::<BTreeMap<_, _>>();
                 // The binding names exactly the dep set the entry was
                 // compiled against; a gap or an extra is a stale row.
                 let mut entry_stale = bound_by_key.len() != deps.len();
@@ -7862,7 +7963,10 @@ fn check_served_closure_binding(
                     let dep_bundle = bundles_by_compile_key
                         .get(&dep.compile_key)
                         .ok_or_else(|| missing_closure_dep(dep))?;
-                    let recorded = bound_by_key.get(dep.compile_key.as_str()).copied();
+                    let recorded = bound_by_key
+                        .get(&(dep.compile_key.as_str(), dep.crate_name.as_str()))
+                        .filter(|edge| edge.target == dep_bundle.target())
+                        .map(|edge| edge.instance.as_str());
                     let current = dep_bundle.instance();
                     if recorded != Some(current.as_str()) {
                         tracing::debug!(
@@ -7880,10 +7984,18 @@ fn check_served_closure_binding(
                 }
             }
             artifact_cache::ArtifactProvenance::Remote => {
-                for dep in deps.iter() {
+                let edges: Vec<stow_types::bundle::PublishedDependency> =
+                    serde_json::from_str(entry.dependency_compile_keys_json())?;
+                for edge in edges {
+                    let dep = &edge.key;
                     let dep_bundle = bundles_by_compile_key
                         .get(&dep.compile_key)
                         .ok_or_else(|| missing_closure_dep(dep))?;
+                    if edge.instance.as_deref() != Some(dep_bundle.instance().as_str())
+                        || edge.target.as_str() != dep_bundle.target()
+                    {
+                        unbound = true;
+                    }
                     if dep_bundle.provenance() != artifact_cache::ArtifactProvenance::Remote {
                         tracing::debug!(
                             crate_name = %entry.crate_name(),
@@ -8027,6 +8139,7 @@ async fn download_closure_dependency_bundle(
     target: &str,
     rustc_version: &str,
     dependency: &DependencyCompileKeyIdentity,
+    instance: &str,
     closure: ClosureMemo<'_>,
     lazy_slice: &mut LazySlice,
 ) -> stow_types::error::Result<artifact_cache::CachedArtifactBundle> {
@@ -8045,36 +8158,40 @@ async fn download_closure_dependency_bundle(
             })?;
         &owned_slice
     };
-    let row = slice
-        .row_by_compile_key(&dependency.compile_key)
-        .ok_or_else(|| {
-            stow_types::stow_error!(
-                "index slice carries no row for closure dependency {} ({})",
-                dependency.compile_key,
+    let metadata =
+        stow_types::public_cache::stable_c_metadata_for_compile_key(&dependency.compile_key)?;
+    let mut rows = slice
+        .exact_rows(&metadata)
+        .filter(|row| row.compile_key == dependency.compile_key)
+        .collect::<Vec<_>>();
+    rows.sort_unstable_by(|left, right| right.bundle_digest.cmp(&left.bundle_digest));
+    rows.dedup_by_key(|row| &row.bundle_digest);
+    for row in rows {
+        let bundle_ref = fetch::BundleRef::from_index_row(target, rustc_version, row);
+        let bundle = fetch::download_bundle(config, &bundle_ref)
+            .await
+            .map_err(|error| {
+                stow_types::stow_error!(
+                    "download closure dependency {} failed: {error}",
+                    dependency.compile_key
+                )
+            })?;
+        let identity = &bundle.manifest.config;
+        if identity.compile_key != dependency.compile_key {
+            return Err(stow_types::stow_error!(
+                "closure dependency key mismatch for {}",
                 dependency.crate_name
-            )
-        })?;
-    let bundle_ref = fetch::BundleRef::from_index_row(target, rustc_version, row);
-    let bundle = fetch::download_bundle(config, &bundle_ref)
-        .await
-        .map_err(|error| {
-            stow_types::stow_error!(
-                "download closure dependency bundle {} ({}) failed: {error}",
-                dependency.compile_key,
-                dependency.crate_name
-            )
-        })?;
-    let request = bundle_ref.fetch_request();
-    let cached_bundle = cache_verified_downloaded_bundle(config, &request, &bundle).await?;
-    if cached_bundle.compile_key != dependency.compile_key {
-        return Err(stow_types::stow_error!(
-            "downloaded closure dependency compile key mismatch for {}: expected {}, got {}",
-            dependency.crate_name,
-            dependency.compile_key,
-            cached_bundle.compile_key
-        ));
+            ));
+        }
+        if identity.output_instance() == instance {
+            return cache_verified_downloaded_bundle(config, &bundle_ref.fetch_request(), &bundle)
+                .await;
+        }
     }
-    Ok(cached_bundle)
+    Err(stow_types::stow_error!(
+        "no published output for dependency {} at instance {instance}",
+        dependency.compile_key
+    ))
 }
 
 async fn cache_verified_downloaded_bundle(
@@ -8980,6 +9097,7 @@ async fn build_semantic_fetch_request(
         consumer,
         build_script,
         non_additive_features,
+        allowed_supersets: BTreeSet::new(),
     }))
 }
 
@@ -11622,6 +11740,7 @@ mod tests {
             crate_types: bundle.manifest.config.crate_types.clone(),
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
+            allowed_supersets: std::collections::BTreeSet::new(),
             non_additive_features: std::collections::BTreeSet::new(),
         };
 
@@ -14868,6 +14987,7 @@ mod tests {
         let blob_path = config
             .cache_dir
             .join("index")
+            .join(crate::verify::index_cache_namespace(&config))
             .join(target)
             .join(rustc_version)
             .join(digest.replace(':', "_"));
@@ -14927,6 +15047,18 @@ mod tests {
                 .expect("features");
         syn_bundle.manifest.config.dependency_c_metadata_json =
             stow_types::identity::DependencyCMetadataJson::default();
+        syn_bundle.manifest.config.compile_key =
+            stow_types::public_cache::stable_unit_identity_for_package(
+                &syn_matching_parsed,
+                "syn",
+                "3.0.10",
+                target,
+                rustc_version,
+                &super::command_line_features_json(&syn_matching_parsed).unwrap(),
+                "[]",
+            )
+            .unwrap()
+            .compile_key;
         let syn_req = crate::fetch::FetchRequest {
             target,
             rustc_version,
@@ -15045,6 +15177,29 @@ mod tests {
             "matching features must still serve from prefetched graph bundle"
         );
 
+        let changed = demo_registry_parsed(
+            &out_dir,
+            "syn",
+            "3.0.10",
+            "cccc3333dddd4444",
+            &["--cfg", "feature=\"default\"", "--cfg", "custom"],
+        );
+        assert!(
+            super::try_serve_local_prefetched_graph_bundle(
+                &config,
+                &changed,
+                &source,
+                target,
+                rustc_version,
+                &inv_env,
+                &ctx,
+                super::ClosureMemo::default(),
+                &mut tally
+            )
+            .await
+            .is_none()
+        );
+
         // 2. Build-script crate (`target-lexicon`) emitting `rust_1_40` in `OUT_DIR/../output`.
         let build_run = dir
             .path()
@@ -15089,6 +15244,18 @@ mod tests {
         tl_bundle.manifest.config.native = Some(native_directives(&[
             "cargo:rustc-cfg=feature=\"rust_1_40\"",
         ]));
+        tl_bundle.manifest.config.compile_key =
+            stow_types::public_cache::stable_unit_identity_for_package(
+                &tl_parsed,
+                "target-lexicon",
+                "0.12.16",
+                target,
+                rustc_version,
+                &super::command_line_features_json(&tl_parsed).unwrap(),
+                "[]",
+            )
+            .unwrap()
+            .compile_key;
         let tl_req = crate::fetch::FetchRequest {
             target,
             rustc_version,
@@ -15577,9 +15744,13 @@ mod tests {
         );
         let mut main_bundle = demo_bundle_for(&parsed, main_meta);
         main_bundle.manifest.config.dependency_compile_keys_json =
-            serde_json::to_string(&[stow_types::identity::DependencyCompileKeyIdentity {
-                crate_name: stow_types::identity::CrateName::parse("dep_leaf").expect("crate"),
-                compile_key: dep_compile_key,
+            serde_json::to_string(&[stow_types::bundle::PublishedDependency {
+                key: stow_types::identity::DependencyCompileKeyIdentity {
+                    crate_name: stow_types::identity::CrateName::parse("dep_leaf").expect("crate"),
+                    compile_key: dep_compile_key,
+                },
+                target: dep_bundle.manifest.config.target.clone(),
+                instance: Some(dep_bundle.manifest.config.output_instance()),
             }])
             .expect("serialize deps");
 

@@ -9044,9 +9044,7 @@ mod tests {
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
         )
         .expect("write manifest");
-        let hash = blake3::hash(&std::fs::read(&manifest).expect("read manifest"))
-            .to_hex()
-            .to_string();
+        let hash = crate::workspace_deps::manifest_fingerprint(&manifest).unwrap();
         let manifests = vec![crate::workspace_deps::LocalManifestHash {
             path: manifest.clone(),
             blake3: hash,

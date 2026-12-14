@@ -378,30 +378,13 @@ pub fn run_dep_info_probe_in_wrapper(
     base_args: &[OsString],
     temp_dir: &Path,
 ) -> Result<(String, Option<[u8; 32]>), String> {
-    std::fs::create_dir_all(temp_dir).map_err(|error| {
-        format!(
-            "create dep-info probe temp directory {}: {error}",
-            temp_dir.display()
-        )
-    })?;
-    let temp_path = tempfile::Builder::new()
-        .prefix(".stow-dep-info-")
-        .suffix(".d")
-        .tempfile_in(temp_dir)
-        .map_err(|error| {
-            format!(
-                "create temporary dep-info file in {}: {error}",
-                temp_dir.display()
-            )
-        })?
-        .into_temp_path();
-
+    let temp_path = temporary_dep_info(temp_dir)?;
     let mut emit_arg = OsString::from("--emit=dep-info=");
     emit_arg.push(temp_path.as_os_str());
 
     // Keep potentially large compiler output off the control socket and
     // out of memory. Only the daemon requests MIR, via --emit=mir=-.
-    let mut mir = base_args
+    let mir = base_args
         .iter()
         .any(|arg| arg == "--emit=mir=-")
         .then(|| tempfile::tempfile_in(temp_dir))
@@ -413,7 +396,25 @@ pub fn run_dep_info_probe_in_wrapper(
         .transpose()
         .map_err(|error| format!("redirect MIR probe output: {error}"))?
         .map_or_else(Stdio::null, Stdio::from);
-    let child = std::process::Command::new(rustc)
+    // MIR text omits layout attributes. Ask the same expansion for the
+    // crate metadata too, so both digests describe one macro execution.
+    let metadata = mir
+        .as_ref()
+        .map(|_| {
+            tempfile::Builder::new()
+                .prefix(".stow-expansion-")
+                .suffix(".rmeta")
+                .tempfile_in(temp_dir)
+        })
+        .transpose()
+        .map_err(|error| format!("create metadata probe: {error}"))?;
+    let mut command = std::process::Command::new(rustc);
+    if let Some(file) = &metadata {
+        let mut arg = OsString::from("--emit=metadata=");
+        arg.push(file.path());
+        command.arg(arg);
+    }
+    let child = command
         .arg(&emit_arg)
         .args(base_args)
         .stdin(Stdio::null())
@@ -465,20 +466,51 @@ pub fn run_dep_info_probe_in_wrapper(
             temp_path.display()
         )
     })?;
-    let digest = if let Some(file) = mir.as_mut() {
-        use std::io::Seek as _;
-        let mut hash = blake3::Hasher::new();
-        file.rewind()
-            .and_then(|()| hash.update_reader(file))
-            .map_err(|error| format!("hash MIR probe output: {error}"))?;
-        if hash.count() == 0 {
-            return Err("rustc emitted no MIR".to_owned());
-        }
-        Some(*hash.finalize().as_bytes())
-    } else {
-        None
-    };
+    let digest = mir
+        .zip(metadata)
+        .map(|(file, metadata)| expansion_digest(file, metadata.path()))
+        .transpose()?;
     Ok((content, digest))
+}
+
+fn temporary_dep_info(temp_dir: &Path) -> Result<tempfile::TempPath, String> {
+    std::fs::create_dir_all(temp_dir).map_err(|error| {
+        format!(
+            "create dep-info probe temp directory {}: {error}",
+            temp_dir.display()
+        )
+    })?;
+    Ok(tempfile::Builder::new()
+        .prefix(".stow-dep-info-")
+        .suffix(".d")
+        .tempfile_in(temp_dir)
+        .map_err(|error| {
+            format!(
+                "create temporary dep-info file in {}: {error}",
+                temp_dir.display()
+            )
+        })?
+        .into_temp_path())
+}
+fn expansion_digest(mut file: std::fs::File, metadata: &Path) -> Result<[u8; 32], String> {
+    use std::io::Seek as _;
+    let mut hash = blake3::Hasher::new();
+    file.rewind()
+        .and_then(|()| hash.update_reader(file))
+        .map_err(|error| format!("hash MIR probe output: {error}"))?;
+    if hash.count() == 0 {
+        return Err("rustc emitted no MIR".to_owned());
+    }
+    let mir_len = hash.count();
+    hash.update(&mir_len.to_le_bytes());
+    let start = hash.count();
+    let input = std::fs::File::open(metadata).map_err(|e| format!("open metadata probe: {e}"))?;
+    hash.update_reader(input)
+        .map_err(|e| format!("hash metadata probe: {e}"))?;
+    if hash.count() == start {
+        return Err("rustc emitted no crate metadata".to_owned());
+    }
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// Locate the build-script stdout file beside `out_dir` under either Cargo

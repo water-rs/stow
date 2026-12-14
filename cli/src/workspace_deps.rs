@@ -228,8 +228,7 @@ impl LocalManifestHash {
     /// Whether the file still hashes to the recorded value — a missing
     /// or unreadable manifest is a mismatch, not an error.
     pub fn verify(&self) -> bool {
-        std::fs::read(&self.path)
-            .is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == self.blake3)
+        manifest_fingerprint(&self.path).is_ok_and(|hash| hash == self.blake3)
     }
 }
 
@@ -1985,6 +1984,45 @@ fn node_subgraph(
 /// `path+file://` pkg ids (path deps anywhere on disk, not only
 /// workspace members), hashed at resolve time for the persisted
 /// graph's load-side verification.
+pub fn manifest_fingerprint(path: &Path) -> stow_types::error::Result<String> {
+    use std::io::ErrorKind;
+    let mut hash = blake3::Hasher::new();
+    let bytes = std::fs::read(path)?;
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(&bytes);
+    let root = path.parent().expect("manifest has a parent");
+    // Cargo infers a target from a conventional file or a named
+    // subdirectory containing main.rs. Source edits leave the graph alone.
+    for name in ["build.rs", "src/lib.rs", "src/main.rs"] {
+        hash.update(&[u8::from(root.join(name).try_exists()?)]);
+    }
+    for dir in ["src/bin", "tests", "examples", "benches"] {
+        hash.update(&[0]);
+        let entries = match std::fs::read_dir(root.join(dir)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let mut names = std::collections::BTreeSet::new();
+        for entry in entries {
+            let entry = entry?;
+            let target = entry.path();
+            if (target.is_file() && target.extension().is_some_and(|ext| ext == "rs"))
+                || (target.is_dir() && target.join("main.rs").try_exists()?)
+            {
+                names.insert(entry.file_name());
+            }
+        }
+        for name in names {
+            let bytes = name.as_encoded_bytes();
+            hash.update(&[1]);
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+    }
+    Ok(hash.finalize().to_hex().to_string())
+}
+
 fn local_manifest_hashes(
     graph: &UnitGraph<'_>,
 ) -> stow_types::error::Result<Vec<LocalManifestHash>> {
@@ -1998,13 +2036,8 @@ fn local_manifest_hashes(
     paths
         .into_iter()
         .map(|path| {
-            let bytes = std::fs::read(&path).wrap_err_with(|| {
-                format!("read local manifest {} from unit graph", path.display())
-            })?;
-            Ok(LocalManifestHash {
-                path,
-                blake3: blake3::hash(&bytes).to_hex().to_string(),
-            })
+            let blake3 = manifest_fingerprint(&path)?;
+            Ok(LocalManifestHash { path, blake3 })
         })
         .collect()
 }

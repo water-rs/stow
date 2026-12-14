@@ -2776,6 +2776,7 @@ mod tests {
             crate_types: vec![RustCrateType::Rlib],
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
+            allowed_supersets: std::collections::BTreeSet::new(),
             non_additive_features: BTreeSet::new(),
         };
 
@@ -2826,6 +2827,7 @@ mod tests {
             crate_types: vec![RustCrateType::Rlib],
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
+            allowed_supersets: std::collections::BTreeSet::new(),
             non_additive_features: BTreeSet::new(),
         };
 
@@ -2923,6 +2925,7 @@ mod tests {
             crate_types: vec![RustCrateType::Rlib],
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
+            allowed_supersets: std::collections::BTreeSet::new(),
             non_additive_features: BTreeSet::new(),
         };
         let found = find_semantic_artifact(&rows, &request, None, host)

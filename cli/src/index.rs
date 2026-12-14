@@ -46,6 +46,7 @@ const LOCK_FILE: &str = "slice.lock";
 /// `stow index status` never pays a decode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SlicePointer {
+    blob_hash: String,
     manifest_digest: String,
     fetched_at: u64,
     row_count: u64,
@@ -123,7 +124,7 @@ pub struct SliceIndex {
     /// `c_metadata` → row position inside `slice.index.rows` followed by
     /// `slice.index.build_scripts`: a build script is an output of its
     /// crate's node, so only this exact lookup reads those.
-    exact: HashMap<String, usize>,
+    exact: HashMap<String, Vec<usize>>,
     /// `(crate_name, version)` → row positions inside `slice.index.rows`,
     /// eliminating full-slice scans on semantic lookup and glibc refusal
     /// checks (stow#650).
@@ -138,11 +139,14 @@ impl SliceIndex {
     pub(crate) fn new(slice: IndexSlice) -> Self {
         let rows_len = slice.index.rows.len();
         let total = rows_len + slice.index.build_scripts.len();
-        let mut exact = HashMap::with_capacity(total);
+        let mut exact = HashMap::<String, Vec<usize>>::with_capacity(total);
         let mut by_crate_version = HashMap::<(String, semver::Version), Vec<usize>>::new();
         let mut by_compile_key = HashMap::with_capacity(rows_len);
         for (position, row) in slice.index.rows.iter().enumerate() {
-            exact.insert(row.c_metadata.to_string(), position);
+            exact
+                .entry(row.c_metadata.to_string())
+                .or_default()
+                .push(position);
             by_crate_version
                 .entry((
                     row.crate_name.as_str().to_owned(),
@@ -150,10 +154,18 @@ impl SliceIndex {
                 ))
                 .or_default()
                 .push(position);
-            by_compile_key.insert(row.compile_key.clone(), position);
+            let selected = by_compile_key
+                .entry(row.compile_key.clone())
+                .or_insert(position);
+            if row.bundle_digest > slice.index.rows[*selected].bundle_digest {
+                *selected = position;
+            }
         }
         for (offset, row) in slice.index.build_scripts.iter().enumerate() {
-            exact.insert(row.c_metadata.to_string(), rows_len + offset);
+            exact
+                .entry(row.c_metadata.to_string())
+                .or_default()
+                .push(rows_len + offset);
         }
         Self {
             slice,
@@ -165,11 +177,20 @@ impl SliceIndex {
 
     /// The row at `c_metadata`, if the slice carries one.
     pub(crate) fn exact_row(&self, c_metadata: &str) -> Option<&ArtifactIndexRow> {
-        self.exact.get(c_metadata).map(|position| {
-            let rows = &self.slice.index.rows;
-            rows.get(*position)
-                .unwrap_or_else(|| &self.slice.index.build_scripts[*position - rows.len()])
-        })
+        self.exact_rows(c_metadata)
+            .max_by_key(|row| &row.bundle_digest)
+    }
+
+    pub(crate) fn exact_rows(&self, c_metadata: &str) -> impl Iterator<Item = &ArtifactIndexRow> {
+        self.exact
+            .get(c_metadata)
+            .into_iter()
+            .flatten()
+            .map(|&position| {
+                let rows = &self.slice.index.rows;
+                rows.get(position)
+                    .unwrap_or_else(|| &self.slice.index.build_scripts[position - rows.len()])
+            })
     }
 
     /// Rows in `slice.index.rows` matching `(crate_name, version)` (stow#650).
@@ -310,12 +331,12 @@ pub async fn ensure_slice_patient(
 /// A failed fetch is not memoized: the next caller retries it.
 #[derive(Debug, Clone, Default)]
 pub struct SliceFetches {
-    cells: Arc<std::sync::Mutex<BTreeMap<(String, String), SliceCell>>>,
+    cells: Arc<std::sync::Mutex<BTreeMap<SliceKey, SliceCell>>>,
     /// Verified on-disk slices decoded by filesystem-only pre-Cargo paths
     /// (`try_stow_resolver`, `analyze_workspace_prediction_lite`) so later
     /// pre-Cargo stages and `ensure` never decompress the same slice twice in
     /// one build.
-    cached_cells: Arc<std::sync::Mutex<BTreeMap<(String, String), CachedSliceCell>>>,
+    cached_cells: Arc<std::sync::Mutex<BTreeMap<SliceKey, CachedSliceCell>>>,
     /// The slices earlier builds on the same cache directory fetched, for a
     /// process that outlives builds.
     held: Option<HeldSlices>,
@@ -327,7 +348,17 @@ type SliceCell = Arc<tokio::sync::OnceCell<IndexSlice>>;
 /// One slice's filesystem-only cached decode, shared across pre-Cargo stages.
 type CachedSliceCell = Arc<tokio::sync::OnceCell<Option<IndexSlice>>>;
 
-type SliceLoaderMap = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+pub type SliceKey = (String, String, String);
+
+pub fn slice_key(config: &StowConfig, target: &str, rustc_version: &str) -> SliceKey {
+    (
+        verify::index_cache_namespace(config),
+        target.to_owned(),
+        rustc_version.to_owned(),
+    )
+}
+
+type SliceLoaderMap = BTreeMap<SliceKey, Arc<tokio::sync::Mutex<()>>>;
 
 /// The verified slices a long-lived process holds across builds of one
 /// cache directory, by `(target, rustc_version)`.
@@ -342,7 +373,7 @@ type SliceLoaderMap = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 /// slices off Tokio worker threads.
 #[derive(Debug, Clone, Default)]
 pub struct HeldSlices {
-    slices: Arc<std::sync::Mutex<BTreeMap<(String, String), HeldEntry>>>,
+    slices: Arc<std::sync::Mutex<BTreeMap<SliceKey, HeldEntry>>>,
     loaders: Arc<std::sync::Mutex<SliceLoaderMap>>,
 }
 
@@ -357,7 +388,7 @@ struct HeldEntry {
 }
 
 impl HeldSlices {
-    fn get(&self, key: &(String, String)) -> Option<HeldEntry> {
+    fn get(&self, key: &SliceKey) -> Option<HeldEntry> {
         let slices = self
             .slices
             .lock()
@@ -365,7 +396,7 @@ impl HeldSlices {
         slices.get(key).cloned()
     }
 
-    fn loader(&self, key: &(String, String)) -> Arc<tokio::sync::Mutex<()>> {
+    fn loader(&self, key: &SliceKey) -> Arc<tokio::sync::Mutex<()>> {
         let mut loaders = self
             .loaders
             .lock()
@@ -373,7 +404,7 @@ impl HeldSlices {
         Arc::clone(loaders.entry(key.clone()).or_default())
     }
 
-    fn hold(&self, key: (String, String), slice: IndexSlice) {
+    fn hold(&self, key: SliceKey, slice: IndexSlice) {
         let replaced = {
             let mut slices = self
                 .slices
@@ -399,7 +430,7 @@ impl HeldSlices {
         }
     }
 
-    fn hold_indexed(&self, key: (String, String), indexed: Arc<SliceIndex>) {
+    fn hold_indexed(&self, key: SliceKey, indexed: Arc<SliceIndex>) {
         let replaced = {
             let mut slices = self
                 .slices
@@ -422,8 +453,14 @@ impl HeldSlices {
 
     /// Return the currently held [`IndexSlice`] for `key` from memory without
     /// touching disk.
-    pub(crate) fn held_slice(&self, key: &(String, String)) -> Option<IndexSlice> {
-        self.get(key).map(|entry| entry.slice)
+    pub(crate) fn held_slice(
+        &self,
+        config: &StowConfig,
+        target: &str,
+        rustc_version: &str,
+    ) -> Option<IndexSlice> {
+        self.get(&slice_key(config, target, rustc_version))
+            .map(|entry| entry.slice)
     }
 
     /// Return the verified [`IndexSlice`] currently committed on disk under
@@ -440,7 +477,7 @@ impl HeldSlices {
         let Some(pointer) = read_pointer(&dir).await? else {
             return Ok(None);
         };
-        let key = (target.to_owned(), rustc_version.to_owned());
+        let key = slice_key(config, target, rustc_version);
         if let Some(entry) = self.get(&key)
             && entry.slice.manifest_digest.as_deref() == Some(pointer.manifest_digest.as_str())
             && entry.slice.index.rows.len() as u64 == pointer.row_count
@@ -482,7 +519,7 @@ impl HeldSlices {
         let Some(pointer) = read_pointer(&dir).await? else {
             return Ok(None);
         };
-        let key = (target.to_owned(), rustc_version.to_owned());
+        let key = slice_key(config, target, rustc_version);
         if let Some(entry) = self.get(&key)
             && entry.slice.manifest_digest.as_deref() == Some(pointer.manifest_digest.as_str())
             && entry.slice.index.rows.len() as u64 == pointer.row_count
@@ -541,7 +578,7 @@ impl SliceFetches {
         target: &str,
         rustc_version: &str,
     ) -> stow_types::error::Result<Option<IndexSlice>> {
-        let key = (target.to_owned(), rustc_version.to_owned());
+        let key = slice_key(config, target, rustc_version);
         let ensured = {
             let cells = self
                 .cells
@@ -582,7 +619,7 @@ impl SliceFetches {
         target: &str,
         rustc_version: &str,
     ) -> Result<IndexSlice, SliceFetchError> {
-        let key = (target.to_owned(), rustc_version.to_owned());
+        let key = slice_key(config, target, rustc_version);
         let cell = {
             let mut cells = self
                 .cells
@@ -811,7 +848,10 @@ enum Revalidation {
 pub async fn cached_slices(
     config: &StowConfig,
 ) -> stow_types::error::Result<Vec<CachedSliceStatus>> {
-    let root = config.cache_dir.join("index");
+    let root = config
+        .cache_dir
+        .join("index")
+        .join(verify::index_cache_namespace(config));
     let mut slices = Vec::new();
     let Ok(mut targets) = async_fs::read_dir(&root).await else {
         return Ok(slices);
@@ -954,6 +994,7 @@ async fn fetch_slice(
                 if let Some((pointer, blob)) =
                     write_slice(&dir, move |slice| slice.confirm(&remote_digest)).await?
                     && let Some(slice) = decode_cached(
+                        &dir,
                         pointer.manifest_digest,
                         blob,
                         channel,
@@ -1226,6 +1267,7 @@ async fn load_cached(
         return Ok(None);
     };
     decode_cached(
+        dir,
         pointer.manifest_digest,
         blob,
         channel,
@@ -1240,6 +1282,7 @@ async fn load_cached(
 /// the slice as absent). Any other decode failure is corrupt cache and is
 /// surfaced.
 async fn decode_cached(
+    dir: &Path,
     manifest_digest: String,
     blob: Vec<u8>,
     channel: IndexChannel,
@@ -1247,6 +1290,15 @@ async fn decode_cached(
 ) -> stow_types::error::Result<Option<IndexSlice>> {
     match smol::unblock(move || ArtifactIndex::decode(&blob)).await {
         Ok(index) => {
+            if dir.file_name() != Some(std::ffi::OsStr::new(index.header.rustc_version.as_str()))
+                || dir.parent().and_then(Path::file_name)
+                    != Some(std::ffi::OsStr::new(index.header.target.as_str()))
+            {
+                return Err(stow_types::stow_error!(
+                    "cached index slice {} has wrong target or compiler",
+                    dir.display()
+                ));
+            }
             validate_slice_channel(
                 &index.header,
                 &manifest_digest,
@@ -1347,7 +1399,13 @@ impl<Mode> LockedSlice<Mode> {
         };
         let path = self.dir.join(blob_name(&pointer.manifest_digest));
         match std::fs::read(&path) {
-            Ok(blob) => Ok(Some((pointer, blob))),
+            Ok(blob) if blake3::hash(&blob).to_hex().as_str() == pointer.blob_hash => {
+                Ok(Some((pointer, blob)))
+            }
+            Ok(_) => Err(stow_types::stow_error!(
+                "cached index blob {} differs from verified content",
+                path.display()
+            )),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => {
                 Err(error).wrap_err_with(|| format!("read cached index {}", path.display()))
@@ -1407,6 +1465,7 @@ impl LockedSlice<Exclusive> {
         let keep = blob_name(manifest_digest);
         self.commit_file("blob", &keep, blob)?;
         self.write_pointer(&SlicePointer {
+            blob_hash: blake3::hash(blob).to_hex().to_string(),
             manifest_digest: manifest_digest.to_owned(),
             fetched_at: now_secs(),
             row_count,
@@ -1538,6 +1597,7 @@ fn slice_dir_in(
     Ok(config
         .cache_dir
         .join(subdir)
+        .join(verify::index_cache_namespace(config))
         .join(target)
         .join(rustc_version))
 }
@@ -1712,6 +1772,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_slices_are_bound_to_their_registry_and_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let mut other = config.clone();
+        other.registry_base_url = "http://127.0.0.1:8788".to_owned();
+        let mut index = test_index(vec![test_row("aaaa")]);
+        write_cached_test_slice(&config, TARGET, RUSTC, &index)
+            .await
+            .unwrap();
+        let fetches = SliceFetches::backed_by(HeldSlices::default());
+        assert!(
+            fetches
+                .cached(&config, TARGET, RUSTC)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            fetches
+                .cached(&other, TARGET, RUSTC)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        index.header.target = TargetTriple::parse("wasm32-unknown-unknown").unwrap();
+        write_cached_test_slice(&other, TARGET, RUSTC, &index)
+            .await
+            .unwrap();
+        assert!(cached_slice(&other, TARGET, RUSTC).await.is_err());
+    }
+
+    #[tokio::test]
     async fn consumer_cached_slice_refuses_provisional_index() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
@@ -1752,7 +1844,10 @@ mod tests {
 
     /// Overwrite the pointer under the slice's exclusive lock, the only
     /// way the module writes one.
-    async fn write_test_pointer(dir: &Path, pointer: SlicePointer) {
+    async fn write_test_pointer(dir: &Path, mut pointer: SlicePointer) {
+        if let Ok(blob) = std::fs::read(dir.join(blob_name(&pointer.manifest_digest))) {
+            pointer.blob_hash = blake3::hash(&blob).to_hex().to_string();
+        }
         write_slice(dir, move |slice| slice.write_pointer(&pointer))
             .await
             .expect("write pointer");
@@ -1910,6 +2005,7 @@ mod tests {
         write_test_pointer(
             &dir,
             SlicePointer {
+                blob_hash: String::new(),
                 manifest_digest: "sha256:aaaa".to_owned(),
                 fetched_at: 4242,
                 row_count: 1,
@@ -1959,6 +2055,7 @@ mod tests {
 
         let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         let pointer = SlicePointer {
+            blob_hash: String::new(),
             manifest_digest: "sha256:aaaa".to_owned(),
             fetched_at: now_secs(),
             row_count: 1,
@@ -2009,6 +2106,7 @@ mod tests {
                 write_test_pointer(
                     &dir,
                     SlicePointer {
+                        blob_hash: String::new(),
                         manifest_digest: digest.to_owned(),
                         fetched_at: now_secs(),
                         row_count: 1,
@@ -2063,6 +2161,7 @@ mod tests {
                 write_test_pointer(
                     &dir,
                     SlicePointer {
+                        blob_hash: String::new(),
                         manifest_digest: digest.to_owned(),
                         fetched_at: now_secs(),
                         row_count: 1,
@@ -2178,6 +2277,7 @@ mod tests {
         write_test_pointer(
             &dir,
             SlicePointer {
+                blob_hash: String::new(),
                 manifest_digest: "sha256:aaaa".to_owned(),
                 fetched_at: now_secs().saturating_sub(540),
                 row_count: 1,

@@ -480,13 +480,13 @@ pub fn resolved_packages(
 /// stand in for a published slice the signature path would produce.
 #[allow(dead_code)] // only the local-only fixtures seed an index
 pub fn seed_index_slice(
+    registry: &str,
     cache_dir: &Path,
     target: &str,
     rustc_version: &str,
     entries: &[StoredEntry],
     resolved: &std::collections::BTreeMap<String, ResolvedPackage>,
 ) {
-    use sha2::Digest as _;
     use stow_types::identity::{
         CMetadata, CrateName, CrateVersion, DependencyCMetadataJson, FeaturesJson, TargetTriple,
         WireRustcVersion,
@@ -550,24 +550,7 @@ pub fn seed_index_slice(
         build_scripts: Vec::new(),
         local_programs: Vec::new(),
     };
-    let blob = stow_shim::encode_index(&index).expect("encode index");
-    let manifest_digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&blob)));
-    let dir = cache_dir.join("index").join(target).join(rustc_version);
-    std::fs::create_dir_all(&dir).expect("create slice dir");
-    std::fs::write(dir.join("slice.lock"), []).expect("write slice lock");
-    std::fs::write(dir.join(manifest_digest.replace(':', "_")), &blob).expect("write slice blob");
-    let fetched_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_secs();
-    std::fs::write(
-        dir.join("current.json"),
-        format!(
-            "{{\"manifest_digest\":\"{manifest_digest}\",\"fetched_at\":{fetched_at},\"row_count\":{}}}",
-            index.rows.len()
-        ),
-    )
-    .expect("write slice pointer");
+    crate::support::seed_slice(cache_dir, registry, &index);
 }
 
 /// Every request line a [`recording_edge`] has received.
