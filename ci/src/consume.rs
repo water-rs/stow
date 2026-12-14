@@ -266,6 +266,8 @@ fn dedup_candidates<'a>(
 ) -> Vec<(&'a IndexSlice, &'a ArtifactIndexRow)> {
     let mut seen = BTreeSet::new();
     let mut distinct = Vec::new();
+    let mut candidates = candidates;
+    candidates.sort_by(|(_, a), (_, b)| b.bundle_digest.cmp(&a.bundle_digest));
     for (slice, row) in candidates {
         if seen.insert((slice.index.header.target.as_str(), row.compile_key.as_str())) {
             distinct.push((slice, row));
@@ -467,6 +469,45 @@ async fn fetch_and_stage(
         ))
     })?;
     build_consume::stage_bundle_bytes(config, slice, row, &entry_dir, bytes).await
+}
+
+/// Resolve only consumed outputs from the signed rows already checked
+/// by the publisher. No identity is taken from the build's cache directory.
+pub async fn verified_inputs(
+    task: &BuildTaskPayload,
+    claims: &[dep_scan::ConsumedArtifact],
+    slices: &[IndexSlice],
+) -> stow_types::error::Result<Vec<stow_types::bundle::ArtifactBlobConfig>> {
+    use futures_util::TryStreamExt as _;
+    if claims.is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = ConsumeConfig::load()?;
+    let registry = stow_oci::RegistryBase::parse(config.registry_base_url())?;
+    let http = config.registry_http().await?;
+    let session = registry.session(
+        &stow_types::registry::cache_repository(&task.rustc_version),
+        &http,
+    );
+    let session = &session;
+    let config = &config;
+    futures_util::stream::iter((0..claims.len()).map(|index| async move {
+        let claim = &claims[index];
+        let version = semver::Version::parse(&claim.crate_version)?;
+        let (slice, row) = crate::validate::vouching_rows(claim, &version, slices)
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                stow_types::stow_error!("no signed row for dependency {}", claim.compile_key)
+            })?;
+        let bytes = session.pull_blob(&row.bundle_digest).await.map_err(|e| {
+            stow_types::stow_error!("fetch signed dependency {}: {e}", row.crate_name)
+        })?;
+        build_consume::verified_config(config, slice, row, bytes).await
+    }))
+    .buffer_unordered(PREFETCH_CONCURRENCY)
+    .try_collect()
+    .await
 }
 
 /// Index and task fixtures the consumption and validation tests share.

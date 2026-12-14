@@ -1514,7 +1514,7 @@ impl TaskLayout {
         async_fs::create_dir_all(&root).await?;
         let output_dir = root.join("output");
         Ok(Self {
-            upload_plan_path: output_dir.join("upload-plan.json"),
+            upload_plan_path: output_dir.join("verified-upload-plan.json"),
             records_path: root.join("records.json"),
             build_log_path: root.join("build-stage.log"),
             root,
@@ -1744,7 +1744,8 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
         // artifact-less task skips populate but still publishes its
         // (empty) records artifact — the webhook's existence check must
         // find it.
-        if upload_plan_len(&layout.upload_plan_path).await? > 0 {
+        if !output.plan.is_empty() {
+            async_fs::write(&layout.upload_plan_path, serde_json::to_vec(&output.plan)?).await?;
             populate_mock_registry(&run.exe, &run.state, layout).await?;
         }
         let mut records = if layout.records_path.exists() {
@@ -1825,14 +1826,6 @@ fn untrusted_command(run: &TaskRun, runner: &Runner) -> async_process::Command {
         .env("GITHUB_RUN_ID", run.workflow_run_id.to_string())
         .env("GITHUB_RUN_ATTEMPT", RUN_ATTEMPT.to_string());
     command
-}
-
-/// Number of entries in the build stage's upload plan; a non-array or
-/// empty plan means the task produced nothing to publish.
-async fn upload_plan_len(upload_plan_path: &Path) -> stow_types::error::Result<usize> {
-    let upload_plan_bytes = async_fs::read(upload_plan_path).await?;
-    let upload_plan_json: serde_json::Value = serde_json::from_slice(&upload_plan_bytes)?;
-    Ok(upload_plan_json.as_array().map_or(0usize, Vec::len))
 }
 
 /// Populate the mock OCI registry from the upload plan and sign with the

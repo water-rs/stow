@@ -455,10 +455,109 @@ fn validate_own_node_features(
     Ok(())
 }
 
+/// Replace the untrusted list of keys with the actual verified instances.
+/// Same-task outputs have already been hashed by the stage reader.
+pub fn bind_outputs(
+    plans: &mut [PlannedArtifact],
+    consumed: &[stow_types::bundle::ArtifactBlobConfig],
+    programs: &crate::dep_scan::ProgramClaims,
+) -> stow_types::error::Result<()> {
+    use stow_types::bundle::{PublishedDependency, outputs_instance_digest};
+    use stow_types::identity::DependencyCompileKeyIdentity;
+    let mut known = BTreeMap::new();
+    let mut register = |key: &str,
+                        metadata: &stow_types::identity::CMetadata,
+                        target: &stow_types::identity::TargetTriple,
+                        instance: Option<String>| {
+        let value = (metadata.clone(), target.clone(), instance);
+        if let Some(old) = known.insert(key.to_owned(), value.clone())
+            && old != value
+        {
+            return Err(stow_types::stow_error!(
+                "conflicting dependency outputs for {key}"
+            ));
+        }
+        Ok(())
+    };
+    for plan in plans.iter() {
+        register(
+            &plan.compile_key,
+            &plan.c_metadata,
+            &plan.target,
+            Some(outputs_instance_digest(
+                plan.outputs.iter().map(|o| o.bundle_file.sha256.as_str()),
+            )),
+        )?;
+    }
+    for input in consumed {
+        register(
+            &input.compile_key,
+            &input.c_metadata,
+            &input.target,
+            Some(input.output_instance()),
+        )?;
+    }
+    for program in programs.compiled.iter().chain(&programs.completed) {
+        register(
+            &program.compile_key,
+            &program.c_metadata,
+            &program.node.target,
+            None,
+        )?;
+    }
+    for input in consumed {
+        for dep in input.published_dependencies()? {
+            if let Some((_, target, instance)) = known.get(&dep.key.compile_key)
+                && (target != &dep.target || instance != &dep.instance)
+            {
+                return Err(stow_types::stow_error!(
+                    "consumed {} is bound to a different instance of {}",
+                    input.crate_name,
+                    dep.key.crate_name
+                ));
+            }
+        }
+    }
+    for plan in plans {
+        let keys: Vec<DependencyCompileKeyIdentity> =
+            serde_json::from_str(&plan.dependency_compile_keys_json)?;
+        let mut bindings = Vec::with_capacity(keys.len());
+        for key in keys {
+            let (metadata, target, instance) = known.get(&key.compile_key).ok_or_else(|| {
+                stow_types::stow_error!(
+                    "unverified edge from {} to {}",
+                    plan.crate_name,
+                    key.compile_key
+                )
+            })?;
+            if stow_types::public_cache::stable_c_metadata_for_compile_key(&key.compile_key)?
+                != metadata.as_str()
+            {
+                return Err(stow_types::stow_error!(
+                    "invalid dependency metadata for {}",
+                    key.crate_name
+                ));
+            }
+            bindings.push(PublishedDependency {
+                key,
+                target: target.clone(),
+                instance: instance.clone(),
+            });
+        }
+        PublishedDependency::validate(
+            &bindings,
+            &plan.compile_key,
+            &plan.dependency_c_metadata_json,
+        )?;
+        plan.dependency_compile_keys_json = serde_json::to_string(&bindings)?;
+    }
+    Ok(())
+}
+
 /// The signed index rows that vouch for `claim`: the same crate, version,
 /// compile key and `c_metadata` on the claim's target, at the claim's emit
 /// set and kind.
-fn vouching_rows<'a>(
+pub fn vouching_rows<'a>(
     claim: &ConsumedArtifact,
     claim_version: &semver::Version,
     index_slices: &'a [IndexSlice],
@@ -1452,6 +1551,43 @@ pub mod tests {
             artifact.c_metadata.as_str(),
         );
         artifact
+    }
+
+    #[test]
+    fn binds_only_verified_edges_to_the_actual_outputs() {
+        use stow_types::identity::{DependencyCMetadataIdentity, DependencyCompileKeyIdentity};
+        let mut parent = planned("demo", "1.0.0");
+        let mut dep = planned("dep", "1.0.0");
+        dep.compile_key = "1".repeat(64);
+        dep.c_metadata = CMetadata::parse("1".repeat(16)).unwrap();
+        parent.dependency_compile_keys_json =
+            serde_json::to_string(&[DependencyCompileKeyIdentity {
+                crate_name: dep.crate_name.clone(),
+                compile_key: dep.compile_key.clone(),
+            }])
+            .unwrap();
+        let programs = crate::dep_scan::ProgramClaims::default();
+        assert!(super::bind_outputs(&mut [parent.clone(), dep.clone()], &[], &programs).is_err());
+        parent.dependency_c_metadata_json =
+            DependencyCMetadataJson::canonicalize(vec![DependencyCMetadataIdentity {
+                crate_name: dep.crate_name.clone(),
+                c_metadata: dep.c_metadata.clone(),
+            }])
+            .unwrap();
+        assert!(super::bind_outputs(&mut [parent.clone()], &[], &programs).is_err());
+        let bind = |dep| {
+            let mut plans = [parent.clone(), dep];
+            super::bind_outputs(&mut plans, &[], &programs).unwrap();
+            serde_json::from_str::<Vec<stow_types::bundle::PublishedDependency>>(
+                &plans[0].dependency_compile_keys_json,
+            )
+            .unwrap()
+        };
+        let before = bind(dep.clone());
+        dep.outputs[0].bundle_file.sha256 = "2".repeat(64);
+        let after = bind(dep);
+        assert_eq!(before[0].key, after[0].key);
+        assert_ne!(before[0].instance, after[0].instance);
     }
 
     #[test]
