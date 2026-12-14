@@ -17,7 +17,7 @@
 //! got no rows and has no published pair is emitted empty at
 //! generation 1, since `--target` consumers fetch the slice whether or
 //! not their deps built on it. Each emitted slice stamps
-//! `generation = prev + 1` (`1` on `--full` or a first publish), and
+//! `generation = prev + 1` (`1` on a first publish), and
 //! the pulled previous index rides beside the slice file as
 //! `<file>.prev` — the base `index report`'s
 //! `{base_generation, added, retired}` delta diffs against.
@@ -486,6 +486,7 @@ impl PullContext {
     async fn prev_slice(
         &self,
         folded: &str,
+        full: bool,
     ) -> stow_types::error::Result<Option<((TargetTriple, WireRustcVersion), PrevSlice)>> {
         let Some((target, rustc_version)) = self.channel.folded_tag_parts(folded) else {
             return Ok(None);
@@ -495,13 +496,17 @@ impl PullContext {
         let rustc_version = WireRustcVersion::parse(rustc_version)
             .map_err(|error| stow_error!("folded rustc_version: {error}"))?;
 
-        let pulled_folded = stow_oci::pull_listed_folded_in(
-            &self.session,
-            target.as_str(),
-            rustc_version.as_str(),
-            self.channel,
-        )
-        .await?;
+        let pulled_folded = if full {
+            None
+        } else {
+            stow_oci::pull_listed_folded_in(
+                &self.session,
+                target.as_str(),
+                rustc_version.as_str(),
+                self.channel,
+            )
+            .await?
+        };
         if let Some(pulled_folded) = &pulled_folded {
             verify_listed_artifact(
                 &self.session,
@@ -527,6 +532,9 @@ impl PullContext {
         )
         .await?
         else {
+            if full {
+                return Ok(None);
+            }
             return Err(stow_error!(
                 "folded {folded} exists but {itag} is missing — re-export with --full"
             ));
@@ -541,13 +549,28 @@ impl PullContext {
             TrustedWorkflow::INDEX,
         )
         .await?;
-        let index = decode_slice_of(
-            &index_reference,
-            &target,
-            &rustc_version,
-            self.channel,
-            &pulled_index.bytes,
-        )?;
+        let index = if full {
+            // Only the verified generation and content digest survive a refold.
+            match ArtifactIndex::decode(&pulled_index.bytes) {
+                Ok(index)
+                    if index.header.target == target
+                        && index.header.rustc_version == rustc_version
+                        && index.header.channel() == self.channel =>
+                {
+                    index
+                }
+                Ok(_) | Err(IndexDecodeError::Format { .. }) => return Ok(None),
+                Err(error) => return Err(stow_error!("decode index {index_reference}: {error}")),
+            }
+        } else {
+            decode_slice_of(
+                &index_reference,
+                &target,
+                &rustc_version,
+                self.channel,
+                &pulled_index.bytes,
+            )?
+        };
         Ok(Some((
             (target, rustc_version),
             PrevSlice {
@@ -785,7 +808,7 @@ struct SliceExport {
     /// The sorted records-tag list folded into the slice.
     folded: Vec<String>,
     /// The published index this pass extends — the `.prev` sidecar
-    /// `index report` diffs against. `None` on `--full` and on a first
+    /// `index report` diffs against. `None` on a first
     /// publish, where the report takes the explicit full path.
     prev: Option<DeltaBase>,
 }
@@ -1190,7 +1213,9 @@ where
         .collect();
     let mut prev: BTreeMap<(TargetTriple, WireRustcVersion), PrevSlice> = BTreeMap::new();
     let mut reset_slices: BTreeSet<(TargetTriple, WireRustcVersion)> = BTreeSet::new();
-    if !options.full {
+    // A full fold forgets every old row and record mark, but its
+    // publication still succeeds the previous signed generation.
+    {
         let folded_tags: Vec<String> = own_suffixes
             .iter()
             .map(|suffix| format!("{folded_prefix}{suffix}"))
@@ -1199,7 +1224,11 @@ where
             .buffered(PREV_PULL_CONCURRENCY)
             .try_collect::<Vec<_>>()
             .await?;
-        for (key, slice) in pairs.into_iter().flatten() {
+        for (key, mut slice) in pairs.into_iter().flatten() {
+            if options.full {
+                slice.folded.clear();
+                reset_slices.insert(key.clone());
+            }
             if slice.index.header.channel() != options.channel {
                 return Err(stow_error!(
                     "previous slice {}/{} has provisional={}, expected {}",
@@ -1294,16 +1323,29 @@ struct MergedSliceInput {
     programs: Vec<LocalProcMacro>,
 }
 
+// A full recovery without a readable base opens a new history. The
+// single writer stamps the root with its export time in microseconds,
+// which fits exactly in a JSON number and identifies where replay stops.
+fn recovery_generation(now: &str) -> stow_types::error::Result<i64> {
+    let time = time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)?;
+    Ok(i64::try_from(time.unix_timestamp_nanos() / 1_000)?)
+}
+
 fn finalize_merged_slice(
     input: MergedSliceInput,
     now: &str,
     options: ExportOptions<'_>,
 ) -> stow_types::error::Result<SliceExport> {
     let (rows, build_scripts) = stow_types::index::partition_build_scripts(input.rows);
-    let generation = input
-        .prev_slice
-        .as_ref()
-        .map_or(1, |slice| slice.header.generation + 1);
+    let generation = match &input.prev_slice {
+        Some(slice) => slice
+            .header
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| stow_error!("index generation overflow"))?,
+        None if options.full => recovery_generation(now)?,
+        None => 1,
+    };
     let row_count = u64::try_from(rows.len())
         .map_err(|_| stow_error!("row count {} exceeds u64", rows.len()))?;
     let rustc_full_version = options.rustc_full_version.map(str::to_owned).or_else(|| {
@@ -1528,11 +1570,12 @@ async fn index_export(args: IndexExportArgs) -> stow_types::error::Result<()> {
         channel,
     });
     let pull_prev = {
+        let full = options.full;
         let ctx = ctx.clone();
         move |tag: &str| {
             let ctx = ctx.clone();
             let tag = tag.to_owned();
-            Box::pin(async move { ctx.prev_slice(&tag).await }) as PullFut<'static, _>
+            Box::pin(async move { ctx.prev_slice(&tag, full).await }) as PullFut<'static, _>
         }
     };
     let pull_records = {
@@ -1912,7 +1955,7 @@ async fn index_promote(args: IndexPromoteArgs) -> stow_types::error::Result<()> 
         let pulled = futures_util::stream::iter(folded_tags.iter().map(|tag| {
             let ctx = ctx.clone();
             let tag = tag.clone();
-            async move { ctx.prev_slice(&tag).await }
+            async move { ctx.prev_slice(&tag, false).await }
         }))
         .buffered(PREV_PULL_CONCURRENCY)
         .try_collect::<Vec<_>>()
@@ -2882,7 +2925,10 @@ async fn recovery_reports(
         if generation == held {
             break walked.pop().map(|base| base.index);
         }
-        if generation == 1 {
+        if generation == 1
+            || recovery_generation(&oldest.index.header.generated_at)
+                .is_ok_and(|root| root == generation)
+        {
             break None;
         }
         let Some(previous) = oldest.previous.clone() else {
@@ -4452,6 +4498,26 @@ mod tests {
         assert_eq!(slice.index.build_scripts, [record_to_index_row(&newer)]);
     }
 
+    #[test]
+    fn full_fold_replaces_rows_without_reusing_a_generation() {
+        let rustc = WireRustcVersion::parse(RUSTC).unwrap();
+        let tag = records_tag(RUSTC, "bbbb2222", build(10));
+        let tags = vec![folded_tag(TARGET, RUSTC), tag.clone()];
+        let old = prev_index(vec![record_to_index_row(&record("aaaa1111"))], 7);
+        let new = record("bbbb2222");
+        let pass = block_on(export_pass(
+            &tags,
+            pull_only_prev(old, BTreeSet::from([tag.clone()])),
+            pull_records_by_tag(BTreeMap::from([(tag, vec![new.clone()])])),
+            true,
+            &rustc,
+        ))
+        .unwrap();
+        let slice = target_slice(&pass);
+        assert_eq!(slice.index.header.generation, 8);
+        assert_eq!(slice.index.rows, [record_to_index_row(&new)]);
+    }
+
     /// A `--full` pass re-pulls every build of the rustc in build order,
     /// so a superseded shape on a moved tag never survives it.
     #[test]
@@ -5211,7 +5277,26 @@ mod tests {
         );
     }
 
-    /// A `full` publish restamps generation 1 and links the manifest it
+    #[test]
+    fn a_recovered_slice_cannot_alias_the_held_first_generation() {
+        let mut root = prev_index(vec![row("b")], 1);
+        root.header.generated_at = "2026-12-14T15:00:01.123456Z".to_owned();
+        let generation = super::recovery_generation(&root.header.generated_at).unwrap();
+        root.header.generation = generation;
+        let history = FakeHistory::chain(vec![root, prev_index(vec![row("c")], generation + 1)]);
+        let replay = block_on(recovery_reports(
+            &history,
+            history.live_manifest(),
+            Some(held(1)),
+        ))
+        .unwrap();
+        assert_eq!(replay.len(), 2);
+        assert_eq!(replay[0].base_generation, None);
+        assert_eq!(replay[0].generation, generation);
+        assert_eq!(replay[1].base_generation, Some(generation));
+    }
+
+    /// A first publish at generation 1 links the manifest it
     /// replaced: a scheduler holding a generation from before it replays
     /// from that publish's own full report, then the deltas above it.
     #[test]
