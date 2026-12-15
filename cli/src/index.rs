@@ -1689,7 +1689,12 @@ pub fn index_test_row(c_metadata: &str) -> stow_types::index::ArtifactIndexRow {
     use stow_types::public_cache::{UnitInvocation, UnitKind, UnitShape, UnitSide};
 
     ArtifactIndexRow {
-        output_instance: Some("b".repeat(64)),
+        output_instance: Some(
+            crate::artifact_cache::tests::sample_bundle(c_metadata, "sample.rmeta")
+                .manifest
+                .config
+                .output_instance(),
+        ),
         dependency_task_ids: Vec::new(),
         crate_name: CrateName::parse("serde").expect("crate name"),
         version: CrateVersion::new(Version::new(1, 0, 219)),
