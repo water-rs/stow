@@ -10075,6 +10075,20 @@ async fn detect_unit_source_with_mode(
                     let mut request =
                         build_dep_info_probe_request(&env_base.toolchain, parsed, cwd)
                             .map_err(stow_types::error::Error::msg)?;
+                    // Keep the same virtual source locations in expansion metadata
+                    // across checkouts. The default remap scope leaves dep-info
+                    // on disk paths. Explicit scopes are keyed by the invocation.
+                    if !parsed
+                        .extra_codegen
+                        .iter()
+                        .any(|arg| arg.starts_with("--remap-path-scope="))
+                    {
+                        request
+                            .args
+                            .extend(parsed.virtual_path_remaps.iter().map(|(from, to)| {
+                                OsString::from(format!("--remap-path-prefix={from}={to}"))
+                            }));
+                    }
                     request.args.push(OsString::from("--emit=mir=-"));
                     return Ok(PreCompileSource::NeedProbe(Box::new(request)));
                 }
