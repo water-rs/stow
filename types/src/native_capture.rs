@@ -65,17 +65,18 @@ pub fn archive_paths(
             seen.insert(name.to_owned());
             // A source-level #[link(modifiers = "+verbatim")] need not
             // supply a -l argument or use a platform archive suffix.
-            if has_archive_header(&input)?
-                || path.extension().is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("a") || ext.eq_ignore_ascii_case("lib")
-                })
-            {
+            if has_archive_header(&input)? || archive_suffix(&path) {
                 result.push((name.to_owned(), input));
             }
         }
         result[start..].sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
     Ok(result)
+}
+
+fn archive_suffix(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("a") || ext.eq_ignore_ascii_case("lib"))
 }
 
 /// Library installations use aliases for both shared objects and archives.
@@ -86,16 +87,27 @@ fn native_entry(path: &Path, kind: std::fs::FileType) -> crate::error::Result<Op
         let parent = path
             .parent()
             .ok_or_else(|| crate::stow_error!("missing native search directory"))?;
-        let target = path
-            .canonicalize()
-            .wrap_err_with(|| format!("resolve native input {}", path.display()))?;
+        // System library directories can contain aliases to directories
+        // and absent files (e.g. dylibs only in the dyld shared cache).
+        // Neither can supply archive bytes or shadow a later archive.
+        let target = match path.canonicalize() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !archive_suffix(path) => {
+                return Ok(None);
+            }
+            result => {
+                result.wrap_err_with(|| format!("resolve native input {}", path.display()))?
+            }
+        };
+        let kind = target.symlink_metadata()?.file_type();
+        if kind.is_dir() {
+            return Ok(None);
+        }
         if !target.starts_with(parent.canonicalize()?) {
             return Err(crate::stow_error!(
                 "native input escapes search directory: {}",
                 path.display()
             ));
         }
-        let kind = target.symlink_metadata()?.file_type();
         (target, kind)
     } else {
         (path.to_owned(), kind)
@@ -468,6 +480,33 @@ mod tests {
         assert!(inputs().is_err());
         std::fs::remove_file(second).unwrap();
         assert!(inputs().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_aliases_and_directories_cannot_supply_archive_bytes() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("lib");
+        std::fs::create_dir(&dir).unwrap();
+        symlink("..", dir.join("framework")).unwrap();
+        symlink("../missing", dir.join("libnetwork.dylib")).unwrap();
+        symlink("target", dir.join("verbatim")).unwrap();
+        let scan = || super::archive_paths(std::slice::from_ref(&dir), None);
+        assert_eq!(
+            scan().unwrap(),
+            [] as [(std::string::String, std::path::PathBuf); 0]
+        );
+        std::fs::write(dir.join("target"), b"!<arch>\n").unwrap();
+        assert!(scan().unwrap().iter().any(|(name, _)| name == "verbatim"));
+        symlink("missing", dir.join("libbroken.a")).unwrap();
+        assert!(scan().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_library_search_handles_framework_aliases() {
+        super::archive_paths(&[std::path::PathBuf::from("/usr/lib")], None).unwrap();
     }
 
     #[cfg(unix)]
