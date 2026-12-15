@@ -3255,6 +3255,7 @@ mod tests {
                 row_count: 1,
             },
             rows: vec![ArtifactIndexRow {
+                output_instance: None,
                 crate_name: CrateName::parse("serde").expect("name"),
                 version: "1.0.0".parse().expect("version"),
                 features_json: FeaturesJson::default(),
@@ -4192,6 +4193,17 @@ mod tests {
             None,
             "a node already packed is not rewritten"
         );
+
+        for instance in [None, Some("0".repeat(64))] {
+            let mut stale = packed.clone();
+            stale.output_instance = instance;
+            assert!(stow_oci::pull_bundle(&session, &stale).await.is_err());
+        }
+        let mut stale = packed.clone();
+        stale
+            .dependency_task_ids
+            .push("unexpected-child".to_owned());
+        assert!(stow_oci::pull_bundle(&session, &stale).await.is_err());
 
         let retired = publish_retired_layout(
             &session,

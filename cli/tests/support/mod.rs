@@ -806,3 +806,30 @@ impl Drop for TempDir {
         }
     }
 }
+
+/// Write a fresh production-trust pointer for the fixture's registry.
+#[allow(dead_code, reason = "only admission and local-only tests seed indexes")]
+pub fn seed_slice(cache_dir: &Path, registry: &str, index: &stow_types::index::ArtifactIndex) {
+    use sha2::Digest as _;
+    let blob = stow_shim::encode_index(index).unwrap();
+    let manifest_digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&blob)));
+    let dir = cache_dir
+        .join("index")
+        .join(stow_cli::github_index_namespace(registry))
+        .join(index.header.target.as_str())
+        .join(index.header.rustc_version.as_str());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("slice.lock"), []).unwrap();
+    std::fs::write(dir.join(manifest_digest.replace(':', "_")), &blob).unwrap();
+    let pointer = serde_json::json!({
+        "manifest_digest": manifest_digest,
+        "blob_hash": blake3::hash(&blob).to_hex().to_string(),
+        "fetched_at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        "row_count": index.header.row_count,
+    });
+    std::fs::write(
+        dir.join("current.json"),
+        serde_json::to_vec(&pointer).unwrap(),
+    )
+    .unwrap();
+}

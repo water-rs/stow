@@ -1619,12 +1619,20 @@ where
     tokio::select! {
         biased;
         received = read.read(&mut byte) => {
-            if received? != 0 {
-                reject(&mut write, at, "unexpected request during build-script execution".to_owned()).await?;
+            match received {
+                Ok(0) => {}
+                Err(error) if super::protocol::is_peer_gone_io(&error) => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => {
+                    let rejection = Response::Rejected {
+                        reason: "unexpected request during build-script execution".to_owned(),
+                    };
+                    try_write_frame_async(&mut write, at, &rejection).await?;
+                }
             }
             Ok(None)
         }
-        answer = working_meanwhile(&mut write, at, every, work) => answer.map(Some),
+        answer = work_with_heartbeats(&mut write, at, every, work) => answer,
     }
 }
 
@@ -1647,14 +1655,34 @@ async fn working_meanwhile<S, T>(
 where
     S: AsyncWrite + Unpin + Send,
 {
+    work_with_heartbeats(stream, at, every, work)
+        .await?
+        .ok_or_else(|| stow_types::stow_error!("wrapper disconnected during heartbeat"))
+}
+
+/// A closed peer cancels the pending work. Only a build-script request
+/// accepts that cancellation as an ordinary end of its session.
+async fn work_with_heartbeats<S, T>(
+    stream: &mut S,
+    at: Negotiated,
+    every: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> Result<Option<T>>
+where
+    S: AsyncWrite + Unpin + Send,
+{
     tokio::pin!(work);
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
-            _ = tick.tick() => write_frame_async(stream, at, &Response::Working).await?,
-            done = &mut work => return Ok(done),
+            _ = tick.tick() => {
+                if !try_write_frame_async(stream, at, &Response::Working).await? {
+                    return Ok(None);
+                }
+            }
+            done = &mut work => return Ok(Some(done)),
         }
     }
 }
@@ -3331,6 +3359,36 @@ mod tests {
             .expect("open session");
         let at = Negotiated::for_tests();
         let retirement = Retirement::new(Duration::from_secs(30));
+
+        // A script can lose the wrapper on either side of a heartbeat.
+        let interval = Duration::from_millis(1);
+        let mut reset = tokio::io::join(
+            FailReader(std::io::ErrorKind::ConnectionReset),
+            tokio::io::sink(),
+        );
+        assert_eq!(
+            super::while_script_connected(&mut reset, at, interval, std::future::pending::<()>())
+                .await
+                .unwrap(),
+            None
+        );
+        let (read, _peer) = tokio::io::duplex(64);
+        let mut broken = tokio::io::join(read, FailWriter(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(
+            super::while_script_connected(&mut broken, at, interval, std::future::pending::<()>())
+                .await
+                .unwrap(),
+            None
+        );
+        let mut corrupt = tokio::io::join(
+            FailReader(std::io::ErrorKind::InvalidData),
+            tokio::io::sink(),
+        );
+        assert!(
+            super::while_script_connected(&mut corrupt, at, interval, std::future::pending::<()>())
+                .await
+                .is_err()
+        );
 
         // 1. ECONNRESET on control read (driver killed with unread events in socket buffer).
         let mut reader = FailReader(std::io::ErrorKind::ConnectionReset);

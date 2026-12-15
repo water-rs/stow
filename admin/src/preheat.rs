@@ -33,6 +33,8 @@ pub struct PreheatArgs {
 
 #[derive(Subcommand)]
 pub enum PreheatCommand {
+    /// Rebuild unbound artifacts from a pinned set of signed index snapshots.
+    RebuildInputs(crate::index_cmd::rebuild::RebuildArgs),
     /// Preheat one named crates.io binary crate's dependency graph: its
     /// `.crate` tarball is fetched and resolved once
     /// runs once per CI target — every crates.io node an ordinary crate
@@ -163,6 +165,10 @@ pub async fn run(
     store: &(impl CredentialStoreApi + Sync),
 ) -> stow_types::error::Result<()> {
     match args.command {
+        PreheatCommand::RebuildInputs(args) => {
+            let edge = Edge::connect_to_submit(store, args.yes)?;
+            crate::index_cmd::rebuild::run(args, edge.as_ref()).await
+        }
         PreheatCommand::Manual(manual) => crate::manual::run(manual, output, store).await,
         PreheatCommand::Projects(args) => crate::projects::run(args, output, store).await,
         PreheatCommand::Cost(args) => crate::preheat_cost::run(args, output, store).await,

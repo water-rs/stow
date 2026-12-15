@@ -2119,6 +2119,7 @@ mod tests {
         deps: &[(&str, &str)],
     ) -> ArtifactIndexRow {
         ArtifactIndexRow {
+            output_instance: None,
             dependency_task_ids: Vec::new(),
             crate_name: CrateName::parse(crate_name).expect("name"),
             version: CrateVersion::new(Version::parse(version).expect("version")),
@@ -2776,6 +2777,7 @@ mod tests {
             crate_types: vec![RustCrateType::Rlib],
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
+            allowed_supersets: std::collections::BTreeSet::new(),
             non_additive_features: BTreeSet::new(),
         };
 
@@ -2826,6 +2828,7 @@ mod tests {
             crate_types: vec![RustCrateType::Rlib],
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
+            allowed_supersets: std::collections::BTreeSet::new(),
             non_additive_features: BTreeSet::new(),
         };
 
@@ -2923,6 +2926,7 @@ mod tests {
             crate_types: vec![RustCrateType::Rlib],
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
+            allowed_supersets: std::collections::BTreeSet::new(),
             non_additive_features: BTreeSet::new(),
         };
         let found = find_semantic_artifact(&rows, &request, None, host)

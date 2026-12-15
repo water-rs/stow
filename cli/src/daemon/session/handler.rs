@@ -784,7 +784,7 @@ async fn answer_cc_plan<H: Handler>(
 async fn answer_cc_preprocessed<H: Handler>(
     handler: &Arc<H>,
     flight: &mut Option<Flight<H::Pending>>,
-    prep: CcPreprocessedRequest,
+    mut prep: CcPreprocessedRequest,
 ) -> Reply<H::Pending> {
     let Some(config) = handler.cc_config() else {
         return Reply::failed("the build has no config for the C/C++ cache");
@@ -798,10 +798,12 @@ async fn answer_cc_preprocessed<H: Handler>(
     let Some(Flight(FlightKind::Cc(mut cc_flight))) = flight.take() else {
         return Reply::failed("the connection has no C/C++ plan awaiting preprocessing");
     };
-    let included_paths = match prep.included_paths() {
+    let mut included_paths = match prep.included_paths() {
         Ok(paths) => paths,
         Err(error) => return Reply::failed(error),
     };
+    cc_flight.bind_codegen_inputs(&mut prep.cache_key);
+    included_paths.extend(cc_flight.codegen_paths());
     if let Some(learned) = prep.learned_fingerprint {
         if let Some(ref key) = cc_flight.fingerprint_key
             && let Some(cc_cache) = handler.cc_cache()
@@ -904,21 +906,17 @@ async fn answer_cc_lookup<H: Handler>(handler: &Arc<H>, lookup: CcLookup) -> Rep
 async fn answer_cc_compiled<H: Handler>(
     handler: &Arc<H>,
     flight: &mut Option<Flight<H::Pending>>,
-    report: CcCompiled,
+    mut report: CcCompiled,
 ) -> Reply<H::Pending> {
-    let cc_flight = match flight.take() {
-        Some(Flight(FlightKind::Cc(cc_flight))) => Some(cc_flight),
-        Some(other) => {
-            *flight = Some(other);
-            None
-        }
-        None => None,
-    };
+    let cc_flight = take_cc_flight(flight);
     let Some(config) = handler.cc_config() else {
         return Reply::failed("the build has no config for the C/C++ cache");
     };
     if !crate::cc::is_cache_key(&report.cache_key) {
         return Reply::failed("malformed C/C++ cache key");
+    }
+    if let Some(flight) = &cc_flight {
+        flight.bind_codegen_inputs(&mut report.cache_key);
     }
     let output_path = match report.output_path() {
         Ok(path) => path,
@@ -1005,6 +1003,16 @@ async fn answer_cc_compiled<H: Handler>(
             completion: None,
             kind: ReportKind::Cc(record),
         }),
+    }
+}
+
+fn take_cc_flight<P>(flight: &mut Option<Flight<P>>) -> Option<Box<crate::cc::CcFlight>> {
+    match flight.take() {
+        Some(Flight(FlightKind::Cc(state))) => Some(state),
+        other => {
+            *flight = other;
+            None
+        }
     }
 }
 

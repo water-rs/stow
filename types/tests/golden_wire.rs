@@ -29,6 +29,7 @@ const fn shape() -> UnitShape {
 
 fn record(node_profile: NodeProfile) -> ArtifactRecord {
     ArtifactRecord {
+        output_instance: None,
         compile_key: "key".to_owned(),
         c_metadata: CMetadata::parse("0123456789abcdef").unwrap(),
         extra_filename: "-0123456789abcdef".to_owned(),

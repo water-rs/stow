@@ -215,7 +215,14 @@ impl Scenario {
         let cache = support::tempdir().expect("remote index cache");
         let (host, release) = rustc_host_and_release();
         let resolved = resolved_packages(project, self.cargo_home.path());
-        seed_index_slice(cache.path(), &host, &release, entries, &resolved);
+        seed_index_slice(
+            &self.edge_url,
+            cache.path(),
+            &host,
+            &release,
+            entries,
+            &resolved,
+        );
         self.build_against(cache.path(), project, &["build", "--offline"], env)
     }
 

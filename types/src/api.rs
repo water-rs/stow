@@ -649,6 +649,10 @@ pub struct ArtifactRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub min_glibc: Option<GlibcVersion>,
+    /// Digest of the verified output set signed by the binding-aware
+    /// publisher. Missing only when reading a retired row for migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_instance: Option<String>,
 }
 
 impl ArtifactRecord {
@@ -4399,6 +4403,7 @@ mod tests {
         host_side: bool,
     ) -> ArtifactIndexRow {
         ArtifactIndexRow {
+            output_instance: None,
             crate_name: crate_name.parse().expect("crate name"),
             version: "1.0.0".parse().expect("version"),
             features_json: FeaturesJson::canonicalize(

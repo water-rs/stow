@@ -526,6 +526,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
     // The index row: the unit's recorded identity, addressed by the
     // exact `c_metadata` the wrapper looks up.
     let row = ArtifactIndexRow {
+        output_instance: Some(config.output_instance()),
         crate_name: unit.crate_name.parse().expect("crate name"),
         version: unit.crate_version.parse().expect("crate version"),
         features_json: wire_string(&unit.features_json),
@@ -652,6 +653,12 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
     let slice_dir = cache
         .path()
         .join("index")
+        .read_dir()
+        .expect("index namespaces")
+        .next()
+        .expect("mock namespace")
+        .unwrap()
+        .path()
         .join(&unit.target)
         .join(&unit.rustc_version);
     assert!(
@@ -669,6 +676,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
             .current_dir(dir.path())
             .env("CARGO_HOME", cargo_home.path())
             .env_remove("CARGO_PROFILE_DEV_DEBUG")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
             .env_remove("CARGO_TARGET_DIR");
         hermetic_stow_env(&mut first_check, &stack.url, cache.path(), &home);
         let first_out = first_check
@@ -818,6 +826,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
         .expect("assemble superset bundle");
         let superset_bundle_digest = sha256_digest(&superset_bundle_bytes);
         let superset_row = ArtifactIndexRow {
+            output_instance: Some(superset_config.output_instance()),
             crate_name: oc_unit.crate_name.parse().expect("crate name"),
             version: oc_unit.crate_version.parse().expect("crate version"),
             features_json: wire_string(&oc_unit.features_json),
@@ -973,6 +982,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
             .current_dir(subset_dir.path())
             .env("CARGO_HOME", cargo_home.path())
             .env_remove("CARGO_PROFILE_DEV_DEBUG")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
             .env_remove("CARGO_TARGET_DIR");
         hermetic_stow_env(&mut s_check, &s_stack.url, cache.path(), &home);
         let s_check_out = s_check

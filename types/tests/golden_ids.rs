@@ -110,6 +110,7 @@ fn dev_compile_keys_keep_their_published_values() {
         cfgs: &[],
         embed_bitcode: false,
         link_options: &[],
+        link_libs: &[],
         git_source: None,
         path_source: None,
         extra_codegen: &[],

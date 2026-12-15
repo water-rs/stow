@@ -640,6 +640,14 @@ fn materialize_cached_file_blocking_gated(
             let (_, path) = staged.into_parts();
             let file = open_to_read_and_stamp(&path)
                 .wrap_err_with(|| format!("open staged artifact {}", path.display()))?;
+            if let Some(expected) = expected_sha256
+                && sha256_open_file(&file, &path)? != expected
+            {
+                return Err(stow_types::stow_error!(
+                    "cached output {} does not match its recorded SHA-256",
+                    source_path.display()
+                ));
+            }
             set_served_mode(&file, &path, executable)?;
             stamp_materialized_mtime(&file, &path)?;
             Ok(tempfile::NamedTempFile::from_parts(file, path))
@@ -1327,7 +1335,7 @@ mod tests {
                 outputs: vec![ArtifactBundleFile {
                     file_name: bundle_file.to_owned(),
                     media_type: STOW_RMETA_MEDIA_TYPE.to_owned(),
-                    sha256: "deadbeef".to_owned(),
+                    sha256: hex::encode(sha2::Sha256::digest(b"test")),
                 }],
                 native: None,
                 env_deps: Vec::new(),
@@ -1787,6 +1795,28 @@ mod tests {
             assert!(out_dir.join("libitoa-0123456789abcdef.rmeta").exists());
             assert!(out_dir.join("itoa-expected.d").exists());
         });
+    }
+
+    #[test]
+    fn corrupt_source_does_not_replace_an_output_or_stamp_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("cached");
+        let output = dir.path().join("out");
+        std::fs::write(&source, b"changed").unwrap();
+        std::fs::write(&output, b"previous").unwrap();
+        let expected = hex::encode(sha2::Sha256::digest(b"original"));
+        assert!(
+            materialize_cached_file_blocking(
+                &source,
+                &output,
+                Some(&expected),
+                false,
+                OutputDirWriters::StowOnly,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"previous");
+        assert!(!materialized_marker_path(&output).unwrap().exists());
     }
 
     #[test]

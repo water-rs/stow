@@ -15,7 +15,6 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 mod support;
 
@@ -53,7 +52,7 @@ const ADMISSIONS_RESPONSE: &str = r#"[{
 /// fresh `current.json` pointer: `ensure_slice` serves it straight from
 /// disk, so the test never touches a registry and every dependency
 /// resolves as a miss.
-fn seed_empty_index_slice(cache_dir: &Path) {
+fn seed_empty_index_slice(cache_dir: &Path, registry: &str) {
     let index = stow_types::index::ArtifactIndex {
         header: stow_types::index::ArtifactIndexHeader {
             format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
@@ -70,22 +69,7 @@ fn seed_empty_index_slice(cache_dir: &Path) {
         build_scripts: Vec::new(),
         local_programs: Vec::new(),
     };
-    let blob = stow_shim::encode_index(&index).expect("encode index");
-    let manifest_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
-
-    let dir = cache_dir.join("index").join(TARGET).join(RUSTC_VERSION);
-    std::fs::create_dir_all(&dir).expect("create slice dir");
-    std::fs::write(dir.join(manifest_digest.replace(':', "_")), &blob).expect("write index blob");
-    let fetched_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_secs();
-    let pointer = serde_json::json!({
-        "manifest_digest": manifest_digest,
-        "fetched_at": fetched_at,
-        "row_count": 0,
-    });
-    std::fs::write(dir.join("current.json"), pointer.to_string()).expect("write pointer");
+    crate::support::seed_slice(cache_dir, registry, &index);
 }
 
 /// Captured `(request_line, body)` pairs for requests the CLI makes.
@@ -222,9 +206,9 @@ fn miss_admissions_post_stateless_tickets_to_the_enqueue_endpoint() {
     let cache = support::tempdir().expect("cache dir");
     let cargo_home = support::tempdir().expect("cargo home");
     write_crate(dir.path(), cargo_home.path());
-    seed_empty_index_slice(cache.path());
 
     let (edge_url, captured, _edge) = spawn_test_edge();
+    seed_empty_index_slice(cache.path(), &edge_url);
     // stow#294: a Linux `stow build` refuses to run without a mold
     // selection — `stow setup` installs mold and writes it. Setup writes
     // the global cargo config; the isolated CARGO_HOME keeps the
@@ -343,7 +327,6 @@ fn a_failed_admission_is_named_in_the_drain_log_and_the_journal_stays() {
     let cache = support::tempdir().expect("cache dir");
     let cargo_home = support::tempdir().expect("cargo home");
     write_crate(dir.path(), cargo_home.path());
-    seed_empty_index_slice(cache.path());
 
     // A guaranteed-dead edge: bind a free port, drop the listener, and
     // the drain's admission post is refused for the whole test.
@@ -353,6 +336,7 @@ fn a_failed_admission_is_named_in_the_drain_log_and_the_journal_stays() {
         drop(listener);
         url
     };
+    seed_empty_index_slice(cache.path(), &dead_edge);
 
     let target_dir = dir.path().join("target");
     let mut build = Command::new(env!("CARGO_BIN_EXE_stow-cli"));
@@ -508,8 +492,8 @@ fn a_plain_cargo_builds_misses_are_drained_when_its_session_ends() {
     let cargo_home = support::tempdir().expect("cargo home");
     let tools = support::tempdir().expect("tools dir");
     write_crate(dir.path(), cargo_home.path());
-    seed_empty_index_slice(cache.path());
     let (edge_url, captured, _edge) = spawn_test_edge();
+    seed_empty_index_slice(cache.path(), &edge_url);
 
     // The installed layout is the wrapper shim name pointing at this
     // binary: `WrapperRole::from_program` keys on the name.

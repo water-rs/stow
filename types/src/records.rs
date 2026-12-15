@@ -19,6 +19,10 @@ use crate::registry::MAX_OCI_TAG_LEN;
 #[derive(Debug, Default)]
 pub struct Withdrawals(std::collections::BTreeSet<String>);
 
+fn bound(instance: Option<&str>) -> bool {
+    instance.is_some_and(|digest| blake3::Hash::from_hex(digest).is_ok())
+}
+
 impl Withdrawals {
     /// Read the same policy for index export and both build marker checks.
     ///
@@ -47,6 +51,19 @@ impl Withdrawals {
             digests.insert(digest.to_owned());
         }
         Ok(Self(digests))
+    }
+
+    /// Whether a marker can still vouch for this artifact.
+    #[must_use]
+    pub fn excludes_record(&self, record: &ArtifactRecord) -> bool {
+        self.contains(&record.bundle_digest) || !bound(record.output_instance.as_deref())
+    }
+
+    /// Old index rows do not say whether a leaf contains native inputs.
+    /// Require the same signed output binding as for a build marker.
+    #[must_use]
+    pub fn excludes_row(&self, row: &ArtifactIndexRow) -> bool {
+        self.contains(&row.bundle_digest) || !bound(row.output_instance.as_deref())
     }
 
     /// Whether to exclude this digest from a signed slice or marker.
@@ -421,6 +438,7 @@ pub fn missing_records_error(task_id: &str) -> String {
 #[must_use]
 pub fn record_to_index_row(record: &ArtifactRecord) -> ArtifactIndexRow {
     ArtifactIndexRow {
+        output_instance: record.output_instance.clone(),
         crate_name: record.crate_name.clone(),
         version: record.version.clone(),
         features_json: record.features_json.clone(),

@@ -1925,6 +1925,7 @@ mod tests {
         for i in 0..count {
             let meta = format!("{i:016x}");
             rows.push(ArtifactIndexRow {
+                output_instance: None,
                 crate_name: CrateName::parse(format!("crate{i}")).expect("crate"),
                 version: CrateVersion::new(semver::Version::new(1, 0, 0)),
                 features_json: FeaturesJson::from_sorted(Vec::new()).expect("features"),

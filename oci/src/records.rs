@@ -210,6 +210,20 @@ where
 {
     let tag = records_tag(rustc_version.as_str(), task_id, build);
     let reference = session.reference(&tag)?;
+    let policy = stow_types::records::Withdrawals::default();
+    if records
+        .artifacts
+        .iter()
+        .any(|record| &record.rustc_version != rustc_version || policy.excludes_record(record))
+        || records
+            .local_programs
+            .iter()
+            .any(|program| &program.node.rustc_version != rustc_version)
+    {
+        return Err(stow_types::stow_error!(
+            "cannot sign unbound or cross-compiler records for {task_id}"
+        ));
+    }
     let body = serde_json::to_vec(records)
         .map_err(|error| stow_types::stow_error!("encode records for {task_id}: {error}"))?;
     let layer = ImageLayer::new(body, RECORDS_ARTIFACT_TYPE.to_owned(), None);
@@ -360,7 +374,7 @@ pub async fn pull_records_by_tag(
 }
 
 /// [`pull_records_by_tag`] returning `Ok(None)` when `tag` does not
-/// exist in the registry.
+/// exist in the registry or a build marker has no signature to verify.
 ///
 /// # Errors
 ///
@@ -382,6 +396,17 @@ pub async fn pull_optional_records_by_tag(
     };
     let manifest: OciImageManifest = serde_json::from_slice(&raw_bytes)
         .wrap_err_with(|| format!("decode records manifest {reference}"))?;
+    // The optional built marker only suppresses compilation when signed.
+    // A missing signature must neither admit its layer nor prevent a rebuild.
+    if tag.starts_with("built-")
+        && !manifest
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key(RECORDS_SIGNATURES_ANNOTATION))
+    {
+        tracing::warn!(%reference, "unsigned build marker, rebuilding");
+        return Ok(None);
+    }
     let (task_id, signed_digest, envelope, descriptor) =
         parse_signed_records_manifest(&reference, &manifest)?;
     let bytes = pull_blob_verified(session, descriptor).await?;

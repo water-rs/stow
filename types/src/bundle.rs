@@ -292,3 +292,99 @@ pub struct SigstoreSignature {
     /// Rekor transparency-log bundle JSON, when the signer uploaded one.
     pub rekor_bundle_json: Option<String>,
 }
+
+/// Stable identity of the set of compiler outputs, independent of pack order.
+#[must_use]
+pub fn outputs_instance_digest<'a>(sha256s: impl IntoIterator<Item = &'a str>) -> String {
+    let mut sha256s: Vec<&str> = sha256s.into_iter().collect();
+    sha256s.sort_unstable();
+    sha256s.dedup();
+    let mut hasher = blake3::Hasher::new_derive_key("stow.unit-instance.v1");
+    for sha256 in &sha256s {
+        hasher.update(sha256.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// A direct edge as signed by the publisher. A local program has no
+/// published output and must be built by its consumers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedDependency {
+    /// The exact compiler dependency (including the extern binding).
+    #[serde(flatten)]
+    pub key: crate::identity::DependencyCompileKeyIdentity,
+    /// Slice containing the dependency, including host-side units.
+    pub target: TargetTriple,
+    /// Verified compiler outputs, absent only for a declared local program.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub instance: Option<String>,
+}
+
+impl ArtifactBlobConfig {
+    /// Check both signed descriptions of the direct dependency set.
+    ///
+    /// # Errors
+    /// Reject incomplete, duplicate or inconsistent edge identities.
+    pub fn published_dependencies(&self) -> crate::error::Result<Vec<PublishedDependency>> {
+        let edges: Vec<PublishedDependency> =
+            serde_json::from_str(&self.dependency_compile_keys_json)?;
+        PublishedDependency::validate(&edges, &self.compile_key, &self.dependency_c_metadata_json)?;
+        Ok(edges)
+    }
+
+    /// Identity of this bundle's declared output set.
+    #[must_use]
+    pub fn output_instance(&self) -> String {
+        outputs_instance_digest(self.outputs.iter().map(|file| file.sha256.as_str()))
+    }
+}
+
+impl PublishedDependency {
+    /// Check the canonical edges against the parent's compiler metadata.
+    ///
+    /// # Errors
+    /// Reject incomplete, duplicate or inconsistent edge identities.
+    pub fn validate(
+        edges: &[Self],
+        parent: &str,
+        expected: &crate::identity::DependencyCMetadataJson,
+    ) -> crate::error::Result<()> {
+        use crate::identity::{CMetadata, DependencyCMetadataIdentity, DependencyCMetadataJson};
+        if !edges.windows(2).all(|pair| pair[0].key < pair[1].key) {
+            return Err(crate::stow_error!(
+                "noncanonical dependency order for {}",
+                parent
+            ));
+        }
+        let mut metadata = Vec::with_capacity(edges.len());
+        for edge in edges {
+            let key = &edge.key.compile_key;
+            if key == parent
+                || blake3::Hash::from_hex(key).is_err()
+                || edge
+                    .instance
+                    .as_ref()
+                    .is_some_and(|digest| blake3::Hash::from_hex(digest).is_err())
+            {
+                return Err(crate::stow_error!(
+                    "invalid dependency binding for {}",
+                    edge.key.crate_name
+                ));
+            }
+            metadata.push(DependencyCMetadataIdentity {
+                crate_name: edge.key.crate_name.clone(),
+                c_metadata: CMetadata::parse(
+                    &crate::public_cache::stable_c_metadata_for_compile_key(key)?,
+                )?,
+            });
+        }
+        let metadata = DependencyCMetadataJson::canonicalize(metadata)?;
+        if metadata.entries().len() != edges.len() || &metadata != expected {
+            return Err(crate::stow_error!(
+                "inconsistent dependency identities for {}",
+                parent
+            ));
+        }
+        Ok(())
+    }
+}

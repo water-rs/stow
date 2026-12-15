@@ -295,8 +295,32 @@ fn verify_bundle_signature_mock_key_blocking(
     }))
 }
 
+pub fn index_cache_namespace(config: &StowConfig) -> String {
+    cache_namespace(&config.registry_base_url, &config.verify_mode)
+}
+
+/// Directory component for slices verified against the release workflow.
+#[must_use]
+pub fn github_index_namespace(registry_base_url: &str) -> String {
+    cache_namespace(registry_base_url, &VerifyMode::GithubCi)
+}
+
+fn cache_namespace(registry_base_url: &str, mode: &VerifyMode) -> String {
+    let marker = trust_marker(mode);
+    let mut hash = blake3::Hasher::new_derive_key("stow.index-cache.v2");
+    hash.update(registry_base_url.as_bytes());
+    hash.update(&[0]);
+    hash.update(marker.policy.as_bytes());
+    hash.update(&marker.version.to_le_bytes());
+    hash.finalize().to_hex().to_string()
+}
+
 fn expected_trust_marker(config: &StowConfig) -> VerifiedTrustMarker {
-    let policy = match &config.verify_mode {
+    trust_marker(&config.verify_mode)
+}
+
+fn trust_marker(mode: &VerifyMode) -> VerifiedTrustMarker {
+    let policy = match mode {
         VerifyMode::GithubCi => {
             // The release-tag prefix, not one subject: any release's run
             // of the build workflow is trusted.

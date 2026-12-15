@@ -356,7 +356,7 @@ async fn published_manifest(
         .records
         .artifacts
         .iter()
-        .any(|a| withdrawals.contains(&a.bundle_digest))
+        .any(|a| withdrawals.excludes_record(a))
     {
         tracing::warn!(task_id=%task.task_id,"published marker references withdrawn bytes, rebuilding");
         return Ok(None);
@@ -488,7 +488,7 @@ async fn validated_build_output(
 ) -> stow_types::error::Result<stage::BuildOutput> {
     let verified = task::probe_run_toolchain(task).await?;
     let provisional = task::provisional_build_from_env()?;
-    let output = stage::read_build_output(input_dir).await?;
+    let mut output = stage::read_build_output(input_dir).await?;
     if output.rustc_full_version != verified.full_version {
         return Err(stow_types::stow_error!(
             "build output was compiled with `{}` but publish toolchain reports `{}`",
@@ -529,6 +529,8 @@ async fn validated_build_output(
         &index_slices,
         &output.programs,
     )?;
+    let inputs = consume::verified_inputs(task, &output.consumed, &index_slices).await?;
+    validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
     Ok(output)
 }
 

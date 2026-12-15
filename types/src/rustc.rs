@@ -505,6 +505,7 @@ impl ParsedRustcArgs {
                     || self.produces_cdylib()
                     || self.produces_staticlib()
                     || self.has_bundled_static_lib()
+                    || !matches!(self.link_input_files(), Ok(files) if files.is_empty())
                     || self.has_consumer_lint_override()
                     || custom_target
                     || apple_dylib
@@ -520,6 +521,69 @@ impl ParsedRustcArgs {
                 }
             }
         }
+    }
+
+    /// Direct file operands of the linker. Scripts and response files
+    /// may name further inputs whose resolution is linker-specific.
+    ///
+    /// # Errors
+    /// Returns an error for indirect inputs whose complete contents cannot
+    /// be determined from the compiler invocation.
+    pub fn link_input_files(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        let mut files = Vec::new();
+        for option in self.link_options_reaching_the_linker() {
+            let Some((kind, value)) = option.split_once('=') else {
+                continue;
+            };
+            let args: Vec<_> = match kind {
+                "link-arg" => vec![value],
+                "link-args" => value.split_ascii_whitespace().collect(),
+                _ => continue,
+            };
+            for arg in args {
+                for operand in arg.strip_prefix("-Wl,").unwrap_or(arg).split(',') {
+                    if operand.starts_with('@')
+                        || operand.starts_with("-T")
+                        || [
+                            "--script",
+                            "--version-script",
+                            "--dynamic-list",
+                            "--retain-symbols-file",
+                            "--just-symbols",
+                            "--symbol-ordering-file",
+                            "--dependency-file",
+                            "--default-script",
+                            "-Wl,@",
+                            "-order_file",
+                            "-sectcreate",
+                            "-unexported_symbols_list",
+                            "-filelist",
+                            "-exported_symbols_list",
+                            "/DEF:",
+                            "/WHOLEARCHIVE:",
+                        ]
+                        .iter()
+                        .any(|prefix| operand.starts_with(prefix))
+                    {
+                        return Err(format!("indirect linker input {operand}"));
+                    }
+                    if operand.starts_with('-') {
+                        continue;
+                    }
+                    let path = std::path::Path::new(operand);
+                    if matches!(
+                        path.extension().and_then(std::ffi::OsStr::to_str),
+                        Some("ld" | "lds" | "rsp" | "map" | "tbd")
+                    ) {
+                        return Err(format!("indirect linker input {operand}"));
+                    }
+                    // Object operands need no suffix. An unresolved operand
+                    // must not become an input-free cache hit.
+                    files.push(path.to_owned());
+                }
+            }
+        }
+        Ok(files)
     }
 
     /// The link-only `-C` options that actually reach a link step here,
@@ -1327,7 +1391,7 @@ pub enum UncachedReason {
 }
 
 /// Expand `@response_file` arguments using rustc's own rules: split on
-/// newlines, trim surrounding whitespace, skip empty lines, no quoting or
+/// newlines, preserve whitespace and empty arguments, no quoting or
 /// escaping, and no recursive `@` expansion.
 ///
 /// # Errors
@@ -1368,12 +1432,7 @@ pub fn expand_response_files(
         let contents = std::fs::read_to_string(&resolved).map_err(|error| {
             format!("read rustc response file `{}`: {error}", resolved.display())
         })?;
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                expanded.push(OsString::from(trimmed));
-            }
-        }
+        expanded.extend(contents.lines().map(OsString::from));
     }
     Ok(expanded)
 }
@@ -2909,6 +2968,33 @@ libfoo.d: src/lib.rs\n\
     }
 
     #[test]
+    fn direct_linker_operands_need_no_known_extension() {
+        let mut parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name=demo",
+            "--crate-type=cdylib",
+            "--emit=link",
+            "--out-dir=out",
+            "-Clink-arg=object",
+            "-Clink-arg=libfoo.so.2",
+            "-Clink-arg=-Wl,more.o",
+        ]))
+        .unwrap();
+        let inputs = parsed.link_input_files().unwrap();
+        assert_eq!(
+            inputs,
+            ["object", "libfoo.so.2", "more.o"].map(std::path::PathBuf::from)
+        );
+        for option in [
+            "link-arg=@objects",
+            "link-arg=-Wl,-T,layout.ld",
+            "link-arg=--version-script=map",
+        ] {
+            parsed.link_options = vec![option.into()];
+            assert!(parsed.link_input_files().is_err());
+        }
+    }
+
+    #[test]
     fn link_options_key_a_unit_that_links_instead_of_disqualifying_it() {
         // An rlib is never linked, so these options cannot change it and
         // never reach its key. A proc-macro or dylib IS linked, and
@@ -4086,10 +4172,19 @@ libfoo.d: src/lib.rs\n\
         let rsp = dir.path().join("args.rsp");
         std::fs::write(
             &rsp,
-            "  --crate-name  \n\n  serde  \n--crate-type=lib\n-C\nmetadata=0123456789abcdef\n--out-dir\n/tmp/out\n",
+            "--crate-name\nserde\n--crate-type=lib\n-C\nmetadata=0123456789abcdef\n--out-dir\n/tmp/out\n",
         )
         .expect("write rsp");
 
+        std::fs::write(
+            dir.path().join("spaces.rsp"),
+            " leading \r\n\r\ntrailing \n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::expand_response_files(&args(&["@spaces.rsp"]), Some(dir.path())).unwrap(),
+            args(&[" leading ", "", "trailing "])
+        );
         let rel = args(&["@args.rsp"]);
         assert!(
             ParsedRustcArgs::parse(&rel).is_err(),

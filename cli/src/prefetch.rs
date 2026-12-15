@@ -290,7 +290,12 @@ async fn partition_local_requests(
 ) -> stow_types::error::Result<(usize, Vec<PrefetchArtifact>)> {
     let cache_keys = requests
         .iter()
-        .map(|request| artifact_cache_key(&request.target, &request.c_metadata))
+        .map(|request| {
+            (
+                artifact_cache_key(&request.target, &request.c_metadata),
+                request.bundle_digest.clone(),
+            )
+        })
         .collect::<Vec<_>>();
     let locally_cached = filter_locally_cached_keys(config, rustc_version, &cache_keys).await?;
 

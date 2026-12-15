@@ -523,22 +523,26 @@ impl Resolver {
                     &cli_features,
                     force_all,
                 )?;
-                let (units, roots) = emit_units(
-                    &wss[index],
-                    &selection.pkg_set,
-                    &specs_and_features,
-                    &kinds,
-                    host,
-                    opts.members_are_crates_io,
-                )?;
-                outputs.push((
-                    (*target).to_owned(),
-                    StowResolveOutput {
-                        units,
-                        roots,
-                        has_binary,
-                    },
-                ));
+                // An independent package selection is an independent
+                // graph. Its unit keys are only unique within that graph.
+                for projection in &specs_and_features {
+                    let (units, roots) = emit_units(
+                        &wss[index],
+                        &selection.pkg_set,
+                        projection,
+                        &kinds,
+                        host,
+                        opts.members_are_crates_io,
+                    )?;
+                    outputs.push((
+                        (*target).to_owned(),
+                        StowResolveOutput {
+                            units,
+                            roots,
+                            has_binary,
+                        },
+                    ));
+                }
             }
         }
         Ok(outputs)

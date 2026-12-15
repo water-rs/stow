@@ -148,6 +148,9 @@ pub fn build_artifact_records(
 
         for unit_shape in plan.unit_shape.invocation_shapes(plan.shared_invocations) {
             records.push(ArtifactRecord {
+                output_instance: Some(crate::bundle::outputs_instance_digest(
+                    plan.outputs.iter().map(|o| o.bundle_file.sha256.as_str()),
+                )),
                 compile_key: plan.compile_key.clone(),
                 c_metadata: plan.c_metadata.clone(),
                 extra_filename: plan.extra_filename.clone(),
@@ -226,6 +229,8 @@ pub struct CompileKeyInputs<'a> {
     /// — so an empty list hashes to the same key invocations produced
     /// before the linker was modeled.
     pub link_options: &'a [String],
+    /// Ordered native library declarations also recorded in rlib metadata.
+    pub link_libs: &'a [String],
     /// The git source the unit's identity keys under, for a unit whose
     /// input lives in a cargo `git/checkouts/` slot. `None` for a crates.io
     /// unit — hashed only when present, so every published crates.io key
@@ -299,18 +304,14 @@ pub fn compute_compile_key(inputs: &CompileKeyInputs<'_>) -> crate::error::Resul
     if let Some(embed_metadata) = inputs.embed_metadata {
         update_str(&mut hasher, if embed_metadata { "yes" } else { "no" });
     }
-    if !inputs.link_options.is_empty() {
-        update_str(&mut hasher, "link-options");
-        update_str(
-            &mut hasher,
-            &serde_json::to_string(inputs.link_options).map_err(|error| {
-                crate::stow_error!(
-                    "serialize link options for {} {}: {error}",
-                    inputs.crate_name,
-                    inputs.crate_version
-                )
-            })?,
-        );
+    for (label, values) in [
+        ("native-link-libs", inputs.link_libs),
+        ("link-options", inputs.link_options),
+    ] {
+        if !values.is_empty() {
+            update_str(&mut hasher, label);
+            update_str(&mut hasher, &serde_json::to_string(values)?);
+        }
     }
     if !inputs.cfgs.is_empty() {
         update_str(&mut hasher, "cfgs");
@@ -489,6 +490,8 @@ pub struct ConsumerInputs {
     /// Link-steering `-C` options in argv order, build-script output
     /// removed.
     pub link_options: Vec<String>,
+    /// Native declarations provided outside the build script.
+    pub link_libs: Vec<String>,
 }
 
 impl ConsumerInputs {
@@ -505,6 +508,7 @@ impl ConsumerInputs {
             embed_bitcode: parsed.embed_bitcode,
             extra_codegen: parsed.extra_codegen_for(target),
             cfgs: without_each(&parsed.cfg_args, &own.cfgs),
+            link_libs: without_each(&parsed.link_libs, &own.link_libs),
             link_options: without_each(&parsed.link_options, &own.link_args),
         }
     }
@@ -518,6 +522,7 @@ impl ConsumerInputs {
             embed_bitcode: true,
             extra_codegen: Vec::new(),
             cfgs: Vec::new(),
+            link_libs: Vec::new(),
             link_options: Vec::new(),
         }
     }
@@ -601,7 +606,10 @@ pub fn candidate_compile_key(
     } else {
         Vec::new()
     };
+    let mut link_libs = build_script.link_libs.clone();
+    link_libs.extend_from_slice(&consumer.link_libs);
     compute_compile_key(&CompileKeyInputs {
+        link_libs: &link_libs,
         crate_name: candidate.crate_name,
         crate_version: candidate.crate_version,
         target: candidate.target,
