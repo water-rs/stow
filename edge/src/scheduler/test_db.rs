@@ -574,7 +574,7 @@ const JS_MAX_SAFE_INTEGER: i64 = (1i64 << 53) - 1;
 /// independent of the host SQLite build's wider limits.
 /// <https://developers.cloudflare.com/durable-objects/platform/limits/#sql-storage-limits>
 fn check_do_bindings(params: &[DbValue]) -> Result<(), DurableDbError> {
-    if params.len() > 100 {
+    if params.len() > store::SQL_PARAMETER_LIMIT {
         return Err(backend_error(
             "too many SQL variables: Durable Objects allow 100 bound parameters",
         ));
