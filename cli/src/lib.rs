@@ -7271,6 +7271,10 @@ impl<'a> ClosureMemo<'a> {
                 && slice.exact_rows(&entry.c_metadata).any(|row| {
                     row.compile_key == entry.compile_key
                         && Some(row.bundle_digest.as_str()) == entry.bundle_digest.as_deref()
+                        && row
+                            .output_instance
+                            .as_ref()
+                            .is_some_and(|expected| *expected == entry.instance())
                 })
         };
         if entry.target == request.target {
