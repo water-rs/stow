@@ -275,16 +275,6 @@ fn write_crate_tarball(
     hex::encode(Sha256::digest(std::fs::read(&tarball).unwrap()))
 }
 
-/// The `CARGO_HOME` the test process started with — read, never mutated
-/// — so spawned `cargo build`/`cargo resolve` commands for test binaries
-/// still see the real toolchain home.
-fn original_cargo_home() -> Option<PathBuf> {
-    static ORIGINAL: OnceLock<Option<PathBuf>> = OnceLock::new();
-    ORIGINAL
-        .get_or_init(|| std::env::var_os("CARGO_HOME").map(PathBuf::from))
-        .clone()
-}
-
 /// The rustc release this test binary's toolchain reports —
 /// `RUSTUP_TOOLCHAIN=<release>` resolves it through the real rustup
 /// home, so no `RUSTUP_HOME` override is needed anywhere (the sandbox
@@ -372,7 +362,7 @@ fn resolver_at(cargo_home: &Path) -> stow_resolver::Resolver {
         cargo_home.to_path_buf(),
         active_toolchain(),
         pinned_rustc_version(),
-        shim_binary(),
+        context_tools().shim.clone(),
     )
     .expect("resolver")
 }
@@ -395,7 +385,7 @@ fn context_target_dir() -> PathBuf {
 
 /// Run `build` at most once per test run.
 ///
-/// `shim_binary`/`build_binaries`' `OnceLock`s are per process, and
+/// The tools' `OnceLock` is per process, and
 /// under nextest every test is a process, so each one re-ran its
 /// `cargo build` into this directory. Cargo re-uplifts a root unit
 /// into `debug/` on every build, a fresh one included, and on macOS
@@ -405,7 +395,7 @@ fn context_target_dir() -> PathBuf {
 /// the first process to take the lock builds and stamps the id, and a
 /// sibling that reads it back returns without building. A process
 /// with no run id (plain `cargo test`, one process per test binary) is
-/// its own run and is already covered by the callers' `OnceLock`.
+/// its own run and is already covered by the caller's `OnceLock`.
 fn once_per_run(dir: &Path, stamp: &str, run_id: Option<&str>, build: impl FnOnce()) {
     std::fs::create_dir_all(dir)
         .unwrap_or_else(|error| panic!("create {}: {error}", dir.display()));
@@ -446,69 +436,50 @@ fn test_run_id() -> Option<String> {
     std::env::var("NEXTEST_RUN_ID").ok()
 }
 
-fn shim_binary() -> PathBuf {
-    static SHIM: OnceLock<PathBuf> = OnceLock::new();
-    SHIM.get_or_init(|| {
-        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("crate dir has a parent")
-            .to_path_buf();
-        let target_dir = context_target_dir();
-        once_per_run(&target_dir, "shim", test_run_id().as_deref(), || {
-            let mut build = std::process::Command::new("cargo");
-            build
-                .args(["build", "-p", "stow-resolver", "--bin", "stow-rustc-shim"])
-                .current_dir(&workspace)
-                .env("CARGO_TARGET_DIR", &target_dir);
-            if let Some(home) = original_cargo_home() {
-                build.env("CARGO_HOME", home);
-            } else {
-                build.env_remove("CARGO_HOME");
-            }
-            let status = build.status().expect("build the resolve shim");
-            assert!(status.success(), "cargo build stow-rustc-shim failed");
-        });
-        target_dir.join(format!(
-            "debug/stow-rustc-shim{}",
-            std::env::consts::EXE_SUFFIX
-        ))
-    })
-    .clone()
+/// The binaries must have their real argv[0] for wrapper dispatch. Build
+/// just these targets together so Cargo resolves their shared dependencies
+/// once. The profile override applies only to the tools, never the fixtures.
+struct ContextTools {
+    runtime: PathBuf,
+    capture: PathBuf,
+    shim: PathBuf,
 }
 
-/// `(runtime, capture)` — the two binaries the wrapper shims link:
-/// `stow-cli` is the runtime cargo invokes as `RUSTC_WRAPPER`, and it
-/// re-invokes `stow-build` with `rustc` as argv[1], which is the shape
-/// `is_rustc_wrapper_invocation` dispatches on. A test binary cannot
-/// stand in for either — the roles live behind the binaries' argv0.
-fn build_binaries() -> (PathBuf, PathBuf) {
-    static BINS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
-    BINS.get_or_init(|| {
-        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn context_tools() -> &'static ContextTools {
+    static TOOLS: OnceLock<ContextTools> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
-            .expect("crate dir has a parent")
-            .to_path_buf();
-        let target_dir = context_target_dir();
-        once_per_run(&target_dir, "binaries", test_run_id().as_deref(), || {
-            let mut build = std::process::Command::new("cargo");
-            build
-                .args(["build", "-p", "stow-build", "-p", "stow-cli"])
-                .current_dir(&workspace)
-                .env("CARGO_TARGET_DIR", &target_dir);
-            if let Some(home) = original_cargo_home() {
-                build.env("CARGO_HOME", home);
-            } else {
-                build.env_remove("CARGO_HOME");
-            }
-            let status = build.status().expect("build stow-build and stow-cli");
-            assert!(status.success(), "cargo build stow-build failed");
+            .expect("crate dir has a parent");
+        let dir = context_target_dir();
+        let shim = "stow-rustc-shim";
+        let runtime = "stow-cli";
+        let capture = "stow-build";
+        once_per_run(&dir, "tools", test_run_id().as_deref(), || {
+            let status = std::process::Command::new("cargo")
+                .args(["build", "--config=profile.dev.debug=0"])
+                .args(["-p", "stow-resolver", "--bin", shim])
+                .args(["-p", runtime, "--bin", runtime])
+                .args(["-p", capture, "--bin", capture])
+                .current_dir(workspace)
+                .env("CARGO_TARGET_DIR", &dir)
+                .env("CARGO_BUILD_BUILD_DIR", &dir)
+                .status()
+                .expect("build context test tools");
+            assert!(status.success(), "cargo build context test tools failed");
         });
-        (
-            target_dir.join(format!("debug/stow-cli{}", std::env::consts::EXE_SUFFIX)),
-            target_dir.join(format!("debug/stow-build{}", std::env::consts::EXE_SUFFIX)),
-        )
+        let binary = |name: &str| dir.join(format!("debug/{name}{}", std::env::consts::EXE_SUFFIX));
+        ContextTools {
+            runtime: binary(runtime),
+            capture: binary(capture),
+            shim: binary(shim),
+        }
     })
-    .clone()
+}
+
+fn build_binaries() -> (PathBuf, PathBuf) {
+    let tools = context_tools();
+    (tools.runtime.clone(), tools.capture.clone())
 }
 
 /// The harness must never rebuild or replace a binary another test may
@@ -535,7 +506,7 @@ fn context_builds_leave_the_shared_debug_binaries_untouched() {
             .collect();
 
     let (runtime, capture) = build_binaries();
-    let shim = shim_binary();
+    let shim = context_tools().shim.clone();
     for built in [&runtime, &capture, &shim] {
         assert!(
             built.starts_with(context_target_dir().join("debug")),
