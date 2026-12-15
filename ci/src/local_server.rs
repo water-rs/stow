@@ -837,23 +837,24 @@ fn run_response(state: &LocalServerState, run_id: u64) -> Response {
     else {
         return not_found();
     };
-    json_response(
-        &serde_json::json!({
-            "id": run.workflow_run_id,
-            "name": workflow_name(&run.path),
-            "display_title": run.display_title,
-            "status": run.status,
-            "conclusion": run.conclusion,
-            "run_attempt": RUN_ATTEMPT,
-            "html_url": run.html_url,
-            "path": run.path,
-            "event": "workflow_dispatch",
-            "head_branch": concat!("v", env!("CARGO_PKG_VERSION")),
-            "head_repository": {"full_name": stow_types::trusted_builder::REPOSITORY},
-            "triggering_actor": {"login": run.triggering_actor_login},
-        }),
-        StatusCode::OK,
-    )
+    json_response(&workflow_run_json(&run), StatusCode::OK)
+}
+
+fn workflow_run_json(run: &stow_types::local_ci::LocalCiRun) -> serde_json::Value {
+    serde_json::json!({
+        "id": run.workflow_run_id,
+        "name": workflow_name(&run.path),
+        "display_title": run.display_title,
+        "status": run.status,
+        "conclusion": run.conclusion,
+        "run_attempt": RUN_ATTEMPT,
+        "html_url": run.html_url,
+        "path": run.path,
+        "event": "workflow_dispatch",
+        "head_branch": concat!("v", env!("CARGO_PKG_VERSION")),
+        "head_repository": {"full_name": stow_types::trusted_builder::REPOSITORY},
+        "triggering_actor": {"login": run.triggering_actor_login},
+    })
 }
 
 /// `status`/`per_page`/`page` of the workflow runs listing — the
@@ -909,21 +910,7 @@ async fn list_workflow_runs(
         .iter()
         .skip(start)
         .take(per_page)
-        .map(|run| {
-            serde_json::json!({
-                "id": run.workflow_run_id,
-                "name": workflow_name(&run.path),
-                "display_title": run.display_title,
-                "status": run.status,
-                "conclusion": run.conclusion,
-                "run_attempt": RUN_ATTEMPT,
-                "html_url": run.html_url,
-                "path": run.path,
-                "event": "workflow_dispatch",
-                "head_branch": concat!("v", env!("CARGO_PKG_VERSION")),
-                "triggering_actor": {"login": run.triggering_actor_login},
-            })
-        })
+        .map(workflow_run_json)
         .collect();
     let mut response = json_response(
         &serde_json::json!({
@@ -2502,6 +2489,10 @@ mod tests {
         assert_eq!(record(&state, vec![run]), [97_502]);
 
         let recorded = state.runs.lock().unwrap()["97502"].clone();
+        assert_eq!(
+            super::workflow_run_json(&recorded)["head_repository"]["full_name"],
+            stow_types::trusted_builder::REPOSITORY
+        );
         assert_eq!(
             recorded.display_title,
             stow_types::records::run_title("1.86.0", &task_id)
