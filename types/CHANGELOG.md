@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/water-rs/stow/compare/types/v0.23.0...types/v0.24.0) - 2026-12-15
+
+### Fixed
+
+- *(stow-types)* retire unbound leaves consistently across markers and index readers
+- *(stow-build)* preserve rustc response arguments through identity rewriting
+- *(stow-types)* [**breaking**] retire unbound records and recover their signed task graphs
+- *(stow-types)* [**breaking**] bind native inputs and dependency outputs to public artifacts
+- *(cache)* bind Rust hits to verbatim archives, expanded inputs and visible crate paths
+
 ## [0.23.0](https://github.com/water-rs/stow/compare/types/v0.22.6...types/v0.23.0) - 2026-12-12
 
 ### Added

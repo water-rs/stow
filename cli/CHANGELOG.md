@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/water-rs/stow/compare/stow-cli/v0.23.3...stow-cli/v0.24.0) - 2026-12-15
+
+### Fixed
+
+- select signed dependency outputs for the consuming Cargo invocation
+- *(stow-cli)* cancel scripts on peer resets and verify locally stored public outputs
+- *(stow-types)* retire unbound leaves consistently across markers and index readers
+- *(stow-cli)* preserve virtual source paths in expansion metadata
+- *(stow-types)* [**breaking**] retire unbound records and recover their signed task graphs
+- *(stow-cli)* [**breaking**] verify compiler inputs, signed slices and the served dependency closure
+
+### Other
+
+- *(cli)* bind the mock index to the sample bundle output
+
 ## [0.23.3](https://github.com/water-rs/stow/compare/stow-cli/v0.23.2...stow-cli/v0.23.3) - 2026-12-13
 
 ### Fixed

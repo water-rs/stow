@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.2](https://github.com/water-rs/stow/compare/v0.23.1...v0.23.2) - 2026-12-15
+
+### Fixed
+
+- *(edge)* bind small published key sets directly on scheduler reads
+- *(scheduler)* requeue withdrawn dependencies and reject incomplete occupancy polls
+
 ## [0.23.1](https://github.com/water-rs/stow/compare/v0.23.0...v0.23.1) - 2026-12-12
 
 ### Other
