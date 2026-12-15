@@ -38,6 +38,26 @@ pub fn is_rustc_wrapper_invocation(args: &[std::ffi::OsString]) -> bool {
         .is_some_and(|command| command == "rustc")
 }
 
+// Cargo retries long commands with @files. Identity rewriting and
+// parsing must operate on the same snapshot of the compiler arguments.
+fn capture_arguments(
+    args: &[std::ffi::OsString],
+    cwd: &std::path::Path,
+) -> stow_types::error::Result<Vec<std::ffi::OsString>> {
+    let args = stow_types::rustc::expand_response_files(args, Some(cwd))
+        .map_err(stow_types::error::Error::msg)?;
+    if args
+        .iter()
+        .any(|arg| arg.as_encoded_bytes().starts_with(b"@"))
+    {
+        // Passing this literal back on argv would expand it a second time.
+        return Err(stow_types::stow_error!(
+            "nested rustc response argument cannot be captured"
+        ));
+    }
+    Ok(args)
+}
+
 pub async fn run_rustc_capture_wrapper(
     args: &[std::ffi::OsString],
 ) -> stow_types::error::Result<()> {
@@ -48,14 +68,15 @@ pub async fn run_rustc_capture_wrapper(
     if let Some(code) = answer_mock_host_probe(rustc, &args[3..]).await? {
         std::process::exit(code);
     }
+    let cwd = std::env::current_dir()?;
+    let expanded = capture_arguments(&args[3..], &cwd)?;
     let mut args = remapped_target_dir_args(
-        &args[3..],
+        &expanded,
         std::env::var_os(STOW_BUILD_TARGET_DIR_REMAP_ENV).as_deref(),
         std::env::var_os("CARGO_TARGET_DIR").as_deref(),
     );
     stow_types::rustc::remap_build_output(&mut args, std::env::var_os("OUT_DIR").as_deref());
-    let cwd = std::env::current_dir().ok();
-    let original_parsed = match ParsedRustcArgs::parse_in(&args, cwd.as_deref()) {
+    let original_parsed = match ParsedRustcArgs::parse_in(&args, Some(&cwd)) {
         Ok(mut parsed) => {
             // Cargo exports OUT_DIR on the rustc invocation of a links crate's
             // unit; a served bundle's native artifacts must restore into it,
@@ -2563,6 +2584,25 @@ mod tests {
     /// phase's real `CARGO_TARGET_DIR`, splitting the same unit's rlib
     /// digests across phase dirs. The wrapper must supply the flag the
     /// boundary dropped.
+    #[test]
+    fn cargo_argfile_identity_is_rewritten_before_spawning_rustc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cargo-argfile");
+        std::fs::write(
+            &path,
+            "-C\nmetadata=original\n-Cextra-filename=-original\n--out-dir\npath with spaces\n",
+        )
+        .unwrap();
+        let args = super::capture_arguments(&["@cargo-argfile".into()], dir.path()).unwrap();
+        let rewritten =
+            super::rewrite_codegen_identity_args(&args, "stable", "-stable", false).unwrap();
+        assert_eq!(rewritten[1], "metadata=stable");
+        assert_eq!(rewritten[2], "-Cextra-filename=-stable");
+        assert_eq!(rewritten[4], "path with spaces");
+        std::fs::write(&path, "@nested\n").unwrap();
+        assert!(super::capture_arguments(&["@cargo-argfile".into()], dir.path()).is_err());
+    }
+
     #[test]
     fn remapped_args_append_the_flag_the_rustflag_boundary_drops() {
         let host_args: Vec<std::ffi::OsString> = [

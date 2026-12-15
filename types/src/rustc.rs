@@ -1391,7 +1391,7 @@ pub enum UncachedReason {
 }
 
 /// Expand `@response_file` arguments using rustc's own rules: split on
-/// newlines, trim surrounding whitespace, skip empty lines, no quoting or
+/// newlines, preserve whitespace and empty arguments, no quoting or
 /// escaping, and no recursive `@` expansion.
 ///
 /// # Errors
@@ -1432,12 +1432,7 @@ pub fn expand_response_files(
         let contents = std::fs::read_to_string(&resolved).map_err(|error| {
             format!("read rustc response file `{}`: {error}", resolved.display())
         })?;
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                expanded.push(OsString::from(trimmed));
-            }
-        }
+        expanded.extend(contents.lines().map(OsString::from));
     }
     Ok(expanded)
 }
@@ -4177,10 +4172,19 @@ libfoo.d: src/lib.rs\n\
         let rsp = dir.path().join("args.rsp");
         std::fs::write(
             &rsp,
-            "  --crate-name  \n\n  serde  \n--crate-type=lib\n-C\nmetadata=0123456789abcdef\n--out-dir\n/tmp/out\n",
+            "--crate-name\nserde\n--crate-type=lib\n-C\nmetadata=0123456789abcdef\n--out-dir\n/tmp/out\n",
         )
         .expect("write rsp");
 
+        std::fs::write(
+            dir.path().join("spaces.rsp"),
+            " leading \r\n\r\ntrailing \n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::expand_response_files(&args(&["@spaces.rsp"]), Some(dir.path())).unwrap(),
+            args(&[" leading ", "", "trailing "])
+        );
         let rel = args(&["@args.rsp"]);
         assert!(
             ParsedRustcArgs::parse(&rel).is_err(),
