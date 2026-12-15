@@ -17621,6 +17621,26 @@ mod tests {
         .expect("fp v2");
         assert_ne!(fp1, fp2);
 
+        #[cfg(unix)]
+        {
+            let alias = first_dir.join(archive_name);
+            std::fs::rename(&alias, first_dir.join("versioned")).unwrap();
+            std::os::unix::fs::symlink("versioned", &alias).unwrap();
+            let through_alias = || {
+                super::compute_local_fingerprint(
+                    &crate::toolchain::InvocationDriver::Rustc,
+                    &tc,
+                    &hashes,
+                    &parsed,
+                    &inv_env,
+                    None,
+                )
+            };
+            assert_eq!(through_alias().await.unwrap(), fp2);
+            std::fs::write(first_dir.join("versioned"), b"archive-v3").unwrap();
+            assert_ne!(through_alias().await.unwrap(), fp2);
+        }
+
         // `+verbatim` and `logical:realname` both resolve and track changes.
         let parsed_verbatim = parse_with(&["-l", "static:+bundle,+verbatim=custom.ar"]);
         let fp_v1 = super::compute_local_fingerprint(
