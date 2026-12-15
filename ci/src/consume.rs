@@ -25,6 +25,7 @@ use tempfile::TempDir;
 use futures_util::StreamExt;
 use stow_cli::build_consume::{self, ConsumeConfig, IndexSlice};
 use stow_types::api::BuildTaskPayload;
+use stow_types::bundle::PublishedDependency;
 use stow_types::error::Context as _;
 use stow_types::index::ArtifactIndexRow;
 use stow_types::public_cache::canonical_crate_name;
@@ -229,17 +230,15 @@ async fn stage_candidates(
     );
 
     let withdrawals = stow_types::records::Withdrawals::load()?;
-    let distinct = dedup_candidates(
-        candidates
-            .into_iter()
-            .filter(|(_, row)| !withdrawals.excludes_row(row))
-            .collect(),
-    )?;
-    let candidate_count = distinct.len();
+    let candidates = candidates
+        .into_iter()
+        .filter(|(_, row)| !withdrawals.excludes_row(row))
+        .collect::<Vec<_>>();
+    let candidate_count = candidates.len();
 
     let started = Instant::now();
     let store_dir = TempDir::new()?;
-    let staged = stage_all(distinct, |slice, row| {
+    let staged = stage_all(candidates, |slice, row| {
         fetch_and_stage(&config, &session, slice, row, store_dir.path())
     })
     .await?;
@@ -258,62 +257,166 @@ async fn stage_candidates(
     })
 }
 
-/// Deduplicate staging candidates by `(slice target, compile_key)` so a
-/// row in one slice never shadows the row staged under another slice's
-/// target namespace (`store_dir/<target>/<compile_key>`).
-fn dedup_candidates<'a>(
-    candidates: Vec<(&'a IndexSlice, &'a ArtifactIndexRow)>,
-) -> stow_types::error::Result<Vec<(&'a IndexSlice, &'a ArtifactIndexRow)>> {
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
-    let mut parents = BTreeMap::<_, Vec<_>>::new();
-    for (slice, row) in candidates {
-        for dep in row.dependency_c_metadata_json.entries() {
-            parents
-                .entry(dep.c_metadata.as_str())
+type Candidate<'a> = (&'a IndexSlice, &'a ArtifactIndexRow);
+type StageKey<'a> = (&'a str, &'a str);
+
+fn stage_key((slice, row): Candidate<'_>) -> StageKey<'_> {
+    (slice.index.header.target.as_str(), row.compile_key.as_str())
+}
+
+struct Choice<'a> {
+    alternatives: Vec<Candidate<'a>>,
+    preferred: Candidate<'a>,
+    bound: Option<Candidate<'a>>,
+    pending: usize,
+}
+
+/// Each (slice target, compile key) has exactly one staging directory.
+/// Only ambiguous outputs wait for potential parents. Index metadata
+/// identifies the parents, but the signed bundle decides the instance.
+struct StagingChoices<'a> {
+    ready: Vec<usize>,
+    positions: BTreeMap<StageKey<'a>, usize>,
+    choices: Vec<Choice<'a>>,
+    children: BTreeMap<StageKey<'a>, Vec<usize>>,
+}
+
+impl<'a> StagingChoices<'a> {
+    fn new(candidates: Vec<Candidate<'a>>) -> stow_types::error::Result<Self> {
+        let mut parents = BTreeMap::<_, Vec<_>>::new();
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for candidate in candidates {
+            groups
+                .entry(stage_key(candidate))
                 .or_default()
-                .push(row);
-        }
-        groups
-            .entry((slice.index.header.target.as_str(), row.compile_key.as_str()))
-            .or_default()
-            .push((slice, row));
-    }
-    let mut distinct = Vec::with_capacity(groups.len());
-    for mut group in groups.into_values() {
-        let mut selected = group.pop().expect("each group has a candidate");
-        if !group.is_empty() {
-            // Both sides can be pinned in one subtree. Prefer the node a
-            // parent actually names at this metadata and invocation. The
-            // publisher independently verifies the signed output binding.
-            let rank = |(slice, row): (&'a IndexSlice, &'a ArtifactIndexRow)| -> stow_types::error::Result<_> {
-                let id = slice.index.row_task_id(row)?;
-                let demand = parents.get(row.c_metadata.as_str()).into_iter().flatten()
-                    .filter(|parent| parent.dependency_task_ids.contains(&id))
-                    .map(|parent| parent.unit_shape.invocation == row.unit_shape.invocation)
-                    .max();
-                Ok((demand, &row.bundle_digest))
-            };
-            let mut best = rank(selected)?;
-            for candidate in group {
-                let score = rank(candidate)?;
-                if score > best {
-                    selected = candidate;
-                    best = score;
-                }
+                .push(candidate);
+            for dep in candidate.1.dependency_c_metadata_json.entries() {
+                parents
+                    .entry(dep.c_metadata.as_str())
+                    .or_default()
+                    .push(candidate);
             }
         }
-        distinct.push(selected);
+        let mut ready = Vec::new();
+        let mut children = BTreeMap::<_, Vec<_>>::new();
+        let mut positions = BTreeMap::new();
+        let mut choices = Vec::with_capacity(groups.len());
+        for (key, alternatives) in groups {
+            let position = choices.len();
+            positions.insert(key, position);
+            let mut preferred = alternatives[0];
+            let mut pending = 0;
+            if alternatives.len() > 1 {
+                let sources = parents
+                    .get(preferred.1.c_metadata.as_str())
+                    .into_iter()
+                    .flatten();
+                // Task demand breaks ties when no signed edge binds this key.
+                let rank = |(slice, row): Candidate<'a>| -> stow_types::error::Result<_> {
+                    let id = slice.index.row_task_id(row)?;
+                    let demand = sources
+                        .clone()
+                        .filter(|(_, parent)| parent.dependency_task_ids.contains(&id))
+                        .map(|(_, parent)| {
+                            parent.unit_shape.invocation == row.unit_shape.invocation
+                        })
+                        .max();
+                    Ok((demand, &row.bundle_digest))
+                };
+                let mut best = rank(preferred)?;
+                for &candidate in &alternatives[1..] {
+                    let score = rank(candidate)?;
+                    if score > best {
+                        preferred = candidate;
+                        best = score;
+                    }
+                }
+                if alternatives
+                    .iter()
+                    .any(|(_, other)| other.output_instance != preferred.1.output_instance)
+                {
+                    for source in sources.copied().map(stage_key) {
+                        children.entry(source).or_default().push(position);
+                        pending += 1;
+                    }
+                }
+            }
+            if pending == 0 {
+                ready.push(position);
+            }
+            choices.push(Choice {
+                alternatives,
+                preferred,
+                bound: None,
+                pending,
+            });
+        }
+        Ok(Self {
+            ready,
+            positions,
+            choices,
+            children,
+        })
     }
-    Ok(distinct)
+
+    fn bind(&mut self, edges: Vec<PublishedDependency>) -> stow_types::error::Result<()> {
+        for edge in edges {
+            let Some(instance) = edge.instance else {
+                continue;
+            };
+            let key = (edge.target.as_str(), edge.key.compile_key.as_str());
+            let Some(&pinned) = self.positions.get(&key) else {
+                // Candidates include build scripts for other unit shapes.
+                // Only a key in this task's staging set has a choice here.
+                continue;
+            };
+            let choice = &mut self.choices[pinned];
+            let selected = choice
+                .alternatives
+                .iter()
+                .copied()
+                .filter(|(_, row)| row.output_instance.as_ref() == Some(&instance))
+                .max_by_key(|(_, row)| &row.bundle_digest)
+                .ok_or_else(|| {
+                    stow_types::stow_error!(
+                        "no pinned output {instance} for {} on {}",
+                        key.1,
+                        key.0
+                    )
+                })?;
+            if let Some((_, previous)) = choice.bound.replace(selected)
+                && previous.output_instance != selected.1.output_instance
+            {
+                return Err(stow_types::stow_error!(
+                    "conflicting signed outputs for {} on {}",
+                    key.1,
+                    key.0
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn finished(&mut self, key: StageKey<'a>) {
+        for child in self.children.remove(&key).into_iter().flatten() {
+            let choice = &mut self.choices[child];
+            choice.pending -= 1;
+            if choice.pending == 0 {
+                self.ready.push(child);
+            }
+        }
+    }
+
+    fn next_ready(&mut self) -> Option<Candidate<'a>> {
+        let choice = &self.choices[self.ready.pop()?];
+        Some(choice.bound.unwrap_or(choice.preferred))
+    }
 }
 
 /// Stage every candidate, `PREFETCH_CONCURRENCY` at a time, and count
 /// the ones that landed.
 ///
-/// The candidates are independent — one round trip to the registry
-/// each, then checks on bytes already in hand — so serially the stage
-/// cost the sum of them, about two minutes for a five-hundred-candidate
-/// closure (stow#717). What a failure means is unchanged: a candidate
+/// Independent candidates remain concurrent (stow#717). A candidate
 /// that could not be fetched is logged and skipped and its unit
 /// compiles; one the signed index vouches for that did not verify fails
 /// the stage, and the candidates still in flight are dropped with it.
@@ -323,18 +426,25 @@ async fn stage_all<'a, Stage, Staging>(
 ) -> stow_types::error::Result<StagedBundles>
 where
     Stage: Fn(&'a IndexSlice, &'a ArtifactIndexRow) -> Staging + Send + Sync,
-    Staging: Future<Output = Result<(), build_consume::StageFailure>> + Send,
+    Staging: Future<Output = Result<Vec<PublishedDependency>, build_consume::StageFailure>> + Send,
 {
+    let mut choices = StagingChoices::new(candidates)?;
     let mut staged = StagedBundles::new();
-    let mut in_flight = futures_util::stream::iter(candidates)
-        .map(|(slice, row)| {
+    let mut in_flight = futures_util::stream::FuturesUnordered::new();
+    loop {
+        while in_flight.len() < PREFETCH_CONCURRENCY {
+            let Some((slice, row)) = choices.next_ready() else {
+                break;
+            };
             let staging = stage(slice, row);
-            async move { (slice.index.header.target.as_str(), row, staging.await) }
-        })
-        .buffer_unordered(PREFETCH_CONCURRENCY);
-    while let Some((target, row, outcome)) = in_flight.next().await {
+            in_flight.push(async move { (slice.index.header.target.as_str(), row, staging.await) });
+        }
+        let Some((target, row, outcome)) = in_flight.next().await else {
+            break;
+        };
         match outcome {
-            Ok(()) => {
+            Ok(dependencies) => {
+                choices.bind(dependencies)?;
                 staged.insert(
                     (target.to_owned(), row.compile_key.clone()),
                     row.bundle_digest.clone(),
@@ -364,6 +474,12 @@ where
                 ));
             }
         }
+        choices.finished((target, &row.compile_key));
+    }
+    if !choices.children.is_empty() {
+        return Err(stow_types::stow_error!(
+            "cycle in signed staging dependencies"
+        ));
     }
     Ok(staged)
 }
@@ -477,7 +593,7 @@ async fn fetch_and_stage(
     slice: &IndexSlice,
     row: &ArtifactIndexRow,
     store_dir: &Path,
-) -> Result<(), build_consume::StageFailure> {
+) -> Result<Vec<PublishedDependency>, build_consume::StageFailure> {
     let entry_dir = store_dir
         .join(slice.index.header.target.as_str())
         .join(&row.compile_key);
@@ -877,7 +993,7 @@ mod tests {
                         futures_lite::future::yield_now().await;
                     }
                     in_flight.fetch_sub(1, Ordering::SeqCst);
-                    Ok(())
+                    Ok(Vec::new())
                 }
             })
             .await
@@ -926,7 +1042,7 @@ mod tests {
                         "no such blob"
                     )))
                 } else {
-                    Ok(())
+                    Ok(Vec::new())
                 }
             })
             .await
@@ -967,7 +1083,7 @@ mod tests {
                     )))
                 } else {
                     futures_lite::future::pending::<()>().await;
-                    Ok(())
+                    Ok(Vec::new())
                 }
             })
             .await
@@ -980,9 +1096,150 @@ mod tests {
         });
     }
 
+    fn dedup_candidates(
+        candidates: Vec<super::Candidate<'_>>,
+    ) -> stow_types::error::Result<Vec<super::Candidate<'_>>> {
+        let choices = super::StagingChoices::new(candidates)?;
+        Ok(choices.choices.iter().map(|c| c.preferred).collect())
+    }
+
+    fn bind_parent(
+        parent: &mut stow_types::index::ArtifactIndexRow,
+        child: &stow_types::index::ArtifactIndexRow,
+    ) {
+        use stow_types::identity::{DependencyCMetadataIdentity, DependencyCMetadataJson};
+        parent.dependency_task_ids = vec![published_task_id(child)];
+        parent.dependency_c_metadata_json =
+            DependencyCMetadataJson::from_sorted(vec![DependencyCMetadataIdentity {
+                crate_name: child.crate_name.clone(),
+                c_metadata: child.c_metadata.clone(),
+            }])
+            .unwrap();
+    }
+
+    fn edge((slice, row): super::Candidate<'_>) -> super::PublishedDependency {
+        super::PublishedDependency {
+            key: stow_types::identity::DependencyCompileKeyIdentity {
+                crate_name: row.crate_name.clone(),
+                compile_key: row.compile_key.clone(),
+            },
+            target: slice.index.header.target.clone(),
+            instance: row.output_instance.clone(),
+        }
+    }
+
+    #[test]
+    fn signed_instances_override_ranking_down_the_chain() {
+        let mut child = itoa_row();
+        let mut parent = serde_row(UnitSide::Host, vec![]);
+        bind_parent(&mut parent, &child);
+        let mut root = index_row(
+            "serde_json",
+            "1.0.149",
+            "cccccccccccccccc",
+            &[],
+            UnitSide::Target,
+        );
+        bind_parent(&mut root, &parent);
+        let mut rows = vec![root, parent.clone(), child.clone()];
+        for row in [&mut child, &mut parent] {
+            row.bundle_digest = format!("sha256:{}", "0".repeat(64));
+            row.output_instance = Some("b".repeat(64));
+            row.unit_shape.side = match row.unit_shape.side {
+                UnitSide::Host => UnitSide::Target,
+                UnitSide::Target => UnitSide::Host,
+            };
+            rows.push(row.clone());
+        }
+        let slice = index_slice(rows);
+        let staged = smol::block_on(super::stage_all(
+            slice.index.rows.iter().map(|row| (&slice, row)).collect(),
+            |slice, row| async move {
+                let rows = &slice.index.rows;
+                Ok(if row == &rows[0] {
+                    vec![edge((slice, &rows[4]))]
+                } else if row == &rows[4] {
+                    vec![edge((slice, &rows[3]))]
+                } else {
+                    vec![]
+                })
+            },
+        ))
+        .unwrap();
+        assert_eq!(staged.len(), 3);
+        for row in [child, parent] {
+            assert_eq!(
+                staged[&(slice.index.header.target.to_string(), row.compile_key)],
+                row.bundle_digest
+            );
+        }
+    }
+
+    #[test]
+    fn cyclic_instance_choices_fail_without_starting_a_download() {
+        let mut first = itoa_row();
+        let mut second = serde_row(UnitSide::Host, vec![]);
+        bind_parent(&mut first, &second);
+        bind_parent(&mut second, &first);
+        let mut rows = vec![first.clone(), second.clone()];
+        for row in [&mut first, &mut second] {
+            row.output_instance = Some("b".repeat(64));
+            rows.push(row.clone());
+        }
+        let slice = index_slice(rows);
+        let error = smol::block_on(super::stage_all(
+            slice.index.rows.iter().map(|row| (&slice, row)).collect(),
+            |_, _| async { panic!("no candidate is ready") },
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("cycle"));
+    }
+
+    #[test]
+    fn all_parents_must_agree_on_a_pinned_instance() {
+        let child = itoa_row();
+        let mut twin = child.clone();
+        twin.output_instance = Some("b".repeat(64));
+        twin.unit_shape.side = UnitSide::Host;
+        let mut parent = serde_row(UnitSide::Host, vec![]);
+        let mut other = index_row(
+            "serde_json",
+            "1.0.149",
+            "cccccccccccccccc",
+            &[],
+            UnitSide::Target,
+        );
+        bind_parent(&mut parent, &child);
+        bind_parent(&mut other, &twin);
+        let slice = index_slice(vec![child, twin, parent, other]);
+        let rows = &slice.index.rows;
+        let mut choices =
+            super::StagingChoices::new(rows.iter().map(|row| (&slice, row)).collect()).unwrap();
+        let first = choices.next_ready().unwrap();
+        let _second = choices.next_ready().unwrap();
+        choices.bind(vec![edge((&slice, &rows[0]))]).unwrap();
+        choices.finished(super::stage_key(first));
+        assert!(choices.next_ready().is_none());
+        let mut absent = edge((&slice, &rows[1]));
+        absent.instance = Some("c".repeat(64));
+        assert!(
+            choices
+                .bind(vec![absent])
+                .unwrap_err()
+                .to_string()
+                .contains("no pinned output")
+        );
+        assert!(
+            choices
+                .bind(vec![edge((&slice, &rows[1]))])
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting signed outputs")
+        );
+    }
+
     #[test]
     fn a_parent_selects_its_pinned_twin_even_when_both_nodes_are_staged() {
-        use stow_types::identity::{DependencyCMetadataIdentity, DependencyCMetadataJson};
         use stow_types::public_cache::UnitInvocation;
         let target = index_row(
             "unicode-ident",
@@ -1004,17 +1261,10 @@ mod tests {
             UnitSide::Host,
         );
         parent.unit_shape.invocation = UnitInvocation::Target;
-        parent.dependency_task_ids = vec![published_task_id(&host)];
-        parent.dependency_c_metadata_json =
-            DependencyCMetadataJson::from_sorted(vec![DependencyCMetadataIdentity {
-                crate_name: host.crate_name.clone(),
-                c_metadata: host.c_metadata.clone(),
-            }])
-            .unwrap();
+        bind_parent(&mut parent, &host);
         let slice = index_slice(vec![host.clone(), target.clone(), parent]);
         let selected =
-            super::dedup_candidates(slice.index.rows.iter().map(|row| (&slice, row)).collect())
-                .unwrap();
+            dedup_candidates(slice.index.rows.iter().map(|row| (&slice, row)).collect()).unwrap();
         assert_eq!(selected.len(), 2);
         assert!(selected.iter().any(|(_, row)| **row == host));
         assert!(!selected.iter().any(|(_, row)| **row == target));
@@ -1049,7 +1299,7 @@ mod tests {
         let shared_key = target_slice.index.rows[0].compile_key.clone();
         std::sync::Arc::make_mut(&mut host_slice.index).rows[0].compile_key = shared_key;
 
-        let distinct = super::dedup_candidates(vec![
+        let distinct = dedup_candidates(vec![
             (&target_slice, &target_slice.index.rows[0]),
             (&target_slice, &target_slice.index.rows[0]),
             (&host_slice, &host_slice.index.rows[0]),

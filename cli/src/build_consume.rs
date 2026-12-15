@@ -216,14 +216,17 @@ pub async fn stage_verified_bundle(
                 row.crate_name, row.version
             )))
         })?;
-    stage_bundle_bytes(config, slice, row, entry_dir, bytes).await
+    stage_bundle_bytes(config, slice, row, entry_dir, bytes)
+        .await
+        .map(drop)
 }
 
 /// The fetch-agnostic tail of [`stage_verified_bundle`].
 ///
 /// Bytes already in hand, digest-checked against the row by whoever
 /// fetched them, now parsed, identity-checked, cosign-verified and
-/// staged. The CI consume path reaches it from a GHCR digest pull; the
+/// staged. Returns the verified bindings for selecting dependent outputs.
+/// The CI consume path reaches it from a GHCR digest pull; the
 /// CLI's user path from the edge byte path.
 ///
 /// # Errors
@@ -236,8 +239,13 @@ pub async fn stage_bundle_bytes(
     row: &ArtifactIndexRow,
     entry_dir: &Path,
     bytes: Vec<u8>,
-) -> Result<(), StageFailure> {
+) -> Result<Vec<stow_types::bundle::PublishedDependency>, StageFailure> {
     let bundle = verified_bundle(config, slice, row, bytes).await?;
+    let dependencies = bundle
+        .manifest
+        .config
+        .published_dependencies()
+        .map_err(StageFailure::Unverifiable)?;
     // The store decodes and writes every output of the bundle, and the
     // candidates stage concurrently on one async thread — run inline it
     // made them take turns (stow#717).
@@ -245,7 +253,7 @@ pub async fn stage_bundle_bytes(
     smol::unblock(move || artifact_cache::store_bundle_entry_dir(&entry_dir, &bundle))
         .await
         .map_err(StageFailure::Unverifiable)?;
-    Ok(())
+    Ok(dependencies)
 }
 
 async fn verified_bundle(
