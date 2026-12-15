@@ -29,6 +29,8 @@
           mold = pkgs.mold-unwrapped.out;
 
           hostEntries = [
+            # bindgen loads the host library even for Android and wasm.
+            { name = "lib/libclang.so"; path = "${pkgs.llvmPackages.libclang.lib}/lib/libclang.so"; }
             { name = "bin/gcc-12"; path = "${hostGcc12}/bin/gcc"; }
             { name = "bin/g++-12"; path = "${hostGcc12}/bin/g++"; }
             { name = "bin/ar"; path = "${hostBinutils}/bin/ar"; }

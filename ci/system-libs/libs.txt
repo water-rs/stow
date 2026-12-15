@@ -11,3 +11,5 @@
 libssl-dev
 libasound2-dev
 libva-dev
+libglib2.0-dev
+libudev-dev

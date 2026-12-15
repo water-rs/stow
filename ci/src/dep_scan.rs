@@ -615,21 +615,24 @@ fn select_captured_artifact(
     // anything else is a collision and aborts the scan, with both
     // records in the error so the field that tells them apart is on
     // the page.
-    let Some(rlib_pairs) = same_captured_unit(&existing.captured, &candidate.captured, host_target)
-    else {
-        return Err(stow_types::stow_error!(
-            "dep_scan captured two different restorable artifacts for {} {} (c_metadata {}) emit {:?} — a duplicate identity means a forged or colliding record:\n{}\n{}",
-            candidate.captured.crate_name,
-            candidate
-                .captured
-                .crate_version
-                .as_deref()
-                .unwrap_or("<unknown>"),
-            candidate.captured.c_metadata,
-            candidate.captured.emit,
-            serde_json::to_string(&existing.captured)?,
-            serde_json::to_string(&candidate.captured)?
-        ));
+    let rlib_pairs = match same_captured_unit(&existing.captured, &candidate.captured, host_target)
+    {
+        Ok(pairs) => pairs,
+        Err(reason) => {
+            return Err(stow_types::stow_error!(
+                "dep_scan captured two different restorable artifacts for {} {} (c_metadata {}) emit {:?} — a duplicate identity is uncacheable ({reason}):\n{}\n{}",
+                candidate.captured.crate_name,
+                candidate
+                    .captured
+                    .crate_version
+                    .as_deref()
+                    .unwrap_or("<unknown>"),
+                candidate.captured.c_metadata,
+                candidate.captured.emit,
+                serde_json::to_string(&existing.captured)?,
+                serde_json::to_string(&candidate.captured)?
+            ));
+        }
     };
     // The first capture survives: both records carry the same stable
     // identity a client resolves the crate by, and outputs that are the
@@ -684,8 +687,14 @@ fn same_captured_unit(
     left: &CapturedRustcArtifact,
     right: &CapturedRustcArtifact,
     host_target: &str,
-) -> Option<Vec<RlibPair>> {
-    let same_unit = left.crate_version == right.crate_version
+) -> Result<Vec<RlibPair>, &'static str> {
+    let same_unit = left.crate_name == right.crate_name
+        && left.crate_version == right.crate_version
+        && left.package == right.package
+        && left.cargo_bin_name == right.cargo_bin_name
+        && left.features == right.features
+        && left.c_metadata == right.c_metadata
+        && left.reads_manifest_dir == right.reads_manifest_dir
         && left.crate_types == right.crate_types
         && left.target.as_deref().unwrap_or(host_target)
             == right.target.as_deref().unwrap_or(host_target)
@@ -696,7 +705,7 @@ fn same_captured_unit(
         && left.profile == right.profile
         && same_dependency_identities(&left.dependencies, &right.dependencies);
     if !same_unit {
-        return None;
+        return Err("compiler inputs differ");
     }
     captured_outputs_match(left, right)
 }
@@ -708,8 +717,8 @@ fn same_dependency_identities(
     left: &[CapturedDependencyIdentity],
     right: &[CapturedDependencyIdentity],
 ) -> bool {
-    fn identities(dependencies: &[CapturedDependencyIdentity]) -> BTreeSet<(&str, &str, &str)> {
-        dependencies
+    fn identities(dependencies: &[CapturedDependencyIdentity]) -> Vec<(&str, &str, &str)> {
+        let mut edges = dependencies
             .iter()
             .map(|dependency| {
                 (
@@ -718,7 +727,9 @@ fn same_dependency_identities(
                     dependency.stable_c_metadata.as_str(),
                 )
             })
-            .collect()
+            .collect::<Vec<_>>();
+        edges.sort_unstable();
+        edges
     }
     identities(left) == identities(right)
 }
@@ -740,13 +751,13 @@ fn same_dependency_identities(
 /// member-level check to settle. Snapshot paths are excluded — they are
 /// per-capture temp names.
 ///
-/// Returns `None` when the records are different units by what they
+/// Returns the reason when records are different units by what they
 /// carry, else one [`RlibPair`] per rlib output pair whose recorded
 /// digests differ — empty when every digest matched.
 fn captured_outputs_match(
     left: &CapturedRustcArtifact,
     right: &CapturedRustcArtifact,
-) -> Option<Vec<RlibPair>> {
+) -> Result<Vec<RlibPair>, &'static str> {
     fn by_kind_and_stable_name(record: &CapturedRustcArtifact) -> Vec<&CapturedRustcOutput> {
         let mut outputs = record.outputs.iter().collect::<Vec<_>>();
         outputs.sort_by(|a, b| {
@@ -759,14 +770,14 @@ fn captured_outputs_match(
     let left_outputs = by_kind_and_stable_name(left);
     let right_outputs = by_kind_and_stable_name(right);
     if left_outputs.len() != right_outputs.len() {
-        return None;
+        return Err("output sets differ");
     }
     let mut rlib_pairs = Vec::new();
     for (output, peer) in left_outputs.iter().zip(&right_outputs) {
         if output.kind != peer.kind
             || stable_output_name(left, output) != stable_output_name(right, peer)
         {
-            return None;
+            return Err("output sets differ");
         }
         match output.kind {
             // The linker wrote the output path into the file; digest
@@ -789,11 +800,14 @@ fn captured_outputs_match(
                     right_sha256: peer.sha256.clone(),
                 });
             }
-            _ if output.sha256 != peer.sha256 => return None,
+            CapturedRustcOutputKind::Rmeta if output.sha256 != peer.sha256 => {
+                return Err("same compiler inputs produced different Rust metadata");
+            }
+            _ if output.sha256 != peer.sha256 => return Err("output digests differ"),
             _ => {}
         }
     }
-    Some(rlib_pairs)
+    Ok(rlib_pairs)
 }
 
 /// An output's file name when it is the unit's own stable name, `None`
@@ -2348,11 +2362,39 @@ mod tests {
         let error = select_captured_artifact(&mut selected, key, second, "aarch64-apple-darwin")
             .expect_err("different outputs under one key must fail");
         assert!(error.to_string().contains("duplicate identity"), "{error}");
+        assert!(error.to_string().contains("uncacheable"), "{error}");
+        assert!(
+            error.to_string().contains("different Rust metadata"),
+            "{error}"
+        );
         // Both records travel in the error: which field tells them apart
         // is the whole diagnosis (stow#692).
         let surviving_digest = &selected.values().next().expect("first").captured.outputs[0].sha256;
         assert!(error.to_string().contains(surviving_digest), "{error}");
         assert!(error.to_string().contains(&"ff".repeat(32)), "{error}");
+    }
+
+    #[test]
+    fn matching_output_bytes_cannot_hide_disagreeing_capture_inputs() {
+        let original = captured("exr", "abcd", "/tmp/deps");
+        let changes: [fn(&mut CapturedRustcArtifact); 6] = [
+            |record| record.crate_name.push_str("_other"),
+            |record| record.package = Some("other".into()),
+            |record| record.cargo_bin_name = Some("other".into()),
+            |record| {
+                record.features.insert("rayon".into());
+            },
+            |record| record.c_metadata.push('1'),
+            |record| record.reads_manifest_dir = true,
+        ];
+        for change in changes {
+            let mut other = original.clone();
+            change(&mut other);
+            assert_eq!(
+                super::same_captured_unit(&original, &other, "aarch64-apple-darwin").unwrap_err(),
+                "compiler inputs differ"
+            );
+        }
     }
 
     /// An rlib digest difference under one selection key is not a

@@ -145,6 +145,8 @@ runs:
         tc_dir="$(cat "$root_file")"
         [ -d "$tc_dir/bin" ] || { echo "::error::missing Nix toolchain bin dir ${tc_dir}/bin"; exit 1; }
         ln -sfn "$tc_dir" "$HOME/.nix-stow-toolchain"
+        test -r "$tc_dir/lib/libclang.so" || { echo "::error::missing host libclang in $tc_dir/lib"; exit 1; }
+        echo "LIBCLANG_PATH=$tc_dir/lib" >> "$GITHUB_ENV"
         echo "$tc_dir/bin" >> "$GITHUB_PATH"
         export PATH="$tc_dir/bin:$PATH"
 
