@@ -505,7 +505,7 @@ fn a_runner_probe_changes_host_dependencies_without_changing_the_target() {
             std::env::consts::EXE_SUFFIX
         ));
         reflink_copy::reflink_or_copy(env!("CARGO_BIN_EXE_stow-cli"), &wrapper).unwrap();
-        let output = Command::new("cargo")
+        let output = support::cargo_command(&root.join("stow-home"))
             .current_dir(root)
             .args([
                 "build",
