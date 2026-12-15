@@ -1159,17 +1159,24 @@ pub async fn submit_chunked(
     trees: &[stow_types::api::SubmissionTree],
     published: &crate::manual::PublishedCoverage,
 ) -> stow_types::error::Result<SubmitOutcome> {
+    let bodies = stow_types::api::SubmissionTree::into_bodies(
+        published.uncovered_trees(trees),
+        stow_types::api::REQUEST_BODY_LIMIT_BYTES,
+    )?;
+    submit_bodies(edge, &bodies).await
+}
+
+pub async fn submit_bodies(
+    edge: &Edge,
+    bodies: &[Vec<stow_types::api::SubmissionTree>],
+) -> stow_types::error::Result<SubmitOutcome> {
     let mut outcome = SubmitOutcome {
         batches: 0,
         submitted: 0,
         inserted: 0,
         dropped: 0,
     };
-    let bodies = stow_types::api::SubmissionTree::into_bodies(
-        published.uncovered_trees(trees),
-        stow_types::api::REQUEST_BODY_LIMIT_BYTES,
-    )?;
-    for body in &bodies {
+    for body in bodies {
         let response: SchedulerSubmitResponse = crate::submit(edge, body).await?;
         outcome.batches += 1;
         outcome.submitted += response.submitted;

@@ -176,6 +176,14 @@ impl Inputs {
                 downloads: 0,
             });
         }
+        // Select the batch in task-id order first. The splitter walks roots
+        // in order, so keep consumers of the same platform libraries together
+        // without changing offsets or the dependency indexes in the tree.
+        let key = |ix: u32| {
+            let node = &tree.nodes[ix as usize];
+            (node.target.as_str(), node.profile, node.task_id.as_str())
+        };
+        tree.roots.sort_unstable_by(|&a, &b| key(a).cmp(&key(b)));
         tree.ensure_target_side_keys()?;
         tree.ensure_closure_agreement()?;
         tree.ensure_context_coherence()?;
@@ -324,14 +332,28 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
     let tree = inputs.tree(args.priority)?;
     let roots = tree.roots.len();
     let nodes = tree.nodes.len();
-    let outcome = if let Some(edge) = edge {
-        let coverage = crate::manual::PublishedCoverage::new(&[])?;
-        Some(crate::projects::submit_chunked(edge, &[tree], &coverage).await?)
+    let bodies = SubmissionTree::into_bodies(
+        std::iter::once(&tree).filter(|tree| !tree.nodes.is_empty()),
+        stow_types::api::REQUEST_BODY_LIMIT_BYTES,
+    )?;
+    let (outcome, preview) = if let Some(edge) = edge {
+        (
+            Some(crate::projects::submit_bodies(edge, &bodies).await?),
+            None,
+        )
     } else {
-        None
+        let mut bytes = 0;
+        for body in &bodies {
+            bytes += stow_types::api::json_len(body)?;
+        }
+        let submitted: usize = bodies.iter().flatten().map(|piece| piece.nodes.len()).sum();
+        (
+            None,
+            Some(serde_json::json!({"batches":bodies.len(),"bytes":bytes,"submitted":submitted})),
+        )
     };
     crate::render::emit_line(&serde_json::to_string(
-        &serde_json::json!({"total":total,"offset":args.offset,"roots":roots,"nodes":nodes,"outcome":outcome}),
+        &serde_json::json!({"total":total,"offset":args.offset,"roots":roots,"nodes":nodes,"outcome":outcome,"preview":preview}),
     )?);
     Ok(())
 }
@@ -340,6 +362,68 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::index_cmd::tests::{prev_index, record};
+
+    #[test]
+    fn pack_shared_dependencies_after_selecting_the_task_id_range() {
+        use stow_types::api::json_len;
+        let mut inputs = Inputs::default();
+        let mut expected = BTreeMap::new();
+        for target in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+            let mut index = prev_index(Vec::new(), 7);
+            index.header.target = TargetTriple::parse(target).unwrap();
+            let mut leaf = record_to_index_row(&record("aaaa1111"));
+            leaf.crate_name = "serde_core".parse().unwrap();
+            let dep = index.row_task_id(&leaf).unwrap();
+            index.rows.push(leaf);
+            for name in ["serde", "serde_json"] {
+                let mut row = record_to_index_row(&record("bbbb2222"));
+                row.crate_name = name.parse().unwrap();
+                row.output_instance = None;
+                row.dependency_task_ids = vec![dep.clone()];
+                expected.insert(index.row_task_id(&row).unwrap(), dep.clone());
+                index.rows.push(row);
+            }
+            index.header.row_count = u64::try_from(index.rows.len()).unwrap();
+            inputs.add(index).unwrap();
+        }
+        let tree = inputs.tree(1).unwrap();
+        // The two equally sized platforms each fit one body, but two
+        // roots from different platforms would require four nodes.
+        let smallest = tree
+            .nodes
+            .iter()
+            .map(|node| json_len(node).unwrap())
+            .min()
+            .unwrap();
+        let limit = json_len(&[&tree]).unwrap() - 3 * smallest;
+        let pieces = SubmissionTree::into_bodies([&tree], limit).unwrap();
+        assert_eq!(pieces.len(), 2);
+        let mut actual = BTreeMap::new();
+        for body in pieces {
+            assert!(json_len(&body).unwrap() <= limit);
+            for piece in body {
+                assert_eq!(piece.nodes.len(), 3);
+                for ix in piece.roots {
+                    let root = &piece.nodes[ix as usize];
+                    let dep = &piece.nodes[root.deps[0] as usize];
+                    assert!(
+                        actual
+                            .insert(root.task_id.clone(), dep.task_id.clone())
+                            .is_none()
+                    );
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(inputs.batch(1, 2), 4);
+        let batch = inputs.tree(1).unwrap();
+        let selected = batch
+            .roots
+            .iter()
+            .map(|&ix| &batch.nodes[ix as usize].task_id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(selected, expected.keys().skip(1).take(2).collect());
+    }
 
     #[test]
     fn restore_only_the_closed_graph_of_unbound_roots() {
