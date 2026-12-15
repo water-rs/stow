@@ -212,7 +212,10 @@ async fn write_wrapper_package(
         wrapper_lockfile(task, crate_checksum, bundled_lockfile.as_deref())?,
     )
     .await?;
-    Ok((manifest_path, bundled_lockfile))
+    Ok((
+        manifest_path,
+        bundled_lockfile.filter(|_| task.preserve_lockfile),
+    ))
 }
 
 /// `.crate` download attempts: crates.io serves through a CDN where one
@@ -447,7 +450,8 @@ fn wrapper_lockfile(
     crate_checksum: &str,
     bundled_lockfile: Option<&str>,
 ) -> stow_types::error::Result<String> {
-    let mut lock: toml::Table = match bundled_lockfile {
+    let preserved = bundled_lockfile.filter(|_| task.preserve_lockfile);
+    let mut lock: toml::Table = match preserved {
         Some(text) => toml::from_str(text).map_err(|error| {
             stow_types::stow_error!(
                 "parse bundled Cargo.lock of {} {}: {error}",
@@ -475,14 +479,44 @@ fn wrapper_lockfile(
     // package; in the wrapper graph it is a registry dependency, so its
     // entry is rewritten with source and checksum below.
     packages.retain(|package| !(is_lock_package(package, task) && package.get("source").is_none()));
-    if bundled_lockfile.is_some() {
+    if preserved.is_some() {
         packages.push(wrapper_lock_entry(task));
         packages.push(task_lock_entry(task, crate_checksum));
     } else {
         packages.extend(pinned_lock_packages(task, crate_checksum));
+        if let Some(text) = bundled_lockfile {
+            seed_resolution_pins(packages, task, text)?;
+        }
     }
     toml::to_string(&lock)
         .map_err(|error| stow_types::stow_error!("serialize generated Cargo.lock: {error}"))
+}
+
+/// Cargo resolves inactive platform dependencies even when the compiler
+/// never sees them. Only a lock entry can satisfy a yanked requirement.
+/// Keep those registry pins disconnected so Cargo prunes unused packages
+/// and takes every active edge and version from the task graph.
+fn seed_resolution_pins(
+    packages: &mut Vec<toml::Value>,
+    task: &BuildTaskPayload,
+    text: &str,
+) -> stow_types::error::Result<()> {
+    let graph_names = task
+        .dependency_subgraph
+        .nodes
+        .iter()
+        .map(|node| node.crate_name.as_str())
+        .chain([task.crate_name.as_str(), WRAPPER_PACKAGE_NAME])
+        .collect::<BTreeSet<_>>();
+    for pin in lockfile_packages(text, task, "bundled")? {
+        if pin.source.as_deref() == Some(REGISTRY_SOURCE)
+            && pin.checksum.is_some()
+            && !graph_names.contains(pin.name.as_str())
+        {
+            packages.push(toml::Value::try_from(pin)?);
+        }
+    }
+    Ok(())
 }
 
 /// One package of the generated lock: a registry node of the task's
@@ -660,7 +694,7 @@ fn task_lock_entry(task: &BuildTaskPayload, crate_checksum: &str) -> toml::Value
 }
 
 /// One `[[package]]` entry of a lockfile, for the preserve-fidelity diff.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct LockfilePackage {
     name: String,
     version: String,
@@ -3090,7 +3124,8 @@ pub async fn create_resolution_workspace(
 }
 
 /// Both trust domains download their own archive and generate their own wrapper.
-/// Cargo compiles its registry source; only a preserved lockfile needs extraction.
+/// Cargo compiles the registry source. Ordinary resolution reads only the
+/// lockfile from the stream without unpacking the source tree.
 async fn create_wrapper_workspace(
     task: &BuildTaskPayload,
     root: &Path,
@@ -3135,9 +3170,27 @@ fn wrapper_archive_inputs(
             )
         })?)
     } else {
-        None
+        registry_lockfile(task, archive)?
     };
     Ok((checksum, bundled_lockfile))
+}
+
+fn registry_lockfile(
+    task: &BuildTaskPayload,
+    archive: &[u8],
+) -> stow_types::error::Result<Option<String>> {
+    use std::io::Read as _;
+    let path = PathBuf::from(format!("{}-{}", task.crate_name, task.version)).join("Cargo.lock");
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path()? == path && entry.header().entry_type().is_file() {
+            let mut lock = String::new();
+            entry.read_to_string(&mut lock)?;
+            return Ok(Some(lock));
+        }
+    }
+    Ok(None)
 }
 
 pub fn unpack_crate_archive(
@@ -3400,7 +3453,7 @@ mod tests {
         let ordinary = TempDir::new().unwrap();
         let (ordinary_checksum, lockfile) =
             super::wrapper_archive_inputs(&task, ordinary.path(), &archive).unwrap();
-        assert!(lockfile.is_none());
+        assert_eq!(lockfile.as_deref(), Some("# bundled lockfile\n"));
         assert_eq!(std::fs::read_dir(ordinary.path()).unwrap().count(), 0);
 
         task.preserve_lockfile = true;
@@ -3421,6 +3474,7 @@ mod tests {
             b"",
         );
         let mut task = task_with_features(&[]);
+        assert!(super::registry_lockfile(&task, &archive).unwrap().is_none());
         task.preserve_lockfile = true;
         let root = TempDir::new().unwrap();
         let error = super::wrapper_archive_inputs(&task, root.path(), &archive).unwrap_err();
@@ -4185,8 +4239,63 @@ mod tests {
     }
 
     #[test]
+    fn wrapper_lockfile_seeds_only_checksummed_registry_pins_outside_the_task_graph() {
+        let mut task = task_with_features(&[]);
+        task.dependency_subgraph = TaskSubgraph {
+            root_deps: vec![0],
+            nodes: vec![SubgraphNode {
+                crate_name: CrateName::parse("syn").unwrap(),
+                version: CrateVersion::new(semver::Version::new(2, 0, 119)),
+                features_json: FeaturesJson::canonicalize(Vec::new()).unwrap(),
+                host_side: false,
+                keys_apart: false,
+                deps: Vec::new(),
+                profile: stow_types::node_profile::NodeProfile::Dev,
+            }],
+        };
+        let entry = |name, version, source, checksum| {
+            let mut pin = toml::Table::new();
+            for (field, value) in [("name", name), ("version", version), ("source", source)] {
+                pin.insert(field.to_owned(), toml::Value::String(String::from(value)));
+            }
+            pin.insert(
+                "dependencies".to_owned(),
+                toml::Value::Array(vec![toml::Value::String("bogus".to_owned())]),
+            );
+            if checksum {
+                pin.insert("checksum".to_owned(), toml::Value::String("ab".repeat(32)));
+            }
+            pin
+        };
+        let bundled = toml::to_string(&std::collections::BTreeMap::from([(
+            "package",
+            vec![
+                entry("syn", "1.0.109", super::REGISTRY_SOURCE, true),
+                entry("serde_derive", "1.0.229", super::REGISTRY_SOURCE, true),
+                entry("private", "1.0.0", "git+https://example.org/private", true),
+                entry("other", "1.0.0", super::REGISTRY_SOURCE, false),
+            ],
+        )]))
+        .unwrap();
+        let lock: toml::Table =
+            toml::from_str(&wrapper_lockfile(&task, &"ab".repeat(32), Some(&bundled)).unwrap())
+                .unwrap();
+        assert_eq!(lock["package"].as_array().unwrap().len(), 4);
+        let derive = lockfile_package(&lock, "serde_derive").unwrap();
+        assert_eq!(derive["version"].as_str(), Some("1.0.229"));
+        assert!(!derive.contains_key("dependencies"));
+        assert_eq!(
+            lockfile_package(&lock, "syn").unwrap()["version"].as_str(),
+            Some("2.0.119")
+        );
+        let root = lockfile_package(&lock, super::WRAPPER_PACKAGE_NAME).unwrap();
+        assert_eq!(root["dependencies"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn wrapper_lockfile_merges_the_bundled_lockfile() {
-        let task = task_with_features(&["default"]);
+        let mut task = task_with_features(&["default"]);
+        task.preserve_lockfile = true;
         let bundled = r#"
 version = 4
 
