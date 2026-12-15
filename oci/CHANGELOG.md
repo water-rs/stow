@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/water-rs/stow/compare/oci/v0.22.7...oci/v0.24.0) - 2026-12-15
+
+### Fixed
+
+- *(stow-oci)* [**breaking**] verify signed record bindings and release public libraries together
+- *(stow-admin)* recover signed input graphs in bounded batches
+
 ## [0.22.7](https://github.com/water-rs/stow/compare/oci/v0.22.6...oci/v0.22.7) - 2026-12-12
 
 ### Added
