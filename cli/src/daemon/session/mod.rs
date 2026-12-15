@@ -135,12 +135,14 @@ impl Origin for DriverFacts {
             current_dir: &facts.current_dir,
             manifest_path: &facts.manifest_path,
             workspace_root: &facts.workspace_root,
+            host_target: &facts.host_target,
             target: &facts.target,
             target_given: facts.target_given,
             rustc_version: &facts.rustc_version,
             env: &env,
         };
         let consumer = miss_journal::JournalConsumer {
+            build_host: &facts.host_target,
             manifest_dir: Some(
                 facts
                     .manifest_path

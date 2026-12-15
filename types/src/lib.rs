@@ -28,6 +28,8 @@ pub mod forwards;
 pub mod fs;
 pub mod glibc;
 pub mod hash;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod host_probe;
 pub mod identity;
 pub mod index;
 pub mod launch_model;

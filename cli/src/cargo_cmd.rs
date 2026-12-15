@@ -2886,22 +2886,66 @@ async fn cached_consumer_slices(
     Ok((slice, host_slice, pending))
 }
 
-/// Ask the scheduler to build the misses this build compiled locally.
-///
-/// Misses mint only from observations of the build that just ran: each
-/// local compile recorded the identity its rustc invocation actually
-/// used — the argv `--cfg` feature set, the real platform (the host
-/// triple for host units, to which cargo passes no `--target`), and
-/// the `--extern` deps as each dep's own recorded identity (stow#317).
-/// The caller owns failure handling: a session leaves the
-/// observations in the journal so a later drain retries them; a drain
-/// restores the journal on error.
-/// Mint this build's locally-compiled units as misses: resolve each
-/// unit's `--extern` deps to their recorded identities, post the
-/// observed graph to `/api/v1/admissions` and drain what the edge mints.
-/// The caller's journal keeps the observations on failure — including
-/// an admission the drain could not redeem — so a later drain retries
-/// them with a fresh challenge (stow#317, stow#929).
+async fn observed_externs(
+    config: &StowConfig,
+    consumer_target: &str,
+    rustc_version: &str,
+    build_host: &str,
+    observations: &[crate::artifact_cache::ObservedUnit],
+) -> stow_types::error::Result<BTreeMap<String, crate::artifact_cache::ObservedDepIdentity>> {
+    let extern_metadatas = observations
+        .iter()
+        .flat_map(|observation| {
+            observation
+                .externs
+                .iter()
+                .map(|extern_dep| extern_dep.c_metadata.clone())
+        })
+        .collect::<BTreeSet<_>>();
+    let mut dep_identities = crate::artifact_cache::load_artifact_dep_identities(
+        config,
+        rustc_version,
+        &extern_metadatas,
+    )
+    .await?;
+    // A dep node's side comes from the dep's own published shape when
+    // the index carries one — stamped off the consumer and host slices
+    // (the dep's recorded target keys into one of them). One physical
+    // unit may publish rows on both sides — a crate a consumer links
+    // and a build script links share their bytes — and such a dep's
+    // edge has to fall back to the invocation's own semantics, so only
+    // rows that agree on a single side pin it.
+    let mut published_shapes: BTreeMap<String, (UnitShape, bool)> = BTreeMap::new();
+    for slice_target in BTreeSet::from([consumer_target, build_host]) {
+        if let Some(slice) = index::cached_slice(config, slice_target, rustc_version).await? {
+            for row in &slice.index.rows {
+                if !dep_identities.contains_key(row.c_metadata.as_str()) {
+                    continue;
+                }
+                published_shapes
+                    .entry(row.c_metadata.as_str().to_owned())
+                    .and_modify(|(shape, consistent)| {
+                        if shape.side != row.unit_shape.side {
+                            *consistent = false;
+                        }
+                    })
+                    .or_insert((row.unit_shape, true));
+            }
+        }
+    }
+    let published_shapes: BTreeMap<String, UnitShape> = published_shapes
+        .into_iter()
+        .filter_map(|(c_metadata, (shape, consistent))| consistent.then_some((c_metadata, shape)))
+        .collect();
+    for (c_metadata, dep) in &mut dep_identities {
+        dep.unit_shape = published_shapes.get(c_metadata).copied();
+    }
+    Ok(dep_identities)
+}
+
+/// Admit observed misses against the runner's unit graph. Only a build
+/// sharing its host can supply the direct edges through local externs.
+/// The journal retains failed admissions for a fresh challenge (#929).
 pub async fn admit_observed_misses(
     config: &StowConfig,
     consumer_target: &str,
@@ -2934,55 +2978,6 @@ pub async fn admit_observed_misses(
         || observations
             .iter()
             .any(|observation| observation.explicit_target.is_some());
-    let extern_metadatas = observations
-        .iter()
-        .flat_map(|observation| {
-            observation
-                .externs
-                .iter()
-                .map(|extern_dep| extern_dep.c_metadata.clone())
-        })
-        .collect::<BTreeSet<_>>();
-    let mut dep_identities = crate::artifact_cache::load_artifact_dep_identities(
-        config,
-        rustc_version,
-        &extern_metadatas,
-    )
-    .await?;
-    // A dep node's side comes from the dep's own published shape when
-    // the index carries one — stamped off the consumer and host slices
-    // (the dep's recorded target keys into one of them). One physical
-    // unit may publish rows on both sides — a crate a consumer links
-    // and a build script links share their bytes — and such a dep's
-    // edge has to fall back to the invocation's own semantics, so only
-    // rows that agree on a single side pin it.
-    let mut published_shapes: BTreeMap<String, (UnitShape, bool)> = BTreeMap::new();
-    for slice_target in [consumer_target, build_host] {
-        if let Some(slice) = index::cached_slice(config, slice_target, rustc_version).await? {
-            for row in &slice.index.rows {
-                published_shapes
-                    .entry(row.c_metadata.as_str().to_owned())
-                    .and_modify(|(shape, consistent)| {
-                        if shape.side != row.unit_shape.side {
-                            *consistent = false;
-                        }
-                    })
-                    .or_insert((row.unit_shape, true));
-            }
-        }
-    }
-    let published_shapes: BTreeMap<String, UnitShape> = published_shapes
-        .into_iter()
-        .filter_map(|(c_metadata, (shape, consistent))| consistent.then_some((c_metadata, shape)))
-        .collect();
-    for (c_metadata, dep) in &mut dep_identities {
-        dep.unit_shape = published_shapes.get(c_metadata).copied();
-    }
-    // Host units classify against the build's probed host — the
-    // triple cargo never passes `--target` for — not the family's
-    // host; the family's host stays where host nodes mint (stow#317).
-    // The misses' subgraphs project off the build's own unit graph
-    // (stow#588) — the persisted expanded graph the drain recorded.
     let task_units = expanded.task_units(
         consumer_spelled_target.then_some(consumer_target),
         family.host_triple(),
@@ -2994,13 +2989,33 @@ pub async fn admit_observed_misses(
     )?;
     let node_profiles =
         expanded.node_profiles(consumer_spelled_target.then_some(consumer_target))?;
-    let graph = workspace_deps::observed_miss_graph(
-        observations,
-        &dep_identities,
-        consumer_spelled_target,
-        &resolved,
-        &node_profiles,
-    )?;
+    let graph = if family.host_triple() == build_host {
+        let dep_identities = observed_externs(
+            config,
+            consumer_target,
+            rustc_version,
+            build_host,
+            observations,
+        )
+        .await?;
+        workspace_deps::observed_miss_graph(
+            observations,
+            &dep_identities,
+            consumer_spelled_target,
+            &resolved,
+            &node_profiles,
+        )?
+    } else {
+        // Local externs already reflect the consumer host's cfg. Only the
+        // runner's resolution knows the dependencies of its host units.
+        workspace_deps::observed_miss_graph(
+            observations,
+            &resolved,
+            consumer_spelled_target,
+            &resolved,
+            &node_profiles,
+        )?
+    };
     if graph.roots.is_empty() {
         return Ok(());
     }

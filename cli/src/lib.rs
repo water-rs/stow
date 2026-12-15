@@ -175,6 +175,7 @@ struct TracingGuard {
 /// backslashes of a Windows path and wraps the message in the error type's
 /// internals.
 pub fn run() -> std::process::ExitCode {
+    stow_types::host_probe::dispatch();
     match try_run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

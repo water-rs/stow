@@ -20,7 +20,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
-use anyhow::Context as _;
+use crate::error::Context as _;
 
 /// The `argv[0]` file stem prefix carrying the family host triple —
 /// `rustc-shim-<host>`.
@@ -33,7 +33,7 @@ enum Plan {
     /// rewrite the `host:` line of its stdout to the family triple.
     Version,
     /// Any other invocation: run the real rustc with these args,
-    /// `--target <host>` first when a `--print` probe lacks one.
+    /// `--target <host>` appended when a `--print` probe lacks one.
     Exec(Vec<OsString>),
 }
 
@@ -56,11 +56,11 @@ fn plan(args: &[OsString], host: &str) -> Plan {
             .is_some_and(|arg| arg == "--target" || arg.starts_with("--target="))
     });
     let mut rewritten = Vec::with_capacity(args.len() + 2);
+    rewritten.extend(args.iter().cloned());
     if has_print && !has_target {
         rewritten.push(OsString::from("--target"));
         rewritten.push(OsString::from(host));
     }
-    rewritten.extend(args.iter().cloned());
     Plan::Exec(rewritten)
 }
 
@@ -98,19 +98,21 @@ fn status_code(status: ExitStatus) -> i32 {
     })
 }
 
-fn entry() -> anyhow::Result<i32> {
+fn entry() -> crate::error::Result<i32> {
     let mut raw = std::env::args_os();
-    let exe = raw.next().context("shim argv[0] missing")?;
+    let exe = raw
+        .next()
+        .ok_or_else(|| crate::stow_error!("shim argv[0] missing"))?;
     let stem = Path::new(&exe)
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .context("shim argv[0] has no UTF-8 file stem")?;
-    let host = stem
-        .strip_prefix(STEM_PREFIX)
-        .with_context(|| format!("shim file stem `{stem}` is not `{STEM_PREFIX}<host>`"))?;
+        .ok_or_else(|| crate::stow_error!("shim argv[0] has no UTF-8 file stem"))?;
+    let host = stem.strip_prefix(STEM_PREFIX).ok_or_else(|| {
+        crate::stow_error!("shim file stem `{stem}` is not `{STEM_PREFIX}<host>`")
+    })?;
     let rustc = raw
         .next()
-        .context("rustc-wrapper argv[1] is the rustc path")?;
+        .ok_or_else(|| crate::stow_error!("rustc-wrapper argv[1] is the rustc path"))?;
     let args: Vec<OsString> = raw.collect();
     match plan(&args, host) {
         Plan::Version => {
@@ -119,12 +121,12 @@ fn entry() -> anyhow::Result<i32> {
                 .stdin(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .output()
-                .with_context(|| format!("run {}", Path::new(&rustc).display()))?;
-            let stdout = String::from_utf8(output.stdout).context("rustc stdout is not UTF-8")?;
+                .wrap_err_with(|| format!("run {}", Path::new(&rustc).display()))?;
+            let stdout = String::from_utf8(output.stdout).wrap_err("rustc stdout is not UTF-8")?;
             let mut out = std::io::stdout().lock();
             out.write_all(rewrite_host(&stdout, host).as_bytes())
                 .and_then(|()| out.flush())
-                .context("write stdout")?;
+                .wrap_err("write stdout")?;
             Ok(status_code(output.status))
         }
         Plan::Exec(exec_args) => {
@@ -134,9 +136,21 @@ fn entry() -> anyhow::Result<i32> {
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .status()
-                .with_context(|| format!("run {}", Path::new(&rustc).display()))?;
+                .wrap_err_with(|| format!("run {}", Path::new(&rustc).display()))?;
             Ok(status_code(status))
         }
+    }
+}
+
+/// Dispatch a multi-call binary before its own argument parser runs.
+pub fn dispatch() {
+    if std::env::args_os().next().is_some_and(|arg| {
+        Path::new(&arg)
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.starts_with(STEM_PREFIX))
+    }) {
+        run();
     }
 }
 
@@ -183,8 +197,8 @@ mod tests {
             let Plan::Exec(got) = plan(&args, host) else {
                 panic!("--print args must exec");
             };
-            let mut expected = vec![os("--target"), os(host)];
-            expected.extend(args);
+            let mut expected = args;
+            expected.extend([os("--target"), os(host)]);
             assert_eq!(got, expected);
         }
     }

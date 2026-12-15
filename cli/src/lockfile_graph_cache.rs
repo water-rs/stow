@@ -126,6 +126,7 @@ pub fn cache_key(
         manifest_path: &project.manifest_path,
         workspace_root: &project.workspace_root,
         target: &project.target,
+        host_target: &project.host_target,
         target_given: project.target_given,
         rustc_version: &project.rustc_version,
         env,
@@ -145,6 +146,7 @@ pub struct KeyInputs<'a> {
     pub manifest_path: &'a Path,
     pub workspace_root: &'a Path,
     pub target: &'a str,
+    pub host_target: &'a str,
     pub target_given: bool,
     pub rustc_version: &'a str,
     /// The environment the unit-graph run reads — the build's own for a
@@ -158,7 +160,7 @@ pub struct KeyInputs<'a> {
 /// the build and the drain's memo check call.
 pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     let mut hasher = Hasher::new();
-    hasher.update(b"stow-lockfile-graph-cache-v11");
+    hasher.update(b"stow-lockfile-graph-cache-v12");
     hasher.update(project.action.as_bytes());
     hasher.update(&[0]);
     for arg in normalized_args(project.action, project.cargo_args) {
@@ -176,6 +178,8 @@ pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     hasher.update(manifest_path.as_os_str().as_encoded_bytes());
     hasher.update(&[0]);
     hasher.update(cargo_dir.as_os_str().as_encoded_bytes());
+    hasher.update(&[0]);
+    hasher.update(project.host_target.as_bytes());
     hasher.update(&[0]);
     hasher.update(project.target.as_bytes());
     hasher.update(&[u8::from(project.target_given)]);
@@ -453,6 +457,7 @@ mod tests {
             manifest_path: &project.manifest_path,
             workspace_root: &project.workspace_root,
             target: &project.target,
+            host_target: &project.host_target,
             target_given: project.target_given,
             rustc_version: &project.rustc_version,
             env,

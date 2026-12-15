@@ -194,6 +194,7 @@ impl Origin for Cargo {
             return false;
         };
         let consumer = miss_journal::JournalConsumer {
+            build_host: &build.toolchain.host_target,
             manifest_dir: self.consumer_manifest_dir.get().map(PathBuf::as_path),
             rustc_version: &build.toolchain.release,
             // The consumer's own target is the one its environment names;

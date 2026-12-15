@@ -68,6 +68,7 @@ struct UnitLine {
 /// takes.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct InexactReport {
+    build_host: String,
     /// The rustc version the reporting build ran under.
     rustc_version: String,
     /// The build's `target_given` — the re-derivation's spelled
@@ -118,11 +119,10 @@ impl JournalEntry {
         }
     }
 
-    /// The compiling rustc's recorded `host:` — unit lines only.
-    fn recorded_build_host(&self) -> Option<&str> {
+    fn recorded_build_host(&self) -> &str {
         match self {
-            Self::Unit(unit) => Some(&unit.build_host),
-            Self::Inexact(_) => None,
+            Self::Unit(unit) => &unit.build_host,
+            Self::Inexact(report) => &report.build_host,
         }
     }
 
@@ -407,17 +407,6 @@ fn append_lines(journal: &Path, entries: &[JournalEntry]) -> std::io::Result<()>
     file.write_all(&buffer)
 }
 
-/// The probed build host recorded for a session journal: a host
-/// unit's recorded platform already is the compiling rustc's `host:`
-/// triple (cargo passes it no `--target`); a build without host units
-/// never consults the value, so the consumer stands in.
-fn recorded_build_host(units: &[ObservedUnit], consumer_target: &str) -> String {
-    units
-        .iter()
-        .find(|unit| unit.explicit_target.is_none())
-        .map_or_else(|| consumer_target.to_owned(), |unit| unit.target.clone())
-}
-
 /// The consumer's recorded build facts a session journal carries:
 /// its manifest directory — the project the drain re-derives the
 /// expanded graph from when the enrichment's memoized store has not
@@ -430,6 +419,8 @@ pub struct JournalConsumer<'a> {
     /// `None` when no unit named it, which leaves the drain no project to
     /// re-derive from.
     pub manifest_dir: Option<&'a Path>,
+    /// Host that evaluated Cargo conditions, even for a target-only journal.
+    pub build_host: &'a str,
     /// The rustc version the build's units compiled under.
     pub rustc_version: &'a str,
     /// The consumer's target.
@@ -476,14 +467,14 @@ pub fn journal_session(
         || observations
             .iter()
             .any(|unit| unit.explicit_target.is_some());
-    let build_host = recorded_build_host(observations, consumer.target);
+    let build_host = consumer.build_host;
     let mut entries: Vec<JournalEntry> = observations
         .iter()
         .map(|unit| {
             JournalEntry::Unit(UnitLine {
                 rustc: rustc.to_string_lossy().into_owned(),
                 rustc_version: consumer.rustc_version.to_owned(),
-                build_host: build_host.clone(),
+                build_host: build_host.to_owned(),
                 consumer_spelled_target,
                 expanded_cache_key: expanded_cache_key.to_owned(),
                 unit: unit.clone(),
@@ -492,6 +483,7 @@ pub fn journal_session(
         .collect();
     if !inexact_entries.is_empty() {
         entries.push(JournalEntry::Inexact(InexactReport {
+            build_host: build_host.to_owned(),
             rustc_version: consumer.rustc_version.to_owned(),
             consumer_spelled_target: consumer.target_given,
             expanded_cache_key: expanded_cache_key.to_owned(),
@@ -724,22 +716,22 @@ async fn prepare_journal(
     // build's consumer is the host it built on — all recorded at write
     // time, so the drain never re-probes. An inexact-only journal's
     // line carries the consumer target itself (stow#882).
-    let recorded_host = entries
-        .iter()
-        .find_map(|entry| entry.recorded_build_host().map(str::to_owned));
-    let consumer_target = entries
-        .iter()
-        .find_map(|entry| entry.reported_target().map(str::to_owned))
-        .or_else(|| recorded_host.clone())
-        .expect("every journal line records a build host or a reported target");
-    let build_host = recorded_host.unwrap_or_else(|| consumer_target.clone());
+    let context = read_context(&work);
+    let invocation = context
+        .as_ref()
+        .and_then(|context| context.cache_key.as_ref());
+    let build_host = entries[0].recorded_build_host().to_owned();
+    let consumer_target = invocation
+        .map(|key| key.target.clone())
+        .or_else(|| {
+            entries
+                .iter()
+                .find_map(|entry| entry.reported_target().map(str::to_owned))
+        })
+        .unwrap_or_else(|| build_host.clone());
     // The flag covers a spelled build whose observations were all
     // host-side; each line's own recorded evidence counts too.
     let consumer_spelled_target = entries.iter().any(JournalEntry::spelled_evidence);
-    // The build's context sidecar names the consumer manifest the
-    // drain re-derives its unit graph from, and — for a session
-    // journal — the inputs its expanded-graph key hashed (stow#588).
-    let context = read_context(&work);
     let mut groups: BTreeMap<DrainGroupKey, Vec<JournalEntry>> = BTreeMap::new();
     for entry in entries {
         groups
@@ -831,10 +823,11 @@ const CONTEXT_PREFIX: &str = "stow-context.";
 #[derive(serde::Deserialize)]
 struct SidecarKeyInputs {
     action: String,
-    cargo_args: Vec<String>,
+    cargo_args: Vec<OsString>,
     current_dir: PathBuf,
     manifest_path: PathBuf,
     workspace_root: PathBuf,
+    host_target: String,
     target: String,
     target_given: bool,
     rustc_version: String,
@@ -845,10 +838,10 @@ impl SidecarKeyInputs {
     /// files — equal to the journal's `expanded_cache_key` iff nothing
     /// the function hashes changed since the build (stow#588).
     fn key_of(&self, env: &SessionEnv) -> stow_types::error::Result<String> {
-        let cargo_args: Vec<OsString> = self.cargo_args.iter().map(OsString::from).collect();
         crate::lockfile_graph_cache::key_of(&crate::lockfile_graph_cache::KeyInputs {
             action: &self.action,
-            cargo_args: &cargo_args,
+            cargo_args: &self.cargo_args,
+            host_target: &self.host_target,
             current_dir: &self.current_dir,
             manifest_path: &self.manifest_path,
             workspace_root: &self.workspace_root,
@@ -873,19 +866,22 @@ fn write_consumer_context(
     let context = context_path(journal);
     let body = key.map_or_else(
         || serde_json::json!({ "consumer_manifest_dir": manifest_dir }),
-        |key| serde_json::json!({
-            "consumer_manifest_dir": manifest_dir,
-            "cache_key": {
-                "action": key.action,
-                "cargo_args": key.cargo_args.iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>(),
-                "current_dir": key.current_dir,
-                "manifest_path": key.manifest_path,
-                "workspace_root": key.workspace_root,
-                "target": key.target,
-                "target_given": key.target_given,
-                "rustc_version": key.rustc_version,
-            },
-        }),
+        |key| {
+            serde_json::json!({
+                "consumer_manifest_dir": manifest_dir,
+                "cache_key": {
+                    "action": key.action,
+                    "cargo_args": key.cargo_args,
+                    "host_target": key.host_target,
+                    "current_dir": key.current_dir,
+                    "manifest_path": key.manifest_path,
+                    "workspace_root": key.workspace_root,
+                    "target": key.target,
+                    "target_given": key.target_given,
+                    "rustc_version": key.rustc_version,
+                },
+            })
+        },
     );
     if let Err(error) = std::fs::write(&context, body.to_string()) {
         tracing::warn!(error = %error, context = %context.display(), "could not write the build's context sidecar");
@@ -979,6 +975,74 @@ enum MemoMiss {
     Drop,
 }
 
+impl PrepareContext<'_> {
+    fn graph_host(&self) -> &str {
+        stow_types::api::runner_family(self.drain.consumer_target)
+            .map_or(self.drain.build_host, |family| family.host_triple())
+    }
+
+    fn graph_key(&self, key: &str) -> String {
+        let host = self.graph_host();
+        if host == self.drain.build_host {
+            key.to_owned()
+        } else {
+            format!("{key}-runner-{host}")
+        }
+    }
+}
+
+impl JournalContext {
+    async fn resolve(
+        &self,
+        ctx: &PrepareContext<'_>,
+        rustc: &stow_types::identity::WireRustcVersion,
+        slot: &mut crate::derive_gate::DerivationSlot,
+    ) -> stow_types::error::Result<Option<crate::ExpandedDependencyGraph>> {
+        let target = ctx.drain.consumer_target;
+        let spelled = ctx.drain.spelled.then_some(target);
+        let (manifest, action, args, cwd): (
+            std::borrow::Cow<'_, Path>,
+            &str,
+            std::borrow::Cow<'_, [OsString]>,
+            &Path,
+        ) = self.cache_key.as_ref().map_or_else(
+            || {
+                (
+                    self.manifest_dir.join("Cargo.toml").into(),
+                    "build",
+                    spelled
+                        .into_iter()
+                        .flat_map(|triple| [OsString::from("--target"), OsString::from(triple)])
+                        .collect::<Vec<_>>()
+                        .into(),
+                    self.manifest_dir.as_path(),
+                )
+            },
+            |key| {
+                (
+                    key.manifest_path.as_path().into(),
+                    key.action.as_str(),
+                    key.cargo_args.as_slice().into(),
+                    key.current_dir.as_path(),
+                )
+            },
+        );
+        crate::workspace_deps::resolve_exact_dependency_graph_stoppable(
+            &manifest,
+            action,
+            &args,
+            spelled,
+            cwd,
+            ctx.graph_host(),
+            rustc,
+            ctx.env,
+            slot,
+            ctx.drain.build_host,
+        )
+        .await
+    }
+}
+
 /// Re-derive a drain group's expanded graph when the keyed memo missed.
 ///
 /// The keyed store is the memo of "the expanded graph for the inputs
@@ -986,7 +1050,7 @@ enum MemoMiss {
 /// inputs, so the drain recomputes the key over the project's *current*
 /// files before re-deriving: equal keys mean the same function of the
 /// same inputs — the derived graph is the memo's own value and fills
-/// the store under the build's key. A different key means the project
+/// the store under the corresponding host key. A different key means the project
 /// changed since the build: no build of the project as it now is will
 /// ever store a graph under the recorded key, so the group's units can
 /// never mint and are dropped (stow#674). A plain cargo's build journals
@@ -1000,8 +1064,6 @@ async fn rederive_memoized_graph(
     ctx: &PrepareContext<'_>,
     gate: &mut crate::derive_gate::DerivationGate,
 ) -> MemoMiss {
-    let consumer_target = ctx.drain.consumer_target;
-    let consumer_spelled_target = ctx.drain.spelled;
     let DrainGroupKey {
         rustc_version,
         expanded_cache_key,
@@ -1046,20 +1108,7 @@ async fn rederive_memoized_graph(
                 tracing::info!(journal = %journal.display(), "a stow command is running; keeping the miss journal's units for a later drain");
                 return MemoMiss::Keep;
             };
-            match crate::workspace_deps::resolve_exact_dependency_graph_stoppable(
-                &context.manifest_dir.join("Cargo.toml"),
-                "build",
-                &[],
-                consumer_spelled_target.then_some(consumer_target),
-                &context.manifest_dir,
-                stow_types::api::runner_family(consumer_target)
-                    .map_or(consumer_target, |family| family.host_triple()),
-                &rustc,
-                ctx.env,
-                slot,
-            )
-            .await
-            {
+            match context.resolve(ctx, &rustc, slot).await {
                 Ok(Some(graph)) => graph,
                 // A command asked for the stop mid-resolve: its cargo
                 // is dead and reaped, so shut the gate — releasing the
@@ -1076,12 +1125,14 @@ async fn rederive_memoized_graph(
             }
         }
     };
-    // A session journal's re-derivation fills the memo under the build's own
-    // key — the same function of the same inputs — so the next drain of
-    // this key loads instead of re-deriving again.
+    // Projected host conditions belong only to the runner's memo.
     if !expanded_cache_key.is_empty()
-        && let Err(error) =
-            crate::lockfile_graph_cache::store(config, expanded_cache_key, &expanded).await
+        && let Err(error) = crate::lockfile_graph_cache::store(
+            config,
+            &ctx.graph_key(expanded_cache_key),
+            &expanded,
+        )
+        .await
     {
         tracing::warn!(error = %error, journal = %journal.display(), "could not fill the expanded-graph memo");
     }
@@ -1118,7 +1169,9 @@ async fn prepare_group(
     let mut expanded = if key.expanded_cache_key.is_empty() {
         None
     } else {
-        match crate::lockfile_graph_cache::load(config, &key.expanded_cache_key).await {
+        match crate::lockfile_graph_cache::load(config, &ctx.graph_key(&key.expanded_cache_key))
+            .await
+        {
             Ok(None) => {
                 tracing::warn!(
                     journal = %journal.display(),
@@ -1423,34 +1476,6 @@ mod tests {
         assert_eq!(finished_journals(dir.path()), [] as [std::path::PathBuf; 0]);
     }
 
-    /// The recorded build host comes from the build's host units, with
-    /// the consumer as the stand-in when nothing recorded one — never
-    /// re-probed at drain time.
-    #[test]
-    fn build_host_comes_from_the_host_units() {
-        let host_unit = ObservedUnit {
-            target: "aarch64-unknown-linux-gnu".to_owned(),
-            ..unit("serde_derive", None)
-        };
-        assert_eq!(
-            recorded_build_host(
-                &[unit("serde", Some("wasm32-unknown-unknown")), host_unit],
-                "wasm32-unknown-unknown",
-            ),
-            "aarch64-unknown-linux-gnu"
-        );
-        assert_eq!(
-            recorded_build_host(
-                &[unit("serde", Some("wasm32-unknown-unknown"))],
-                "wasm32-unknown-unknown",
-            ),
-            "wasm32-unknown-unknown"
-        );
-    }
-
-    /// Restore over a recreated journal merges rather than renames over
-    /// it: a pid-reusing live writer's entries survive alongside the
-    /// restored ones.
     #[test]
     fn restore_merges_over_a_recreated_journal() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1473,6 +1498,38 @@ mod tests {
         assert!(!work.exists());
     }
 
+    #[test]
+    fn a_target_only_journal_preserves_the_build_host_and_separates_runner_memos() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = SessionId::mint();
+        let target = "x86_64-unknown-linux-gnu";
+        let host = "aarch64-apple-darwin";
+        assert!(journal_session(
+            session,
+            OsStr::new("rustc"),
+            &JournalConsumer {
+                build_host: host,
+                manifest_dir: None,
+                target,
+                rustc_version: "1.99.0",
+                target_given: true,
+                key: None,
+            },
+            &[unit("cpufeatures", Some(target))],
+            dir.path(),
+            "",
+            &[],
+        ));
+        let journal = journal_path(dir.path(), &session_journal_id(session));
+        let saved: JournalEntry = serde_json::from_slice(&std::fs::read(journal).unwrap()).unwrap();
+        assert_eq!(saved.recorded_build_host(), host);
+        let env = SessionEnv::of_this_process().unwrap();
+        let foreign = PrepareContext::new(target, saved.recorded_build_host(), true, &env);
+        let native = PrepareContext::new(target, target, true, &env);
+        assert_ne!(foreign.graph_key("build"), native.graph_key("build"));
+        assert_eq!(native.graph_key("build"), "build");
+    }
+
     /// Two builds of one daemon that share a target directory each keep
     /// their own journal and context sidecar: the daemon's pid is the same
     /// for both, so only the session's id can name them apart.
@@ -1490,6 +1547,7 @@ mod tests {
                 OsStr::new("rustc"),
                 &JournalConsumer {
                     manifest_dir: Some(&project),
+                    build_host: key_inputs.host_target,
                     rustc_version: key_inputs.rustc_version,
                     target: key_inputs.target,
                     target_given: key_inputs.target_given,
@@ -1536,6 +1594,7 @@ mod tests {
                 current_dir: Box::leak(Box::new(project.clone())),
                 manifest_path: Box::leak(Box::new(project.join("Cargo.toml"))),
                 workspace_root: Box::leak(Box::new(project)),
+                host_target: "x86_64-unknown-linux-gnu",
                 target: "wasm32-unknown-unknown",
                 target_given: true,
                 rustc_version: "1.99.0",
@@ -1557,8 +1616,19 @@ mod tests {
     async fn a_session_journal_drain_memoizes_rederivation_under_the_builds_key() {
         let dir = tempfile::tempdir().expect("temp dir");
         let config = test_config(dir.path());
-        let (project, key_inputs) = keyed_project(dir.path());
+        let (project, mut key_inputs) = keyed_project(dir.path());
+        std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nextra = []\n").unwrap();
+        let args =
+            ["--features", "extra", "--target", "wasm32-unknown-unknown"].map(OsString::from);
+        key_inputs.action = "check";
+        key_inputs.cargo_args = &args;
         let build_key = crate::lockfile_graph_cache::key_of(&key_inputs).expect("key");
+        key_inputs.host_target = "aarch64-apple-darwin";
+        assert_ne!(
+            build_key,
+            crate::lockfile_graph_cache::key_of(&key_inputs).unwrap()
+        );
+        key_inputs.host_target = "x86_64-unknown-linux-gnu";
         let journal = journal_path(dir.path(), "stow-1");
         write_consumer_context(&journal, &project, Some(&key_inputs));
         // The unit's name parses to no real crate — a drained graph
@@ -1577,13 +1647,15 @@ mod tests {
             !journal.exists(),
             "the memo-derived group posted, so the journal is gone"
         );
-        assert!(
-            crate::lockfile_graph_cache::load(&config, &build_key)
-                .await
-                .expect("load")
-                .is_some(),
-            "the drain filled the memo under the build's key"
-        );
+        let expanded = crate::lockfile_graph_cache::load(&config, &build_key)
+            .await
+            .expect("load")
+            .expect("memoized graph");
+        let graph: serde_json::Value = serde_json::from_slice(&expanded.raw_unit_graph).unwrap();
+        let unit = &graph["units"][0];
+        assert_eq!(unit["features"], serde_json::json!(["extra"]));
+        assert_eq!(unit["mode"], "check");
+        assert_eq!(unit["platform"], "wasm32-unknown-unknown");
     }
 
     /// The same journal whose project changed between build and drain
@@ -1857,6 +1929,7 @@ mod tests {
         append_lines(
             &journal,
             &[JournalEntry::Inexact(InexactReport {
+                build_host: "x86_64-unknown-linux-gnu".to_owned(),
                 rustc_version: "1.99.0".to_owned(),
                 consumer_spelled_target: true,
                 expanded_cache_key: "key-a".to_owned(),
@@ -1975,6 +2048,7 @@ mod tests {
         append_lines(
             &journal,
             &[JournalEntry::Inexact(InexactReport {
+                build_host: "x86_64-unknown-linux-gnu".to_owned(),
                 rustc_version: "1.99.0".to_owned(),
                 consumer_spelled_target: true,
                 expanded_cache_key: "key-a".to_owned(),
@@ -2034,6 +2108,7 @@ mod tests {
         let obs = unit("memchr", None);
         for rustc_version in ["1.101.0-nightly", "1.100.0-beta.2", "1.101.0-dev"] {
             let consumer = JournalConsumer {
+                build_host: "aarch64-apple-darwin",
                 manifest_dir: None,
                 rustc_version,
                 target: "aarch64-apple-darwin",
