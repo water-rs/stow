@@ -272,7 +272,7 @@ pub struct ArtifactIndexRow {
     #[schema(value_type = Option<String>)]
     pub min_glibc: Option<crate::glibc::GlibcVersion>,
     /// Digest of the verified output set signed by the binding-aware
-    /// publisher. Only a unit with no dependency inputs may omit it.
+    /// publisher. Missing only when reading a retired row for migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_instance: Option<String>,
 }

@@ -345,7 +345,6 @@ mod tests {
     fn restore_only_the_closed_graph_of_unbound_roots() {
         let mut leaf = record_to_index_row(&record("aaaa1111"));
         leaf.crate_name = "serde_core".parse().unwrap();
-        leaf.output_instance = None;
         let index = prev_index(vec![leaf.clone()], 7);
         let leaf_id = index.row_task_id(&leaf).unwrap();
         let mut parent = record_to_index_row(&record("bbbb2222"));
@@ -376,7 +375,13 @@ mod tests {
         assert_eq!(tree.nodes[root.deps[0] as usize].task_id, leaf_id);
         parent.output_instance = Some("b".repeat(64));
         let mut current = Inputs::default();
-        current.add(prev_index(vec![leaf, parent], 8)).unwrap();
+        current
+            .add(prev_index(vec![leaf.clone(), parent], 8))
+            .unwrap();
         assert_eq!(current.tree(1).unwrap().nodes, []);
+        leaf.output_instance = None;
+        let mut retired = Inputs::default();
+        retired.add(prev_index(vec![leaf], 7)).unwrap();
+        assert_eq!(retired.tree(1).unwrap().nodes[0].task_id, leaf_id);
     }
 }

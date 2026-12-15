@@ -276,7 +276,7 @@ async fn verified_bundle(
     if row
         .output_instance
         .as_ref()
-        .is_some_and(|digest| digest != &bundle.manifest.config.output_instance())
+        .is_none_or(|digest| digest != &bundle.manifest.config.output_instance())
         || bundle.manifest.config.compile_key != row.compile_key
         || bundle.manifest.config.dependency_c_metadata_json != row.dependency_c_metadata_json
     {

@@ -3526,8 +3526,15 @@ mod tests {
         let withdrawals = stow_types::records::Withdrawals::default();
         let mut old = record("aaaa1111");
         old.output_instance = None;
-        assert!(!withdrawals.excludes_record(&old));
-        assert!(!withdrawals.excludes_row(&record_to_index_row(&old)));
+        assert!(withdrawals.excludes_record(&old));
+        assert!(withdrawals.excludes_row(&record_to_index_row(&old)));
+        old.has_native = true;
+        assert!(withdrawals.excludes_record(&old));
+        assert!(withdrawals.excludes_row(&record_to_index_row(&old)));
+        old.output_instance = Some(String::new());
+        assert!(withdrawals.excludes_record(&old));
+        assert!(withdrawals.excludes_row(&record_to_index_row(&old)));
+        old.output_instance = None;
         old.dependency_task_ids.push("child".to_owned());
         assert!(withdrawals.excludes_record(&old));
         assert!(withdrawals.excludes_row(&record_to_index_row(&old)));

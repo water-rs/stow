@@ -1188,6 +1188,11 @@ async fn download_verified_slice(
         .into());
     }
     validate_slice_channel(&index.header, tag, channel, expected_rustc_full_version)?;
+    if !has_output_bindings(&index) {
+        return Err(
+            stow_types::stow_error!("index slice {tag} lacks signed output bindings").into(),
+        );
+    }
     Ok(Some((blob, manifest_digest, index)))
 }
 
@@ -1276,6 +1281,15 @@ async fn load_cached(
     .await
 }
 
+fn has_output_bindings(index: &ArtifactIndex) -> bool {
+    let policy = stow_types::records::Withdrawals::default();
+    index
+        .rows
+        .iter()
+        .chain(&index.build_scripts)
+        .all(|row| !policy.excludes_row(row))
+}
+
 /// Decode a cached blob. `None` when it carries a foreign
 /// `format_version`, a publish format this build does not read: not
 /// corruption — the caller re-pulls (or, on the read-only path, counts
@@ -1305,6 +1319,9 @@ async fn decode_cached(
                 channel,
                 expected_rustc_full_version,
             )?;
+            if !has_output_bindings(&index) {
+                return Ok(None);
+            }
             Ok(Some(IndexSlice {
                 manifest_digest: Some(manifest_digest),
                 index: Arc::new(index),
@@ -1672,7 +1689,7 @@ pub fn index_test_row(c_metadata: &str) -> stow_types::index::ArtifactIndexRow {
     use stow_types::public_cache::{UnitInvocation, UnitKind, UnitShape, UnitSide};
 
     ArtifactIndexRow {
-        output_instance: None,
+        output_instance: Some("b".repeat(64)),
         dependency_task_ids: Vec::new(),
         crate_name: CrateName::parse("serde").expect("crate name"),
         version: CrateVersion::new(Version::new(1, 0, 219)),
@@ -1752,6 +1769,16 @@ mod tests {
 
     fn test_row(c_metadata: &str) -> ArtifactIndexRow {
         index_test_row(c_metadata)
+    }
+
+    #[test]
+    fn old_leaves_cannot_enter_any_index_lookup() {
+        let mut row = test_row("aaaa1111");
+        row.output_instance = None;
+        let mut index = test_index(vec![row]);
+        assert!(!super::has_output_bindings(&index));
+        index.build_scripts = std::mem::take(&mut index.rows);
+        assert!(!super::has_output_bindings(&index));
     }
 
     fn test_index(rows: Vec<ArtifactIndexRow>) -> ArtifactIndex {
