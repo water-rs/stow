@@ -698,6 +698,19 @@ async fn flush_upserts(db: &DurableDb, pending: &mut Vec<(i64, String)>) -> Resu
     Ok(())
 }
 
+/// Durable Objects SQLite limit on bound parameters per statement.
+/// <https://developers.cloudflare.com/durable-objects/platform/limits/#sql-storage-limits>
+pub(super) const SQL_PARAMETER_LIMIT: usize = 100;
+
+/// Each primary key binds its slice and its digest.
+const DIRECT_KEYS: usize = SQL_PARAMETER_LIMIT / 2;
+
+#[derive(askama::Template)]
+#[template(path = "published_keys.sql", escape = "none")]
+struct PublishedKeys {
+    count: usize,
+}
+
 /// Entries one list statement carries. The platform binds at most 100
 /// parameters per query, so a list travels as ONE parameter — a JSON
 /// array a statement unpacks with `json_each` — whose size is bounded
@@ -873,10 +886,10 @@ impl PublishedRead {
 /// pages keyed on `(slice, key)` so each reads only the rows it
 /// returns. A key without a row is held as mask 0.
 ///
-/// The keyed statement joins the `json_each` list to the table's
-/// primary key: workerd bills one row read per key listed and one per
-/// key found (the sqlite test backend's meter counts only the table
-/// rows). A members page bills two rows read per member it returns and
+/// Direct primary-key probes bill one row per hit. Batches beyond the
+/// binding limit use a single JSON parameter. In workerd both `json_each`
+/// and a VALUES list bill another read per input key, which the host
+/// meter does not count. A members page bills two reads per member and
 /// the row that ends the range.
 ///
 /// # Errors
@@ -891,22 +904,31 @@ pub async fn read_published(db: &DurableDb, needs: &PublishedNeeds) -> Result<Fe
             listed.push((slice_column(slice), hex::encode(key)));
         }
     }
-    fetch_listed(
-        db,
-        "SELECT hex(p.key) AS key, p.mask AS mask FROM json_each(?) AS j \
-         JOIN published AS p ON p.slice = json_extract(j.value, '$[0]') \
-         AND p.key = unhex(json_extract(j.value, '$[1]'))",
-        &listed,
-        "published read",
-        |_, rows: Vec<PublishedRead>| {
-            for row in rows {
-                let (key, mask) = row.decode()?;
-                fetched.set_mask(key, mask);
-            }
-            Ok(())
-        },
-    )
-    .await?;
+    for batch in listed.chunks(LIST_BATCH) {
+        let sql;
+        let query = if batch.len() <= DIRECT_KEYS {
+            sql = askama::Template::render(&PublishedKeys { count: batch.len() })
+                .map_err(|error| QueueError::Invariant(format!("published keys: {error}")))?;
+            batch.iter().fold(db.query(&sql), |query, (slice, key)| {
+                query.bind(*slice).bind(key.as_str())
+            })
+        } else {
+            db.query(
+                "SELECT hex(p.key) AS key, p.mask AS mask FROM json_each(?) AS j \
+                 JOIN published AS p ON p.slice = json_extract(j.value, '$[0]') \
+                 AND p.key = unhex(json_extract(j.value, '$[1]'))",
+            )
+            .bind(list_json(batch, "published read")?)
+        };
+        let rows = query
+            .fetch_all::<PublishedRead>()
+            .await
+            .map_err(|error| QueueError::Sql(format!("published read: {error}")))?;
+        for row in rows {
+            let (key, mask) = row.decode()?;
+            fetched.set_mask(key, mask);
+        }
+    }
     for slice in needs.slices() {
         let mut members = Vec::new();
         let mut after = String::new();
@@ -1245,6 +1267,41 @@ mod tests {
     const TARGET: &str = "x86_64-unknown-linux-gnu";
     const RUSTC: &str = "1.85.0";
     const NOW_MS: i64 = 0;
+
+    #[tokio::test]
+    async fn published_probes_keep_the_slice_and_mask_across_the_binding_limit() {
+        use crate::scheduler::graph::PublishedSource;
+
+        let (db, log) = test_db::counting_memory_db().await.expect("db");
+        let rows: Vec<PublishedRow> = (0..=DIRECT_KEYS)
+            .map(|i| {
+                let n = u8::try_from(i).expect("test keys fit u8");
+                ((n % 2, 0), [n; 16], 1 + n % 3)
+            })
+            .collect();
+        write_published(&db, &rows).await.expect("seed");
+        for count in [0, 1, 3, DIRECT_KEYS, DIRECT_KEYS + 1] {
+            let mut needs = PublishedNeeds::default();
+            for &(slice, key, _) in &rows[..count] {
+                needs.mask(&key, || Some(slice)).expect("request");
+            }
+            let before = log.lock().expect("log").len();
+            let mut masks = read_published(&db, &needs).await.expect("read");
+            for &(slice, key, mask) in &rows[..count] {
+                assert_eq!(masks.mask(&key, || Some(slice)).expect("mask"), mask);
+            }
+            let probes = log.lock().expect("log")[before..]
+                .iter()
+                .map(|probe| probe.sql.contains("json_each"))
+                .collect::<Vec<_>>();
+            assert_eq!(probes, vec![count > DIRECT_KEYS; usize::from(count != 0)]);
+        }
+        let mut needs = PublishedNeeds::default();
+        let key = rows[0].1;
+        needs.mask(&key, || Some((1, 0))).expect("other slice");
+        let mut masks = read_published(&db, &needs).await.expect("read");
+        assert_eq!(masks.mask(&key, || Some((1, 0))).expect("absent"), 0);
+    }
 
     fn node(name: &str) -> SubmissionNode {
         let mut node = SubmissionNode {
