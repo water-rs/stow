@@ -135,6 +135,22 @@ pub struct SliceIndex {
     by_compile_key: HashMap<String, usize>,
 }
 
+/// A host and target unit can publish distinct outputs at one rustc key.
+#[derive(Clone, Copy, Debug)]
+pub struct UnitPreference {
+    pub side: Option<stow_types::public_cache::UnitSide>,
+    pub invocation: stow_types::public_cache::UnitInvocation,
+}
+
+impl UnitPreference {
+    fn rank(self, row: &ArtifactIndexRow) -> (bool, bool) {
+        (
+            self.side == Some(row.unit_shape.side),
+            self.invocation == row.unit_shape.invocation,
+        )
+    }
+}
+
 impl SliceIndex {
     pub(crate) fn new(slice: IndexSlice) -> Self {
         let rows_len = slice.index.rows.len();
@@ -176,9 +192,21 @@ impl SliceIndex {
     }
 
     /// The row at `c_metadata`, if the slice carries one.
-    pub(crate) fn exact_row(&self, c_metadata: &str) -> Option<&ArtifactIndexRow> {
+    pub(crate) fn preferred_row(
+        &self,
+        c_metadata: &str,
+        unit: UnitPreference,
+    ) -> Option<&ArtifactIndexRow> {
         self.exact_rows(c_metadata)
-            .max_by_key(|row| &row.bundle_digest)
+            .max_by_key(|row| (unit.rank(row), &row.bundle_digest))
+    }
+
+    pub(crate) fn preferred_instance(&self, row: &ArtifactIndexRow, unit: UnitPreference) -> bool {
+        self.preferred_row(row.c_metadata.as_str(), unit)
+            .is_some_and(|selected| {
+                selected.compile_key == row.compile_key
+                    && selected.output_instance == row.output_instance
+            })
     }
 
     pub(crate) fn exact_rows(&self, c_metadata: &str) -> impl Iterator<Item = &ArtifactIndexRow> {
@@ -2791,7 +2819,7 @@ mod tests {
             Arc::ptr_eq(&first, &second),
             "unchanged digest must reuse the built SliceIndex Arc without re-decoding"
         );
-        assert!(first.exact_row("1111111111111111").is_some());
+        assert!(first.exact_rows("1111111111111111").next().is_some());
 
         let mut index_v2 = test_index(vec![
             test_row("1111111111111111"),
@@ -2808,7 +2836,7 @@ mod tests {
             .expect("load v2")
             .expect("v2 slice");
         assert!(!Arc::ptr_eq(&first, &reloaded));
-        assert!(reloaded.exact_row("2222222222222222").is_some());
+        assert!(reloaded.exact_rows("2222222222222222").next().is_some());
     }
 
     /// `HeldSlices::cached_slice` decodes once per on-disk `manifest_digest`

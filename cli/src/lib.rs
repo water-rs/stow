@@ -129,7 +129,7 @@ use std::path::{Path, PathBuf};
 use stow_types::error::Context;
 use stow_types::identity::DependencyCompileKeyIdentity;
 use stow_types::public_cache::{
-    Reach, UnitSource, detect_git_checkout,
+    Reach, UnitInvocation, UnitSide, UnitSource, detect_git_checkout,
     detect_registry_crate_version as shared_detect_registry_crate_version,
     normalized_cache_profile, stable_unit_identity,
 };
@@ -2529,7 +2529,7 @@ async fn lookup_chain(
     probed_dep_info: &mut Option<ProbedDepInfo>,
     tally: &mut LookupTally,
 ) -> RemoteServe {
-    let closure = ClosureMemo::session(env.env_cache, &ctx.serve_map_ready);
+    let closure = ClosureMemo::session(env.env_cache, &ctx.serve_map_ready, Some(env.unit));
     let request = FetchRequest {
         target: &env.target,
         rustc_version: &env.rustc_version,
@@ -2670,7 +2670,7 @@ async fn try_serve_local_crates_io(
         return LocalCratesIoLookup::Miss;
     };
     let tracked_files = discovered.map(|d| d.tracked_files.as_slice());
-    let closure = ClosureMemo::session(env.env_cache, &ctx.serve_map_ready);
+    let closure = ClosureMemo::session(env.env_cache, &ctx.serve_map_ready, Some(env.unit));
     if let Some(output) = try_serve_fingerprinted_local_in_tiers(
         &env.env_base.config,
         parsed,
@@ -2727,6 +2727,7 @@ async fn try_serve_local_crates_io(
 /// invocation identity, and the lease that keeps this rustc version's local
 /// cache dir alive for the rest of the invocation.
 struct WrapperEnvironment<'a> {
+    unit: index::UnitPreference,
     /// The build-scoped base this invocation's identity was resolved over
     /// — carried so the lease and pooled state-db handle stay alive.
     env_base: std::sync::Arc<WrapperEnvBase>,
@@ -2763,6 +2764,46 @@ struct WrapperEnvironment<'a> {
     /// no global. `None` on musl and non-Linux hosts, where the index
     /// row's `min_glibc` is not applicable.
     host_glibc: Option<stow_types::glibc::GlibcVersion>,
+}
+
+fn unit_preference(
+    ctx: &BuildContext,
+    parsed: &rustc_args::ParsedRustcArgs,
+    source: &UnitSource,
+    target: &str,
+) -> index::UnitPreference {
+    let table = ctx.unit_nodes();
+    let explicit = parsed.target.is_some()
+        || ctx
+            .public_cache_target
+            .as_deref()
+            .is_some_and(|t| t != target)
+        || table.is_some_and(|nodes| nodes.consumer_spelled_target);
+    let side = if parsed.target.is_some() {
+        Some(UnitSide::Target)
+    } else if explicit || parsed.is_proc_macro() {
+        Some(UnitSide::Host)
+    } else if let (Some(nodes), UnitSource::CratesIo { package, version }) = (table, source)
+        && let Ok(unit) = unit_node::UnitEvidence::from_invocation(package, version, parsed)
+        && let Ok(unit_node::ResolvedUnitNode::Named(node)) =
+            unit_node::resolve_unit_node(nodes.coordinates(), false, &unit)
+    {
+        Some(if node.host_side {
+            UnitSide::Host
+        } else {
+            UnitSide::Target
+        })
+    } else {
+        None
+    };
+    index::UnitPreference {
+        side,
+        invocation: if explicit {
+            UnitInvocation::Target
+        } else {
+            UnitInvocation::Native
+        },
+    }
 }
 
 impl WrapperEnvironment<'_> {
@@ -4721,6 +4762,7 @@ async fn prepare_unit_environment<'a>(
         .map_or(c_metadata, |(identity, _)| identity.c_metadata.as_str())
         .to_owned();
     Some(UnitPreparation::Public(WrapperEnvironment {
+        unit: unit_preference(ctx, parsed, source, &target),
         env_base,
         env_cache,
         circuit_tripped,
@@ -5241,6 +5283,7 @@ async fn claim_inflight_slot(
         &env.target,
         &env.rustc_version,
         row.c_metadata.as_str(),
+        &row.bundle_digest,
     );
     match env
         .env_base
@@ -5305,7 +5348,7 @@ async fn try_remote_exact_serve(
         tracing::debug!(cache_key = %env.cache_key, "negative cache hit, bypassing exact edge fetch");
         return RemoteServe::Miss;
     }
-    let Some(row) = slice.exact_row(request.c_metadata) else {
+    let Some(row) = slice.preferred_row(request.c_metadata, env.unit) else {
         // While the slice's fetch is in flight this absence is provisional —
         // the fetched slice can carry the row — so the negative-cache write
         // waits for the settled retry (stow#797).
@@ -5340,7 +5383,7 @@ async fn try_remote_exact_serve(
                 None,
                 invocation_env,
                 &[state_db::CacheTier::CratesIo],
-                ClosureMemo::with_slice(env.env_cache, slice),
+                ClosureMemo::with_slice(env, slice),
                 tally,
             )
             .await
@@ -5470,7 +5513,9 @@ async fn try_remote_semantic_serve(
         return RemoteServe::Miss;
     };
     let row = match resolve::find_semantic_artifact(
-        slice.semantic_rows(&semantic_request.crate_name, &requested_version),
+        slice
+            .semantic_rows(&semantic_request.crate_name, &requested_version)
+            .filter(|row| slice.preferred_instance(row, env.unit)),
         semantic_request,
         allowed_supersets,
         env.host_glibc,
@@ -5545,7 +5590,7 @@ async fn download_and_serve_semantic_row(
                 None,
                 invocation_env,
                 &[state_db::CacheTier::CratesIo],
-                ClosureMemo::with_slice(env.env_cache, slice),
+                ClosureMemo::with_slice(env, slice),
                 tally,
             )
             .await
@@ -5846,7 +5891,7 @@ async fn decide_local_only(
         );
     }
     if let Some((identity, reach)) = prep.identity {
-        let closure = ClosureMemo::session(env_cache, &ctx.serve_map_ready);
+        let closure = ClosureMemo::session(env_cache, &ctx.serve_map_ready, None);
         let request = FetchRequest {
             target: &target,
             rustc_version: prep.env_base.rustc_version(),
@@ -6619,7 +6664,7 @@ async fn remote_slice_covers_unit(
     if !slice.matches_toolchain(env.env_base.toolchain.full_version()) {
         return false;
     }
-    if exact_public_cache_allowed && slice.exact_row(request.c_metadata).is_some() {
+    if exact_public_cache_allowed && slice.preferred_row(request.c_metadata, env.unit).is_some() {
         return true;
     }
     env.semantic_request(parsed, ctx)
@@ -6633,7 +6678,9 @@ async fn remote_slice_covers_unit(
                 .and_then(|candidates| candidates.get(&canonical_crate_name(&semantic.crate_name)));
             semantic.consumer.is_publishable_shape()
                 && resolve::find_semantic_artifact(
-                    slice.semantic_rows(&semantic.crate_name, &version),
+                    slice
+                        .semantic_rows(&semantic.crate_name, &version)
+                        .filter(|row| slice.preferred_instance(row, env.unit)),
                     semantic,
                     allowed_supersets,
                     env.host_glibc,
@@ -7156,6 +7203,7 @@ enum HostGlibcOverride {
 /// slices from disk or re-parsing JSON per unit (stow#650).
 #[derive(Default, Clone, Copy)]
 struct ClosureMemo<'a> {
+    unit: Option<index::UnitPreference>,
     env_cache: Option<&'a WrapperEnvCache>,
     serve_map_ready: Option<&'a crate::facade::ServeMapSignal>,
     slice: Option<&'a SliceIndex>,
@@ -7171,6 +7219,11 @@ enum LazySlice {
 }
 
 impl<'a> ClosureMemo<'a> {
+    // A dependency follows its parent's signed instance, even across sides.
+    const fn dependencies(self) -> Self {
+        Self { unit: None, ..self }
+    }
+
     fn for_dependency<'b>(
         self,
         target: &str,
@@ -7194,8 +7247,10 @@ impl<'a> ClosureMemo<'a> {
     const fn session(
         env_cache: &'a WrapperEnvCache,
         serve_map_ready: &'a crate::facade::ServeMapSignal,
+        unit: Option<index::UnitPreference>,
     ) -> Self {
         Self {
+            unit,
             env_cache: Some(env_cache),
             serve_map_ready: Some(serve_map_ready),
             slice: None,
@@ -7204,9 +7259,10 @@ impl<'a> ClosureMemo<'a> {
         }
     }
 
-    const fn with_slice(env_cache: &'a WrapperEnvCache, slice: &'a SliceIndex) -> Self {
+    const fn with_slice(env: &WrapperEnvironment<'a>, slice: &'a SliceIndex) -> Self {
         Self {
-            env_cache: Some(env_cache),
+            unit: Some(env.unit),
+            env_cache: Some(env.env_cache),
             serve_map_ready: None,
             slice: Some(slice),
             rustc_vv_override: None,
@@ -7270,6 +7326,9 @@ impl<'a> ClosureMemo<'a> {
             slice.matches_toolchain(cache.toolchain.full_version())
                 && slice.exact_rows(&entry.c_metadata).any(|row| {
                     row.compile_key == entry.compile_key
+                        && self
+                            .unit
+                            .is_none_or(|unit| slice.preferred_instance(row, unit))
                         && Some(row.bundle_digest.as_str()) == entry.bundle_digest.as_deref()
                         && row
                             .output_instance
@@ -7618,6 +7677,7 @@ async fn resolve_closure_dependency_bundles(
             )
         };
         if !closure
+            .dependencies()
             .still_published(config, request, &dependency_bundle, &mut lazy_slice)
             .await?
         {
@@ -8166,7 +8226,10 @@ async fn download_closure_dependency_bundle(
         stow_types::public_cache::stable_c_metadata_for_compile_key(&dependency.compile_key)?;
     let mut rows = slice
         .exact_rows(&metadata)
-        .filter(|row| row.compile_key == dependency.compile_key)
+        .filter(|row| {
+            row.compile_key == dependency.compile_key
+                && row.output_instance.as_deref() == Some(instance)
+        })
         .collect::<Vec<_>>();
     rows.sort_unstable_by(|left, right| right.bundle_digest.cmp(&left.bundle_digest));
     rows.dedup_by_key(|row| &row.bundle_digest);
@@ -8817,7 +8880,7 @@ async fn try_serve_verified_downloaded_bundle(
         parsed,
         request,
         cached_bundle,
-        ClosureMemo::with_slice(env.env_cache, slice),
+        ClosureMemo::with_slice(env, slice),
     )
     .await
     {
@@ -12075,6 +12138,10 @@ mod tests {
                 .expect("prepare local cache"),
         });
         super::WrapperEnvironment {
+            unit: crate::index::UnitPreference {
+                side: None,
+                invocation: super::UnitInvocation::Native,
+            },
             env_base,
             env_cache,
             circuit_tripped: false,
@@ -12397,7 +12464,8 @@ mod tests {
         assert!(
             slice
                 .expect("the fetched slice")
-                .exact_row(C_METADATA)
+                .exact_rows(C_METADATA)
+                .next()
                 .is_some(),
             "later invocations see the row the fetch landed"
         );
@@ -12549,7 +12617,7 @@ mod tests {
         .expect("all concurrent refreshes succeed");
 
         let first = results[0].as_ref().expect("refreshed slice");
-        assert!(first.exact_row(C_METADATA).is_some());
+        assert!(first.exact_rows(C_METADATA).next().is_some());
         for other in &results[1..] {
             let other = other.as_ref().expect("sibling refreshed slice");
             assert!(
@@ -14022,6 +14090,67 @@ mod tests {
         })
     }
 
+    #[test]
+    fn same_key_host_and_target_bind_to_their_own_published_outputs() {
+        let meta = "493381dfdae4fe41";
+        let mut slice = single_row_slice(
+            "x86_64-unknown-linux-gnu",
+            "1.100.1",
+            "unicode-ident",
+            semver::Version::new(1, 0, 27),
+            meta,
+            0,
+        )
+        .slice;
+        let index = std::sync::Arc::make_mut(&mut slice.index);
+        let mut host = index.rows[0].clone();
+        host.unit_shape.side = super::UnitSide::Host;
+        host.unit_shape.invocation = super::UnitInvocation::Target;
+        host.output_instance = Some("a".repeat(64));
+        host.bundle_digest = format!("sha256:{}", "0".repeat(64));
+        index.rows.push(host);
+        index.header.row_count = 2;
+        let signal = std::sync::Arc::new(crate::facade::ServeMapSignal::default());
+        let mut ctx = serve_ctx(&signal);
+        let parsed = demo_registry_parsed(
+            std::path::Path::new("deps"),
+            "unicode-ident",
+            "1.0.27",
+            meta,
+            &[],
+        );
+        let source = super::UnitSource::CratesIo {
+            package: "unicode-ident".into(),
+            version: "1.0.27".into(),
+        };
+        let native = super::unit_preference(&ctx, &parsed, &source, "x86_64-unknown-linux-gnu");
+        ctx.public_cache_target = Some("wasm32-unknown-unknown".to_owned());
+        let cross = super::unit_preference(&ctx, &parsed, &source, "x86_64-unknown-linux-gnu");
+        for _ in 0..2 {
+            let rows = super::SliceIndex::new(slice.clone());
+            let target = &slice.index.rows[0];
+            let host = &slice.index.rows[1];
+            assert_eq!(rows.preferred_row(meta, native), Some(target));
+            assert_eq!(rows.preferred_row(meta, cross), Some(host));
+            assert!(!rows.preferred_instance(target, cross));
+            assert!(!rows.preferred_instance(host, native));
+            std::sync::Arc::make_mut(&mut slice.index).rows[1].bundle_digest =
+                format!("sha256:{}", "f".repeat(64));
+        }
+        let rows = std::sync::Arc::make_mut(&mut slice.index);
+        rows.rows.pop();
+        rows.header.row_count = 1;
+        let rows = super::SliceIndex::new(slice);
+        let explicit_target = crate::index::UnitPreference {
+            side: Some(super::UnitSide::Target),
+            invocation: super::UnitInvocation::Target,
+        };
+        assert_eq!(
+            rows.preferred_row(meta, explicit_target),
+            rows.preferred_row(meta, native)
+        );
+    }
+
     /// Upgrade 1a: when a background prefetch already owns `(target, rustc,
     /// c_metadata)` in `config.inflight_prefetches`, a wrapper reaching
     /// `try_remote_exact_serve` waits for that prefetch to commit into local
@@ -14066,8 +14195,12 @@ mod tests {
             stow_types::public_cache::normalized_cache_profile(&parsed).expect("profile");
 
         // Simulate an active background prefetch holding the inflight slot.
-        let inflight_key =
-            crate::prefetch::InflightPrefetchKey::new(target, rustc_version, c_metadata);
+        let inflight_key = crate::prefetch::InflightPrefetchKey::new(
+            target,
+            rustc_version,
+            c_metadata,
+            &slice.slice.index.rows[0].bundle_digest,
+        );
         let crate::prefetch::InflightSlot::Owner(guard) =
             config.inflight_prefetches.try_begin(inflight_key)
         else {
@@ -15610,8 +15743,12 @@ mod tests {
             version: "1.0.0".to_owned(),
         };
 
-        let inflight_key =
-            crate::prefetch::InflightPrefetchKey::new(target, rustc_version, c_metadata);
+        let inflight_key = crate::prefetch::InflightPrefetchKey::new(
+            target,
+            rustc_version,
+            c_metadata,
+            &slice.slice.index.rows[0].bundle_digest,
+        );
         let crate::prefetch::InflightSlot::Owner(guard) =
             config.inflight_prefetches.try_begin(inflight_key)
         else {

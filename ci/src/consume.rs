@@ -234,7 +234,7 @@ async fn stage_candidates(
             .into_iter()
             .filter(|(_, row)| !withdrawals.excludes_row(row))
             .collect(),
-    );
+    )?;
     let candidate_count = distinct.len();
 
     let started = Instant::now();
@@ -263,17 +263,48 @@ async fn stage_candidates(
 /// target namespace (`store_dir/<target>/<compile_key>`).
 fn dedup_candidates<'a>(
     candidates: Vec<(&'a IndexSlice, &'a ArtifactIndexRow)>,
-) -> Vec<(&'a IndexSlice, &'a ArtifactIndexRow)> {
-    let mut seen = BTreeSet::new();
-    let mut distinct = Vec::new();
-    let mut candidates = candidates;
-    candidates.sort_by(|(_, a), (_, b)| b.bundle_digest.cmp(&a.bundle_digest));
+) -> stow_types::error::Result<Vec<(&'a IndexSlice, &'a ArtifactIndexRow)>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    let mut parents = BTreeMap::<_, Vec<_>>::new();
     for (slice, row) in candidates {
-        if seen.insert((slice.index.header.target.as_str(), row.compile_key.as_str())) {
-            distinct.push((slice, row));
+        for dep in row.dependency_c_metadata_json.entries() {
+            parents
+                .entry(dep.c_metadata.as_str())
+                .or_default()
+                .push(row);
         }
+        groups
+            .entry((slice.index.header.target.as_str(), row.compile_key.as_str()))
+            .or_default()
+            .push((slice, row));
     }
-    distinct
+    let mut distinct = Vec::with_capacity(groups.len());
+    for mut group in groups.into_values() {
+        let mut selected = group.pop().expect("each group has a candidate");
+        if !group.is_empty() {
+            // Both sides can be pinned in one subtree. Prefer the node a
+            // parent actually names at this metadata and invocation. The
+            // publisher independently verifies the signed output binding.
+            let rank = |(slice, row): (&'a IndexSlice, &'a ArtifactIndexRow)| -> stow_types::error::Result<_> {
+                let id = slice.index.row_task_id(row)?;
+                let demand = parents.get(row.c_metadata.as_str()).into_iter().flatten()
+                    .filter(|parent| parent.dependency_task_ids.contains(&id))
+                    .map(|parent| parent.unit_shape.invocation == row.unit_shape.invocation)
+                    .max();
+                Ok((demand, &row.bundle_digest))
+            };
+            let mut best = rank(selected)?;
+            for candidate in group {
+                let score = rank(candidate)?;
+                if score > best {
+                    selected = candidate;
+                    best = score;
+                }
+            }
+        }
+        distinct.push(selected);
+    }
+    Ok(distinct)
 }
 
 /// Stage every candidate, `PREFETCH_CONCURRENCY` at a time, and count
@@ -950,6 +981,46 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_selects_its_pinned_twin_even_when_both_nodes_are_staged() {
+        use stow_types::identity::{DependencyCMetadataIdentity, DependencyCMetadataJson};
+        use stow_types::public_cache::UnitInvocation;
+        let target = index_row(
+            "unicode-ident",
+            "1.0.27",
+            "493381dfdae4fe41",
+            &[],
+            UnitSide::Target,
+        );
+        let mut host = target.clone();
+        host.unit_shape.side = UnitSide::Host;
+        host.unit_shape.invocation = UnitInvocation::Target;
+        host.bundle_digest = format!("sha256:{}", "0".repeat(64));
+        host.output_instance = Some("b".repeat(64));
+        let mut parent = index_row(
+            "proc-macro2",
+            "1.0.107",
+            "0f203bc5fe050f06",
+            &[],
+            UnitSide::Host,
+        );
+        parent.unit_shape.invocation = UnitInvocation::Target;
+        parent.dependency_task_ids = vec![published_task_id(&host)];
+        parent.dependency_c_metadata_json =
+            DependencyCMetadataJson::from_sorted(vec![DependencyCMetadataIdentity {
+                crate_name: host.crate_name.clone(),
+                c_metadata: host.c_metadata.clone(),
+            }])
+            .unwrap();
+        let slice = index_slice(vec![host.clone(), target.clone(), parent]);
+        let selected =
+            super::dedup_candidates(slice.index.rows.iter().map(|row| (&slice, row)).collect())
+                .unwrap();
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().any(|(_, row)| **row == host));
+        assert!(!selected.iter().any(|(_, row)| **row == target));
+    }
+
+    #[test]
     fn dedup_candidates_keys_by_slice_target_and_compile_key() {
         let mut target_slice = index_slice(vec![index_row(
             "crc32fast",
@@ -982,7 +1053,8 @@ mod tests {
             (&target_slice, &target_slice.index.rows[0]),
             (&target_slice, &target_slice.index.rows[0]),
             (&host_slice, &host_slice.index.rows[0]),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(distinct.len(), 2);
         assert_eq!(
             distinct[0].0.index.header.target.as_str(),

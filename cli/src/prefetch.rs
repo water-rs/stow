@@ -21,15 +21,17 @@ pub struct InflightPrefetchKey {
     pub target: String,
     pub rustc_version: String,
     pub c_metadata: String,
+    pub bundle_digest: String,
 }
 
 impl InflightPrefetchKey {
     #[must_use]
-    pub fn new(target: &str, rustc_version: &str, c_metadata: &str) -> Self {
+    pub fn new(target: &str, rustc_version: &str, c_metadata: &str, bundle_digest: &str) -> Self {
         Self {
             target: target.to_owned(),
             rustc_version: rustc_version.to_owned(),
             c_metadata: c_metadata.to_owned(),
+            bundle_digest: bundle_digest.to_owned(),
         }
     }
 }
@@ -574,7 +576,12 @@ async fn process_prefetched_artifact(
     request: PrefetchArtifact,
     commit_tx: tokio::sync::mpsc::Sender<PrefetchCommitJob>,
 ) -> stow_types::error::Result<PrefetchOutcome> {
-    let inflight_key = InflightPrefetchKey::new(&target, &rustc_version, &request.c_metadata);
+    let inflight_key = InflightPrefetchKey::new(
+        &target,
+        &rustc_version,
+        &request.c_metadata,
+        &request.bundle_digest,
+    );
     let guard = match config.inflight_prefetches.try_begin(inflight_key) {
         InflightSlot::Owner(guard) => guard,
         InflightSlot::Wait(rx) => return await_coexisting_inflight(rx, &request).await,
@@ -722,6 +729,29 @@ async fn stage_and_commit_prefetched_bundle(
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    #[test]
+    fn only_identical_downloads_share_an_inflight_slot() {
+        let table = super::InflightPrefetches::default();
+        let key = |bytes| {
+            super::InflightPrefetchKey::new(
+                "aarch64-apple-darwin",
+                "1.91.1",
+                "0123456789abcdef",
+                &stow_types::registry::sha256_digest(bytes),
+            )
+        };
+        let first = table.try_begin(key(b"host"));
+        assert!(matches!(first, super::InflightSlot::Owner(_)));
+        assert!(matches!(
+            table.try_begin(key(b"target")),
+            super::InflightSlot::Owner(_)
+        ));
+        assert!(matches!(
+            table.try_begin(key(b"host")),
+            super::InflightSlot::Wait(_)
+        ));
+    }
 
     use futures_util::{StreamExt as _, stream};
 
