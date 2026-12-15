@@ -360,7 +360,7 @@ pub async fn pull_records_by_tag(
 }
 
 /// [`pull_records_by_tag`] returning `Ok(None)` when `tag` does not
-/// exist in the registry.
+/// exist in the registry or a build marker has no signature to verify.
 ///
 /// # Errors
 ///
@@ -382,6 +382,17 @@ pub async fn pull_optional_records_by_tag(
     };
     let manifest: OciImageManifest = serde_json::from_slice(&raw_bytes)
         .wrap_err_with(|| format!("decode records manifest {reference}"))?;
+    // The optional built marker only suppresses compilation when signed.
+    // A missing signature must neither admit its layer nor prevent a rebuild.
+    if tag.starts_with("built-")
+        && !manifest
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key(RECORDS_SIGNATURES_ANNOTATION))
+    {
+        tracing::warn!(%reference, "unsigned build marker, rebuilding");
+        return Ok(None);
+    }
     let (task_id, signed_digest, envelope, descriptor) =
         parse_signed_records_manifest(&reference, &manifest)?;
     let bytes = pull_blob_verified(session, descriptor).await?;

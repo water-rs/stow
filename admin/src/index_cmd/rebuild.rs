@@ -25,8 +25,14 @@ pub struct RebuildArgs {
     manifests: String,
     #[arg(long)]
     priority: i64,
-    /// Submit the verified tree through operations.
+    /// First root in sorted task-id order.
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Maximum roots in this batch, excluding dependencies.
     #[arg(long)]
+    limit: Option<std::num::NonZeroUsize>,
+    /// Submit the verified tree through operations.
+    #[arg(long, requires = "limit")]
     pub yes: bool,
 }
 
@@ -91,15 +97,36 @@ impl Inputs {
     }
 
     fn missing(&self) -> BTreeSet<String> {
-        self.0
-            .values()
-            .flat_map(|input| &input.deps)
-            .filter(|id| !self.0.contains_key(*id))
-            .cloned()
-            .collect()
+        let mut pending = self
+            .0
+            .iter()
+            .filter(|(_, node)| node.rebuild)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        let mut visited = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if visited.insert(id) {
+                if let Some(input) = self.0.get(id) {
+                    pending.extend(&input.deps);
+                } else {
+                    missing.insert(id.clone());
+                }
+            }
+        }
+        missing
     }
 
-    fn tree(self, priority: i64) -> Result<SubmissionTree> {
+    fn batch(&mut self, offset: usize, limit: usize) -> usize {
+        let mut count = 0;
+        for input in self.0.values_mut().filter(|input| input.rebuild) {
+            input.rebuild = (offset..offset.saturating_add(limit)).contains(&count);
+            count += 1;
+        }
+        count
+    }
+
+    fn tree(&self, priority: i64) -> Result<SubmissionTree> {
         let mut pending: Vec<_> = self
             .0
             .iter()
@@ -160,7 +187,9 @@ impl Inputs {
 // Its graph is data for a new build. No bundle is consumed here.
 async fn recover(context: &PullContext, rustc: &WireRustcVersion, id: String) -> Result<Inputs> {
     let tag = published_tag(rustc.as_str(), &id);
-    let pulled = stow_oci::pull_records_by_tag(&context.session, &tag).await?;
+    let Some(pulled) = stow_oci::pull_optional_records_by_tag(&context.session, &tag).await? else {
+        return Ok(Inputs::default());
+    };
     let policy = stow_oci::verify::ReleaseIdentity::new(TrustedWorkflow::BUILD);
     if pulled.task_id != id
         || !pulled.verify_marker(
@@ -187,6 +216,80 @@ async fn recover(context: &PullContext, rustc: &WireRustcVersion, id: String) ->
     Ok(Inputs(BTreeMap::from([(id, node)])))
 }
 
+async fn recover_missing(
+    context: &PullContext,
+    rustc: &WireRustcVersion,
+    inputs: &mut Inputs,
+    mut previous: BTreeMap<TargetTriple, String>,
+) -> Result<()> {
+    let mut checked = BTreeSet::new();
+    loop {
+        let missing = inputs.missing();
+        if missing.is_empty() {
+            break;
+        }
+        let mut reads = futures_util::stream::iter(
+            missing
+                .iter()
+                .filter(|id| checked.insert((*id).clone()))
+                .cloned()
+                .map(|id| recover(context, rustc, id)),
+        )
+        .buffer_unordered(super::RECORDS_PULL_CONCURRENCY);
+        while let Some(recovered) = reads.try_next().await? {
+            for (id, mut node) in recovered.0 {
+                node.rebuild = false;
+                inputs.0.insert(id, node);
+            }
+        }
+        // Unsigned markers carry no authority. Follow the signed history of
+        // the missing task's own slice back through the withdrawal instead.
+        let missing: BTreeSet<_> = missing
+            .iter()
+            .filter(|id| !inputs.0.contains_key(*id))
+            .collect();
+        let needed = previous
+            .iter()
+            .filter(|(target, _)| {
+                let segment = format!(
+                    "-{}-{}-d",
+                    stow_types::api::task_id_segment(target.as_str()),
+                    stow_types::api::task_id_segment(rustc.as_str())
+                );
+                missing.iter().any(|id| id.contains(&segment))
+            })
+            .map(|(target, digest)| (target.clone(), digest.clone()))
+            .collect::<Vec<_>>();
+        let mut history = futures_util::stream::iter(
+            needed
+                .iter()
+                .map(|(target, digest)| context.linked(target, rustc, digest)),
+        )
+        .buffer_unordered(2);
+        while let Some(snapshot) = history.try_next().await? {
+            let target = snapshot.index.header.target.clone();
+            previous.remove(&target);
+            if let Some(digest) = snapshot.previous {
+                previous.insert(target, digest);
+            }
+            let mut prior = Inputs::default();
+            prior.add(snapshot.index)?;
+            for &id in &missing {
+                if let Some(mut node) = prior.0.remove(id) {
+                    node.rebuild = false;
+                    inputs.0.insert(id.clone(), node);
+                }
+            }
+        }
+        if needed.is_empty()
+            && let Some(id) = missing.first()
+        {
+            return Err(stow_error!("missing signed input {id}"));
+        }
+    }
+    Ok(())
+}
+
 pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
     let rustc = WireRustcVersion::parse(args.rustc_version)?;
     let manifests: BTreeMap<TargetTriple, String> = serde_json::from_str(&args.manifests)?;
@@ -206,21 +309,18 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
             .map(|(target, digest)| context.linked(target, &rustc, digest)),
     )
     .buffer_unordered(2);
+    let mut previous = BTreeMap::new();
     while let Some(snapshot) = snapshots.try_next().await? {
+        if let Some(digest) = snapshot.previous {
+            previous.insert(snapshot.index.header.target.clone(), digest);
+        }
         inputs.add(snapshot.index)?;
     }
-    loop {
-        let missing = inputs.missing();
-        if missing.is_empty() {
-            break;
-        }
-        let mut reads =
-            futures_util::stream::iter(missing.into_iter().map(|id| recover(&context, &rustc, id)))
-                .buffer_unordered(super::RECORDS_PULL_CONCURRENCY);
-        while let Some(recovered) = reads.try_next().await? {
-            inputs.0.extend(recovered.0);
-        }
-    }
+    let total = inputs.batch(
+        args.offset,
+        args.limit.map_or(usize::MAX, std::num::NonZeroUsize::get),
+    );
+    recover_missing(&context, &rustc, &mut inputs, previous).await?;
     let tree = inputs.tree(args.priority)?;
     let roots = tree.roots.len();
     let nodes = tree.nodes.len();
@@ -231,7 +331,7 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
         None
     };
     crate::render::emit_line(&serde_json::to_string(
-        &serde_json::json!({"roots":roots,"nodes":nodes,"outcome":outcome}),
+        &serde_json::json!({"total":total,"offset":args.offset,"roots":roots,"nodes":nodes,"outcome":outcome}),
     )?);
     Ok(())
 }
@@ -256,6 +356,8 @@ mod tests {
         missing.add(prev_index(vec![parent.clone()], 7)).unwrap();
         assert_eq!(missing.missing(), BTreeSet::from([leaf_id.clone()]));
         assert!(missing.tree(1).is_err());
+        assert_eq!(missing.batch(1, 1), 1);
+        assert!(missing.missing().is_empty());
         let mut other = leaf.clone();
         other.crate_name = "itoa".parse().unwrap();
         let mut inputs = Inputs::default();
@@ -265,6 +367,7 @@ mod tests {
                 7,
             ))
             .unwrap();
+        assert_eq!(inputs.batch(0, 1), 1);
         let tree = inputs.tree(1).unwrap();
         assert_eq!(tree.nodes.len(), 2);
         assert_eq!(tree.roots.len(), 1);
