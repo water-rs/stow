@@ -10,7 +10,7 @@
 
 use std::ffi::OsStr;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
@@ -56,27 +56,17 @@ pub fn archive_paths(
                 .file_name()
                 .and_then(OsStr::to_str)
                 .ok_or_else(|| crate::stow_error!("non-UTF8 native input name"))?;
-            if !seen.insert(name.to_owned()) {
+            if seen.contains(name) {
                 continue;
             }
             let kind = entry.file_type().wrap_err("stat native search entry")?;
-            if kind.is_dir() {
-                continue;
-            }
-            if !kind.is_file() {
-                return Err(crate::stow_error!(
-                    "unverifiable native input {}",
-                    path.display()
-                ));
-            }
+            let input = native_entry(&path, kind)?;
+            let Some(input) = input else { continue };
+            seen.insert(name.to_owned());
             // A source-level #[link(modifiers = "+verbatim")] need not
             // supply a -l argument or use a platform archive suffix.
-            if has_archive_header(&path)?
-                || path.extension().is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("a") || ext.eq_ignore_ascii_case("lib")
-                })
-            {
-                result.push((name.to_owned(), path));
+            if has_archive_header(&input)? || archive_suffix(&path) {
+                result.push((name.to_owned(), input));
             }
         }
         result[start..].sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -84,12 +74,64 @@ pub fn archive_paths(
     Ok(result)
 }
 
+fn archive_suffix(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("a") || ext.eq_ignore_ascii_case("lib"))
+}
+
+/// Library installations use aliases for both shared objects and archives.
+/// Only resolve within the selected search directory. Keep the link name
+/// for lookup and open the resolved regular file with no-follow semantics.
+fn native_entry(path: &Path, kind: std::fs::FileType) -> crate::error::Result<Option<PathBuf>> {
+    let (input, kind) = if kind.is_symlink() {
+        let parent = path
+            .parent()
+            .ok_or_else(|| crate::stow_error!("missing native search directory"))?;
+        // System library directories can contain aliases to directories
+        // and absent files (e.g. dylibs only in the dyld shared cache).
+        // Neither can supply archive bytes or shadow a later archive.
+        let target = match path.canonicalize() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !archive_suffix(path) => {
+                return Ok(None);
+            }
+            result => {
+                result.wrap_err_with(|| format!("resolve native input {}", path.display()))?
+            }
+        };
+        let kind = target.symlink_metadata()?.file_type();
+        if kind.is_dir() {
+            return Ok(None);
+        }
+        if !target.starts_with(parent.canonicalize()?) {
+            return Err(crate::stow_error!(
+                "native input escapes search directory: {}",
+                path.display()
+            ));
+        }
+        (target, kind)
+    } else {
+        (path.to_owned(), kind)
+    };
+    if kind.is_dir() {
+        return Ok(None);
+    }
+    if !kind.is_file() {
+        return Err(crate::stow_error!(
+            "unverifiable native input {}",
+            path.display()
+        ));
+    }
+    Ok(Some(input))
+}
+
 /// A thin archive points at other files, so hashing it alone is insufficient.
 ///
 /// # Errors
 /// Rejects an unreadable archive or a GNU thin archive.
 pub fn reject_thin_archive(path: &Path) -> crate::error::Result<()> {
-    has_archive_header(path).map(drop)
+    let input = native_entry(path, path.symlink_metadata()?.file_type())?
+        .ok_or_else(|| crate::stow_error!("expected archive file {}", path.display()))?;
+    has_archive_header(&input).map(drop)
 }
 
 fn has_archive_header(path: &Path) -> crate::error::Result<bool> {
@@ -438,6 +480,70 @@ mod tests {
         assert!(inputs().is_err());
         std::fs::remove_file(second).unwrap();
         assert!(inputs().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_aliases_and_directories_cannot_supply_archive_bytes() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("lib");
+        std::fs::create_dir(&dir).unwrap();
+        symlink("..", dir.join("framework")).unwrap();
+        symlink("../missing", dir.join("libnetwork.dylib")).unwrap();
+        symlink("target", dir.join("verbatim")).unwrap();
+        let scan = || super::archive_paths(std::slice::from_ref(&dir), None);
+        assert_eq!(
+            scan().unwrap(),
+            [] as [(std::string::String, std::path::PathBuf); 0]
+        );
+        std::fs::write(dir.join("target"), b"!<arch>\n").unwrap();
+        assert!(scan().unwrap().iter().any(|(name, _)| name == "verbatim"));
+        symlink("missing", dir.join("libbroken.a")).unwrap();
+        assert!(scan().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_library_search_handles_framework_aliases() {
+        super::archive_paths(&[std::path::PathBuf::from("/usr/lib")], None).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_aliases_bind_the_selected_bytes_and_refuse_escapes() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("lib");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("libva-glx.so.2"), b"\x7fELF").unwrap();
+        symlink("libva-glx.so.2", dir.join("libva-glx.so")).unwrap();
+        let inputs = || super::compiler_inputs("alsa_sys", None, std::slice::from_ref(&dir), None);
+        assert!(inputs().unwrap().is_none());
+        let alias = dir.join("libfoo.a");
+        let target = dir.join("current");
+        std::fs::write(&target, b"one").unwrap();
+        symlink("current", &alias).unwrap();
+        super::reject_thin_archive(&alias).unwrap();
+        let first = inputs().unwrap().unwrap().static_libs;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, "libfoo.a");
+        std::fs::write(&target, b"two").unwrap();
+        assert_ne!(inputs().unwrap().unwrap().static_libs, first);
+        std::fs::remove_file(&alias).unwrap();
+        let next = dir.join("next");
+        std::fs::write(&next, b"one").unwrap();
+        symlink(&next, &alias).unwrap();
+        assert_eq!(inputs().unwrap().unwrap().static_libs, first);
+        std::fs::write(&next, b"!<thin>\n").unwrap();
+        assert!(inputs().is_err());
+        assert!(super::reject_thin_archive(&alias).is_err());
+        std::fs::remove_file(&next).unwrap();
+        assert!(inputs().is_err());
+        std::fs::write(root.path().join("outside"), b"bytes").unwrap();
+        symlink("../outside", &next).unwrap();
+        assert!(inputs().is_err());
+        assert!(super::reject_thin_archive(&alias).is_err());
     }
 
     #[test]
