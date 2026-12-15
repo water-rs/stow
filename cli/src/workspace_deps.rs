@@ -513,9 +513,61 @@ pub async fn resolve_exact_dependency_graph_stoppable(
     rustc_version: &stow_types::identity::WireRustcVersion,
     env: &SessionEnv,
     slot: &mut crate::derive_gate::DerivationSlot,
+    build_host: &str,
 ) -> stow_types::error::Result<Option<ExpandedDependencyGraph>> {
     let (mut unit_graph, subcommand) =
         unit_graph_command(manifest_path, action, cargo_args, current_dir, env).await?;
+    // A local unit graph has already evaluated host cfg. Changing just
+    // the node's platform would submit edges the builder cannot compile.
+    let _probe = if host_triple == build_host {
+        None
+    } else {
+        let host = host_triple.to_owned();
+        let gate = env.exec_write_gate().clone();
+        let (dir, path) = smol::unblock(move || {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(format!(
+                "{}{host}{}",
+                stow_types::host_probe::STEM_PREFIX,
+                std::env::consts::EXE_SUFFIX
+            ));
+            let exe = std::env::current_exe()?;
+            gate.write_executable(|| reflink_copy::reflink_or_copy(exe, &path))?;
+            std::io::Result::Ok((dir, path))
+        })
+        .await
+        .wrap_err("materialize Cargo host probe")?;
+        // Cargo runs both host probes through the workspace chain. Keep
+        // the user's other wrapper in that chain when stow occupies one slot.
+        let config = cargo_config2::Config::load_with_options(
+            current_dir,
+            cargo_config2::ResolveOptions::default()
+                .cargo_home(env.cargo_home().map(Path::to_path_buf))
+                .env(env.environ().iter().cloned()),
+        )
+        .wrap_err("resolve Cargo wrappers for the runner host probe")?;
+        let available = |wrapper: Option<&Path>| {
+            wrapper.is_none_or(|path| {
+                path.as_os_str().is_empty()
+                    || path
+                        .to_str()
+                        .is_some_and(crate::commands::is_stow_owned_value)
+            })
+        };
+        let variable = if available(config.build.rustc_workspace_wrapper.as_deref()) {
+            "RUSTC_WORKSPACE_WRAPPER"
+        } else if available(config.build.rustc_wrapper.as_deref()) {
+            "RUSTC_WRAPPER"
+        } else {
+            return Err(stow_types::stow_error!(
+                "both Cargo wrappers are in use during runner host resolution"
+            ));
+        };
+        unit_graph
+            .env(variable, path)
+            .env("CARGO_CACHE_RUSTC_INFO", "0");
+        Some(dir)
+    };
     unit_graph
         .stdout(async_process::Stdio::piped())
         .stderr(async_process::Stdio::piped());
@@ -2067,7 +2119,7 @@ fn path_pkg_root(pkg_id: &str) -> stow_types::error::Result<PathBuf> {
 /// passes `--target` for — rather than the consumer's target. The node
 /// is still minted at the family host triple downstream; `build_host`
 /// exists only to tell a host compile from a target one (stow#317).
-/// A unit's `dependencies` are its invocation's `--extern` deps
+/// On the same host a unit's dependencies are its invocation's externs
 /// named at each dep's own recorded identity; a dep the build served
 /// rather than compiled joins as a leaf node at the unit graph node's
 /// feature set so every edge resolves to a node. A unit whose externs
@@ -2136,7 +2188,7 @@ fn node_feature_index(
 /// than carrying a synthesized context (stow#588).
 pub fn observed_miss_graph(
     observations: &[crate::artifact_cache::ObservedUnit],
-    dep_identities: &BTreeMap<String, crate::artifact_cache::ObservedDepIdentity>,
+    dep_identities: &impl MissDependencies,
     consumer_spelled_target: bool,
     resolved: &stow_types::task_graph::ResolvedTaskGraph,
     profiles: &crate::unit_node::NodeProfiles,
@@ -2187,7 +2239,7 @@ pub fn observed_miss_graph(
         let host_side = node.host_side;
         let (_, profile) = node_features[&(node.crate_name, node.version, host_side)];
         let Some((mut dependencies, dep_nodes)) =
-            observed_dep_edges(observation, dep_identities, host_side, &node_features)
+            observed_dep_edges(observation, dep_identities, &node, &node_features)
         else {
             continue;
         };
@@ -2316,49 +2368,98 @@ type DepNodeRef = (String, String, bool, Vec<String>, NodeProfile);
 /// unit graph.
 type NodeFeatureIndex<'r> = BTreeMap<(&'r str, &'r Version, bool), (&'r [String], NodeProfile)>;
 
-/// Resolve one observed unit's `--extern` deps into graph edges at each
-/// dep's own recorded identity, returning the (name, version, side)
-/// node refs — each carrying the graph node's feature set — alongside
-/// the edges. `None` — and the unit is not minted — when any extern has
-/// no recorded identity or names no node of the build's unit graph: a
-/// miss whose deps cannot be named is a miss stow does not post.
+type DependencyCoordinates = (stow_types::identity::CrateName, Version, bool);
+
+/// The consumer supplies extern identities only when it shares the
+/// runner's host. A foreign host must use its own cfg-selected edges.
+pub trait MissDependencies {
+    fn dependencies(
+        &self,
+        observation: &crate::artifact_cache::ObservedUnit,
+        node: &crate::unit_node::NodeCoordinates<'_>,
+    ) -> Option<Vec<DependencyCoordinates>>;
+}
+
+impl MissDependencies for stow_types::task_graph::ResolvedTaskGraph {
+    fn dependencies(
+        &self,
+        _: &crate::artifact_cache::ObservedUnit,
+        node: &crate::unit_node::NodeCoordinates<'_>,
+    ) -> Option<Vec<DependencyCoordinates>> {
+        let root = self
+            .nodes()
+            .iter()
+            .find(|candidate| {
+                let id = &candidate.identity;
+                id.crate_name.as_str() == node.crate_name
+                    && id.version.as_semver() == node.version
+                    && id.host_side == node.host_side
+                    && id.features_json.features() == node.features
+            })
+            .expect("the observation was resolved against this task graph");
+        Some(
+            root.dependencies
+                .iter()
+                .map(|&index| {
+                    let dep = &self.nodes()[index].identity;
+                    (
+                        dep.crate_name.clone(),
+                        dep.version.as_semver().clone(),
+                        dep.host_side,
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+impl MissDependencies for BTreeMap<String, crate::artifact_cache::ObservedDepIdentity> {
+    fn dependencies(
+        &self,
+        observation: &crate::artifact_cache::ObservedUnit,
+        node: &crate::unit_node::NodeCoordinates<'_>,
+    ) -> Option<Vec<DependencyCoordinates>> {
+        let mut edges = Vec::with_capacity(observation.externs.len());
+        for extern_dep in &observation.externs {
+            let dep = self.get(&extern_dep.c_metadata).and_then(|dep| {
+                Some((
+                    stow_types::identity::CrateName::parse(&dep.crate_name).ok()?,
+                    Version::parse(&dep.crate_version).ok()?,
+                    dep.unit_shape,
+                    dep.proc_macro,
+                ))
+            });
+            let Some((dep_name, dep_version, dep_shape, dep_proc_macro)) = dep else {
+                tracing::warn!(
+                    crate_name = %observation.crate_name,
+                    c_metadata = %extern_dep.c_metadata,
+                    "observed unit's --extern dep has no recorded identity; not minting it as a miss"
+                );
+                return None;
+            };
+            // The dep's published shape says which side its node serves.
+            // Without one — a dep no published row names — the edge's own
+            // semantics decide: every extern of a host unit is host-side,
+            // and a target unit's only host extern is a proc-macro.
+            let dep_side = dep_shape.map_or(node.host_side || dep_proc_macro, |shape| {
+                shape.side == UnitSide::Host
+            });
+            edges.push((dep_name, dep_version, dep_side));
+        }
+        Some(edges)
+    }
+}
+
+/// Resolve each dependency to the runner node's feature set and profile.
 fn observed_dep_edges(
     observation: &crate::artifact_cache::ObservedUnit,
-    dep_identities: &BTreeMap<String, crate::artifact_cache::ObservedDepIdentity>,
-    observation_host_side: bool,
+    dep_identities: &impl MissDependencies,
+    node: &crate::unit_node::NodeCoordinates<'_>,
     node_features: &NodeFeatureIndex<'_>,
 ) -> Option<(Vec<ResolvedDependencyGraphDependency>, Vec<DepNodeRef>)> {
     let mut dependencies = Vec::new();
     let mut dep_nodes = Vec::new();
-    for extern_dep in &observation.externs {
-        let dep = dep_identities.get(&extern_dep.c_metadata).and_then(|dep| {
-            Some((
-                stow_types::identity::CrateName::parse(&dep.crate_name).ok()?,
-                Version::parse(&dep.crate_version).ok()?,
-                dep.unit_shape,
-                dep.proc_macro,
-            ))
-        });
-        let Some((dep_name, dep_version, dep_shape, dep_proc_macro)) = dep else {
-            tracing::warn!(
-                crate_name = %observation.crate_name,
-                c_metadata = %extern_dep.c_metadata,
-                "observed unit's --extern dep has no recorded identity; not minting it as a miss"
-            );
-            return None;
-        };
-        // The dep's published shape says which side its node serves.
-        // Without one — a dep no published row names — the edge's own
-        // semantics decide: every extern of a host unit is host-side,
-        // and a target unit's only host extern is a proc-macro.
-        let dep_side = dep_shape.map_or(observation_host_side || dep_proc_macro, |shape| {
-            shape.side == UnitSide::Host
-        });
-        // The dep node a leaf mints under is the build's own graph's —
-        // its feature set comes from that node, not the artifact row's
-        // recorded label, and travels with the node ref (stow#615). A
-        // dep the graph does not carry is treated like an extern with
-        // no recorded identity.
+    for (dep_name, dep_version, dep_side) in dep_identities.dependencies(observation, node)? {
         let Some(&(dep_features, dep_profile)) =
             node_features.get(&(dep_name.as_str(), &dep_version, dep_side))
         else {
@@ -3649,6 +3750,42 @@ mod observed_miss_tests {
         assert_eq!(graph.expanded[0].crate_name.as_str(), "present");
         assert_eq!(graph.roots.len(), 1);
         assert_eq!(graph.roots[0].crate_name.as_str(), "present");
+    }
+
+    #[test]
+    fn foreign_misses_take_edges_and_subgraphs_from_the_same_runner() {
+        let mut local = observation(
+            "cpufeatures",
+            "0.3.1",
+            HOST,
+            &[],
+            &[("libc", "aaaa0000aaaa0000")],
+        );
+        local.profile = host_profile();
+        for needs_libc in [false, true] {
+            let mut root = task_node("cpufeatures", "0.3.1", &[], true);
+            if needs_libc {
+                root.dependencies.push(1);
+                local.externs.clear();
+            }
+            let resolved = resolved_graph(vec![root, task_node("libc", "0.2.180", &[], true)]);
+            let graph = observed_miss_graph(
+                std::slice::from_ref(&local),
+                &resolved,
+                true,
+                &resolved,
+                &profiles_for(&resolved),
+            )
+            .unwrap();
+            assert_eq!(graph.roots.len(), 1);
+            assert_eq!(graph.expanded.len(), 1 + usize::from(needs_libc));
+            let entry = node(&graph, "cpufeatures", true);
+            assert_eq!(entry.dependencies.len(), usize::from(needs_libc));
+            assert_eq!(
+                entry.dependency_subgraph.root_deps.len(),
+                usize::from(needs_libc)
+            );
+        }
     }
 
     /// stow#615: a served dep that joins as a leaf carries the graph

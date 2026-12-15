@@ -26,7 +26,7 @@ pub mod prepare;
 pub mod scope;
 mod select;
 mod session;
-pub mod shim;
+pub use stow_types::host_probe as shim;
 mod units;
 
 pub use enqueue::{

@@ -466,3 +466,80 @@ fn host_triple() -> String {
         .expect("rustc -vV reports a host")
         .to_owned()
 }
+
+/// The target stays wasm while the build dependency evaluates host cfg.
+/// No rustc compilation is needed for a Cargo unit graph.
+#[test]
+fn a_runner_probe_changes_host_dependencies_without_changing_the_target() {
+    let dir = support::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |name: &str| {
+        serde_json::json!({
+            "package": {"name":name,"version":"0.1.0","edition":"2021"}
+        })
+    };
+    let mut consumer = manifest("consumer");
+    consumer["build-dependencies"] = serde_json::json!({"probe": {"path":"probe"}});
+    let mut probe = manifest("probe");
+    probe["target"] = serde_json::json!({
+        "cfg(target_arch = \"aarch64\")": {"dependencies":{"arm_only":{"path":"../arm_only"}}}
+    });
+    for (path, content) in [
+        ("", consumer),
+        ("probe", probe),
+        ("arm_only", manifest("arm_only")),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        std::fs::write(path.join("src/lib.rs"), "").unwrap();
+        std::fs::write(path.join("Cargo.toml"), toml::to_string(&content).unwrap()).unwrap();
+    }
+    std::fs::write(root.join("build.rs"), "fn main() {}").unwrap();
+    for (host, arm) in [
+        ("x86_64-unknown-linux-gnu", false),
+        ("aarch64-unknown-linux-gnu", true),
+    ] {
+        let wrapper = root.join(format!(
+            "{}{host}{}",
+            stow_types::host_probe::STEM_PREFIX,
+            std::env::consts::EXE_SUFFIX
+        ));
+        reflink_copy::reflink_or_copy(env!("CARGO_BIN_EXE_stow-cli"), &wrapper).unwrap();
+        let output = support::cargo_command(&root.join("stow-home"))
+            .current_dir(root)
+            .args([
+                "build",
+                "--unit-graph",
+                "-Z",
+                "unstable-options",
+                "--offline",
+                "--target",
+                "wasm32-unknown-unknown",
+            ])
+            .env(stow_cli::CARGO_CHANNEL_OVERRIDE, "nightly")
+            .env("CARGO_HOME", root.join("cargo"))
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("CARGO_CACHE_RUSTC_INFO", "0")
+            .env("RUSTC_WRAPPER", "")
+            .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let graph: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let units = graph["units"].as_array().unwrap();
+        assert!(units.iter().any(|unit| unit["target"]["name"] == "consumer"
+            && unit["platform"] == "wasm32-unknown-unknown"));
+        assert!(units.iter().any(|unit| unit["target"]["name"] == "probe"));
+        assert_eq!(
+            units
+                .iter()
+                .any(|unit| unit["target"]["name"] == "arm_only"),
+            arm,
+            "{host}"
+        );
+    }
+}
