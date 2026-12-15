@@ -77,6 +77,14 @@ runs:
         sudo mkdir -p /nix/store
         sudo tar --zstd -xf "$HOME/.cache/stow-nix-toolchain/store.tar.zst" -C /
 
+    - name: Verify the host libclang in every toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        for root in "$HOME"/.cache/stow-nix-toolchain/roots/*; do
+          python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).clang_createIndex' "$(cat "$root")/lib/libclang.so"
+        done
+
     - name: Activate selected Nix toolchain
       if: inputs.active-attr != ''
       shell: bash
@@ -89,4 +97,5 @@ runs:
         tc_dir="$(cat "$root_file")"
         [ -d "$tc_dir/bin" ] || { echo "::error::missing toolchain bin dir ${tc_dir}/bin"; exit 1; }
         ln -sfn "$tc_dir" "$HOME/.nix-stow-toolchain"
+        echo "LIBCLANG_PATH=$tc_dir/lib" >> "$GITHUB_ENV"
         echo "$tc_dir/bin" >> "$GITHUB_PATH"

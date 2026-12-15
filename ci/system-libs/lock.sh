@@ -258,6 +258,11 @@ for d in res-libs-amd64 res-libs-arm64; do
     for deb in "$work/$d"/*.deb; do
         base="$(basename "$deb")"
         [ -n "${path_of[$base]:-}" ] && continue
+        # The glibc-2.28 sysroot owns these headers, linker scripts and
+        # libraries. A transitive -dev dependency must not shadow it.
+        case "${pkg_of[$base]}" in
+            libc6 | libc6-dev | linux-libc-dev) continue;;
+        esac
         path_of[$base]="$deb"
         lst="$work/lst-$base"
         dpkg-deb -c "$deb" | awk '{
@@ -303,11 +308,12 @@ extract_new() {
 }
 
 # A dev .so symlink is relative (libfoo.so -> libfoo.so.3) or absolute;
-# normalize its target to a pool path.
+# normalize its target lexically. Following a host symlink here would
+# look up the generator machine's library version in the snapshot.
 resolve_link() {
     case "$2" in
-        /*) realpath -m -- "$2";;
-        *)  realpath -m -- "/$(dirname "$1")/$2";;
+        /*) realpath -ms -- "$2";;
+        *)  realpath -ms -- "/$(dirname "$1")/$2";;
     esac
 }
 

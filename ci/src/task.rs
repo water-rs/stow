@@ -1916,7 +1916,7 @@ async fn run_phase(
         if output.status.code() == Some(101)
             && compiler.complete
             && !diagnostics.is_empty()
-            && !crate::failure::has_tool_failure(&output.stderr)
+            && !crate::failure::has_tool_failure(&output.stderr, &diagnostics)
         {
             return Ok(Some(crate::failure::FailureCandidate {
                 observation: stow_types::build_failure::CompilationFailure {
@@ -2528,6 +2528,8 @@ fn toolchain_env_names(target: &str, names: impl Iterator<Item = String>) -> Vec
         // passthrough is what `toolchain_grant_dirs` keys on to grant
         // the whole tree (its bin/ holds the PATH-resolved driver shims).
         "STOW_GLIBC_SYSROOT",
+        // The signed Nix host toolchain supplies bindgen's shared library.
+        "LIBCLANG_PATH",
         // The lock-extracted system-library root (stow#850): the
         // sandbox passes it through and `toolchain_grant_dirs` grants
         // read+exec on the tree. `CMAKE_PREFIX_PATH` is how CMake's
@@ -2693,8 +2695,20 @@ impl MsvcToolchain {
             }
             lookups.push(target);
         }
-        let env = stow_cli::msvc::developer_environment()?;
-        let grants = stow_cli::msvc::toolchain_grants(&lookups);
+        let mut env = stow_cli::msvc::developer_environment()?;
+        let mut grants = stow_cli::msvc::toolchain_grants(&lookups);
+        // clang-sys loads the host DLL even for ARM64 bindings. The
+        // resource headers live beside bin, outside the MSVC search paths.
+        if let Some(bin) = resolve_on_path("libclang.dll") {
+            if let Some(root) = bin.parent()
+                && let resources = root.join("lib/clang")
+                && resources.is_dir()
+            {
+                grants.push((resources, Access::READ, "Clang resource headers"));
+            }
+            env.push(("LIBCLANG_PATH".into(), bin.clone().into_os_string()));
+            grants.push((bin, Access::READ | Access::EXEC, "bindgen host libclang"));
+        }
         tracing::debug!(
             task_target = target,
             variables = env.len(),
@@ -4456,7 +4470,9 @@ checksum = "33"
         .await;
         assert!(
             output.status.success(),
-            "cargo build failed inside the sandbox:\n{}",
+            "cargo build failed inside the sandbox ({}):\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -4703,6 +4719,40 @@ checksum = "33"
         found
             .pop()
             .expect("the cargo registry holds no find-msvc-tools source")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bindgen_can_load_libclang_inside_the_phase_sandbox() {
+        smol::block_on(async {
+            let workspace = TempDir::new().unwrap();
+            let root = workspace.path();
+            std::fs::create_dir(root.join("src")).unwrap();
+            std::fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"clang-probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .unwrap();
+            std::fs::write(root.join("src/lib.rs"), "").unwrap();
+            std::fs::write(
+                root.join("build.rs"),
+                include_str!("../tests/fixtures/libclang_probe.rs"),
+            )
+            .unwrap();
+            let target_dir = TempDir::new().unwrap();
+            let host = host_triple();
+            let msvc = super::MsvcToolchain::resolve(&host).unwrap();
+            cargo_build_probe(
+                root,
+                target_dir.path(),
+                &msvc,
+                &host,
+                &[],
+                &[],
+                &cargo_home().unwrap(),
+            )
+            .await;
+        });
     }
 
     /// What a cross `-windows-msvc` task sees inside the phase sandbox.
