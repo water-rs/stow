@@ -660,7 +660,6 @@ async fn publication_write_cost(session_put: bool, artifact_count: usize) {
     }
     let session = stack.session(&unbounded());
     let signer = stack.signer();
-    let rustc = stow_types::identity::WireRustcVersion::parse("1.85.0").expect("rustc");
     for index in 0..2 {
         let plans = (0..artifact_count)
             .map(|offset| plan(&stack.root, index * artifact_count + offset))
@@ -688,9 +687,26 @@ async fn publication_write_cost(session_put: bool, artifact_count: usize) {
             rustc_full_version: None,
             provisional: false,
         };
+        let writes = stack.writes();
+        assert!(
+            stow_oci::push_records_with(
+                &session,
+                &stow_types::identity::WireRustcVersion::parse("1.85.0").expect("other rustc"),
+                &format!("task-{index}"),
+                stow_types::records::BuildRun {
+                    run_id: index as u64 + 1,
+                    run_attempt: 1
+                },
+                &records,
+                &sign_detached,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(stack.writes(), writes);
         stow_oci::push_records_with(
             &session,
-            &rustc,
+            &plans[0].rustc_version,
             &format!("task-{index}"),
             stow_types::records::BuildRun {
                 run_id: index as u64 + 1,
@@ -954,7 +970,7 @@ async fn independent_publishers_recover_without_re_signing() {
             };
             let published_records = stow_oci::push_records_with(
                 &session,
-                &stow_types::identity::WireRustcVersion::parse("1.85.0")?,
+                &plan.rustc_version,
                 &format!("task-{index}"),
                 stow_types::records::BuildRun {
                     run_id: index as u64 + 1,

@@ -165,6 +165,31 @@ fn read_bundle(bytes: &[u8], record: &ArtifactRecord) -> stow_types::error::Resu
     verify_oci_digest(&config_bytes, &manifest.config.digest).wrap_err("the signed config")?;
     let config: ArtifactBlobConfig =
         serde_json::from_slice(&config_bytes).wrap_err("parse the signed config")?;
+    if bundle_manifest.config != config
+        || record.output_instance.as_ref() != Some(&config.output_instance())
+        || record.compile_key != config.compile_key
+        || record.c_metadata != config.c_metadata
+        || record.extra_filename != config.extra_filename
+        || record.target != config.target
+        || record.rustc_version != config.rustc_version
+        || record.profile != config.profile
+        || record.emit != config.emit
+        || record.crate_name != config.crate_name
+        || record.version != config.crate_version
+        || record.features_json != config.features_json
+        || record.dependency_c_metadata_json != config.dependency_c_metadata_json
+        || record.dependency_identity()? != config.dependency_identity
+        || record.has_native != config.native.is_some()
+        || record.artifact_kind != config.kind
+        || record.crate_types != config.crate_types
+        || record.artifact_size != config.artifact_size
+    {
+        return Err(stow_types::stow_error!(
+            "signed config differs from the record for {}",
+            record.oci_reference
+        ));
+    }
+    config.published_dependencies()?;
     let signatures = bundle_manifest
         .sigstore_signatures
         .into_iter()

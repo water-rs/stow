@@ -4194,6 +4194,17 @@ mod tests {
             "a node already packed is not rewritten"
         );
 
+        for instance in [None, Some("0".repeat(64))] {
+            let mut stale = packed.clone();
+            stale.output_instance = instance;
+            assert!(stow_oci::pull_bundle(&session, &stale).await.is_err());
+        }
+        let mut stale = packed.clone();
+        stale
+            .dependency_task_ids
+            .push("unexpected-child".to_owned());
+        assert!(stow_oci::pull_bundle(&session, &stale).await.is_err());
+
         let retired = publish_retired_layout(
             &session,
             &plan,

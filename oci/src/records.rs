@@ -210,6 +210,20 @@ where
 {
     let tag = records_tag(rustc_version.as_str(), task_id, build);
     let reference = session.reference(&tag)?;
+    let policy = stow_types::records::Withdrawals::default();
+    if records
+        .artifacts
+        .iter()
+        .any(|record| &record.rustc_version != rustc_version || policy.excludes_record(record))
+        || records
+            .local_programs
+            .iter()
+            .any(|program| &program.node.rustc_version != rustc_version)
+    {
+        return Err(stow_types::stow_error!(
+            "cannot sign unbound or cross-compiler records for {task_id}"
+        ));
+    }
     let body = serde_json::to_vec(records)
         .map_err(|error| stow_types::stow_error!("encode records for {task_id}: {error}"))?;
     let layer = ImageLayer::new(body, RECORDS_ARTIFACT_TYPE.to_owned(), None);
