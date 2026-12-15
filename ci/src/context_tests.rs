@@ -133,11 +133,21 @@ fn publish_manifest(reg: &Path, fixture: &Fixture, manifest: &Value) -> String {
 }
 
 fn publish_manifest_source(reg: &Path, fixture: &Fixture, manifest: &Value, lib: &str) -> String {
+    publish_archive(reg, fixture, manifest, lib, None)
+}
+
+fn publish_archive(
+    reg: &Path,
+    fixture: &Fixture,
+    manifest: &Value,
+    lib: &str,
+    lock: Option<&str>,
+) -> String {
     let build_script = manifest["package"]["build"].as_str().or_else(|| {
         (!fixture.build_deps.is_empty() && manifest["package"]["build"] != json!(false))
             .then_some("build.rs")
     });
-    let cksum = write_crate_tarball(reg, fixture, manifest, lib, build_script);
+    let cksum = write_crate_tarball(reg, fixture, manifest, lib, build_script, lock);
 
     // The index line's deps are the manifest's own tables, so the two
     // can never disagree: a bare version is the caret requirement cargo
@@ -225,6 +235,7 @@ fn write_crate_tarball(
     manifest: &Value,
     lib: &str,
     build_script: Option<&str>,
+    lock: Option<&str>,
 ) -> String {
     let tarball = reg.join(format!("{}-{}.crate", fixture.name, fixture.version));
     let file = std::fs::File::create(&tarball).expect("create crate tarball");
@@ -248,6 +259,12 @@ fn write_crate_tarball(
         format!("{}-{}/src/lib.rs", fixture.name, fixture.version),
         lib.to_owned(),
     );
+    if let Some(lock) = lock {
+        append(
+            format!("{}-{}/Cargo.lock", fixture.name, fixture.version),
+            lock.to_owned(),
+        );
+    }
     if let Some(script_path) = build_script {
         append(
             format!("{}-{}/{script_path}", fixture.name, fixture.version),
@@ -804,6 +821,56 @@ fn own_dep_summary(own: &crate::dep_scan::PhaseOwnUnit) -> BTreeSet<String> {
             format!("{} [{}] {:?}", unit.name, unit.features.join(","), key.side)
         })
         .collect()
+}
+
+#[test]
+fn a_yanked_inactive_dependency_is_resolved_without_becoming_a_unit() {
+    let (home, reg) = registry_home();
+    let scratch = tempfile::tempdir().unwrap();
+    let fixture = |name| Fixture {
+        name,
+        version: "1.0.229",
+        deps: vec![],
+        build_deps: vec![],
+        features: &[],
+        proc_macro: false,
+    };
+    let checksum = publish(&reg, &fixture("serde_derive"));
+    let core = fixture("serde_core");
+    let manifest = fixture_manifest(&core, &[("cfg(any())", "serde_derive", "=1.0.229", &[])]);
+    let lock = toml_document(&json!({
+        "version": 4,
+        "package": [{
+            "name": "serde_derive",
+            "version": "1.0.229",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "checksum": checksum
+        }]
+    }));
+    publish_archive(&reg, &core, &manifest, "", Some(&lock));
+    let consumer = consumer_project(
+        scratch.path(),
+        &json!({"serde_core": "=1.0.229"}),
+        &json!({}),
+    );
+    let task = payload_for(&request_for(
+        &resolve_requests(home.path(), &consumer),
+        "serde_core",
+    ));
+    assert_eq!(
+        task.dependency_subgraph.nodes,
+        [] as [stow_types::api::SubgraphNode; 0]
+    );
+    let path = reg.join("index/se/rd/serde_derive");
+    let mut entry: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    entry["yanked"] = json!(true);
+    std::fs::write(path, serde_json::to_vec(&entry).unwrap()).unwrap();
+    smol::block_on(async {
+        let (_root, workspace) = wrapper_workspace(&reg, &task).await;
+        verify(home.path(), &task, &workspace)
+            .await
+            .expect("fetch and verify every phase");
+    });
 }
 
 /// The scan's own-unit lookup (`dep_scan::phase_own_units`) on real

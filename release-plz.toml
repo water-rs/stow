@@ -19,6 +19,8 @@ git_tag_name = "stow-cli/v{{ version }}"
 
 [[package]]
 name = "stow-edge"
+# Both tools ship from the platform tag the edge dispatches.
+changelog_include = ["stow-build", "stow-admin"]
 publish = false
 git_only = true
 git_release_enable = false
