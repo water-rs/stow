@@ -1087,9 +1087,10 @@ impl Watcher<'_> {
         // The cap in force is the operator's to set, so a stall is
         // judged against it rather than against any fixed pool size.
         let (status, caps) = futures_util::join!(
-            self.edge.get_json::<AdminStatus>("/api/v1/admin/status"),
             self.edge
-                .get_json::<DispatchCaps>("/api/v1/admin/dispatch-cap"),
+                .get_json_retried::<AdminStatus>("/api/v1/admin/status", Backoff::new()),
+            self.edge
+                .get_json_retried::<DispatchCaps>("/api/v1/admin/dispatch-cap", Backoff::new()),
         );
         let status = status.map_err(|error| error.to_string())?;
         let caps = caps.map_err(|error| error.to_string())?;

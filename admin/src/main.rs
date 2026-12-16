@@ -541,6 +541,17 @@ pub(crate) struct Edge {
     version_override: Option<String>,
 }
 
+/// Preserve the HTTP response carried by endpoint errors when a request
+/// runs under the timeout middleware.
+fn transport_error(
+    error: zenwave::middleware::MiddlewareError<zenwave::Error, zenwave::timeout::TimeoutError>,
+) -> zenwave::Error {
+    match error {
+        zenwave::middleware::MiddlewareError::Endpoint(error) => error,
+        zenwave::middleware::MiddlewareError::Middleware(error) => error.into(),
+    }
+}
+
 impl Edge {
     /// Resolve `STOW_EDGE_URL` and the credential source: Actions OIDC
     /// when the runtime advertises it, else the operator token held in
@@ -605,49 +616,37 @@ impl Edge {
         }
     }
 
-    /// `GET` an edge path and decode its JSON body.
+    /// Read once, including when probing for an uninitialized scheduler.
     pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
     ) -> stow_types::error::Result<T> {
-        let url = format!("{}{path}", self.base);
-        let bearer = self.bearer().await?;
-        let mut client = zenwave::client().timeout(REQUEST_TIMEOUT);
-        let request = client
-            .get(&url)
-            .and_then(|request| request.header("Authorization", format!("Bearer {bearer}")))
-            .and_then(|request| match &self.version_override {
-                Some(value) => request.header(VERSION_OVERRIDES_HEADER, value.clone()),
-                None => Ok(request),
-            })
-            .map_err(|error| stow_error!("GET {url}: {error}"))?;
-        let response = request
-            .await
-            .map_err(|error| stow_error!("GET {url}: {error}"))?;
-        response
-            .error_for_status()
-            .await
-            .map_err(|error| stow_error!("GET {url}: {error}"))?
-            .into_json()
-            .await
-            .map_err(|error| stow_error!("decode {url}: {error}"))
+        self.read_json(path, None).await
     }
 
-    /// `get_json` under `backoff` — the watch's scheduler read retries
-    /// a transient status or transport cut the way `github::send_get`
-    /// does: a bounded budget, the answer's `Retry-After` honored, and
-    /// the last refusal surfacing once the budget is spent (stow#853).
-    /// The request is rebuilt each attempt because a minted bearer is
-    /// per-request.
+    /// Retry an interrupted GET, including a cut after the response headers.
+    /// Mint a fresh bearer per attempt. A complete but invalid document is
+    /// a schema error and must surface immediately.
     pub(crate) async fn get_json_retried<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
-        mut backoff: Backoff,
+        backoff: Backoff,
     ) -> stow_types::error::Result<T> {
+        self.read_json(path, Some(backoff)).await
+    }
+
+    async fn read_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        mut backoff: Option<Backoff>,
+    ) -> stow_types::error::Result<T> {
+        let url = format!("{}{path}", self.base);
         loop {
-            let url = format!("{}{path}", self.base);
             let bearer = self.bearer().await?;
-            let mut client = zenwave::client().timeout(REQUEST_TIMEOUT);
+            let mut client = zenwave::endpoint::WithMiddleware::new(
+                zenwave::client(),
+                zenwave::Timeout::new(REQUEST_TIMEOUT),
+            );
             let request = client
                 .get(&url)
                 .and_then(|request| request.header("Authorization", format!("Bearer {bearer}")))
@@ -656,37 +655,49 @@ impl Edge {
                     None => Ok(request),
                 })
                 .map_err(|error| stow_error!("GET {url}: {error}"))?;
-            match request.await {
-                Ok(response) => {
-                    if !is_transient_status(response.status().as_u16()) {
-                        return response
-                            .error_for_status()
-                            .await
-                            .map_err(|error| stow_error!("GET {url}: {error}"))?
-                            .into_json()
-                            .await
-                            .map_err(|error| stow_error!("decode {url}: {error}"));
+            let (error, retry_after) = match request.await.map_err(transport_error) {
+                Ok(response) if response.status().is_success() => {
+                    match response.into_bytes().await {
+                        Ok(bytes) => {
+                            return serde_json::from_slice(&bytes)
+                                .map_err(|error| stow_error!("decode {url}: {error}"));
+                        }
+                        Err(error) => (error.to_string(), None),
                     }
+                }
+                Ok(response) => {
+                    let status = response.status().as_u16();
                     let retry_after = retry_after_hint(response.headers());
-                    let status = response.status();
-                    let Some(wait) = backoff.next_wait(retry_after) else {
-                        let error = response
-                            .error_for_status()
-                            .await
-                            .expect_err("a transient status is an error status");
+                    let error = response
+                        .error_for_status()
+                        .await
+                        .err()
+                        .map_or_else(|| format!("HTTP {status}"), |error| error.to_string());
+                    if !is_transient_status(status) {
                         return Err(stow_error!("GET {url}: {error}"));
-                    };
-                    tracing::warn!(%status, wait = ?wait, "edge read transient; retrying");
-                    tokio::time::sleep(wait).await;
+                    }
+                    (error, retry_after)
                 }
                 Err(error) => {
-                    let Some(wait) = backoff.next_wait(None) else {
+                    if let zenwave::Error::Http { status, .. } = &error
+                        && !is_transient_status(status.as_u16())
+                    {
                         return Err(stow_error!("GET {url}: {error}"));
-                    };
-                    tracing::warn!(%error, wait = ?wait, "edge read cut; retrying");
-                    tokio::time::sleep(wait).await;
+                    }
+                    let retry_after = error
+                        .response()
+                        .and_then(|response| retry_after_hint(response.headers()));
+                    (error.to_string(), retry_after)
                 }
-            }
+            };
+            let Some(wait) = backoff
+                .as_mut()
+                .and_then(|budget| budget.next_wait(retry_after))
+            else {
+                return Err(stow_error!("GET {url}: {error}"));
+            };
+            tracing::warn!(%url, %error, ?wait, "edge GET transient; retrying");
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -810,14 +821,7 @@ impl Edge {
             })
             .and_then(|request| request.json_body(body))
             .map_err(|error| stow_error!("POST {url}: {error}"))?;
-        // The timeout middleware wraps the endpoint's `zenwave::Error`
-        // in `MiddlewareError`; the send's outcome stays typed either
-        // way — the endpoint half verbatim, the timeout as
-        // `Error::Timeout`, the same variant zenwave maps it to.
-        Ok(request.await.map_err(|error| match error {
-            zenwave::middleware::MiddlewareError::Endpoint(error) => error,
-            zenwave::middleware::MiddlewareError::Middleware(error) => error.into(),
-        }))
+        Ok(request.await.map_err(transport_error))
     }
 
     /// [`post_send`](Self::post_send) plus the 2xx status guard most
@@ -1865,6 +1869,90 @@ mod tests {
         })
         .expect("run drives the future");
         std::fs::remove_file(&path).expect("remove probe file");
+    }
+
+    fn interrupted_status() -> crate::test_server::Step {
+        crate::test_server::Step::Stall {
+            status: 200,
+            body: r#"{"ready":1"#,
+            content_length: 64,
+        }
+    }
+
+    #[tokio::test]
+    async fn edge_get_retries_interrupted_body() {
+        use crate::test_server::{Loopback, Step};
+        let server = Loopback::start(vec![
+            interrupted_status(),
+            Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: r#"{"ready":2}"#,
+            },
+        ])
+        .await;
+        let status: serde_json::Value = super::Edge::for_test(server.url.clone())
+            .get_json_retried("/api/v1/admin/status", super::Backoff::new())
+            .await
+            .expect("complete second body");
+        assert_eq!(status["ready"], 2);
+        assert_eq!(server.join().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn edge_get_shares_one_budget_across_status_and_body_failures() {
+        use crate::test_server::{Loopback, Step};
+        let server = Loopback::start(vec![
+            Step::Respond {
+                status: 503,
+                retry_after: None,
+                body: "busy",
+            },
+            Step::Drop,
+            interrupted_status(),
+            interrupted_status(),
+            Step::Respond {
+                status: 200,
+                retry_after: None,
+                body: "{}",
+            },
+        ])
+        .await;
+        let error = super::Edge::for_test(server.url.clone())
+            .get_json_retried::<serde_json::Value>("/api/v1/admin/status", super::Backoff::new())
+            .await
+            .expect_err("budget exhausted");
+        assert!(error.to_string().contains("/api/v1/admin/status"));
+        assert_eq!(server.join().await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn edge_get_rejects_complete_invalid_json_and_permanent_refusals() {
+        use crate::test_server::{Loopback, Step};
+        for (status, expected) in [(200, "decode"), (403, "403")] {
+            let server = Loopback::start(vec![
+                Step::Respond {
+                    status,
+                    retry_after: None,
+                    body: r#"{"ready":1"#,
+                },
+                Step::Respond {
+                    status: 200,
+                    retry_after: None,
+                    body: "{}",
+                },
+            ])
+            .await;
+            let error = super::Edge::for_test(server.url.clone())
+                .get_json_retried::<serde_json::Value>(
+                    "/api/v1/admin/dispatch-cap",
+                    super::Backoff::new(),
+                )
+                .await
+                .expect_err("permanent failure");
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(server.join().await.len(), 1);
+        }
     }
 
     #[tokio::test]
