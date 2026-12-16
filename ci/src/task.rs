@@ -3889,11 +3889,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn inactive_parent_requires_a_unique_yanked_release_bound_to_the_active_child() {
+    fn serde_conflict(name: &str, version: &str) -> (BuildTaskPayload, String) {
         let mut task = task_with_features(&[]);
-        task.crate_name = "hashbrown".parse().unwrap();
-        task.version = "0.16.1".parse().unwrap();
+        task.crate_name = name.parse().unwrap();
+        task.version = version.parse().unwrap();
         task.dependency_subgraph = leaf_pins(vec![SubgraphNode {
             crate_name: "serde_core".parse().unwrap(),
             version: "1.0.229".parse().unwrap(),
@@ -3903,35 +3902,47 @@ mod tests {
             deps: Vec::new(),
             profile: task.profile,
         }]);
+        let release = serde_json::json!({"name":"serde","vers":"1.0.229","yanked":true,
+            "deps":[{"name":"serde_core","req":"=1.0.229","kind":"normal","optional":false}]})
+        .to_string();
+        (task, release)
+    }
+
+    fn extend_serde_lock(
+        task: &BuildTaskPayload,
+        message: &str,
+        body: &str,
+        lock: &str,
+    ) -> Option<String> {
+        smol::block_on(stow_types::wrapper::extend_resolution_lock(
+            task,
+            message,
+            lock,
+            async |name| {
+                assert_eq!(name.as_str(), "serde");
+                Ok(body.to_owned())
+            },
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn inactive_parent_requires_a_unique_yanked_release_bound_to_the_active_child() {
+        let (mut task, release) = serde_conflict("hashbrown", "0.16.1");
         let diagnostic = r#"error: failed to select a version for `serde_core`.
     ... required by package `serde v1.0.220`
     ... which satisfies dependency `serde = "^1.0.220"` of package `hashbrown v0.16.1`
 versions that meet the requirements `=1.0.220` are: 1.0.220
   previously selected package `serde_core v1.0.229`"#;
-        let release = serde_json::json!({"name":"serde","vers":"1.0.229","yanked":true,
-            "deps":[{"name":"serde_core","req":"=1.0.229","kind":"normal","optional":false}]})
-        .to_string();
         let lock = wrapper_lockfile(&task, &"ab".repeat(32), None).unwrap();
-        let extend = |task: &BuildTaskPayload, message: &str, body: &str, lock: &str| {
-            smol::block_on(stow_types::wrapper::extend_resolution_lock(
-                task,
-                message,
-                lock,
-                async |name| {
-                    assert_eq!(name.as_str(), "serde");
-                    Ok(body.to_owned())
-                },
-            ))
-            .unwrap()
-        };
-        let updated = extend(&task, diagnostic, &release, &lock).unwrap();
+        let updated = extend_serde_lock(&task, diagnostic, &release, &lock).unwrap();
         let parsed = toml::from_str(&updated).unwrap();
         assert_eq!(
             lockfile_package(&parsed, "serde").unwrap()["version"].as_str(),
             Some("1.0.229")
         );
         assert_eq!(
-            extend(
+            extend_serde_lock(
                 &task,
                 diagnostic.strip_prefix("error: ").unwrap(),
                 &release,
@@ -3939,7 +3950,7 @@ versions that meet the requirements `=1.0.220` are: 1.0.220
             ),
             Some(updated.clone())
         );
-        assert!(extend(&task, diagnostic, &release, &updated).is_none());
+        assert!(extend_serde_lock(&task, diagnostic, &release, &updated).is_none());
         for body in [
             release.replace("true", "false"),
             release.replace("=1.0.229", "^1.0.229"),
@@ -3957,7 +3968,7 @@ versions that meet the requirements `=1.0.220` are: 1.0.220
             ]
             .join("\n"),
         ] {
-            assert!(extend(&task, diagnostic, &body, &lock).is_none());
+            assert!(extend_serde_lock(&task, diagnostic, &body, &lock).is_none());
         }
         for invalid in [
             diagnostic.replace("hashbrown v0.16.1", "hashbrown v0.16.0"),
@@ -3965,10 +3976,44 @@ versions that meet the requirements `=1.0.220` are: 1.0.220
             diagnostic.replace("^1.0.220", "^2.0.0"),
             diagnostic.replace("serde v1.0.220", "serde v2.0.0"),
         ] {
-            assert!(extend(&task, &invalid, &release, &lock).is_none());
+            assert!(extend_serde_lock(&task, &invalid, &release, &lock).is_none());
         }
         task.preserve_lockfile = true;
-        assert!(extend(&task, diagnostic, &release, &lock).is_none());
+        assert!(extend_serde_lock(&task, diagnostic, &release, &lock).is_none());
+    }
+
+    #[test]
+    fn inactive_chain_reaches_an_exact_locked_child_of_an_active_package() {
+        let indirect = r#"error: failed to select a version for `serde_derive`.
+    ... required by package `serde v1.0.200`
+    ... which satisfies dependency `serde = "^1.0.200"` of package `zbus v5.19.0`
+    ... which satisfies dependency `zbus = "^5.19.0"` of package `dark-light v3.0.0`
+  previously selected package `serde_derive v1.0.229`
+    ... which satisfies dependency `serde_derive = "=1.0.229"` (locked to 1.0.229) of package `serde_core v1.0.229`"#;
+        let (nested, release) = serde_conflict("dark-light", "3.0.0");
+        let nested_lock = wrapper_lockfile(&nested, &"ab".repeat(32), None).unwrap();
+        let derive = r#"error: failed to select a version for the requirement `serde_derive = "=1.0.229"`
+  version 1.0.229 is yanked
+required by package `serde_core v1.0.229`"#;
+        let locked = extend_serde_lock(&nested, derive, &release, &nested_lock).unwrap();
+        let resolved = extend_serde_lock(&nested, indirect, &release, &locked).unwrap();
+        let parsed = toml::from_str(&resolved).unwrap();
+        for name in ["serde", "serde_core", "serde_derive"] {
+            assert_eq!(
+                lockfile_package(&parsed, name).unwrap()["version"].as_str(),
+                Some("1.0.229")
+            );
+        }
+        for invalid in [
+            indirect.replace("dark-light v3.0.0", "dark-light v3.0.1"),
+            indirect.replace("zbus v5.19.0", "zbus v5.18.0"),
+            indirect.replace("serde_core v1.0.229", "serde_core v1.0.228"),
+            indirect.replace("locked to 1.0.229", "locked to 1.0.228"),
+            indirect.replace("=1.0.229", "^1.0.229"),
+            indirect.replace("zbus =", "other ="),
+        ] {
+            assert!(extend_serde_lock(&nested, &invalid, &release, &locked).is_none());
+        }
     }
 
     #[test]
