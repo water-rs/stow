@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/water-rs/stow/compare/v0.23.2...v0.24.0) - 2026-12-16
+
+### Fixed
+
+- *(types)* [**breaking**] check runner hosts and resolve historical graphs for the current runner
+- *(scheduler)* propagate target spellings across shared and retained dependencies
+- *(ci)* lock only exact yanked dependencies required by Cargo
+- *(ci)* retain registry pins for inactive yanked dependencies
+- *(stow-cli)* resolve miss graphs under the runner host and original Cargo invocation
+
+### Other
+
+- Merge pull request #1995 from water-rs/fix/context-tools
+- *(ci)* build the three context tools together in a private directory
+- Merge pull request #1993 from water-rs/fix/drain-host
+
 ## [0.23.2](https://github.com/water-rs/stow/compare/v0.23.1...v0.23.2) - 2026-12-15
 
 ### Fixed

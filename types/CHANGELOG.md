@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0](https://github.com/water-rs/stow/compare/types/v0.24.0...types/v0.25.0) - 2026-12-16
+
+### Fixed
+
+- *(types)* [**breaking**] check runner hosts and resolve historical graphs for the current runner
+- *(scheduler)* propagate target spellings across shared and retained dependencies
+- *(types)* skip directory aliases and absent non-archives in library searches
+- *(stow-types)* resolve library aliases inside native search directories
+
+### Other
+
+- Merge pull request #1988 from water-rs/fix/native-aliases
+
 ## [0.24.0](https://github.com/water-rs/stow/compare/types/v0.23.0...types/v0.24.0) - 2026-12-15
 
 ### Fixed
