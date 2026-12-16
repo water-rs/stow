@@ -794,7 +794,7 @@ pub struct MintedPass {
 /// A tree whose shape and identity keys have been checked. The borrow
 /// keeps those facts valid across the log append and subsequent merge.
 pub(super) struct ValidatedSubmission<'a> {
-    tree: &'a SubmissionTree,
+    pub(super) tree: std::borrow::Cow<'a, SubmissionTree>,
     ids: Vec<IdKeys>,
     /// Existing, met edges proving a retained node still has all its shapes.
     covered: std::collections::HashSet<IdKey>,
@@ -808,11 +808,21 @@ impl<'a> ValidatedSubmission<'a> {
     /// breaking any could only fail on a runner.
     pub(super) fn new(tree: &'a SubmissionTree) -> Result<Self, QueueError> {
         // The shape check first: the agreement walk needs deps in range.
-        let validated = Self::logged(tree)?;
+        let validated = Self::admitting(tree)?;
         tree.ensure_stable_rustc_versions()
             .and_then(|()| tree.ensure_closure_agreement())
             .and_then(|()| tree.ensure_target_side_keys())
             .and_then(|()| tree.ensure_context_coherence())
+            .map_err(|error| QueueError::Invariant(error.to_string()))?;
+        Ok(validated)
+    }
+
+    /// Normalize incoming and backlogged trees before the log append.
+    /// Replay uses the exact requirements that were logged.
+    pub(super) fn admitting(tree: &'a SubmissionTree) -> Result<Self, QueueError> {
+        let mut validated = Self::logged(tree)?;
+        validated.tree = tree
+            .with_required_spellings()
             .map_err(|error| QueueError::Invariant(error.to_string()))?;
         Ok(validated)
     }
@@ -824,7 +834,7 @@ impl<'a> ValidatedSubmission<'a> {
     pub(super) fn logged(tree: &'a SubmissionTree) -> Result<Self, QueueError> {
         Ok(Self {
             covered: std::collections::HashSet::new(),
-            tree,
+            tree: std::borrow::Cow::Borrowed(tree),
             ids: Graph::validate_tree(tree)?,
         })
     }
@@ -1736,6 +1746,51 @@ pub(super) const COMPACT_FLOOR: usize = 1_024;
 
 /// Merge, publish and the claim gate.
 impl Graph {
+    /// Task identity excludes invocation spelling. A new parent can
+    /// reference a stronger occurrence in this batch or the live graph.
+    /// Every tree carries its complete closure, so applying these seeds
+    /// before walking parents also covers shared ancestors.
+    pub(super) fn inherit_spellings(
+        &self,
+        trees: &mut [ValidatedSubmission<'_>],
+    ) -> Result<(), QueueError> {
+        let mut explicit = std::collections::HashSet::new();
+        if trees.len() > 1 {
+            for tree in trees.iter() {
+                for (sub, keys) in tree.tree.nodes.iter().zip(&tree.ids) {
+                    if !sub.host_side && sub.explicit_spelling == ExplicitSpelling::KeysApart {
+                        explicit.insert(keys.key);
+                    }
+                }
+            }
+        }
+        for tree in trees {
+            let mut changed = false;
+            for (index, keys) in tree.ids.iter().enumerate() {
+                let sub = &tree.tree.nodes[index];
+                if !sub.host_side
+                    && sub.explicit_spelling != ExplicitSpelling::KeysApart
+                    && (explicit.contains(&keys.key)
+                        || self
+                            .find_key(keys.key)
+                            .is_some_and(|ix| self.node(ix).flags.explicit()))
+                {
+                    tree.tree.to_mut().nodes[index].explicit_spelling = ExplicitSpelling::KeysApart;
+                    changed = true;
+                }
+            }
+            if changed
+                && let std::borrow::Cow::Owned(updated) = tree
+                    .tree
+                    .with_required_spellings()
+                    .map_err(|error| QueueError::Invariant(error.to_string()))?
+            {
+                tree.tree = std::borrow::Cow::Owned(updated);
+            }
+        }
+        Ok(())
+    }
+
     /// The published rows a merge of `validated` reads, added to
     /// `needs`: the key of every tree node the graph does not hold yet
     /// and every dependency of such a node, plus retained publications
@@ -1774,7 +1829,22 @@ impl Graph {
         };
         for (sub, keys) in tree.nodes.iter().zip(ids.iter()) {
             if let Some(ix) = self.find_key(keys.key) {
-                if self.node(ix).status == Status::Published && !covered.contains(&keys.key) {
+                if self.strengthens(ix, sub) {
+                    // A met native edge proves nothing about the newly
+                    // required target shape. Host deps of this owner may
+                    // also need the second invocation.
+                    covered.remove(&keys.key);
+                    self.want_published(needs, keys.key, || slice_of(sub));
+                    for edge in self.edge_range(ix) {
+                        let child = self.node(self.edges.dep(edge));
+                        if child.flags.host() {
+                            self.want_published(needs, child.key, || {
+                                Some((child.target, child.rustc))
+                            });
+                        }
+                    }
+                } else if self.node(ix).status == Status::Published && !covered.contains(&keys.key)
+                {
                     self.want_published(needs, keys.key, || slice_of(sub));
                 }
                 continue;
@@ -1816,12 +1886,19 @@ impl Graph {
             .map_or_else(|| base.mask(key, slice), Ok)
     }
 
+    fn strengthens(&self, ix: u32, sub: &SubmissionNode) -> bool {
+        !sub.host_side
+            && !self.node(ix).flags.explicit()
+            && sub.explicit_spelling == ExplicitSpelling::KeysApart
+    }
+
     // Owners keep a published dependency alive after the index retires it.
     // Reuse its edges, but restore queue state only on a validated submission
     // that supplies its dependency digest again.
     fn needs_rebuild(
         &self,
         ix: u32,
+        sub: &SubmissionNode,
         key: &IdKey,
         base: &mut impl PublishedSource,
     ) -> Result<bool, QueueError> {
@@ -1830,7 +1907,11 @@ impl Graph {
             return Ok(false);
         }
         let mask = self.published_mask(key, base, || Some((node.target, node.rustc)))?;
-        let own = self.own_mask(ix);
+        let own = if self.strengthens(ix, sub) {
+            self.targets[usize::from(node.target)].own_masks[0][1]
+        } else {
+            self.own_mask(ix)
+        };
         Ok(mask & own != own)
     }
 
@@ -1869,8 +1950,8 @@ impl Graph {
     /// Merge one submission tree by task id. `now` is unix ms.
     ///
     /// A node id commits to its subtree: an existing id's edge set is
-    /// never rewritten — the merge only ever raises `downloads` and
-    /// `priority` on it. New nodes are born gated; each edge's `met`
+    /// never rewritten. Spelling requirements, downloads and priority
+    /// can increase. New nodes are born gated; each edge's `met`
     /// answers against the published-shape masks at insert. A node
     /// whose own shapes are already published is born published: it
     /// stays only as long as a node of this tree depends on it.
@@ -1895,9 +1976,14 @@ impl Graph {
         let mut node_ixs = Vec::with_capacity(tree.nodes.len());
         let mut is_fresh = Vec::with_capacity(tree.nodes.len());
         let mut fresh = Vec::new();
+        let mut strengthened = BTreeSet::new();
         for (sub, keys) in tree.nodes.iter().zip(ids) {
             if let Some(ix) = self.find_key(keys.key) {
-                if !covered.contains(&keys.key) && self.needs_rebuild(ix, &keys.key, base)? {
+                if self.strengthens(ix, sub) {
+                    self.edit_flags(ix, Flags::require_explicit);
+                    strengthened.insert(ix);
+                }
+                if !covered.contains(&keys.key) && self.needs_rebuild(ix, sub, &keys.key, base)? {
                     let priority_id = self.priorities.intern(priority);
                     let slot = self.alloc_state(State::new(now, now, priority_id, sub.downloads));
                     let node = self.node_mut(ix);
@@ -1975,6 +2061,10 @@ impl Graph {
         for (sub_at, sub) in tree.nodes.iter().enumerate() {
             if is_fresh[sub_at] {
                 self.merge_edges(tree, ids, &node_ixs, sub, node_ixs[sub_at], base)?;
+            } else if !strengthened.is_empty()
+                && (strengthened.contains(&node_ixs[sub_at]) || !sub.deps.is_empty())
+            {
+                self.strengthen_edges(node_ixs[sub_at], &strengthened, base)?;
             }
         }
         // A node born published that nothing in the tree depends on
@@ -2077,7 +2167,9 @@ impl Graph {
             let Some(ix) = self.find_key(keys.key) else {
                 return Ok(true);
             };
-            if !covered.contains(&keys.key) && self.needs_rebuild(ix, &keys.key, base)? {
+            if self.strengthens(ix, sub)
+                || (!covered.contains(&keys.key) && self.needs_rebuild(ix, sub, &keys.key, base)?)
+            {
                 return Ok(true);
             }
             if !self.node(ix).status.has_state() {
@@ -2091,6 +2183,65 @@ impl Graph {
         Ok(false)
     }
 
+    fn edge_requirement(&self, owner: u32, dep: u32) -> u8 {
+        let owner = self.node(owner);
+        let child = self.node(dep);
+        let spelling = |flags: Flags| {
+            if flags.explicit() {
+                ExplicitSpelling::KeysApart
+            } else {
+                ExplicitSpelling::KeysAsNative
+            }
+        };
+        let (invocations, _) = queue::dep_edge_requirements(
+            &self.targets[usize::from(owner.target)].name,
+            owner.flags.host(),
+            spelling(owner.flags),
+            &self.targets[usize::from(child.target)].name,
+            child.flags.host(),
+            spelling(child.flags),
+        );
+        required_shape_mask(child.flags.host(), invocations)
+    }
+
+    /// Monotonic changes to the shapes of retained edges. A target
+    /// dependency follows its own requirements. Host dependencies follow
+    /// the invocation spellings of their owner.
+    fn strengthen_edges(
+        &mut self,
+        owner: u32,
+        strengthened: &BTreeSet<u32>,
+        base: &mut impl PublishedSource,
+    ) -> Result<(), QueueError> {
+        let mut changed = false;
+        for edge in self.edge_range(owner) {
+            let dep = self.edges.dep(edge);
+            let child = self.node(dep);
+            let host = child.flags.host();
+            if !strengthened.contains(&if host { owner } else { dep }) {
+                continue;
+            }
+            let required = self.edge_requirement(owner, dep);
+            if self.edges.required(edge) & required == required {
+                continue;
+            }
+            let mask =
+                self.published_mask(&child.key, base, || Some((child.target, child.rustc)))?;
+            self.edges.require(edge, required);
+            let required = self.edges.required(edge);
+            if self.edges.met(edge) && mask & required != required {
+                self.edges.set_met(edge, false);
+                self.node_mut(owner).unmet += 1;
+                changed = true;
+            }
+            self.touch_edge(u32::try_from(edge).expect("edge indexes fit u32"));
+        }
+        if changed {
+            self.refresh_blocked(owner);
+        }
+        Ok(())
+    }
+
     /// One fresh node's edge list — `merge`'s second pass.
     fn merge_edges(
         &mut self,
@@ -2101,11 +2252,6 @@ impl Graph {
         owner: u32,
         base: &mut impl PublishedSource,
     ) -> Result<(), QueueError> {
-        let owner_explicit = if sub.explicit_spelling == ExplicitSpelling::KeysApart {
-            ExplicitSpelling::KeysApart
-        } else {
-            ExplicitSpelling::KeysAsNative
-        };
         let edges_start = u32::try_from(self.edges.len())
             .map_err(|_| QueueError::Invariant("edge count overflows u32".into()))?;
         let mut unmet = 0u16;
@@ -2113,15 +2259,7 @@ impl Graph {
         for &dep_at in &sub.deps {
             let dep_sub = &tree.nodes[dep_at as usize];
             let dep_ix = node_ixs[dep_at as usize];
-            let (invocations, _shapes) = queue::dep_edge_requirements(
-                sub.target.as_str(),
-                sub.host_side,
-                owner_explicit,
-                dep_sub.target.as_str(),
-                dep_sub.host_side,
-                dep_sub.explicit_spelling,
-            );
-            let required = required_shape_mask(dep_sub.host_side, invocations);
+            let required = self.edge_requirement(owner, dep_ix);
             let published = self.published_mask(&ids[dep_at as usize].key, base, || {
                 self.slice_lookup(dep_sub.target.as_str(), dep_sub.rustc_version.as_str())
             })?;
@@ -6354,7 +6492,8 @@ impl Graph {
         tree: &SubmissionTree,
         now: i64,
     ) -> Result<MergeReport, QueueError> {
-        let validated = ValidatedSubmission::new(tree)?;
+        let mut validated = ValidatedSubmission::new(tree)?;
+        self.inherit_spellings(std::slice::from_mut(&mut validated))?;
         let table = std::mem::take(&mut self.test_published);
         let report = self.merge_validated(&validated, now, &mut TestTable(&table));
         self.test_published = table;
@@ -8271,6 +8410,70 @@ mod tests {
         graph.compact();
         assert_eq!(graph.sizes().0, 0);
         assert_eq!(graph.edges.len(), 0);
+    }
+
+    #[test]
+    fn a_new_owner_inherits_the_strongest_shared_dependency_spelling() {
+        let mut graph = Graph::default();
+        let mut leaf = chain();
+        leaf.nodes.truncate(1);
+        leaf.roots = vec![0];
+        leaf.nodes[0].explicit_spelling = ExplicitSpelling::KeysApart;
+        let weak = chain();
+        let mut batch = [&weak, &leaf].map(|tree| super::ValidatedSubmission::new(tree).unwrap());
+        graph.inherit_spellings(&mut batch).unwrap();
+        assert!(
+            batch[0]
+                .tree
+                .nodes
+                .iter()
+                .all(|node| node.explicit_spelling == ExplicitSpelling::KeysApart)
+        );
+        graph.merge(&leaf, 0).unwrap();
+        graph.merge(&weak, 1).unwrap();
+        for name in ["c", "b", "a"] {
+            assert!(
+                graph
+                    .node(graph.node_ix(&id(name)).unwrap())
+                    .flags
+                    .explicit()
+            );
+        }
+    }
+
+    #[test]
+    fn corrected_spelling_requeues_missing_shapes_and_gates_existing_owners() {
+        let mut graph = Graph::default();
+        let mut tree = chain();
+        graph.merge(&tree, 0).unwrap();
+        publish(&mut graph, "c");
+        publish(&mut graph, "b");
+        assert!(is_ready(&graph, "a"));
+
+        tree.nodes[0].explicit_spelling = ExplicitSpelling::KeysApart;
+        let report = graph.merge(&tree, 1).unwrap();
+        assert_eq!(report.inserted, 2);
+        assert_eq!(report.digests.len(), 2);
+        assert!(is_ready(&graph, "c"));
+        assert!(!is_ready(&graph, "b"));
+        assert!(!is_ready(&graph, "a"));
+        graph.merge(&chain(), 2).unwrap();
+        for name in ["c", "b", "a"] {
+            let ix = graph.node_ix(&id(name)).unwrap();
+            assert!(graph.node(ix).flags.explicit());
+            assert!(is_ready(&graph, name));
+            let live = graph.slice_generation(TARGET, RUSTC).unwrap();
+            let rows = [UnitKind::Linked, UnitKind::Unlinked].map(|kind| {
+                let mut row = published_row(name, kind);
+                row.unit_shape.invocation = UnitInvocation::Target;
+                row
+            });
+            graph.apply_slice_report(TARGET, RUSTC, Some(live), live + 1, &rows, &[]);
+        }
+        // A still lacks the native shapes.
+        assert_eq!(status_of(&graph, "a"), Some(Status::Pending));
+        publish(&mut graph, "a");
+        assert_eq!(graph.status().pending, 0);
     }
 
     #[test]

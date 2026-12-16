@@ -187,6 +187,9 @@ impl Inputs {
         tree.ensure_target_side_keys()?;
         tree.ensure_closure_agreement()?;
         tree.ensure_context_coherence()?;
+        if let std::borrow::Cow::Owned(updated) = tree.with_required_spellings()? {
+            return Ok(updated);
+        }
         Ok(tree)
     }
 }

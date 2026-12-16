@@ -89,6 +89,10 @@ impl Edges {
         self.flags[edge] & MET != 0
     }
 
+    pub(super) fn require(&mut self, edge: usize, mask: u8) {
+        self.flags[edge] |= mask;
+    }
+
     pub(super) fn set_met(&mut self, edge: usize, met: bool) {
         if met {
             self.flags[edge] |= MET;

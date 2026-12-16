@@ -4373,6 +4373,67 @@ mod tests {
         assert_ne!(root.task_id, "app-1.0.0-[]");
     }
 
+    #[test]
+    fn substitution_propagates_both_spellings_up_the_target_chain() {
+        use crate::public_cache::ExplicitSpelling::{KeysApart, KeysAsNative};
+        let mut replacement = submission_node("dep", &["a", "b"], &[], "larger");
+        replacement.explicit_spelling = KeysApart;
+        let mut trees = vec![
+            tree(vec![
+                submission_node("app", &[], &[1], "app"),
+                submission_node("parent", &[], &[2], "parent"),
+                submission_node("dep", &["a"], &[], "small"),
+            ]),
+            tree(vec![replacement]),
+        ];
+        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[]).unwrap();
+        assert!(
+            trees[0]
+                .nodes
+                .iter()
+                .all(|node| node.explicit_spelling == KeysApart)
+        );
+        let mut host = submission_node("build_dep", &[], &[], "host");
+        host.host_side = true;
+        host.explicit_spelling = KeysApart;
+        let original = tree(vec![submission_node("app", &[], &[1], "app"), host]);
+        assert_eq!(
+            original.with_required_spellings().unwrap().nodes[0].explicit_spelling,
+            KeysAsNative
+        );
+    }
+
+    #[test]
+    fn published_replacement_uses_the_explicit_shape_in_either_row_order() {
+        use crate::public_cache::{ExplicitSpelling::KeysApart, UnitInvocation};
+        let native = published_row("dep", &["a", "b"], &[], Vec::new(), "11", false);
+        let mut explicit = native.clone();
+        explicit.unit_shape.invocation = UnitInvocation::Target;
+        for rows in [
+            vec![native.clone(), explicit.clone()],
+            vec![explicit, native],
+        ] {
+            let mut trees = vec![tree(vec![
+                submission_node("app", &[], &[1], "app"),
+                submission_node("dep", &["a"], &[], "small"),
+            ])];
+            let published = crate::api::PublishedIndexSlice {
+                local_programs: Vec::new(),
+                target: trees[0].nodes[0].target.clone(),
+                rustc_version: trees[0].nodes[0].rustc_version.clone(),
+                rows,
+            };
+            crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[published])
+                .unwrap();
+            assert!(
+                trees[0]
+                    .nodes
+                    .iter()
+                    .all(|node| node.explicit_spelling == KeysApart)
+            );
+        }
+    }
+
     /// `{a,d}` beside `{a,b,c}` — neither contains the other, so both
     /// are built as themselves and nothing is rewritten.
     #[test]
@@ -5683,6 +5744,55 @@ pub struct SubmissionTree {
 }
 
 impl SubmissionTree {
+    /// A target library inherits the spelling requirements of its target
+    /// dependencies. A feature substitution can introduce that requirement
+    /// anywhere below an unchanged parent. Host build dependencies and
+    /// shadow edges of host nodes do not carry it into a target library.
+    ///
+    /// # Errors
+    /// A dependency index lies outside this tree.
+    pub fn with_required_spellings(&self) -> crate::error::Result<std::borrow::Cow<'_, Self>> {
+        use crate::public_cache::ExplicitSpelling::KeysApart;
+        let mut missing = Vec::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            if node.host_side || node.explicit_spelling == KeysApart {
+                continue;
+            }
+            for &dep in &node.deps {
+                let child = self
+                    .nodes
+                    .get(dep as usize)
+                    .ok_or_else(|| stow_error!("submission dependency {dep} out of range"))?;
+                if !child.host_side && child.explicit_spelling == KeysApart {
+                    missing.push(index);
+                    break;
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let mut parents = vec![Vec::new(); self.nodes.len()];
+        for (index, node) in self.nodes.iter().enumerate() {
+            if !node.host_side && node.explicit_spelling != KeysApart {
+                for &dep in &node.deps {
+                    parents
+                        .get_mut(dep as usize)
+                        .ok_or_else(|| stow_error!("submission dependency {dep} out of range"))?
+                        .push(index);
+                }
+            }
+        }
+        let mut tree = self.clone();
+        while let Some(index) = missing.pop() {
+            if tree.nodes[index].explicit_spelling != KeysApart {
+                tree.nodes[index].explicit_spelling = KeysApart;
+                missing.extend_from_slice(&parents[index]);
+            }
+        }
+        Ok(std::borrow::Cow::Owned(tree))
+    }
+
     /// One dependency tree from an enqueue batch — the converter every
     /// submitter runs at its submission boundary: each request's own
     /// resolved subgraph unfolds into `nodes`, unioned by task id, and
@@ -6296,9 +6406,14 @@ impl SubmissionTree {
         let mut by_task_id = std::collections::HashMap::new();
         for (slice_index, ids) in row_task_ids.iter().enumerate() {
             for (row_index, id) in ids.iter().enumerate() {
-                by_task_id
+                let pick = by_task_id
                     .entry(id.as_str())
                     .or_insert((slice_index, row_index));
+                if published[slice_index].rows[row_index].unit_shape.invocation
+                    == crate::public_cache::UnitInvocation::Target
+                {
+                    *pick = (slice_index, row_index);
+                }
             }
         }
         patch_twin_pair_serving(trees, published, &by_task_id, non_additive, &mut serving);
@@ -6354,7 +6469,6 @@ impl SubmissionTree {
                 blocked: &blocked,
                 moved: BTreeSet::new(),
                 arena: Vec::new(),
-                closure_pm: Vec::new(),
                 interned: std::collections::HashMap::new(),
                 memo: std::collections::HashMap::new(),
                 published_memo: std::collections::HashMap::new(),
@@ -6398,6 +6512,9 @@ impl SubmissionTree {
         }
         for (tree_index, tree) in trees.iter_mut().enumerate() {
             *tree = reemit_substituted_tree(tree, tree_index, &memo, &resolved)?;
+            if let std::borrow::Cow::Owned(updated) = tree.with_required_spellings()? {
+                *tree = updated;
+            }
         }
         Ok(())
     }
@@ -6426,7 +6543,6 @@ struct PublishedNodeRow {
     node_profile: NodeProfile,
     unit_shape: crate::public_cache::UnitShape,
     dependency_task_ids: Vec<String>,
-    proc_macro: bool,
 }
 
 impl PublishedNodeRow {
@@ -6453,7 +6569,6 @@ impl PublishedIndexSlice {
                 node_profile: row.node_profile,
                 unit_shape: row.unit_shape,
                 dependency_task_ids: row.dependency_task_ids.clone(),
-                proc_macro: row.artifact_kind == ArtifactKind::ProcMacro,
             })
             .chain(self.local_programs.iter().map(|program| PublishedNodeRow {
                 crate_name: program.node.crate_name.clone(),
@@ -6462,7 +6577,6 @@ impl PublishedIndexSlice {
                 node_profile: program.node.profile,
                 unit_shape: program.unit_shape,
                 dependency_task_ids: program.dependency_task_ids.clone(),
-                proc_macro: true,
             }))
             .collect();
         PublishedNodeSlice {
@@ -6892,11 +7006,6 @@ struct Substitution<'a> {
     /// Occurrences this round moved onto a serving set's subtree.
     moved: BTreeSet<(usize, usize)>,
     arena: Vec<ResolvedTaskNode>,
-    /// Parallel to `arena`: a proc-macro reaches this node's dep
-    /// closure, or the node is one itself. Only published
-    /// reconstructions read it — a published node's `KeysApart` flag is
-    /// recomputed from it.
-    closure_pm: Vec<bool>,
     interned: std::collections::HashMap<
         (
             TaskNodeIdentity,
@@ -7370,8 +7479,6 @@ impl Substitution<'_> {
             explicit_spelling: intern_key.1,
             dependencies: intern_key.2.clone(),
         });
-        self.closure_pm
-            .push(intern_key.1 == crate::public_cache::ExplicitSpelling::KeysApart);
         self.interned.insert(intern_key, index);
         index
     }
@@ -7403,10 +7510,16 @@ impl Substitution<'_> {
         }
         dependencies.sort_unstable();
         dependencies.dedup();
-        // A proc-macro in the `--extern` closure keys a node apart —
-        // recomputed from the reconstructed children, the published
-        // rows carry no spelling flag of their own.
-        let keys_apart = dependencies.iter().any(|&dep| self.closure_pm[dep]);
+        // All shapes share a task id. Use its actual explicit row on
+        // a native target. Task edges also include build dependencies,
+        // so a proc macro anywhere below the node is not sufficient.
+        let id = self.row_task_ids[slice_index][row_index].as_str();
+        let &(si, ri) = self.by_task_id.get(id)?;
+        let keys_apart = row.unit_shape.side == crate::public_cache::UnitSide::Target
+            && self.published[si].rows[ri].unit_shape.invocation
+                == crate::public_cache::UnitInvocation::Target
+            && runner_family(slice.target.as_str())
+                .is_some_and(|family| family.host_triple() == slice.target.as_str());
         let explicit_spelling = if keys_apart {
             crate::public_cache::ExplicitSpelling::KeysApart
         } else {
@@ -7424,7 +7537,6 @@ impl Substitution<'_> {
                 explicit_spelling: intern_key.1,
                 dependencies: intern_key.2.clone(),
             });
-            self.closure_pm.push(row.proc_macro || keys_apart);
             self.interned.insert(intern_key, index);
             index
         };
