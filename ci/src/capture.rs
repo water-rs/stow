@@ -56,12 +56,12 @@ pub async fn run_rustc_capture_wrapper(
     let rustc = args.get(2).ok_or_else(|| {
         stow_types::stow_error!("rustc capture mode requires rustc path as argv[2]")
     })?;
-    #[cfg(feature = "mock-compile")]
-    if let Some(code) = answer_mock_host_probe(rustc, &args[3..]).await? {
-        std::process::exit(code);
-    }
     let cwd = std::env::current_dir()?;
     let mut args = capture_arguments(&args[3..], &cwd)?;
+    #[cfg(feature = "mock-compile")]
+    if let Some(code) = answer_mock_probe(rustc, &args).await? {
+        std::process::exit(code);
+    }
     let capture_dir = capture_dir()?;
     remap_phase_paths(&mut args, &capture_dir)?;
     let original_parsed = match ParsedRustcArgs::parse_in(&args, Some(&cwd)) {
@@ -160,23 +160,20 @@ pub async fn run_rustc_capture_wrapper(
     std::process::exit(0);
 }
 
-/// A mock-compile run's host probe, answered as the emulated runner host
-/// (`mock_compile` has the why): `rustc -vV` reports that host, and a
-/// target-less probe asks the real rustc about it. `None` when the mock
-/// is off or `args` is no host probe.
+/// Let rustc answer the planner's probes before capture setup.
 #[cfg(feature = "mock-compile")]
-async fn answer_mock_host_probe(
+async fn answer_mock_probe(
     rustc: &std::ffi::OsStr,
     args: &[std::ffi::OsString],
 ) -> stow_types::error::Result<Option<i32>> {
-    use crate::mock_compile::{HostProbe, emulated_host, host_probe, rewrite_version_host};
+    use crate::mock_compile::{RustcProbe, emulated_host, rewrite_version_host, rustc_probe};
     if !crate::mock_compile::enabled() {
         return Ok(None);
     }
     let host = emulated_host()?;
-    match host_probe(args, &host) {
+    match rustc_probe(args, &host) {
         None => Ok(None),
-        Some(HostProbe::Print(probe)) => Ok(Some(
+        Some(RustcProbe::Print(probe)) => Ok(Some(
             Command::new(rustc)
                 .args(&probe)
                 .status()
@@ -184,7 +181,7 @@ async fn answer_mock_host_probe(
                 .code()
                 .unwrap_or(1),
         )),
-        Some(HostProbe::Version) => {
+        Some(RustcProbe::Version) => {
             let output = Command::new(rustc).args(args).output().await?;
             let mut stderr = std::io::stderr().lock();
             stderr

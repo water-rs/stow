@@ -85,42 +85,42 @@ pub fn emulated_host() -> stow_types::error::Result<String> {
     })
 }
 
-/// A question cargo asks rustc about its host, and how the mock has the
-/// real rustc answer it.
+/// A Cargo probe answered by rustc before the capture phase.
 #[derive(Debug, PartialEq, Eq)]
-pub enum HostProbe {
+pub enum RustcProbe {
     /// `rustc -vV`: run as asked, then report `host` as the emulated
     /// triple ([`rewrite_version_host`]).
     Version,
-    /// A target-less `--print` / stdin probe: run with `--target` set to
-    /// the emulated host — the answer cargo reads as its host's.
+    /// A print or stdin probe with Cargo's target or the emulated host.
     Print(Vec<OsString>),
 }
 
-/// Whether `args` asks rustc about the host, and the invocation that
-/// answers it as `host`. A probe that names a `--target` asks about that
-/// target and passes through untouched, as does every compile.
+fn print_or_stdin(args: &[OsString]) -> bool {
+    args.iter().any(|arg| {
+        arg == "-" || arg == "--print" || arg.as_encoded_bytes().starts_with(b"--print=")
+    })
+}
+
+/// A unit-graph resolve has no capture directory. Answer all probes
+/// here, preserving an explicit target and supplying only a missing one.
 #[must_use]
-pub fn host_probe(args: &[OsString], host: &str) -> Option<HostProbe> {
+pub fn rustc_probe(args: &[OsString], host: &str) -> Option<RustcProbe> {
     if args.iter().any(|arg| arg == "-vV") {
-        return Some(HostProbe::Version);
+        return Some(RustcProbe::Version);
     }
-    let prints = args.iter().any(|arg| {
-        arg.to_str()
-            .is_some_and(|arg| arg == "--print" || arg.starts_with("--print="))
-    });
-    let from_stdin = args.iter().any(|arg| arg == "-");
+    if !print_or_stdin(args) {
+        return None;
+    }
     let names_target = args.iter().any(|arg| {
         arg.to_str()
             .is_some_and(|arg| arg == "--target" || arg.starts_with("--target="))
     });
-    if !(prints || from_stdin) || names_target {
-        return None;
-    }
     let mut probe = args.to_vec();
-    probe.push(OsString::from("--target"));
-    probe.push(OsString::from(host));
-    Some(HostProbe::Print(probe))
+    if !names_target {
+        probe.push(OsString::from("--target"));
+        probe.push(OsString::from(host));
+    }
+    Some(RustcProbe::Print(probe))
 }
 
 /// `rustc -vV`'s answer with its `host:` line naming `host`.
@@ -177,12 +177,7 @@ fn shell_quote(value: &str) -> String {
 /// Whether `args` is a compile the mock stands in for: an input source
 /// file and an `--out-dir` to write into, and nothing printed back.
 fn replaces(args: &[OsString], parsed: &ParsedRustcArgs) -> bool {
-    let prints = args.iter().any(|arg| {
-        arg.to_str()
-            .is_some_and(|arg| arg == "--print" || arg.starts_with("--print="))
-    });
-    let from_stdin = args.iter().any(|arg| arg == "-");
-    !prints && !from_stdin && parsed.out_dir.is_some() && parsed.input_path.is_some()
+    !print_or_stdin(args) && parsed.out_dir.is_some() && parsed.input_path.is_some()
 }
 
 /// The mock's answer to one rustc invocation: `None` when the mock does
@@ -465,9 +460,8 @@ mod tests {
     use stow_types::rustc::ParsedRustcArgs;
 
     use super::{
-        HostProbe, Naming, OutputKind, build_script_run_path, host_probe,
-        materialize_build_script_run_alias, planned_outputs, replaces, rewrite_version_host,
-        runner_host,
+        Naming, OutputKind, RustcProbe, build_script_run_path, materialize_build_script_run_alias,
+        planned_outputs, replaces, rewrite_version_host, runner_host, rustc_probe,
     };
 
     const LINUX_HOST: &str = "x86_64-unknown-linux-gnu";
@@ -581,8 +575,8 @@ mod tests {
     #[test]
     fn version_probe_reports_the_emulated_host() {
         assert_eq!(
-            host_probe(&args(&["-vV"]), LINUX_HOST),
-            Some(HostProbe::Version)
+            rustc_probe(&args(&["-vV"]), LINUX_HOST),
+            Some(RustcProbe::Version)
         );
         let real = b"rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\nhost: aarch64-apple-darwin\nrelease: 1.99.0\n";
         let rewritten = rewrite_version_host(real, "x86_64-pc-windows-msvc").expect("rewrite");
@@ -604,17 +598,28 @@ mod tests {
             "bin",
             "--print=cfg",
         ]);
-        let Some(HostProbe::Print(asked)) = host_probe(&probe, "x86_64-pc-windows-msvc") else {
+        let Some(RustcProbe::Print(asked)) = rustc_probe(&probe, "x86_64-pc-windows-msvc") else {
             panic!("a target-less probe is a host probe");
         };
         assert_eq!(
             &asked[asked.len() - 2..],
             args(&["--target", "x86_64-pc-windows-msvc"]).as_slice()
         );
-        let targeted = args(&["-", "--print=cfg", "--target", "aarch64-apple-ios"]);
-        assert_eq!(host_probe(&targeted, LINUX_HOST), None);
+    }
+
+    #[test]
+    fn explicit_target_probes_keep_their_target_and_skip_capture() {
+        for targeted in [
+            args(&["-", "--print=cfg", "--target", "aarch64-apple-ios"]),
+            args(&["--print", "cfg", "--target=aarch64-apple-ios"]),
+        ] {
+            assert_eq!(
+                rustc_probe(&targeted, LINUX_HOST),
+                Some(RustcProbe::Print(targeted))
+            );
+        }
         let compile = args(&["--crate-name", "serde", "src/lib.rs", "--out-dir", "/t"]);
-        assert_eq!(host_probe(&compile, LINUX_HOST), None);
+        assert_eq!(rustc_probe(&compile, LINUX_HOST), None);
     }
 
     /// A target-less unit — a build script — is named for the emulated
