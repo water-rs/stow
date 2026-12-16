@@ -14,15 +14,7 @@ use stow_types::rustc::ParsedRustcArgs;
 pub use stow_shim::CAPTURE_DIR_ENV as STOW_BUILD_CAPTURE_DIR_ENV;
 pub const STOW_BUILD_CAPTURE_IPC_ENV: &str = "STOW_BUILD_CAPTURE_IPC";
 pub const STOW_BUILD_WRAPPER_CRATE_NAME_ENV: &str = "STOW_BUILD_WRAPPER_CRATE_NAME";
-/// The virtual root the phase's `CARGO_TARGET_DIR` maps to in
-/// `--remap-path-prefix`. The phase's rustflags already carry the flag, but
-/// they stop at cargo's host/target boundary under `--target`: host units —
-/// build scripts, proc macros and their deps — receive no remap, and on
-/// targets whose debug info embeds the object's own output path (MSVC
-/// `CodeView` `S_OBJNAME`) two captures of one unit in different phase dirs
-/// hash differently and `dep_scan`'s same-unit proof aborts the build. The
-/// wrapper argv is the one channel that reaches every unit, so the flag is
-/// appended there; units the rustflags already reached are left alone.
+/// Virtual target root shared across phases and host/target invocations.
 pub const STOW_BUILD_TARGET_DIR_REMAP_ENV: &str = "STOW_BUILD_TARGET_DIR_REMAP";
 /// Directory holding the verified bundles the host prefetch staged for this
 /// build — compile-key-addressed, mounted read-only into the phase sandbox.
@@ -69,13 +61,9 @@ pub async fn run_rustc_capture_wrapper(
         std::process::exit(code);
     }
     let cwd = std::env::current_dir()?;
-    let expanded = capture_arguments(&args[3..], &cwd)?;
-    let mut args = remapped_target_dir_args(
-        &expanded,
-        std::env::var_os(STOW_BUILD_TARGET_DIR_REMAP_ENV).as_deref(),
-        std::env::var_os("CARGO_TARGET_DIR").as_deref(),
-    );
-    stow_types::rustc::remap_build_output(&mut args, std::env::var_os("OUT_DIR").as_deref());
+    let mut args = capture_arguments(&args[3..], &cwd)?;
+    let capture_dir = capture_dir()?;
+    remap_phase_paths(&mut args, &capture_dir)?;
     let original_parsed = match ParsedRustcArgs::parse_in(&args, Some(&cwd)) {
         Ok(mut parsed) => {
             // Cargo exports OUT_DIR on the rustc invocation of a links crate's
@@ -123,7 +111,6 @@ pub async fn run_rustc_capture_wrapper(
         std::process::exit(status.code().unwrap_or(1));
     }
 
-    let capture_dir = capture_dir()?;
     let (mut effective_args, effective_parsed, stable_identity, effective_target) =
         prepare_stable_rustc_invocation(rustc, &args, &original_parsed, &capture_dir).await?;
 
@@ -347,36 +334,42 @@ async fn native_inputs(
     .await
 }
 
-/// Append the phase target-dir remap to invocations the rustflags never
-/// reached. Under `--target` cargo drops `RUSTFLAGS` for every unit on the
-/// host side of the boundary, so a host unit's debug info — MSVC `CodeView`
-/// `S_OBJNAME` above all, which records the absolute `.obj` output path —
-/// embeds the phase's real `CARGO_TARGET_DIR` instead of the virtual root,
-/// and the same unit compiled into a different phase dir hashes
-/// differently. `--remap-path-prefix` is identity-neutral (it never enters
-/// the compile key), so appending it uniformly is safe; a unit whose argv
-/// already carries the identical flag — anything the rustflags reached —
-/// is not rewritten.
-fn remapped_target_dir_args(
-    args: &[std::ffi::OsString],
-    mapped: Option<&std::ffi::OsStr>,
-    target_dir: Option<&std::ffi::OsStr>,
-) -> Vec<std::ffi::OsString> {
-    let (Some(mapped), Some(target_dir)) = (mapped, target_dir) else {
-        return args.to_vec();
-    };
-    let flag = std::ffi::OsString::from(format!(
-        "--remap-path-prefix={}={}",
-        PathBuf::from(target_dir).display(),
-        mapped.to_string_lossy()
-    ));
-    if args.iter().any(|arg| arg == &flag) {
-        return args.to_vec();
+/// Add broad mappings before the generated-source and compiler output paths.
+fn remap_phase_paths(
+    args: &mut Vec<std::ffi::OsString>,
+    capture_dir: &std::path::Path,
+) -> stow_types::error::Result<()> {
+    let workspace = capture_dir
+        .parent()
+        .ok_or_else(|| stow_types::stow_error!("capture directory has no workspace parent"))?;
+    append_remap(
+        args,
+        workspace.as_os_str(),
+        stow_types::rustc::STOW_VIRTUAL_WORKSPACE,
+    );
+    if let Some(mapped) = std::env::var_os(STOW_BUILD_TARGET_DIR_REMAP_ENV) {
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .ok_or_else(|| stow_types::stow_error!("missing CARGO_TARGET_DIR for phase remap"))?;
+        append_remap(args, &target_dir, &mapped);
     }
-    let mut remapped = Vec::with_capacity(args.len() + 1);
-    remapped.extend_from_slice(args);
-    remapped.push(flag);
-    remapped
+    stow_types::rustc::remap_build_output(args, std::env::var_os("OUT_DIR").as_deref());
+    Ok(())
+}
+
+/// A single argv element preserves spaces in runner paths. Apply the
+/// same mappings even to host units under an explicit target.
+fn append_remap(
+    args: &mut Vec<std::ffi::OsString>,
+    from: &std::ffi::OsStr,
+    to: impl AsRef<std::ffi::OsStr>,
+) {
+    let mut flag = std::ffi::OsString::from("--remap-path-prefix=");
+    flag.push(from);
+    flag.push("=");
+    flag.push(to);
+    if !args.contains(&flag) {
+        args.push(flag);
+    }
 }
 
 /// Wall-clock milliseconds an `Instant` spans, saturated at `u64::MAX`.
@@ -2580,13 +2573,6 @@ mod tests {
         ));
     }
 
-    /// The production shape behind `fix/msvc-host-capture-collision`: under
-    /// `--target`, cargo keeps `RUSTFLAGS` on the target side of the
-    /// boundary, so a host unit's rustc argv carries no
-    /// `--remap-path-prefix` — and MSVC `CodeView` `S_OBJNAME` then embeds the
-    /// phase's real `CARGO_TARGET_DIR`, splitting the same unit's rlib
-    /// digests across phase dirs. The wrapper must supply the flag the
-    /// boundary dropped.
     #[test]
     fn cargo_argfile_identity_is_rewritten_before_spawning_rustc() {
         let dir = tempfile::tempdir().unwrap();
@@ -2607,71 +2593,20 @@ mod tests {
     }
 
     #[test]
-    fn remapped_args_append_the_flag_the_rustflag_boundary_drops() {
-        let host_args: Vec<std::ffi::OsString> = [
-            "rustc",
-            "--crate-name",
-            "unicode_ident",
-            "--crate-type",
-            "lib",
-            "src/lib.rs",
-            "--target",
-            "x86_64-pc-windows-msvc",
-            "-C",
-            "debuginfo=2",
-        ]
-        .iter()
-        .map(std::ffi::OsString::from)
-        .collect();
-        let flag = "--remap-path-prefix=/run/target-check-target=stow-ci://target".to_owned();
-        let mapped = std::ffi::OsStr::new("stow-ci://target");
-        let target_dir = std::ffi::OsStr::new("/run/target-check-target");
-
+    fn phase_remaps_reach_host_units_once_even_with_spaces() {
+        let mut args = vec!["--crate-name".into(), "unicode_ident".into()];
+        let path = std::ffi::OsStr::new("/run/target check");
+        for _ in 0..2 {
+            super::append_remap(&mut args, path, stow_types::rustc::STOW_VIRTUAL_TARGET);
+        }
+        assert_eq!(args.len(), 3);
         assert_eq!(
-            super::remapped_target_dir_args(&host_args, None, None),
-            host_args
-        );
-
-        let remapped = super::remapped_target_dir_args(&host_args, Some(mapped), Some(target_dir));
-        assert_eq!(
-            remapped[remapped.len() - 1].to_str().expect("remap arg"),
-            flag,
-            "the phase target dir maps to the virtual root at argv end"
+            args[2],
+            "--remap-path-prefix=/run/target check=stow-ci://target"
         );
         assert_eq!(
-            ParsedRustcArgs::parse(&remapped)
-                .expect("remapped args still parse")
-                .crate_name,
+            ParsedRustcArgs::parse(&args).unwrap().crate_name,
             "unicode_ident"
-        );
-    }
-
-    /// Units the rustflags already reached — target-side units under
-    /// `--target`, everything under a native invocation — carry the flag
-    /// verbatim; the wrapper must not append a second copy.
-    #[test]
-    fn remapped_args_do_not_duplicate_the_rustflags_copy() {
-        let flag = "--remap-path-prefix=/run/target-check-target=stow-ci://target".to_owned();
-        let args: Vec<std::ffi::OsString> = [
-            "rustc",
-            "--crate-name",
-            "unicode_ident",
-            "--crate-type",
-            "lib",
-            "src/lib.rs",
-            flag.as_str(),
-        ]
-        .iter()
-        .map(std::ffi::OsString::from)
-        .collect();
-
-        assert_eq!(
-            super::remapped_target_dir_args(
-                &args,
-                Some(std::ffi::OsStr::new("stow-ci://target")),
-                Some(std::ffi::OsStr::new("/run/target-check-target")),
-            ),
-            args
         );
     }
 

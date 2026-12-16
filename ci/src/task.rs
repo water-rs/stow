@@ -41,11 +41,6 @@ pub const STOW_EXPECTED_RUSTC_FULL_VERSION_ENV: &str = "STOW_EXPECTED_RUSTC_FULL
 /// the path it names to prove the sandbox denies it. Never set in production.
 const STOW_PROBE_FORBIDDEN_PATH_ENV: &str = "STOW_PROBE_FORBIDDEN_PATH";
 
-/// The virtual root every phase's `CARGO_TARGET_DIR` remaps to — one value
-/// shared by the rustflags string and the wrapper env so the two can never
-/// drift.
-const TARGET_DIR_VIRTUAL_ROOT: &str = "stow-ci://target";
-
 pub struct BuildWorkspace {
     _tempdir: Option<TempDir>,
     manifest_path: PathBuf,
@@ -1131,12 +1126,11 @@ async fn compile_task(
         artifacts: staged,
     } = mode.consumption(task, &unit_graphs).await?;
 
-    let remap_flag = format!(
-        "--remap-path-prefix={}={}",
-        workspace.workspace_root().display(),
-        "stow-ci://workspace"
-    );
-    let rustflags = merged_rustflags(&remap_flag);
+    let rustflags = match std::env::var("RUSTFLAGS") {
+        Ok(flags) => flags,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(error) => return Err(stow_types::stow_error!("read RUSTFLAGS: {error}")),
+    };
 
     let capture_wrapper = std::env::current_exe().map_err(|error| {
         stow_types::stow_error!("resolve current stow-build executable: {error}")
@@ -1508,19 +1502,13 @@ pub async fn run_sandboxed_phase(
 fn compilation_inputs(
     setup: &PhaseSetup<'_>,
     task: &BuildTaskPayload,
-    target_dir: &Path,
     args: &[String],
     lockfile: &str,
     manifest: &[u8],
     rustflags: &str,
 ) -> stow_types::build_failure::CompilationInputs {
     stow_types::build_failure::CompilationInputs {
-        rustflags: rustflags
-            .replace(
-                &*setup.workspace.workspace_root().to_string_lossy(),
-                "<workspace>",
-            )
-            .replace(&*target_dir.to_string_lossy(), "<target>"),
+        rustflags: rustflags.to_owned(),
         task: task.clone(),
         lock_sha256: hex::encode(sha2::Sha256::digest(lockfile.as_bytes())),
         manifest_sha256: hex::encode(sha2::Sha256::digest(manifest)),
@@ -1555,27 +1543,12 @@ async fn run_phase(
     let mut args = cargo_phase_args(setup.workspace, task, phase, invocation, passes_target)?;
     args.push("--message-format=json".to_owned());
     let (lockfile, manifest) = read_phase_inputs(setup).await?;
-    let rustflags = phase_rustflags(setup.rustflags, task.target.as_str(), target_dir);
-    let inputs = compilation_inputs(
-        setup, task, target_dir, &args, &lockfile, &manifest, &rustflags,
-    );
+    let rustflags = phase_rustflags(setup.rustflags, task.target.as_str());
+    let inputs = compilation_inputs(setup, task, &args, &lockfile, &manifest, &rustflags);
 
-    // A unit that links in more than one phase — a proc-macro's deps like
-    // `defmt-parser`, or a build-script crate that `include!`s generated
-    // sources — is compiled once per phase into that phase's own
-    // CARGO_TARGET_DIR. Without a remap, the phase dir leaks into the
-    // artifacts (`OUT_DIR` source files recorded in rmeta, and through the
-    // crate hash into dependents' dep hashes), so two captures of the same
-    // unit carry different output digests and dep_scan's same-unit proof
-    // aborts the build as a forged duplicate. Remapping every phase's
-    // target dir to one virtual root makes the outputs byte-identical, the
-    // same determinism remap of the workspace root already gives sources.
-    // The rustflags carry the flag only as far as the host/target boundary —
-    // under `--target` host units never see it — so it also travels through
-    // STOW_BUILD_TARGET_DIR_REMAP for the wrapper to append to every rustc
-    // argv the boundary drops it from (MSVC CodeView S_OBJNAME embeds the
-    // object's own absolute output path; without the remap the two phase
-    // dirs hash differently on Windows even though the unit is identical).
+    // Cargo exposes its flags to build scripts as CARGO_ENCODED_RUSTFLAGS.
+    // A script can emit them verbatim in rustc-env (av-scenechange does).
+    // Keep per-run paths in the capture wrapper, outside Cargo's flags.
     let mut command = run
         .sandbox
         .command("cargo")
@@ -1709,7 +1682,10 @@ impl CargoInvocation {
     fn environment(self) -> impl Iterator<Item = (&'static str, &'static str)> {
         [
             (STOW_BUILD_WRAPPER_CRATE_NAME_ENV, WRAPPER_PACKAGE_NAME),
-            (STOW_BUILD_TARGET_DIR_REMAP_ENV, TARGET_DIR_VIRTUAL_ROOT),
+            (
+                STOW_BUILD_TARGET_DIR_REMAP_ENV,
+                stow_types::rustc::STOW_VIRTUAL_TARGET,
+            ),
         ]
         .into_iter()
         .chain(
@@ -2524,9 +2500,7 @@ fn create_dir_all_sync(path: &Path) -> stow_types::error::Result<()> {
 /// ships. The compile key records it, and the workflow installs mold.
 const PINNED_LINK_ARG_RUSTFLAGS: &str = "-C link-arg=-fuse-ld=mold";
 
-/// The `RUSTFLAGS` of one cargo phase: the task's merged flags, the mold
-/// pin on a linux-gnu task, and the remap of the phase's target dir to
-/// the one virtual root.
+/// Consumer flags and the Linux GNU linker pin for one Cargo phase.
 ///
 /// The pin rides `RUSTFLAGS` because that is how a consumer gets it —
 /// `stow setup` writes it into `target.'cfg(target_os = "linux")'.rustflags`
@@ -2538,27 +2512,14 @@ const PINNED_LINK_ARG_RUSTFLAGS: &str = "-C link-arg=-fuse-ld=mold";
 /// units only when `--target` is passed, which is exactly the reach a
 /// consumer's target rustflags have, so no host unit of a cross-spelled
 /// invocation is pinned on either side.
-///
-/// The target-dir remap also stays in the flags; units the flags do not
-/// reach receive it from the capture wrapper (`STOW_BUILD_TARGET_DIR_REMAP`).
-fn phase_rustflags(task_rustflags: &str, target: &str, target_dir: &Path) -> String {
-    let pin = if target.ends_with("-linux-gnu") {
-        format!(" {PINNED_LINK_ARG_RUSTFLAGS}")
-    } else {
-        String::new()
-    };
-    format!(
-        "{task_rustflags}{pin} --remap-path-prefix={}={}",
-        target_dir.display(),
-        TARGET_DIR_VIRTUAL_ROOT
-    )
-}
-
-pub fn merged_rustflags(remap_flag: &str) -> String {
-    match std::env::var("RUSTFLAGS") {
-        Ok(existing) if !existing.trim().is_empty() => format!("{existing} {remap_flag}"),
-        _ => remap_flag.to_owned(),
+fn phase_rustflags(task_rustflags: &str, target: &str) -> String {
+    if !target.ends_with("-linux-gnu") {
+        return task_rustflags.to_owned();
     }
+    if task_rustflags.is_empty() {
+        return PINNED_LINK_ARG_RUSTFLAGS.to_owned();
+    }
+    format!("{task_rustflags} {PINNED_LINK_ARG_RUSTFLAGS}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2981,7 +2942,7 @@ mod tests {
     #[test]
     fn a_build_script_link_arg_keys_the_same_on_the_builder_and_the_consumer() {
         let build_script = ["-Wl,--export-dynamic", "-Wl,-z,relro"];
-        let phase = phase_rustflags("", "x86_64-unknown-linux-gnu", Path::new("/phase/target"));
+        let phase = phase_rustflags("", "x86_64-unknown-linux-gnu");
         let builder_flags: Vec<&str> = phase.split_whitespace().collect();
         let builder = linking_unit_argv(&builder_flags, &build_script);
         let consumer = linking_unit_argv(&CONSUMER_RUSTFLAGS, &build_script);
@@ -3036,7 +2997,7 @@ mod tests {
     /// literal is the key published before the pin moved into `RUSTFLAGS`.
     #[test]
     fn a_linking_unit_without_build_script_link_args_keeps_its_published_key() {
-        let phase = phase_rustflags("", "x86_64-unknown-linux-gnu", Path::new("/phase/target"));
+        let phase = phase_rustflags("", "x86_64-unknown-linux-gnu");
         let builder_flags: Vec<&str> = phase.split_whitespace().collect();
         let key = linux_compile_key(&linking_unit_argv(&builder_flags, &[]));
         let previous = linux_compile_key(&linking_unit_argv(&[], &["-fuse-ld=mold"]));
@@ -3048,23 +3009,19 @@ mod tests {
     }
 
     /// The pin is part of a linux-gnu task's flags and of no other
-    /// task's, and the remap stays last.
+    /// task's.
     #[test]
     fn the_mold_pin_rides_the_rustflags_of_linux_gnu_tasks_only() {
-        let dir = Path::new("/phase/target");
         assert_eq!(
-            phase_rustflags("--cfg a", "aarch64-unknown-linux-gnu", dir),
-            "--cfg a -C link-arg=-fuse-ld=mold --remap-path-prefix=/phase/target=stow-ci://target"
+            phase_rustflags("--cfg a", "aarch64-unknown-linux-gnu"),
+            "--cfg a -C link-arg=-fuse-ld=mold"
         );
         for target in [
             "aarch64-apple-darwin",
             "x86_64-pc-windows-msvc",
             "aarch64-linux-android",
         ] {
-            assert_eq!(
-                phase_rustflags("--cfg a", target, dir),
-                "--cfg a --remap-path-prefix=/phase/target=stow-ci://target"
-            );
+            assert_eq!(phase_rustflags("--cfg a", target), "--cfg a");
         }
     }
 

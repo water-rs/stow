@@ -133,7 +133,7 @@ fn publish_manifest(reg: &Path, fixture: &Fixture, manifest: &Value) -> String {
 }
 
 fn publish_manifest_source(reg: &Path, fixture: &Fixture, manifest: &Value, lib: &str) -> String {
-    publish_archive(reg, fixture, manifest, lib, None)
+    publish_archive(reg, fixture, manifest, lib, None, "fn main() {}")
 }
 
 fn publish_archive(
@@ -142,12 +142,20 @@ fn publish_archive(
     manifest: &Value,
     lib: &str,
     lock: Option<&str>,
+    script: &str,
 ) -> String {
     let build_script = manifest["package"]["build"].as_str().or_else(|| {
         (!fixture.build_deps.is_empty() && manifest["package"]["build"] != json!(false))
             .then_some("build.rs")
     });
-    let cksum = write_crate_tarball(reg, fixture, manifest, lib, build_script, lock);
+    let cksum = write_crate_tarball(
+        reg,
+        fixture,
+        manifest,
+        lib,
+        build_script.map(|path| (path, script)),
+        lock,
+    );
 
     // The index line's deps are the manifest's own tables, so the two
     // can never disagree: a bare version is the caret requirement cargo
@@ -234,7 +242,7 @@ fn write_crate_tarball(
     fixture: &Fixture,
     manifest: &Value,
     lib: &str,
-    build_script: Option<&str>,
+    build_script: Option<(&str, &str)>,
     lock: Option<&str>,
 ) -> String {
     let tarball = reg.join(format!("{}-{}.crate", fixture.name, fixture.version));
@@ -265,10 +273,10 @@ fn write_crate_tarball(
             lock.to_owned(),
         );
     }
-    if let Some(script_path) = build_script {
+    if let Some((script_path, script)) = build_script {
         append(
             format!("{}-{}/{script_path}", fixture.name, fixture.version),
-            "fn main() {}\n".to_owned(),
+            script.to_owned(),
         );
     }
     tar.into_inner().unwrap().finish().expect("finish tarball");
@@ -818,7 +826,7 @@ fn a_yanked_inactive_dependency_is_resolved_without_becoming_a_unit() {
             "checksum": checksum
         }]
     }));
-    publish_archive(&reg, &core, &manifest, "", Some(&lock));
+    publish_archive(&reg, &core, &manifest, "", Some(&lock), "fn main() {}");
     let mut parent = fixture("serde");
     parent.deps.push(("serde_core", "=1.0.229", &[]));
     publish(&reg, &parent);
@@ -1682,8 +1690,8 @@ async fn capture_task_invocations(
     capture: &Path,
     invocations: &[task::CargoInvocation],
 ) -> Vec<Vec<stow_types::capture::CapturedRustcArtifact>> {
-    let (root, workspace) = wrapper_workspace(reg, task).await;
-    let capture_dir = root.path().join(".stow-rustc-capture");
+    let (_root, workspace) = wrapper_workspace(reg, task).await;
+    let capture_dir = workspace.workspace_root().join(".stow-rustc-capture");
     std::fs::create_dir_all(&capture_dir).expect("capture dir");
     let workspace = workspace.with_capture_dir(capture_dir);
     task::fetch_workspace_dependencies(cargo_home, task, &workspace)
@@ -2438,6 +2446,63 @@ async fn assert_scripts_follow_their_spellings(
             .contains("check explicit --target compile-time dependencies"),
         "{spellings:?}"
     );
+}
+
+#[test]
+fn forwarded_cargo_flags_are_independent_of_phase_paths() {
+    let (home, reg) = registry_home();
+    let scratch = tempfile::tempdir().unwrap();
+    let fixture = Fixture {
+        name: "forwarder",
+        version: "1.0.0",
+        deps: vec![],
+        build_deps: vec![],
+        features: &[],
+        proc_macro: false,
+    };
+    let mut manifest = fixture_manifest(&fixture, &[]);
+    manifest["package"]["build"] = json!("build.rs");
+    publish_archive(
+        &reg,
+        &fixture,
+        &manifest,
+        r#"pub const FLAGS:&str=env!("FORWARDED");"#,
+        None,
+        r#"fn main(){println!("cargo:rustc-env=FORWARDED={}",std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap());}"#,
+    );
+    let root = consumer_project(scratch.path(), &json!({"forwarder":"1"}), &json!({}));
+    let requests = resolve_requests(home.path(), &root);
+    let task = payload_for(&request_for(&requests, "forwarder"));
+    let (runtime, capture) = build_binaries();
+    let phases = smol::block_on(capture_task_invocations(
+        home.path(),
+        &reg,
+        &task,
+        &runtime,
+        &capture,
+        &[
+            task::CargoInvocation::Native,
+            task::CargoInvocation::Explicit,
+        ],
+    ));
+    let forwarded = phases
+        .iter()
+        .map(|records| {
+            let lib = records
+                .iter()
+                .find(|r| r.crate_name == "forwarder")
+                .unwrap();
+            lib.native
+                .as_ref()
+                .unwrap()
+                .cargo_directives
+                .iter()
+                .find(|d| d.contains("FORWARDED="))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(forwarded[0], forwarded[1]);
+    assert!(!forwarded[0].contains("--remap-path-prefix"));
 }
 
 /// Library keys can agree while the native and explicit build-script keys differ.
