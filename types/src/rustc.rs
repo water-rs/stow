@@ -1842,12 +1842,26 @@ pub const STOW_VIRTUAL_BUILD_OUTPUT: &str = "stow-ci://build-output";
 /// Append after broader workspace and target mappings: rustc uses the last match.
 pub fn remap_build_output(args: &mut Vec<OsString>, out_dir: Option<&std::ffi::OsStr>) {
     if let Some(out_dir) = out_dir {
-        let mut mapping = OsString::from("--remap-path-prefix=");
-        mapping.push(out_dir);
-        mapping.push("=");
-        mapping.push(STOW_VIRTUAL_BUILD_OUTPUT);
-        args.push(mapping);
+        args.push(output_mapping(out_dir, STOW_VIRTUAL_BUILD_OUTPUT));
     }
+}
+
+/// Hide Cargo's unit hash in compiler object paths.
+///
+/// `CodeView` embeds the object path even when rustc's
+/// metadata and extra filename are stable. Map the directory after
+/// broader target remaps, separately from build-script generated sources.
+#[must_use]
+pub fn compiler_output_remap(out_dir: &Path) -> OsString {
+    output_mapping(out_dir.as_os_str(), "stow-ci://compiler-output")
+}
+
+fn output_mapping(out_dir: &OsStr, virtual_root: &str) -> OsString {
+    let mut mapping = OsString::from(REMAP_PATH_PREFIX);
+    mapping.push(out_dir);
+    mapping.push("=");
+    mapping.push(virtual_root);
+    mapping
 }
 
 const REMAP_PATH_PREFIX: &str = "--remap-path-prefix=";
@@ -2427,6 +2441,47 @@ pub(crate) fn is_build_script_crate_name(crate_name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_archives_do_not_record_the_cargo_unit_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("unit.rs");
+        std::fs::write(&source, "pub fn unit() -> i32 { 3 }").unwrap();
+        let compile = |hash: &str| {
+            let out = root
+                .path()
+                .join("build")
+                .join("unit")
+                .join(hash)
+                .join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            let result = std::process::Command::new("rustc")
+                .arg(&source)
+                .args([
+                    "--crate-type=rlib",
+                    "--emit=link,metadata",
+                    "-g",
+                    "--out-dir",
+                ])
+                .arg(&out)
+                .arg(super::output_mapping(
+                    root.path().as_os_str(),
+                    super::STOW_VIRTUAL_TARGET,
+                ))
+                .arg(super::compiler_output_remap(&out))
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let archive = std::fs::read(out.join("libunit.rlib")).unwrap();
+            assert!(!archive.windows(hash.len()).any(|w| w == hash.as_bytes()));
+            blake3::hash(&archive)
+        };
+        assert_eq!(compile("0e753e772d473373"), compile("2970197bc9f37b90"));
+    }
+
     #[test]
     fn generated_source_remap_follows_broader_target_remaps() {
         let mut args = vec![std::ffi::OsString::from(

@@ -124,7 +124,7 @@ pub async fn run_rustc_capture_wrapper(
     }
 
     let capture_dir = capture_dir()?;
-    let (effective_args, effective_parsed, stable_identity, effective_target) =
+    let (mut effective_args, effective_parsed, stable_identity, effective_target) =
         prepare_stable_rustc_invocation(rustc, &args, &original_parsed, &capture_dir).await?;
 
     if let (Some(stable_identity), Some(rewritten_parsed)) =
@@ -148,6 +148,9 @@ pub async fn run_rustc_capture_wrapper(
         std::process::exit(0);
     }
 
+    if let Some(dir) = original_parsed.out_dir.as_deref() {
+        effective_args.push(stow_types::rustc::compiler_output_remap(dir));
+    }
     let before = native_inputs(&original_parsed).await?;
     let started = Instant::now();
     let output = rustc_output(rustc, &effective_args).await?;

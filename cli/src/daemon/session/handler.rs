@@ -1077,11 +1077,10 @@ async fn answer_plan<H: Handler>(
         Ok(args) => args,
         Err(message) => return Answer::Failed { message },
     };
-    let command = CompileCommand::new(&executable, &args);
     let invocation = match VerifiedInvocation::verify(
         handler.toolchain(),
         handler.output_roots(),
-        executable,
+        executable.clone(),
         args,
         &plan.env,
     )
@@ -1104,6 +1103,7 @@ async fn answer_plan<H: Handler>(
             };
         }
     };
+    let command = CompileCommand::new(&executable, invocation.args());
     // The build's host names the unit's recordable outputs; an
     // invocation the parser cannot model (or a custom workspace wrapper,
     // which bypasses caching completely) records nothing (stow#618).
