@@ -33,7 +33,7 @@ pub struct PreheatArgs {
 
 #[derive(Subcommand)]
 pub enum PreheatCommand {
-    /// Rebuild unbound artifacts from a pinned set of signed index snapshots.
+    /// Rebuild unbound or digest-selected artifacts from pinned signed index snapshots.
     RebuildInputs(crate::index_cmd::rebuild::RebuildArgs),
     /// Preheat one named crates.io binary crate's dependency graph: its
     /// `.crate` tarball is fetched and resolved once

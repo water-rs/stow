@@ -1,4 +1,4 @@
-//! One-time re-admission of the dependency graphs retired by input binding.
+//! One-time re-admission of dependency graphs retired by input binding or withdrawal.
 use std::collections::{BTreeMap, BTreeSet};
 
 use clap::Args;
@@ -34,12 +34,53 @@ pub struct RebuildArgs {
     /// Maximum roots in this batch, excluding dependencies.
     #[arg(long)]
     limit: Option<std::num::NonZeroUsize>,
+    /// Select roots publishing these exact bundle digests instead of unbound rows.
+    #[arg(long = "bundle", conflicts_with = "changed_hosts_only")]
+    bundles: Vec<String>,
     /// Revisit a submitted range for roots whose runner host changed.
     #[arg(long)]
     changed_hosts_only: bool,
     /// Submit the verified tree through operations.
     #[arg(long, requires = "limit")]
     pub yes: bool,
+}
+
+/// Keep all requested digests throughout the scan. Several rows may share
+/// a bundle and all of their publishing tasks must be rebuilt.
+#[derive(Default)]
+struct Selection(BTreeMap<String, bool>);
+
+impl Selection {
+    fn new(bundles: Vec<String>) -> Result<Self> {
+        let mut requested = BTreeMap::new();
+        for digest in bundles {
+            if !stow_types::registry::is_sha256_digest(&digest) {
+                return Err(stow_error!("invalid bundle digest {digest:?}"));
+            }
+            requested.insert(digest, false);
+        }
+        Ok(Self(requested))
+    }
+
+    fn selects(&mut self, row: &ArtifactIndexRow) -> bool {
+        if self.0.is_empty() {
+            return Withdrawals::default().excludes_row(row);
+        }
+        if let Some(found) = self.0.get_mut(&row.bundle_digest) {
+            *found = true;
+            return true;
+        }
+        false
+    }
+
+    fn ensure_complete(self) -> Result<()> {
+        if let Some((digest, _)) = self.0.into_iter().find(|(_, found)| !found) {
+            return Err(stow_error!(
+                "no node row for bundle {digest} in the signed snapshots"
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct Input {
@@ -58,6 +99,7 @@ impl Inputs {
         target: &TargetTriple,
         rustc: &WireRustcVersion,
         row: ArtifactIndexRow,
+        rebuild: bool,
     ) -> Result<()> {
         let identity = TaskNodeIdentity::of_published_row(
             &row.crate_name,
@@ -69,7 +111,6 @@ impl Inputs {
             row.node_profile,
         );
         let task = identity.task_id(&row.dependency_identity()?);
-        let rebuild = Withdrawals::default().excludes_row(&row);
         let explicit = !identity.host_side
             && row.unit_shape.invocation == UnitInvocation::Target
             && stow_types::api::runner_family(target.as_str())
@@ -88,8 +129,18 @@ impl Inputs {
     }
 
     fn add(&mut self, index: ArtifactIndex) -> Result<()> {
+        self.add_selected(index, &mut Selection::default())
+    }
+
+    fn add_selected(&mut self, index: ArtifactIndex, selection: &mut Selection) -> Result<()> {
         for row in index.rows {
-            self.row(&index.header.target, &index.header.rustc_version, row)?;
+            let rebuild = selection.selects(&row);
+            self.row(
+                &index.header.target,
+                &index.header.rustc_version,
+                row,
+                rebuild,
+            )?;
         }
         for program in index.local_programs {
             self.0.entry(program.task_id()?).or_insert(Input {
@@ -286,7 +337,7 @@ async fn recover(context: &PullContext, rustc: &WireRustcVersion, id: String) ->
         if record.rustc_version == *rustc
             && record.artifact_kind != stow_types::artifact::ArtifactKind::BuildScript
         {
-            inputs.row(&record.target, rustc, record_to_index_row(&record))?;
+            inputs.row(&record.target, rustc, record_to_index_row(&record), false)?;
         }
     }
     let node = inputs
@@ -505,6 +556,7 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
     {
         return Err(stow_error!("expected signed index manifest digests"));
     }
+    let mut selection = Selection::new(args.bundles)?;
     let context = PullContext::connect_in(&rustc, IndexChannel::Live).await?;
     let mut inputs = Inputs::default();
     // Keep at most two decoded snapshots resident while projecting the graph.
@@ -519,8 +571,9 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
         if let Some(digest) = snapshot.previous {
             previous.insert(snapshot.index.header.target.clone(), digest);
         }
-        inputs.add(snapshot.index)?;
+        inputs.add_selected(snapshot.index, &mut selection)?;
     }
+    selection.ensure_complete()?;
     let total = inputs.batch(
         args.offset,
         args.limit.map_or(usize::MAX, std::num::NonZeroUsize::get),
@@ -664,6 +717,58 @@ mod tests {
             .map(|&ix| &batch.nodes[ix as usize].task_id)
             .collect::<BTreeSet<_>>();
         assert_eq!(selected, expected.keys().skip(1).take(2).collect());
+    }
+
+    #[test]
+    fn exact_bundles_select_bound_roots_across_snapshots_without_moving_old_offsets() {
+        let mut leaf = record_to_index_row(&record("aaaa1111"));
+        leaf.crate_name = "serde_core".parse().unwrap();
+        let index = prev_index(vec![leaf.clone()], 7);
+        let leaf_id = index.row_task_id(&leaf).unwrap();
+        let mut selected = record_to_index_row(&record("bbbb2222"));
+        selected.dependency_task_ids = vec![leaf_id.clone()];
+        let mut retired = record_to_index_row(&record("cccc3333"));
+        retired.crate_name = "itoa".parse().unwrap();
+        retired.output_instance = None;
+        let mut sibling = selected.clone();
+        sibling.bundle_digest = record("dddd4444").bundle_digest;
+        let parents = prev_index(vec![selected.clone(), sibling, retired.clone()], 7);
+        let mut historical = Inputs::default();
+        historical.add(parents.clone()).unwrap();
+        let old = historical.tree(1).unwrap();
+        assert_eq!(old.nodes.len(), 1);
+        assert_eq!(old.nodes[0].task_id, parents.row_task_id(&retired).unwrap());
+
+        let mut selection = Selection::new(vec![selected.bundle_digest.clone()]).unwrap();
+        let mut inputs = Inputs::default();
+        inputs.add_selected(parents, &mut selection).unwrap();
+        inputs.add_selected(index.clone(), &mut selection).unwrap();
+        selection.ensure_complete().unwrap();
+        assert_eq!(inputs.batch(0, 1), 1);
+        let tree = inputs.tree(1).unwrap();
+        assert_eq!(tree.roots.len(), 1);
+        assert_eq!(tree.nodes.len(), 2);
+        let root = &tree.nodes[tree.roots[0] as usize];
+        assert_eq!(root.task_id, index.row_task_id(&selected).unwrap());
+        assert_eq!(tree.nodes[root.deps[0] as usize].task_id, leaf_id);
+    }
+
+    #[test]
+    fn exact_bundles_reject_invalid_and_partially_matched_requests() {
+        assert!(Selection::new(vec!["sha256:abc".to_owned()]).is_err());
+        let row = record_to_index_row(&record("aaaa1111"));
+        let missing = record("bbbb2222").bundle_digest;
+        let mut selection =
+            Selection::new(vec![row.bundle_digest.clone(), missing.clone()]).unwrap();
+        assert!(selection.selects(&row));
+        assert!(selection.selects(&row));
+        assert!(
+            selection
+                .ensure_complete()
+                .unwrap_err()
+                .to_string()
+                .contains(&missing)
+        );
     }
 
     #[test]
