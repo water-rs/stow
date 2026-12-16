@@ -1413,7 +1413,16 @@ pub async fn fetch_workspace_dependencies(
             task,
             &stderr,
             &async_fs::read_to_string(&path).await?,
-        )? {
+            async |name| {
+                use stow_types::wrapper::{INDEX_BASE, INDEX_TIMEOUT, index_url_at};
+                let url = index_url_at(INDEX_BASE, name);
+                let mut client = zenwave::client().timeout(INDEX_TIMEOUT).follow_redirect();
+                let response = client.get(&url)?.await?.error_for_status().await?;
+                Ok(response.into_string().await?.to_string())
+            },
+        )
+        .await?
+        {
             async_fs::write(path, updated).await?;
             continue;
         }
@@ -3881,6 +3890,88 @@ mod tests {
     }
 
     #[test]
+    fn inactive_parent_requires_a_unique_yanked_release_bound_to_the_active_child() {
+        let mut task = task_with_features(&[]);
+        task.crate_name = "hashbrown".parse().unwrap();
+        task.version = "0.16.1".parse().unwrap();
+        task.dependency_subgraph = leaf_pins(vec![SubgraphNode {
+            crate_name: "serde_core".parse().unwrap(),
+            version: "1.0.229".parse().unwrap(),
+            features_json: FeaturesJson::canonicalize(Vec::new()).unwrap(),
+            host_side: false,
+            keys_apart: false,
+            deps: Vec::new(),
+            profile: task.profile,
+        }]);
+        let diagnostic = r#"error: failed to select a version for `serde_core`.
+    ... required by package `serde v1.0.220`
+    ... which satisfies dependency `serde = "^1.0.220"` of package `hashbrown v0.16.1`
+versions that meet the requirements `=1.0.220` are: 1.0.220
+  previously selected package `serde_core v1.0.229`"#;
+        let release = serde_json::json!({"name":"serde","vers":"1.0.229","yanked":true,
+            "deps":[{"name":"serde_core","req":"=1.0.229","kind":"normal","optional":false}]})
+        .to_string();
+        let lock = wrapper_lockfile(&task, &"ab".repeat(32), None).unwrap();
+        let extend = |task: &BuildTaskPayload, message: &str, body: &str, lock: &str| {
+            smol::block_on(stow_types::wrapper::extend_resolution_lock(
+                task,
+                message,
+                lock,
+                async |name| {
+                    assert_eq!(name.as_str(), "serde");
+                    Ok(body.to_owned())
+                },
+            ))
+            .unwrap()
+        };
+        let updated = extend(&task, diagnostic, &release, &lock).unwrap();
+        let parsed = toml::from_str(&updated).unwrap();
+        assert_eq!(
+            lockfile_package(&parsed, "serde").unwrap()["version"].as_str(),
+            Some("1.0.229")
+        );
+        assert_eq!(
+            extend(
+                &task,
+                diagnostic.strip_prefix("error: ").unwrap(),
+                &release,
+                &lock
+            ),
+            Some(updated.clone())
+        );
+        assert!(extend(&task, diagnostic, &release, &updated).is_none());
+        for body in [
+            release.replace("true", "false"),
+            release.replace("=1.0.229", "^1.0.229"),
+            release.replace("=1.0.229", "=1.0.228"),
+            release.replace("normal", "dev"),
+            release.replace("normal", "unknown"),
+            release.replace(
+                r#""kind":"normal""#,
+                r#""registry":"https://example.org/index""#,
+            ),
+            release.replace("false", "true"),
+            [
+                release.clone(),
+                release.replace(r#""vers":"1.0.229""#, r#""vers":"1.0.230""#),
+            ]
+            .join("\n"),
+        ] {
+            assert!(extend(&task, diagnostic, &body, &lock).is_none());
+        }
+        for invalid in [
+            diagnostic.replace("hashbrown v0.16.1", "hashbrown v0.16.0"),
+            diagnostic.replace("v1.0.229", "v1.0.228"),
+            diagnostic.replace("^1.0.220", "^2.0.0"),
+            diagnostic.replace("serde v1.0.220", "serde v2.0.0"),
+        ] {
+            assert!(extend(&task, &invalid, &release, &lock).is_none());
+        }
+        task.preserve_lockfile = true;
+        assert!(extend(&task, diagnostic, &release, &lock).is_none());
+    }
+
+    #[test]
     fn only_exact_yanks_of_inactive_dependencies_can_extend_a_generated_lock() {
         let mut task = task_with_features(&[]);
         let message = r#"error: failed to select a version for the requirement `serde_derive = "=1.0.229"`
@@ -3889,7 +3980,13 @@ location searched: crates.io index
 required by package `itoa v1.0.15`"#;
         let lock = wrapper_lockfile(&task, &"ab".repeat(32), None).unwrap();
         let extend = |task: &BuildTaskPayload, message: &str, lock: &str| {
-            stow_types::wrapper::extend_resolution_lock(task, message, lock).unwrap()
+            smol::block_on(stow_types::wrapper::extend_resolution_lock(
+                task,
+                message,
+                lock,
+                async |_| panic!("unexpected index lookup"),
+            ))
+            .unwrap()
         };
         let updated = extend(&task, message, &lock).unwrap();
         assert!(extend(&task, message, &updated).is_none());

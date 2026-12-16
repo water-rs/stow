@@ -1,5 +1,6 @@
 //! Cargo inputs shared by build, publication and runner migration.
 use crate::api::BuildTaskPayload;
+use crate::identity::{CrateName, CrateVersion};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The package name of the generated wrapper. `CARGO_PRIMARY_PACKAGE`
@@ -307,14 +308,22 @@ pub fn pinned_lockfile(
     })?)
 }
 
+fn active_packages(
+    task: &BuildTaskPayload,
+) -> impl Iterator<Item = (&CrateName, &CrateVersion)> + Clone {
+    std::iter::once((&task.crate_name, &task.version)).chain(
+        task.dependency_subgraph
+            .nodes
+            .iter()
+            .map(|node| (&node.crate_name, &node.version)),
+    )
+}
+
 /// Cargo has to resolve exact dependencies of inactive platforms too.
 /// Only the resolver knows which of these are required by this graph.
 /// Accept its exact yanked-version diagnostic from a pinned package,
 /// never a range, an active dependency or an unrelated resolver error.
 fn resolution_pin(task: &BuildTaskPayload, stderr: &str) -> Option<LockKey> {
-    if task.preserve_lockfile {
-        return None;
-    }
     let mut lines = stderr.lines();
     let first = lines.next()?;
     let message = if first.starts_with("failed to select") {
@@ -341,12 +350,7 @@ fn resolution_pin(task: &BuildTaskPayload, stderr: &str) -> Option<LockKey> {
         .find_map(|line| line.strip_prefix("required by package `"))?
         .strip_suffix('`')?;
     let (parent, parent_version) = owner.split_once(" v")?;
-    let mut active = std::iter::once((&task.crate_name, &task.version)).chain(
-        task.dependency_subgraph
-            .nodes
-            .iter()
-            .map(|n| (&n.crate_name, &n.version)),
-    );
+    let mut active = active_packages(task);
     if active.clone().any(|(package, _)| package.as_str() == name)
         || !active.any(|(package, v)| package.as_str() == parent && v.to_string() == parent_version)
     {
@@ -355,20 +359,163 @@ fn resolution_pin(task: &BuildTaskPayload, stderr: &str) -> Option<LockKey> {
     Some((name.to_owned(), version))
 }
 
-/// Extend a generated lock once per exact, inactive yanked requirement.
+/// Cargo's crates.io sparse registry.
+pub const INDEX_BASE: &str = "https://index.crates.io";
+
+/// Sparse index files use the metadata request timeout.
+pub const INDEX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The crate's index file URL — the same sharding cargo applies: `1/`
+/// and `2/` for the short names, `3/<first>` for three letters,
+/// `<first-two>/<chars3-4>` beyond.
+#[must_use]
+pub fn index_url_at(index_base: &str, crate_name: &CrateName) -> String {
+    let name = crate_name.as_str().to_ascii_lowercase();
+    let path = match name.len() {
+        1 => format!("1/{name}"),
+        2 => format!("2/{name}"),
+        3 => format!("3/{}/{name}", &name[0..1]),
+        _ => format!("{}/{}/{name}", &name[0..2], &name[2..4]),
+    };
+    format!("{index_base}/{path}")
+}
+
+struct Conflict<'a> {
+    parent: CrateName,
+    requirement: semver::VersionReq,
+    child: &'a str,
+    pinned: semver::Version,
+}
+
+impl<'a> Conflict<'a> {
+    // Cargo shows one rejected parent version and the already selected
+    // child. Only use this diagnostic to locate the relevant registry
+    // entry. The index has to prove the exact dependency.
+    fn parse(task: &BuildTaskPayload, diagnostic: &'a str) -> Option<Self> {
+        let mut lines = diagnostic.lines().map(str::trim);
+        let child = lines.find_map(|l| {
+            l.strip_prefix("error: ")
+                .unwrap_or(l)
+                .strip_prefix("failed to select a version for `")?
+                .strip_suffix("`.")
+        })?;
+        let (parent, rejected) = lines
+            .next()?
+            .strip_prefix("... required by package `")?
+            .strip_suffix('`')?
+            .split_once(" v")?;
+        if active_packages(task).any(|(n, _)| n.as_str() == parent) {
+            return None;
+        }
+        let (dependency, owner) = lines
+            .next()?
+            .strip_prefix("... which satisfies dependency `")?
+            .split_once("` of package `")?;
+        let (name, req) = dependency.split_once(" = ")?;
+        if name != parent {
+            return None;
+        }
+        let requirement =
+            semver::VersionReq::parse(req.strip_prefix('"')?.strip_suffix('"')?).ok()?;
+        if !requirement.matches(&semver::Version::parse(rejected).ok()?) {
+            return None;
+        }
+        let (owner, version) = owner.strip_suffix('`')?.split_once(" v")?;
+        if !active_packages(task).any(|(n, v)| n.as_str() == owner && v.to_string() == version) {
+            return None;
+        }
+        let (selected, version) = lines
+            .find_map(|l| l.strip_prefix("previously selected package `"))?
+            .strip_suffix('`')?
+            .split_once(" v")?;
+        if selected != child
+            || !active_packages(task).any(|(n, v)| n.as_str() == child && v.to_string() == version)
+        {
+            return None;
+        }
+        Some(Self {
+            parent: CrateName::parse(parent).ok()?,
+            requirement,
+            child,
+            pinned: semver::Version::parse(version).ok()?,
+        })
+    }
+
+    fn pin(&self, body: &str) -> crate::error::Result<Option<LockKey>> {
+        #[derive(serde::Deserialize)]
+        struct Release {
+            name: String,
+            vers: semver::Version,
+            yanked: bool,
+            deps: Vec<Edge>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Edge {
+            name: String,
+            package: Option<String>,
+            req: String,
+            kind: Option<String>,
+            registry: Option<String>,
+            optional: bool,
+        }
+        let mut found = None;
+        for line in body.lines().filter(|l| !l.is_empty()) {
+            let release: Release = serde_json::from_str(line)?;
+            if release.name != self.parent.as_str()
+                || !release.yanked
+                || !self.requirement.matches(&release.vers)
+            {
+                continue;
+            }
+            if release.deps.iter().any(|dep| {
+                !dep.optional
+                    && dep.registry.is_none()
+                    && matches!(dep.kind.as_deref(), None | Some("normal" | "build"))
+                    && dep.package.as_deref().unwrap_or(&dep.name) == self.child
+                    && dep
+                        .req
+                        .strip_prefix('=')
+                        .and_then(|v| semver::Version::parse(v.trim()).ok())
+                        .as_ref()
+                        == Some(&self.pinned)
+            }) {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some((release.name, release.vers));
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// Pin one inactive yanked package in a generated lock.
+///
+/// An exact requirement identifies the package directly. A conflict on an
+/// active child needs the sparse index to prove that only one yanked parent
+/// in the requested range requires precisely the selected child version.
 ///
 /// Cargo CLI and in-process Cargo report the same diagnostic with
 /// different prefixes. Unknown errors and repeated pins return None
 /// so both callers can surface the original error.
 ///
 /// # Errors
-/// The generated lock cannot be parsed or updated.
-pub fn extend_resolution_lock(
+/// The sparse index cannot be read or the generated lock cannot be updated.
+pub async fn extend_resolution_lock(
     task: &BuildTaskPayload,
     diagnostic: &str,
     text: &str,
+    index: impl AsyncFnOnce(&CrateName) -> crate::error::Result<String>,
 ) -> crate::error::Result<Option<String>> {
-    let Some((name, version)) = resolution_pin(task, diagnostic) else {
+    if task.preserve_lockfile {
+        return Ok(None);
+    }
+    let pin = if let Some(conflict) = Conflict::parse(task, diagnostic) {
+        conflict.pin(&index(&conflict.parent).await?)?
+    } else {
+        resolution_pin(task, diagnostic)
+    };
+    let Some((name, version)) = pin else {
         return Ok(None);
     };
     let mut lock: toml::Table = toml::from_str(text)?;
