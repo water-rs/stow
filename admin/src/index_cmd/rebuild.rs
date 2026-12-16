@@ -3,14 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use clap::Args;
 use futures_util::{StreamExt as _, TryStreamExt as _};
-use stow_types::api::{SubmissionNode, SubmissionSource, SubmissionTree};
+use stow_types::api::{
+    BuildTaskPayload, EnqueueRequest, EnqueueSource, SubmissionNode, SubmissionSource,
+    SubmissionTree, TaskSubgraph,
+};
 use stow_types::error::Result;
 use stow_types::identity::{DependencyIdentity, TargetTriple, WireRustcVersion};
 use stow_types::index::{ArtifactIndex, ArtifactIndexRow, IndexChannel};
 use stow_types::public_cache::{ExplicitSpelling, UnitInvocation};
 use stow_types::records::{Withdrawals, published_tag, record_to_index_row};
 use stow_types::stow_error;
-use stow_types::task_graph::TaskNodeIdentity;
+use stow_types::task_graph::{ResolvedTaskGraph, ResolvedTaskNode, TaskNodeIdentity};
 use stow_types::trusted_builder::TrustedWorkflow;
 
 use super::{PullContext, SliceHistory};
@@ -31,6 +34,9 @@ pub struct RebuildArgs {
     /// Maximum roots in this batch, excluding dependencies.
     #[arg(long)]
     limit: Option<std::num::NonZeroUsize>,
+    /// Revisit a submitted range for roots whose runner host changed.
+    #[arg(long)]
+    changed_hosts_only: bool,
     /// Submit the verified tree through operations.
     #[arg(long, requires = "limit")]
     pub yes: bool,
@@ -126,6 +132,75 @@ impl Inputs {
         count
     }
 
+    /// Split after selecting historical offsets. Re-resolve only roots
+    /// whose dispatch wire would assign a different host to a dependency.
+    fn take_foreign_roots(&mut self, tree: &SubmissionTree) -> Result<Vec<BuildTaskPayload>> {
+        let mut consumers = vec![Vec::new(); tree.nodes.len()];
+        let mut pending = Vec::new();
+        for (ix, node) in tree.nodes.iter().enumerate() {
+            let host = stow_types::api::runner_family(node.target.as_str())
+                .ok_or_else(|| stow_error!("no runner for {}", node.target))?
+                .host_triple();
+            for &dep in &node.deps {
+                let child = &tree.nodes[dep as usize];
+                if child.host_side && child.target.as_str() != host {
+                    pending.push(ix);
+                }
+                consumers[dep as usize].push(ix);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut changed = vec![false; tree.nodes.len()];
+        while let Some(ix) = pending.pop() {
+            if !std::mem::replace(&mut changed[ix], true) {
+                pending.extend_from_slice(&consumers[ix]);
+            }
+        }
+        let graph = ResolvedTaskGraph::resolve(
+            tree.nodes
+                .iter()
+                .map(|node| ResolvedTaskNode {
+                    identity: self.0[&node.task_id].identity.clone(),
+                    explicit_spelling: node.explicit_spelling,
+                    dependencies: node.deps.iter().map(|&ix| ix as usize).collect(),
+                })
+                .collect(),
+        )?;
+        let mut tasks = Vec::new();
+        for ix in tree
+            .roots
+            .iter()
+            .map(|&ix| ix as usize)
+            .filter(|&ix| changed[ix])
+        {
+            let node = &tree.nodes[ix];
+            if graph.task_id(ix) != Some(&node.task_id) {
+                return Err(stow_error!("inconsistent historical task {}", node.task_id));
+            }
+            self.0
+                .get_mut(&node.task_id)
+                .expect("selected signed root")
+                .rebuild = false;
+            tasks.push(BuildTaskPayload {
+                task_id: node.task_id.clone(),
+                attempt: 1,
+                crate_name: node.crate_name.clone(),
+                version: node.version.clone(),
+                features_json: node.features_json.clone(),
+                target: node.target.clone(),
+                rustc_version: node.rustc_version.clone(),
+                host_side: node.host_side,
+                profile: node.profile,
+                explicit_spelling: node.explicit_spelling,
+                dependency_subgraph: TaskSubgraph::from_resolved(&graph, ix)?,
+                preserve_lockfile: false,
+            });
+        }
+        Ok(tasks)
+    }
+
     fn tree(&self, priority: i64) -> Result<SubmissionTree> {
         let mut pending: Vec<_> = self
             .0
@@ -184,12 +259,6 @@ impl Inputs {
             (node.target.as_str(), node.profile, node.task_id.as_str())
         };
         tree.roots.sort_unstable_by(|&a, &b| key(a).cmp(&key(b)));
-        tree.ensure_target_side_keys()?;
-        tree.ensure_closure_agreement()?;
-        tree.ensure_context_coherence()?;
-        if let std::borrow::Cow::Owned(updated) = tree.with_required_spellings()? {
-            return Ok(updated);
-        }
         Ok(tree)
     }
 }
@@ -301,6 +370,126 @@ async fn recover_missing(
     Ok(())
 }
 
+/// The old graph supplies package and feature pins only. Cargo must
+/// evaluate target conditions and native sharing on the new runner.
+fn resolve_runner(
+    resolver: &stow_resolver::Resolver,
+    task: &BuildTaskPayload,
+) -> Result<EnqueueRequest> {
+    use stow_types::wrapper::{pinned_lockfile, wrapper_manifest};
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let manifest = root.join("Cargo.toml");
+    std::fs::create_dir(root.join("src"))?;
+    std::fs::write(root.join("src/lib.rs"), "")?;
+    std::fs::write(&manifest, wrapper_manifest(task)?)?;
+    let path = root.join("Cargo.lock");
+    let mut lock = pinned_lockfile(task, None)?;
+    let outputs = loop {
+        std::fs::write(&path, &lock)?;
+        match resolver.resolve(
+            &manifest,
+            &stow_resolver::ResolveOptions::default(),
+            &[task.target.to_string()],
+        ) {
+            Ok(outputs) => break outputs,
+            Err(error) => {
+                let Some(updated) = stow_types::wrapper::extend_resolution_lock(
+                    task,
+                    &format!("{error:#}"),
+                    &lock,
+                )?
+                else {
+                    return Err(stow_error!(
+                        "resolve {} for current runner: {error:#}",
+                        task.task_id
+                    ));
+                };
+                lock = updated;
+            }
+        }
+    };
+    let [(_, output)] = outputs.as_slice() else {
+        return Err(stow_error!("expected one resolution for {}", task.task_id));
+    };
+    let graph =
+        stow_resolver::resolved_task_graph(&output.units, &task.rustc_version, task.profile)
+            .map_err(|error| stow_error!("resolve {} graph: {error:#}", task.task_id))?;
+    let expected = task.task_node_identity();
+    let ix = graph
+        .nodes()
+        .iter()
+        .position(|node| node.identity == expected)
+        .ok_or_else(|| {
+            stow_error!(
+                "current runner did not resolve the requested root {}",
+                task.task_id
+            )
+        })?;
+    Ok(EnqueueRequest {
+        crate_name: task.crate_name.clone(),
+        version: task.version.clone(),
+        features_json: task.features_json.clone(),
+        target: task.target.clone(),
+        rustc_version: task.rustc_version.clone(),
+        downloads: 0,
+        source: EnqueueSource::CrateUpdate,
+        dependency_subgraph: TaskSubgraph::from_resolved(&graph, ix)?,
+        host_side: task.host_side,
+        profile: task.profile,
+        explicit_spelling: graph.nodes()[ix].explicit_spelling,
+        preserve_lockfile: false,
+    })
+}
+
+fn resolve_changed(tasks: &[BuildTaskPayload], priority: i64) -> Result<SubmissionTree> {
+    let pool = crate::resolve::ResolvePool::new(&tasks[0].rustc_version)?;
+    let mut resolved = Vec::with_capacity(tasks.len());
+    pool.run(
+        tasks,
+        |resolver, _, task| resolve_runner(resolver, task).map_err(|error| error.to_string()),
+        |ix, _, result| resolved.push((ix, result)),
+    )?;
+    resolved.sort_unstable_by_key(|(ix, _)| *ix);
+    let requests = resolved
+        .into_iter()
+        .map(|(_, item)| item.map_err(|error| stow_error!("{error}")))
+        .collect::<Result<Vec<_>>>()?;
+    SubmissionTree::from_enqueue_requests(SubmissionSource::Operations { priority }, &requests)
+}
+
+fn rebuild_trees(
+    mut inputs: Inputs,
+    priority: i64,
+    changed_only: bool,
+) -> Result<Vec<SubmissionTree>> {
+    let original = inputs.tree(priority)?;
+    let tasks = inputs.take_foreign_roots(&original)?;
+    let mut trees = Vec::new();
+    if !changed_only {
+        let kept = if tasks.is_empty() {
+            original
+        } else {
+            inputs.tree(priority)?
+        };
+        if !kept.roots.is_empty() {
+            trees.push(kept);
+        }
+    }
+    if !tasks.is_empty() {
+        trees.push(resolve_changed(&tasks, priority)?);
+    }
+    for tree in &mut trees {
+        if let std::borrow::Cow::Owned(updated) = tree.with_required_spellings()? {
+            *tree = updated;
+        }
+        tree.ensure_target_side_keys()?;
+        tree.ensure_closure_agreement()?;
+        tree.ensure_context_coherence()?;
+    }
+    Ok(trees)
+}
+
 pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
     let rustc = WireRustcVersion::parse(args.rustc_version)?;
     let manifests: BTreeMap<TargetTriple, String> = serde_json::from_str(&args.manifests)?;
@@ -332,13 +521,14 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
         args.limit.map_or(usize::MAX, std::num::NonZeroUsize::get),
     );
     recover_missing(&context, &rustc, &mut inputs, previous).await?;
-    let tree = inputs.tree(args.priority)?;
-    let roots = tree.roots.len();
-    let nodes = tree.nodes.len();
-    let bodies = SubmissionTree::into_bodies(
-        std::iter::once(&tree).filter(|tree| !tree.nodes.is_empty()),
-        stow_types::api::REQUEST_BODY_LIMIT_BYTES,
-    )?;
+    let trees = tokio::task::spawn_blocking(move || {
+        rebuild_trees(inputs, args.priority, args.changed_hosts_only)
+    })
+    .await
+    .map_err(|error| stow_error!("rebuild signed trees: {error}"))??;
+    let roots: usize = trees.iter().map(|tree| tree.roots.len()).sum();
+    let nodes: usize = trees.iter().map(|tree| tree.nodes.len()).sum();
+    let bodies = SubmissionTree::into_bodies(&trees, stow_types::api::REQUEST_BODY_LIMIT_BYTES)?;
     let (outcome, preview) = if let Some(edge) = edge {
         (
             Some(crate::projects::submit_bodies(edge, &bodies).await?),
@@ -365,6 +555,49 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::index_cmd::tests::{prev_index, record};
+
+    #[test]
+    fn only_consumers_of_a_former_runner_are_resolved_again() {
+        let mut inputs = Inputs::default();
+        let mut host = record_to_index_row(&record("aaaa1111"));
+        host.crate_name = "tracing-attributes".parse().unwrap();
+        host.unit_shape.side = stow_types::public_cache::UnitSide::Host;
+        let mut native = prev_index(vec![host.clone()], 7);
+        native.header.target = TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let host_id = native.row_task_id(&host).unwrap();
+        inputs.add(native).unwrap();
+        for target in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+            let mut index = prev_index(Vec::new(), 7);
+            index.header.target = TargetTriple::parse(target).unwrap();
+            let mut dep = record_to_index_row(&record("bbbb2222"));
+            dep.crate_name = "tracing".parse().unwrap();
+            dep.dependency_task_ids = vec![host_id.clone()];
+            let mut root = record_to_index_row(&record("cccc3333"));
+            root.crate_name = "tracing-subscriber".parse().unwrap();
+            root.dependency_task_ids = vec![index.row_task_id(&dep).unwrap()];
+            root.output_instance = None;
+            index.rows.extend([dep, root]);
+            inputs.add(index).unwrap();
+        }
+        assert_eq!(inputs.batch(0, 2), 2);
+        let original = inputs.tree(1).unwrap();
+        let moved = inputs.take_foreign_roots(&original).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].target.as_str(), "aarch64-unknown-linux-gnu");
+        assert!(moved[0].verified_dependency_graph().is_err());
+        let kept = inputs.tree(1).unwrap();
+        kept.ensure_target_side_keys().unwrap();
+        assert_eq!(kept.roots.len(), 1);
+        let root = &kept.nodes[kept.roots[0] as usize];
+        assert_eq!(root.target.as_str(), "x86_64-unknown-linux-gnu");
+        assert!(
+            original
+                .nodes
+                .iter()
+                .any(|node| node.task_id == root.task_id)
+        );
+        assert!(kept.nodes.iter().any(|node| node.task_id == host_id));
+    }
 
     #[test]
     fn pack_shared_dependencies_after_selecting_the_task_id_range() {

@@ -52,3 +52,5 @@ pub mod trusted_builder;
 pub mod unit_graph;
 pub mod upload_plan;
 pub mod versioning;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod wrapper;
