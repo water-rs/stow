@@ -63,19 +63,29 @@ impl FixtureShape {
     /// cost comparison changes stored bulk alone.
     pub const DISPATCH_ELIGIBLE_ROWS: u32 = 640;
 
-    /// Rows `1..=pending_end` are `pending` — 60% of the queue.
+    /// Pending rows take 60%, less any extra failed rows a small
+    /// fixture needs to cover every runner. Keep the completed slice
+    /// large enough for the delta drive.
     #[must_use]
     pub const fn pending_end(self) -> u32 {
-        self.queue_rows / 10 * 6
+        let extra = self.queue_rows / 20 * 19 - self.completed_end();
+        (self.queue_rows / 10 * 6).saturating_sub(extra)
     }
 
-    /// Rows `pending_end < n <= completed_end` are `completed` — 35%.
+    /// Completed rows take 35% except in small fixtures where the
+    /// failed group needs a full cycle of host dependency rows.
     #[must_use]
     pub const fn completed_end(self) -> u32 {
-        self.queue_rows / 20 * 19
+        let end = self.queue_rows / 20 * 19;
+        let latest = self.failed_end().saturating_sub(Self::HOST_CYCLE);
+        if end < latest { end } else { latest }
     }
 
-    /// Rows `completed_end < n <= failed_end` are `failed` — 2.5%.
+    /// Every tenth row on each target returns to the same host and rustc.
+    #[allow(clippy::cast_possible_truncation)] // CI target count fits u32
+    pub const HOST_CYCLE: u32 = 10 * CI_TARGET_TRIPLES.len() as u32;
+
+    /// Rows `completed_end < n <= failed_end` are `failed` — at least 2.5%.
     #[must_use]
     pub const fn failed_end(self) -> u32 {
         self.queue_rows / 40 * 39
@@ -243,11 +253,21 @@ pub fn crate_identity(n: u32) -> (String, String) {
     )
 }
 
-/// A fixture node's target — the `n % len` spread over
-/// [`CI_TARGET_TRIPLES`].
+/// Spread rows across all CI targets, projecting every tenth row to
+/// the runner that compiles that target's host dependencies.
+///
+/// # Panics
+/// A configured CI target lacks a runner family.
 #[must_use]
-pub const fn target_of(n: u32) -> &'static str {
-    CI_TARGET_TRIPLES[n as usize % CI_TARGET_TRIPLES.len()]
+pub fn target_of(n: u32) -> &'static str {
+    let target = CI_TARGET_TRIPLES[n as usize % CI_TARGET_TRIPLES.len()];
+    if n.is_multiple_of(10) {
+        crate::api::runner_family(target)
+            .expect("CI target has a runner")
+            .host_triple()
+    } else {
+        target
+    }
 }
 
 /// A seeded node's dependency digest — its own number as 64 hex

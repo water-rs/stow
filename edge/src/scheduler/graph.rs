@@ -2935,7 +2935,7 @@ impl Graph {
     fn closure_refusal(&self, ix: u32) -> Option<String> {
         self.non_stable_rustc(ix)
             .or_else(|| self.closure_disagreement(ix))
-            .or_else(|| self.foreign_target_side(ix))
+            .or_else(|| self.foreign_dependency(ix))
             .or_else(|| self.context_incoherence(ix))
     }
 
@@ -2995,15 +2995,13 @@ impl Graph {
         ))
     }
 
-    /// The target-side node in `ix`'s closure keyed at a triple other
-    /// than `ix`'s own, as the refusal names it (stow#1593). One walk of
-    /// the closure the dispatch payload carries. Superset serving
-    /// produced such subtrees before it kept the rule; the submit path
-    /// now refuses them, and this settles the ones already merged.
-    fn foreign_target_side(&self, ix: u32) -> Option<String> {
-        let foreign = stow_types::task_graph::foreign_target_side_below(
+    /// Refuse retained subtrees from a different runner or target before
+    /// dispatch. The payload omits triples for both kinds of dependency.
+    fn foreign_dependency(&self, ix: u32) -> Option<String> {
+        let target_name = |target: u8| &self.targets[usize::from(target)].name;
+        let foreign = stow_types::task_graph::foreign_dependency_below(
             ix as usize,
-            |at| self.nodes[at].target,
+            |at| target_name(self.nodes[at].target),
             |at| self.nodes[at].flags.host(),
             |at, stack| {
                 let at = u32::try_from(at).expect("arena indexes fit u32");
@@ -3011,7 +3009,14 @@ impl Graph {
             },
         )?;
         let node = &self.nodes[foreign];
-        let target_name = |target: u8| &self.targets[usize::from(target)].name;
+        if node.flags.host() {
+            return Some(format!(
+                "dependency closure holds {} on the host side for {}, incompatible with the runner for {}",
+                self.intern.at(node.crate_name),
+                target_name(node.target),
+                target_name(self.node(ix).target)
+            ));
+        }
         Some(format!(
             "dependency closure holds {}",
             stow_types::task_graph::foreign_target_side_text(
@@ -7222,6 +7227,45 @@ mod tests {
 
     /// The wasm target the stow#1593 tests key their consumer at.
     const WASM: &str = "wasm32-unknown-unknown";
+
+    #[test]
+    fn a_past_runner_host_is_refused_on_admission_and_after_replay() {
+        let host = segmentation_host();
+        let mut owner = sub("tracing");
+        owner.target = TargetTriple::parse("aarch64-unknown-linux-gnu").unwrap();
+        owner.deps = vec![0];
+        owner.dependency_identity =
+            stow_types::identity::DependencyIdentity::from_task_ids([host.task_id.as_str()])
+                .unwrap();
+        owner.task_id = minted_id(&owner);
+        let tree = SubmissionTree {
+            source: SubmissionSource::CacheMiss,
+            roots: vec![1],
+            nodes: vec![host, owner],
+        };
+        let mut graph = Graph::default();
+        let error = graph.merge(&tree, 0).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires host aarch64-unknown-linux-gnu")
+        );
+        let logged = super::ValidatedSubmission::logged(&tree).unwrap();
+        graph
+            .merge_validated(
+                &logged,
+                0,
+                &mut super::TestTable(&std::collections::HashMap::new()),
+            )
+            .unwrap();
+        let ix = graph.node_ix(&tree.nodes[1].task_id).unwrap();
+        assert!(
+            graph
+                .closure_refusal(ix)
+                .unwrap()
+                .contains("host side for x86_64-unknown-linux-gnu")
+        );
+    }
 
     /// The stow#1593 pieces: `unicode-segmentation` on the target side
     /// at the native triple, and a native consumer's host-side

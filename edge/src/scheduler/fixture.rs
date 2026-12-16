@@ -445,10 +445,9 @@ fn pending_deps(shape: FixtureShape, eligible_rows: u32, delta: &DeltaFanIn, n: 
 /// completed rows excluded and pending deps kept below `n`. A pending
 /// dep with none moves to the first failed host row, a met-never edge.
 fn host_row_in_group(shape: FixtureShape, n: u32, dep: u32) -> u32 {
-    /// Host-side rows sharing `n`'s target and rustc, then, in a group
-    /// too small to hold one, those sharing its rustc alone, then any
-    /// host-side row: the strides are `lcm(10, 9)`, `lcm(10, 3)` and 10.
-    const HOST_STRIDES: [u32; 3] = [90, 30, 10];
+    // Every tenth row is host-side. A full target cycle brings us
+    // back to the same runner and toolchain.
+    let stride = FixtureShape::HOST_CYCLE;
     let (first, last) = if dep <= shape.pending_end() {
         (1, shape.pending_end().min(n - 1))
     } else if dep <= shape.completed_end() {
@@ -460,7 +459,7 @@ fn host_row_in_group(shape: FixtureShape, n: u32, dep: u32) -> u32 {
         // group at small sizes): the dep's own row stays in range.
         (shape.failed_end() + 1, u32::MAX)
     };
-    for stride in HOST_STRIDES {
+    {
         let class = n % stride;
         let below = dep.checked_sub((dep % stride + stride - class) % stride);
         if let Some(row) = below.filter(|&row| row >= first && row <= last) {

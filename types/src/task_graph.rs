@@ -647,25 +647,24 @@ pub fn foreign_target_side<T: PartialEq>(
     None
 }
 
-/// The first target-side node in `start`'s closure keyed at another triple.
-///
-/// It is [`foreign_target_side`]'s rule checked for one root, the closure
-/// its dispatch payload carries. One walk, each node visited once.
-pub fn foreign_target_side_below<T: PartialEq>(
+/// First node whose triple differs from the one a dispatch payload
+/// assigns to that side. Check both sides in one closure walk.
+pub fn foreign_dependency_below<'a>(
     start: usize,
-    target: impl Fn(usize) -> T,
+    target: impl Fn(usize) -> &'a str,
     host_side: impl Fn(usize) -> bool,
     deps: impl Fn(usize, &mut Vec<usize>),
 ) -> Option<usize> {
     let own = target(start);
-    let mut seen = std::collections::HashSet::from([start]);
-    let mut stack = Vec::new();
-    deps(start, &mut stack);
+    let host = crate::api::runner_family(own).map(crate::api::RunnerFamily::host_triple);
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![start];
     while let Some(at) = stack.pop() {
         if !seen.insert(at) {
             continue;
         }
-        if !host_side(at) && target(at) != own {
+        let expected = if host_side(at) { host } else { Some(own) };
+        if expected.is_some_and(|expected| target(at) != expected) {
             return Some(at);
         }
         deps(at, &mut stack);

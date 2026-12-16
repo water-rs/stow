@@ -110,6 +110,18 @@ jobs:
               jq -j --arg name "$name" '.[$name]' <<<"$FILES" >"/tmp/stow-ops-files/$name"
             done < <(jq -j 'keys[] | . + "\u0000"' <<<"$FILES")
           fi
+          # Rebuilds may need Cargo to resolve signed graphs on a new
+          # host. The resolver probes the exact release without auto-install.
+          if jq -e '.[0:2] == ["preheat", "rebuild-inputs"]' <<<"$ARGV" >/dev/null; then
+            rustc="$(jq -er '
+              [range(length) as $i |
+                if .[$i] == "--rustc-version" then .[$i+1]
+                elif (.[$i] | startswith("--rustc-version=")) then .[$i] | ltrimstr("--rustc-version=")
+                else empty end]
+              | select(length == 1) | .[0] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+            ' <<<"$ARGV")"
+            rustup toolchain install "$rustc" --profile minimal
+          fi
           # A scheduler reset empties the queue and the recorded slices;
           # the refill step below runs only for it.
           refill=false

@@ -11,6 +11,8 @@ use sha2::Digest as _;
 use stow_types::api::BuildTaskPayload;
 use stow_types::capture::CapturedRustcArtifact;
 use stow_types::env_name;
+pub use stow_types::wrapper::WRAPPER_PACKAGE_NAME;
+use stow_types::wrapper::{REGISTRY_SOURCE, pinned_lockfile, wrapper_manifest};
 use tempfile::TempDir;
 use zenwave::{Client, ResponseExt};
 
@@ -39,19 +41,10 @@ pub const STOW_EXPECTED_RUSTC_FULL_VERSION_ENV: &str = "STOW_EXPECTED_RUSTC_FULL
 /// the path it names to prove the sandbox denies it. Never set in production.
 const STOW_PROBE_FORBIDDEN_PATH_ENV: &str = "STOW_PROBE_FORBIDDEN_PATH";
 
-/// The package name of the generated wrapper. `CARGO_PRIMARY_PACKAGE`
-/// disambiguates its units from any same-named registry dependency at
-/// capture time, so the name itself only needs to be legible.
-pub const WRAPPER_PACKAGE_NAME: &str = "stow-ci-wrapper";
-
 /// The virtual root every phase's `CARGO_TARGET_DIR` remaps to — one value
 /// shared by the rustflags string and the wrapper env so the two can never
 /// drift.
 const TARGET_DIR_VIRTUAL_ROOT: &str = "stow-ci://target";
-
-/// The crates.io registry `source` lockfile entries and dependency
-/// references share.
-const REGISTRY_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 pub struct BuildWorkspace {
     _tempdir: Option<TempDir>,
@@ -268,174 +261,13 @@ async fn download_crate_archive(task: &BuildTaskPayload) -> stow_types::error::R
     })
 }
 
-/// `Cargo.toml` shape of the generated wrapper package: a real library
-/// target cargo compiles (an empty `src/lib.rs`) plus one pinned
-/// dependency. A host-side task declares it as a build-dependency
-/// instead — the way a consumer's build reaches the crate as a
-/// proc-macro or build-script dep — so cargo compiles it as a host
-/// unit under the build-override profile, the shape host lookups key
-/// on.
-#[derive(serde::Serialize)]
-struct WrapperManifest {
-    package: Package,
-    dependencies: BTreeMap<String, Dependency>,
-    #[serde(
-        rename = "build-dependencies",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    build_dependencies: BTreeMap<String, Dependency>,
-}
-
-#[derive(serde::Serialize)]
-struct Package {
-    name: &'static str,
-    version: &'static str,
-    edition: &'static str,
-    publish: bool,
-}
-
-#[derive(PartialEq, Eq, serde::Serialize)]
-struct Dependency {
-    version: String,
-    /// The real package name when the table key is an alias: dep pins key
-    /// on `<name>-v<version>` so two versions of one crate survive in one
-    /// section.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    package: Option<String>,
-    #[serde(rename = "default-features", skip_serializing_if = "Option::is_none")]
-    default_features: Option<bool>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    features: Vec<String>,
-}
-
-/// The generated wrapper's manifest. The dependency declaration carries
-/// the same meaning the task's feature flags would on a cargo command
-/// line: a `"default"` entry means default features on (the key is
-/// omitted), anything else means `default-features = false`, and the
-/// remaining names are the explicit feature list.
-fn wrapper_manifest(task: &BuildTaskPayload) -> stow_types::error::Result<String> {
-    let TaskFeatureSelection {
-        no_default_features,
-        features,
-    } = TaskFeatureSelection::from_task(task);
-    let dependency = Dependency {
-        version: format!("={}", task.version),
-        package: None,
-        default_features: no_default_features.then_some(false),
-        features,
-    };
-    let (mut dependencies, mut build_dependencies) = if task.host_side {
-        // The build-dependency declaration is what makes cargo compile
-        // the crate as a host unit: the same unit kind a consumer's
-        // build computes for a proc-macro's deps, at the same `-C
-        // metadata` — so the build produces the artifacts consumers
-        // look up (stow#349).
-        let mut build_dependencies = BTreeMap::new();
-        build_dependencies.insert(task.crate_name.as_str().to_owned(), dependency);
-        (BTreeMap::new(), build_dependencies)
-    } else {
-        let mut dependencies = BTreeMap::new();
-        dependencies.insert(task.crate_name.as_str().to_owned(), dependency);
-        (dependencies, BTreeMap::new())
-    };
-    // Every node of the dispatched dependency subgraph becomes an exact
-    // pin on the wrapper: `=<version>` with the node's published feature
-    // set, in the section matching the side its consumers compile it on
-    // (stow#588). The whole transitive closure has to be pinned, not
-    // just the task's direct deps: cargo's unification can only widen a
-    // declared set, so an unpinned grandchild another consumer widened
-    // resolves narrower here and the dep task's key no longer matches
-    // the published context. Without the pins the wrapper's own
-    // resolution can land on a narrower feature set than the dep task
-    // published — cargo compiles the dep under a key nobody published
-    // and dep_scan fails the build (stow#431).
-    //
-    // The table key cannot be the crate name: a closure that carries two
-    // semver-incompatible versions of one crate (`syn` 1 and 2 is common)
-    // — or a node that shares the task crate's name at another version —
-    // would keep only the last insert. Each pin keys on a unique
-    // `<name>-v<version>` alias and names the package in `package`.
-    // Distinct nodes can require the same declaration: profiles,
-    // dependency context and invocation requirements are not fields in
-    // Cargo's dependency table. Reuse only an identical declaration;
-    // incompatible feature sets must never be unioned or overwritten.
-    // The dispatched subgraph stays intact for actual-graph validation.
-    //
-    // The one exception is a pin of the task's own package: cargo
-    // requires every declaration from one package to one dependency
-    // package to use the same name across all dependency kinds
-    // (`Resolve::extern_crate_name_and_dep_name`), so it keys on the
-    // task entry's own name. Only an outcome-3 host task's self-twin
-    // edge (stow#723) puts its own package in its subgraph — on the
-    // other side, in the other section; the same side would collide
-    // with the task entry below and fail.
-    for node in &task.dependency_subgraph.nodes {
-        let selection = TaskFeatureSelection::from_features_json(&node.features_json);
-        let pinned = Dependency {
-            version: format!("={}", node.version),
-            package: Some(node.crate_name.as_str().to_owned()),
-            default_features: selection.no_default_features.then_some(false),
-            features: selection.features,
-        };
-        let section = if node.host_side {
-            &mut build_dependencies
-        } else {
-            &mut dependencies
-        };
-        let alias = if node.crate_name == task.crate_name && node.version == task.version {
-            task.crate_name.as_str().to_owned()
-        } else {
-            pin_alias(node.crate_name.as_str(), &node.version.to_string())
-        };
-        match section.entry(alias) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(pinned);
-            }
-            std::collections::btree_map::Entry::Occupied(entry) => {
-                if entry.get() != &pinned {
-                    return Err(stow_types::stow_error!(
-                        "dep pin alias {} has conflicting declarations in the wrapper manifest",
-                        entry.key()
-                    ));
-                }
-            }
-        }
-    }
-    toml::to_string(&WrapperManifest {
-        package: Package {
-            name: WRAPPER_PACKAGE_NAME,
-            version: "0.0.0",
-            edition: "2021",
-            publish: false,
-        },
-        dependencies,
-        build_dependencies,
-    })
-    .map_err(|error| stow_types::stow_error!("serialize generated wrapper manifest: {error}"))
-}
-
-/// The wrapper manifest's table key for a pin of `crate_name` at
-/// `version`: `<name>-v<version>`, spelled in the characters cargo
-/// accepts in a dependency name. A semver version holds letters, digits
-/// and `-`, which pass through, plus `.` between identifiers and one `+`
-/// before build metadata (`toml_datetime 1.1.2+spec-1.1.0`), which do
-/// not. `.` becomes `_` and `+` becomes `__`: no identifier is empty, so
-/// a doubled underscore can only be the `+`, and two versions of one
-/// crate never share an alias.
-fn pin_alias(crate_name: &str, version: &str) -> String {
-    format!(
-        "{crate_name}-v{}",
-        version.replace('+', "__").replace('.', "_")
-    )
-}
-
 /// The seeded `Cargo.lock` for the generated wrapper package.
 ///
 /// The wrapper root, the task crate (with the `.crate` tarball checksum, so
 /// even a yanked task version resolves through the lock rather than the
 /// index, exactly as a real dependent's `cargo update`-generated lockfile
 /// allows) and every node of the task's dependency subgraph are
-/// synthesized, with the edges the task names (`pinned_lock_packages`). A
+/// synthesized, with the edges the task names (`pinned_lockfile`). A
 /// dependency's entry carries no checksum: the task does not carry one, and
 /// cargo fills it in from the registry on fetch.
 ///
@@ -450,17 +282,16 @@ fn wrapper_lockfile(
     crate_checksum: &str,
     bundled_lockfile: Option<&str>,
 ) -> stow_types::error::Result<String> {
-    let preserved = bundled_lockfile.filter(|_| task.preserve_lockfile);
-    let mut lock: toml::Table = match preserved {
-        Some(text) => toml::from_str(text).map_err(|error| {
-            stow_types::stow_error!(
-                "parse bundled Cargo.lock of {} {}: {error}",
-                task.crate_name,
-                task.version
-            )
-        })?,
-        None => toml::Table::new(),
+    let Some(text) = bundled_lockfile.filter(|_| task.preserve_lockfile) else {
+        return pinned_lockfile(task, Some(crate_checksum));
     };
+    let mut lock: toml::Table = toml::from_str(text).map_err(|error| {
+        stow_types::stow_error!(
+            "parse bundled Cargo.lock of {} {}: {error}",
+            task.crate_name,
+            task.version
+        )
+    })?;
     lock.entry("version".to_owned())
         .or_insert(toml::Value::Integer(4));
 
@@ -479,193 +310,10 @@ fn wrapper_lockfile(
     // package; in the wrapper graph it is a registry dependency, so its
     // entry is rewritten with source and checksum below.
     packages.retain(|package| !(is_lock_package(package, task) && package.get("source").is_none()));
-    if preserved.is_some() {
-        packages.push(wrapper_lock_entry(task));
-        packages.push(task_lock_entry(task, crate_checksum));
-    } else {
-        packages.extend(pinned_lock_packages(task, crate_checksum));
-    }
+    packages.push(wrapper_lock_entry(task));
+    packages.push(task_lock_entry(task, crate_checksum));
     toml::to_string(&lock)
         .map_err(|error| stow_types::stow_error!("serialize generated Cargo.lock: {error}"))
-}
-
-/// Cargo has to resolve exact dependencies of inactive platforms too.
-/// Only the resolver knows which of these are required by this graph.
-/// Accept its exact yanked-version diagnostic from a pinned package,
-/// never a range, an active dependency or an unrelated resolver error.
-fn resolution_pin(task: &BuildTaskPayload, stderr: &str) -> Option<LockKey> {
-    if task.preserve_lockfile {
-        return None;
-    }
-    let mut lines = stderr
-        .lines()
-        .skip_while(|line| !line.starts_with("error: "));
-    let requirement = lines
-        .next()?
-        .strip_prefix("error: failed to select a version for the requirement `")?
-        .strip_suffix("\"`")?;
-    let (name, version) = requirement.split_once(" = \"=")?;
-    let version = semver::Version::parse(version).ok()?;
-    let yanked = lines
-        .next()?
-        .trim()
-        .strip_prefix("version ")?
-        .strip_suffix(" is yanked")?;
-    if semver::Version::parse(yanked).ok()? != version {
-        return None;
-    }
-    let owner = lines
-        .find_map(|line| line.strip_prefix("required by package `"))?
-        .strip_suffix('`')?;
-    let (parent, parent_version) = owner.split_once(" v")?;
-    let mut active = std::iter::once((&task.crate_name, &task.version)).chain(
-        task.dependency_subgraph
-            .nodes
-            .iter()
-            .map(|n| (&n.crate_name, &n.version)),
-    );
-    if active.clone().any(|(package, _)| package.as_str() == name)
-        || !active.any(|(package, v)| package.as_str() == parent && v.to_string() == parent_version)
-    {
-        return None;
-    }
-    Some((name.to_owned(), version))
-}
-
-/// Add a disconnected registry entry just like the active dependency
-/// pins. Cargo supplies its checksum. It never becomes a wrapper edge.
-async fn add_resolution_pin(root: &Path, pin: &LockKey) -> stow_types::error::Result<()> {
-    let path = root.join("Cargo.lock");
-    let mut lock: toml::Table = toml::from_str(&async_fs::read_to_string(&path).await?)?;
-    let packages = lock
-        .get_mut("package")
-        .and_then(toml::Value::as_array_mut)
-        .ok_or_else(|| stow_types::stow_error!("generated Cargo.lock lacks [[package]]"))?;
-    packages.push(toml::Value::try_from(LockfilePackage {
-        name: pin.0.clone(),
-        version: pin.1.to_string(),
-        source: Some(REGISTRY_SOURCE.to_owned()),
-        checksum: None,
-    })?);
-    async_fs::write(path, toml::to_string(&lock)?).await?;
-    Ok(())
-}
-
-/// One package of the generated lock: a registry node of the task's
-/// graph, keyed by name and version.
-type LockKey = (String, semver::Version);
-
-/// The wrapper's whole graph as lockfile entries: the wrapper root, the
-/// task crate and every subgraph node, each with the edges the task
-/// names. Cargo keeps a lockfile's resolution wherever the lock still
-/// satisfies the manifests, so a requirement wider than one semver series
-/// (`<0.8.40`, `>=0.7, <0.9`, `*`) stays on the series the task's
-/// consumer resolved it to instead of moving to the newest match, which
-/// the exact `=version` pins in the manifest can only add beside, never
-/// steer.
-///
-/// A node reached on both sides, or at several feature sets, is one
-/// package: the lock knows name and version, not identity. Dependencies
-/// are spelled as cargo spells them — `name` while the lock holds one
-/// version of it, `name version` once it holds several — and every
-/// package sits in cargo's order, so a fetch leaves the file as written.
-fn pinned_lock_packages(task: &BuildTaskPayload, crate_checksum: &str) -> Vec<toml::Value> {
-    let subgraph = &task.dependency_subgraph;
-    let key = |name: &stow_types::identity::CrateName,
-               version: &stow_types::identity::CrateVersion|
-     -> LockKey { (name.as_str().to_owned(), version.as_semver().clone()) };
-    let task_key = key(&task.crate_name, &task.version);
-    let mut edges: BTreeMap<LockKey, BTreeSet<LockKey>> = BTreeMap::new();
-    let node_key = |index: u32| {
-        let node = &subgraph.nodes[index as usize];
-        key(&node.crate_name, &node.version)
-    };
-    edges
-        .entry(task_key.clone())
-        .or_default()
-        .extend(subgraph.root_deps.iter().map(|&index| node_key(index)));
-    for (index, node) in subgraph.nodes.iter().enumerate() {
-        let dependencies = node.deps.iter().map(|&dep| node_key(dep));
-        let index = u32::try_from(index).expect("subgraph indexes fit u32 on the wire");
-        edges
-            .entry(node_key(index))
-            .or_default()
-            .extend(dependencies);
-    }
-    let mut versions_of_name: BTreeMap<&str, usize> = BTreeMap::new();
-    for (name, _) in edges.keys() {
-        *versions_of_name.entry(name.as_str()).or_default() += 1;
-    }
-    let spell = |(name, version): &LockKey| {
-        if versions_of_name.get(name.as_str()) == Some(&1) {
-            name.clone()
-        } else {
-            format!("{name} {version}")
-        }
-    };
-    let mut root = toml::Table::new();
-    root.insert(
-        "name".to_owned(),
-        toml::Value::String(WRAPPER_PACKAGE_NAME.to_owned()),
-    );
-    root.insert(
-        "version".to_owned(),
-        toml::Value::String("0.0.0".to_owned()),
-    );
-    root.insert(
-        "dependencies".to_owned(),
-        toml::Value::Array(
-            edges
-                .keys()
-                .map(|key| toml::Value::String(spell(key)))
-                .collect(),
-        ),
-    );
-    let mut packages = vec![toml::Value::Table(root)];
-    for (package_key, dependencies) in &edges {
-        let (name, version) = package_key;
-        let mut package = toml::Table::new();
-        package.insert("name".to_owned(), toml::Value::String(name.clone()));
-        package.insert(
-            "version".to_owned(),
-            toml::Value::String(version.to_string()),
-        );
-        package.insert(
-            "source".to_owned(),
-            toml::Value::String(REGISTRY_SOURCE.to_owned()),
-        );
-        if *package_key == task_key {
-            package.insert(
-                "checksum".to_owned(),
-                toml::Value::String(crate_checksum.to_owned()),
-            );
-        }
-        if !dependencies.is_empty() {
-            package.insert(
-                "dependencies".to_owned(),
-                toml::Value::Array(
-                    dependencies
-                        .iter()
-                        .map(|key| toml::Value::String(spell(key)))
-                        .collect(),
-                ),
-            );
-        }
-        packages.push(toml::Value::Table(package));
-    }
-    // Cargo orders packages by name, then version.
-    packages.sort_by(|a, b| {
-        let id = |package: &toml::Value| {
-            (
-                package["name"].as_str().unwrap_or_default().to_owned(),
-                package["version"]
-                    .as_str()
-                    .and_then(|version| semver::Version::parse(version).ok()),
-            )
-        };
-        id(a).cmp(&id(b))
-    });
-    packages
 }
 
 /// Whether a `[[package]]` lockfile entry names the task crate.
@@ -726,7 +374,7 @@ fn task_lock_entry(task: &BuildTaskPayload, crate_checksum: &str) -> toml::Value
 }
 
 /// One `[[package]]` entry of a lockfile, for the preserve-fidelity diff.
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Deserialize)]
 struct LockfilePackage {
     name: String,
     version: String,
@@ -1751,7 +1399,6 @@ pub async fn fetch_workspace_dependencies(
     fetch
         .env("RUSTUP_TOOLCHAIN", run_toolchain(task))
         .args(["--color", "never"]);
-    let mut added = BTreeSet::new();
     loop {
         let output = fetch
             .output()
@@ -1761,11 +1408,13 @@ pub async fn fetch_workspace_dependencies(
             break;
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if let Some(pin) = resolution_pin(task, &stderr)
-            && added.insert(pin.clone())
-        {
-            tracing::info!(package = %pin.0, version = %pin.1, "locking exact yanked resolution dependency");
-            add_resolution_pin(workspace.workspace_root(), &pin).await?;
+        let path = workspace.workspace_root().join("Cargo.lock");
+        if let Some(updated) = stow_types::wrapper::extend_resolution_lock(
+            task,
+            &stderr,
+            &async_fs::read_to_string(&path).await?,
+        )? {
+            async_fs::write(path, updated).await?;
             continue;
         }
         return Err(stow_types::stow_error!(
@@ -2912,33 +2561,6 @@ pub fn merged_rustflags(remap_flag: &str) -> String {
     }
 }
 
-/// The task's feature selection split the way the wrapper manifest needs
-/// it: whether default features stay on, and the explicit feature names
-/// minus the `"default"` marker.
-pub struct TaskFeatureSelection {
-    pub no_default_features: bool,
-    pub features: Vec<String>,
-}
-
-impl TaskFeatureSelection {
-    pub fn from_task(task: &BuildTaskPayload) -> Self {
-        Self::from_features_json(&task.features_json)
-    }
-
-    pub fn from_features_json(features_json: &stow_types::identity::FeaturesJson) -> Self {
-        // `FeaturesJson` is already validated (sorted + deduplicated + valid
-        // feature names) at deserialize time, so we can read the canonical
-        // list directly instead of re-parsing.
-        let mut features: Vec<String> = features_json.features().to_vec();
-        let no_default_features = !features.iter().any(|feature| feature == "default");
-        features.retain(|feature| feature != "default");
-        Self {
-            no_default_features,
-            features,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CargoSubcommand {
     Build,
@@ -3291,9 +2913,9 @@ mod tests {
 
     use super::{
         BuildWorkspace, CargoInvocation, CargoSubcommand, STOW_PROBE_FORBIDDEN_PATH_ENV,
-        cargo_home, phase_invocations, phase_rustflags, phase_target_dir, pin_alias,
-        sandbox_grants, targets_android, toolchain_env_names, toolchain_grant_dirs,
-        unpack_crate_archive, verify_preserved_lockfile, wrapper_lockfile, wrapper_manifest,
+        cargo_home, phase_invocations, phase_rustflags, phase_target_dir, sandbox_grants,
+        targets_android, toolchain_env_names, toolchain_grant_dirs, unpack_crate_archive,
+        verify_preserved_lockfile, wrapper_lockfile, wrapper_manifest,
     };
 
     /// The rustc argv cargo builds for a proc-macro unit: the base
@@ -3970,14 +3592,6 @@ mod tests {
         }
     }
 
-    /// Versions that differ only in where the pre-release ends and the
-    /// build metadata begins keep distinct aliases.
-    #[test]
-    fn pin_aliases_of_distinct_versions_differ() {
-        assert_ne!(pin_alias("a", "1.0.0-x.y"), pin_alias("a", "1.0.0-x+y"),);
-        assert_eq!(pin_alias("syn", "2.0.106"), "syn-v2_0_106");
-    }
-
     /// Two semver-incompatible versions of one crate in a closure — and a
     /// pin at the task crate's own name — must all survive the generated
     /// manifest: a crate-name key keeps only the last insert (stow#431).
@@ -4273,9 +3887,15 @@ mod tests {
   version 1.0.229 is yanked
 location searched: crates.io index
 required by package `itoa v1.0.15`"#;
+        let lock = wrapper_lockfile(&task, &"ab".repeat(32), None).unwrap();
+        let extend = |task: &BuildTaskPayload, message: &str, lock: &str| {
+            stow_types::wrapper::extend_resolution_lock(task, message, lock).unwrap()
+        };
+        let updated = extend(&task, message, &lock).unwrap();
+        assert!(extend(&task, message, &updated).is_none());
         assert_eq!(
-            super::resolution_pin(&task, message),
-            Some(("serde_derive".into(), semver::Version::new(1, 0, 229)))
+            extend(&task, message.strip_prefix("error: ").unwrap(), &lock),
+            Some(updated)
         );
         for other in [
             message.replace("=1.", "^1."),
@@ -4284,10 +3904,10 @@ required by package `itoa v1.0.15`"#;
             message.replace("is yanked", "is missing"),
             message.replace("version 1.0.229", "version 1.0.230"),
         ] {
-            assert!(super::resolution_pin(&task, &other).is_none());
+            assert!(extend(&task, &other, &lock).is_none());
         }
         task.preserve_lockfile = true;
-        assert!(super::resolution_pin(&task, message).is_none());
+        assert!(extend(&task, message, &lock).is_none());
     }
 
     #[test]

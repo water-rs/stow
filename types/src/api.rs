@@ -4636,7 +4636,7 @@ mod tests {
         use crate::task_graph::TaskNodeIdentity;
 
         const TARGET: &str = "wasm32-unknown-unknown";
-        const HOST: &str = "aarch64-apple-darwin";
+        let runner_host = crate::api::runner_family(TARGET).unwrap().host_triple();
         let identity = |name: &str, features: &[&str], host_side: bool| TaskNodeIdentity {
             crate_name: name.parse().expect("crate name"),
             version: "1.0.0".parse().expect("version"),
@@ -4645,7 +4645,7 @@ mod tests {
             )
             .expect("features"),
             target: if host_side {
-                HOST.parse().expect("host")
+                runner_host.parse().expect("host")
             } else {
                 TARGET.parse().expect("target")
             },
@@ -4679,7 +4679,7 @@ mod tests {
             },
             crate::api::PublishedIndexSlice {
                 local_programs: Vec::new(),
-                target: HOST.parse().expect("host"),
+                target: runner_host.parse().expect("host"),
                 rustc_version: "1.85.0".parse().expect("rustc"),
                 rows: vec![published_row(
                     "version_check",
@@ -5107,8 +5107,8 @@ mod tests {
         use crate::identity::DependencyIdentity;
         use crate::task_graph::TaskNodeIdentity;
 
-        const TARGET: &str = "wasm32-unknown-unknown";
-        const HOST: &str = "aarch64-apple-darwin";
+        const TARGET: &str = "aarch64-unknown-linux-gnu";
+        let runner_host = crate::api::runner_family(TARGET).unwrap().host_triple();
         let identity = |name: &str, features: &[&str], host_side: bool| TaskNodeIdentity {
             crate_name: name.parse().expect("crate name"),
             version: "1.0.0".parse().expect("version"),
@@ -5117,7 +5117,7 @@ mod tests {
             )
             .expect("features"),
             target: if host_side {
-                HOST.parse().expect("host")
+                runner_host.parse().expect("host")
             } else {
                 TARGET.parse().expect("target")
             },
@@ -5151,7 +5151,7 @@ mod tests {
             },
             crate::api::PublishedIndexSlice {
                 local_programs: Vec::new(),
-                target: HOST.parse().expect("host"),
+                target: runner_host.parse().expect("host"),
                 rustc_version: "1.85.0".parse().expect("rustc"),
                 rows: vec![published_row("helper", &[], &[], Vec::new(), "33", true)],
             },
@@ -5185,7 +5185,7 @@ mod tests {
         use crate::task_graph::TaskNodeIdentity;
 
         const TARGET: &str = "wasm32-unknown-unknown";
-        const HOST: &str = "aarch64-apple-darwin";
+        let runner_host = crate::api::runner_family(TARGET).unwrap().host_triple();
         let identity = |name: &str, features: &[&str], host_side: bool| TaskNodeIdentity {
             crate_name: name.parse().expect("crate name"),
             version: "1.0.0".parse().expect("version"),
@@ -5194,7 +5194,7 @@ mod tests {
             )
             .expect("features"),
             target: if host_side {
-                HOST.parse().expect("host")
+                runner_host.parse().expect("host")
             } else {
                 TARGET.parse().expect("target")
             },
@@ -5229,7 +5229,7 @@ mod tests {
             },
             crate::api::PublishedIndexSlice {
                 local_programs: Vec::new(),
-                target: HOST.parse().expect("host"),
+                target: runner_host.parse().expect("host"),
                 rustc_version: "1.85.0".parse().expect("rustc"),
                 rows: vec![published_row("helper", &[], &[], Vec::new(), "33", true)],
             },
@@ -6154,6 +6154,26 @@ impl SubmissionTree {
     /// `Error` naming the owning task and the target-side node it holds
     /// at another triple. Dep indexes must be in range.
     pub fn ensure_target_side_keys(&self) -> crate::error::Result<()> {
+        // A payload carries no triple for its dependencies. Every host
+        // edge must agree with the runner of its owner. Checking direct
+        // edges suffices here because each host is its own runner.
+        for owner in &self.nodes {
+            let Some(family) = runner_family(owner.target.as_str()) else {
+                continue;
+            };
+            let host = family.host_triple();
+            if let Some(foreign) = std::iter::once(owner)
+                .chain(owner.deps.iter().map(|&dep| &self.nodes[dep as usize]))
+                .find(|node| node.host_side && node.target.as_str() != host)
+            {
+                return Err(stow_error!(
+                    "task {} requires host {host}, but {} is keyed for {}",
+                    owner.task_id,
+                    foreign.crate_name,
+                    foreign.target
+                ));
+            }
+        }
         crate::task_graph::foreign_target_side(
             self.nodes.len(),
             |index| &self.nodes[index].target,
@@ -7278,7 +7298,12 @@ impl Substitution<'_> {
             }
             let mut inside = true;
             for &dep in &node.dependencies {
-                inside &= keeps[dep] && held[dep].iter().all(|target| *target == own);
+                let child = &self.arena[dep].identity;
+                inside &= keeps[dep]
+                    && held[dep].iter().all(|target| *target == own)
+                    && (!child.host_side
+                        || runner_family(own.as_str())
+                            .is_none_or(|family| child.target.as_str() == family.host_triple()));
                 targets.extend(held[dep].iter().copied());
             }
             targets.sort_unstable();
