@@ -374,6 +374,7 @@ async fn recover_missing(
 /// evaluate target conditions and native sharing on the new runner.
 fn resolve_runner(
     resolver: &stow_resolver::Resolver,
+    runtime: &tokio::runtime::Handle,
     task: &BuildTaskPayload,
 ) -> Result<EnqueueRequest> {
     use stow_types::wrapper::{pinned_lockfile, wrapper_manifest};
@@ -394,11 +395,13 @@ fn resolve_runner(
         ) {
             Ok(outputs) => break outputs,
             Err(error) => {
-                let Some(updated) = stow_types::wrapper::extend_resolution_lock(
-                    task,
-                    &format!("{error:#}"),
-                    &lock,
-                )?
+                let Some(updated) =
+                    runtime.block_on(stow_types::wrapper::extend_resolution_lock(
+                        task,
+                        &format!("{error:#}"),
+                        &lock,
+                        crate::crates_io::index_body,
+                    ))?
                 else {
                     return Err(stow_error!(
                         "resolve {} for current runner: {error:#}",
@@ -447,7 +450,9 @@ fn resolve_changed(tasks: &[BuildTaskPayload], priority: i64) -> Result<Submissi
     let mut resolved = Vec::with_capacity(tasks.len());
     pool.run(
         tasks,
-        |resolver, _, task| resolve_runner(resolver, task).map_err(|error| error.to_string()),
+        |resolver, runtime, task| {
+            resolve_runner(resolver, runtime, task).map_err(|error| error.to_string())
+        },
         |ix, _, result| resolved.push((ix, result)),
     )?;
     resolved.sort_unstable_by_key(|(ix, _)| *ix);

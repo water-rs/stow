@@ -18,16 +18,15 @@
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
+use stow_types::identity::CrateName;
 use stow_types::stow_error;
+use stow_types::wrapper::{INDEX_BASE, INDEX_TIMEOUT, index_url_at};
 use zenwave::{Client, HttpError, ResponseExt};
 
 use stow_types::transient::{Backoff, is_transient_status, retry_after_hint};
 
 /// `GET /api/v1/crates…` — the crates.io JSON API root the lanes read.
 pub const API_BASE: &str = "https://crates.io/api/v1/crates";
-/// The sparse index host — static files, CDN-served, outside the crawler
-/// rate limit.
-const INDEX_BASE: &str = "https://index.crates.io";
 
 /// The user agent the data-access policy asks for: the tool's name and
 /// version plus its repository URL as contact.
@@ -38,9 +37,6 @@ const USER_AGENT: &str = concat!(
 );
 
 const TIMEOUT: Duration = Duration::from_secs(15);
-/// Index files are larger than the API envelopes but still metadata —
-/// the metadata timeout applies.
-const INDEX_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Minimum spacing between requests to `crates.io` — the policy's one
 /// request per second, enforced globally so concurrent callers cannot
@@ -325,20 +321,6 @@ pub struct IndexRelease {
     pub yanked: bool,
 }
 
-/// The crate's index file URL — the same sharding cargo applies: `1/`
-/// and `2/` for the short names, `3/<first>` for three letters,
-/// `<first-two>/<chars3-4>` beyond.
-fn index_url_at(index_base: &str, crate_name: &str) -> String {
-    let name = crate_name.to_ascii_lowercase();
-    let path = match name.len() {
-        1 => format!("1/{name}"),
-        2 => format!("2/{name}"),
-        3 => format!("3/{}/{name}", &name[0..1]),
-        _ => format!("{}/{}/{name}", &name[0..2], &name[2..4]),
-    };
-    format!("{index_base}/{path}")
-}
-
 /// `GET` a crates.io URL and answer the response for the caller to
 /// stream the body itself — [`CratesIo::fetch`] buffers, which the ~2 GB
 /// database dump cannot pay. The retry classification is `fetch_once`'s;
@@ -421,7 +403,7 @@ async fn stream_once(url: &str) -> FetchOutcome {
 /// through [`index_url_at`]).
 #[cfg(test)]
 fn index_url(crate_name: &str) -> String {
-    index_url_at(INDEX_BASE, crate_name)
+    index_url_at(INDEX_BASE, &CrateName::parse(crate_name).unwrap())
 }
 
 /// Fetch a crate's whole version listing from the sparse index — one
@@ -441,6 +423,20 @@ async fn index_releases_at(
     index_base: &str,
     crate_name: &str,
 ) -> stow_types::error::Result<Vec<IndexRelease>> {
+    index_lines(
+        crate_name,
+        &index_body_at(index_base, &CrateName::parse(crate_name)?).await?,
+    )
+}
+
+pub async fn index_body(crate_name: &CrateName) -> stow_types::error::Result<String> {
+    index_body_at(INDEX_BASE, crate_name).await
+}
+
+async fn index_body_at(
+    index_base: &str,
+    crate_name: &CrateName,
+) -> stow_types::error::Result<String> {
     let url = index_url_at(index_base, crate_name);
     let mut client = zenwave::client().timeout(INDEX_TIMEOUT).follow_redirect();
     let request = client
@@ -456,7 +452,7 @@ async fn index_releases_at(
                     .into_string()
                     .await
                     .map_err(|error| stow_error!("read crates.io index {url}: {error}"))?;
-                return index_lines(crate_name, &body);
+                return Ok(body.to_string());
             }
             Err(error) => (error.status(), error.to_string()),
         },
