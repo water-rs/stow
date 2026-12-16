@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1](https://github.com/water-rs/stow/compare/stow-cli/v0.24.0...stow-cli/v0.24.1) - 2026-12-16
+
+### Fixed
+
+- *(stow-cli)* resolve miss graphs under the runner host and original Cargo invocation
+
+### Other
+
+- Merge pull request #1988 from water-rs/fix/native-aliases
+- Merge pull request #1993 from water-rs/fix/drain-host
+- *(cli)* seal the runner probe to its own stow home
+
 ## [0.24.0](https://github.com/water-rs/stow/compare/stow-cli/v0.23.3...stow-cli/v0.24.0) - 2026-12-15
 
 ### Fixed
