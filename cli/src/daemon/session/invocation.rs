@@ -253,10 +253,8 @@ impl VerifiedInvocation {
                 };
                 let expanded = stow_types::rustc::expand_response_files(rustc_args, Some(&cwd));
                 let scan_args = expanded.as_deref().unwrap_or(rustc_args);
-                let named = out_dir_args(scan_args)
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .chain(out_dir);
+                let compiler_dirs = out_dir_args(scan_args);
+                let named = compiler_dirs.iter().map(PathBuf::from).chain(out_dir);
                 for path in named {
                     let Some(roots) = &roots else {
                         return Err(refuse(
@@ -271,6 +269,11 @@ impl VerifiedInvocation {
                         .contain(&path, &cwd)
                         .map_err(|reason| refuse(Field::OutDir, reason))?;
                 }
+                let remap = compiler_dirs.last().filter(|_| {
+                    !matches!(driver, InvocationDriver::CustomWorkspaceWrapper(_))
+                }).map(|dir| stow_types::rustc::compiler_output_remap(Path::new(dir)));
+                let mut args = args;
+                args.extend(remap);
                 Ok((driver, args))
             })
             .await
@@ -282,6 +285,11 @@ impl VerifiedInvocation {
             )
         })??;
         Ok(Self { driver, args })
+    }
+
+    /// Complete command arguments including the workspace driver prefix.
+    pub(super) fn args(&self) -> &[OsString] {
+        &self.args
     }
 
     /// Which compiler driver this verified invocation runs.
@@ -498,9 +506,13 @@ mod tests {
 
         // A directory that does not exist yet, under the target, passes in
         // both spellings, and so does a relative one from the target.
-        check(out_dir(&deps), here())
+        let invocation = check(out_dir(&deps), here())
             .await
             .expect("under the target");
+        assert_eq!(
+            invocation.args().last(),
+            Some(&stow_types::rustc::compiler_output_remap(&deps))
+        );
         check(
             vec![OsString::from(format!("--out-dir={}", deps.display()))],
             here(),
