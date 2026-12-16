@@ -484,38 +484,70 @@ fn wrapper_lockfile(
         packages.push(task_lock_entry(task, crate_checksum));
     } else {
         packages.extend(pinned_lock_packages(task, crate_checksum));
-        if let Some(text) = bundled_lockfile {
-            seed_resolution_pins(packages, task, text)?;
-        }
     }
     toml::to_string(&lock)
         .map_err(|error| stow_types::stow_error!("serialize generated Cargo.lock: {error}"))
 }
 
-/// Cargo resolves inactive platform dependencies even when the compiler
-/// never sees them. Only a lock entry can satisfy a yanked requirement.
-/// Keep those registry pins disconnected so Cargo prunes unused packages
-/// and takes every active edge and version from the task graph.
-fn seed_resolution_pins(
-    packages: &mut Vec<toml::Value>,
-    task: &BuildTaskPayload,
-    text: &str,
-) -> stow_types::error::Result<()> {
-    let graph_names = task
-        .dependency_subgraph
-        .nodes
-        .iter()
-        .map(|node| node.crate_name.as_str())
-        .chain([task.crate_name.as_str(), WRAPPER_PACKAGE_NAME])
-        .collect::<BTreeSet<_>>();
-    for pin in lockfile_packages(text, task, "bundled")? {
-        if pin.source.as_deref() == Some(REGISTRY_SOURCE)
-            && pin.checksum.is_some()
-            && !graph_names.contains(pin.name.as_str())
-        {
-            packages.push(toml::Value::try_from(pin)?);
-        }
+/// Cargo has to resolve exact dependencies of inactive platforms too.
+/// Only the resolver knows which of these are required by this graph.
+/// Accept its exact yanked-version diagnostic from a pinned package,
+/// never a range, an active dependency or an unrelated resolver error.
+fn resolution_pin(task: &BuildTaskPayload, stderr: &str) -> Option<LockKey> {
+    if task.preserve_lockfile {
+        return None;
     }
+    let mut lines = stderr
+        .lines()
+        .skip_while(|line| !line.starts_with("error: "));
+    let requirement = lines
+        .next()?
+        .strip_prefix("error: failed to select a version for the requirement `")?
+        .strip_suffix("\"`")?;
+    let (name, version) = requirement.split_once(" = \"=")?;
+    let version = semver::Version::parse(version).ok()?;
+    let yanked = lines
+        .next()?
+        .trim()
+        .strip_prefix("version ")?
+        .strip_suffix(" is yanked")?;
+    if semver::Version::parse(yanked).ok()? != version {
+        return None;
+    }
+    let owner = lines
+        .find_map(|line| line.strip_prefix("required by package `"))?
+        .strip_suffix('`')?;
+    let (parent, parent_version) = owner.split_once(" v")?;
+    let mut active = std::iter::once((&task.crate_name, &task.version)).chain(
+        task.dependency_subgraph
+            .nodes
+            .iter()
+            .map(|n| (&n.crate_name, &n.version)),
+    );
+    if active.clone().any(|(package, _)| package.as_str() == name)
+        || !active.any(|(package, v)| package.as_str() == parent && v.to_string() == parent_version)
+    {
+        return None;
+    }
+    Some((name.to_owned(), version))
+}
+
+/// Add a disconnected registry entry just like the active dependency
+/// pins. Cargo supplies its checksum. It never becomes a wrapper edge.
+async fn add_resolution_pin(root: &Path, pin: &LockKey) -> stow_types::error::Result<()> {
+    let path = root.join("Cargo.lock");
+    let mut lock: toml::Table = toml::from_str(&async_fs::read_to_string(&path).await?)?;
+    let packages = lock
+        .get_mut("package")
+        .and_then(toml::Value::as_array_mut)
+        .ok_or_else(|| stow_types::stow_error!("generated Cargo.lock lacks [[package]]"))?;
+    packages.push(toml::Value::try_from(LockfilePackage {
+        name: pin.0.clone(),
+        version: pin.1.to_string(),
+        source: Some(REGISTRY_SOURCE.to_owned()),
+        checksum: None,
+    })?);
+    async_fs::write(path, toml::to_string(&lock)?).await?;
     Ok(())
 }
 
@@ -1716,18 +1748,33 @@ pub async fn fetch_workspace_dependencies(
     // the wrapper graph cannot reach and fill in the dep edges. Under
     // `preserve_lockfile` the lock's fidelity is proven by the diff check
     // below instead of by the flag.
-    let status = fetch
+    fetch
         .env("RUSTUP_TOOLCHAIN", run_toolchain(task))
-        .status()
-        .await
-        .map_err(|error| stow_types::stow_error!("run cargo fetch: {error}"))?;
-    if !status.success() {
+        .args(["--color", "never"]);
+    let mut added = BTreeSet::new();
+    loop {
+        let output = fetch
+            .output()
+            .await
+            .map_err(|error| stow_types::stow_error!("run cargo fetch: {error}"))?;
+        if output.status.success() {
+            break;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(pin) = resolution_pin(task, &stderr)
+            && added.insert(pin.clone())
+        {
+            tracing::info!(package = %pin.0, version = %pin.1, "locking exact yanked resolution dependency");
+            add_resolution_pin(workspace.workspace_root(), &pin).await?;
+            continue;
+        }
         return Err(stow_types::stow_error!(
-            "cargo fetch failed for {} {} on {} with status {}",
+            "cargo fetch failed for {} {} on {} with status {}: {}",
             task.crate_name,
             task.version,
             task.target,
-            status
+            output.status,
+            stderr.trim()
         ));
     }
     if let Some(bundled_lockfile) = workspace.bundled_lockfile() {
@@ -3124,8 +3171,8 @@ pub async fn create_resolution_workspace(
 }
 
 /// Both trust domains download their own archive and generate their own wrapper.
-/// Cargo compiles the registry source. Ordinary resolution reads only the
-/// lockfile from the stream without unpacking the source tree.
+/// Ordinary resolution uses the task graph alone. Only preserved
+/// lockfiles require extracting the source tree.
 async fn create_wrapper_workspace(
     task: &BuildTaskPayload,
     root: &Path,
@@ -3170,27 +3217,9 @@ fn wrapper_archive_inputs(
             )
         })?)
     } else {
-        registry_lockfile(task, archive)?
+        None
     };
     Ok((checksum, bundled_lockfile))
-}
-
-fn registry_lockfile(
-    task: &BuildTaskPayload,
-    archive: &[u8],
-) -> stow_types::error::Result<Option<String>> {
-    use std::io::Read as _;
-    let path = PathBuf::from(format!("{}-{}", task.crate_name, task.version)).join("Cargo.lock");
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        if entry.path()? == path && entry.header().entry_type().is_file() {
-            let mut lock = String::new();
-            entry.read_to_string(&mut lock)?;
-            return Ok(Some(lock));
-        }
-    }
-    Ok(None)
 }
 
 pub fn unpack_crate_archive(
@@ -3453,7 +3482,7 @@ mod tests {
         let ordinary = TempDir::new().unwrap();
         let (ordinary_checksum, lockfile) =
             super::wrapper_archive_inputs(&task, ordinary.path(), &archive).unwrap();
-        assert_eq!(lockfile.as_deref(), Some("# bundled lockfile\n"));
+        assert!(lockfile.is_none());
         assert_eq!(std::fs::read_dir(ordinary.path()).unwrap().count(), 0);
 
         task.preserve_lockfile = true;
@@ -3474,7 +3503,6 @@ mod tests {
             b"",
         );
         let mut task = task_with_features(&[]);
-        assert!(super::registry_lockfile(&task, &archive).unwrap().is_none());
         task.preserve_lockfile = true;
         let root = TempDir::new().unwrap();
         let error = super::wrapper_archive_inputs(&task, root.path(), &archive).unwrap_err();
@@ -4239,7 +4267,31 @@ mod tests {
     }
 
     #[test]
-    fn wrapper_lockfile_seeds_only_checksummed_registry_pins_outside_the_task_graph() {
+    fn only_exact_yanks_of_inactive_dependencies_can_extend_a_generated_lock() {
+        let mut task = task_with_features(&[]);
+        let message = r#"error: failed to select a version for the requirement `serde_derive = "=1.0.229"`
+  version 1.0.229 is yanked
+location searched: crates.io index
+required by package `itoa v1.0.15`"#;
+        assert_eq!(
+            super::resolution_pin(&task, message),
+            Some(("serde_derive".into(), semver::Version::new(1, 0, 229)))
+        );
+        for other in [
+            message.replace("=1.", "^1."),
+            message.replace("serde_derive", "itoa"),
+            message.replace("1.0.15", "1.0.14"),
+            message.replace("is yanked", "is missing"),
+            message.replace("version 1.0.229", "version 1.0.230"),
+        ] {
+            assert!(super::resolution_pin(&task, &other).is_none());
+        }
+        task.preserve_lockfile = true;
+        assert!(super::resolution_pin(&task, message).is_none());
+    }
+
+    #[test]
+    fn wrapper_lockfile_ignores_unrelated_registry_pins_outside_the_task_graph() {
         let mut task = task_with_features(&[]);
         task.dependency_subgraph = TaskSubgraph {
             root_deps: vec![0],
@@ -4280,10 +4332,8 @@ mod tests {
         let lock: toml::Table =
             toml::from_str(&wrapper_lockfile(&task, &"ab".repeat(32), Some(&bundled)).unwrap())
                 .unwrap();
-        assert_eq!(lock["package"].as_array().unwrap().len(), 4);
-        let derive = lockfile_package(&lock, "serde_derive").unwrap();
-        assert_eq!(derive["version"].as_str(), Some("1.0.229"));
-        assert!(!derive.contains_key("dependencies"));
+        assert_eq!(lock["package"].as_array().unwrap().len(), 3);
+        assert!(lockfile_package(&lock, "serde_derive").is_none());
         assert_eq!(
             lockfile_package(&lock, "syn").unwrap()["version"].as_str(),
             Some("2.0.119")
