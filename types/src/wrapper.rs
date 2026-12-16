@@ -387,10 +387,57 @@ struct Conflict<'a> {
     pinned: semver::Version,
 }
 
+/// A package and the dependency requirement Cargo says it satisfies.
+struct Requirement<'a> {
+    owner: &'a str,
+    version: semver::Version,
+    range: semver::VersionReq,
+    locked_exact: bool,
+}
+
+impl<'a> Requirement<'a> {
+    fn parse(line: &'a str, name: &str, selected: &semver::Version) -> Option<Self> {
+        let (dependency, owner) = line
+            .strip_prefix("... which satisfies dependency `")?
+            .split_once(" of package `")?;
+        let (dependency, suffix) = dependency.split_once('`')?;
+        let locked = if suffix.is_empty() {
+            false
+        } else {
+            let version = suffix.strip_prefix(" (locked to ")?.strip_suffix(')')?;
+            if &semver::Version::parse(version).ok()? != selected {
+                return None;
+            }
+            true
+        };
+        let (dependency, req) = dependency.split_once(" = ")?;
+        if dependency != name {
+            return None;
+        }
+        let req = req.strip_prefix('"')?.strip_suffix('"')?;
+        let range = semver::VersionReq::parse(req).ok()?;
+        if !range.matches(selected) {
+            return None;
+        }
+        let (owner, version) = owner.strip_suffix('`')?.split_once(" v")?;
+        Some(Self {
+            owner,
+            version: semver::Version::parse(version).ok()?,
+            range,
+            locked_exact: locked
+                && req
+                    .strip_prefix('=')
+                    .and_then(|v| semver::Version::parse(v.trim()).ok())
+                    .as_ref()
+                    == Some(selected),
+        })
+    }
+}
+
 impl<'a> Conflict<'a> {
-    // Cargo shows one rejected parent version and the already selected
-    // child. Only use this diagnostic to locate the relevant registry
-    // entry. The index has to prove the exact dependency.
+    // Cargo shows a rejected parent and a selected child. A target-only
+    // chain can put both outside the active graph. Follow Cargo's edges
+    // to an active package before consulting the registry for the parent.
     fn parse(task: &BuildTaskPayload, diagnostic: &'a str) -> Option<Self> {
         let mut lines = diagnostic.lines().map(str::trim);
         let child = lines.find_map(|l| {
@@ -404,40 +451,49 @@ impl<'a> Conflict<'a> {
             .strip_prefix("... required by package `")?
             .strip_suffix('`')?
             .split_once(" v")?;
-        if active_packages(task).any(|(n, _)| n.as_str() == parent) {
+        let active = |name: &str, version: &semver::Version| {
+            active_packages(task).any(|(n, v)| n.as_str() == name && v.as_semver() == version)
+        };
+        let named = |name: &str| active_packages(task).any(|(n, _)| n.as_str() == name);
+        if named(parent) {
             return None;
         }
-        let (dependency, owner) = lines
-            .next()?
-            .strip_prefix("... which satisfies dependency `")?
-            .split_once("` of package `")?;
-        let (name, req) = dependency.split_once(" = ")?;
-        if name != parent {
-            return None;
-        }
-        let requirement =
-            semver::VersionReq::parse(req.strip_prefix('"')?.strip_suffix('"')?).ok()?;
-        if !requirement.matches(&semver::Version::parse(rejected).ok()?) {
-            return None;
-        }
-        let (owner, version) = owner.strip_suffix('`')?.split_once(" v")?;
-        if !active_packages(task).any(|(n, v)| n.as_str() == owner && v.to_string() == version) {
-            return None;
+        let mut edge = Requirement::parse(
+            lines.next()?,
+            parent,
+            &semver::Version::parse(rejected).ok()?,
+        )?;
+        let requirement = edge.range.clone();
+        while !active(edge.owner, &edge.version) {
+            if named(edge.owner) {
+                return None;
+            }
+            edge = Requirement::parse(lines.next()?, edge.owner, &edge.version)?;
         }
         let (selected, version) = lines
             .find_map(|l| l.strip_prefix("previously selected package `"))?
             .strip_suffix('`')?
             .split_once(" v")?;
-        if selected != child
-            || !active_packages(task).any(|(n, v)| n.as_str() == child && v.to_string() == version)
-        {
+        if selected != child {
             return None;
         }
+        let pinned = semver::Version::parse(version).ok()?;
+        let (child, pinned) = if active(child, &pinned) {
+            (child, pinned)
+        } else {
+            // Cargo reports the inactive child's exact requirement from
+            // its active owner. The replacement must pin that owner.
+            let owner = Requirement::parse(lines.next()?, child, &pinned)?;
+            if named(child) || !owner.locked_exact || !active(owner.owner, &owner.version) {
+                return None;
+            }
+            (owner.owner, owner.version)
+        };
         Some(Self {
             parent: CrateName::parse(parent).ok()?,
             requirement,
             child,
-            pinned: semver::Version::parse(version).ok()?,
+            pinned,
         })
     }
 
