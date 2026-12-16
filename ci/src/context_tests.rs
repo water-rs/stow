@@ -819,15 +819,13 @@ fn a_yanked_inactive_dependency_is_resolved_without_becoming_a_unit() {
         }]
     }));
     publish_archive(&reg, &core, &manifest, "", Some(&lock));
-    let consumer = consumer_project(
-        scratch.path(),
-        &json!({"serde_core": "=1.0.229"}),
-        &json!({}),
-    );
-    let task = payload_for(&request_for(
-        &resolve_requests(home.path(), &consumer),
-        "serde_core",
-    ));
+    let mut parent = fixture("serde");
+    parent.deps.push(("serde_core", "=1.0.229", &[]));
+    publish(&reg, &parent);
+    let consumer = consumer_project(scratch.path(), &json!({"serde": "=1.0.229"}), &json!({}));
+    let resolved = resolve_requests(home.path(), &consumer);
+    let task = payload_for(&request_for(&resolved, "serde_core"));
+    let parent = payload_for(&request_for(&resolved, "serde"));
     assert_eq!(
         task.dependency_subgraph.nodes,
         [] as [stow_types::api::SubgraphNode; 0]
@@ -837,10 +835,12 @@ fn a_yanked_inactive_dependency_is_resolved_without_becoming_a_unit() {
     entry["yanked"] = json!(true);
     std::fs::write(path, serde_json::to_vec(&entry).unwrap()).unwrap();
     smol::block_on(async {
-        let (_root, workspace) = wrapper_workspace(&reg, &task).await;
-        verify(home.path(), &task, &workspace)
-            .await
-            .expect("fetch and verify every phase");
+        for request in [&task, &parent] {
+            let (_root, workspace) = wrapper_workspace(&reg, request).await;
+            verify(home.path(), request, &workspace)
+                .await
+                .expect("fetch and verify every phase");
+        }
     });
 }
 
