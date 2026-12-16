@@ -122,8 +122,7 @@ pub(in crate::scheduler) struct ResidentCounts {
 pub(in crate::scheduler) struct Growth {
     /// Nodes no live node holds the id of.
     pub(in crate::scheduler) nodes: usize,
-    /// Of those, the ones that take queue state (the rest are born
-    /// published).
+    /// New and retained nodes that need a queue state slot.
     pub(in crate::scheduler) stateful: usize,
     /// Dependency edges of the new nodes.
     pub(in crate::scheduler) edges: usize,
@@ -467,7 +466,7 @@ impl Graph {
         for (sub, keys) in tree.nodes.iter().zip(ids) {
             if let Some(ix) = self.find_key(keys.key) {
                 if !covered.contains(&keys.key)
-                    && self.needs_rebuild(ix, &keys.key, base)?
+                    && self.needs_rebuild(ix, sub, &keys.key, base)?
                     && seen.insert(keys.key)
                 {
                     growth.stateful += 1;

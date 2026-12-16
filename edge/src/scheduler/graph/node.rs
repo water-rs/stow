@@ -153,6 +153,10 @@ impl Flags {
         self.has(Self::EXPLICIT)
     }
 
+    pub(super) const fn require_explicit(&mut self) {
+        self.set(Self::EXPLICIT, true);
+    }
+
     pub(super) const fn preserve(self) -> bool {
         self.has(Self::PRESERVE)
     }

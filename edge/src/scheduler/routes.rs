@@ -128,7 +128,7 @@ pub(super) async fn commit_trees(
     let mut validated = validate_trees(trees)?;
     let mut base = read_base(graph, db, &mut validated).await?;
     let all: Vec<usize> = (0..trees.len()).collect();
-    merge_trees(graph, db, trees, &validated, &all, &mut base, actor, now).await
+    merge_trees(graph, db, &validated, &all, &mut base, actor, now).await
 }
 
 fn validate_trees(trees: &[SubmissionTree]) -> Result<Vec<ValidatedSubmission<'_>>, QueueError> {
@@ -143,25 +143,21 @@ async fn read_base(
     validated: &mut [ValidatedSubmission<'_>],
 ) -> Result<Fetched, QueueError> {
     let needs = graph.with(|graph| {
+        graph.inherit_spellings(validated)?;
         let mut needs = PublishedNeeds::default();
         for tree in validated {
             graph.merge_needs(tree, &mut needs);
         }
-        needs
-    });
+        Ok::<_, QueueError>(needs)
+    })?;
     store::read_published(db, &needs).await
 }
 
 /// Append the `Submit` parts of the trees at `fit` and merge them,
 /// the rest of [`commit_trees`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the pieces one turn of a submit holds: the store, the trees, their checks and the clock"
-)]
 async fn merge_trees(
     graph: LoadedGraph<'_>,
     db: &DurableDb,
-    trees: &[SubmissionTree],
     validated: &[ValidatedSubmission<'_>],
     fit: &[usize],
     base: &mut Fetched,
@@ -176,7 +172,7 @@ async fn merge_trees(
     let mut parts = Vec::new();
     for (&at, &changes) in fit.iter().zip(&changing) {
         if changes {
-            parts.push(store::submission_events(&trees[at]));
+            parts.push(store::submission_events(&validated[at].tree));
         }
     }
     append(graph, db, actor, parts.into_iter().flatten(), now).await?;
@@ -253,7 +249,7 @@ pub(super) async fn submit_trees(
             let growth = graph.merge_growth(tree, &mut base, &mut unpublished)?;
             let queued_ahead = graph.backlog.waits_at_or_above(lane)
                 || held_back.iter().any(|&ahead| ahead <= lane);
-            let adds_nothing = growth.nodes == 0;
+            let adds_nothing = growth.nodes == 0 && growth.stateful == 0;
             if adds_nothing || (!queued_ahead && room.take(settings, growth).is_ok()) {
                 fit.push(at);
             } else {
@@ -268,7 +264,7 @@ pub(super) async fn submit_trees(
         Ok((fit, backlogged, waiting))
     })?;
     let (inserted, mut unpublished) =
-        merge_trees(graph, db, trees, &validated, &fit, &mut base, actor, now).await?;
+        merge_trees(graph, db, &validated, &fit, &mut base, actor, now).await?;
     for &at in &backlogged {
         backlog::push(graph, db, &trees[at], actor, now).await?;
     }
@@ -332,8 +328,7 @@ pub(super) async fn admit_backlog(
                 "the backlog tally holds a {lane:?} entry the table does not"
             )));
         };
-        let trees = std::slice::from_ref(&entry.tree);
-        let mut validated = [ValidatedSubmission::logged(&entry.tree)?];
+        let mut validated = [ValidatedSubmission::admitting(&entry.tree)?];
         let mut base = read_base(graph, db, &mut validated).await?;
         let fits = graph.with(|graph| -> Result<bool, QueueError> {
             let mut room = Room::of(graph);
@@ -358,7 +353,6 @@ pub(super) async fn admit_backlog(
         merge_trees(
             graph,
             db,
-            trees,
             &validated,
             &[0],
             &mut base,
@@ -3609,6 +3603,46 @@ mod backlog_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn stronger_spelling_waits_for_room_and_replays_once() {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let settings = SchedulerSettings::default();
+        let mut tree = chain(SubmissionSource::Preheat, FIRST_ROW, 3);
+        tree.roots = vec![2];
+        let submitted = put(cell, &db, &settings, std::slice::from_ref(&tree)).await;
+        assert_eq!(submitted.inserted, 3);
+        // The first fixture row of this chain is the native-only leaf.
+        let targets = u32::try_from(stow_types::api::CI_TARGET_TRIPLES.len()).unwrap();
+        let leaf = (FIRST_ROW + (FIRST_ROW - 1) / 9) * targets;
+        let events = cell.with(|graph| fixture::slice_reports(graph, leaf, leaf));
+        commit(cell, &db, &events, HOST_NOW_MS).await.unwrap();
+        assert_eq!(cell.with(|graph| graph.status().pending), 2);
+        // Fill a byte of the state bitmap so reactivation adds a byte.
+        let filler = chain(SubmissionSource::Preheat, FIRST_ROW + 3, 6);
+        assert_eq!(put(cell, &db, &settings, &[filler]).await.inserted, 6);
+        assert_eq!(cell.with(|graph| graph.vacant_states()), 0);
+        tree.nodes[0].explicit_spelling = stow_types::public_cache::ExplicitSpelling::KeysApart;
+        let trees = std::slice::from_ref(&tree);
+        let waiting = put(cell, &db, &full(), trees).await;
+        assert_eq!(waiting.backlogged, [0]);
+        assert_eq!(cell.with(|graph| graph.status().pending), 8);
+        assert_eq!(admit_backlog(cell, &db, &settings).await.unwrap(), 1);
+        assert_eq!(cell.with(|graph| graph.status().pending), 9);
+        let (restored, _) = store::restore(&db, u64::MAX).await.unwrap();
+        assert_eq!(
+            cell.with(|graph| graph.shape_by_key()),
+            restored.shape_by_key()
+        );
+        let replay = GraphCell::default();
+        let before = log_sources(&db).await;
+        let same = put(replay.install(restored), &db, &full(), trees).await;
+        assert_eq!(same.backlogged, [] as [usize; 0]);
+        assert_eq!(same.inserted, 0);
+        assert_eq!(log_sources(&db).await, before);
     }
 
     /// The increment the merge predicts is what it adds: nodes, edges,
