@@ -30,6 +30,15 @@ pub struct SchedulerArgs {
 
 #[derive(Subcommand)]
 pub enum SchedulerCommand {
+    /// Convert queued submissions in place and verify every part.
+    CompressBacklog {
+        /// Start after the last verified row from an interrupted pass.
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        /// Confirm the in-place conversion.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Reset the scheduler store: drop every table, index and trigger
     /// and re-execute `schema.sql`. This destroys the queue and every
     /// recorded slice, so the command refuses to run without `--yes`.
@@ -86,6 +95,38 @@ pub async fn run(
     output: Output,
 ) -> stow_types::error::Result<()> {
     match args.command {
+        SchedulerCommand::CompressBacklog { after, yes } => {
+            if !yes {
+                return Err(stow_types::stow_error!("compress-backlog requires --yes"));
+            }
+            let mut cursor = stow_types::api::BacklogCursor { after };
+            loop {
+                let page: stow_types::api::BacklogProgress = edge
+                    .post_json_retried(
+                        "/api/v1/admin/scheduler/compress-backlog",
+                        &cursor,
+                        crate::Backoff::new(),
+                    )
+                    .await?;
+                if page.cursor.after < cursor.after || (!page.done && page.cursor == cursor) {
+                    return Err(stow_types::stow_error!("backlog cursor did not advance"));
+                }
+                render::emit(output, &page, |page| {
+                    format!(
+                        "verified through row {}, converted {} rows ({} to {} bytes), database {} bytes",
+                        page.cursor.after,
+                        page.converted,
+                        page.original,
+                        page.packed,
+                        page.database_bytes
+                    )
+                })?;
+                if page.done {
+                    return Ok(());
+                }
+                cursor = page.cursor;
+            }
+        }
         SchedulerCommand::Reset { yes } => reset(edge, yes, output).await,
         SchedulerCommand::Budget {
             queue_rows,
@@ -362,6 +403,33 @@ mod tests {
         StubEdge {
             edge: Edge::for_test(format!("http://{addr}")),
             calls: rx,
+        }
+    }
+
+    #[tokio::test]
+    async fn backlog_resume_stops_on_a_stalled_cursor_and_accepts_an_empty_tail() {
+        for done in [false, true] {
+            let cursor = stow_types::api::BacklogCursor { after: 17 };
+            let page = stow_types::api::BacklogProgress {
+                cursor,
+                done,
+                ..Default::default()
+            };
+            let path = "POST /api/v1/admin/scheduler/compress-backlog";
+            let mut stub =
+                spawn_stub(BTreeMap::from([(path, (StatusCode::OK, json!(page)))])).await;
+            let args = super::SchedulerArgs {
+                command: super::SchedulerCommand::CompressBacklog {
+                    after: cursor.after,
+                    yes: true,
+                },
+            };
+            let result = super::run(&stub.edge, args, Output::Json).await;
+            assert_eq!(result.is_ok(), done, "{result:?}");
+            assert_eq!(
+                drain_posts(&mut stub.calls),
+                [(path.to_owned(), json!(cursor))]
+            );
         }
     }
 

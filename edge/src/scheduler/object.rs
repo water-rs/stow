@@ -342,6 +342,7 @@ impl Scheduler {
             // A nested Route under the root — the outer tuple caps at
             // 15 nodes.
             Route::new((
+                "/compress-backlog".post(compress_backlog),
                 "/dispatch-freeze"
                     .at(read_dispatch_freeze)
                     .post(write_dispatch_freeze),
@@ -403,6 +404,27 @@ impl Scheduler {
         .build()
         .layer(MeterGuard::new(self.graph.clone()))
     }
+}
+
+async fn compress_backlog(
+    State(graph): State<graph::GraphCell>,
+    db: DurableDb,
+    alarm: Alarm,
+    actor: Actor,
+    Json(cursor): Json<stow_types::api::BacklogCursor>,
+) -> Result<Json<stow_types::api::BacklogProgress>> {
+    let report = super::backlog::migrate(&db, cursor)
+        .await
+        .map_err(to_error)?;
+    // A held head can outlast the last in-flight run. Give the normal
+    // admission pass a turn even if that completion disarmed the alarm.
+    if report.done && report.cursor.after > 0 {
+        arm_alarm_cached(&alarm, &graph, queue::AlarmPlan::At(now_ms()))
+            .await
+            .map_err(to_error)?;
+    }
+    tracing::info!(actor = %actor.0, after = report.cursor.after, converted = report.converted, "verified backlog page");
+    Ok(Json(report))
 }
 
 /// `POST /reset` — the only endpoint that may issue DDL on the queue

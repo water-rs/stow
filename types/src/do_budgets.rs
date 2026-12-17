@@ -797,6 +797,15 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 400,
     },
     DriveBudget {
+        // One converted part: seek, conditional update, read-back,
+        // end-of-page probe. Same per-part cost for larger pages.
+        name: "POST /compress-backlog",
+        statements: 4,
+        rows_read: 4,
+        rows_written: 1,
+        wall_ms: 400,
+    },
+    DriveBudget {
         // stow#1501: one one-part entry — head read, keyed published
         // read, the merge's append and digest upsert, the delete and the
         // tally upserts, each write billing the row it reads: measured
