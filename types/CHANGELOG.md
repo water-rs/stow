@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0](https://github.com/water-rs/stow/compare/types/v0.25.0...types/v0.26.0) - 2026-12-17
+
+### Fixed
+
+- *(scheduler)* compress backlog parts and verify the live conversion
+- *(ci)* verify bundle withdrawals from a pinned release asset
+- *(types)* trace inactive resolution conflicts to active pins
+- *(types)* [**breaking**] resolve inactive yanked parents against pinned children
+
+### Other
+
+- Merge pull request #2008 from water-rs/fix/inactive-pins
+
 ## [0.25.0](https://github.com/water-rs/stow/compare/types/v0.24.0...types/v0.25.0) - 2026-12-16
 
 ### Fixed
