@@ -27,13 +27,27 @@ impl Withdrawals {
     /// Read the same policy for index export and both build marker checks.
     ///
     /// # Errors
-    /// Every entry must be a full OCI SHA-256 digest.
+    /// A configured file must be readable and contain full OCI SHA-256 digests.
     pub fn load() -> crate::error::Result<Self> {
-        match std::env::var("STOW_WITHDRAWN_BUNDLES") {
-            Ok(value) => Self::parse(&value),
-            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
-            Err(err) => Err(crate::stow_error!("STOW_WITHDRAWN_BUNDLES: {err}")),
+        // The release jobs install a verified policy before invoking any
+        // consumer. Local mock registries have no withdrawals by default.
+        let Some(path) = std::env::var_os("STOW_WITHDRAWAL_FILE") else {
+            return Ok(Self::default());
+        };
+        Self::from_file(std::path::Path::new(&path))
+    }
+
+    fn from_file(path: &std::path::Path) -> crate::error::Result<Self> {
+        let list = std::fs::read_to_string(path)
+            .map_err(|err| crate::stow_error!("read withdrawals {}: {err}", path.display()))?;
+        let policy = Self::parse(&list)?;
+        if policy.0.is_empty() {
+            return Err(crate::stow_error!(
+                "empty withdrawal file {}",
+                path.display()
+            ));
         }
+        Ok(policy)
     }
 
     /// Parse the whitespace-separated list used by the release jobs.
@@ -471,6 +485,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn withdrawal_file_must_be_complete_and_can_exceed_environment_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("withdrawals");
+        let load = || super::Withdrawals::from_file(&path);
+        assert!(load().is_err());
+        for invalid in ["", " ", "sha256:abc"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(load().is_err());
+        }
+        let digests: Vec<_> = (0_u32..3000)
+            .map(|i| crate::registry::sha256_digest(&i.to_le_bytes()))
+            .collect();
+        std::fs::write(&path, digests.join("\n")).unwrap();
+        let policy = load().unwrap();
+        assert!(digests.iter().all(|digest| policy.contains(digest)));
+        assert!(!policy.contains(&crate::registry::sha256_digest(b"replacement")));
+    }
 
     #[test]
     fn run_title_round_trips() {

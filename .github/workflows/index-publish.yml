@@ -65,7 +65,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  STOW_WITHDRAWN_BUNDLES: ${{ vars.STOW_WITHDRAWN_BUNDLES }}
 
 jobs:
   # Manual dispatches may leave `inputs.rustc_version` empty (`index-publish-cron.yml`
@@ -114,6 +113,9 @@ jobs:
         with:
           sparse-checkout: .github/actions
           persist-credentials: false
+      - uses: ./.github/actions/withdrawals
+        with:
+          policy: ${{ vars.STOW_WITHDRAWAL_POLICY }}
       # stow-admin is pulled, not compiled: toolchain-publish.yml builds
       # and cosign-signs it once per platform on a release tag, and
       # this run is on that tag so its own sha is the artifact's tag — the

@@ -113,7 +113,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  STOW_WITHDRAWN_BUNDLES: ${{ vars.STOW_WITHDRAWN_BUNDLES }}
 
 # Every target `stow_types::CI_TARGET_TRIPLES` builds for, mapped to the
 # runner that carries its toolchain: Apple triples on macOS, native Linux
@@ -139,6 +138,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/withdrawals
+        with:
+          policy: ${{ vars.STOW_WITHDRAWAL_POLICY }}
       - uses: ./.github/actions/build-environment
         with:
           task: ${{ inputs.task }}
@@ -158,7 +160,11 @@ jobs:
         env:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: echo "found=$(stow-build records-exist)" >> "$GITHUB_OUTPUT"
+        shell: bash
+        run: |
+          set -euo pipefail
+          found="$(stow-build records-exist)"
+          echo "found=$found" >> "$GITHUB_OUTPUT"
       - name: Run the untrusted build stage
         id: compile
         if: steps.records-exist.outputs.found != 'true'
@@ -265,6 +271,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/withdrawals
+        with:
+          policy: ${{ vars.STOW_WITHDRAWAL_POLICY }}
       # This job executes only a binary trusted CI built from this commit:
       # the action pulls the toolchain artifact by manifest digest and
       # cosign-verifies it against toolchain-publish.yml's release-tag
@@ -323,6 +332,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/withdrawals
+        with:
+          policy: ${{ vars.STOW_WITHDRAWAL_POLICY }}
       - uses: ./.github/actions/stow-toolchain
         with:
           binaries: stow-build
