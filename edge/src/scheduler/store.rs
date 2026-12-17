@@ -282,7 +282,7 @@ struct LogRow {
 /// page of the widest rows at 8 MiB. At `SNAPSHOT_EVENT_THRESHOLD`
 /// (8192) rows a wake reads at most `8192 / 16 + 1 = 513` pages;
 /// statements are not billed.
-pub(super) const LOG_PAGE_ROWS: u32 = 16;
+const LOG_PAGE_ROWS: u32 = 16;
 
 /// Read up to `limit` `event_log` rows after `seq` in order — one page
 /// of the tail; the next page starts after the last `seq` returned.

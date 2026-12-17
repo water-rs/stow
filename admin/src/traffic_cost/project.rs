@@ -2520,7 +2520,6 @@ mod tests {
         "GET /cost-budget",
         "POST /cost-budget",
         "GET /memory-line",
-        "POST /compress-backlog",
         "POST /memory-line",
         "POST /scheduler/demand-feed/begin (rotation)",
         "POST /scheduler/demand-feed/page (replay)",

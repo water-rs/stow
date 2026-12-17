@@ -323,10 +323,7 @@ pub(super) async fn admit_backlog(
         if still_blocked {
             break;
         }
-        let Some(entry) = backlog::head(db, lane).await? else {
-            // The operator has not converted this entry yet.
-            break;
-        };
+        let entry = backlog::head(db, lane).await?;
         let mut validated = [ValidatedSubmission::admitting(&entry.tree)?];
         let mut base = read_base(graph, db, &mut validated).await?;
         let fits = graph.with(|graph| -> Result<bool, QueueError> {
@@ -3708,8 +3705,7 @@ mod backlog_tests {
     }
 
     #[tokio::test]
-    async fn backlog_conversion_preserves_whole_entries_across_restart() {
-        use stow_types::api::BacklogCursor;
+    async fn compressed_backlog_preserves_multipart_trees_and_admission_metadata() {
         let db = test_db::memory_db().await.unwrap();
         let owner = live();
         let cell = owner.loaded().unwrap();
@@ -3724,58 +3720,19 @@ mod backlog_tests {
             .await
             .unwrap();
         let initial = cell.with(|g| g.backlog);
-        // An interrupted conversion left the first part packed and
-        // the rest in the previous deployment's representation.
-        for (index, event) in store::submission_events(&tree).enumerate().skip(1) {
-            db.query("UPDATE backlog SET event = ? WHERE seq = ?")
-                .bind(store::encode_event(&event).unwrap())
-                .bind(i64::try_from(index + 1).unwrap())
-                .execute()
-                .await
-                .unwrap();
-        }
         let later = chain(SubmissionSource::Preheat, FIRST_ROW + 3000, 3);
         super::backlog::push(cell, &db, &later, None, HOST_NOW_MS)
             .await
             .unwrap();
-        assert_eq!(
-            admit_backlog(cell, &db, &SchedulerSettings::default())
-                .await
-                .unwrap(),
-            0
-        );
-        let mut cursor = BacklogCursor::default();
-        let mut converted = 0;
-        loop {
-            let page = super::backlog::migrate(&db, cursor).await.unwrap();
-            if page.done {
-                break;
-            }
-            assert!(page.cursor.after > cursor.after);
-            converted += page.converted;
-            assert!(page.packed < page.original);
-            cursor = page.cursor;
-        }
-        assert_eq!(converted, 2);
-        let retry = super::backlog::migrate(&db, BacklogCursor::default())
-            .await
-            .unwrap();
-        assert_eq!(retry.converted, 0);
         let tally = super::backlog::load_tally(&db).await.unwrap();
         assert_eq!(tally, cell.with(|g| g.backlog));
         assert_eq!(tally.entries(), 2);
-        let entry = super::backlog::head(&db, Lane::Operations)
-            .await
-            .unwrap()
-            .unwrap();
+        let entry = super::backlog::head(&db, Lane::Operations).await.unwrap();
         assert_eq!(entry.tree, tree);
         assert_eq!(entry.actor.as_deref(), Some(actor));
         assert_eq!(entry.submitted_ms, at);
         assert_eq!(entry.bytes(), initial.bytes());
-        let next = super::backlog::head(&db, Lane::Preheat)
-            .await
-            .unwrap()
-            .unwrap();
+        let next = super::backlog::head(&db, Lane::Preheat).await.unwrap();
         assert_eq!(next.tree, later);
         assert_eq!(
             admit_backlog(cell, &db, &SchedulerSettings::default())
@@ -3785,51 +3742,6 @@ mod backlog_tests {
         );
         assert_eq!(cell.with(|g| g.backlog.entries()), 0);
         assert_eq!(super::backlog::load_tally(&db).await.unwrap().bytes(), 0);
-    }
-
-    #[tokio::test]
-    async fn backlog_conversion_resumes_after_a_bad_row_without_rewriting_the_prefix() {
-        use stow_types::api::BacklogCursor;
-        let db = test_db::memory_db().await.unwrap();
-        let owner = live();
-        let cell = owner.loaded().unwrap();
-        let tree = chain(SubmissionSource::CacheMiss, FIRST_ROW, 4);
-        let event = store::encode_event(&store::submission_events(&tree).next().unwrap()).unwrap();
-        for _ in 0..=store::LOG_PAGE_ROWS {
-            super::backlog::push(cell, &db, &tree, None, HOST_NOW_MS)
-                .await
-                .unwrap();
-        }
-        db.query("UPDATE backlog SET event = ?")
-            .bind(event.clone())
-            .execute()
-            .await
-            .unwrap();
-        let first = super::backlog::migrate(&db, BacklogCursor::default())
-            .await
-            .unwrap();
-        assert_eq!(first.converted, store::LOG_PAGE_ROWS);
-        assert!(!first.done);
-        db.query("UPDATE backlog SET event = '{}' WHERE seq > ?")
-            .bind(first.cursor.after)
-            .execute()
-            .await
-            .unwrap();
-        assert!(super::backlog::migrate(&db, first.cursor).await.is_err());
-        db.query("UPDATE backlog SET event = ? WHERE seq > ?")
-            .bind(event)
-            .bind(first.cursor.after)
-            .execute()
-            .await
-            .unwrap();
-        let resume = super::backlog::migrate(&db, first.cursor).await.unwrap();
-        assert_eq!(resume.converted, 1);
-        assert!(
-            super::backlog::migrate(&db, resume.cursor)
-                .await
-                .unwrap()
-                .done
-        );
     }
 
     /// What fits merges; what does not is stored whole and the graph
