@@ -9793,6 +9793,7 @@ dependencies = [
  "process-wrap",
  "rcgen",
  "reflink-copy",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
