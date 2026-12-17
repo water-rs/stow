@@ -49,8 +49,8 @@ CREATE TABLE IF NOT EXISTS published (
 ) WITHOUT ROWID;
 -- `backlog` (stow#1501) holds the submissions the graph's memory lines
 -- had no room for, verbatim: one row per `Submit` part of a tree, in
--- the JSON the event log would hold it as, so admitting an entry
--- appends its rows to `event_log` unchanged. `seq` is the arrival
+-- base64-encoded zlib over the event JSON. The tally measures
+-- the uncompressed bytes, as does the admission budget. `seq` is the arrival
 -- order and an entry's parts are consecutive; `lane` ranks the entry
 -- points for admission (0 the human lane, 1 operations, 2 the CLI's
 -- misses, 3 preheat) and FIFO holds within one lane by `seq`. `parts`

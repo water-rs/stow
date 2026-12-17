@@ -1,14 +1,16 @@
 //! The backlog (stow#1501): the submissions the graph's memory lines
-//! had no room for, kept verbatim in SQLite until completions free
+//! had no room for, kept losslessly in SQLite until completions free
 //! room, then admitted into the graph in entry-point priority order.
 //!
 //! A submission is never refused for memory. What does not fit goes
-//! here whole — a tree is one entry of consecutive `Submit` parts, the
-//! rows the event log would hold — and an admitted entry's rows
-//! append to the log as they are. The graph holds only the count and
+//! here whole — a tree is one entry of consecutive `Submit` parts, compressed
+//! individually. Admission still budgets the decoded event bytes. The graph holds only the count and
 //! bytes of what the table holds ([`Tally`]); the table is read by
 //! entry, one bounded read per entry, never scanned.
 
+use std::io::Write as _;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use skyzen_services::durable::DurableDb;
 use stow_types::api::{SchedulerEvent, SubmissionSource, SubmissionTree};
 
@@ -64,7 +66,7 @@ impl Lane {
 pub struct Tally {
     /// Entries per lane, indexed by [`Lane`].
     entries: [u32; 4],
-    /// Bytes of the stored rows' event text.
+    /// Bytes of the uncompressed event text, including every part.
     bytes: u64,
 }
 
@@ -82,7 +84,7 @@ impl Tally {
         self.entries[lane.index()]
     }
 
-    /// Bytes of the stored rows' event text.
+    /// Bytes of the uncompressed event text, including every part.
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
@@ -224,7 +226,7 @@ pub async fn push(
             None
         })
         .bind(submitted_ms)
-        .bind(text)
+        .bind(pack(&text)?)
         .execute()
         .await
         .map_err(|error| QueueError::Sql(format!("backlog push: {error}")))?;
@@ -260,8 +262,8 @@ struct PartRow {
 }
 
 /// The oldest entry of `lane`, read whole: its first row, then the
-/// rest of its parts, consecutive after it. `None` when the lane is
-/// empty.
+/// rest of its parts, consecutive after it. Only the migration may
+/// handle unconverted rows. Hold this lane in place until it finishes.
 ///
 /// # Errors
 /// `QueueError::Sql` on a failed read, `QueueError::Invariant` on an
@@ -277,9 +279,11 @@ pub async fn head(db: &DurableDb, lane: Lane) -> Result<Option<Entry>, QueueErro
         .await
         .map_err(|error| QueueError::Sql(format!("backlog head: {error}")))?
         .pop();
-    let Some(first) = first else {
-        return Ok(None);
-    };
+    let first = first.ok_or_else(|| {
+        QueueError::Invariant(format!(
+            "the backlog tally holds a {lane:?} entry the table does not"
+        ))
+    })?;
     let mut rows = vec![first];
     let parts = rows[0].parts;
     if parts > 1 {
@@ -305,14 +309,18 @@ pub async fn head(db: &DurableDb, lane: Lane) -> Result<Option<Entry>, QueueErro
     let mut nodes = Vec::new();
     let mut bytes = 0u64;
     for (at, row) in rows.iter().enumerate() {
-        bytes += u64::try_from(row.event.len()).expect("row length fits u64");
+        if row.event.starts_with('{') {
+            return Ok(None);
+        }
+        let text = unpack(&row.event)?;
+        bytes += u64::try_from(text.len()).expect("row length fits u64");
         let SchedulerEvent::Submit {
             source: part_source,
             part,
             roots: part_roots,
             nodes: part_nodes,
             ..
-        } = store::decode_event(&row.event)?
+        } = store::decode_event(&text)?
         else {
             return Err(corrupt("a row is not a submit part"));
         };
@@ -371,9 +379,169 @@ pub async fn remove(
 }
 
 impl Entry {
-    /// Bytes of the stored rows' event text.
+    /// Bytes of the uncompressed event text, including every part.
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
+    }
+}
+
+fn codec_error(error: impl std::fmt::Display) -> QueueError {
+    QueueError::Invariant(format!("backlog codec: {error}"))
+}
+
+fn pack(text: &str) -> Result<String, QueueError> {
+    let mut writer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    writer.write_all(text.as_bytes()).map_err(codec_error)?;
+    Ok(STANDARD.encode(writer.finish().map_err(codec_error)?))
+}
+
+fn unpack(packed: &str) -> Result<String, QueueError> {
+    let input = STANDARD.decode(packed).map_err(codec_error)?;
+    let mut decoder = flate2::Decompress::new(true);
+    // StreamEnd requires a complete zlib trailer. Leave room for one
+    // submit envelope in addition to the maximum request body.
+    let mut output = Vec::with_capacity(2 * stow_types::api::REQUEST_BODY_LIMIT_BYTES);
+    let status = decoder
+        .decompress_vec(&input, &mut output, flate2::FlushDecompress::Finish)
+        .map_err(codec_error)?;
+    if status != flate2::Status::StreamEnd || decoder.total_in() != input.len() as u64 {
+        return Err(codec_error(
+            "invalid, oversized or trailing compressed data",
+        ));
+    }
+    String::from_utf8(output).map_err(codec_error)
+}
+
+// One-time operator conversion. The admission path never decodes JSON
+// rows. A retry can walk an already converted prefix without rewriting it.
+#[derive(Debug, skyzen::FromRow)]
+struct MigrationRow {
+    seq: i64,
+    lane: i64,
+    part: i64,
+    parts: i64,
+    actor: Option<String>,
+    submitted_ms: i64,
+    event: String,
+}
+
+fn migration_error(error: impl std::fmt::Display) -> QueueError {
+    QueueError::Sql(format!("backlog migration: {error}"))
+}
+
+impl MigrationRow {
+    fn verify(&self, text: &str) -> Result<(), QueueError> {
+        let SchedulerEvent::Submit {
+            source,
+            part,
+            parts,
+            ..
+        } = store::decode_event(text)?
+        else {
+            return Err(codec_error(format!("non-submit row {}", self.seq)));
+        };
+        if self.lane != i64::from(Lane::of(source) as u8)
+            || self.part != i64::from(part)
+            || self.parts != i64::from(parts)
+            || part >= parts
+        {
+            return Err(codec_error(format!("inconsistent part at {}", self.seq)));
+        }
+        Ok(())
+    }
+
+    async fn convert(&self, db: &DurableDb) -> Result<usize, QueueError> {
+        self.verify(&self.event)?;
+        let packed = pack(&self.event)?;
+        if unpack(&packed)? != self.event {
+            return Err(codec_error(format!("round trip failed at {}", self.seq)));
+        }
+        db.query("UPDATE backlog SET event = ? WHERE seq = ? AND event = ?")
+            .bind(packed.clone())
+            .bind(self.seq)
+            .bind(self.event.clone())
+            .execute()
+            .await
+            .map_err(migration_error)?;
+        let read = db.query("SELECT seq, lane, part, parts, actor, submitted_ms, event FROM backlog WHERE seq = ?")
+            .bind(self.seq).fetch_one::<Self>().await.map_err(migration_error)?;
+        if read.seq != self.seq
+            || read.lane != self.lane
+            || read.part != self.part
+            || read.parts != self.parts
+            || read.actor != self.actor
+            || read.submitted_ms != self.submitted_ms
+            || read.event != packed
+            || unpack(&read.event)? != self.event
+        {
+            return Err(codec_error(format!("read-back failed at {}", self.seq)));
+        }
+        Ok(packed.len())
+    }
+}
+
+/// Convert one page in sequence order. A subsequent empty page also
+/// measures database size after the last durable write.
+///
+/// # Errors
+/// Fails on an invalid event, concurrent replacement or a failed read-back.
+pub async fn migrate(
+    db: &DurableDb,
+    cursor: stow_types::api::BacklogCursor,
+) -> Result<stow_types::api::BacklogProgress, QueueError> {
+    let mut report = stow_types::api::BacklogProgress {
+        cursor,
+        database_bytes: db.database_size().await.map_err(migration_error)?,
+        ..Default::default()
+    };
+    let mut processed = 0;
+    // Same row bound as a log replay page. Also stop at one request body
+    // of decoded bytes, plus the final row that reaches that threshold.
+    for _ in 0..store::LOG_PAGE_ROWS {
+        let Some(row) = db.query("SELECT seq, lane, part, parts, actor, submitted_ms, event FROM backlog WHERE seq > ? ORDER BY seq")
+            .bind(report.cursor.after).fetch_optional::<MigrationRow>().await.map_err(migration_error)?
+        else {
+            report.done = report.converted == 0;
+            break;
+        };
+        if row.event.starts_with('{') {
+            let packed = row.convert(db).await?;
+            report.converted += 1;
+            report.original += row.event.len() as u64;
+            report.packed += packed as u64;
+            processed += row.event.len();
+        } else {
+            let decoded = unpack(&row.event)?;
+            row.verify(&decoded)?;
+            processed += decoded.len();
+        }
+        report.cursor.after = row.seq;
+        if processed >= stow_types::api::REQUEST_BODY_LIMIT_BYTES {
+            break;
+        }
+    }
+    if report.converted > 0 {
+        db.sync().await.map_err(migration_error)?;
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_trailing_corrupt_and_incomplete_frames() {
+        let frame = pack("submit").unwrap();
+        let mut bytes = STANDARD.decode(frame).unwrap();
+        bytes.push(0);
+        assert!(unpack(&STANDARD.encode(&bytes)).is_err());
+        bytes.pop();
+        bytes.pop();
+        assert!(unpack(&STANDARD.encode(&bytes)).is_err());
+        bytes[0] ^= 1;
+        assert!(unpack(&STANDARD.encode(&bytes)).is_err());
+        assert!(unpack("{}").is_err());
     }
 }

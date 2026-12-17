@@ -640,6 +640,17 @@ pub async fn admin_status(
     Ok(Json(scheduler_client::admin_status(&scheduler).await?))
 }
 
+/// Convert one bounded backlog page through the operations workflow.
+pub async fn compress_backlog(
+    Mutator { actor, .. }: Mutator<OperatorRoute>,
+    State(scheduler): State<CfDurableNamespace>,
+    Json(cursor): Json<stow_types::api::BacklogCursor>,
+) -> Result<Json<stow_types::api::BacklogProgress>, GetArtifactError> {
+    Ok(Json(
+        scheduler_client::compress_backlog(&scheduler, &cursor, &actor).await?,
+    ))
+}
+
 /// `POST /api/v1/admin/scheduler/reset`
 ///
 /// Reset the scheduler Durable Object's store — the only code path that
