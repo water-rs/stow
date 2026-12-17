@@ -16160,6 +16160,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_tracked_env_deps_disjoint_macro_prefix_keeps_include_relocatable() {
+        let harness = TrackedEnvDepsHarness::new().await;
+        let deps = harness
+            .compile_env_deps(
+                "disjoint",
+                r#"pub const GENERATED: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.rs"));
+               #[macro_export]
+               macro_rules! binary {
+                   ($name:expr) => { env!(concat!("CARGO_BIN_EXE_", $name)) };
+               }"#,
+                &[("OUT_DIR", harness.out_a.to_str().unwrap().to_owned())],
+                true,
+            )
+            .await;
+        assert!(!deps.iter().any(|dep| dep.name == "OUT_DIR"), "{deps:?}");
+    }
+
+    #[tokio::test]
+    async fn read_tracked_env_deps_preserves_generated_filename_inputs() {
+        let harness = TrackedEnvDepsHarness::new().await;
+        let deps = harness.compile_env_deps(
+            "filename",
+            r#"include!(concat!(env!("OUT_DIR"), env!("FILE_NAME")));
+               macro_rules! table {
+                   ($name:literal) => { include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".rs")) };
+               }
+               pub const TABLE: &[u8] = table!("gen");"#,
+            &[("OUT_DIR", harness.out_a.to_str().unwrap().to_owned()), ("FILE_NAME", "/gen.rs".to_owned())],
+            true,
+        ).await;
+        assert!(!deps.iter().any(|dep| dep.name == "OUT_DIR"), "{deps:?}");
+        assert!(
+            deps.iter()
+                .any(|dep| dep.name == "FILE_NAME" && dep.value.as_deref() == Some("/gen.rs"))
+        );
+    }
+
+    #[tokio::test]
     async fn read_tracked_env_deps_pins_computed_and_mixed_output_paths() {
         let harness = TrackedEnvDepsHarness::new().await;
         let first_out_dir = harness.out_a.to_str().unwrap().to_owned();
@@ -16168,6 +16206,10 @@ mod tests {
         let env_b = crate::daemon::wrapper::InvocationEnv::for_tests()
             .with_var("OUT_DIR", harness.out_b.to_str().unwrap().to_owned());
         for (name, source) in [
+            (
+                "nested",
+                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub const N: Option<&str> = option_env!(concat!("BIN_", env!("OUT_DIR")));"#,
+            ),
             (
                 "computed",
                 r#"pub static LEN: usize = env!("OUT_DIR").len();"#,

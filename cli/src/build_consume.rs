@@ -478,7 +478,7 @@ fn check_path_uses(
                 if let [.., Ident(name), Punct(bang)] = &tokens[..i]
                     && bang.as_char() == '!'
                     && (*name == "env" || *name == "option_env")
-                    && !matches!(group.stream().into_iter().next(), Some(Literal(_)))
+                    && !known_env_name_or_disjoint_prefix(group.stream(), paths)
                 {
                     return false;
                 }
@@ -490,6 +490,34 @@ fn check_path_uses(
         }
     }
     true
+}
+
+// A macro can compute an unrelated name, e.g. a Cargo binary lookup.
+// Only a fixed first argument to concat! can rule out every path name.
+// The caller still walks all arguments for nested reads and literals.
+fn known_env_name_or_disjoint_prefix(
+    args: proc_macro2::TokenStream,
+    paths: &std::collections::BTreeMap<String, bool>,
+) -> bool {
+    use proc_macro2::TokenTree::{Group, Ident, Literal, Punct};
+    let mut args = args.into_iter();
+    match args.next() {
+        Some(Literal(_)) => true,
+        Some(Ident(name)) if name == "concat" => {
+            let (Some(Punct(bang)), Some(Group(group))) = (args.next(), args.next()) else {
+                return false;
+            };
+            let mut parts = group.stream().into_iter();
+            let Some(Literal(first)) = parts.next() else {
+                return false;
+            };
+            bang.as_char() == '!'
+                && matches!(parts.next(), Some(Punct(comma)) if comma.as_char() == ',')
+                && literal_name(&first)
+                    .is_some_and(|prefix| paths.keys().all(|key| !key.starts_with(&prefix)))
+        }
+        _ => false,
+    }
 }
 
 fn include_env_name(tokens: proc_macro2::TokenStream) -> Option<String> {
@@ -504,17 +532,35 @@ fn include_env_name(tokens: proc_macro2::TokenStream) -> Option<String> {
     let [Ident(name), Punct(bang), Group(group), suffix @ ..] = tokens.as_slice() else {
         return None;
     };
-    if *name != "env"
-        || bang.as_char() != '!'
-        || !suffix.iter().enumerate().all(|(i, token)| {
-            if i % 2 == 0 {
-                matches!(token, Punct(comma) if comma.as_char() == ',')
-            } else {
-                matches!(token, Literal(_))
-            }
-        })
-    {
+    if *name != "env" || bang.as_char() != '!' {
         return None;
+    }
+    // Some build scripts export the generated filename separately.
+    // Keep its env-dep. A macro may supply the filename as a parameter.
+    let mut rest = suffix;
+    while !rest.is_empty() {
+        let [Punct(comma), tail @ ..] = rest else {
+            return None;
+        };
+        if comma.as_char() != ',' {
+            return None;
+        }
+        rest = match tail {
+            [] => break,
+            [Literal(_), next @ ..] => next,
+            [Punct(dollar), Ident(_), next @ ..] if dollar.as_char() == '$' => next,
+            [Ident(var), Punct(mark), Group(arg), next @ ..]
+                if *var == "env"
+                    && mark.as_char() == '!'
+                    && matches!(
+                        arg.stream().into_iter().collect::<Vec<_>>().as_slice(),
+                        [Literal(_)]
+                    ) =>
+            {
+                next
+            }
+            _ => return None,
+        };
     }
     let args: Vec<_> = group.stream().into_iter().collect();
     let [Literal(key)] = args.as_slice() else {
