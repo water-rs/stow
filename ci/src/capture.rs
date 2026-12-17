@@ -139,6 +139,17 @@ pub async fn run_rustc_capture_wrapper(
         effective_args.push(stow_types::rustc::compiler_output_remap(dir));
     }
     let before = native_inputs(&original_parsed).await?;
+    if let Some(parsed) = &effective_parsed
+        && effective_target.ends_with("-apple-darwin")
+        && (parsed.is_proc_macro() || parsed.is_build_script())
+    {
+        darwin_host_link(
+            &mut effective_args,
+            parsed,
+            &effective_target,
+            std::env::var_os("CARGO_TARGET_DIR"),
+        )?;
+    }
     let started = Instant::now();
     let output = rustc_output(rustc, &effective_args).await?;
     if !output.status.success() {
@@ -313,6 +324,36 @@ async fn record_compiled_capture(
     .await?;
     record.native = native;
     send_capture_record(record).await
+}
+
+// Rust's path remaps do not reach ld's install name or its debug map.
+// Pass the prefix separately to preserve spaces and commas in phase paths.
+fn darwin_host_link(
+    args: &mut Vec<std::ffi::OsString>,
+    parsed: &ParsedRustcArgs,
+    target: &str,
+    root: Option<std::ffi::OsString>,
+) -> stow_types::error::Result<()> {
+    let root = root
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| stow_types::stow_error!("missing macOS phase target directory"))?;
+    if let Some(dylib) = parsed
+        .output_dynamic_library_path(target)
+        .map_err(stow_types::error::Error::msg)?
+    {
+        let name = dylib
+            .file_name()
+            .ok_or_else(|| stow_types::stow_error!("missing host library filename"))?;
+        let mut flag = std::ffi::OsString::from("-Clink-arg=-Wl,-install_name,@rpath/");
+        flag.push(name);
+        args.push(flag);
+    }
+    args.push("-Clink-arg=-Wl,-reproducible,-oso_prefix".into());
+    args.push("-Clink-arg=-Xlinker".into());
+    let mut prefix = std::ffi::OsString::from("-Clink-arg=");
+    prefix.push(root.join(""));
+    args.push(prefix);
+    Ok(())
 }
 
 async fn native_inputs(
@@ -2167,6 +2208,69 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_link_does_not_record_the_phase_root() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dep = root.join("dep.rs");
+        let source = root.join("plugin.rs");
+        std::fs::write(
+            &dep,
+            "#[inline(never)] pub fn count(x: usize) -> usize { x + 1 }",
+        )
+        .unwrap();
+        std::fs::write(&source, "extern crate dep; extern crate proc_macro; #[proc_macro] pub fn id(x: proc_macro::TokenStream) -> proc_macro::TokenStream { assert!(dep::count(x.clone().into_iter().count()) > 0); x }").unwrap();
+        let link = |phase: &str| {
+            let dir = root.join(phase);
+            std::fs::create_dir(&dir).unwrap();
+            let mut unit = parsed_proc_macro("plugin", dir.clone(), "-1234");
+            unit.target = None;
+            let target = "aarch64-apple-darwin";
+            let compile = |input: &PathBuf, kind: &str, flags: &[std::ffi::OsString]| {
+                let result = std::process::Command::new("rustc")
+                    .arg(input)
+                    .args([
+                        "--crate-type",
+                        kind,
+                        "-Cdebuginfo=1",
+                        "-Csplit-debuginfo=unpacked",
+                        "--out-dir",
+                    ])
+                    .arg(&dir)
+                    .arg(stow_types::rustc::compiler_output_remap(&dir))
+                    .args(flags)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            };
+            compile(&dep, "rlib", &[]);
+            let mut flags = vec![
+                "-Cextra-filename=-1234".into(),
+                "--extern".into(),
+                format!("dep={}", dir.join("libdep.rlib").display()).into(),
+            ];
+            super::darwin_host_link(
+                &mut flags,
+                &unit,
+                target,
+                Some(dir.clone().into_os_string()),
+            )
+            .unwrap();
+            compile(&source, "proc-macro", &flags);
+            let file = unit.output_dynamic_library_path(target).unwrap().unwrap();
+            let bytes = std::fs::read(file).unwrap();
+            let prefix = dir.as_os_str().as_encoded_bytes();
+            assert!(!bytes.windows(prefix.len()).any(|w| w == prefix));
+            stow_types::registry::sha256_digest(&bytes)
+        };
+        assert_eq!(link("first, native"), link("second explicit"));
     }
 
     /// A proc-macro host unit spells no `--target`: under mock-compile the

@@ -1147,6 +1147,11 @@ async fn compile_task(
     // dir inside it could never run the build scripts it compiles. `run_dir`
     // is held by the returned `BuiltWorkspace` so the scan can still read the
     // outputs.
+    // ld resolves dependency archives to real paths. Give the compiler
+    // the same spelling for its own objects so one -oso_prefix covers both.
+    #[cfg(target_os = "macos")]
+    let run_dir = TempDir::new_in(async_fs::canonicalize(std::env::temp_dir()).await?)?;
+    #[cfg(not(target_os = "macos"))]
     let run_dir = TempDir::new()?;
     let (mut collector, capture_command) = CaptureCollector::channel();
 
