@@ -122,6 +122,8 @@ pub(in crate::scheduler) struct ResidentCounts {
 pub(in crate::scheduler) struct Growth {
     /// Nodes no live node holds the id of.
     pub(in crate::scheduler) nodes: usize,
+    /// A retained node would acquire another invocation spelling.
+    pub(in crate::scheduler) strengthens: bool,
     /// New and retained nodes that need a queue state slot.
     pub(in crate::scheduler) stateful: usize,
     /// Dependency edges of the new nodes.
@@ -436,8 +438,8 @@ impl Graph {
     }
 
     /// What merging `validated` would add to the counted structures,
-    /// without changing the graph. Nodes the graph already holds cost
-    /// nothing: a merge into one only re-ranks it, in place. A new node
+    /// without changing the graph. A retained node costs a state slot
+    /// and ready entry if its publication no longer covers it. A new node
     /// costs its record, its slots in the two indexes and its edges
     /// (kept until a compaction even when it is born published and
     /// released at once), a queue state and a ready entry when it is
@@ -465,6 +467,7 @@ impl Graph {
         let mut strings = std::collections::HashSet::new();
         for (sub, keys) in tree.nodes.iter().zip(ids) {
             if let Some(ix) = self.find_key(keys.key) {
+                growth.strengthens |= self.strengthens(ix, sub);
                 if !covered.contains(&keys.key)
                     && self.needs_rebuild(ix, sub, &keys.key, base)?
                     && seen.insert(keys.key)
