@@ -233,7 +233,6 @@ fn trusted_nodes(gate: &github_auth::TrustRateLimitGate) -> [RouteNode; 2] {
                 // Nested to stay under the router's route-tuple arity —
                 // the URLs are unchanged.
                 Route::new((
-                    "/scheduler/compress-backlog".post(api::compress_backlog),
                     "/enterprise/occupancy".post(api::record_enterprise_occupancy),
                     "/dispatch-freeze"
                         .at(api::get_dispatch_freeze)

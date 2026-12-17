@@ -2695,30 +2695,6 @@ pub struct QueueMutationResult {
     pub affected: u32,
 }
 
-/// Position in the one-time backlog conversion, initially zero.
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
-pub struct BacklogCursor {
-    /// Last verified SQLite row.
-    pub after: i64,
-}
-
-/// One bounded conversion and read-back pass.
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, ToSchema)]
-pub struct BacklogProgress {
-    /// Resume position, advanced only after verification.
-    pub cursor: BacklogCursor,
-    /// No rows remain beyond this cursor.
-    pub done: bool,
-    /// Rows converted, excluding previously verified rows.
-    pub converted: u32,
-    /// Bytes of event text converted in this pass.
-    pub original: u64,
-    /// Bytes stored for those events after conversion.
-    pub packed: u64,
-    /// On-disk database bytes at the start of this pass.
-    pub database_bytes: u64,
-}
-
 /// What `POST /api/v1/admin/scheduler/reset` reports — the operator
 /// reset dropped every store object and re-executed `schema.sql`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

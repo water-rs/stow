@@ -218,21 +218,6 @@ pub async fn record_published_index(
     send_raw_json_as(namespace, SCHEDULER_PUBLISHED_INDEX_URL, body, actor).await
 }
 
-/// Convert the next backlog page for the verified operator.
-pub async fn compress_backlog(
-    namespace: &CfDurableNamespace,
-    cursor: &stow_types::api::BacklogCursor,
-    actor: &str,
-) -> Result<stow_types::api::BacklogProgress, SchedulerClientError> {
-    post_json_as(
-        namespace,
-        "https://scheduler.internal/compress-backlog",
-        cursor,
-        actor,
-    )
-    .await
-}
-
 /// Reset the scheduler store — the operator endpoint behind
 /// `POST /api/v1/admin/scheduler/reset`. The only code path that
 /// issues DDL on the queue database: it drops every object and

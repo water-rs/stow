@@ -2370,48 +2370,6 @@ pub const DRIVES: &[Drive] = &[
         }),
     },
     Drive {
-        name: "POST /compress-backlog",
-        setup: Some(|db, _shape, _settings, _ctx| {
-            Box::pin(async move {
-                let tree = source_tree(
-                    SubmissionSource::Preheat,
-                    "costgate-backlog",
-                    TAG_BACKLOG_SUBMIT,
-                );
-                let event = store::submission_events(&tree).next().expect("one part");
-                db.query("INSERT INTO backlog(lane,part,parts,actor,submitted_ms,event) VALUES (?,?,?,?,?,?)")
-                    .bind(i64::from(super::backlog::Lane::Preheat as u8)).bind(0i64).bind(1i64)
-                    .bind(DRIVE_ACTOR).bind(now_ms()).bind(store::encode_event(&event).map_err(text)?)
-                    .execute().await.map_err(text)?;
-                Ok(())
-            })
-        }),
-        run: |db, _shape, _settings, _ctx| {
-            Box::pin(async move {
-                let report = super::backlog::migrate(db, stow_types::api::BacklogCursor::default())
-                    .await
-                    .map_err(text)?;
-                if report.converted != 1 {
-                    return Err(format!(
-                        "expected one migrated part, got {}",
-                        report.converted
-                    ));
-                }
-                Ok(())
-            })
-        },
-        cleanup: Some(|db, _shape, _settings, _ctx| {
-            Box::pin(async move {
-                db.query("DELETE FROM backlog WHERE actor = ?")
-                    .bind(DRIVE_ACTOR)
-                    .execute()
-                    .await
-                    .map_err(text)?;
-                Ok(())
-            })
-        }),
-    },
-    Drive {
         // stow#1501: the pass a completion or the alarm runs — it reads
         // the head entry, merges it and deletes it.
         name: "backlog admission",
