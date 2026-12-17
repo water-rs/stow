@@ -3660,7 +3660,7 @@ mod backlog_tests {
         assert_eq!(repair(trees, &small).await.unwrap().inserted, 1);
         let duplicate = repair(trees, &small).await.unwrap();
         assert_eq!(duplicate.inserted, 0);
-        assert!(duplicate.backlogged.is_empty());
+        assert_eq!(duplicate.backlogged, [] as [usize; 0]);
         assert_eq!(cell.with(|g| g.backlog), before);
         let (restored, _) = store::restore(&db, u64::MAX).await.unwrap();
         assert_eq!(restored.status().pending, 3);
