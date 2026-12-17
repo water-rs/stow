@@ -1,0 +1,19 @@
+name: Verify bundle withdrawals
+description: Install the digest-pinned release asset for this job.
+inputs:
+  policy:
+    description: JSON containing the release asset URL and its SHA-256 digest.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        POLICY: ${{ inputs.policy }}
+      run: |
+        set -euo pipefail
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          python "$GITHUB_ACTION_PATH/install.py"
+        else
+          python3 "$GITHUB_ACTION_PATH/install.py"
+        fi
