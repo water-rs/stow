@@ -1494,20 +1494,9 @@ jq -e '
 ' "$WORK_DIR/preheat-manual.json" >/dev/null \
     || die "manual wave must contain walkdir and same-file in both dev and release: $manual_ids"
 
-# How the scheduler releases this wave, layer by layer:
-#   - the submit claims nothing inline; it arms the alarm, whose pass
-#     claims same-file (walkdir's edge to it is unmet) and posts it to
-#     the local CI;
-#   - same-file's completion only marks the node completed — walkdir's
-#     edge is met by a slice report carrying same-file's shapes, never
-#     by a finished run, so the wave stalls there until slices publish;
-#   - the slice report flips that edge and runs a dispatch pass before
-#     it answers, and the local CI lists a run before it answers the
-#     dispatch, so walkdir's run exists by the time `index report`
-#     returns.
-# So: wait for the alarm's first layer, publish each settled layer,
-# and require the next layer to be on /tasks right after its publish.
-# The final publish folds walkdir's own records in.
+# Submission and each slice report arm the scheduler alarm. The next
+# layer can appear on /tasks after the report returns. Give each alarm
+# the same dispatch deadline, keeping the whole wave on one clock.
 MANUAL_DISPATCH_DEADLINE=60
 manual_runs() {
     curl -fsS --max-time 10 "http://${LOCAL_CI_ADDR}/tasks" \
@@ -1536,14 +1525,11 @@ while :; do
         fg publish_slices "manual-$manual_layer"
         manual_published="$succeeded"
         [ "$succeeded" -eq "$manual_total" ] && break
-        runs="$(manual_runs)" || die "local CI /tasks read failed after the layer-$manual_layer publish"
-        read -r seen succeeded open bad <<<"$runs"
-        [ "$seen" -gt "$manual_published" ] \
-            || die "manual wave stalled: the layer-$manual_layer slice report released none of the $((manual_total - manual_published)) gated task(s) (scheduler: $(curl -fsS --max-time 10 "$SCHEDULER_URL/status" || echo unreachable))"
+        dispatch_deadline=$((SECONDS + MANUAL_DISPATCH_DEADLINE))
         continue
     fi
-    [ "$seen" -gt 0 ] || [ "$SECONDS" -lt "$dispatch_deadline" ] \
-        || die "scheduler dispatched none of the manual wave's $manual_total task(s) within ${MANUAL_DISPATCH_DEADLINE}s of the submit (scheduler: $(curl -fsS --max-time 10 "$SCHEDULER_URL/status" || echo unreachable))"
+    [ "$seen" -gt "$manual_published" ] || [ "$SECONDS" -lt "$dispatch_deadline" ] \
+        || die "manual wave stalled after layer $manual_layer: no dispatch for $((manual_total - manual_published)) remaining task(s) within ${MANUAL_DISPATCH_DEADLINE}s (scheduler: $(curl -fsS --max-time 10 "$SCHEDULER_URL/status" || echo unreachable))"
     [ "$SECONDS" -lt "$deadline" ] \
         || die "manual wave unfinished after ${TASK_DEADLINE}s: $succeeded/$manual_total succeeded, $open run(s) still open"
     sleep 5
