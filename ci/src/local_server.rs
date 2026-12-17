@@ -71,6 +71,8 @@ pub struct LocalServerState {
     pub mock_private_key_path: String,
     /// Root directory the mock OCI registry serves out of.
     pub mock_registry_root: String,
+    /// Exercise cache hits independently of the compile-cost deadline.
+    pub unmeasured: bool,
     /// Every dispatched run's state, served by `GET /tasks`.
     pub runs: Arc<Mutex<BTreeMap<String, LocalCiRun>>>,
     /// Every run's job rows by run id — the rows GitHub's jobs
@@ -135,6 +137,7 @@ impl LocalServerState {
         Self {
             mock_private_key_path,
             mock_registry_root,
+            unmeasured: false,
             runs: Arc::new(Mutex::new(BTreeMap::new())),
             jobs: Arc::new(Mutex::new(BTreeMap::new())),
             cancels: Arc::new(Mutex::new(BTreeSet::new())),
@@ -146,6 +149,17 @@ impl LocalServerState {
             runners,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             release: None,
+        }
+    }
+
+    /// Set the cost once, before the mock signer derives both the bundle
+    /// and its record. Zero denotes an unmeasured unit. The consumer
+    /// still enforces its HTTP timeout and verifies the signed bytes.
+    fn fixture_costs(&self, plan: &mut [stow_types::upload_plan::PlannedArtifact]) {
+        if self.unmeasured {
+            for artifact in plan {
+                artifact.compile_millis = 0;
+            }
         }
     }
 
@@ -1724,7 +1738,8 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
                 .await
                 .map_err(|error| error.wrap_err("publish-stage validation"));
         run.log_stage("publish-validation", started, result.is_ok());
-        let output = result?;
+        let mut output = result?;
+        run.state.fixture_costs(&mut output.plan);
         // `stow-build build` exits non-zero when any cargo phase failed —
         // the outcome is binary: a build that reached here ran to
         // completion and whatever it plans is the whole closure. An
@@ -2611,6 +2626,28 @@ mod tests {
             records.local_programs,
             [] as [stow_types::records::LocalProcMacro; 0]
         );
+    }
+
+    #[test]
+    fn only_unmeasured_fixtures_omit_the_compilation_cost() {
+        use crate::validate::tests::{NATIVE_SCRIPT, nix_task, own_libraries, records_for, script};
+        use stow_types::public_cache::{ExplicitSpelling, UnitInvocation};
+        let mut state = state();
+        let task = nix_task(ExplicitSpelling::KeysAsNative);
+        let mut plan = own_libraries(&task);
+        plan.push(script(&task, UnitInvocation::Native, NATIVE_SCRIPT));
+        for artifact in &mut plan {
+            artifact.compile_millis = 234;
+        }
+        for (unmeasured, expected) in [(false, 234), (true, 0)] {
+            state.unmeasured = unmeasured;
+            state.fixture_costs(&mut plan);
+            let records = records_for(&plan);
+            assert_eq!(records.artifacts.len(), plan.len());
+            for row in records.artifacts {
+                assert_eq!(row.compile_millis, expected);
+            }
+        }
     }
 
     /// The early exit the mock mirrors production's: a `built-` marker

@@ -116,6 +116,9 @@ enum Stage {
         /// Socket address to listen on.
         #[arg(long)]
         listen: std::net::SocketAddr,
+        /// Publish unmeasured compile costs for cache-hit conformance tests.
+        #[arg(long)]
+        unmeasured: bool,
     },
 }
 
@@ -150,7 +153,9 @@ fn main() -> stow_types::error::Result<()> {
             concurrency,
         } => tokio_runtime()?.block_on(repack_stage(&rustc_version, concurrency.get())),
         Stage::RecordsExist => tokio_runtime()?.block_on(records_exist_stage()),
-        Stage::Serve { listen } => tokio_runtime()?.block_on(serve_stage(listen)),
+        Stage::Serve { listen, unmeasured } => {
+            tokio_runtime()?.block_on(serve_stage(listen, unmeasured))
+        }
     }
 }
 
@@ -585,7 +590,10 @@ fn measure_glibc_floors(
     Ok(floors)
 }
 
-async fn serve_stage(listen: std::net::SocketAddr) -> stow_types::error::Result<()> {
+async fn serve_stage(
+    listen: std::net::SocketAddr,
+    unmeasured: bool,
+) -> stow_types::error::Result<()> {
     // One runner per core, each with a cargo home of its own beside the
     // dispatch directories the server keeps its state in.
     let runners = runners::RunnerPool::create(
@@ -596,11 +604,12 @@ async fn serve_stage(listen: std::net::SocketAddr) -> stow_types::error::Result<
             })?
             .get(),
     )?;
-    let state = local_server::LocalServerState::new(
+    let mut state = local_server::LocalServerState::new(
         env_required(STOW_MOCK_PRIVATE_KEY_PATH_ENV)?,
         env_required(STOW_MOCK_REGISTRY_ROOT_ENV)?,
         runners,
     );
+    state.unmeasured = unmeasured;
     let state = match std::env::var_os(STOW_MOCK_GIT_ROOT_ENV) {
         Some(root) => state.with_release_forge(root.into()),
         None => state,

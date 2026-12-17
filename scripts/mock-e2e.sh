@@ -1218,6 +1218,9 @@ if [ "$(uname -s)" = "Linux" ]; then
         || die "a system library does not build through the glibc sysroot shims"
 fi
 
+# The itoa, once_cell, build-script and host-dependency checks require
+# hits. Publish unmeasured fixtures so a slow mock response cannot turn
+# those checks into a race against the time to compile a small crate.
 # The dispatch tree (.tmp/local-ci-dispatch) is written under the server's
 # cwd; keep it inside the work dir. The builder keeps its own cache: a
 # build's slice prefetch must not warm the consumer's cache — a slice it
@@ -1234,7 +1237,7 @@ fi
         STOW_MOCK_PRIVATE_KEY_PATH="$WORK_DIR/keys/private.pem" \
         STOW_MOCK_REGISTRY_ROOT="$WORK_DIR/mock-registry" \
         GH_TOKEN="$EDGE_BEARER" \
-        "$BIN/stow-build" serve --listen "$LOCAL_CI_ADDR"
+        "$BIN/stow-build" serve --listen "$LOCAL_CI_ADDR" --unmeasured
 ) >"$LOG_DIR/local-ci.log" 2>&1 &
 SERVICE_PID=$!
 CHILD_PIDS+=("$SERVICE_PID")
