@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0](https://github.com/water-rs/stow/compare/v0.24.0...v0.25.0) - 2026-12-17
+
+### Fixed
+
+- *(scheduler)* compress backlog parts and verify the live conversion
+- *(build)* keep macOS phase paths out of linked host programs
+- *(ci)* answer explicit target probes before mock capture
+- *(types)* trace inactive resolution conflicts to active pins
+- *(types)* [**breaking**] resolve inactive yanked parents against pinned children
+- *(admin)* select withdrawn outputs in signed rebuild snapshots
+
+### Other
+
+- Merge pull request #2028 from water-rs/fix/mac-host-link
+- Merge pull request #2016 from water-rs/fix/inactive-chain
+- Merge pull request #2008 from water-rs/fix/inactive-pins
+- Merge pull request #2014 from water-rs/fix/rebuild-digests
+
 ## [0.24.0](https://github.com/water-rs/stow/compare/v0.23.2...v0.24.0) - 2026-12-16
 
 ### Fixed

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.2](https://github.com/water-rs/stow/compare/stow-cli/v0.24.1...stow-cli/v0.24.2) - 2026-12-17
+
+### Fixed
+
+- *(cli)* invalidate Linux build-script fingerprints on filesystem changes
+- *(types)* remap compiler output directories in debug information
+
+### Other
+
+- Merge pull request #2030 from water-rs/fix/header-invalidation
+
 ## [0.24.1](https://github.com/water-rs/stow/compare/stow-cli/v0.24.0...stow-cli/v0.24.1) - 2026-12-16
 
 ### Fixed
