@@ -30,7 +30,7 @@
 //! `MessagePack` blob. The side states are `MessagePack` in base64;
 //! the meta row, interned strings, requests, feed pages and batches
 //! are JSON. What the loader can recompute is not written: edge spans,
-//! retention counts, unmet counts and every lookup table. A state's
+//! retention counts, closure readiness and every lookup table. A state's
 //! slab slot is written, though: the `node_digests` rows are keyed by
 //! it, and the lowest-vacant-slot allocation replays only from the slab
 //! the live graph had.
@@ -1241,7 +1241,7 @@ impl SnapshotLoader {
             edges_start: 0,
             refs: 0,
             edges_len,
-            unmet: 0,
+            incomplete: false,
             target,
             rustc,
             status,
