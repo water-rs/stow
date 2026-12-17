@@ -213,8 +213,8 @@ pub(super) struct Node {
     /// freed once it is published and this reaches zero.
     pub(super) refs: u32,
     pub(super) edges_len: u16,
-    /// Edges not yet met.
-    pub(super) unmet: u16,
+    /// Some edge in the dependency closure lacks its required shapes.
+    pub(super) incomplete: bool,
     pub(super) target: u8,
     pub(super) rustc: u8,
     pub(super) status: Status,

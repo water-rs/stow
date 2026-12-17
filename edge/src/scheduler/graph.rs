@@ -1058,7 +1058,7 @@ impl Graph {
     fn dispatchable(&self, ix: u32) -> bool {
         let node = self.node(ix);
         node.status == Status::Pending
-            && node.unmet == 0
+            && !node.incomplete
             && !node.flags.blocked()
             && (node.flags.lane() == Lane::Human || self.meets_floor(ix))
     }
@@ -1525,7 +1525,7 @@ impl Graph {
                 .map_err(|_| QueueError::Invariant("edge count overflows u32".into()))?,
             refs: 0,
             edges_len: 0,
-            unmet: 0,
+            incomplete: false,
             target,
             rustc,
             status,
@@ -2231,12 +2231,12 @@ impl Graph {
             let required = self.edges.required(edge);
             if self.edges.met(edge) && mask & required != required {
                 self.edges.set_met(edge, false);
-                self.node_mut(owner).unmet += 1;
                 changed = true;
             }
             self.touch_edge(u32::try_from(edge).expect("edge indexes fit u32"));
         }
         if changed {
+            self.refresh_closure(owner);
             self.refresh_blocked(owner);
         }
         Ok(())
@@ -2254,7 +2254,6 @@ impl Graph {
     ) -> Result<(), QueueError> {
         let edges_start = u32::try_from(self.edges.len())
             .map_err(|_| QueueError::Invariant("edge count overflows u32".into()))?;
-        let mut unmet = 0u16;
         let mut blocked = false;
         for &dep_at in &sub.deps {
             let dep_sub = &tree.nodes[dep_at as usize];
@@ -2264,11 +2263,6 @@ impl Graph {
                 self.slice_lookup(dep_sub.target.as_str(), dep_sub.rustc_version.as_str())
             })?;
             let met = published & required == required;
-            if !met {
-                unmet = unmet.checked_add(1).ok_or_else(|| {
-                    QueueError::Invariant(format!("task {} has more than 65535 edges", sub.task_id))
-                })?;
-            }
             let edge = self.edges.push(owner, dep_ix, required, met)?;
             self.touch_edge(edge);
             self.node_mut(dep_ix).refs += 1;
@@ -2282,13 +2276,45 @@ impl Graph {
         let node = self.node_mut(owner);
         node.edges_start = edges_start;
         node.edges_len = edges_len;
-        node.unmet = unmet;
         self.edit_flags(owner, |flags| flags.set_blocked(blocked));
         if self.edges.reverse_stale() {
             self.rebuild_reverse();
         }
+        self.refresh_closure(owner);
         self.refresh_ready(owner);
         Ok(())
+    }
+
+    /// A met edge proves only its direct shapes. A published node can
+    /// lose part of its subtree before its own slice changes. Propagate
+    /// transitions through retained owners, even those without queue
+    /// state. This bit is derived, so it never dirties a snapshot span.
+    fn refresh_closure(&mut self, ix: u32) {
+        let incomplete = self.missing_input(ix);
+        if self.node(ix).incomplete == incomplete {
+            return;
+        }
+        self.nodes[ix as usize].incomplete = incomplete;
+        let mut work = vec![ix];
+        while let Some(dep) = work.pop() {
+            for owner in self.dependents_of(dep) {
+                if self.node(owner).incomplete == incomplete {
+                    continue;
+                }
+                // Losing any input closes the gate. Reopening it needs
+                // every path, including other branches of a diamond.
+                if incomplete || !self.missing_input(owner) {
+                    self.nodes[owner as usize].incomplete = incomplete;
+                    self.refresh_ready(owner);
+                    work.push(owner);
+                }
+            }
+        }
+    }
+
+    fn missing_input(&self, ix: u32) -> bool {
+        self.edge_range(ix)
+            .any(|edge| !self.edges.met(edge) || self.node(self.edges.dep(edge)).incomplete)
     }
 
     /// Rebuild the reverse edges over the live arena.
@@ -2704,12 +2730,6 @@ impl Graph {
                 }
                 self.edges.set_met(edge, met);
                 self.touch_edge(u32::try_from(edge).expect("edge indexes fit u32"));
-                let node = self.node_mut(owner);
-                node.unmet = if met {
-                    node.unmet.saturating_sub(1)
-                } else {
-                    node.unmet + 1
-                };
                 flips += 1;
                 flipped = true;
             }
@@ -2729,6 +2749,7 @@ impl Graph {
         // from the dependencies still failed.
         let recompute = if was_failed { &owners } else { &touched };
         for &owner in recompute {
+            self.refresh_closure(owner);
             self.refresh_blocked(owner);
         }
         flips
@@ -6020,7 +6041,6 @@ impl Graph {
                 continue;
             }
             let range = self.edge_range(ix);
-            let mut unmet = 0u16;
             for edge in range {
                 let dep = self.edges.dep(edge) as usize;
                 let held = self.nodes.get_mut(dep).ok_or_else(|| {
@@ -6032,12 +6052,7 @@ impl Graph {
                     )));
                 }
                 held.refs += 1;
-                if !self.edges.met(edge) {
-                    unmet += 1;
-                }
             }
-            let node = self.node_mut(ix);
-            node.unmet = unmet;
             self.counts[status.index()] += 1;
             self.targets[target].counts[status.index()] += 1;
             if status.in_flight() {
@@ -6047,7 +6062,10 @@ impl Graph {
         }
         self.rebuild_indexes_over_nodes();
         for ix in 0..u32::try_from(self.nodes.len()).expect("node indexes fit u32") {
-            self.refresh_ready(ix);
+            if self.node(ix).status != Status::Free {
+                self.refresh_closure(ix);
+                self.refresh_ready(ix);
+            }
         }
         Ok(())
     }
@@ -8396,6 +8414,62 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawal_gates_the_entire_published_chain_across_reload() {
+        let mut graph = Graph::default();
+        graph.merge(&chain(), 0).unwrap();
+        report(&mut graph, None, 1, &["c", "b"], &[]).unwrap();
+        assert!(is_ready(&graph, "a"));
+        let row = published_row("c", UnitKind::Linked);
+        graph.apply_slice_report(TARGET, RUSTC, Some(1), 2, &[], std::slice::from_ref(&row));
+        assert_eq!(ready_count(&graph), 0);
+        assert_eq!(status_of(&graph, "b"), Some(Status::Published));
+        let mut graph = round_trip(&graph);
+        assert!(
+            graph
+                .claim(&claim_settings(45, 16), 1, u32::MAX)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(graph.merge(&chain(), 2).unwrap().inserted, 1);
+        assert!(is_ready(&graph, "c"));
+        assert!(!is_ready(&graph, "a"));
+        graph.apply_slice_report(TARGET, RUSTC, Some(2), 3, &[row], &[]);
+        assert!(is_ready(&graph, "a"));
+    }
+
+    #[test]
+    fn incomplete_published_branches_gate_a_fresh_consumer_in_either_order() {
+        for reverse in [false, true] {
+            let mut graph = Graph::default();
+            report(&mut graph, None, 1, &["b", "d"], &[]).unwrap();
+            let mut tree = chain();
+            let mut d = sub("d");
+            d.deps = vec![0, 4];
+            tree.nodes.extend([d, sub("e")]);
+            tree.nodes[2].deps.push(3);
+            if reverse {
+                tree.nodes.reverse();
+                for node in &mut tree.nodes {
+                    for dep in &mut node.deps {
+                        *dep = 4 - *dep;
+                    }
+                }
+            }
+            graph.merge(&tree, 0).unwrap();
+            assert_eq!(ready_count(&graph), 2);
+            assert!(!is_ready(&graph, "a"));
+            publish(&mut graph, "c");
+            assert!(!is_ready(&graph, "a"));
+            publish(&mut graph, "e");
+            assert!(is_ready(&graph, "a"));
+            report(&mut graph, Some(3), 4, &[], &["c"]).unwrap();
+            assert!(!is_ready(&graph, "a"));
+            publish(&mut graph, "c");
+            assert!(is_ready(&graph, "a"));
+        }
+    }
+
+    #[test]
     fn publish_flips_edges_and_releases_dependents() {
         let mut graph = Graph::default();
         graph.merge(&chain(), 0).expect("merge");
@@ -10359,7 +10433,7 @@ mod tests {
         let b = graph.node_ix(&id("b")).expect("b");
         assert!(graph.node(b).flags.blocked());
         publish(&mut graph, "c");
-        assert_eq!(graph.node(b).unmet, 0);
+        assert!(!graph.node(b).incomplete);
         assert!(!graph.node(b).flags.blocked());
         assert!(graph.dispatchable(b));
         assert_eq!(ready_count(&graph), 1);
