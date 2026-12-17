@@ -135,9 +135,7 @@ pub async fn run_rustc_capture_wrapper(
         std::process::exit(0);
     }
 
-    if let Some(dir) = original_parsed.out_dir.as_deref() {
-        effective_args.push(stow_types::rustc::compiler_output_remap(dir));
-    }
+    prepare_output_args(&mut effective_args, &original_parsed, &effective_target);
     let before = native_inputs(&original_parsed).await?;
     let started = Instant::now();
     let output = rustc_output(rustc, &effective_args).await?;
@@ -351,6 +349,18 @@ fn remap_phase_paths(
     }
     stow_types::rustc::remap_build_output(args, std::env::var_os("OUT_DIR").as_deref());
     Ok(())
+}
+
+fn prepare_output_args(args: &mut Vec<std::ffi::OsString>, parsed: &ParsedRustcArgs, target: &str) {
+    if let Some(dir) = parsed.out_dir.as_deref() {
+        args.push(stow_types::rustc::compiler_output_remap(dir));
+    }
+    // A linked host program's PE timestamp and CodeView GUID otherwise
+    // differ between captures of one compile key. MSVC derives them from
+    // the link inputs with /Brepro. Keep hashing the entire linked file.
+    if target.ends_with("-windows-msvc") && (parsed.is_proc_macro() || parsed.is_build_script()) {
+        args.push("-Clink-arg=/Brepro".into());
+    }
 }
 
 /// A single argv element preserves spaces in runner paths. Apply the
@@ -2067,6 +2077,49 @@ mod tests {
             link_options: Vec::new(),
             virtual_path_remaps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn reproducible_link_is_scoped_to_msvc_host_programs() {
+        let mut unit = parsed_proc_macro("derive", PathBuf::from("deps"), "-1234");
+        unit.target = None;
+        let requests_repro = |parsed: &ParsedRustcArgs, target| {
+            let mut args = Vec::new();
+            super::prepare_output_args(&mut args, parsed, target);
+            args.iter().any(|arg| arg == "-Clink-arg=/Brepro")
+        };
+        assert!(requests_repro(&unit, "x86_64-pc-windows-msvc"));
+        assert!(!requests_repro(&unit, "x86_64-unknown-linux-gnu"));
+        unit.crate_types = vec!["rlib".into()];
+        assert!(!requests_repro(&unit, "x86_64-pc-windows-msvc"));
+        unit.crate_types = vec!["bin".into()];
+        unit.crate_name = "build_script_build".into();
+        assert!(requests_repro(&unit, "aarch64-pc-windows-msvc"));
+    }
+
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn msvc_proc_macro_links_identical_dlls_across_unit_directories() {
+        let root = tempdir().unwrap();
+        let source = root.path().join("derive.rs");
+        std::fs::write(&source, "extern crate proc_macro; #[proc_macro] pub fn id(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }").unwrap();
+        let link = |name: &str| {
+            let out = root.path().join(name);
+            std::fs::create_dir(&out).unwrap();
+            let unit = parsed_proc_macro("derive", out.clone(), "");
+            let mut args = Vec::new();
+            super::prepare_output_args(&mut args, &unit, "x86_64-pc-windows-msvc");
+            let status = std::process::Command::new("rustc")
+                .args(["--crate-type=proc-macro", "-Cdebuginfo=1", "--out-dir"])
+                .arg(&out)
+                .args(args)
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            stow_types::registry::sha256_digest(&std::fs::read(out.join("derive.dll")).unwrap())
+        };
+        assert_eq!(link("native"), link("explicit"));
     }
 
     #[test]
