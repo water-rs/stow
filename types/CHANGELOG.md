@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0](https://github.com/water-rs/stow/compare/types/v0.26.0...types/v0.27.0) - 2026-12-17
+
+### Fixed
+
+- *(types)* [**breaking**] retire the verified backlog migration
+
 ## [0.26.0](https://github.com/water-rs/stow/compare/types/v0.25.0...types/v0.26.0) - 2026-12-17
 
 ### Fixed
