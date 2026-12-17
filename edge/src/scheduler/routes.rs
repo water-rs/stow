@@ -225,7 +225,9 @@ pub(super) struct Submitted {
 /// of a lane admitted before it waits — in the table or earlier in this
 /// submit — a tree that adds anything queues behind it rather than
 /// take the room that entry waits for. A tree that adds nothing always
-/// merges.
+/// merges. Trusted operations can also restore missing slots in a
+/// retained tree within the same memory lines. The waiting head may
+/// need that tree to finish before it can fit.
 ///
 /// # Errors
 /// As [`commit_trees`], and `QueueError::Sql` on a failed backlog write.
@@ -250,7 +252,11 @@ pub(super) async fn submit_trees(
             let queued_ahead = graph.backlog.waits_at_or_above(lane)
                 || held_back.iter().any(|&ahead| ahead <= lane);
             let adds_nothing = growth.nodes == 0 && growth.stateful == 0;
-            if adds_nothing || (!queued_ahead && room.take(settings, growth).is_ok()) {
+            let repair = actor.is_some()
+                && lane == backlog::Lane::Operations
+                && growth.nodes == 0
+                && !growth.strengthens;
+            if adds_nothing || ((!queued_ahead || repair) && room.take(settings, growth).is_ok()) {
                 fit.push(at);
             } else {
                 backlogged.push(at);
@@ -3599,6 +3605,70 @@ mod backlog_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn only_a_trusted_retained_repair_can_restore_slots_ahead_of_the_backlog() {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let settings = SchedulerSettings::default();
+        let source = SubmissionSource::Operations { priority: 37 };
+        let mut tree = chain(source, FIRST_ROW, 3);
+        tree.roots = vec![2];
+        let trees = std::slice::from_ref(&tree);
+        assert_eq!(put(cell, &db, &settings, trees).await.inserted, 3);
+        let targets = u32::try_from(stow_types::api::CI_TARGET_TRIPLES.len()).unwrap();
+        let leaf = (FIRST_ROW + (FIRST_ROW - 1) / 9) * targets;
+        for retire in [false, true] {
+            let mut events = cell.with(|graph| fixture::slice_reports(graph, leaf, leaf));
+            if retire {
+                let [SchedulerEvent::SliceReport { added, retired, .. }] = events.as_mut_slice()
+                else {
+                    panic!("expected a single leaf report");
+                };
+                std::mem::swap(added, retired);
+            }
+            commit(cell, &db, &events, HOST_NOW_MS).await.unwrap();
+        }
+        assert_eq!(cell.with(|g| g.status().pending), 2);
+        let ahead = chain(source, FIRST_ROW + 100, 3);
+        let earlier = HOST_NOW_MS - 17;
+        backlog::push(cell, &db, &ahead, Some("first"), earlier)
+            .await
+            .unwrap();
+        let actor = Some("operations");
+        let repair = |batch, limits| submit_trees(cell, &db, limits, batch, actor, HOST_NOW_MS);
+        let mut stronger = tree.clone();
+        stronger.nodes[0].explicit_spelling = stow_types::public_cache::ExplicitSpelling::KeysApart;
+        let mut preheat = tree.clone();
+        preheat.source = SubmissionSource::Preheat;
+        let mixed = chain(source, FIRST_ROW, 4);
+        let waiting = [stronger, preheat, mixed];
+        assert_eq!(
+            repair(&waiting, &settings).await.unwrap().backlogged,
+            [0, 1, 2]
+        );
+        assert_eq!(put(cell, &db, &settings, trees).await.backlogged, [0]);
+        let no_room = full();
+        assert_eq!(repair(trees, &no_room).await.unwrap().backlogged, [0]);
+        let before = cell.with(|g| g.backlog);
+        let small = SchedulerSettings {
+            memory_line_bytes: 0,
+            ..settings
+        };
+        assert_eq!(repair(trees, &small).await.unwrap().inserted, 1);
+        let duplicate = repair(trees, &small).await.unwrap();
+        assert_eq!(duplicate.inserted, 0);
+        assert_eq!(duplicate.backlogged, [] as [usize; 0]);
+        assert_eq!(cell.with(|g| g.backlog), before);
+        let (restored, _) = store::restore(&db, u64::MAX).await.unwrap();
+        assert_eq!(restored.status().pending, 3);
+        assert_eq!(restored.backlog, before);
+        let head = backlog::head(&db, Lane::Operations).await.unwrap();
+        assert_eq!(head.tree, ahead);
+        assert_eq!(head.actor.as_deref(), Some("first"));
+        assert_eq!(head.submitted_ms, earlier);
     }
 
     #[tokio::test]
