@@ -26,8 +26,8 @@ use crate::platform::Profile;
 /// The `format_version` this crate writes and the only one
 /// [`ArtifactIndex::decode`] accepts.
 ///
-/// v7 carries host-keyed build-script outputs beside the node rows.
-pub const ARTIFACT_INDEX_FORMAT_VERSION: u32 = 7;
+/// v8 binds host scripts and missing compile keys to their publishing tasks.
+pub const ARTIFACT_INDEX_FORMAT_VERSION: u32 = 8;
 
 /// Media type of the index's single OCI layer — the zstd-compressed
 /// [`ArtifactIndex`] JSON.
@@ -140,9 +140,59 @@ impl LookupIndex {
     }
 }
 
+/// A signed output and the Cargo spelling needed to regenerate it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOutput {
+    /// Digest of the bundle this task last published for the key.
+    pub bundle_digest: String,
+    /// Whether the producer compiled with an explicit target.
+    pub invocation: crate::public_cache::UnitInvocation,
+}
+
+/// Per publishing task, map each owed compile key to its last signed bundle.
+/// A host script can be shared by tasks in several different target slices.
+pub type TaskBundles =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, TaskOutput>>;
+
+/// Signed inputs for a repair whose last library row may have disappeared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairInputs {
+    /// Node at the original publishing target, side and profile.
+    pub node: crate::task_graph::TaskNodeIdentity,
+    /// Direct edges binding this node to its original dependency closure.
+    pub dependency_task_ids: Vec<String>,
+}
+
+/// Script ownership and holes in this slice's task coverage. These never
+/// expose a withdrawn bundle as a download candidate.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOutputs {
+    /// The host script keys published by each task in this slice.
+    pub scripts: TaskBundles,
+    /// Withdrawn outputs still awaiting the same key from the same task.
+    pub missing: TaskBundles,
+    /// Keep the graph across a full fold, even when no older slice is readable.
+    pub repairs: std::collections::BTreeMap<String, RepairInputs>,
+}
+
+impl TaskOutputs {
+    /// Incorporate a signed replacement, clearing only the key it supplies.
+    pub fn restore(&mut self, task: &str, key: &str) {
+        if let Some(keys) = self.missing.get_mut(task) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.missing.remove(task);
+                self.repairs.remove(task);
+            }
+        }
+    }
+}
+
 /// The published artifact index: a versioned header plus the slice's rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactIndex {
+    /// Signed obligations that cannot be inferred from the surviving rows.
+    pub outputs: TaskOutputs,
     /// Versioned header; `row_count` must equal `rows.len()` on decode.
     pub header: ArtifactIndexHeader,
     /// Every servable row of the slice, ordered by `c_metadata`.
@@ -298,13 +348,46 @@ impl ArtifactIndexRow {
 }
 
 impl ArtifactIndex {
+    /// Project whole-task coverage for scheduling. Keep valid siblings
+    /// available to exact artifact lookups in the original signed slice.
+    ///
+    /// # Errors
+    /// Returns an error if a row has invalid dependency identities.
+    pub fn retain_complete_tasks(&mut self) -> crate::error::Result<()> {
+        if self.outputs.missing.is_empty() {
+            return Ok(());
+        }
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for row in std::mem::take(&mut self.rows) {
+            if !self.outputs.missing.contains_key(&self.row_task_id(&row)?) {
+                rows.push(row);
+            }
+        }
+        self.rows = rows;
+        self.header.row_count = u64::try_from(self.rows.len())?;
+        let mut programs = Vec::new();
+        for program in std::mem::take(&mut self.local_programs) {
+            if !self.outputs.missing.contains_key(&program.task_id()?) {
+                programs.push(program);
+            }
+        }
+        self.local_programs = programs;
+        Ok(())
+    }
+
     /// The task id of the node that published `row` into this slice — the
     /// id a dependent's pinned subtree carries for it.
     ///
     /// # Errors
     /// Mirrors [`ArtifactIndexRow::dependency_identity`].
     pub fn row_task_id(&self, row: &ArtifactIndexRow) -> crate::error::Result<String> {
-        Ok(crate::task_graph::TaskNodeIdentity::of_published_row(
+        Ok(self.row_node(row).task_id(&row.dependency_identity()?))
+    }
+
+    /// The publishing identity before hashing the direct dependency IDs.
+    #[must_use]
+    pub fn row_node(&self, row: &ArtifactIndexRow) -> crate::task_graph::TaskNodeIdentity {
+        crate::task_graph::TaskNodeIdentity::of_published_row(
             &row.crate_name,
             &row.version,
             &row.features_json,
@@ -313,7 +396,6 @@ impl ArtifactIndex {
             row.unit_shape.side,
             row.node_profile,
         )
-        .task_id(&row.dependency_identity()?))
     }
 }
 
@@ -490,6 +572,7 @@ pub fn content_sha256(index: &ArtifactIndex) -> Result<String, serde_json::Error
         index.header.provisional,
         &index.rows,
         &index.build_scripts,
+        &index.outputs,
         &index.local_programs,
     ))?;
     Ok(crate::registry::sha256_digest(&canonical))
@@ -801,6 +884,7 @@ mod tests {
 
     fn index(rows: Vec<ArtifactIndexRow>) -> ArtifactIndex {
         ArtifactIndex {
+            outputs: crate::index::TaskOutputs::default(),
             header: ArtifactIndexHeader {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse("x86_64-unknown-linux-gnu").expect("target"),

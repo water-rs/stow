@@ -525,7 +525,8 @@ pub async fn covered_nodes(
         .try_collect()
         .await?;
     for (target, rows) in targets.iter().zip(rows_per_target) {
-        let Some(rows) = rows else { continue };
+        let Some(mut rows) = rows else { continue };
+        rows.retain_complete_tasks()?;
         covered.extend(covered_slice_nodes(
             &rows.rows,
             target,
@@ -659,7 +660,8 @@ pub async fn published_slices(
             .try_collect()
             .await?;
         for (target, rows) in targets.iter().zip(rows_per_target) {
-            if let Some(rows) = rows {
+            if let Some(mut rows) = rows {
+                rows.retain_complete_tasks()?;
                 slices.push(stow_types::api::PublishedIndexSlice {
                     target: (*target).clone(),
                     rustc_version: rustc_version.clone(),

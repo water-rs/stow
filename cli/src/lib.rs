@@ -11960,6 +11960,7 @@ mod tests {
     /// need a cached slice's presence, not its rows (stow#735).
     fn empty_test_index(target: &str, rustc: &str) -> stow_types::index::ArtifactIndex {
         stow_types::index::ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: stow_types::index::ArtifactIndexHeader {
                 format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
                 target: stow_types::identity::TargetTriple::parse(target).expect("target"),
@@ -14070,6 +14071,7 @@ mod tests {
         row.compile_millis = compile_millis;
         row.compile_key = c_metadata.repeat(4);
         let index = stow_types::index::ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: stow_types::index::ArtifactIndexHeader {
                 format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
                 target: stow_types::identity::TargetTriple::parse(target).expect("target"),
@@ -14954,6 +14956,7 @@ mod tests {
         row.version = stow_types::identity::CrateVersion::new(semver::Version::new(1, 0, 0));
         row.compile_key = format!("{c_metadata}{c_metadata}{c_metadata}{c_metadata}");
         let index = stow_types::index::ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: stow_types::index::ArtifactIndexHeader {
                 format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
                 target: stow_types::identity::TargetTriple::parse(target).expect("target"),
@@ -15103,6 +15106,7 @@ mod tests {
         );
 
         let index = stow_types::index::ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: stow_types::index::ArtifactIndexHeader {
                 format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
                 target: stow_types::identity::TargetTriple::parse(target).expect("target"),

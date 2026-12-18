@@ -1098,6 +1098,7 @@ fn empty_slice(
     Ok(IndexSlice {
         manifest_digest: None,
         index: Arc::new(ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: stow_types::index::ArtifactIndexHeader {
                 format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse(target)
@@ -1816,6 +1817,7 @@ mod tests {
 
     fn test_index(rows: Vec<ArtifactIndexRow>) -> ArtifactIndex {
         ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: ArtifactIndexHeader {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse(TARGET).expect("target"),

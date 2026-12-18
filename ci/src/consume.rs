@@ -681,6 +681,7 @@ pub mod test_support {
         IndexSlice {
             manifest_digest: Some("sha256:".to_owned() + &"cd".repeat(32)),
             index: std::sync::Arc::new(ArtifactIndex {
+                outputs: stow_types::index::TaskOutputs::default(),
                 header: ArtifactIndexHeader {
                     format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
                     target: TargetTriple::parse(SLICE_TARGET).unwrap(),

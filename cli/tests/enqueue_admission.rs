@@ -54,6 +54,7 @@ const ADMISSIONS_RESPONSE: &str = r#"[{
 /// resolves as a miss.
 fn seed_empty_index_slice(cache_dir: &Path, registry: &str) {
     let index = stow_types::index::ArtifactIndex {
+        outputs: stow_types::index::TaskOutputs::default(),
         header: stow_types::index::ArtifactIndexHeader {
             format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
             target: stow_types::identity::TargetTriple::parse(TARGET).expect("target"),

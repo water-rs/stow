@@ -536,6 +536,7 @@ pub fn seed_index_slice(
         })
         .collect();
     let index = ArtifactIndex {
+        outputs: stow_types::index::TaskOutputs::default(),
         header: ArtifactIndexHeader {
             format_version: ARTIFACT_INDEX_FORMAT_VERSION,
             target: TargetTriple::parse(target.to_owned()).expect("target"),

@@ -851,7 +851,10 @@ impl PublishedProbe {
     ) -> stow_types::error::Result<Vec<&'a QueueTask>> {
         let held: HashMap<_, _> = tasks
             .iter()
-            .filter(|task| task.status != QueueTaskStatus::Completed)
+            .filter(|task| {
+                task.status != QueueTaskStatus::Completed
+                    && !self.index.outputs.missing.contains_key(&task.task_id)
+            })
             .map(|task| (task.task_id.as_str(), task))
             .collect();
         if held.is_empty() {
@@ -2004,6 +2007,7 @@ mod tests {
             });
         }
         ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: ArtifactIndexHeader {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TARGET.parse().expect("target"),

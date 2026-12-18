@@ -282,6 +282,36 @@ impl LocalServerState {
             .join(tag)
     }
 
+    async fn mock_layer(
+        &self,
+        marker: &std::path::Path,
+    ) -> stow_types::error::Result<Option<Vec<u8>>> {
+        let manifest = match async_fs::read(marker).await {
+            Ok(manifest) => manifest,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(stow_types::stow_error!(
+                    "read mock manifest {}: {error}",
+                    marker.display()
+                ));
+            }
+        };
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest)?;
+        let digest = manifest["layers"][0]["digest"].as_str().ok_or_else(|| {
+            stow_types::stow_error!("mock manifest {} names no records layer", marker.display())
+        })?;
+        let layer = std::path::Path::new(&self.mock_registry_root)
+            .join("blobs")
+            .join(digest.replace(':', "_"));
+        let bytes = async_fs::read(&layer).await?;
+        if stow_types::registry::sha256_digest(&bytes) != digest {
+            return Err(stow_types::stow_error!(
+                "mock registry layer digest mismatch for {digest}"
+            ));
+        }
+        Ok(Some(bytes))
+    }
+
     /// The `built-<rustc>-<task_id hash>` marker the publish stage
     /// writes — a run whose task already holds one exits without
     /// building, exactly as `build-crate.yml` short-circuits (stow#877) —
@@ -292,25 +322,18 @@ impl LocalServerState {
             &task.rustc_version,
             &stow_types::records::published_tag(task.rustc_version.as_str(), &task.task_id),
         );
-        let manifest = match async_fs::read(&marker).await {
-            Ok(manifest) => manifest,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => {
-                return Err(stow_types::stow_error!(
-                    "read built- marker {}: {error}",
-                    marker.display()
-                ));
-            }
+        let Some(bytes) = self.mock_layer(&marker).await? else {
+            return Ok(false);
         };
-        let manifest: serde_json::Value = serde_json::from_slice(&manifest)?;
-        let digest = manifest["layers"][0]["digest"].as_str().ok_or_else(|| {
-            stow_types::stow_error!("built- marker {} names no records layer", marker.display())
-        })?;
-        let layer = std::path::Path::new(&self.mock_registry_root)
-            .join("blobs")
-            .join(digest.replace(':', "_"));
-        let records: stow_types::records::BuildRecords =
-            serde_json::from_slice(&async_fs::read(&layer).await?)?;
+        let records: stow_types::records::BuildRecords = serde_json::from_slice(&bytes)?;
+        let policy = stow_types::records::Withdrawals::load()?;
+        if records
+            .artifacts
+            .iter()
+            .any(|record| policy.excludes_record(record))
+        {
+            return Ok(false);
+        }
         let gap = crate::shapes::published_records_gap(task, &records)?;
         if let Some(gap) = &gap {
             tracing::warn!(
@@ -319,7 +342,20 @@ impl LocalServerState {
                 gap.refusal(task, "the published records")
             );
         }
-        Ok(gap.is_none())
+        if gap.is_some() {
+            return Ok(false);
+        }
+        let channel = stow_types::index::IndexChannel::Live;
+        let tag = channel.index_tag(task.target.as_str(), task.rustc_version.as_str());
+        let Some(bytes) = self
+            .mock_layer(&self.manifest_path(&task.rustc_version, &tag))
+            .await?
+        else {
+            return Ok(false);
+        };
+        let index = stow_types::index::ArtifactIndex::decode(&bytes)
+            .map_err(|error| stow_types::stow_error!("decode mock index {tag}: {error}"))?;
+        crate::marker_supplies_missing_keys(task, &records, &index, channel)
     }
 
     /// Seed the dispatched run's task — `run_task` flips the row
@@ -2670,16 +2706,12 @@ mod tests {
         );
         let mut plan = own_libraries(&task);
         plan.push(script(&task, UnitInvocation::Native, NATIVE_SCRIPT));
-        let marker = |plan: &[stow_types::upload_plan::PlannedArtifact]| {
-            let bytes = serde_json::to_vec(&records_for(plan)).expect("records");
+        let layer = |tag: &str, bytes: Vec<u8>| {
             let digest = stow_types::registry::sha256_digest(&bytes);
             let blobs = root.path().join("blobs");
             std::fs::create_dir_all(&blobs).expect("blobs dir");
             std::fs::write(blobs.join(digest.replace(':', "_")), bytes).expect("layer");
-            let path = state.manifest_path(
-                &task.rustc_version,
-                &stow_types::records::published_tag(task.rustc_version.as_str(), &task.task_id),
-            );
+            let path = state.manifest_path(&task.rustc_version, tag);
             std::fs::create_dir_all(path.parent().expect("manifest dir")).expect("manifests dir");
             std::fs::write(
                 path,
@@ -2688,6 +2720,12 @@ mod tests {
             )
             .expect("marker");
         };
+        let marker = |plan: &[stow_types::upload_plan::PlannedArtifact]| {
+            layer(
+                &stow_types::records::published_tag(task.rustc_version.as_str(), &task.task_id),
+                serde_json::to_vec(&records_for(plan)).unwrap(),
+            );
+        };
         marker(&plan);
         assert!(
             !state.records_exist(&task).await.expect("short marker"),
@@ -2695,10 +2733,48 @@ mod tests {
         );
         plan.push(script(&task, UnitInvocation::Target, EXPLICIT_SCRIPT));
         marker(&plan);
-        assert!(
-            state.records_exist(&task).await.expect("complete marker"),
-            "a marker over both scripts exits early"
-        );
+        assert!(!state.records_exist(&task).await.expect("absent slice"));
+        let mut index = (*crate::consume::test_support::index_slice(Vec::new()).index).clone();
+        index.header.target = task.target.clone();
+        index.header.rustc_version = task.rustc_version.clone();
+        let tag = index
+            .header
+            .channel()
+            .index_tag(task.target.as_str(), task.rustc_version.as_str());
+        let publish = |index: &stow_types::index::ArtifactIndex| {
+            layer(&tag, stow_shim::encode_index(index).unwrap());
+        };
+        publish(&index);
+        assert!(state.records_exist(&task).await.expect("complete marker"));
+        let records = records_for(&plan);
+        let script = records.artifacts.last().unwrap();
+        for (key, digest, complete) in [
+            ("missing".to_owned(), script.bundle_digest.clone(), false),
+            (
+                script.compile_key.clone(),
+                script.bundle_digest.clone(),
+                false,
+            ),
+            (
+                script.compile_key.clone(),
+                stow_types::registry::sha256_digest(b"withdrawn"),
+                true,
+            ),
+        ] {
+            index.outputs.missing.insert(
+                task.task_id.clone(),
+                [(
+                    key,
+                    stow_types::index::TaskOutput {
+                        bundle_digest: digest,
+                        invocation: script.unit_shape.invocation,
+                    },
+                )]
+                .into(),
+            );
+            publish(&index);
+            assert_eq!(state.records_exist(&task).await.unwrap(), complete);
+        }
     }
 
     /// A seeded id at or below one the server already allocated, a

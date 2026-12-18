@@ -48,7 +48,11 @@ pub struct RebuildArgs {
 /// Keep all requested digests throughout the scan. Several rows may share
 /// a bundle and all of their publishing tasks must be rebuilt.
 #[derive(Default)]
-struct Selection(BTreeMap<String, bool>);
+struct Selection {
+    requested: BTreeMap<String, bool>,
+    owners: BTreeSet<String>,
+    explicit: BTreeSet<String>,
+}
 
 impl Selection {
     fn new(bundles: Vec<String>) -> Result<Self> {
@@ -59,27 +63,34 @@ impl Selection {
             }
             requested.insert(digest, false);
         }
-        Ok(Self(requested))
+        Ok(Self {
+            requested,
+            ..Self::default()
+        })
     }
 
     fn selects(&mut self, row: &ArtifactIndexRow) -> bool {
-        if self.0.is_empty() {
+        if self.requested.is_empty() {
             return Withdrawals::default().excludes_row(row);
         }
-        if let Some(found) = self.0.get_mut(&row.bundle_digest) {
+        self.selects_digest(&row.bundle_digest)
+    }
+
+    fn selects_digest(&mut self, digest: &str) -> bool {
+        if let Some(found) = self.requested.get_mut(digest) {
             *found = true;
             return true;
         }
         false
     }
 
-    fn ensure_complete(self) -> Result<()> {
-        if let Some((digest, _)) = self.0.into_iter().find(|(_, found)| !found) {
+    fn ensure_complete(self) -> Result<BTreeSet<String>> {
+        if let Some((digest, _)) = self.requested.into_iter().find(|(_, found)| !found) {
             return Err(stow_error!(
                 "no node row for bundle {digest} in the signed snapshots"
             ));
         }
-        Ok(())
+        Ok(self.owners)
     }
 }
 
@@ -133,6 +144,23 @@ impl Inputs {
     }
 
     fn add_selected(&mut self, index: ArtifactIndex, selection: &mut Selection) -> Result<()> {
+        if !selection.requested.is_empty() {
+            for (owner, keys) in &index.outputs.missing {
+                if keys
+                    .values()
+                    .any(|output| output.invocation == UnitInvocation::Target)
+                {
+                    selection.explicit.insert(owner.clone());
+                }
+            }
+            for (owner, keys) in index.outputs.scripts.iter().chain(&index.outputs.missing) {
+                for output in keys.values() {
+                    if selection.selects_digest(&output.bundle_digest) {
+                        selection.owners.insert(owner.clone());
+                    }
+                }
+            }
+        }
         for row in index.rows {
             let rebuild = selection.selects(&row);
             self.row(
@@ -143,14 +171,49 @@ impl Inputs {
             )?;
         }
         for program in index.local_programs {
-            self.0.entry(program.task_id()?).or_insert(Input {
-                identity: program.node,
-                deps: program.dependency_task_ids,
+            self.program(program)?;
+        }
+        for (id, repair) in index.outputs.repairs {
+            let deps = repair.dependency_task_ids;
+            if repair.node.target != index.header.target
+                || repair.node.rustc_version != index.header.rustc_version
+                || repair.node.task_id(&DependencyIdentity::from_task_ids(
+                    deps.iter().map(String::as_str),
+                )?) != id
+                || !index.outputs.missing.contains_key(&id)
+            {
+                return Err(stow_error!("inconsistent signed repair input {id}"));
+            }
+            self.0.entry(id).or_insert(Input {
+                identity: repair.node,
+                deps,
                 rebuild: false,
                 explicit: ExplicitSpelling::KeysAsNative,
             });
         }
         Ok(())
+    }
+
+    fn program(&mut self, program: super::LocalProcMacro) -> Result<()> {
+        self.0.entry(program.task_id()?).or_insert(Input {
+            identity: program.node,
+            deps: program.dependency_task_ids,
+            rebuild: false,
+            explicit: ExplicitSpelling::KeysAsNative,
+        });
+        Ok(())
+    }
+
+    fn restore_spellings(&mut self, explicit: BTreeSet<String>) {
+        for owner in explicit {
+            if let Some(node) = self.0.get_mut(&owner)
+                && !node.identity.host_side
+                && stow_types::api::runner_family(node.identity.target.as_str())
+                    .is_some_and(|family| family.host_triple() == node.identity.target.as_str())
+            {
+                node.explicit = ExplicitSpelling::KeysApart;
+            }
+        }
     }
 
     fn missing(&self) -> BTreeSet<String> {
@@ -174,13 +237,36 @@ impl Inputs {
         missing
     }
 
-    fn batch(&mut self, offset: usize, limit: usize) -> usize {
+    fn batch(
+        &mut self,
+        offset: usize,
+        limit: usize,
+        mut owners: BTreeSet<String>,
+    ) -> (usize, BTreeSet<String>) {
         let mut count = 0;
-        for input in self.0.values_mut().filter(|input| input.rebuild) {
-            input.rebuild = (offset..offset.saturating_add(limit)).contains(&count);
+        let mut absent = BTreeSet::new();
+        let range = offset..offset.saturating_add(limit);
+        for (id, input) in &mut self.0 {
+            while owners.first().is_some_and(|owner| owner < id) {
+                let owner = owners.pop_first().expect("checked first owner");
+                if range.contains(&count) {
+                    absent.insert(owner);
+                }
+                count += 1;
+            }
+            input.rebuild |= owners.remove(id);
+            if input.rebuild {
+                input.rebuild = range.contains(&count);
+                count += 1;
+            }
+        }
+        for owner in owners {
+            if range.contains(&count) {
+                absent.insert(owner);
+            }
             count += 1;
         }
-        count
+        (count, absent)
     }
 
     /// Split after selecting historical offsets. Re-resolve only roots
@@ -340,6 +426,11 @@ async fn recover(context: &PullContext, rustc: &WireRustcVersion, id: String) ->
             inputs.row(&record.target, rustc, record_to_index_row(&record), false)?;
         }
     }
+    for program in pulled.records.local_programs {
+        if program.node.rustc_version == *rustc {
+            inputs.program(program)?;
+        }
+    }
     let node = inputs
         .0
         .remove(&id)
@@ -352,10 +443,17 @@ async fn recover_missing(
     rustc: &WireRustcVersion,
     inputs: &mut Inputs,
     mut previous: BTreeMap<TargetTriple, String>,
+    absent_roots: &BTreeSet<String>,
 ) -> Result<()> {
     let mut checked = BTreeSet::new();
     loop {
-        let missing = inputs.missing();
+        let mut missing = inputs.missing();
+        missing.extend(
+            absent_roots
+                .iter()
+                .filter(|id| !inputs.0.contains_key(*id))
+                .cloned(),
+        );
         if missing.is_empty() {
             break;
         }
@@ -369,7 +467,7 @@ async fn recover_missing(
         .buffer_unordered(super::RECORDS_PULL_CONCURRENCY);
         while let Some(recovered) = reads.try_next().await? {
             for (id, mut node) in recovered.0 {
-                node.rebuild = false;
+                node.rebuild = absent_roots.contains(&id);
                 inputs.0.insert(id, node);
             }
         }
@@ -407,7 +505,7 @@ async fn recover_missing(
             prior.add(snapshot.index)?;
             for &id in &missing {
                 if let Some(mut node) = prior.0.remove(id) {
-                    node.rebuild = false;
+                    node.rebuild = absent_roots.contains(id);
                     inputs.0.insert(id.clone(), node);
                 }
             }
@@ -573,12 +671,14 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
         }
         inputs.add_selected(snapshot.index, &mut selection)?;
     }
-    selection.ensure_complete()?;
-    let total = inputs.batch(
+    let explicit = std::mem::take(&mut selection.explicit);
+    let (total, absent) = inputs.batch(
         args.offset,
         args.limit.map_or(usize::MAX, std::num::NonZeroUsize::get),
+        selection.ensure_complete()?,
     );
-    recover_missing(&context, &rustc, &mut inputs, previous).await?;
+    recover_missing(&context, &rustc, &mut inputs, previous, &absent).await?;
+    inputs.restore_spellings(explicit);
     let trees = tokio::task::spawn_blocking(move || {
         rebuild_trees(inputs, args.priority, args.changed_hosts_only)
     })
@@ -637,7 +737,7 @@ mod tests {
             index.rows.extend([dep, root]);
             inputs.add(index).unwrap();
         }
-        assert_eq!(inputs.batch(0, 2), 2);
+        assert_eq!(inputs.batch(0, 2, BTreeSet::new()).0, 2);
         let original = inputs.tree(1).unwrap();
         let moved = inputs.take_foreign_roots(&original).unwrap();
         assert_eq!(moved.len(), 1);
@@ -709,7 +809,7 @@ mod tests {
             }
         }
         assert_eq!(actual, expected);
-        assert_eq!(inputs.batch(1, 2), 4);
+        assert_eq!(inputs.batch(1, 2, BTreeSet::new()).0, 4);
         let batch = inputs.tree(1).unwrap();
         let selected = batch
             .roots
@@ -744,13 +844,96 @@ mod tests {
         inputs.add_selected(parents, &mut selection).unwrap();
         inputs.add_selected(index.clone(), &mut selection).unwrap();
         selection.ensure_complete().unwrap();
-        assert_eq!(inputs.batch(0, 1), 1);
+        assert_eq!(inputs.batch(0, 1, BTreeSet::new()).0, 1);
         let tree = inputs.tree(1).unwrap();
         assert_eq!(tree.roots.len(), 1);
         assert_eq!(tree.nodes.len(), 2);
         let root = &tree.nodes[tree.roots[0] as usize];
         assert_eq!(root.task_id, index.row_task_id(&selected).unwrap());
         assert_eq!(tree.nodes[root.deps[0] as usize].task_id, leaf_id);
+    }
+
+    #[test]
+    fn fully_withdrawn_root_survives_a_new_signed_history() {
+        let leaf = record_to_index_row(&record("aaaa1111"));
+        let mut root = record_to_index_row(&record("bbbb2222"));
+        root.crate_name = "serde_json".parse().unwrap();
+        let mut index = prev_index(vec![leaf.clone()], 1);
+        let leaf_id = index.row_task_id(&leaf).unwrap();
+        root.dependency_task_ids.push(leaf_id.clone());
+        let owner = index.row_task_id(&root).unwrap();
+        let digest = root.bundle_digest.clone();
+        index.rows.push(root);
+        super::super::apply_withdrawals(&mut index, &Withdrawals::parse(&digest).unwrap()).unwrap();
+        assert_eq!(index.rows, [leaf]);
+        let encoded = stow_shim::encode_index(&index).unwrap();
+        let mut selection = Selection::new(vec![digest]).unwrap();
+        let mut inputs = Inputs::default();
+        inputs
+            .add_selected(ArtifactIndex::decode(&encoded).unwrap(), &mut selection)
+            .unwrap();
+        assert_eq!(
+            inputs.batch(0, 1, selection.ensure_complete().unwrap()),
+            (1, BTreeSet::new())
+        );
+        let tree = inputs.tree(1).unwrap();
+        let selected = &tree.nodes[tree.roots[0] as usize];
+        assert_eq!(selected.task_id, owner);
+        assert_eq!(tree.nodes[selected.deps[0] as usize].task_id, leaf_id);
+    }
+
+    #[test]
+    fn missing_explicit_variant_restores_both_invocations() {
+        let native = record_to_index_row(&record("aaaa1111"));
+        let mut index = prev_index(vec![native.clone()], 9);
+        let owner = index.row_task_id(&native).unwrap();
+        let mut target = record_to_index_row(&record("bbbb2222"));
+        target.unit_shape.invocation = UnitInvocation::Target;
+        let digest = target.bundle_digest.clone();
+        index.rows.push(target);
+        super::super::apply_withdrawals(&mut index, &Withdrawals::parse(&digest).unwrap()).unwrap();
+        assert_eq!(index.rows, [native]);
+        let mut selection = Selection::new(vec![digest]).unwrap();
+        let mut inputs = Inputs::default();
+        inputs.add_selected(index, &mut selection).unwrap();
+        let explicit = std::mem::take(&mut selection.explicit);
+        assert_eq!(
+            inputs.batch(0, 1, selection.ensure_complete().unwrap()),
+            (1, BTreeSet::new())
+        );
+        inputs.restore_spellings(explicit);
+        assert_eq!(inputs.0[&owner].explicit, ExplicitSpelling::KeysApart);
+    }
+
+    #[test]
+    fn shared_script_selects_existing_and_fully_withdrawn_owners_once() {
+        let row = record_to_index_row(&record("aaaa1111"));
+        let mut index = prev_index(vec![row.clone()], 9);
+        let owner = index.row_task_id(&row).unwrap();
+        let mut lost = row;
+        lost.crate_name = "zerocopy".parse().unwrap();
+        let other = index.row_task_id(&lost).unwrap();
+        let script = record("bbbb2222");
+        for task in [&owner, &other] {
+            index
+                .outputs
+                .scripts
+                .entry(task.clone())
+                .or_default()
+                .insert(
+                    script.compile_key.clone(),
+                    stow_types::index::TaskOutput {
+                        bundle_digest: script.bundle_digest.clone(),
+                        invocation: script.unit_shape.invocation,
+                    },
+                );
+        }
+        let mut selection = Selection::new(vec![script.bundle_digest]).unwrap();
+        let mut inputs = Inputs::default();
+        inputs.add_selected(index, &mut selection).unwrap();
+        let owners = selection.ensure_complete().unwrap();
+        assert_eq!(inputs.batch(1, 1, owners), (2, BTreeSet::from([other])));
+        assert!(!inputs.0[&owner].rebuild);
     }
 
     #[test]
@@ -785,7 +968,7 @@ mod tests {
         missing.add(prev_index(vec![parent.clone()], 7)).unwrap();
         assert_eq!(missing.missing(), BTreeSet::from([leaf_id.clone()]));
         assert!(missing.tree(1).is_err());
-        assert_eq!(missing.batch(1, 1), 1);
+        assert_eq!(missing.batch(1, 1, BTreeSet::new()).0, 1);
         assert!(missing.missing().is_empty());
         let mut other = leaf.clone();
         other.crate_name = "itoa".parse().unwrap();
@@ -796,7 +979,7 @@ mod tests {
                 7,
             ))
             .unwrap();
-        assert_eq!(inputs.batch(0, 1), 1);
+        assert_eq!(inputs.batch(0, 1, BTreeSet::new()).0, 1);
         let tree = inputs.tree(1).unwrap();
         assert_eq!(tree.nodes.len(), 2);
         assert_eq!(tree.roots.len(), 1);
