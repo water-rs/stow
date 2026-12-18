@@ -2834,6 +2834,7 @@ async fn ensure_consumer_slices(
     let mut slice = slice?;
     if !crate::index_slice_matches_toolchain(&slice.index.header, &project.rustc_full_version) {
         slice.index = std::sync::Arc::new(stow_types::index::ArtifactIndex {
+            outputs: slice.index.outputs.clone(),
             header: slice.index.header.clone(),
             rows: Vec::new(),
             build_scripts: Vec::new(),
@@ -8212,6 +8213,7 @@ mod tests {
         crate::index::IndexSlice {
             manifest_digest: Some("sha256:deadbeef".to_owned()),
             index: std::sync::Arc::new(stow_types::index::ArtifactIndex {
+                outputs: stow_types::index::TaskOutputs::default(),
                 header: stow_types::index::ArtifactIndexHeader {
                     format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
                     target: stow_types::identity::TargetTriple::parse("aarch64-apple-darwin")

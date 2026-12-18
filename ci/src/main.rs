@@ -389,7 +389,85 @@ async fn published_manifest(
         );
         return Ok(None);
     }
+    let channel = if current_provisional {
+        stow_types::index::IndexChannel::Provisional
+    } else {
+        stow_types::index::IndexChannel::Live
+    };
+    if !marker_covers_slice(
+        task,
+        session,
+        trust,
+        channel,
+        current_full_version,
+        &published.records,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
     Ok(Some(published.envelope.signed_manifest))
+}
+
+// A valid marker describes just one build. A sibling from another
+// build of the same task may still owe a withdrawn key.
+async fn marker_covers_slice(
+    task: &BuildTaskPayload,
+    session: &stow_oci::RegistrySession,
+    trust: &stow_oci::verify::Trust,
+    channel: stow_types::index::IndexChannel,
+    current_full_version: &str,
+    records: &stow_types::records::BuildRecords,
+) -> stow_types::error::Result<bool> {
+    let target = task.target.as_str();
+    let rustc = task.rustc_version.as_str();
+    let Some(slice) = stow_oci::pull_index_in(session, target, rustc, channel).await? else {
+        return Ok(false);
+    };
+    let tag = channel.index_tag(target, rustc);
+    stow_oci::verify_artifact_signature(
+        session,
+        trust,
+        &session.reference(&tag)?,
+        &stow_types::registry::cache_repository(&task.rustc_version).reference(&tag),
+        &slice.manifest_digest,
+        &stow_oci::verify::ReleaseIdentity::new(
+            stow_types::trusted_builder::TrustedWorkflow::INDEX,
+        ),
+    )
+    .await?;
+    let index = stow_types::index::ArtifactIndex::decode(&slice.bytes)
+        .map_err(|error| stow_types::stow_error!("decode index {tag}: {error}"))?;
+    if index.header.provisional
+        && index.header.rustc_full_version.as_deref() != Some(current_full_version)
+    {
+        return Ok(false);
+    }
+    marker_supplies_missing_keys(task, records, &index, channel)
+}
+
+fn marker_supplies_missing_keys(
+    task: &BuildTaskPayload,
+    records: &stow_types::records::BuildRecords,
+    index: &stow_types::index::ArtifactIndex,
+    channel: stow_types::index::IndexChannel,
+) -> stow_types::error::Result<bool> {
+    if index.header.target != task.target
+        || index.header.rustc_version != task.rustc_version
+        || index.header.channel() != channel
+    {
+        return Err(stow_types::stow_error!(
+            "index identity mismatch for {}",
+            task.task_id
+        ));
+    }
+    Ok(index.outputs.missing.get(&task.task_id).is_none_or(|keys| {
+        keys.iter().all(|(key, withdrawn)| {
+            records.artifacts.iter().any(|record| {
+                record.compile_key == *key && record.bundle_digest != withdrawn.bundle_digest
+            })
+        })
+    }))
 }
 
 async fn publish(

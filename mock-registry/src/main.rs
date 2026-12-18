@@ -216,6 +216,7 @@ async fn index_from_records(request: IndexFromRecordsArgs) -> stow_types::error:
         rows.sort_by(|a, b| a.c_metadata.cmp(&b.c_metadata));
         let (rows, build_scripts) = stow_types::index::partition_build_scripts(rows);
         let index = ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: ArtifactIndexHeader {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target,
@@ -3244,6 +3245,7 @@ mod tests {
     fn slice_pinning(bundle: &[u8]) -> ArtifactIndex {
         let bundle_digest = sha256_digest(bundle);
         ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: ArtifactIndexHeader {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TARGET.parse().expect("target"),

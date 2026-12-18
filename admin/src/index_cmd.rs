@@ -887,6 +887,7 @@ type NodeBundle = (
 /// earlier digest leave the slice and rows sharing the current one stay.
 #[derive(Default)]
 struct RowsByIdentity {
+    scripts: stow_types::index::TaskBundles,
     rows: BTreeMap<RowKey, ArtifactIndexRow>,
     by_bundle: BTreeMap<NodeBundle, BundleRows>,
 }
@@ -1073,6 +1074,47 @@ struct FoldedDelta {
     new_programs: BTreeMap<(TargetTriple, WireRustcVersion), Vec<LocalProcMacro>>,
 }
 
+/// The signed tag identifies the publishing task even when a host script
+/// accompanies a library for another target. Derive the owner from the
+/// signed library or local program, never the executable's host triple.
+fn script_owner(
+    tag: &str,
+    records: &BuildRecords,
+) -> stow_types::error::Result<(TargetTriple, WireRustcVersion, String)> {
+    let hash = parse_records_tag(tag)
+        .ok_or_else(|| stow_error!("invalid records tag {tag}"))?
+        .task_hash;
+    for record in &records.artifacts {
+        if record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript {
+            continue;
+        }
+        let id = stow_types::task_graph::TaskNodeIdentity::of_published_row(
+            &record.crate_name,
+            &record.version,
+            &record.features_json,
+            &record.target,
+            &record.rustc_version,
+            record.unit_shape.side,
+            record.node_profile,
+        )
+        .task_id(&record.dependency_identity()?);
+        if stow_types::records::task_id_hash(&id) == hash {
+            return Ok((record.target.clone(), record.rustc_version.clone(), id));
+        }
+    }
+    for program in &records.local_programs {
+        let id = program.task_id()?;
+        if stow_types::records::task_id_hash(&id) == hash {
+            return Ok((
+                program.node.target.clone(),
+                program.node.rustc_version.clone(),
+                id,
+            ));
+        }
+    }
+    Err(stow_error!("no matching build script owner in {tag}"))
+}
+
 impl FoldedDelta {
     fn fold(
         &mut self,
@@ -1091,7 +1133,30 @@ impl FoldedDelta {
         // `shared_tags` so phase 2 of `index publish` only marks them once
         // every named slice's index went live in phase 1.
         let mut named = BTreeSet::new();
+        let mut owner = None;
         for record in &records.artifacts {
+            if disposition == RecordDisposition::Fold
+                && record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript
+                && !stow_types::records::Withdrawals::default().excludes_record(record)
+            {
+                let (target, rustc, task) = match &owner {
+                    Some(owner) => owner,
+                    None => owner.insert(script_owner(tag, &records)?),
+                };
+                self.new_rows
+                    .entry((target.clone(), rustc.clone()))
+                    .or_default()
+                    .scripts
+                    .entry(task.clone())
+                    .or_default()
+                    .insert(
+                        record.compile_key.clone(),
+                        stow_types::index::TaskOutput {
+                            bundle_digest: record.bundle_digest.clone(),
+                            invocation: record.unit_shape.invocation,
+                        },
+                    );
+            }
             let key = (record.target.clone(), record.rustc_version.clone());
             named.insert(key.clone());
             if disposition == RecordDisposition::Fold {
@@ -1317,6 +1382,7 @@ where
 }
 
 struct MergedSliceInput {
+    outputs: stow_types::index::TaskOutputs,
     target: TargetTriple,
     rustc_version: WireRustcVersion,
     rows: Vec<ArtifactIndexRow>,
@@ -1333,12 +1399,75 @@ fn recovery_generation(now: &str) -> stow_types::error::Result<i64> {
     Ok(i64::try_from(time.unix_timestamp_nanos() / 1_000)?)
 }
 
+/// Fold before withdrawing: no older occupant may be exposed by deleting
+/// the winner. Retain the obligation until this task supplies the same key.
+fn apply_withdrawals(
+    index: &mut ArtifactIndex,
+    withdrawals: &stow_types::records::Withdrawals,
+) -> stow_types::error::Result<()> {
+    let mut outputs = std::mem::take(&mut index.outputs);
+    for row in &index.rows {
+        if withdrawals.contains(&row.bundle_digest)
+            && !stow_types::records::Withdrawals::default().excludes_row(row)
+        {
+            let node = index.row_node(row);
+            let task = node.task_id(&row.dependency_identity()?);
+            outputs.repairs.entry(task.clone()).or_insert_with(|| {
+                stow_types::index::RepairInputs {
+                    node,
+                    dependency_task_ids: row.dependency_task_ids.clone(),
+                }
+            });
+            outputs.missing.entry(task).or_default().insert(
+                row.compile_key.clone(),
+                stow_types::index::TaskOutput {
+                    bundle_digest: row.bundle_digest.clone(),
+                    invocation: row.unit_shape.invocation,
+                },
+            );
+        } else if !outputs.missing.is_empty() && !withdrawals.excludes_row(row) {
+            outputs.restore(&index.row_task_id(row)?, &row.compile_key);
+        }
+    }
+    let scripts = std::mem::take(&mut outputs.scripts);
+    for (task, keys) in &scripts {
+        for (key, output) in keys {
+            if withdrawals.contains(&output.bundle_digest) {
+                outputs
+                    .missing
+                    .entry(task.clone())
+                    .or_default()
+                    .insert(key.clone(), output.clone());
+            } else {
+                outputs.restore(task, key);
+            }
+        }
+    }
+    outputs.scripts = scripts;
+    index.outputs = outputs;
+    index.rows.retain(|row| !withdrawals.excludes_row(row));
+    index
+        .build_scripts
+        .retain(|row| !withdrawals.excludes_row(row));
+    index.header.row_count = u64::try_from(index.rows.len())?;
+    Ok(())
+}
+
 fn finalize_merged_slice(
     input: MergedSliceInput,
     now: &str,
     options: ExportOptions<'_>,
 ) -> stow_types::error::Result<SliceExport> {
-    let (rows, build_scripts) = stow_types::index::partition_build_scripts(input.rows);
+    let mut candidates = input.rows;
+    if let Some(policy) = options.withdrawals {
+        // The host lookup deduplicates scripts across owners. A withdrawn
+        // owner's copy must not displace another owner's valid script.
+        candidates.retain(|row| {
+            row.artifact_kind != stow_types::artifact::ArtifactKind::BuildScript
+                || !policy.excludes_row(row)
+        });
+    }
+    let (rows, build_scripts) = stow_types::index::partition_build_scripts(candidates);
     let generation = match &input.prev_slice {
         Some(slice) => slice
             .header
@@ -1357,6 +1486,7 @@ fn finalize_merged_slice(
             .and_then(|slice| slice.header.rustc_full_version.clone())
     });
     let mut index = ArtifactIndex {
+        outputs: input.outputs,
         header: ArtifactIndexHeader {
             format_version: ARTIFACT_INDEX_FORMAT_VERSION,
             target: input.target.clone(),
@@ -1371,6 +1501,8 @@ fn finalize_merged_slice(
         build_scripts,
         local_programs: input.programs,
     };
+    let empty = stow_types::records::Withdrawals::default();
+    apply_withdrawals(&mut index, options.withdrawals.unwrap_or(&empty))?;
     if let Some(slice) = &input.prev_slice
         && content_sha256(&index)? == slice.content_sha256
     {
@@ -1383,6 +1515,22 @@ fn finalize_merged_slice(
         target: input.target,
         rustc_version: input.rustc_version,
     })
+}
+
+/// A script can be withdrawn on the host while the owning target is idle.
+fn needs_withdrawal(index: &ArtifactIndex, policy: &stow_types::records::Withdrawals) -> bool {
+    index
+        .rows
+        .iter()
+        .chain(&index.build_scripts)
+        .any(|row| policy.excludes_row(row))
+        || index.outputs.scripts.iter().any(|(task, keys)| {
+            let missing = index.outputs.missing.get(task);
+            keys.iter().any(|(key, output)| {
+                policy.contains(&output.bundle_digest)
+                    && missing.and_then(|outputs| outputs.get(key)) != Some(output)
+            })
+        })
 }
 
 /// Fold the new records into the previous slices: previous rows first,
@@ -1405,14 +1553,7 @@ fn merge_exports(
     let withdrawals = options.withdrawals.unwrap_or(&empty);
     let mut touched: BTreeSet<_> = prev
         .iter()
-        .filter(|(_, slice)| {
-            slice
-                .index
-                .rows
-                .iter()
-                .chain(&slice.index.build_scripts)
-                .any(|r| withdrawals.excludes_row(r))
-        })
+        .filter(|(_, slice)| needs_withdrawal(&slice.index, withdrawals))
         .map(|(key, _)| key.clone())
         .collect();
     touched.extend(new_rows.keys().cloned());
@@ -1431,7 +1572,9 @@ fn merge_exports(
     for key in &touched {
         let prev_slice = prev.remove(key);
         let reset = reset_slices.contains(key);
-        let incoming = new_rows.remove(key).unwrap_or_default();
+        let mut incoming = new_rows.remove(key).unwrap_or_default();
+        let mut outputs = stow_types::index::TaskOutputs::default();
+        let incoming_scripts = std::mem::take(&mut incoming.scripts);
         let programs = merge_local_programs(
             prev_slice.as_ref().filter(|_| !reset),
             new_programs.get(key),
@@ -1441,6 +1584,7 @@ fn merge_exports(
             let merged = if reset {
                 incoming
             } else {
+                outputs = slice.index.outputs;
                 let mut merged = RowsByIdentity::default();
                 for row in slice
                     .index
@@ -1469,15 +1613,14 @@ fn merge_exports(
         if let Some(marks) = new_folded.get(key) {
             folded.extend(marks.iter().cloned());
         }
+        for (task, keys) in incoming_scripts {
+            outputs.scripts.entry(task).or_default().extend(keys);
+        }
         slices.push(MergedSliceInput {
             target: key.0.clone(),
             rustc_version: key.1.clone(),
-            // Filter after folding. Removing a replacement must never
-            // resurrect an older occupant of the same tag.
-            rows: merged
-                .into_values()
-                .filter(|r| !withdrawals.excludes_row(r))
-                .collect(),
+            outputs,
+            rows: merged.into_values().collect(),
             folded: folded.into_iter().collect(),
             prev_slice,
             programs,
@@ -1706,26 +1849,38 @@ fn build_promoted_slice(
         .map_or_default(|slice| slice.folded.iter().cloned().collect());
     let mut promoted_rows = 0u64;
     let mut discarded_rows = 0u64;
-    let (rows, build_scripts, local_programs) = if all_match {
+    let (rows, build_scripts, local_programs, outputs) = if all_match {
         if let Some(slice) = prev {
             promoted_rows = slice.index.header.row_count;
             (
                 slice.index.rows,
                 slice.index.build_scripts,
                 slice.index.local_programs,
+                slice.index.outputs,
             )
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                stow_types::index::TaskOutputs::default(),
+            )
         }
     } else {
         if let Some(slice) = prev {
             discarded_rows = slice.index.header.row_count;
         }
-        (Vec::new(), Vec::new(), Vec::new())
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            stow_types::index::TaskOutputs::default(),
+        )
     };
     let row_count = u64::try_from(rows.len())
         .map_err(|_| stow_error!("row count {} exceeds u64", rows.len()))?;
     let index = ArtifactIndex {
+        outputs,
         header: ArtifactIndexHeader {
             format_version: ARTIFACT_INDEX_FORMAT_VERSION,
             target: target.clone(),
@@ -1812,17 +1967,9 @@ fn promote_pass(
     for target in ordered_targets {
         let mut prev = by_target.remove(&target);
         if all_match && let Some(slice) = &mut prev {
-            slice
-                .index
-                .rows
-                .retain(|row| !withdrawals.excludes_row(row));
-            slice
-                .index
-                .build_scripts
-                .retain(|row| !withdrawals.excludes_row(row));
-            let count = u64::try_from(slice.index.rows.len()).expect("slice length fits u64");
-            discarded_rows += slice.index.header.row_count - count;
-            slice.index.header.row_count = count;
+            let before = slice.index.header.row_count;
+            apply_withdrawals(&mut slice.index, &withdrawals)?;
+            discarded_rows += before - slice.index.header.row_count;
         }
         let (slice, promoted, discarded) = build_promoted_slice(
             target,
@@ -2137,6 +2284,21 @@ fn semantic_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Publish
         }))
         .filter(|row| {
             let Ok(row) = row else { return true };
+            if !index.outputs.missing.is_empty() {
+                let task = stow_types::task_graph::TaskNodeIdentity::of_published_row(
+                    &row.crate_name,
+                    &row.version,
+                    &row.features_json,
+                    &index.header.target,
+                    &index.header.rustc_version,
+                    row.unit_shape.side,
+                    row.node_profile,
+                )
+                .task_id(&row.dependency_identity);
+                if index.outputs.missing.contains_key(&task) {
+                    return false;
+                }
+            }
             seen.insert(row_key(row))
         })
         .collect()
@@ -3621,6 +3783,7 @@ mod tests {
 
     pub(super) fn prev_index(rows: Vec<ArtifactIndexRow>, generation: i64) -> ArtifactIndex {
         ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: ArtifactIndexHeader {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse(TARGET).expect("target"),
@@ -3735,6 +3898,147 @@ mod tests {
             assert_eq!(slice.index.rows[0].bundle_digest, good.bundle_digest);
             assert_eq!(slice.index.header.generation, 4);
         }
+    }
+
+    #[test]
+    fn same_shape_siblings_cannot_cover_a_withdrawn_key() {
+        let first = record_to_index_row(&record("aaaa1111"));
+        let second = record_to_index_row(&record("bbbb2222"));
+        let mut index = prev_index(vec![first.clone(), second.clone()], 3);
+        let task = index.row_task_id(&first).unwrap();
+        let policy = stow_types::records::Withdrawals::parse(&first.bundle_digest).unwrap();
+        let base = index.clone();
+        apply_withdrawals(&mut index, &policy).unwrap();
+        index.header.generation += 1;
+        assert_eq!(index.rows, [second]);
+        assert_eq!(
+            index.outputs.missing[&task][&first.compile_key].bundle_digest,
+            first.bundle_digest
+        );
+        assert_eq!(
+            semantic_rows(&index).unwrap(),
+            [] as [stow_types::api::PublishedSliceRow; 0]
+        );
+        assert_eq!(delta_slice(&base, &index).unwrap().retired.len(), 1);
+        let mut restored =
+            ArtifactIndex::decode(&stow_shim::encode_index(&index).unwrap()).unwrap();
+        restored.rows.push(record_to_index_row(&record("cccc3333")));
+        apply_withdrawals(&mut restored, &policy).unwrap();
+        assert_eq!(
+            semantic_rows(&restored).unwrap(),
+            [] as [stow_types::api::PublishedSliceRow; 0]
+        );
+        let mut replacement = first;
+        replacement.bundle_digest = record("dddd4444").bundle_digest;
+        restored.rows.push(replacement);
+        apply_withdrawals(&mut restored, &policy).unwrap();
+        restored.header.generation += 1;
+        assert!(restored.outputs.missing.is_empty());
+        assert!(restored.outputs.repairs.is_empty());
+        assert_eq!(delta_slice(&index, &restored).unwrap().added.len(), 1);
+        assert_eq!(
+            semantic_rows(&restored).unwrap(),
+            semantic_rows(&base).unwrap()
+        );
+    }
+
+    #[test]
+    fn script_withdrawal_advances_the_owners_idle_slice() {
+        let mut library = record_for_target(
+            "aarch64-linux-android",
+            "aaaa1111",
+            ArtifactKind::Rlib,
+            "crc32fast",
+        );
+        library.unit_shape.invocation = stow_types::public_cache::UnitInvocation::Target;
+        let script = record_for_target(TARGET, "bbbb2222", ArtifactKind::BuildScript, "crc32fast");
+        let mut index = prev_index(vec![record_to_index_row(&library)], 5);
+        index.header.target = library.target.clone();
+        let owner = index.row_task_id(&index.rows[0]).unwrap();
+        let rustc = index.header.rustc_version.clone();
+        let key = (index.header.target.clone(), rustc.clone());
+        let tag = records_tag(RUSTC, &owner, build(10));
+        let records = BuildRecords {
+            artifacts: vec![library, script.clone()],
+            ..BuildRecords::default()
+        };
+        let mut delta = FoldedDelta::default();
+        delta
+            .fold(&tag, records.clone(), false, ExportOptions::default())
+            .unwrap();
+        assert!(script_owner(&records_tag(RUSTC, "foreign", build(10)), &records).is_err());
+        index.outputs.scripts = delta.new_rows.remove(&key).unwrap().scripts;
+        let policy = stow_types::records::Withdrawals::parse(&script.bundle_digest).unwrap();
+        let slices = merge_exports(
+            BTreeMap::from([(key, previous(index.clone(), BTreeSet::new()))]),
+            &BTreeSet::new(),
+            BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &rustc,
+            ExportOptions {
+                withdrawals: Some(&policy),
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        let next = &slices
+            .iter()
+            .find(|s| s.target == index.header.target)
+            .unwrap()
+            .index;
+        assert_eq!(next.rows, index.rows);
+        assert_eq!(next.header.generation, 6);
+        assert_eq!(
+            next.outputs.missing[&owner][&script.compile_key].bundle_digest,
+            script.bundle_digest
+        );
+        assert_eq!(
+            semantic_rows(next).unwrap(),
+            [] as [stow_types::api::PublishedSliceRow; 0]
+        );
+        let mut covered = next.clone();
+        covered.retain_complete_tasks().unwrap();
+        assert_eq!(covered.rows, [] as [stow_types::index::ArtifactIndexRow; 0]);
+
+        let mut replacement = records;
+        replacement.artifacts[1].bundle_digest = record("cccc3333").bundle_digest;
+        let mut delta = FoldedDelta::default();
+        delta
+            .fold(
+                &records_tag(RUSTC, &owner, build(11)),
+                replacement,
+                false,
+                ExportOptions::default(),
+            )
+            .unwrap();
+        let restored = merge_exports(
+            BTreeMap::from([(
+                (next.header.target.clone(), rustc.clone()),
+                previous(next.clone(), BTreeSet::new()),
+            )]),
+            &BTreeSet::new(),
+            delta.new_rows,
+            &delta.new_programs,
+            &delta.new_folded,
+            &rustc,
+            ExportOptions {
+                withdrawals: Some(&policy),
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        let repaired = &restored
+            .iter()
+            .find(|s| s.target == index.header.target)
+            .unwrap()
+            .index;
+        assert!(repaired.outputs.missing.is_empty());
+        assert_eq!(
+            semantic_rows(repaired).unwrap(),
+            semantic_rows(&index).unwrap()
+        );
+        assert_eq!(delta_slice(next, repaired).unwrap().added.len(), 1);
     }
 
     /// A build script is an output of its crate's node: its record joins
@@ -4525,21 +4829,25 @@ mod tests {
         let mut published = prev_index(Vec::new(), 4);
         published.build_scripts = vec![record_to_index_row(&script(Target, "01d"))];
         let newer = script(Native, "e3");
+        let library = record("cccc3333");
+        let owner = published
+            .row_task_id(&record_to_index_row(&library))
+            .unwrap();
         let tags = vec![
             folded_tag(TARGET, RUSTC),
-            records_tag(RUSTC, "bbbb2222", build(10)),
+            records_tag(RUSTC, &owner, build(10)),
         ];
-        let by_tag = BTreeMap::from([(tags[1].clone(), vec![newer.clone()])]);
+        let by_tag = BTreeMap::from([(tags[1].clone(), vec![library.clone(), newer.clone()])]);
         let pass = block_on(export_pass(
             &tags,
-            pull_only_prev(published, [records_tag(RUSTC, "bbbb2222", build(9))].into()),
+            pull_only_prev(published, [records_tag(RUSTC, &owner, build(9))].into()),
             pull_records_by_tag(by_tag),
             false,
             &rustc,
         ))
         .expect("export pass");
         let slice = target_slice(&pass);
-        assert_eq!(slice.index.rows, []);
+        assert_eq!(slice.index.rows, [record_to_index_row(&library)]);
         assert_eq!(slice.index.build_scripts, [record_to_index_row(&newer)]);
     }
 
@@ -5645,6 +5953,13 @@ mod tests {
         r
     }
 
+    fn owner_tag(library: &ArtifactRecord) -> String {
+        let mut index = prev_index(Vec::new(), 1);
+        index.header.target = library.target.clone();
+        let owner = index.row_task_id(&record_to_index_row(library)).unwrap();
+        records_tag(RUSTC, &owner, BUILD)
+    }
+
     fn run_recovery_export(
         stored_indexes: &BTreeMap<String, ArtifactIndex>,
         stored_folded: &BTreeMap<String, Vec<String>>,
@@ -5826,9 +6141,10 @@ mod tests {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
         let (linux_host, linux_cross) = ("x86_64-unknown-linux-gnu", "aarch64-linux-android");
         let (mac_host, ios_cross) = ("aarch64-apple-darwin", "aarch64-apple-ios");
-        let crc_tag = records_tag(RUSTC, "aaaa1111", BUILD);
-        let ios_tag = records_tag(RUSTC, "bbbb2222", BUILD);
         let crc_rlib = record_for_target(linux_cross, "aaaa1111", ArtifactKind::Rlib, "crc32fast");
+        let ios_rlib = record_for_target(ios_cross, "bbbb2222", ArtifactKind::Rlib, "crc32fast");
+        let crc_tag = owner_tag(&crc_rlib);
+        let ios_tag = owner_tag(&ios_rlib);
         let crc_script = record_for_target(
             linux_host,
             "aaaa1112",
@@ -5840,7 +6156,7 @@ mod tests {
             (
                 ios_tag.clone(),
                 vec![
-                    record_for_target(ios_cross, "bbbb2222", ArtifactKind::Rlib, "crc32fast"),
+                    ios_rlib,
                     record_for_target(mac_host, "bbbb2223", ArtifactKind::BuildScript, "crc32fast"),
                 ],
             ),
@@ -5919,8 +6235,8 @@ mod tests {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
         let (linux_host, linux_cross) = ("x86_64-unknown-linux-gnu", "aarch64-linux-android");
         let host_only_tag = records_tag(RUSTC, "cccc3333", BUILD);
-        let shared_tag = records_tag(RUSTC, "dddd4444", BUILD);
         let cross_rlib = record_for_target(linux_cross, "dddd4444", ArtifactKind::Rlib, "rustix");
+        let shared_tag = owner_tag(&cross_rlib);
         let by_tag = BTreeMap::from([
             (
                 host_only_tag.clone(),
@@ -6027,6 +6343,7 @@ mod tests {
     async fn index_report_and_reconcile_post_host_slices_before_cross_slices() {
         let dir = tempfile::tempdir().expect("report dir");
         let make_index = |target: &str| ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: ArtifactIndexHeader {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse(target).expect("target"),

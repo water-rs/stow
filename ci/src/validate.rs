@@ -870,6 +870,7 @@ pub mod tests {
         let slices = [stow_cli::build_consume::IndexSlice {
             manifest_digest: Some(format!("sha256:{}", "1".repeat(64))),
             index: std::sync::Arc::new(stow_types::index::ArtifactIndex {
+                outputs: stow_types::index::TaskOutputs::default(),
                 header: stow_types::index::ArtifactIndexHeader {
                     format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
                     target: task.target.clone(),

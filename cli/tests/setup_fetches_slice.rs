@@ -550,6 +550,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
         min_glibc: None,
     };
     let index = ArtifactIndex {
+        outputs: stow_types::index::TaskOutputs::default(),
         header: ArtifactIndexHeader {
             format_version: ARTIFACT_INDEX_FORMAT_VERSION,
             target: TargetTriple::parse(&unit.target).expect("target"),
@@ -850,6 +851,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
             min_glibc: None,
         };
         let superset_index = ArtifactIndex {
+            outputs: stow_types::index::TaskOutputs::default(),
             header: ArtifactIndexHeader {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse(&oc_unit.target).expect("target"),
