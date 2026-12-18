@@ -696,6 +696,21 @@ fn finalize_bundle(
     let manifest = manifest
         .ok_or_else(|| stow_types::stow_error!("artifact bundle is missing manifest.json"))?;
     manifest.config.published_dependencies()?;
+    let config = &manifest.config;
+    if config.kind != stow_types::artifact::ArtifactKind::BuildScript
+        && stow_types::rustc::uses_compile_time_randomness(
+            config.crate_name.as_str(),
+            config.crate_version.as_semver(),
+            config.features_json.features(),
+            config.target.as_str(),
+        )
+    {
+        return Err(stow_types::stow_error!(
+            "uncacheable bundle: {} {} embeds compile-time randomness",
+            config.crate_name,
+            config.crate_version
+        ));
+    }
     validate_sigstore_payload_paths(&manifest.sigstore_signatures)?;
     validate_output_file_names(&manifest)?;
     validate_declared_bundle_entries(&manifest, &files)?;

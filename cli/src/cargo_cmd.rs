@@ -2611,8 +2611,12 @@ fn build_serve_map(
     let host_target = stow_types::api::runner_family(&project.target)
         .map(|family| family.host_triple().to_owned());
     let host_shares_consumer = host_target.as_deref() == Some(project.target.as_str());
-    let (consumer_index_pairs, consumer_index_names_owned) =
-        scan_known_index_rows(consumer_rows, &consumer_known_names, host_glibc);
+    let (consumer_index_pairs, consumer_index_names_owned) = scan_known_index_rows(
+        consumer_rows,
+        &project.target,
+        &consumer_known_names,
+        host_glibc,
+    );
     let (host_index_pairs, host_index_names_owned) = if host_shares_consumer {
         if host_known_names == consumer_known_names {
             (
@@ -2620,10 +2624,20 @@ fn build_serve_map(
                 consumer_index_names_owned.clone(),
             )
         } else {
-            scan_known_index_rows(consumer_rows, &host_known_names, host_glibc)
+            scan_known_index_rows(
+                consumer_rows,
+                &project.target,
+                &host_known_names,
+                host_glibc,
+            )
         }
     } else if let Some(host_slice) = host {
-        scan_known_index_rows(&host_slice.index.rows, &host_known_names, host_glibc)
+        scan_known_index_rows(
+            &host_slice.index.rows,
+            host_slice.index.header.target.as_str(),
+            &host_known_names,
+            host_glibc,
+        )
     } else {
         (BTreeSet::new(), BTreeSet::new())
     };
@@ -2674,6 +2688,7 @@ fn build_serve_map(
 
 fn scan_known_index_rows(
     rows: &[stow_types::index::ArtifactIndexRow],
+    target: &str,
     known_names: &std::collections::HashSet<&str>,
     host_glibc: Option<stow_types::glibc::GlibcVersion>,
 ) -> (BTreeSet<(String, String)>, BTreeSet<String>) {
@@ -2683,7 +2698,7 @@ fn scan_known_index_rows(
         return (pairs, names);
     }
     for row in rows {
-        if !resolve::row_servable_on_host(row, host_glibc) {
+        if !resolve::row_servable_on_host(row, target, host_glibc) {
             continue;
         }
         let canonical = crate::canonical_crate_name(row.crate_name.as_str());

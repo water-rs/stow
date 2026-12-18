@@ -274,6 +274,20 @@ fn closure_packages(
                     unit.version
                 )
             })?;
+            if unit.key.kind == TaskUnitKind::Lib
+                && stow_types::rustc::uses_compile_time_randomness(
+                    &unit.name,
+                    &version,
+                    &unit.features,
+                    &unit.key.platform,
+                )
+            {
+                return Err(stow_types::stow_error!(
+                    "uncacheable dependency closure: {} {} embeds compile-time randomness",
+                    unit.name,
+                    unit.version
+                ));
+            }
             let key = (unit.name.clone(), version);
             packages.insert(key.clone());
             if phase.phase == CargoSubcommand::Build && unit.key.kind == TaskUnitKind::Lib {
@@ -381,6 +395,29 @@ mod tests {
             name.to_owned(),
             semver::Version::parse(version).expect("semver"),
         )
+    }
+
+    #[test]
+    fn publishing_refuses_a_dependency_with_fresh_random_keys() {
+        let mut dep = unit("ahash", "0.8.15", TaskUnitKind::Lib);
+        dep.features.push("compile-time-rng".to_owned());
+        let check = |dep| {
+            closure_packages(
+                &task(),
+                &[phase(
+                    CargoSubcommand::Build,
+                    vec![unit("demo", "1.0.0", TaskUnitKind::Lib), dep],
+                )],
+            )
+        };
+        let error = check(dep.clone()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ahash 0.8.15 embeds compile-time randomness")
+        );
+        dep.features.push("runtime-rng".to_owned());
+        check(dep).unwrap();
     }
 
     #[test]

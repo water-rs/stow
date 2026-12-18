@@ -471,6 +471,24 @@ impl ParsedRustcArgs {
         if let Some(reason) = self.uncacheable_sidecar_reason(target) {
             return UnitClass::Uncached(reason);
         }
+        if let Ok(crate::public_cache::UnitSource::CratesIo { package, version }) = &source
+            && package == "ahash"
+            && !self.is_build_script()
+        {
+            let Ok(version) = semver::Version::parse(version) else {
+                return UnitClass::Uncached(UncachedReason::InvalidRegistryVersion(
+                    version.clone(),
+                ));
+            };
+            if ahash_embeds_keys(
+                &version,
+                &self.features,
+                false,
+                self.cfgs.contains("test") || (version.minor >= 8 && self.cfgs.contains("fuzzing")),
+            ) {
+                return UnitClass::Uncached(UncachedReason::CompileTimeRandomness);
+            }
+        }
         let extra_codegen = self.extra_codegen_for(target);
         if !self.all_crate_types_restorable() {
             return UnitClass::Uncached(UncachedReason::UnrestorableCrateType(
@@ -1343,6 +1361,10 @@ impl UnitClass {
 /// crate name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UncachedReason {
+    /// Fresh random constants are part of this compilation's output.
+    CompileTimeRandomness,
+    /// The registry identity does not identify a package version.
+    InvalidRegistryVersion(String),
     /// The input file sits under neither a registry `src/` slot nor a
     /// cargo `git/checkouts/` slot — a path dependency, a workspace
     /// member or a vendored copy.
@@ -1388,6 +1410,96 @@ pub enum UncachedReason {
     /// `.dSYM`/loose `.rcgu.o`, Windows `dylib` import libraries, or MSVC
     /// `.pdb`) that stow does not capture (`stow#1880`).
     UncapturedSidecar(String),
+}
+
+/// Whether this registry library embeds fresh keys when compiled. In ahash,
+/// ordinary builds prefer runtime-rng, but tests and fuzzing reverse the order.
+#[must_use]
+pub fn uses_compile_time_randomness<'a>(
+    package: &str,
+    version: &semver::Version,
+    features: impl IntoIterator<Item = &'a String>,
+    target: &str,
+) -> bool {
+    // ahash 0.6 and 0.7 add runtime-rng in build.rs on these OSes.
+    // Cargo's graph and published rows omit this cfg. Actual rustc
+    // arguments already carry it and need no inference.
+    package == "ahash"
+        && ahash_embeds_keys(
+            version,
+            features,
+            matches!((version.major, version.minor), (0, 6 | 7))
+                && target.split('-').any(|part| {
+                    matches!(
+                        part,
+                        "linux"
+                            | "android"
+                            | "windows"
+                            | "darwin"
+                            | "ios"
+                            | "freebsd"
+                            | "openbsd"
+                            | "dragonfly"
+                            | "solaris"
+                            | "illumos"
+                            | "fuchsia"
+                            | "redox"
+                            | "cloudabi"
+                            | "haiku"
+                            | "vxworks"
+                            | "emscripten"
+                            | "wasi"
+                            | "wasip1"
+                            | "wasip2"
+                            | "wasip3"
+                    )
+                }),
+            false,
+        )
+}
+
+fn ahash_embeds_keys<'a>(
+    version: &semver::Version,
+    features: impl IntoIterator<Item = &'a String>,
+    mut runtime: bool,
+    force_compile: bool,
+) -> bool {
+    // crates.io lists const-random as mandatory from 0.1.5 through 0.2.13.
+    if matches!(
+        (version.major, version.minor, version.patch),
+        (0, 1, 5..=20) | (0, 2, 0..=13)
+    ) {
+        return true;
+    }
+    let mut compile = false;
+    for feature in features {
+        match feature.as_str() {
+            "compile-time-rng" => compile = true,
+            "runtime-rng" => runtime = true,
+            "std" if (version.major, version.minor) == (0, 5) => runtime = true,
+            _ => {}
+        }
+    }
+    compile && (!runtime || force_compile)
+}
+
+/// Check a stored registry unit without decoding unrelated feature lists.
+///
+/// # Errors
+/// Returns a parse error for a malformed registry identity.
+pub fn stored_compile_time_randomness(
+    package: &str,
+    version: &str,
+    features_json: &str,
+    target: &str,
+) -> crate::error::Result<bool> {
+    Ok(package == "ahash"
+        && uses_compile_time_randomness(
+            package,
+            &semver::Version::parse(version)?,
+            &serde_json::from_str::<Vec<String>>(features_json)?,
+            target,
+        ))
 }
 
 /// Expand `@response_file` arguments using rustc's own rules: split on
@@ -2731,6 +2843,74 @@ libfoo.d: src/lib.rs\n\
             parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
             UnitClass::Keyed { .. }
         )
+    }
+
+    #[test]
+    fn compile_time_randomness_accounts_for_build_script_cfgs() {
+        let linux = "x86_64-unknown-linux-gnu";
+        let compile = r#"["compile-time-rng"]"#;
+        let embedded = |version, flags, target| {
+            super::stored_compile_time_randomness("ahash", version, flags, target).unwrap()
+        };
+        assert!(embedded("0.5.10", compile, linux));
+        assert!(!embedded("0.5.10", r#"["compile-time-rng","std"]"#, linux));
+        assert!(!embedded("0.6.3", compile, linux));
+        assert!(!embedded("0.7.9", compile, "aarch64-apple-darwin"));
+        assert!(embedded("0.7.9", compile, "wasm32-unknown-unknown"));
+        assert!(embedded("0.8.0", compile, linux));
+    }
+
+    #[test]
+    fn compile_time_randomness_tracks_the_active_rng_branch() {
+        let mut parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "ahash",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "metadata=0102030405060708",
+            "--out-dir",
+            "target/debug/deps",
+            "--cfg",
+            r#"feature="compile-time-rng""#,
+            "src/lib.rs",
+        ]))
+        .unwrap();
+        let classify = |parsed: &ParsedRustcArgs, package: &str| {
+            parsed.unit_class(
+                Ok(crate::public_cache::UnitSource::CratesIo {
+                    package: package.to_owned(),
+                    version: "0.8.15".to_owned(),
+                }),
+                false,
+                "x86_64-unknown-linux-gnu",
+            )
+        };
+        let uncached = UnitClass::Uncached(UncachedReason::CompileTimeRandomness);
+        assert_eq!(classify(&parsed, "ahash"), uncached);
+        assert!(matches!(
+            classify(&parsed, "other"),
+            UnitClass::Keyed { .. }
+        ));
+        parsed.features.insert("runtime-rng".to_owned());
+        assert!(matches!(
+            classify(&parsed, "ahash"),
+            UnitClass::Keyed { .. }
+        ));
+        parsed.cfgs.insert("fuzzing".to_owned());
+        assert_eq!(classify(&parsed, "ahash"), uncached);
+        for (v, expected) in [
+            ("0.1.4", false),
+            ("0.1.5", true),
+            ("0.2.13", true),
+            ("0.2.14", false),
+        ] {
+            assert_eq!(
+                super::stored_compile_time_randomness("ahash", v, "[]", "x86_64-unknown-linux-gnu")
+                    .unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
