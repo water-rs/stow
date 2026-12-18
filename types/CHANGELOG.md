@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0](https://github.com/water-rs/stow/compare/types/v0.27.0...types/v0.28.0) - 2026-12-18
+
+### Fixed
+
+- *(edge)* shrink resident dependency and owner indices without changing snapshots
+- *(types)* [**breaking**] expose queue invocation requirements for publication drift checks
+
 ## [0.27.0](https://github.com/water-rs/stow/compare/types/v0.26.0...types/v0.27.0) - 2026-12-17
 
 ### Fixed
