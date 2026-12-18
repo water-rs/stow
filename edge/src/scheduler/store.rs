@@ -1035,7 +1035,9 @@ async fn load(db: &DurableDb, budget: u64) -> Result<(Graph, i64), QueueError> {
             break;
         }
     }
-    let mut graph = loader.finish()?;
+    let (mut graph, needs) = loader.finish()?;
+    let mut masks = read_published(db, &needs).await?;
+    graph.restore_coverage(&needs, &mut masks)?;
     let row = db
         .query("SELECT day, rows_read, rows_written, seq FROM meter WHERE id = 0")
         .fetch_one::<MeterRow>()
