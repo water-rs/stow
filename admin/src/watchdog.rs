@@ -380,7 +380,7 @@ const SIGNALS: &[Signal] = &[
     },
     Signal {
         id: "pipeline.dispatch_stall",
-        label: "pending tasks with free slots and nothing dispatched",
+        label: "ready tasks with free slots and nothing dispatched",
         window: Window::Last(HOUR),
         min_sample: 1,
         threshold: 1.0,
@@ -490,7 +490,7 @@ struct Reading {
     signal: &'static Signal,
     /// Denominator or count basis the verdict's `min_sample` reads —
     /// total requests for a rate, completed tasks for the task share, `1`
-    /// for a point check, pending count for the dispatch stall.
+    /// for a point check, ready count for the dispatch stall.
     sample: u64,
     /// The measured value in the signal's unit.
     value: f64,
@@ -1097,41 +1097,24 @@ impl Watcher<'_> {
         let cap = usize::try_from(caps.max_concurrent_jobs)
             .map_err(|error| format!("dispatch cap does not fit usize: {error}"))?;
         let pending = status.pending_miss + status.pending_human;
-        let cutoff = sqlite_now_minus(self.now, HOUR);
-        let freshest = status
+        let newest_claim = status
             .in_flight
             .iter()
             .map(|task| task.claimed_at.as_str())
-            .max()
-            .map(str::to_owned);
-        let stalled = pending > 0
-            && status.in_flight.len() < cap
-            && freshest.as_deref().is_none_or(|at| at < cutoff.as_str());
-        let mut stall_evidence = vec![
-            format!("pending={pending}"),
-            format!("in_flight={}", status.in_flight.len()),
-            format!("dispatch_cap={cap}"),
-        ];
-        if let Some(freshest) = freshest {
-            stall_evidence.push(format!("newest dispatch {freshest}"));
-        }
+            .max();
         #[allow(clippy::cast_precision_loss)]
         let oldest_pending = status.oldest_pending_seconds.map_or(0.0, |s| s as f64);
         let latest_build = resolve_latest_build_run(self.gh_token, &status.in_flight).await?;
-        let stalled_builds = builds_stalled_reading(
-            self.now,
-            &BuildQueue {
-                ready: status.ready,
-                in_flight: status.in_flight.len(),
-                cap,
-                frozen: status.dispatch_frozen,
-            },
-            latest_build.as_ref().map(|(at, url)| (*at, url.as_str())),
-            liveness.build_stall_hours,
-        );
+        let latest_run = latest_build.as_ref().map(|(at, url)| (*at, url.as_str()));
+        let queue = BuildQueue {
+            ready: status.ready,
+            in_flight: status.in_flight.len(),
+            cap,
+            frozen: status.dispatch_frozen,
+        };
         Ok((
             vec![
-                stalled_builds,
+                builds_stalled_reading(self.now, &queue, latest_run, liveness.build_stall_hours),
                 memory_reading(&status.memory),
                 Reading {
                     signal: signal("pipeline.oldest_pending"),
@@ -1140,13 +1123,7 @@ impl Watcher<'_> {
                     value: oldest_pending,
                     evidence: vec![format!("pending={pending}")],
                 },
-                Reading {
-                    signal: signal("pipeline.dispatch_stall"),
-                    threshold: None,
-                    sample: u64::from(pending),
-                    value: f64::from(u8::from(stalled)),
-                    evidence: stall_evidence,
-                },
+                dispatch_stall_reading(self.now, &queue, latest_run, newest_claim),
             ],
             status,
         ))
@@ -1777,6 +1754,48 @@ struct BuildQueue {
     frozen: bool,
 }
 
+impl BuildQueue {
+    fn evidence(&self) -> Vec<String> {
+        vec![
+            format!("ready={}", self.ready),
+            format!("in_flight={}", self.in_flight),
+            format!("dispatch_cap={}", self.cap),
+        ]
+    }
+}
+
+/// Completed runs have already left the queue. Conversely a fresh claim can
+/// precede the workflow listing. Either is evidence of dispatch in the hour.
+fn dispatch_stall_reading(
+    now: OffsetDateTime,
+    queue: &BuildQueue,
+    latest_run: Option<(OffsetDateTime, &str)>,
+    newest_claim: Option<&str>,
+) -> Reading {
+    let mut evidence = queue.evidence();
+    if let Some(claim) = newest_claim {
+        evidence.push(format!("newest claim {claim}"));
+    }
+    if let Some((at, url)) = latest_run {
+        evidence.push(format!(
+            "newest build-crate run created {} — {url}",
+            format_time(at)
+        ));
+    }
+    let cutoff = now - time::Duration::HOUR;
+    let stalled = !queue.frozen
+        && queue.in_flight < queue.cap
+        && latest_run.is_none_or(|(at, _)| at.unix_timestamp() < cutoff.unix_timestamp())
+        && newest_claim.is_none_or(|at| at < sqlite_now_minus(now, HOUR).as_str());
+    Reading {
+        signal: signal("pipeline.dispatch_stall"),
+        threshold: None,
+        sample: u64::from(queue.ready),
+        value: f64::from(u8::from(stalled)),
+        evidence,
+    }
+}
+
 /// `pipeline.builds_stalled`: the sample is the ready count, so a queue
 /// with nothing dispatchable abstains. With work ready, a free slot and
 /// no freeze the value is the time since the newest `build-crate.yml`
@@ -1789,11 +1808,7 @@ fn builds_stalled_reading(
     latest_run: Option<(OffsetDateTime, &str)>,
     stall_hours: f64,
 ) -> Reading {
-    let mut evidence = vec![
-        format!("ready={}", queue.ready),
-        format!("in_flight={}", queue.in_flight),
-        format!("dispatch_cap={}", queue.cap),
-    ];
+    let mut evidence = queue.evidence();
     let value = if queue.frozen {
         evidence.push("dispatch freeze engaged — reported by edge.dispatch_frozen".to_owned());
         0.0
@@ -5692,6 +5707,41 @@ mod tests {
             cap,
             frozen,
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_window_includes_finished_runs_and_unbound_claims() {
+        let now = OffsetDateTime::parse("2026-12-03T12:10:00Z", &Rfc3339).unwrap();
+        let server = crate::test_server::Loopback::start(vec![crate::test_server::Step::Respond {
+            status: 200,
+            retry_after: None,
+            body: r#"{"total_count":1,"workflow_runs":[{"id":2,"html_url":"https://github.com/water-rs/stow/actions/runs/2","conclusion":"success","created_at":"2026-12-03T12:03:00Z","updated_at":"2026-12-03T12:05:00Z"}]}"#,
+        }]).await;
+        let (at, url) = resolve_latest_build_run_at(&server.url, "test-token", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(server.join().await.len(), 1);
+        let check = |queue, run, claim| verdict(&dispatch_stall_reading(now, &queue, run, claim));
+        let ready = queue(1, 0, 20, false);
+        assert_eq!(check(ready, Some((at, url.as_str())), None), Verdict::Clear);
+        let boundary = now - time::Duration::HOUR;
+        assert_eq!(check(ready, Some((boundary, &url)), None), Verdict::Clear);
+        let old = Some((boundary - time::Duration::SECOND, url.as_str()));
+        assert_eq!(check(ready, old, None), Verdict::Breach);
+        assert_eq!(check(ready, None, None), Verdict::Breach);
+        let active = queue(1, 1, 20, false);
+        assert_eq!(
+            check(active, old, Some("2026-12-03 11:10:00")),
+            Verdict::Clear
+        );
+        assert_eq!(
+            check(active, old, Some("2026-12-03 11:09:59")),
+            Verdict::Breach
+        );
+        assert_eq!(check(queue(0, 0, 20, false), old, None), Verdict::Skipped);
+        assert_eq!(check(queue(1, 20, 20, false), old, None), Verdict::Clear);
+        assert_eq!(check(queue(1, 0, 20, true), old, None), Verdict::Clear);
     }
 
     /// Ready work, a free slot and no run started inside the window
