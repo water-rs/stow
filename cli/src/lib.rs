@@ -5361,13 +5361,17 @@ async fn try_remote_exact_serve(
         }
         return RemoteServe::Miss;
     };
-    if !resolve::row_servable_on_host(row, env.host_glibc) {
+    if let Some(reason) = resolve::row_refusal(
+        row,
+        slice.slice.index.header.target.as_str(),
+        env.host_glibc,
+    ) {
         tracing::info!(
             crate_name = %parsed.crate_name,
             c_metadata = %row.c_metadata,
             min_glibc = ?row.min_glibc,
             host_glibc = ?env.host_glibc,
-            "stow artifact needs a newer glibc than this host; compiling locally"
+            reason, "stow artifact refused; compiling locally"
         );
         return RemoteServe::Refused;
     }
@@ -5534,25 +5538,28 @@ async fn try_remote_semantic_serve(
     };
     let Some(row) = row else {
         // No servable candidate — but if an identity-matching row was
-        // filtered out only for its glibc floor, this is a refusal, not
-        // a miss: the artifact exists and no rebuild can serve it here.
+        // excluded by the host or cache policy, rebuilding cannot help.
         let refused = slice
             .semantic_rows(&semantic_request.crate_name, &requested_version)
-            .any(|row| {
+            .filter(|row| {
                 resolve::semantic_identity_match(row, semantic_request, allowed_supersets)
-                    && !resolve::row_servable_on_host(row, env.host_glibc)
+            })
+            .find_map(|row| {
+                resolve::row_refusal(
+                    row,
+                    slice.slice.index.header.target.as_str(),
+                    env.host_glibc,
+                )
             });
-        return if refused {
+        return refused.map_or(RemoteServe::Miss, |reason| {
             tracing::info!(
                 crate_name = %parsed.crate_name,
                 semantic_crate_name = %semantic_request.crate_name,
                 host_glibc = ?env.host_glibc,
-                "stow artifact needs a newer glibc than this host; compiling locally"
+                reason, "stow artifact refused; compiling locally"
             );
             RemoteServe::Refused
-        } else {
-            RemoteServe::Miss
-        };
+        });
     };
     let allow_superset = allowed_supersets.is_some_and(|set| set.contains(row.c_metadata.as_str()));
     download_and_serve_semantic_row(
@@ -7438,6 +7445,27 @@ enum ClosureBundle {
 }
 
 impl ClosureBundle {
+    fn embeds_random_keys(&self) -> stow_types::error::Result<bool> {
+        let (kind, version, features) = match self {
+            Self::Installed(bundle) => (&bundle.kind, &bundle.crate_version, &bundle.features_json),
+            Self::Staged(staged) => {
+                let manifest = staged.manifest();
+                (
+                    &manifest.kind,
+                    &manifest.crate_version,
+                    &manifest.features_json,
+                )
+            }
+        };
+        Ok(*kind != stow_types::artifact::ArtifactKind::BuildScript
+            && stow_types::rustc::stored_compile_time_randomness(
+                self.crate_name(),
+                version,
+                features,
+                self.target(),
+            )?)
+    }
+
     const fn is_installed(&self) -> bool {
         matches!(self, Self::Installed(_))
     }
@@ -8008,6 +8036,12 @@ fn check_served_closure_binding(
     let mut stale = Vec::new();
     let mut unbound = false;
     for entry in std::iter::once(cached_bundle).chain(bundles_by_compile_key.values()) {
+        if entry.embeds_random_keys()? {
+            return Ok(ClosureBinding {
+                stale,
+                unbound: true,
+            });
+        }
         let deps = deps_memo.get(entry.compile_key(), entry.dependency_compile_keys_json())?;
         match entry.provenance() {
             artifact_cache::ArtifactProvenance::Local => {

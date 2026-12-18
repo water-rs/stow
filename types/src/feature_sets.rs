@@ -294,7 +294,7 @@ pub fn closure_disagreement<
     M: IntoIterator<Item = (G, S)>,
 >(
     start: usize,
-    node: impl Fn(usize) -> M,
+    mut node: impl FnMut(usize) -> M,
     dependencies: impl Fn(usize, &mut Vec<usize>),
 ) -> Option<(G, S, S)> {
     let mut held = BTreeMap::<G, S>::new();

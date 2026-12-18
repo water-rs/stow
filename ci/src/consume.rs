@@ -562,6 +562,12 @@ fn candidates<'a>(
                     })
             } else {
                 published_by_pinned_node(pinned, slice, row)?
+                    && !stow_types::rustc::uses_compile_time_randomness(
+                        row.crate_name.as_str(),
+                        row.version.as_semver(),
+                        row.features_json.features(),
+                        slice.index.header.target.as_str(),
+                    )
             };
             if serves {
                 selected.push((slice, row));

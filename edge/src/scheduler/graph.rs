@@ -2896,10 +2896,26 @@ impl Graph {
             semver::Version::parse(self.intern.at(id))
                 .expect("a stored version was a parsed version at merge")
         };
-        let (key, held, other) = stow_types::feature_sets::closure_disagreement(
+        let mut random = None;
+        let conflict = stow_types::feature_sets::closure_disagreement(
             ix as usize,
             |at| {
                 let node = &self.nodes[at];
+                let name = self.intern.at(node.crate_name);
+                let version = self.intern.at(node.version);
+                if random.is_none()
+                    && stow_types::rustc::stored_compile_time_randomness(
+                        name,
+                        version,
+                        self.intern.at(node.features),
+                        &self.targets[usize::from(node.target)].name,
+                    )
+                    .expect("stored registry identities were validated at admission")
+                {
+                    random = Some(format!(
+                        "uncacheable dependency closure: {name} {version} embeds compile-time randomness"
+                    ));
+                }
                 stow_types::feature_sets::closure_members(
                     &node.crate_name,
                     &version_of(node.version),
@@ -2913,7 +2929,10 @@ impl Graph {
                 let at = u32::try_from(at).expect("arena indexes fit u32");
                 stack.extend(self.deps_of(at).map(|dep| dep as usize));
             },
-        )?;
+        );
+        let Some((key, held, other)) = conflict else {
+            return random;
+        };
         let (crate_name, conflict_versions, package) = match (key, held, other) {
             (
                 ClosureKey::Range { crate_name, .. },
@@ -7151,6 +7170,59 @@ mod tests {
                 .expect("features");
         node.task_id = minted_id(&node);
         node
+    }
+
+    #[test]
+    fn compile_time_randomness_refuses_only_the_affected_claim() {
+        let version = semver::Version::new(0, 8, 15);
+        let random = package("ahash", version.clone(), &["compile-time-rng"]);
+        let runtime = package("ahash", version, &["compile-time-rng", "runtime-rng"]);
+        let mut graph = Graph::default();
+        for node in [&random, &runtime] {
+            graph
+                .merge(
+                    &SubmissionTree {
+                        source: SubmissionSource::CacheMiss,
+                        roots: vec![0],
+                        nodes: vec![node.clone()],
+                    },
+                    0,
+                )
+                .unwrap();
+        }
+        let pass = graph
+            .claim_nodes(&claim_settings(45, 16), 10_000, u32::MAX)
+            .unwrap();
+        let minted = graph
+            .claimed(&pass, &mut graph.test_digest_source())
+            .unwrap();
+        assert_eq!(minted.claims.len(), 1);
+        assert_eq!(minted.claims[0].task_id, runtime.task_id);
+        assert_eq!(minted.refusals.len(), 1);
+        assert_eq!(minted.refusals[0].task_id, random.task_id);
+        assert!(minted.refusals[0].error.contains("compile-time randomness"));
+    }
+
+    #[test]
+    fn compile_time_randomness_in_a_published_grandchild_refuses_consumers() {
+        let dep = package(
+            "ahash",
+            semver::Version::new(0, 8, 15),
+            &["compile-time-rng"],
+        );
+        let mut graph = graph_with_a_disagreeing_aes(dep, sub("libc"));
+        let pass = graph
+            .claim_nodes(&claim_settings(45, 16), 10_000, u32::MAX)
+            .unwrap();
+        let minted = graph
+            .claimed(&pass, &mut graph.test_digest_source())
+            .unwrap();
+        assert!(minted.claims.is_empty());
+        assert_eq!(minted.refusals.len(), 2);
+        assert!(minted.refusals.iter().all(|r| {
+            r.error
+                .contains("ahash 0.8.15 embeds compile-time randomness")
+        }));
     }
 
     /// The libc 0.2.191 pair of stow#1470: one package version at two
