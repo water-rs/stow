@@ -4026,11 +4026,7 @@ impl Graph {
             preserve_lockfile: node.flags.preserve(),
             host_side: node.flags.host(),
             profile: node.flags.profile(),
-            explicit_spelling: if node.flags.explicit() {
-                ExplicitSpelling::KeysApart
-            } else {
-                ExplicitSpelling::KeysAsNative
-            },
+            explicit_spelling: node.flags.spelling(),
             dependency_subgraph: TaskSubgraph { root_deps, nodes },
         })
     }
@@ -5877,6 +5873,7 @@ impl Graph {
                     updated_at: format_utc(state.updated_ms()),
                     blocked_by: self.blocked_by(ix, digests)?,
                     host_side: node.flags.host(),
+                    explicit_spelling: node.flags.spelling(),
                     value: self.operand_of(ix).to_string(),
                     demand: self.demand_of(ix),
                 })

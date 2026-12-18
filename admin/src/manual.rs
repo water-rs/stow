@@ -537,15 +537,21 @@ pub async fn covered_nodes(
     Ok(covered)
 }
 
-fn covered_slice_nodes(
-    rows: &[ArtifactIndexRow],
+pub fn covered_slice_nodes<'a>(
+    rows: impl IntoIterator<Item = &'a ArtifactIndexRow>,
     target: &TargetTriple,
     rustc_version: &WireRustcVersion,
     spelling: impl Fn(&str) -> stow_types::public_cache::ExplicitSpelling,
-    local_programs: &[stow_types::records::LocalProcMacro],
+    local_programs: impl IntoIterator<Item = &'a stow_types::records::LocalProcMacro>,
 ) -> stow_types::error::Result<BTreeSet<String>> {
     let mut shapes = HashMap::<_, BTreeSet<_>>::new();
     for row in rows {
+        if row
+            .min_glibc
+            .is_some_and(|floor| floor > stow_types::glibc::GLIBC_BASELINE)
+        {
+            continue;
+        }
         let shape = row.unit_shape;
         let dependency_identity = row.dependency_identity()?;
         let host_side = shape.side == stow_types::public_cache::UnitSide::Host;

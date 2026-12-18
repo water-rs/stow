@@ -3562,6 +3562,8 @@ pub struct QueueTask {
     /// (`EnqueueRequest::host_side`).
     #[serde(default)]
     pub host_side: bool,
+    /// Whether this task needs distinct native and explicit target artifacts.
+    pub explicit_spelling: crate::public_cache::ExplicitSpelling,
     /// The node's rank operand — its priority — as a decimal
     /// string (stow#879): what `priority × time waited` multiplies.
     /// Carried as text so a listing never loses precision however the
