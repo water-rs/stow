@@ -891,8 +891,14 @@ fn run_response(state: &LocalServerState, run_id: u64) -> Response {
 }
 
 fn workflow_run_json(run: &stow_types::local_ci::LocalCiRun) -> serde_json::Value {
+    let updated = run.completed_at_ms.unwrap_or(run.dispatched_at_ms);
+    let updated = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(updated) * 1_000_000)
+        .expect("mock run timestamp")
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("mock GitHub updated_at");
     serde_json::json!({
         "id": run.workflow_run_id,
+        "updated_at": updated,
         "name": workflow_name(&run.path),
         "display_title": run.display_title,
         "status": run.status,
