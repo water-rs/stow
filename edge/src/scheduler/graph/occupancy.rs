@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(ISOLATE_MEMORY_BYTES, 128_000_000);
 
         // Marginal cost per 1024-node arena chunk (1 node + 1 state + 2 id tables
-        // + edge-offset slot + 2 bitset bits) and per 1024-edge chunk (4 + 1 + 4 B).
+        // + edge-offset slot + 2 bitset bits) and per 1024-edge chunk (3 + 1 + 3 B).
         let base = resident_bytes(&ResidentCounts {
             nodes: 1024,
             states: 1024,
@@ -645,8 +645,8 @@ mod tests {
         });
         assert_eq!(
             plus_chunk_edges - base,
-            1024 * 9,
-            "each dependency edge arena chunk costs 9 bytes/edge (u32 + u8 + u32)"
+            1024 * 7,
+            "each edge has two three-byte node IDs and a flag byte"
         );
 
         // Realistic 544k-node production wave (~4.15 edges/node, ~21.4% leaves).
