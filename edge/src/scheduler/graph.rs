@@ -83,23 +83,6 @@ pub use snapshot::{
     SnapshotPlan, SpanEncoder,
 };
 
-/// The edge's required-shape mask, derived exactly like
-/// [`queue::dep_edge_requirements`]: host-side deps owe a linked unit
-/// under each spelled invocation; target-side deps owe the linked and
-/// unlinked unit under each.
-fn required_shape_mask(dep_host_side: bool, invocations: i64) -> u8 {
-    let mut mask = 0u8;
-    for invocation in 0..2i64 {
-        if invocations & (1 << invocation) != 0 {
-            mask |= 1 << (invocation * 2 + 1);
-            if !dep_host_side {
-                mask |= 1 << (invocation * 2);
-            }
-        }
-    }
-    mask
-}
-
 /// One published slice row's contribution to a dep key's shape mask.
 const fn shape_bit(shape: UnitShape) -> u8 {
     1 << (shape.invocation.to_int() * 2 + shape.kind.to_int())
@@ -1831,18 +1814,9 @@ impl Graph {
             if let Some(ix) = self.find_key(keys.key) {
                 if self.strengthens(ix, sub) {
                     // A met native edge proves nothing about the newly
-                    // required target shape. Host deps of this owner may
-                    // also need the second invocation.
+                    // required target shape.
                     covered.remove(&keys.key);
                     self.want_published(needs, keys.key, || slice_of(sub));
-                    for edge in self.edge_range(ix) {
-                        let child = self.node(self.edges.dep(edge));
-                        if child.flags.host() {
-                            self.want_published(needs, child.key, || {
-                                Some((child.target, child.rustc))
-                            });
-                        }
-                    }
                 } else if self.node(ix).status == Status::Published && !covered.contains(&keys.key)
                 {
                     self.want_published(needs, keys.key, || slice_of(sub));
@@ -2061,9 +2035,7 @@ impl Graph {
         for (sub_at, sub) in tree.nodes.iter().enumerate() {
             if is_fresh[sub_at] {
                 self.merge_edges(tree, ids, &node_ixs, sub, node_ixs[sub_at], base)?;
-            } else if !strengthened.is_empty()
-                && (strengthened.contains(&node_ixs[sub_at]) || !sub.deps.is_empty())
-            {
+            } else if !strengthened.is_empty() && !sub.deps.is_empty() {
                 self.strengthen_edges(node_ixs[sub_at], &strengthened, base)?;
             }
         }
@@ -2184,29 +2156,22 @@ impl Graph {
     }
 
     fn edge_requirement(&self, owner: u32, dep: u32) -> u8 {
-        let owner = self.node(owner);
+        // A native build can run Cargo's explicit compile-time pass even
+        // when its library keys as native. Its build dependencies must
+        // cover both invocations. A cross build only runs with --target.
+        let parent = self.node(owner);
         let child = self.node(dep);
-        let spelling = |flags: Flags| {
-            if flags.explicit() {
-                ExplicitSpelling::KeysApart
-            } else {
-                ExplicitSpelling::KeysAsNative
-            }
-        };
-        let (invocations, _) = queue::dep_edge_requirements(
-            &self.targets[usize::from(owner.target)].name,
-            owner.flags.host(),
-            spelling(owner.flags),
-            &self.targets[usize::from(child.target)].name,
-            child.flags.host(),
-            spelling(child.flags),
-        );
-        required_shape_mask(child.flags.host(), invocations)
+        if child.flags.host() && !parent.flags.host() && parent.target != child.target {
+            return shape_bit(UnitShape {
+                side: stow_types::public_cache::UnitSide::Host,
+                invocation: stow_types::public_cache::UnitInvocation::Target,
+                kind: stow_types::public_cache::UnitKind::Linked,
+            });
+        }
+        self.own_mask(dep)
     }
 
-    /// Monotonic changes to the shapes of retained edges. A target
-    /// dependency follows its own requirements. Host dependencies follow
-    /// the invocation spellings of their owner.
+    /// Only a target dependency can acquire a stricter spelling.
     fn strengthen_edges(
         &mut self,
         owner: u32,
@@ -2216,19 +2181,17 @@ impl Graph {
         let mut changed = false;
         for edge in self.edge_range(owner) {
             let dep = self.edges.dep(edge);
-            let child = self.node(dep);
-            let host = child.flags.host();
-            if !strengthened.contains(&if host { owner } else { dep }) {
+            if !strengthened.contains(&dep) {
                 continue;
             }
             let required = self.edge_requirement(owner, dep);
             if self.edges.required(edge) & required == required {
                 continue;
             }
+            let child = self.node(dep);
             let mask =
                 self.published_mask(&child.key, base, || Some((child.target, child.rustc)))?;
-            self.edges.require(edge, required);
-            let required = self.edges.required(edge);
+            self.edges.set_requirement(edge, required);
             if self.edges.met(edge) && mask & required != required {
                 self.edges.set_met(edge, false);
                 changed = true;
@@ -2698,6 +2661,24 @@ impl Graph {
         Ok(self.set_published(of.id, keys.key, old, mask))
     }
 
+    fn update_coverage(&mut self, owner: u32, ix: u32, mask: u8) -> u32 {
+        let mut flips = 0;
+        for edge in self.edge_range(owner) {
+            if self.edges.dep(edge) != ix {
+                continue;
+            }
+            let required = self.edges.required(edge);
+            let met = mask & required == required;
+            if self.edges.met(edge) == met {
+                continue;
+            }
+            self.edges.set_met(edge, met);
+            self.touch_edge(u32::try_from(edge).expect("edge indexes fit u32"));
+            flips += 1;
+        }
+        flips
+    }
+
     /// Set one task id's published mask — `old` is the mask it held —
     /// flip the edges that depend on it and release the node when its
     /// own shapes are covered.
@@ -2718,22 +2699,9 @@ impl Graph {
         let owners = self.dependents_of(ix);
         let mut touched = Vec::new();
         for &owner in &owners {
-            let mut flipped = false;
-            for edge in self.edge_range(owner) {
-                if self.edges.dep(edge) != ix {
-                    continue;
-                }
-                let required = self.edges.required(edge);
-                let met = mask & required == required;
-                if self.edges.met(edge) == met {
-                    continue;
-                }
-                self.edges.set_met(edge, met);
-                self.touch_edge(u32::try_from(edge).expect("edge indexes fit u32"));
-                flips += 1;
-                flipped = true;
-            }
-            if flipped {
+            let changed = self.update_coverage(owner, ix, mask);
+            flips += changed;
+            if changed != 0 {
                 touched.push(owner);
             }
         }
@@ -5995,7 +5963,8 @@ impl Graph {
     /// # Errors
     /// `QueueError::Invariant` when the snapshot's edges disagree with
     /// its nodes.
-    fn rebuild_after_load(&mut self) -> Result<(), QueueError> {
+    fn rebuild_after_load(&mut self) -> Result<PublishedNeeds, QueueError> {
+        let mut needs = PublishedNeeds::default();
         let mut end = 0u32;
         for node in &mut self.nodes {
             node.edges_start = end;
@@ -6052,6 +6021,16 @@ impl Graph {
                     )));
                 }
                 held.refs += 1;
+                // The met bit proves only the requirement saved with it.
+                // Recheck a changed requirement against the snapshot's
+                // published table before replaying any subsequent events.
+                let required = self.edge_requirement(ix, self.edges.dep(edge));
+                if self.edges.required(edge) != required {
+                    let child = &self.nodes[dep];
+                    needs.want_key(child.key, Some((child.target, child.rustc)));
+                    self.edges.set_requirement(edge, required);
+                    self.touch_edge(u32::try_from(edge).expect("edge indexes fit u32"));
+                }
             }
             self.counts[status.index()] += 1;
             self.targets[target].counts[status.index()] += 1;
@@ -6061,6 +6040,23 @@ impl Graph {
             self.index_pending(ix, true);
         }
         self.rebuild_indexes_over_nodes();
+        Ok(needs)
+    }
+
+    pub(super) fn restore_coverage(
+        &mut self,
+        needs: &PublishedNeeds,
+        base: &mut impl PublishedSource,
+    ) -> Result<(), QueueError> {
+        // Only the proofs change on restore. Leave task status and
+        // the publication table exactly as the snapshot recorded them.
+        for (key, slice) in needs.keys() {
+            let mask = base.mask(&key, || slice)?;
+            let dep = self.find_key(key).expect("live snapshot dependency");
+            for owner in self.dependents_of(dep) {
+                self.update_coverage(owner, dep, mask);
+            }
+        }
         for ix in 0..u32::try_from(self.nodes.len()).expect("node indexes fit u32") {
             if self.node(ix).status != Status::Free {
                 self.refresh_closure(ix);
@@ -7627,6 +7623,73 @@ mod tests {
         }
     }
 
+    fn build_dependency(owner: SubmissionNode) -> (Graph, PublishedSliceRow, PublishedSliceRow) {
+        let mut owner = owner;
+        owner.deps = vec![0];
+        let tree = SubmissionTree {
+            source: SubmissionSource::CacheMiss,
+            roots: vec![1],
+            nodes: vec![segmentation_host(), owner],
+        };
+        let mut graph = Graph::default();
+        graph.merge(&tree, 0).unwrap();
+        let mut native = published_row("unicode-segmentation", UnitKind::Linked);
+        native.unit_shape.side = UnitSide::Host;
+        let mut explicit = native.clone();
+        explicit.unit_shape.invocation = UnitInvocation::Target;
+        (graph, native, explicit)
+    }
+
+    #[test]
+    fn native_library_waits_for_both_build_script_invocations() {
+        let (mut graph, native, explicit) = build_dependency(sub("owner"));
+        graph.apply_slice_report(TARGET, RUSTC, None, 1, &[native], &[]);
+        assert!(!is_ready(&graph, "owner"));
+        let rows = std::slice::from_ref(&explicit);
+        graph.apply_slice_report(TARGET, RUSTC, Some(1), 2, rows, &[]);
+        assert!(is_ready(&graph, "owner"));
+        graph.apply_slice_report(TARGET, RUSTC, Some(2), 3, &[], rows);
+        assert!(!is_ready(&graph, "owner"));
+        graph.apply_slice_report(TARGET, RUSTC, Some(3), 4, rows, &[]);
+        assert!(is_ready(&graph, "owner"));
+    }
+
+    #[test]
+    fn restored_native_host_proof_is_checked_against_the_published_table() {
+        for complete in [false, true] {
+            let (mut graph, native, explicit) = build_dependency(sub("owner"));
+            let native_mask = super::shape_bit(native.unit_shape);
+            let rows = if complete {
+                vec![native, explicit]
+            } else {
+                vec![native]
+            };
+            graph.apply_slice_report(TARGET, RUSTC, None, 1, &rows, &[]);
+            let owner = graph.node_ix(&id("owner")).unwrap();
+            let edge = graph.edge_range(owner).next().unwrap();
+            graph.edges.set_requirement(edge, native_mask);
+            graph.edges.set_met(edge, true);
+            let restored = round_trip(&graph);
+            assert_eq!(is_ready(&restored, "owner"), complete);
+            assert_eq!(
+                restored.edges.required(edge),
+                restored.own_mask(restored.edges.dep(edge))
+            );
+            assert_eq!(restored.published_overlay_len(), 0);
+        }
+    }
+
+    #[test]
+    fn cross_build_only_needs_the_explicit_host_invocation() {
+        let owner = wasm_sub("owner", vec![0]);
+        let task_id = owner.task_id.clone();
+        let (mut graph, _, explicit) = build_dependency(owner);
+        graph.apply_slice_report(TARGET, RUSTC, None, 1, &[explicit], &[]);
+        let ix = graph.node_ix(&task_id).unwrap();
+        assert!(graph.dispatchable(ix));
+        assert!(round_trip(&graph).dispatchable(ix));
+    }
+
     fn publish(graph: &mut Graph, name: &str) -> u32 {
         let live = graph.slice_generation(TARGET, RUSTC);
         graph.apply_slice_report(
@@ -8209,7 +8272,13 @@ mod tests {
                 sub += 1;
             }
         }
-        let mut restored = loader.finish().expect("load");
+        let (mut restored, needs) = loader.finish().expect("load");
+        restored
+            .restore_coverage(
+                &needs,
+                &mut super::TestTable(&graph.test_table_after_snapshot()),
+            )
+            .unwrap();
         restored.adopt_test_store(graph);
         restored
     }

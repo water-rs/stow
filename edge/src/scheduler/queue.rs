@@ -1053,65 +1053,6 @@ pub enum AlarmPlan {
     At(i64),
 }
 
-/// The invocation-spelling mask a dependent's edges carry: the cargo
-/// invocations its own build compiles the dep's units under. A
-/// host-side task runs every phase both natively and under `--target`
-/// (its deps are host units under either spelling); so does a
-/// `KeysApart` target-side task at the host triple, which compiles its
-/// deps under both spellings too (stow#736); any other target-side
-/// task runs the one spelling its target implies.
-pub fn dep_invocation_mask(
-    owner_target: &str,
-    owner_host_side: bool,
-    owner_explicit_spelling: stow_types::public_cache::ExplicitSpelling,
-) -> i64 {
-    let runs_both_spellings = owner_host_side
-        || (owner_explicit_spelling == stow_types::public_cache::ExplicitSpelling::KeysApart
-            && stow_types::api::runner_family(owner_target)
-                .is_some_and(|family| family.host_triple() == owner_target));
-    if runs_both_spellings {
-        return 0b11;
-    }
-    match stow_types::api::runner_family(owner_target) {
-        Some(family) if family.host_triple() == owner_target => 0b01,
-        _ => 0b10,
-    }
-}
-
-/// The `(invocation mask, required shape count)` one dependency edge
-/// carries. The mask is the invocation spellings the dep's published
-/// rows must cover; the count is the number of distinct
-/// `(invocation, linked)` pairs the gate sums to. A host-side dep edge
-/// needs the linked row under each spelling the owner compiles — host
-/// units always link, so the check phase publishes the same shape the
-/// build does. A target-side dep edge needs both kinds at the dep
-/// node's own invocation spelling — except a `KeysApart` dep invoked
-/// `Native`, which owes the four shapes of both spellings (stow#736).
-pub fn dep_edge_requirements(
-    owner_target: &str,
-    owner_host_side: bool,
-    owner_explicit_spelling: stow_types::public_cache::ExplicitSpelling,
-    dep_target: &str,
-    dep_host_side: bool,
-    dep_explicit_spelling: stow_types::public_cache::ExplicitSpelling,
-) -> (i64, i64) {
-    if dep_host_side {
-        let mask = dep_invocation_mask(owner_target, owner_host_side, owner_explicit_spelling);
-        return (mask, i64::from(mask.count_ones()));
-    }
-    let mask = dep_invocation_mask(
-        dep_target,
-        false,
-        stow_types::public_cache::ExplicitSpelling::KeysAsNative,
-    );
-    if mask == 0b01
-        && dep_explicit_spelling == stow_types::public_cache::ExplicitSpelling::KeysApart
-    {
-        return (0b11, 4);
-    }
-    (mask, 2)
-}
-
 fn u64_to_i64(value: u64, field: &'static str) -> Result<i64, QueueError> {
     i64::try_from(value).map_err(|_| QueueError::Overflow { field, value })
 }

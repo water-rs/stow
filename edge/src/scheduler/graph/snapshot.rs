@@ -1357,10 +1357,10 @@ impl SnapshotLoader {
     /// # Errors
     /// `QueueError::Invariant` when the rows decoded a different item
     /// count than the head recorded — a snapshot missing rows.
-    pub fn finish(mut self) -> Result<Graph, QueueError> {
+    pub fn finish(mut self) -> Result<(Graph, super::PublishedNeeds), QueueError> {
         let Some(lens) = self.lens else {
             // No snapshot yet: the log alone replays the graph.
-            return Ok(self.graph);
+            return Ok((self.graph, super::PublishedNeeds::default()));
         };
         let mut graph = std::mem::take(&mut self.graph);
         if graph.states.len() > lens.states {
@@ -1378,9 +1378,9 @@ impl SnapshotLoader {
             )));
         }
         graph.intern.index();
-        graph.rebuild_after_load()?;
         graph.clear_dirty_after_load();
-        Ok(graph)
+        let needs = graph.rebuild_after_load()?;
+        Ok((graph, needs))
     }
 }
 
