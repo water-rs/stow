@@ -1088,20 +1088,19 @@ fn materialized_marker_path(
 }
 
 fn sha256_file(path: &std::path::Path) -> stow_types::error::Result<String> {
-    let bytes =
-        std::fs::read(path).wrap_err_with(|| format!("read artifact file {}", path.display()))?;
-    Ok(hex::encode(Sha256::digest(bytes)))
+    let file = std::fs::File::open(path)
+        .wrap_err_with(|| format!("open artifact file {}", path.display()))?;
+    sha256_open_file(&file, path)
 }
 
 /// The hash of the bytes `file`, freshly opened at `path`, holds.
 fn sha256_open_file(
-    mut file: &std::fs::File,
+    file: &std::fs::File,
     path: &std::path::Path,
 ) -> stow_types::error::Result<String> {
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes)
-        .wrap_err_with(|| format!("read artifact file {}", path.display()))?;
-    Ok(hex::encode(Sha256::digest(bytes)))
+    crate::artifact_cache::sha256_open_file(file)
+        .map(|(digest, _)| digest)
+        .wrap_err_with(|| format!("read artifact file {}", path.display()))
 }
 
 /// The `-L dependency=` arguments a rustc invocation needs to load the

@@ -2074,21 +2074,27 @@ fn merge_bundle_entry_files_blocking(
         .iter()
         .map(|file| (file.sha256.as_str(), file))
         .collect();
-    let mut counter = 0u32;
+    // A damaged name may still hold the only good copy of another
+    // output. Keep every source intact until all repairs are staged.
+    let mut repairs = Vec::new();
+    let mut staging = tempfile::Builder::new();
+    staging.prefix(".merge-");
     for (name, sha256) in &needed {
-        if on_disk.get(*name) == Some(&(*sha256).to_owned()) {
+        if on_disk.get(*name).map(String::as_str) == Some(*sha256) {
             continue;
         }
-        let temp = files_dir.join(format!(".merge-{}-{counter}-{name}", std::process::id()));
-        counter += 1;
-        if let Some(source) = by_digest.get(*sha256) {
-            reflink_copy::reflink_or_copy(source, &temp).wrap_err_with(|| {
-                format!(
-                    "clone equal-digest cache file {} into {}",
-                    source.display(),
-                    temp.display()
-                )
-            })?;
+        let temp = if let Some(source) = by_digest.get(*sha256) {
+            staging
+                .make_in(&files_dir, |path| {
+                    reflink_copy::reflink_or_copy(source, path).map(|_| ())
+                })
+                .wrap_err_with(|| {
+                    format!(
+                        "clone equal-digest cache file {} into {}",
+                        source.display(),
+                        files_dir.display()
+                    )
+                })?
         } else if let Some(output) = incoming_by_digest.get(sha256) {
             let contents = bundle
                 .files
@@ -2101,8 +2107,9 @@ fn merge_bundle_entry_files_blocking(
                         output.file_name
                     )
                 })?;
-            std::fs::write(&temp, contents)
-                .wrap_err_with(|| format!("write merged cache file {}", temp.display()))?;
+            staging
+                .make_in(&files_dir, |path| std::fs::write(path, contents))
+                .wrap_err_with(|| format!("stage merged cache file {name}"))?
         } else {
             return Err(bundle_identity_conflict(
                 entry_bundle,
@@ -2111,10 +2118,14 @@ fn merge_bundle_entry_files_blocking(
                     "file {name} with sha256 {sha256} has no equal-digest source in the entry or the bundle"
                 ),
             ));
-        }
-        std::fs::rename(&temp, files_dir.join(name))
-            .wrap_err_with(|| format!("move merged cache file {} into place", temp.display()))?;
-        by_digest.insert((*sha256).to_owned(), files_dir.join(name));
+        };
+        verify_staged_output(temp.path(), sha256)?;
+        repairs.push((temp, files_dir.join(name)));
+    }
+    for (temp, destination) in repairs {
+        temp.persist(&destination)
+            .map_err(|error| error.error)
+            .wrap_err_with(|| format!("install merged cache file {}", destination.display()))?;
     }
 
     let added_outputs = incoming
@@ -3967,8 +3978,7 @@ fn staticlib_output_spec(
     })
 }
 
-/// Hash each output's source bytes — once per compile, so the local store
-/// records per-file digests without reading the staged copy again.
+/// Bind the compile's outputs before downstream units can consume them.
 pub async fn hash_local_build_outputs(
     mut outputs: Vec<LocalBuildOutput>,
 ) -> stow_types::error::Result<Vec<LocalBuildOutput>> {
@@ -4050,12 +4060,8 @@ fn write_local_build_entry_blocking(
                 output.source.display()
             )
         })?;
-        // The compile hashed the source bytes once; the staged copy is a
-        // clone of exactly those bytes, so the digest it recorded is what
-        // the entry holds.
-        let len = std::fs::metadata(&dest)
-            .wrap_err_with(|| format!("stat staged cache file {}", dest.display()))?
-            .len();
+        // The build path can change between compile finish and this copy.
+        let len = verify_staged_output(&dest, &output.sha256)?;
         size_bytes = size_bytes.saturating_add(len);
         written_outputs.push(ArtifactBundleFile {
             file_name: output.file_name.clone(),
@@ -4369,13 +4375,41 @@ fn output_file_name(path: &Path) -> stow_types::error::Result<String> {
         })
 }
 
+fn verify_staged_output(path: &Path, expected: &str) -> stow_types::error::Result<u64> {
+    let (actual, len) = sha256_file_bytes(path)?;
+    if actual != expected {
+        return Err(stow_types::stow_error!(
+            "staged output {} has SHA-256 {actual}, expected {expected}",
+            path.display()
+        ));
+    }
+    Ok(len)
+}
+
 fn sha256_file_bytes(path: &Path) -> stow_types::error::Result<(String, u64)> {
-    let bytes = std::fs::read(path)
-        .wrap_err_with(|| format!("read staged cache file {}", path.display()))?;
-    Ok((
-        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
-        bytes.len() as u64,
-    ))
+    std::fs::File::open(path)
+        .and_then(|file| sha256_open_file(&file))
+        .wrap_err_with(|| format!("read staged cache file {}", path.display()))
+}
+
+/// Digest and length of the same byte stream from a freshly opened file.
+pub fn sha256_open_file(file: &std::fs::File) -> std::io::Result<(String, u64)> {
+    use sha2::Digest as _;
+    use std::io::BufRead as _;
+    let mut reader = std::io::BufReader::new(file);
+    let mut hasher = sha2::Sha256::new();
+    let mut len = 0;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        hasher.update(chunk);
+        let read = chunk.len();
+        len += read as u64;
+        reader.consume(read);
+    }
+    Ok((hex::encode(hasher.finalize()), len))
 }
 
 async fn remove_cached_bundle_locked(
@@ -7295,6 +7329,26 @@ pub mod tests {
     }
 
     #[test]
+    fn bundle_merge_preserves_both_sources_when_cached_files_are_swapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        std::fs::create_dir(&files).unwrap();
+        let bundle = sample_bundle("aabbccddeeff0011", "a.rmeta");
+        let a = bundle.manifest.config.outputs[0].clone();
+        let mut b = a.clone();
+        b.file_name = "b.rmeta".into();
+        b.sha256 = hex::encode(sha2::Sha256::digest(b"other"));
+        std::fs::write(files.join(&a.file_name), b"other").unwrap();
+        std::fs::write(files.join(&b.file_name), b"demo-artifact").unwrap();
+        super::merge_bundle_entry_files_blocking(dir.path(), &bundle, &[a, b], "entry").unwrap();
+        assert_eq!(
+            std::fs::read(files.join("a.rmeta")).unwrap(),
+            b"demo-artifact"
+        );
+        assert_eq!(std::fs::read(files.join("b.rmeta")).unwrap(), b"other");
+    }
+
+    #[test]
     fn two_bundles_of_one_compile_key_merge_in_either_order() {
         let first = sample_bundle("aabbccddeeff0011", "libdemo-d294755568193717.rmeta");
         let second =
@@ -8457,6 +8511,18 @@ pub mod tests {
         assert_eq!(write.size_bytes, b"local-rlib-bytes".len() as u64);
 
         std::fs::write(&source, b"rewritten").expect("rewrite build output");
+        let error = super::write_local_build_entry_blocking(
+            &staging_dir,
+            &entry_dir,
+            &outputs,
+            &crate::daemon::wrapper::RustcDiagnostics::default(),
+            None,
+            true,
+        )
+        .err()
+        .expect("a replacement must match the digest recorded at compile finish");
+        assert!(error.to_string().contains("SHA-256"), "{error}");
+        assert_eq!(std::fs::read_dir(&staging_dir).unwrap().count(), 0);
         assert_eq!(
             std::fs::read(entry_dir.join("files/libdemo-def.rlib")).expect("read staged file"),
             b"local-rlib-bytes",

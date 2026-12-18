@@ -58,7 +58,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use stow_types::env_name;
 use stow_types::error::Context as _;
 use stow_types::public_cache::detect_registry_package_slot_of_path;
@@ -254,7 +253,10 @@ impl BuildScriptDaemonCache {
             ));
         }
         let key = FileStatKey::settled_from_path(path)?;
-        self.file_hashes.probe(key, || sha256_file_uncached(path))
+        self.file_hashes.probe(key, || {
+            crate::artifact_cache::sha256_open_file(&fs::File::open(path)?)
+                .map(|(digest, _)| digest)
+        })
     }
 
     /// Run `rustc -vV` strictly under `invocation_env` in `cwd`, memoized by
@@ -3827,20 +3829,6 @@ fn blake3_file_uncached(path: &Path) -> std::io::Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&mut file)?;
     Ok(hasher.finalize().to_hex().to_string())
-}
-
-fn sha256_file_uncached(path: &Path) -> std::io::Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 pub fn file_contains_any_bytes(
