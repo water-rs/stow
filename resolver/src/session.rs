@@ -350,20 +350,20 @@ impl Resolver {
         // `shim_source`: the first one placed, which is never replaced
         // under a cargo that may be executing it. A copy that finds the
         // path taken has nothing left to do.
-        let staged = tempfile::Builder::new()
+        let mut source = std::fs::File::open(&self.shim_source)
+            .with_context(|| format!("open shim {}", self.shim_source.display()))?;
+        let mut staged = tempfile::Builder::new()
             .prefix(".rustc-shim-")
-            .make_in(self.dir.path(), |staged| {
-                std::fs::copy(&self.shim_source, staged)
-            })
-            .with_context(|| {
-                format!(
-                    "copy {} into {}",
-                    self.shim_source.display(),
-                    self.dir.path().display()
-                )
-            })?;
+            .tempfile_in(self.dir.path())?;
+        std::io::copy(&mut source, &mut staged)
+            .with_context(|| format!("copy shim into {}", staged.path().display()))?;
+        staged
+            .as_file()
+            .set_permissions(source.metadata()?.permissions())?;
+        // Close the writer before another resolve can execute the shim.
+        let staged = staged.into_temp_path();
         match staged.persist_noclobber(&path) {
-            Ok(_) => Ok(path),
+            Ok(()) => Ok(path),
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(path),
             Err(error) => {
                 Err(error.error).with_context(|| format!("place shim at {}", path.display()))
