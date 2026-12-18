@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0](https://github.com/water-rs/stow/compare/v0.26.0...v0.27.0) - 2026-12-18
+
+### Fixed
+
+- *(edge)* resume backlog admission when a bounded pass leaves no dispatch work
+- *(edge)* shrink resident dependency and owner indices without changing snapshots
+- *(types)* [**breaking**] expose queue invocation requirements for publication drift checks
+- *(admin)* count completed builds in the watchdog dispatch window
+
+### Other
+
+- Merge pull request #2048 from water-rs/fix/partial-queue-drift
+
 ## [0.26.0](https://github.com/water-rs/stow/compare/v0.25.0...v0.26.0) - 2026-12-17
 
 ### Fixed

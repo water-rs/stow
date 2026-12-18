@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.4](https://github.com/water-rs/stow/compare/stow-cli/v0.24.3...stow-cli/v0.24.4) - 2026-12-18
+
+### Fixed
+
+- *(cli)* verify staged outputs and preserve every source during bundle repair
+
+### Other
+
+- *(cli)* measure Linux script progress from child creation
+
 ## [0.24.3](https://github.com/water-rs/stow/compare/stow-cli/v0.24.2...stow-cli/v0.24.3) - 2026-12-17
 
 ### Other
