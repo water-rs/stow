@@ -176,7 +176,7 @@ pub struct BuildScriptRuntime {
     #[cfg(target_os = "linux")]
     slots: tokio::sync::Semaphore,
     #[cfg(all(test, target_os = "linux"))]
-    admitted: tokio::sync::Notify,
+    script_spawned: tokio::sync::Notify,
     // Every cache served by this process sees the same system include tree.
     #[cfg(target_os = "linux")]
     linux_system_headers: Mutex<Option<LinuxSystemHeadersMemo>>,
@@ -189,7 +189,7 @@ impl Default for BuildScriptRuntime {
             exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
             linux_system_headers: Mutex::default(),
             #[cfg(test)]
-            admitted: tokio::sync::Notify::new(),
+            script_spawned: tokio::sync::Notify::new(),
             slots: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, usize::from),
             ),
@@ -3276,8 +3276,6 @@ async fn run_confined_build_script(
         .acquire()
         .await
         .expect("the daemon never closes sandbox admission");
-    #[cfg(all(test, target_os = "linux"))]
-    runtime.admitted.notify_one();
     let out_dir_for_prepare = prepared.out_dir.clone();
     let out_dir_backup =
         match smol::unblock(move || OutDirBackup::prepare(&out_dir_for_prepare)).await {
@@ -3289,14 +3287,9 @@ async fn run_confined_build_script(
             }
         };
 
-    let result = run_confined_in_prepared_out_dir(
-        prepared,
-        toolchain,
-        output_roots,
-        real_exe_str,
-        &runtime.exec_write_gate,
-    )
-    .await;
+    let result =
+        run_confined_in_prepared_out_dir(prepared, toolchain, output_roots, real_exe_str, runtime)
+            .await;
     let succeeded_cleanly = matches!(
         &result,
         ConfinedRunResult::Executed {
@@ -3333,7 +3326,7 @@ async fn run_confined_in_prepared_out_dir(
     toolchain: &BuildToolchain,
     output_roots: &OutputRoots,
     real_exe_str: String,
-    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
+    runtime: &BuildScriptRuntime,
 ) -> ConfinedRunResult {
     use heel::{
         DenyAll, ProcessIsolation, Sandbox, SandboxConfigBuilder, SecurityConfig, StdioConfig,
@@ -3361,7 +3354,8 @@ async fn run_confined_in_prepared_out_dir(
     // `Sandbox::with_config` starts the persistent `heel` runner child via
     // `Command::spawn` with `pre_exec` (forcing `fork` + `execve` inside the
     // daemon), so serialize it against concurrent executable writes (`stow#1933`).
-    let sandbox = match exec_write_gate
+    let sandbox = match runtime
+        .exec_write_gate
         .spawn_process_async(Sandbox::with_config(builder.build()))
         .await
     {
@@ -3400,7 +3394,8 @@ async fn run_confined_in_prepared_out_dir(
         };
     };
 
-    let mut child = match exec_write_gate
+    let mut child = match runtime
+        .exec_write_gate
         .spawn_process_async(
             sandbox
                 .command(real_exe_str)
@@ -3420,6 +3415,8 @@ async fn run_confined_in_prepared_out_dir(
             };
         }
     };
+    #[cfg(all(test, target_os = "linux"))]
+    runtime.script_spawned.notify_one();
     collect_confined_child_output(&mut child, recorder).await
 }
 
@@ -5254,9 +5251,9 @@ mod tests {
         }
     }
 
-    // The cold lookup includes a system tree scan. CI run 49061154469
-    // measured 84.198 s for a successful cold burst. Once a permit is
-    // acquired, the ordinary script progress deadline applies.
+    // CI run 49061154469 measured 84.198 s for a successful cold burst.
+    // The permit precedes sandbox setup. Start the script deadline
+    // only when the first sandbox has spawned its child.
     #[cfg(target_os = "linux")]
     async fn first_script_progress<T>(
         runtime: &super::BuildScriptRuntime,
@@ -5268,13 +5265,13 @@ mod tests {
         tokio::pin!(progress);
         tokio::select! {
             result = &mut progress => return result,
-            admitted = timeout(Duration::from_secs(85), runtime.admitted.notified()) => {
-                admitted.expect("no sandbox admission within 85 s of cold lookup");
+            ready = timeout(Duration::from_secs(85), runtime.script_spawned.notified()) => {
+                ready.expect("no child spawned within 85 s of cold lookup");
             }
         }
         timeout(Duration::from_secs(60), progress)
             .await
-            .expect("no script progress within 60 s of admission")
+            .expect("no script progress within 60 s of spawn")
     }
 
     #[cfg(target_os = "linux")]
