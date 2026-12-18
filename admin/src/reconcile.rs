@@ -29,7 +29,6 @@ use stow_types::api::{
     AdminInFlight, AdminIndexSlice, AdminStatus, QueueSelector, QueueTask, QueueTaskStatus,
     WorkflowRunComplete,
 };
-use stow_types::ci::WorkflowRunDetails;
 use stow_types::identity::{TargetTriple, WireRustcVersion};
 use stow_types::index::{ArtifactIndex, ArtifactIndexRow, index_tag};
 use stow_types::records::{BuildRun, missing_records_error, parse_run_title, records_tag};
@@ -37,6 +36,7 @@ use stow_types::registry::cache_repository;
 use stow_types::transient::Backoff;
 use stow_types::trusted_builder::{INDEX_WORKFLOW_FILE, ReleaseTag, TrustedWorkflow};
 use time::OffsetDateTime;
+#[cfg(test)]
 use time::format_description::well_known::Rfc3339;
 use zenwave::{Client, ResponseExt};
 
@@ -46,11 +46,8 @@ use crate::{Edge, github, index_cmd, queue};
 /// and per-slice published-drift probes.
 pub const RECONCILE_CONCURRENCY: usize = 16;
 
-/// Minimum `claimed_at` age before watchdog reconciliation probes an
-/// `in_flight` row (stow#1817). Fresh dispatches settle through the normal
-/// `workflow_run` `completed` webhook without racing GHCR records pulls and
-/// duplicate `complete-run` DO requests; any lost completion is picked up on
-/// the next watchdog cycle well ahead of the stale-dispatch lease.
+/// Give the scheduler alarm time to bind a new claim and settle a fresh
+/// completion. A long-running build can have an old claim and a new result.
 pub const RECONCILE_IN_FLIGHT_MIN_AGE: Duration = Duration::from_secs(120);
 
 /// Maximum rows sampled per verified GHCR index slice in one watchdog cycle.
@@ -70,7 +67,7 @@ const CURSOR_FILE_NAME: &str = "reconcile-published-cursor.json";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeOutcome {
     /// Workflow run record returned with HTTP 200.
-    Found(WorkflowRunDetails),
+    Found(WireRunDetails),
     /// Workflow run does not exist (HTTP 404).
     Missing,
     /// Authentication or authorization failure (HTTP 401/403 non-rate-limit).
@@ -105,6 +102,7 @@ pub enum DriftKind {
     RunApiError,
     RunTransportError,
     RunIdentityMismatch,
+    InvalidClaimTime,
     RecordsVerificationFailed,
     RecordsTransportError,
     CompletionApplyFailed,
@@ -273,8 +271,10 @@ impl GitHubRunProber {
     }
 }
 
-#[derive(Deserialize)]
-struct WireRunDetails {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WireRunDetails {
+    #[serde(with = "time::serde::rfc3339")]
+    updated_at: OffsetDateTime,
     id: u64,
     display_title: String,
     status: String,
@@ -327,17 +327,7 @@ impl RunProber for GitHubRunProber {
                 Ok(wire) if wire.run_attempt == 0 => ProbeOutcome::TransportError(format!(
                     "GitHub returned invalid run_attempt 0 for run {run_id}"
                 )),
-                Ok(wire) => ProbeOutcome::Found(WorkflowRunDetails {
-                    id: wire.id,
-                    display_title: wire.display_title,
-                    status: wire.status,
-                    conclusion: wire.conclusion,
-                    run_attempt: wire.run_attempt,
-                    path: wire.path,
-                    event: wire.event,
-                    head_branch: wire.head_branch,
-                    html_url: wire.html_url,
-                }),
+                Ok(wire) => ProbeOutcome::Found(wire),
                 Err(error) => {
                     ProbeOutcome::TransportError(format!("decode run {run_id} JSON: {error}"))
                 }
@@ -535,7 +525,7 @@ impl QueueProbe for EdgeReconcileClient<'_> {
     }
 }
 
-fn conclusion_error(run: &WorkflowRunDetails) -> String {
+fn conclusion_error(run: &WireRunDetails) -> String {
     format!(
         "workflow run concluded `{}`{}",
         run.conclusion.as_deref().unwrap_or("<none>"),
@@ -554,7 +544,7 @@ enum InFlightStep {
 
 async fn settle_completed_run(
     row: &AdminInFlight,
-    run: &WorkflowRunDetails,
+    run: &WireRunDetails,
     verifier: &impl RecordsVerifier,
     applier: &impl CompletionApplier,
     dry_run: bool,
@@ -650,6 +640,7 @@ async fn check_one_in_flight(
     verifier: &impl RecordsVerifier,
     applier: &impl CompletionApplier,
     dry_run: bool,
+    cutoff: OffsetDateTime,
 ) -> InFlightStep {
     let Some(raw_run_id) = row.github_run_id.as_deref() else {
         // Unbound dispatch: never guess or search by title/time window.
@@ -736,6 +727,7 @@ async fn check_one_in_flight(
 
     match run.status.as_str() {
         "queued" | "in_progress" | "waiting" | "pending" | "requested" => InFlightStep::StillActive,
+        "completed" if run.updated_at > cutoff => InFlightStep::StillActive,
         "completed" => settle_completed_run(row, &run, verifier, applier, dry_run).await,
         other => InFlightStep::Finding(DriftFinding {
             kind: DriftKind::RunIdentityMismatch,
@@ -745,17 +737,6 @@ async fn check_one_in_flight(
             ),
         }),
     }
-}
-
-fn is_within_in_flight_grace(claimed_at: &str, now: OffsetDateTime, min_age: Duration) -> bool {
-    if min_age.is_zero() {
-        return false;
-    }
-    let Ok(claimed) = OffsetDateTime::parse(claimed_at, &Rfc3339) else {
-        return false;
-    };
-    let min_age = time::Duration::try_from(min_age).unwrap_or(time::Duration::MAX);
-    (now - claimed) < min_age
 }
 
 /// Reconcile ONLY the current `in_flight` rows directly by persisted run id
@@ -784,7 +765,7 @@ pub async fn reconcile_in_flight(
 
 /// Reconcile `in_flight` rows whose `claimed_at` is at least `min_age` older
 /// than `now`, treating younger bound rows as still active without probing
-/// GitHub or GHCR so normal `workflow_run` webhooks settle without racing.
+/// GitHub or GHCR. Leave recent completions to normal batch settlement.
 #[expect(
     clippy::too_many_arguments,
     reason = "reconciliation takes explicit seams and clock/grace parameters for deterministic tests"
@@ -799,12 +780,27 @@ pub async fn reconcile_in_flight_at(
     min_age: Duration,
     report: &mut ReconcileReport,
 ) {
+    let cutoff = now - min_age;
     let mut eligible = Vec::with_capacity(in_flight.len());
     for row in in_flight {
         if row.github_run_id.is_none() {
             continue;
         }
-        if is_within_in_flight_grace(&row.claimed_at, now, min_age) {
+        // The scheduler's format_utc emits a SQLite timestamp in UTC.
+        let Ok(claimed) = time::PrimitiveDateTime::parse(
+            &row.claimed_at,
+            time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]"),
+        ) else {
+            report.findings.push(DriftFinding {
+                kind: DriftKind::InvalidClaimTime,
+                summary: format!(
+                    "task {} has invalid claim time {:?}",
+                    row.task_id, row.claimed_at
+                ),
+            });
+            continue;
+        };
+        if claimed.assume_utc() > cutoff {
             report.still_active += 1;
             continue;
         }
@@ -812,7 +808,7 @@ pub async fn reconcile_in_flight_at(
     }
 
     let results: Vec<InFlightStep> = futures_util::stream::iter(eligible)
-        .map(|row| check_one_in_flight(row, prober, verifier, applier, dry_run))
+        .map(|row| check_one_in_flight(row, prober, verifier, applier, dry_run, cutoff))
         .buffer_unordered(RECONCILE_CONCURRENCY)
         .collect()
         .await;
@@ -1142,7 +1138,6 @@ mod tests {
         AdminInFlight, AdminIndexSlice, QueueTask, QueueTaskStatus, TaskLane, WorkflowRunComplete,
     };
     use stow_types::artifact::{ArtifactKind, RustCrateType};
-    use stow_types::ci::WorkflowRunDetails;
     use stow_types::identity::{
         CMetadata, CrateName, CrateVersion, DependencyCMetadataJson, FeaturesJson, TargetTriple,
         WireRustcVersion,
@@ -1346,8 +1341,9 @@ mod tests {
         task_id: &str,
         status: &str,
         conclusion: Option<&str>,
-    ) -> WorkflowRunDetails {
-        WorkflowRunDetails {
+    ) -> WireRunDetails {
+        WireRunDetails {
+            updated_at: OffsetDateTime::UNIX_EPOCH,
             id: run_id,
             display_title: format!("{RUSTC}-{task_id}"),
             status: status.to_owned(),
@@ -2194,40 +2190,27 @@ mod tests {
         let fresh_task = "fresh-task";
         let old_task = "old-task";
         let bad_ts_task = "bad-ts-task";
+        let mut recent = run_details(104, "recent", "completed", Some("success"));
+        recent.updated_at = now - time::Duration::seconds(9);
+        let mut boundary = run_details(102, old_task, "completed", Some("success"));
+        boundary.updated_at = now - RECONCILE_IN_FLIGHT_MIN_AGE;
         let in_flight = vec![
-            in_flight_row(fresh_task, Some(101), 1, "2026-12-02T16:59:00Z"),
-            in_flight_row(old_task, Some(102), 2, "2026-12-02T16:57:00Z"),
+            in_flight_row("recent", Some(104), 4, "2026-12-02 16:45:00"),
+            in_flight_row(fresh_task, Some(101), 1, "2026-12-02 16:59:00"),
+            in_flight_row(old_task, Some(102), 2, "2026-12-02 16:57:00"),
             in_flight_row(bad_ts_task, Some(103), 3, "not-a-timestamp"),
         ];
         let prober = StubProber::new(HashMap::from([
-            (
-                101,
-                ProbeOutcome::Found(run_details(101, fresh_task, "completed", Some("success"))),
-            ),
-            (
-                102,
-                ProbeOutcome::Found(run_details(102, old_task, "completed", Some("success"))),
-            ),
-            (
-                103,
-                ProbeOutcome::Found(run_details(103, bad_ts_task, "completed", Some("success"))),
-            ),
+            (102, ProbeOutcome::Found(boundary)),
+            (104, ProbeOutcome::Found(recent)),
         ]));
         let verifier = StubVerifier {
-            outcomes: HashMap::from([
-                (
-                    old_task.to_owned(),
-                    RecordsCheckOutcome::Verified {
-                        signed_digest: "sha256:aaa".to_owned(),
-                    },
-                ),
-                (
-                    bad_ts_task.to_owned(),
-                    RecordsCheckOutcome::Verified {
-                        signed_digest: "sha256:bbb".to_owned(),
-                    },
-                ),
-            ]),
+            outcomes: HashMap::from([(
+                old_task.to_owned(),
+                RecordsCheckOutcome::Verified {
+                    signed_digest: "sha256:aaa".to_owned(),
+                },
+            )]),
         };
         let applier = RecordingApplier::new();
         let mut report = ReconcileReport::default();
@@ -2244,20 +2227,17 @@ mod tests {
         )
         .await;
 
-        assert_eq!(report.still_active, 1);
+        assert_eq!(report.still_active, 2);
         assert_eq!(report.in_flight_checked, 2);
-        assert_eq!(report.applied.len(), 2);
-        assert!(report.applied.contains(&old_task.to_owned()));
-        assert!(report.applied.contains(&bad_ts_task.to_owned()));
-        assert_eq!(report.findings, Vec::new());
-        let checked_runs = prober.probed_ids.lock().expect("lock").clone();
-        assert!(!checked_runs.contains(&101));
-        assert!(checked_runs.contains(&102));
-        assert!(checked_runs.contains(&103));
-        let applied_ids: HashSet<String> = applier.take().into_iter().map(|r| r.task_id).collect();
-        assert!(!applied_ids.contains(fresh_task));
-        assert!(applied_ids.contains(old_task));
-        assert!(applied_ids.contains(bad_ts_task));
+        assert_eq!(report.applied, [old_task]);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, DriftKind::InvalidClaimTime);
+        let mut checked_ids = prober.probed_ids.lock().unwrap().clone();
+        checked_ids.sort_unstable();
+        assert_eq!(checked_ids, [102, 104]);
+        let completions = applier.take();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].task_id, old_task);
     }
 
     #[tokio::test]
@@ -2290,7 +2270,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct ConcurrencyTrackingProber {
-            runs: HashMap<u64, WorkflowRunDetails>,
+            runs: HashMap<u64, WireRunDetails>,
             active: AtomicUsize,
             max_active: AtomicUsize,
             probed: Mutex<Vec<u64>>,
@@ -2322,10 +2302,10 @@ mod tests {
             let rustc = rustcs[(i % 3) as usize];
             let claimed_at = if i < 100 {
                 // 60s old -> inside the 120s grace window.
-                "2026-12-02T16:59:00Z"
+                "2026-12-02 16:59:00"
             } else {
                 // 300s old -> eligible for reconciliation.
-                "2026-12-02T16:55:00Z"
+                "2026-12-02 16:55:00"
             };
             let mut row = in_flight_row(&task_id, Some(run_id), i + 1, claimed_at);
             row.rustc_version = WireRustcVersion::parse(rustc).expect("rustc");
