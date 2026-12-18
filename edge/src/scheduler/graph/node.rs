@@ -149,6 +149,14 @@ impl Flags {
         self.has(Self::HOST)
     }
 
+    pub(super) const fn spelling(self) -> super::ExplicitSpelling {
+        if self.explicit() {
+            super::ExplicitSpelling::KeysApart
+        } else {
+            super::ExplicitSpelling::KeysAsNative
+        }
+    }
+
     pub(super) const fn explicit(self) -> bool {
         self.has(Self::EXPLICIT)
     }

@@ -836,22 +836,60 @@ pub async fn reconcile_in_flight_at(
     }
 }
 
+struct PublishedProbe {
+    slice_key: String,
+    task_ids: Vec<String>,
+    index: ArtifactIndex,
+}
+
+impl PublishedProbe {
+    // A sampled row selects a task. Its other required shapes can be
+    // anywhere in the same signed slice, including outside this batch.
+    fn covered_tasks<'a>(
+        &self,
+        tasks: &'a [QueueTask],
+    ) -> stow_types::error::Result<Vec<&'a QueueTask>> {
+        let held: HashMap<_, _> = tasks
+            .iter()
+            .filter(|task| task.status != QueueTaskStatus::Completed)
+            .map(|task| (task.task_id.as_str(), task))
+            .collect();
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: std::collections::HashSet<_> =
+            held.values().map(|task| &task.crate_name).collect();
+        let covered = crate::manual::covered_slice_nodes(
+            self.index
+                .rows
+                .iter()
+                .filter(|row| names.contains(&row.crate_name)),
+            &self.index.header.target,
+            &self.index.header.rustc_version,
+            |id| held.get(id).map_or_default(|task| task.explicit_spelling),
+            self.index
+                .local_programs
+                .iter()
+                .filter(|program| names.contains(&program.node.crate_name)),
+        )?;
+        Ok(covered
+            .iter()
+            .filter_map(|id| held.get(id.as_str()).copied())
+            .collect())
+    }
+}
+
 fn fold_published_probe_results(
-    pending_probes: Vec<(String, Vec<String>)>,
+    pending_probes: Vec<PublishedProbe>,
     probe_results: Vec<stow_types::error::Result<Vec<QueueTask>>>,
     report: &mut ReconcileReport,
 ) {
-    for ((slice_key, task_ids), result) in pending_probes.into_iter().zip(probe_results) {
+    for (probe, result) in pending_probes.into_iter().zip(probe_results) {
+        let slice_key = &probe.slice_key;
         match result {
-            Ok(tasks) => {
-                let by_id: HashMap<&str, &QueueTask> = tasks
-                    .iter()
-                    .map(|task| (task.task_id.as_str(), task))
-                    .collect();
-                for task_id in &task_ids {
-                    if let Some(task) = by_id.get(task_id.as_str())
-                        && task.status != QueueTaskStatus::Completed
-                    {
+            Ok(tasks) => match probe.covered_tasks(&tasks) {
+                Ok(covered) => {
+                    for task in covered {
                         report.findings.push(DriftFinding {
                             kind: DriftKind::PublishedQueueDrift,
                             summary: format!(
@@ -862,7 +900,11 @@ fn fold_published_probe_results(
                         });
                     }
                 }
-            }
+                Err(error) => report.findings.push(DriftFinding {
+                    kind: DriftKind::IndexSliceVerificationFailed,
+                    summary: format!("{slice_key}: invalid published coverage: {error}"),
+                }),
+            },
             Err(error) => {
                 report.findings.push(DriftFinding {
                     kind: DriftKind::IndexSliceVerificationFailed,
@@ -933,7 +975,7 @@ pub async fn reconcile_published_drift(
         .await;
 
     let mut active_index_publish: Option<bool> = None;
-    let mut pending_probes: Vec<(String, Vec<String>)> = Vec::new();
+    let mut pending_probes = Vec::new();
     for (slice, outcome) in slices.iter().zip(loaded) {
         let slice_key = format!("{}/{}", slice.target, slice.rustc_version);
         if let Some(staged) = slice.staged_generation {
@@ -1009,13 +1051,17 @@ pub async fn reconcile_published_drift(
         }
         report.rows_sampled += task_ids.len();
         if !task_ids.is_empty() {
-            pending_probes.push((slice_key, task_ids));
+            pending_probes.push(PublishedProbe {
+                slice_key,
+                task_ids,
+                index,
+            });
         }
     }
 
     let probe_results: Vec<stow_types::error::Result<Vec<QueueTask>>> =
         futures_util::stream::iter(&pending_probes)
-            .map(|(_, task_ids)| queue_probe.probe_tasks(task_ids))
+            .map(|probe| queue_probe.probe_tasks(&probe.task_ids))
             .buffered(RECONCILE_CONCURRENCY)
             .collect()
             .await;
@@ -1995,9 +2041,39 @@ mod tests {
             updated_at: "2026-11-29 00:00:00".to_owned(),
             blocked_by: None,
             host_side: false,
+            explicit_spelling: stow_types::public_cache::ExplicitSpelling::KeysAsNative,
             value: "1.0".to_owned(),
             demand: 0,
         }
+    }
+
+    #[test]
+    fn partial_withdrawals_are_not_published_queue_drift() {
+        let index = sample_index(1, 1);
+        let id = index.row_task_id(&index.rows[0]).unwrap();
+        let mut task = sample_queue_task(&id, QueueTaskStatus::Pending);
+        let mut probe = PublishedProbe {
+            slice_key: TARGET.into(),
+            task_ids: vec![id],
+            index,
+        };
+        let served = |probe: &PublishedProbe, task: &QueueTask| {
+            probe.covered_tasks(std::slice::from_ref(task)).unwrap() == [task]
+        };
+        assert!(!served(&probe, &task));
+        let mut row = probe.index.rows[0].clone();
+        row.unit_shape.kind = UnitKind::Unlinked;
+        probe.index.rows.push(row.clone());
+        assert!(served(&probe, &task));
+        task.explicit_spelling = stow_types::public_cache::ExplicitSpelling::KeysApart;
+        assert!(!served(&probe, &task));
+        row.unit_shape.invocation = UnitInvocation::Target;
+        probe.index.rows.push(row.clone());
+        row.unit_shape.kind = UnitKind::Linked;
+        probe.index.rows.push(row);
+        assert!(served(&probe, &task));
+        probe.index.rows.remove(0);
+        assert!(!served(&probe, &task));
     }
 
     /// Regression: published-state drift is strictly read-only, uses a bounded
@@ -2005,7 +2081,11 @@ mod tests {
     /// and still-pending published rows without scanning the full queue.
     #[tokio::test]
     async fn published_state_drift_is_read_only_with_bounded_per_slice_cursor() {
-        let index = sample_index(12, 5);
+        let mut index = sample_index(12, 5);
+        for at in [1, 3] {
+            index.rows[at].crate_name = index.rows[at + 1].crate_name.clone();
+            index.rows[at].unit_shape.kind = UnitKind::Unlinked;
+        }
         let id0 = index.row_task_id(&index.rows[0]).expect("id0");
         let id2 = index.row_task_id(&index.rows[2]).expect("id2");
         let id4 = index.row_task_id(&index.rows[4]).expect("id4");
@@ -2021,11 +2101,17 @@ mod tests {
                 ),
                 (
                     id2.clone(),
-                    sample_queue_task(&id2, QueueTaskStatus::Pending),
+                    QueueTask {
+                        crate_name: CrateName::parse("crate2").unwrap(),
+                        ..sample_queue_task(&id2, QueueTaskStatus::Pending)
+                    },
                 ),
                 (
                     id4.clone(),
-                    sample_queue_task(&id4, QueueTaskStatus::Failed),
+                    QueueTask {
+                        crate_name: CrateName::parse("crate4").unwrap(),
+                        ..sample_queue_task(&id4, QueueTaskStatus::Failed)
+                    },
                 ),
             ]),
             batches: Mutex::new(Vec::new()),
@@ -2044,7 +2130,7 @@ mod tests {
             report.findings.iter().filter(|f| f.kind == kind).count()
         };
 
-        // Pass 1: samples rows [0, 1] (limit 2). id0 is Completed -> no queue drift, only gen + staged drift.
+        // Row 1 is complete with row 2, outside the sample. Row 0 is completed.
         let mut r1 = ReconcileReport::default();
         reconcile_published_drift(
             &slices,
@@ -2059,9 +2145,9 @@ mod tests {
         .await;
         assert_eq!(r1.rows_sampled, 2);
         assert_eq!(count_kind(&r1, DriftKind::IndexGenerationDrift), 2);
-        assert_eq!(count_kind(&r1, DriftKind::PublishedQueueDrift), 0);
+        assert_eq!(count_kind(&r1, DriftKind::PublishedQueueDrift), 1);
 
-        // Pass 2: samples rows [2, 3]. id2 is Pending -> PublishedQueueDrift!
+        // Rows 2 and 3 each have their other shape outside the sample.
         let mut r2 = ReconcileReport::default();
         reconcile_published_drift(
             &slices,
@@ -2075,7 +2161,7 @@ mod tests {
         )
         .await;
         assert_eq!(r2.rows_sampled, 2);
-        assert_eq!(count_kind(&r2, DriftKind::PublishedQueueDrift), 1);
+        assert_eq!(count_kind(&r2, DriftKind::PublishedQueueDrift), 2);
 
         // Pass 3: samples row [4] and wraps cursor back to 0. id4 is Failed -> PublishedQueueDrift!
         let mut r3 = ReconcileReport::default();
