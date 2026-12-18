@@ -873,11 +873,20 @@ mod linux {
         let Some(fuse_parent) = staged.parent() else {
             return false;
         };
-        let Ok(tmp) = tempfile::Builder::new()
-            .prefix(".stow-cow-vis-")
-            .make_in(backing_parent, |tmp_path| {
-                std::fs::rename(backing_staged, tmp_path)
-            })
+        let Ok(tmp) =
+            tempfile::Builder::new()
+                .prefix(".stow-cow-vis-")
+                .make_in(backing_parent, |tmp_path| {
+                    use rustix::fs::{CWD, renameat_with};
+                    renameat_with(
+                        CWD,
+                        backing_staged,
+                        CWD,
+                        tmp_path,
+                        rustix::fs::RenameFlags::NOREPLACE,
+                    )
+                    .map_err(io::Error::from)
+                })
         else {
             return false;
         };

@@ -2086,7 +2086,7 @@ fn merge_bundle_entry_files_blocking(
         let temp = if let Some(source) = by_digest.get(*sha256) {
             staging
                 .make_in(&files_dir, |path| {
-                    reflink_copy::reflink_or_copy(source, path).map(|_| ())
+                    crate::inject::clone_or_copy_new(source, path).map(|_| ())
                 })
                 .wrap_err_with(|| {
                     format!(
@@ -2095,6 +2095,7 @@ fn merge_bundle_entry_files_blocking(
                         files_dir.display()
                     )
                 })?
+                .into_temp_path()
         } else if let Some(output) = incoming_by_digest.get(sha256) {
             let contents = bundle
                 .files
@@ -2107,9 +2108,12 @@ fn merge_bundle_entry_files_blocking(
                         output.file_name
                     )
                 })?;
-            staging
-                .make_in(&files_dir, |path| std::fs::write(path, contents))
-                .wrap_err_with(|| format!("stage merged cache file {name}"))?
+            let mut file = staging
+                .tempfile_in(&files_dir)
+                .wrap_err_with(|| format!("stage merged cache file {name}"))?;
+            std::io::Write::write_all(&mut file, contents)
+                .wrap_err_with(|| format!("write merged cache file {name}"))?;
+            file.into_temp_path()
         } else {
             return Err(bundle_identity_conflict(
                 entry_bundle,
@@ -2119,7 +2123,7 @@ fn merge_bundle_entry_files_blocking(
                 ),
             ));
         };
-        verify_staged_output(temp.path(), sha256)?;
+        verify_staged_output(&temp, sha256)?;
         repairs.push((temp, files_dir.join(name)));
     }
     for (temp, destination) in repairs {

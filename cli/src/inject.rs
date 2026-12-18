@@ -822,6 +822,30 @@ fn replace_output<F>(
     Ok(file)
 }
 
+/// The destination is a candidate name from tempfile. A failed clone
+/// must never turn a name collision into a truncating copy.
+pub fn clone_or_copy_new(
+    source: &std::path::Path,
+    staged: &std::path::Path,
+) -> std::io::Result<Option<u64>> {
+    match reflink_copy::reflink(source, staged) {
+        Ok(()) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => copy_new(source, staged).map(Some),
+    }
+}
+
+fn copy_new(source: &std::path::Path, staged: &std::path::Path) -> std::io::Result<u64> {
+    let mut input = std::fs::File::open(source)?;
+    let mut output = std::fs::File::create_new(staged)?;
+    // make_in takes ownership only after its callback succeeds.
+    let mut cleanup = tempfile::TempPath::try_from_path(staged)?;
+    let copied = std::io::copy(&mut input, &mut output)?;
+    output.set_permissions(input.metadata()?.permissions())?;
+    cleanup.disable_cleanup(true);
+    Ok(copied)
+}
+
 /// Clone `source` (APFS `clonefile`, Linux `FICLONE`, optional Linux FUSE
 /// virtual copy-on-write, else a byte copy) to a uniquely named file beside
 /// `destination`, not yet visible at it, for [`serve_output`] to place. The
@@ -835,7 +859,7 @@ pub fn stage_clone(
 
 /// Like [`stage_clone`], acquiring `exec_write_gate` while the staged file may
 /// hold an open writable descriptor (`try_virtual_clone` fallback, `reflink`,
-/// or `std::fs::copy`) when materializing an executable file inside a
+/// or a byte copy) when materializing an executable file inside a
 /// multi-threaded daemon on Unix (`ETXTBSY`).
 pub fn stage_clone_gated(
     source: &std::path::Path,
@@ -850,10 +874,7 @@ pub fn stage_clone_gated(
         if crate::fuse_cow::try_virtual_clone(source, staged)? {
             return Ok(None);
         }
-        if reflink_copy::reflink(source, staged).is_ok() {
-            return Ok(None);
-        }
-        std::fs::copy(source, staged).map(Some)
+        clone_or_copy_new(source, staged)
     };
     tempfile::Builder::new()
         .prefix(".stow-stage-")
@@ -1227,6 +1248,62 @@ mod tests {
     };
     use crate::artifact_cache::CachedArtifactBundle;
     use crate::rustc_args::ParsedRustcArgs;
+
+    #[test]
+    fn staging_never_overwrites_an_occupied_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let occupied = dir.path().join("occupied");
+        std::fs::write(&source, b"second").unwrap();
+        std::fs::write(&occupied, b"first").unwrap();
+        for error in [
+            super::clone_or_copy_new(&source, &occupied).unwrap_err(),
+            super::copy_new(&source, &occupied).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"first");
+        let fresh = dir.path().join("fresh");
+        assert_eq!(super::copy_new(&source, &fresh).unwrap(), 6);
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"second");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_staging_releases_only_its_own_name_and_preserves_executable_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        // A directory opens for reading but cannot supply file contents.
+        assert!(super::copy_new(dir.path(), &staged).is_err());
+        assert!(!staged.exists());
+        let executable = dir.path().join("executable");
+        std::fs::write(&executable, b"build script").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o751)).unwrap();
+        super::copy_new(&executable, &staged).unwrap();
+        assert_eq!(
+            staged.metadata().unwrap().permissions(),
+            executable.metadata().unwrap().permissions()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_leaves_a_sibling_symlink_and_its_target_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let sibling = dir.path().join("sibling");
+        let link = dir.path().join("link");
+        std::fs::write(&source, b"incoming").unwrap();
+        std::fs::write(&sibling, b"existing").unwrap();
+        std::os::unix::fs::symlink(&sibling, &link).unwrap();
+        assert_eq!(
+            super::clone_or_copy_new(&source, &link).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"existing");
+    }
 
     /// `ParsedRustcArgs` fixture for the semantic-bundle test: an `itoa` lib
     /// unit whose `-C metadata` (`expected`) deliberately differs from the
