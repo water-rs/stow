@@ -1,4 +1,4 @@
-//! Dependency edges as flat `u32` arrays (stow#878): the forward
+//! Dependency edges as flat arrays (stow#878): the forward
 //! edges of every node occupy one indexed span, and the
 //! reverse index — dependents of a node, for the publish flip and the
 //! failure block — is a CSR (offsets plus owners) rebuilt in one
@@ -14,6 +14,32 @@ use orx_split_vec::{Collection, PinnedVec};
 use super::arena::Arena;
 use crate::errors::QueueError;
 
+/// Index into the resident node arena. Even if nodes alone filled the
+/// isolate, their indices would fit in three bytes. Snapshot IDs stay u32.
+#[derive(Debug, Clone, Copy, Default)]
+struct NodeId([u8; 3]);
+
+const _: () = assert!(
+    stow_types::do_budgets::ISOLATE_MEMORY_BYTES / stow_types::do_budgets::GRAPH_NODE_BYTES as u64
+        <= 1 << (size_of::<NodeId>() * 8)
+);
+
+impl NodeId {
+    fn new(id: u32) -> Result<Self, QueueError> {
+        let [a, b, c, 0] = id.to_le_bytes() else {
+            return Err(QueueError::Invariant(format!(
+                "edge node index {id} exceeds 24 bits"
+            )));
+        };
+        Ok(Self([a, b, c]))
+    }
+
+    const fn get(self) -> u32 {
+        let [a, b, c] = self.0;
+        u32::from_le_bytes([a, b, c, 0])
+    }
+}
+
 /// Bit of an edge's byte that records the edge is met.
 const MET: u8 = 1 << 7;
 
@@ -24,7 +50,7 @@ const REBUILD_FLOOR: usize = 8_192;
 #[derive(Debug, Default)]
 pub(super) struct Edges {
     /// Dep node of each edge.
-    dep: Arena<u32>,
+    dep: Arena<NodeId>,
     /// The 4-bit mask of unit shapes the edge requires, with
     /// [`MET`] set once the dep's published shapes cover it.
     flags: Arena<u8>,
@@ -32,7 +58,7 @@ pub(super) struct Edges {
     /// nodes past the end have no CSR entries.
     offsets: Arena<u32>,
     /// Owners of the edges onto each dep, grouped by dep.
-    owners: Arena<u32>,
+    owners: Arena<NodeId>,
     /// `(dep, owner)` of every edge pushed since the last rebuild.
     overlay: BTreeSet<(u32, u32)>,
 }
@@ -55,8 +81,7 @@ impl Edges {
     ) -> Result<u32, QueueError> {
         let at = u32::try_from(self.dep.len())
             .map_err(|_| QueueError::Invariant("edge count overflows u32".into()))?;
-        self.dep.push(dep);
-        self.flags.push(required | if met { MET } else { 0 });
+        self.load(dep, required | if met { MET } else { 0 })?;
         self.overlay.insert((dep, owner));
         Ok(at)
     }
@@ -72,13 +97,14 @@ impl Edges {
 
     /// Append an edge from a snapshot row; the reverse index is
     /// rebuilt after the load.
-    pub(super) fn load(&mut self, dep: u32, flags: u8) {
-        self.dep.push(dep);
+    pub(super) fn load(&mut self, dep: u32, flags: u8) -> Result<(), QueueError> {
+        self.dep.push(NodeId::new(dep)?);
         self.flags.push(flags);
+        Ok(())
     }
 
     pub(super) fn dep(&self, edge: usize) -> u32 {
-        self.dep[edge]
+        self.dep[edge].get()
     }
 
     pub(super) fn required(&self, edge: usize) -> u8 {
@@ -116,7 +142,7 @@ impl Edges {
         };
         self.owners
             .iter_over(base)
-            .copied()
+            .map(|id| id.get())
             .chain(
                 self.overlay
                     .range((dep, 0)..=(dep, u32::MAX))
@@ -145,16 +171,18 @@ impl Edges {
         }
         for (_, start, len) in spans.clone() {
             for &dep in self.dep.iter_over(start..start + len) {
-                self.offsets[dep as usize + 1] += 1;
+                self.offsets[dep.get() as usize + 1] += 1;
             }
         }
         for at in 1..self.offsets.len() {
             self.offsets[at] += self.offsets[at - 1];
         }
-        self.owners.resize(self.offsets[nodes] as usize, 0);
+        self.owners
+            .resize(self.offsets[nodes] as usize, NodeId::default());
         for (owner, start, len) in spans {
+            let owner = NodeId::new(owner).expect("resident owner fits the node arena");
             for &dep in self.dep.iter_over(start..start + len) {
-                let slot = &mut self.offsets[dep as usize];
+                let slot = &mut self.offsets[dep.get() as usize];
                 self.owners[*slot as usize] = owner;
                 *slot += 1;
             }
@@ -185,17 +213,18 @@ impl Edges {
         self.dep.truncate(end);
         self.flags.truncate(end);
         for dep in &mut self.dep {
-            *dep = remap[*dep as usize];
+            *dep = NodeId::new(remap[dep.get() as usize])
+                .expect("compaction retains live dependencies");
         }
         self.overlay.clear();
     }
 
     /// Allocated element storage, excluding fragment descriptors and the overlay.
     pub(super) fn array_bytes(&self) -> usize {
-        self.dep.capacity() * size_of::<u32>()
+        self.dep.capacity() * size_of::<NodeId>()
             + self.flags.capacity()
             + self.offsets.capacity() * size_of::<u32>()
-            + self.owners.capacity() * size_of::<u32>()
+            + self.owners.capacity() * size_of::<NodeId>()
     }
 
     /// Heap bytes of the overlay's B-tree.
@@ -250,12 +279,30 @@ mod tests {
                     edges
                         .dep
                         .iter_over(start..start + len)
-                        .filter(move |&&held| held == dep)
+                        .filter(move |&&held| held.get() == dep)
                         .map(move |_| owner)
                 })
                 .collect();
             assert_eq!(edges.owners_of(dep), expected, "dependency {dep}");
         }
+    }
+
+    #[test]
+    fn snapshot_indices_round_trip_without_truncation() {
+        let mut edges = Edges::default();
+        for (at, id) in [0, 0xff, 0x100, 0xffff, 0x10000, 0xff_ffff]
+            .into_iter()
+            .enumerate()
+        {
+            edges.load(id, super::MET | 3).unwrap();
+            assert_eq!(edges.dep(at), id);
+            assert_eq!(edges.required(at), 3);
+            assert!(edges.met(at));
+        }
+        let before = edges.len();
+        assert!(edges.load(1 << 24, 0).is_err());
+        assert_eq!(edges.len(), before);
+        assert_eq!(edges.flags.len(), before);
     }
 
     #[test]
@@ -357,7 +404,7 @@ mod tests {
 
         let mut loaded = Edges::default();
         for (dep, flags) in expected {
-            loaded.load(dep, flags);
+            loaded.load(dep, flags).expect("valid snapshot edge");
         }
         loaded.rebuild_reverse(NODES as usize, kept.iter().copied());
         assert_reverse(&loaded, NODES as usize, &kept);

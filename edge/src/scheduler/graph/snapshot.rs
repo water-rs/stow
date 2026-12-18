@@ -1125,8 +1125,7 @@ impl SnapshotLoader {
             ChunkKind::Edges => decode_raw(kind, payload, |bytes| {
                 let dep = bytes.u32()?;
                 let flags = bytes.u8()?;
-                graph.edges.load(dep, flags);
-                Ok(())
+                graph.edges.load(dep, flags)
             }),
             ChunkKind::Outcomes => decode_items(kind, payload, |outcome: AttemptOutcome| {
                 graph.record_attempt_outcome(outcome);

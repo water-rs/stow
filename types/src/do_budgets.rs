@@ -404,9 +404,9 @@ impl ResidentCounts {
             + self.strings * 4
             + table(self.strings)
             + 2 * table(self.nodes)
-            + arena(self.edges, 4)
+            // Forward dependencies and reverse owners are three-byte node indices.
+            + 2 * arena(self.edges, 3)
             + arena(self.edges, 1)
-            + arena(self.edges, 4)
             + arena(self.nodes + 1, 4)
             + self.nodes.div_ceil(8)
             + btree_bytes_for_pointer(self.ready, GRAPH_READY_ENTRY_BYTES as u64, ptr)
