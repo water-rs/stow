@@ -686,6 +686,9 @@ pub struct Graph {
     /// The backlog head the last admission pass found too large, so a
     /// pass reads it again only once the room it needed exists.
     pub(super) backlog_blocked: Option<super::backlog::Blocked>,
+    /// A failed pass waits for the next independent admission event.
+    /// Re-arming immediately on a corrupt head would loop forever.
+    pub(super) backlog_admission_failed: bool,
     /// The fixture size the budget probe last seeded this store at —
     /// `None` until a seed runs. It rides the snapshot head so `rearm`
     /// and the probe read it from the graph: a `store_meta` row would
@@ -4711,6 +4714,22 @@ impl Graph {
         (human_rate_wake, bulk_rate_wake)
     }
 
+    /// The head to examine on the next pass. A restored graph has the
+    /// tally but no cached judgement, so its first pass checks the head.
+    pub(super) fn admission_lane(
+        &self,
+        settings: &queue::SchedulerSettings,
+    ) -> Option<super::backlog::Lane> {
+        let lane = self.backlog.first_lane()?;
+        if let Some(blocked) = self.backlog_blocked
+            && blocked.lane == lane
+            && !settings.admits(Room::of(self).reusable_resident(), blocked.increment)
+        {
+            return None;
+        }
+        Some(lane)
+    }
+
     /// The wake the graph plans: the earliest instant an alarm can make
     /// progress, or a delete when nothing can. Pending work counts only
     /// while a slot is free for it and it clears the floor, its
@@ -4719,6 +4738,19 @@ impl Graph {
     /// so already-dispatched runs settle cleanly and residency releases once
     /// drained).
     pub fn wake_plan(&self, now: i64, settings: &queue::SchedulerSettings) -> queue::AlarmPlan {
+        // Admission precedes dispatch even during CI backoff or a freeze.
+        // A byte-bounded pass may leave another head and no ready jobs.
+        if !self.backlog_admission_failed && self.admission_lane(settings).is_some() {
+            return queue::AlarmPlan::At(now);
+        }
+        self.dispatch_wake_plan(now, settings)
+    }
+
+    fn dispatch_wake_plan(
+        &self,
+        now: i64,
+        settings: &queue::SchedulerSettings,
+    ) -> queue::AlarmPlan {
         let stale = i64::from(settings.stale_dispatch_minutes) * 60_000;
         let has_live = !self.inflight.is_empty() || self.has_active_requests();
         if self.ci_not_before > now {

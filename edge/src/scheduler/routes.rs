@@ -314,21 +314,22 @@ pub(super) async fn admit_backlog(
     db: &DurableDb,
     settings: &SchedulerSettings,
 ) -> Result<u32, QueueError> {
+    let result = admit_pass(graph, db, settings).await;
+    graph.with(|graph| graph.backlog_admission_failed = result.is_err());
+    result
+}
+
+async fn admit_pass(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    settings: &SchedulerSettings,
+) -> Result<u32, QueueError> {
     let mut admitted = 0u32;
     let mut moved = 0u64;
     while moved < ADMIT_PASS_BYTES {
-        let Some(lane) = graph.with(|graph| graph.backlog.first_lane()) else {
+        let Some(lane) = graph.with(|graph| graph.admission_lane(settings)) else {
             break;
         };
-        let still_blocked = graph.with(|graph| {
-            graph.backlog_blocked.is_some_and(|blocked| {
-                let resident = Room::of(graph).reusable_resident();
-                blocked.lane == lane && !settings.admits(resident, blocked.increment)
-            })
-        });
-        if still_blocked {
-            break;
-        }
         let entry = backlog::head(db, lane).await?;
         let mut validated = [ValidatedSubmission::admitting(&entry.tree)?];
         let mut base = read_base(graph, db, &mut validated).await?;
@@ -4189,6 +4190,40 @@ mod backlog_tests {
         );
     }
 
+    #[tokio::test]
+    async fn admission_resumes_after_restore_and_each_bounded_pass_without_dispatch() {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let tree = chain(SubmissionSource::Preheat, FIRST_ROW, 1024);
+        let push = async || {
+            backlog::push(cell, &db, &tree, None, HOST_NOW_MS)
+                .await
+                .unwrap();
+        };
+        while cell.with(|g| g.backlog.bytes()) < ADMIT_PASS_BYTES {
+            push().await;
+        }
+        push().await;
+        let waiting = cell.with(|g| g.backlog.entries());
+        let (restored, _) = store::restore(&db, u64::MAX).await.unwrap();
+        let replay = GraphCell::default();
+        let cell = replay.install(restored);
+        let settings = SchedulerSettings {
+            dispatch: queue::Dispatch::Paused,
+            ..SchedulerSettings::default()
+        };
+        let plan = || wake_plan(cell, &settings, HOST_NOW_MS);
+        assert_eq!(plan(), AlarmPlan::At(HOST_NOW_MS));
+        assert_eq!(
+            admit_backlog(cell, &db, &settings).await.unwrap(),
+            waiting - 1
+        );
+        assert_eq!(plan(), AlarmPlan::At(HOST_NOW_MS));
+        assert_eq!(admit_backlog(cell, &db, &settings).await.unwrap(), 1);
+        assert_eq!(plan(), AlarmPlan::Delete);
+    }
+
     /// A head that does not fit is read once: later passes leave the
     /// table alone until the room it needed exists. The rows are
     /// deleted behind the tally's back, so a read would fail.
@@ -4205,6 +4240,9 @@ mod backlog_tests {
             .expect("the head is remembered");
         assert_eq!(blocked.lane, Lane::Preheat);
         assert!(blocked.increment > 0);
+        assert_eq!(wake_plan(cell, &full(), HOST_NOW_MS), AlarmPlan::Delete);
+        let plan = || wake_plan(cell, &SchedulerSettings::default(), HOST_NOW_MS);
+        assert_eq!(plan(), AlarmPlan::At(HOST_NOW_MS));
         db.query("DELETE FROM backlog")
             .execute()
             .await
@@ -4219,6 +4257,7 @@ mod backlog_tests {
             .await
             .expect_err("room exists: the head is read");
         assert!(matches!(error, QueueError::Invariant(_)), "{error}");
+        assert_eq!(plan(), AlarmPlan::Delete);
     }
 
     /// A wake that finds the graph over the line is remembered: the
