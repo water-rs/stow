@@ -6,10 +6,10 @@ gate_tools() {
     local args=()
     GATE_TOOL_FILES=(stow-admin stow-build stow-mock-registry)
     case "$variant" in
-        admin)
+        wave)
             profile=release
-            args=(--release -p stow-admin)
-            GATE_TOOL_FILES=(stow-admin)
+            args=(--release -p stow-admin -p stow-mock-registry)
+            GATE_TOOL_FILES=(stow-admin stow-mock-registry)
             ;;
         production)
             profile=release
@@ -18,7 +18,7 @@ gate_tools() {
         preheat)
             profile=release
             args=(--release -p stow-cli --features stow-cli/mock-verify
-                -p stow-build --features stow-build/mock-verify,stow-build/mock-compile
+                -p stow-build --features "stow-build/mock-verify,stow-build/mock-compile"
                 -p stow-mock-registry -p stow-admin)
             GATE_TOOL_FILES+=(stow stow-cli cargo-stow)
             ;;

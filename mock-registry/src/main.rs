@@ -4,6 +4,7 @@
 //! HTTP requests from a wrangler-dev edge worker.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -566,14 +567,17 @@ async fn serve_registry(request: ServeArgs) -> stow_types::error::Result<()> {
     let listener = TcpListener::bind(&request.listen).await.map_err(|error| {
         stow_types::stow_error!("bind mock registry {}: {error}", request.listen)
     })?;
+    // The token challenge and the caller need the port the OS assigned.
+    let listen = listener.local_addr()?.to_string();
     let app = registry_app_with_probe(
-        &request.listen,
+        &listen,
         request.registry_root.clone(),
         None,
         request.demand_fixtures.clone(),
     );
+    writeln!(std::io::stdout().lock(), "{listen}")?;
     tracing::info!(
-        listen = %request.listen,
+        %listen,
         registry_root = %request.registry_root.display(),
         "mock registry server listening"
     );
