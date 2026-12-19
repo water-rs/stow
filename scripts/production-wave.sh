@@ -5,7 +5,7 @@
 # projection` job) scales the Preheat cost job's measured per-node costs
 # to.
 #
-#   1. build stow-admin (release) and make sure the rustup toolchain the
+#   1. build the admin and registry tools and make sure the rustup toolchain the
 #      resolver pins to the stable version is installed
 #   2. read the `limit` and `targets` input defaults of
 #      .github/workflows/preheat-admin.yml — the wave production runs
@@ -13,8 +13,8 @@
 #      top-binaries` and `preheat projects submit` over the
 #      reviewed preheat/projects.toml — plan-only and concurrently (they
 #      are independent): without `--yes` a lane resolves and prints the
-#      tasks it would submit and never connects to an edge, so there is
-#      no mock stack, no edge and no credential
+#      tasks it would submit. A fresh registry models a new stable
+#      compiler with no published coverage. No edge or credential is used.
 #   4. `stow-admin preheat cost production` counts the distinct task
 #      identities across the lanes and writes
 #      $WORK_DIR/production-wave.json; it fails when a lane exited
@@ -156,6 +156,7 @@ disk_usage() {
 }
 
 LANE_PIDS=()
+REGISTRY_PID=
 
 die() {
     echo "[production-wave] ERROR: $*" >&2
@@ -192,6 +193,10 @@ cleanup() {
     if [ ${#victims[@]} -gt 0 ]; then
         kill "${victims[@]}" 2>/dev/null || true
         kill -9 "${victims[@]}" 2>/dev/null || true
+    fi
+    if [ -n "$REGISTRY_PID" ]; then
+        kill "$REGISTRY_PID" 2>/dev/null || true
+        wait "$REGISTRY_PID" 2>/dev/null || true
     fi
     disk_usage "exit-$status"
     log "logs: $LOG_DIR; lanes: $LANES_DIR"
@@ -243,8 +248,18 @@ log "rustc $RUSTC_VERSION; limit $LIMIT; targets $TARGETS; lane deadline ${LANE_
 
 cd "$REPO_ROOT"
 source "$REPO_ROOT/scripts/gate-tools.sh"
-gate_tools admin "$LOG_DIR/cargo-build.log" \
+gate_tools wave "$LOG_DIR/cargo-build.log" \
     || die "gate tools unavailable — see $LOG_DIR/cargo-build.log"
+
+# Measure the full wave even when the deployed index is warm or still
+# carries the previous release's format. The server reports its bound
+# address on stdout, so parallel shards never share a port or a registry.
+exec 3< <(exec "$BIN/stow-mock-registry" serve --registry-root "$WORK_DIR/registry" \
+    --listen 127.0.0.1:0 2>"$LOG_DIR/registry.log")
+REGISTRY_PID=$!
+IFS= read -r -t 10 registry_addr <&3 || die "registry failed to start — see $LOG_DIR/registry.log"
+exec 3<&-
+export STOW_REGISTRY_BASE_URL="http://$registry_addr"
 
 # One lane, plan-only: preheat-admin.yml's invocation without `--yes`.
 # A lane's failure is recorded in its `exit` file, never fatal here — the
