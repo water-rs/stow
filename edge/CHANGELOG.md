@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0](https://github.com/water-rs/stow/compare/v0.27.0...v0.28.0) - 2026-12-19
+
+### Fixed
+
+- *(types)* [**breaking**] reject cache reuse of compile-time random hash keys
+- *(edge)* propagate explicit target requirements to resident consumers
+- *(types)* [**breaking**] retain withdrawn compile keys and script owners in the signed index
+- *(admin)* let the scheduler settle recent workflow completions
+
+### Other
+
+- Merge pull request #2068 from water-rs/fix/watchdog-settlement-grace
+- Merge pull request #2067 from water-rs/fix/withdrawn-host-variants
+
 ## [0.27.0](https://github.com/water-rs/stow/compare/v0.26.0...v0.27.0) - 2026-12-18
 
 ### Fixed
