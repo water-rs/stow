@@ -4445,6 +4445,7 @@ mod backlog_tests {
     #[tokio::test]
     async fn signed_rebuild_failed_run_settles_only_members_with_valid_records() {
         use crate::records_verify::RecordsVerdict;
+        use base64::Engine as _;
         use stow_types::ci::{CiInterface, WorkflowRunDetails};
         let interface = CiInterface::github(
             "water-rs/stow",
@@ -4464,12 +4465,11 @@ mod backlog_tests {
                 ),
             ]),
         };
-        let keys = ["good", "invalid", "absent"]
-            .map(|id| hex::encode(stow_types::rebuild::key(id)))
-            .join(".");
+        let keys = ["good", "invalid", "absent"].map(stow_types::rebuild::key);
+        let keys = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(keys.as_flattened());
         let mut run = WorkflowRunDetails {
             id: 99,
-            display_title: format!("1.91.1-rebuild-x86_64_unknown_linux_gnu-{keys}"),
+            display_title: format!("1.91.1-rb-x86_64_unknown_linux_gnu-{keys}"),
             path: BUILD_WORKFLOW_PATH.into(),
             event: "workflow_dispatch".into(),
             head_branch: crate::edge_release_tag().to_string(),

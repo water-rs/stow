@@ -10,9 +10,10 @@ keywords = ["artifact-cache", "cargo", "oci", "rustc"]
 categories = ["caching", "development-tools::build-utils"]
 
 [features]
-ci = ["dep:futures-lite"]
+ci = ["dep:futures-lite", "dep:base64"]
 
 [dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"], optional = true }
 futures-lite = { version = "2.6.1", default-features = false, features = ["std"], optional = true }
 thiserror.workspace = true
 serde.workspace = true

@@ -1477,14 +1477,17 @@ mod tests {
 
     #[tokio::test]
     async fn shared_rebuild_settles_only_the_members_with_proven_outcomes() {
+        use base64::Engine as _;
         let ids = ["good", "missing", "unverified", "unrelated"];
         let claims = ids.map(|id| in_flight_row(id, Some(101), 1, "2026-01-01 00:00:00"));
         let keys = ids[..3]
             .iter()
-            .map(|id| hex::encode(stow_types::rebuild::key(id)))
-            .collect::<Vec<_>>()
-            .join(".");
-        let title = format!("rebuild-x86_64_unknown_linux_gnu-{keys}");
+            .flat_map(|id| stow_types::rebuild::key(id))
+            .collect::<Vec<_>>();
+        let title = format!(
+            "rb-x86_64_unknown_linux_gnu-{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(keys)
+        );
         let verifier = StubVerifier {
             outcomes: HashMap::from([
                 (

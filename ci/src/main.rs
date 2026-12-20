@@ -960,6 +960,33 @@ mod tests {
     }
 
     #[test]
+    fn signed_rebuild_title_preserves_ten_full_keys_and_the_runner_family() {
+        use stow_types::rebuild::{encode, key, members};
+        let tasks = (0..11)
+            .map(|i| leaf(&format!("leaf{i}")))
+            .collect::<Vec<_>>();
+        let wire = encode(&tasks[..10]).unwrap().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        let name = value["task_id"].as_str().unwrap();
+        let title = stow_types::records::run_title(tasks[0].rustc_version.as_str(), name);
+        assert!(title.len() <= 255);
+        assert_eq!(
+            stow_types::ci::family_of_run_title(&title),
+            stow_types::api::runner_family(tasks[0].target.as_str())
+        );
+        assert_eq!(
+            members(name).unwrap(),
+            tasks[..10]
+                .iter()
+                .map(|t| key(&t.task_id))
+                .collect::<Vec<_>>()
+        );
+        assert!(members(&name[..name.len() - 1]).is_none());
+        assert!(members(&format!("{name}=")).is_none());
+        assert!(encode(&tasks).unwrap().is_none());
+    }
+
+    #[test]
     fn signed_rebuild_round_trips_only_independent_first_attempts() {
         use stow_types::rebuild::{decode, encode, key, members};
         let a = leaf("itoa");

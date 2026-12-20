@@ -3,6 +3,7 @@
 use crate::api::{BuildTaskPayload, DISPATCH_INPUT_LIMIT, task_id_segment};
 use crate::error::Result;
 use crate::stow_error;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
 /// The scheduler's 128-bit task index key, also carried in the run title.
@@ -27,14 +28,16 @@ struct Run<T> {
 }
 
 fn name(tasks: &[BuildTaskPayload]) -> String {
-    let members = tasks
+    // Pack consecutive full-width keys. The target remains visible to
+    // family_of_run_title even when the dispatch response is lost.
+    let keys = tasks
         .iter()
-        .map(|task| hex::encode(key(&task.task_id)))
-        .collect::<Vec<_>>()
-        .join(".");
+        .map(|task| key(&task.task_id))
+        .collect::<Vec<_>>();
     format!(
-        "rebuild-{}-{members}",
-        task_id_segment(tasks[0].target.as_str())
+        "rb-{}-{}",
+        task_id_segment(tasks[0].target.as_str()),
+        URL_SAFE_NO_PAD.encode(keys.as_flattened())
     )
 }
 
@@ -42,23 +45,22 @@ fn name(tasks: &[BuildTaskPayload]) -> String {
 /// a version and two digests and cannot match this grammar.
 #[must_use]
 pub fn members(id: &str) -> Option<Vec<[u8; 16]>> {
-    let (target, hashes) = id.strip_prefix("rebuild-")?.split_once('-')?;
+    let (target, hashes) = id.strip_prefix("rb-")?.split_once('-')?;
     if !crate::api::CI_TARGET_TRIPLES
         .iter()
         .any(|t| task_id_segment(t) == target)
     {
         return None;
     }
-    let mut keys = Vec::new();
-    for hash in hashes.split('.') {
-        let mut k = [0; 16];
-        hex::decode_to_slice(hash, &mut k).ok()?;
-        if !valid_key(hash) || keys.contains(&k) {
-            return None;
-        }
-        keys.push(k);
+    let bytes = URL_SAFE_NO_PAD.decode(hashes).ok()?;
+    let (keys, tail) = bytes.as_chunks::<16>();
+    if !tail.is_empty()
+        || keys.len() < 2
+        || keys.iter().enumerate().any(|(i, k)| keys[..i].contains(k))
+    {
+        return None;
     }
-    (keys.len() > 1).then_some(keys)
+    Some(keys.to_vec())
 }
 
 /// Match a persisted claim to the original task or an exact signed-rebuild
