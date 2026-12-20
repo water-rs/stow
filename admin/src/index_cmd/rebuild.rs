@@ -19,6 +19,8 @@ use stow_types::trusted_builder::TrustedWorkflow;
 use super::{PullContext, SliceHistory};
 use crate::Edge;
 
+mod retirement;
+
 #[derive(Args)]
 pub struct RebuildArgs {
     #[arg(long)]
@@ -40,7 +42,10 @@ pub struct RebuildArgs {
     /// Revisit a submitted range for roots whose runner host changed.
     #[arg(long)]
     changed_hosts_only: bool,
-    /// Submit the verified tree through operations.
+    /// Retire superseded ARM rows against a verified prior operations receipt.
+    #[arg(long, requires_all = ["changed_hosts_only", "limit"])]
+    retire_hosts: Option<String>,
+    /// Submit the verified tree or apply a verified retirement through operations.
     #[arg(long, requires = "limit")]
     pub yes: bool,
 }
@@ -612,11 +617,12 @@ fn resolve_changed(tasks: &[BuildTaskPayload], priority: i64) -> Result<Submissi
     SubmissionTree::from_enqueue_requests(SubmissionSource::Operations { priority }, &requests)
 }
 
-fn rebuild_trees(
-    mut inputs: Inputs,
-    priority: i64,
-    changed_only: bool,
-) -> Result<Vec<SubmissionTree>> {
+struct RebuildPlan {
+    trees: Vec<SubmissionTree>,
+    former: Vec<String>,
+}
+
+fn rebuild_trees(mut inputs: Inputs, priority: i64, changed_only: bool) -> Result<RebuildPlan> {
     let original = inputs.tree(priority)?;
     let tasks = inputs.take_foreign_roots(&original)?;
     let mut trees = Vec::new();
@@ -641,7 +647,10 @@ fn rebuild_trees(
         tree.ensure_closure_agreement()?;
         tree.ensure_context_coherence()?;
     }
-    Ok(trees)
+    Ok(RebuildPlan {
+        trees,
+        former: tasks.into_iter().map(|task| task.task_id).collect(),
+    })
 }
 
 pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
@@ -679,7 +688,7 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
     );
     recover_missing(&context, &rustc, &mut inputs, previous, &absent).await?;
     inputs.restore_spellings(explicit);
-    let trees = tokio::task::spawn_blocking(move || {
+    let RebuildPlan { trees, former } = tokio::task::spawn_blocking(move || {
         rebuild_trees(inputs, args.priority, args.changed_hosts_only)
     })
     .await
@@ -687,6 +696,26 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
     let roots: usize = trees.iter().map(|tree| tree.roots.len()).sum();
     let nodes: usize = trees.iter().map(|tree| tree.nodes.len()).sum();
     let bodies = SubmissionTree::into_bodies(&trees, stow_types::api::REQUEST_BODY_LIMIT_BYTES)?;
+    if let Some(receipt) = args.retire_hosts {
+        let [tree] = trees.as_slice() else {
+            return Err(stow_error!("expected one changed-host tree"));
+        };
+        let submitted = bodies.iter().flatten().map(|piece| piece.nodes.len()).sum();
+        let batch = retirement::Batch {
+            rustc: &rustc,
+            manifests: &manifests,
+            offset: args.offset,
+            limit: args
+                .limit
+                .ok_or_else(|| stow_error!("missing batch limit"))?
+                .get(),
+            priority: args.priority,
+            total,
+            batches: bodies.len(),
+            submitted,
+        };
+        return retirement::run(edge, serde_json::from_str(&receipt)?, &batch, former, tree).await;
+    }
     let (outcome, preview) = if let Some(edge) = edge {
         (
             Some(crate::projects::submit_bodies(edge, &bodies).await?),
