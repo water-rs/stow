@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.1](https://github.com/water-rs/stow/compare/shim/v0.29.0...shim/v0.29.1) - 2026-12-20
+
+### Fixed
+
+- *(shim)* resolve compiled build scripts beside the invoked launcher
+
 ## [0.22.7](https://github.com/water-rs/stow/compare/shim/v0.22.6...shim/v0.22.7) - 2026-12-12
 
 ### Added

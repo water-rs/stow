@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.1](https://github.com/water-rs/stow/compare/types/v0.29.0...types/v0.29.1) - 2026-12-20
+
+### Fixed
+
+- *(scheduler)* let unrendered workflow claims expire without counting them twice
+- *(scheduler)* reconcile signed rebuild members independently
+
+### Other
+
+- *(ci)* pack full member keys in signed rebuild titles
+- share runner setup for independent signed rebuild tasks
+
 ## [0.29.0](https://github.com/water-rs/stow/compare/types/v0.28.0...types/v0.29.0) - 2026-12-19
 
 ### Fixed
