@@ -31,7 +31,7 @@ use stow_types::api::{
 };
 use stow_types::identity::{TargetTriple, WireRustcVersion};
 use stow_types::index::{ArtifactIndex, ArtifactIndexRow, index_tag};
-use stow_types::records::{BuildRun, missing_records_error, parse_run_title, records_tag};
+use stow_types::records::{BuildRun, missing_records_error, records_tag};
 use stow_types::registry::cache_repository;
 use stow_types::transient::Backoff;
 use stow_types::trusted_builder::{INDEX_WORKFLOW_FILE, ReleaseTag, TrustedWorkflow};
@@ -551,7 +551,7 @@ async fn settle_completed_run(
 ) -> InFlightStep {
     let run_id = run.id;
     let completion = match run.conclusion.as_deref() {
-        Some("success") => {
+        conclusion if stow_types::rebuild::requires_records(&run.display_title, conclusion) => {
             let build = BuildRun {
                 run_id,
                 run_attempt: run.run_attempt,
@@ -573,8 +573,12 @@ async fn settle_completed_run(
                 RecordsCheckOutcome::Missing => WorkflowRunComplete {
                     task_id: row.task_id.clone(),
                     success: false,
-                    error: Some(missing_records_error(&row.task_id)),
-                    cancelled: false,
+                    error: Some(if conclusion == Some("success") {
+                        missing_records_error(&row.task_id)
+                    } else {
+                        conclusion_error(run)
+                    }),
+                    cancelled: conclusion == Some("cancelled"),
                     github_run_id: run_id.to_string(),
                     github_run_attempt: run.run_attempt,
                     source_failure: None,
@@ -632,6 +636,18 @@ async fn settle_completed_run(
         });
     }
     InFlightStep::Applied(row.task_id.clone())
+}
+
+fn title_matches_or_pending(run: &WireRunDetails, row: &AdminInFlight) -> bool {
+    // GitHub can return the workflow name before rendering run-name.
+    // Defer the title check without renewing or settling the binding.
+    if run.display_title == stow_types::trusted_builder::WORKFLOW_NAME {
+        return matches!(
+            run.status.as_str(),
+            "queued" | "waiting" | "pending" | "requested"
+        );
+    }
+    stow_types::rebuild::matches_claim(&run.display_title, row.rustc_version.as_str(), &row.task_id)
 }
 
 async fn check_one_in_flight(
@@ -708,8 +724,7 @@ async fn check_one_in_flight(
         || run.path != BUILD_WORKFLOW_PATH
         || run.event != "workflow_dispatch"
         || run.head_branch.parse::<ReleaseTag>().is_err()
-        || parse_run_title(&run.display_title)
-            != Some((row.rustc_version.as_str(), row.task_id.as_str()))
+        || !title_matches_or_pending(&run, row)
     {
         return InFlightStep::Finding(DriftFinding {
             kind: DriftKind::RunIdentityMismatch,
@@ -1430,6 +1445,86 @@ mod tests {
         ) -> impl Future<Output = stow_types::error::Result<()>> + Send {
             self.applied.lock().expect("lock").push(report.clone());
             std::future::ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_workflow_name_cannot_settle_a_completed_claim() {
+        let row = in_flight_row("member", Some(101), 1, "2026-01-01 00:00:00");
+        for status in ["queued", "completed"] {
+            let mut run = run_details(101, "member", status, None);
+            run.display_title = stow_types::trusted_builder::WORKFLOW_NAME.into();
+            let prober = StubProber::new(HashMap::from([(101, ProbeOutcome::Found(run))]));
+            let verifier = StubVerifier {
+                outcomes: HashMap::new(),
+            };
+            let applier = RecordingApplier::new();
+            let mut report = ReconcileReport::default();
+            reconcile_in_flight(
+                std::slice::from_ref(&row),
+                &prober,
+                &verifier,
+                &applier,
+                false,
+                &mut report,
+            )
+            .await;
+            assert!(applier.take().is_empty());
+            assert_eq!(report.findings.is_empty(), status == "queued");
+            assert_eq!(report.still_active, usize::from(status == "queued"));
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_rebuild_settles_only_the_members_with_proven_outcomes() {
+        use base64::Engine as _;
+        let ids = ["good", "missing", "unverified", "unrelated"];
+        let claims = ids.map(|id| in_flight_row(id, Some(101), 1, "2026-01-01 00:00:00"));
+        let keys = ids[..3]
+            .iter()
+            .flat_map(|id| stow_types::rebuild::key(id))
+            .collect::<Vec<_>>();
+        let title = format!(
+            "rb-x86_64_unknown_linux_gnu-{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(keys)
+        );
+        let verifier = StubVerifier {
+            outcomes: HashMap::from([
+                (
+                    "good".into(),
+                    RecordsCheckOutcome::Verified {
+                        signed_digest: "sha256:1".into(),
+                    },
+                ),
+                (
+                    "unverified".into(),
+                    RecordsCheckOutcome::VerificationFailed("signature".into()),
+                ),
+            ]),
+        };
+        for conclusion in ["success", "failure", "cancelled"] {
+            let run = run_details(101, &title, "completed", Some(conclusion));
+            let prober = StubProber::new(HashMap::from([(101, ProbeOutcome::Found(run))]));
+            let applier = RecordingApplier::new();
+            let mut report = ReconcileReport::default();
+            reconcile_in_flight(&claims, &prober, &verifier, &applier, false, &mut report).await;
+            let results = applier.take();
+            assert_eq!(results.len(), 2);
+            assert!(
+                results
+                    .iter()
+                    .any(|r| r.task_id == "good" && r.success && !r.cancelled)
+            );
+            assert!(results.iter().any(|r| r.task_id == "missing"
+                && !r.success
+                && r.cancelled == (conclusion == "cancelled")));
+            assert_eq!(report.findings.len(), 2);
+            for kind in [
+                DriftKind::RecordsVerificationFailed,
+                DriftKind::RunIdentityMismatch,
+            ] {
+                assert!(report.findings.iter().any(|f| f.kind == kind));
+            }
         }
     }
 

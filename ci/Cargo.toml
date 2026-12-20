@@ -21,7 +21,7 @@ mock-verify = ["stow-cli/mock-verify"]
 mock-compile = []
 
 [dependencies]
-stow-types.workspace = true
+stow-types = { workspace = true, features = ["ci"] }
 stow-oci.workspace = true
 stow-cli.workspace = true
 stow-shim = { workspace = true, features = ["zstd"] }
