@@ -911,10 +911,15 @@ fn shell_quote_unix_path(path: &Path) -> Vec<u8> {
 #[cfg(unix)]
 fn build_script_launcher_script(real_path: &Path, launcher_target: &Path) -> Vec<u8> {
     let mut script = Vec::with_capacity(128);
-    script.extend_from_slice(b"#!/bin/sh\nexec ");
+    script.extend_from_slice(b"#!/bin/sh\ndir=${0%\"${0##*/}\"}\nexec ");
     script.extend_from_slice(&shell_quote_unix_path(launcher_target));
-    script.extend_from_slice(b" build-script ");
-    script.extend_from_slice(&shell_quote_unix_path(real_path));
+    // Cargo can hardlink the launcher under a different basename. Keep the
+    // compiled name but resolve its parent at invocation, after relocation.
+    let name = real_path
+        .file_name()
+        .expect("compiled build script has a name");
+    script.extend_from_slice(b" build-script \"${dir:-./}\"");
+    script.extend_from_slice(&shell_quote_unix_path(Path::new(name)));
     script.extend_from_slice(b" \"$@\"\n");
     script
 }
@@ -1145,6 +1150,53 @@ mod tests {
         );
         assert_eq!(WrapperRole::from_program(Path::new("stow-cli.exe")), None);
         assert_eq!(WrapperRole::from_program(Path::new("cargo-stow")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocated_launchers_execute_their_own_compiled_sibling() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("stow 'relocate-{}", std::process::id()));
+        let old = root.join("old");
+        let new = root.join("new 'directory");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir(&new).unwrap();
+        let runtime = root.join("stow-runtime");
+        std::fs::write(&runtime, b"#!/bin/sh\nexec cat \"$2\"\n").unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let name = "build_script_build-a'b";
+        let source = old.join(name);
+        std::fs::write(&source, b"original").unwrap();
+        super::wrap_build_script_executable(&source, &runtime).unwrap();
+        let copied = new.join(name);
+        std::fs::copy(&source, &copied).unwrap();
+        let real = super::build_script_real_path(&copied);
+        std::fs::write(&real, b"relocated").unwrap();
+        let alias = new.join("build-script-build");
+        std::fs::hard_link(&copied, &alias).unwrap();
+        let relative = std::process::Command::new("sh")
+            .arg(name)
+            .current_dir(&new)
+            .output()
+            .unwrap();
+        assert!(relative.status.success());
+        assert_eq!(relative.stdout, b"relocated");
+        for path in [&copied, &alias] {
+            let output = std::process::Command::new(path).output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"relocated");
+        }
+        std::fs::remove_file(&real).unwrap();
+        let missing = std::process::Command::new(&alias).output().unwrap();
+        assert!(!missing.status.success());
+        assert!(missing.stdout.is_empty());
+        std::fs::write(&real, b"relocated").unwrap();
+        std::fs::remove_dir_all(old).unwrap();
+        super::wrap_build_script_executable(&copied, &runtime).unwrap();
+        let output = std::process::Command::new(alias).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"relocated");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
