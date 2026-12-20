@@ -383,8 +383,8 @@ fn register_daemon_task(run_dir: &Path) {
 }
 
 /// The daemon a test's `stow-cli` runs started under `home`
-/// ([`sealed_home_env`] points `STOW_DAEMON_DIR` there): found by the pids
-/// its own log names, and stopped when this drops, so a test never leaves
+/// ([`sealed_home_env`] points `STOW_DAEMON_DIR` there): stopped through
+/// its own endpoint when this drops, so a test never leaves
 /// a daemon behind and never touches one it did not start.
 ///
 /// On Windows a build starts the daemon only through the Task Scheduler,
@@ -504,19 +504,60 @@ impl PrivateDaemon {
         pids
     }
 
-    /// Stop every daemon the log names and wait until they are gone.
+    /// Stop the current daemon through its private control connection.
+    /// A log survives restarts and may even contain synthetic test PIDs.
     pub fn stop(&self) {
-        for pid in self.serving_pids() {
-            terminate(pid);
+        let lock = match std::fs::File::open(self.run_dir.join("daemon.lock")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("open private daemon lock: {error}"),
+        };
+        match lock.try_lock_shared() {
+            Ok(()) => {
+                lock.unlock().expect("release private daemon lock");
+                return;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => (),
+            Err(std::fs::TryLockError::Error(error)) => {
+                panic!("check private daemon lock: {error}")
+            }
         }
+        drop(lock);
+        let result = Command::new(env!("CARGO_BIN_EXE_stow-cli"))
+            .args(["daemon", "stop"])
+            .env("STOW_DAEMON_DIR", &self.run_dir)
+            .env("STOW_CACHE_DIR", self.run_dir.join("teardown-cache"))
+            .output()
+            .expect("stop private daemon");
+        assert!(
+            !(!result.status.success() && !std::thread::panicking()),
+            "stop private daemon at {}: {}",
+            self.run_dir.display(),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
-    /// End every daemon the log names with no chance to clean up, as a
-    /// crash would.
+    /// Crash the server of this live fixture connection, bypassing its drain.
     pub fn crash(&self) {
-        for pid in self.serving_pids() {
-            kill_hard(pid);
-        }
+        #[cfg(unix)]
+        let connection = std::os::unix::net::UnixStream::connect(self.run_dir.join("daemon.sock"))
+            .expect("connect to private daemon");
+        #[cfg(windows)]
+        let connection = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(format!(
+                r"\\.\pipe\{}",
+                stow_cli::scheduled_task::task_name(&self.run_dir)
+            ))
+            .expect("connect to private daemon");
+        let pid = server::server_pid(&connection).expect("identify private daemon");
+        assert_ne!(
+            pid,
+            std::process::id(),
+            "the endpoint belongs to the test process"
+        );
+        kill_hard(pid);
     }
 }
 
@@ -534,36 +575,19 @@ impl Drop for PrivateDaemon {
     }
 }
 
-#[cfg(unix)]
-fn terminate(pid: u32) {
-    let pid = libc::pid_t::try_from(pid).expect("a logged pid fits pid_t");
-    // SAFETY: signalling a pid this test's own daemon logged.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    // SAFETY: signal 0 only probes.
-    while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
+#[path = "../../src/daemon/peer/server.rs"]
+mod server;
 
 #[cfg(unix)]
 fn kill_hard(pid: u32) {
-    let pid = libc::pid_t::try_from(pid).expect("a logged pid fits pid_t");
-    // SAFETY: signalling a pid this test's own daemon logged.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let pid = libc::pid_t::try_from(pid).expect("a peer pid fits pid_t");
+    // SAFETY: the kernel identified the connected fixture daemon.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
 }
 
-#[cfg(windows)]
-fn terminate(pid: u32) {
-    kill_hard(pid);
-}
-
-/// Windows ends a process only by force.
 #[cfg(windows)]
 fn kill_hard(pid: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/F", "/PID", &pid.to_string()])
-        .output();
+    server::end(pid, SESSION_END_LIMIT).expect("crash the private daemon");
 }
 
 /// The test a test binary lists so that it can run
