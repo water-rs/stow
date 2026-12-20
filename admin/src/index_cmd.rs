@@ -23,6 +23,7 @@
 //! `{base_generation, added, retired}` delta diffs against.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use stow_types::records::{BuildRecords, LocalProcMacro};
 
 pub mod rebuild;
@@ -849,35 +850,28 @@ fn slice_order_key<'a>(target: &'a str, rustc: &'a str) -> (bool, &'a str, &'a s
 type PullFut<'a, T> =
     std::pin::Pin<Box<dyn Future<Output = stow_types::error::Result<T>> + Send + 'a>>;
 
-/// An index row's key: the `(c_metadata, profile, unit_shape,
-/// dependency_identity)` node a unit was published for.
-type RowKey = (
-    String,
-    stow_types::node_profile::NodeProfile,
-    UnitShape,
-    DependencyIdentity,
-);
+/// A compiled unit and its publishing node within one target/rustc
+/// slice. Build-script cfgs can make distinct Cargo feature sets compile
+/// to the same unit. Both the row and its replacement history belong to
+/// the node, even when the output instances match.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PublishedUnit {
+    c_metadata: stow_types::identity::CMetadata,
+    profile: stow_types::node_profile::NodeProfile,
+    dependencies: DependencyIdentity,
+    crate_name: stow_types::identity::CrateName,
+    version: stow_types::identity::CrateVersion,
+    features: stow_types::identity::FeaturesJson,
+}
 
-/// A bundle tag as one node publishes it. Within a `(target, rustc)`
-/// slice the tag is `<crate>.<version>-<target>-<rustc>-<feature hash>-
-/// <c_metadata><kind suffix>`, and `c_metadata` already hashes the
-/// crate, version and features, so `(c_metadata, artifact_kind)` names
-/// the tag. The side, profile and dependency identity complete the
-/// node's task id.
+// Share the node's feature list between both maps and the eviction set.
+type RowKey = (Arc<PublishedUnit>, UnitShape);
 type NodeBundle = (
-    String,
+    Arc<PublishedUnit>,
     stow_types::artifact::ArtifactKind,
     stow_types::public_cache::UnitSide,
-    stow_types::node_profile::NodeProfile,
-    DependencyIdentity,
 );
 
-/// Index rows keyed by [`RowKey`]. The `(c_metadata, unit_shape)` pair
-/// is what a consumer's key space identifies, but it is not the row key:
-/// two nodes that differ only in dependency context can compile to the
-/// same unit, and each keeps a row so the slice answers for both
-/// (stow#657).
-///
 /// A bundle tag does not name the unit shape. One build may publish its
 /// bundle at several shapes — a unit both invocation spellings produce
 /// gets a record per spelling, all carrying the bundle's digest — and a
@@ -911,29 +905,21 @@ impl RowsByIdentity {
     }
 }
 
-/// The bundle tag `row` was published under, as its node published it.
-fn node_bundle(row: &ArtifactIndexRow) -> stow_types::error::Result<NodeBundle> {
-    Ok((
-        row.c_metadata.as_str().to_owned(),
-        row.artifact_kind.clone(),
-        row.unit_shape.side,
-        row.node_profile,
-        row.dependency_identity()?,
-    ))
-}
-
 /// Fold `row` into `rows` under its [`RowKey`] — a rebuilt unit replaces
 /// its node's row, a second node publishing the same unit adds a row
 /// beside it — and evict the rows its node published earlier under the
 /// same bundle tag with another digest.
 fn fold_row(rows: &mut RowsByIdentity, row: ArtifactIndexRow) -> stow_types::error::Result<()> {
-    let bundle = node_bundle(&row)?;
-    let key = (
-        row.c_metadata.as_str().to_owned(),
-        row.node_profile,
-        row.unit_shape,
-        bundle.4.clone(),
-    );
+    let unit = Arc::new(PublishedUnit {
+        c_metadata: row.c_metadata.clone(),
+        profile: row.node_profile,
+        dependencies: row.dependency_identity()?,
+        crate_name: row.crate_name.clone(),
+        version: row.version.clone(),
+        features: row.features_json.clone(),
+    });
+    let key = (Arc::clone(&unit), row.unit_shape);
+    let bundle = (unit, row.artifact_kind.clone(), row.unit_shape.side);
     let published = rows.by_bundle.entry(bundle.clone()).or_default();
     if published.digest != row.bundle_digest {
         for superseded in std::mem::take(&mut published.keys) {
@@ -942,11 +928,11 @@ fn fold_row(rows: &mut RowsByIdentity, row: ArtifactIndexRow) -> stow_types::err
         published.digest.clone_from(&row.bundle_digest);
     }
     published.keys.insert(key.clone());
-    if let Some(replaced) = rows.rows.insert(key.clone(), row) {
-        let replaced_bundle = node_bundle(&replaced)?;
-        if replaced_bundle != bundle
-            && let Some(other) = rows.by_bundle.get_mut(&replaced_bundle)
-        {
+    if let Some(replaced) = rows.rows.insert(key.clone(), row)
+        && replaced.artifact_kind != bundle.1
+    {
+        let old = (bundle.0, replaced.artifact_kind, bundle.2);
+        if let Some(other) = rows.by_bundle.get_mut(&old) {
             other.keys.remove(&key);
         }
     }
@@ -5071,6 +5057,65 @@ mod tests {
         record.unit_shape.invocation = invocation;
         record.bundle_digest = format!("sha256:{digest:0>64}");
         record
+    }
+
+    #[test]
+    fn shared_compiler_key_preserves_cargo_features_across_rebuilds() {
+        use stow_types::public_cache::UnitInvocation::{Native, Target};
+        let rustc = WireRustcVersion::parse(RUSTC).unwrap();
+        let older = shaped_record(Native, "01d");
+        let mut sibling = older.clone();
+        sibling.features_json = FeaturesJson::canonicalize(vec!["libloaderapi".into()]).unwrap();
+        let newer = shaped_record(Target, "e3");
+        let index = prev_index(Vec::new(), 1);
+        let owner = |r| index.row_task_id(&record_to_index_row(r)).unwrap();
+        let first = records_tag(RUSTC, &owner(&older), build(1));
+        let second = records_tag(RUSTC, &owner(&sibling), build(2));
+        let replacement = records_tag(RUSTC, &owner(&newer), build(3));
+        let records = BTreeMap::from([
+            (first.clone(), vec![older.clone()]),
+            (second.clone(), vec![sibling.clone()]),
+            (replacement.clone(), vec![newer.clone()]),
+        ]);
+        let mut tags = vec![first.clone(), second.clone()];
+        let pass = block_on(export_pass(
+            &tags,
+            pull_no_prev(),
+            pull_records_by_tag(records.clone()),
+            true,
+            &rustc,
+        ))
+        .unwrap();
+        let base = &target_slice(&pass).index;
+        assert_eq!(
+            base.rows,
+            [record_to_index_row(&older), record_to_index_row(&sibling)]
+        );
+        assert_eq!(semantic_rows(base).unwrap().len(), 2);
+        tags.extend([folded_tag(TARGET, RUSTC), replacement]);
+        for full in [false, true] {
+            let pass = block_on(export_pass(
+                &tags,
+                pull_only_prev(
+                    base.clone(),
+                    BTreeSet::from([first.clone(), second.clone()]),
+                ),
+                pull_records_by_tag(records.clone()),
+                full,
+                &rustc,
+            ))
+            .unwrap();
+            let next = &target_slice(&pass).index;
+            assert_eq!(
+                next.rows,
+                [record_to_index_row(&newer), record_to_index_row(&sibling)]
+            );
+            let delta = delta_slice(base, next).unwrap();
+            assert_eq!(delta.added.len(), 1);
+            assert_eq!(delta.retired.len(), 1);
+            assert_eq!(delta.added[0].features_json, older.features_json);
+            assert_eq!(delta.retired[0].features_json, older.features_json);
+        }
     }
 
     /// A rebuild of one node that publishes its unit at another shape
