@@ -1092,6 +1092,9 @@ fn a_socket_this_process_may_not_open_fails_the_build_naming_it() {
         .expect("run the wrapper");
     assert!(probe.status.success(), "the daemon did not start");
     let socket = daemon.run_dir().join("daemon.sock");
+    let permissions = std::fs::metadata(&socket)
+        .expect("daemon socket")
+        .permissions();
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000))
         .expect("close the socket to this process");
 
@@ -1104,6 +1107,7 @@ fn a_socket_this_process_may_not_open_fails_the_build_naming_it() {
     )
     .output()
     .expect("run cargo build");
+    std::fs::set_permissions(&socket, permissions).expect("restore the private daemon endpoint");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success(),

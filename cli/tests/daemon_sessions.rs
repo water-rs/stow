@@ -275,6 +275,40 @@ fn a_build_that_starts_the_daemon_closes_its_output_when_it_exits() {
     );
 }
 
+/// A former PID may now belong to another live process. Use this test
+/// process as the witness so a stray signal fails the test immediately.
+#[test]
+fn teardown_and_crash_ignore_stale_daemon_pids() {
+    use std::io::Write as _;
+    for crash in [false, true] {
+        let home = support::tempdir().expect("daemon home");
+        let daemon = PrivateDaemon::in_home(home.path());
+        let mut status = Command::new(env!("CARGO_BIN_EXE_stow-cli"));
+        status
+            .args(["daemon", "status"])
+            .env("STOW_DAEMON_DIR", daemon.run_dir());
+        let output = finish(spawn(status), "start private daemon");
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        daemon.wait_serving_pids();
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(daemon.run_dir().join("daemon.log"))
+            .expect("daemon log");
+        writeln!(
+            log,
+            "INFO stow daemon serving pid={} endpoint=stale",
+            std::process::id()
+        )
+        .expect("stale record");
+        drop(log);
+        assert!(daemon.serving_pids().contains(&std::process::id()));
+        if crash {
+            daemon.crash();
+        }
+        drop(daemon);
+    }
+}
+
 /// A daemon that dies under a running build fails the build, and the
 /// failure names the daemon.
 #[test]
