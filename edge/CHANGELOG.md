@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.1](https://github.com/water-rs/stow/compare/v0.28.0...v0.28.1) - 2026-12-20
+
+### Fixed
+
+- *(admin)* resolve shared host scripts from their signed owners
+
+### Other
+
+- *(admin)* discard retired delta records as each signed build folds
+
 ## [0.28.0](https://github.com/water-rs/stow/compare/v0.27.0...v0.28.0) - 2026-12-19
 
 ### Fixed
