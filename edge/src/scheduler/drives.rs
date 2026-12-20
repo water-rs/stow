@@ -1585,6 +1585,18 @@ fn refusal_slice(nodes: &RefusalNodes, retire: bool) -> Result<PublishedSlice, S
     })
 }
 
+fn rebuild_page(remove: bool) -> stow_types::rebuild::Membership {
+    let buckets = (0..1024u16)
+        .map(|prefix| {
+            (0..16)
+                .map(|i| format!("{prefix:04x}{i:028x}"))
+                .collect::<Vec<_>>()
+                .join(".")
+        })
+        .collect();
+    stow_types::rebuild::Membership { buckets, remove }
+}
+
 // ===== The drive list =====
 
 /// The drives, in budget-table order. Read routes first, then the
@@ -2995,6 +3007,34 @@ pub const DRIVES: &[Drive] = &[
                 routes::snapshot(ctx.loaded(), db, now_ms())
                     .await
                     .map_err(text)
+            })
+        }),
+    },
+    Drive {
+        name: "POST /rebuild-membership",
+        setup: None,
+        run: |db, _, _, _| {
+            Box::pin(async move {
+                let page = rebuild_page(false);
+                store::rebuild_membership(db, &page).await.map_err(text)?;
+                let probes = page
+                    .buckets
+                    .iter()
+                    .map(|bucket| bucket.split('.').next_back().unwrap().to_owned())
+                    .collect::<Vec<_>>();
+                let found = store::rebuild_members(db, &probes).await.map_err(text)?;
+                if found.len() != page.buckets.len() {
+                    return Err("rebuild roster lookup lost members".to_owned());
+                }
+                Ok(())
+            })
+        },
+        cleanup: Some(|db, _, _, _| {
+            Box::pin(async move {
+                store::rebuild_membership(db, &rebuild_page(true))
+                    .await
+                    .map_err(text)?;
+                Ok(())
             })
         }),
     },

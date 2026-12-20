@@ -123,7 +123,7 @@ env:
 jobs:
   build:
     if: inputs.repack_rustc == ''
-    name: build ${{ fromJSON(inputs.task).crate_name }} ${{ fromJSON(inputs.task).version }} (${{ fromJSON(inputs.task).target }})
+    name: build ${{ fromJSON(inputs.task).crate_name || 'signed' }} ${{ fromJSON(inputs.task).version || 'rebuild' }} (${{ fromJSON(inputs.task).target }})
     outputs:
       records-exist: ${{ steps.records-exist.outputs.found }}
       # Empty unless the failed build stage left a candidate source failure:
@@ -163,7 +163,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          found="$(stow-build records-exist)"
+          found="$(stow-build records-exist --selection "$RUNNER_TEMP/stow-selection.json")"
           echo "found=$found" >> "$GITHUB_OUTPUT"
       - name: Run the untrusted build stage
         id: compile
@@ -174,7 +174,7 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             eval "$(ci/glibc-sysroot/env.sh "$HOME/stow-glibc-2.28" "$HOME/stow-system-libs")"
           fi
-          stow-build build --output-dir "${{ runner.temp }}/stow-build-output"
+          stow-build build --output-dir "${{ runner.temp }}/stow-build-output" --selection "$RUNNER_TEMP/stow-selection.json"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: steps.records-exist.outputs.found != 'true'
         with:
@@ -199,7 +199,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          blobs="${{ runner.temp }}/stow-build-output/blobs"
+          blobs="${{ runner.temp }}/stow-build-output"
           highest=
           if [ -d "$blobs" ]; then
             # Only ELF shared objects — proc-macros, dylibs, cdylibs —

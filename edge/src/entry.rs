@@ -240,6 +240,7 @@ fn trusted_nodes(gate: &github_auth::TrustRateLimitGate) -> [RouteNode; 2] {
                     "/dispatch-cap"
                         .at(api::get_dispatch_cap)
                         .post(api::set_dispatch_cap),
+                    "/rebuild-membership".post(api::rebuild_membership),
                     "/dispatch-rate"
                         .at(api::get_dispatch_rate)
                         .post(api::set_dispatch_rate),

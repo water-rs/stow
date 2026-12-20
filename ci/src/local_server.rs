@@ -95,7 +95,7 @@ pub struct LocalServerState {
     /// The `inputs.task` payload each run id was dispatched with — a
     /// promoted or superseded run's webhook and job names need it long
     /// after the dispatch handler returned.
-    task_payloads: Arc<Mutex<BTreeMap<u64, BuildTaskPayload>>>,
+    task_payloads: Arc<Mutex<BTreeMap<u64, LocalDispatch>>>,
     /// The periodic workflows the edge's Cron Trigger dispatched
     /// (stow#1100), in arrival order, served by `GET /periodic`.
     periodic: Arc<Mutex<Vec<String>>>,
@@ -260,7 +260,7 @@ impl LocalServerState {
     }
 
     /// The task a run id was dispatched with.
-    fn task_payload(&self, workflow_run_id: u64) -> Option<BuildTaskPayload> {
+    fn task_payload(&self, workflow_run_id: u64) -> Option<LocalDispatch> {
         self.task_payloads
             .lock()
             .expect("task payloads mutex poisoned")
@@ -360,14 +360,14 @@ impl LocalServerState {
 
     /// Seed the dispatched run's task — `run_task` flips the row
     /// `queued` → `in_progress` → `completed` as its jobs settle.
-    fn seed_task(&self, workflow_run_id: u64, task: &BuildTaskPayload) {
+    fn seed_task(&self, workflow_run_id: u64, task_id: &str) {
         if let Some(run) = self
             .runs
             .lock()
             .expect("runs mutex poisoned")
             .get_mut(&workflow_run_id.to_string())
         {
-            run.task_id = Some(task.task_id.clone());
+            run.task_id = Some(task_id.to_owned());
             "queued".clone_into(&mut run.status);
         }
     }
@@ -389,8 +389,17 @@ impl LocalServerState {
             .expect("runs mutex poisoned")
             .get_mut(&run_id.to_string())
         {
-            status.clone_into(&mut entry.status);
-            entry.conclusion = conclusion.map(str::to_owned);
+            // Only drive_task ends a shared run. Individual stages still
+            // record their own jobs and diagnostics.
+            if status != "completed"
+                || entry
+                    .task_id
+                    .as_deref()
+                    .is_none_or(|id| stow_types::rebuild::members(id).is_none())
+            {
+                status.clone_into(&mut entry.status);
+                entry.conclusion = conclusion.map(str::to_owned);
+            }
             if let Some(error) = error {
                 entry.error = Some(error.to_owned());
             }
@@ -1177,7 +1186,7 @@ async fn dispatch(
     Json(event): Json<RepositoryDispatchEvent>,
 ) -> Response {
     match event.event_type.as_str() {
-        "build-crate" => match serde_json::from_value::<BuildTaskPayload>(event.client_payload) {
+        "build-crate" => match LocalDispatch::decode(&event.client_payload) {
             Ok(task) => dispatch_build(state, task),
             Err(error) => json_response(
                 &bad_request(&format!("build-crate payload: {error}")),
@@ -1254,11 +1263,28 @@ fn bad_request(error: &str) -> serde_json::Value {
     serde_json::json!({ "error": error })
 }
 
+#[derive(Clone)]
+struct LocalDispatch {
+    task_id: String,
+    members: Vec<BuildTaskPayload>,
+}
+
+impl LocalDispatch {
+    fn decode(value: &serde_json::Value) -> stow_types::error::Result<Self> {
+        let members = stow_types::rebuild::decode(&serde_json::to_string(value)?)?;
+        let task_id = value["task_id"]
+            .as_str()
+            .ok_or_else(|| stow_types::stow_error!("missing dispatch id"))?
+            .to_owned();
+        Ok(Self { task_id, members })
+    }
+}
+
 /// A `build-crate` dispatch: one run id for the task, built and
 /// published in the background, with the `workflow_run` webhooks a
 /// real run emits — `in_progress` when the build starts, `completed`
 /// when the publish settles.
-fn dispatch_build(state: LocalServerState, task: BuildTaskPayload) -> Response {
+fn dispatch_build(state: LocalServerState, task: LocalDispatch) -> Response {
     let workflow_run_id = state.allocate_id();
     let run = task_workflow_run(&state, &task, workflow_run_id);
     state.mark_run(
@@ -1268,7 +1294,7 @@ fn dispatch_build(state: LocalServerState, task: BuildTaskPayload) -> Response {
         "queued",
         None,
     );
-    state.seed_task(workflow_run_id, &task);
+    state.seed_task(workflow_run_id, &task.task_id);
     state
         .task_payloads
         .lock()
@@ -1311,9 +1337,20 @@ fn cancel_superseded(state: &LocalServerState, workflow_run_id: u64) {
     let Some(task) = state.task_payload(workflow_run_id) else {
         return;
     };
-    state.close_unstarted_job(workflow_run_id, build_job_name(&task), "cancelled");
+    state.close_unstarted_job(
+        workflow_run_id,
+        build_job_name(&task.members[0]),
+        "cancelled",
+    );
     state.skip_job(workflow_run_id);
-    state.set_task(workflow_run_id, "completed", Some("cancelled"), None);
+    let report = task_workflow_run(state, &task, workflow_run_id);
+    state.mark_run(
+        workflow_run_id,
+        report.workflow_file,
+        &report.display_title,
+        "completed",
+        Some("cancelled"),
+    );
 }
 
 /// The group's `active` slot frees: the pending run behind it — when
@@ -1345,17 +1382,46 @@ fn promote_pending(state: &LocalServerState, task_id: &str) {
 /// the webhook is delivered before the run reads `completed` in
 /// `GET /tasks`, so a caller that sees no build run in progress knows
 /// no callback is still in flight (scripts/traffic-cost.sh).
-async fn drive_task(state: LocalServerState, task: BuildTaskPayload, workflow_run_id: u64) {
+async fn drive_task(state: LocalServerState, task: LocalDispatch, workflow_run_id: u64) {
+    let mut failed = false;
+    for member in &task.members {
+        if state.cancel_requested(workflow_run_id) {
+            break;
+        }
+        failed |= drive_member(&state, member, workflow_run_id).await;
+    }
+    let conclusion = if state.cancel_requested(workflow_run_id) {
+        "cancelled"
+    } else if failed {
+        "failure"
+    } else {
+        "success"
+    };
+    let report = task_workflow_run(&state, &task, workflow_run_id);
+    state.mark_run(
+        workflow_run_id,
+        report.workflow_file,
+        &report.display_title,
+        "completed",
+        Some(conclusion),
+    );
+    promote_pending(&state, &task.task_id);
+}
+
+async fn drive_member(
+    state: &LocalServerState,
+    task: &BuildTaskPayload,
+    workflow_run_id: u64,
+) -> bool {
     // A run whose task's signed records already exist exits without
     // building — `build-crate.yml`'s early-exit check, mirrored: the
     // superseding or following run re-tags the manifest that proves the
     // task built and never compiles (stow#877).
-    let outcome = match state.records_exist(&task).await {
+    let outcome = match state.records_exist(task).await {
         Ok(true) => {
-            early_exit(state, task, workflow_run_id).await;
-            return;
+            return early_exit(state, task, workflow_run_id).await;
         }
-        Ok(false) => run_task(&state, &task, workflow_run_id).await,
+        Ok(false) => run_task(state, task, workflow_run_id).await,
         Err(error) => Err(error),
     };
     // `failure` is the run's conclusion cause; `run_error` is only the
@@ -1380,44 +1446,31 @@ async fn drive_task(state: LocalServerState, task: BuildTaskPayload, workflow_ru
             (Some(error.clone()), Some(error))
         }
     };
-    // A cancel the run collected while its task ran outranks its own
-    // conclusion, exactly as GitHub reports `cancelled`.
-    let conclusion = if state.cancel_requested(workflow_run_id) {
-        "cancelled"
-    } else if failure.is_some() {
-        "failure"
-    } else {
-        "success"
-    };
     if let Some(error) = &failure {
         tracing::error!(task_id = %task.task_id, %error, "local CI build run failed");
     }
     if let Some(error) = &run_error {
         state.record_error(workflow_run_id, error);
     }
-    let report = task_workflow_run(&state, &task, workflow_run_id);
-    state.mark_run(
-        workflow_run_id,
-        report.workflow_file,
-        &report.display_title,
-        "completed",
-        Some(conclusion),
-    );
-    promote_pending(&state, &task.task_id);
+    failure.is_some()
 }
 
 /// The early-exit path of [`drive_task`]: the records marker exists, so
 /// the run skips its build, re-tags the existing records manifest under
 /// its own `records-<…>-<run_id>-<1>` tag, and completes `success` having
 /// compiled nothing (`built` stays `false`).
-async fn early_exit(state: LocalServerState, task: BuildTaskPayload, workflow_run_id: u64) {
+async fn early_exit(
+    state: &LocalServerState,
+    task: &BuildTaskPayload,
+    workflow_run_id: u64,
+) -> bool {
     state.set_task(workflow_run_id, "in_progress", None, None);
-    state.close_unstarted_job(workflow_run_id, build_job_name(&task), "skipped");
+    state.close_unstarted_job(workflow_run_id, build_job_name(task), "skipped");
     let publish_job = state.begin_job(workflow_run_id, publish_job_name(), PUBLISH_JOB_STEPS);
     // Re-tag AND re-sign — readers bind the signature to the tag they
     // pulled, so the run's own records tag needs a signature layer of
     // its own, exactly as `stow-build publish` does on GHCR (stow#877).
-    let error = match retag_records(&state, &task, workflow_run_id).await {
+    let error = match retag_records(state, task, workflow_run_id).await {
         Ok(()) => {
             state.finish_job(workflow_run_id, publish_job, "success", &["success"]);
             None
@@ -1428,18 +1481,11 @@ async fn early_exit(state: LocalServerState, task: BuildTaskPayload, workflow_ru
             Some(error)
         }
     };
-    let conclusion = if error.is_some() {
-        "failure"
-    } else {
-        "success"
-    };
-    state.set_task(
-        workflow_run_id,
-        "completed",
-        Some(conclusion),
-        error.as_deref(),
-    );
-    promote_pending(&state, &task.task_id);
+    if let Some(error) = error {
+        state.record_error(workflow_run_id, &error);
+        return true;
+    }
+    false
 }
 
 /// A `resolve-request` dispatch (stow#428): records the run as `in_progress`
@@ -1773,10 +1819,13 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
         // the mock registry below stands in for GHCR and the signer, not for
         // the validation that gates them.
         let event = async_fs::read(&run.event_path).await?;
-        let dispatched = crate::task_from_event(&event, &run.event_path)?;
+        let tasks = crate::task_from_event(&event, &run.event_path)?;
+        let [dispatched] = tasks.as_slice() else {
+            return Err(stow_types::stow_error!("expected an isolated member event"));
+        };
         let started = Instant::now();
         let result =
-            crate::validated_build_output(&dispatched, &layout.output_dir, runner.cargo_home())
+            crate::validated_build_output(dispatched, &layout.output_dir, runner.cargo_home())
                 .await
                 .map_err(|error| error.wrap_err("publish-stage validation"));
         run.log_stage("publish-validation", started, result.is_ok());
@@ -2031,13 +2080,16 @@ struct WorkflowRunReport {
 /// A dispatched task run's report under `build-crate.yml`'s run-name.
 fn task_workflow_run(
     state: &LocalServerState,
-    task: &BuildTaskPayload,
+    task: &LocalDispatch,
     workflow_run_id: u64,
 ) -> WorkflowRunReport {
     WorkflowRunReport {
         workflow_run_id,
         workflow_file: stow_types::trusted_builder::WORKFLOW_FILE,
-        display_title: stow_types::records::run_title(task.rustc_version.as_str(), &task.task_id),
+        display_title: stow_types::records::run_title(
+            task.members[0].rustc_version.as_str(),
+            &task.task_id,
+        ),
         html_url: format!("http://{}/tasks/{workflow_run_id}", state.listen),
     }
 }
@@ -2168,7 +2220,7 @@ mod tests {
             "queued",
             None,
         );
-        state.seed_task(workflow_run_id, &task);
+        state.seed_task(workflow_run_id, &task.task_id);
         TaskRun {
             state: state.clone(),
             task,

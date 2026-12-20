@@ -38,30 +38,112 @@ pub async fn retain_ci_limit(
 
 struct ClaimOutcome {
     order: usize,
-    claim: graph::Claimed,
+    claims: Vec<graph::Claimed>,
     result: std::result::Result<stow_types::ci::DispatchedRun, DispatchError>,
 }
 
-/// Construct each payload only after admitting its outbound slot.
+/// A claim reserves a whole run until the response binds its members.
+/// Queue only the ids here. Expand closures within the outbound slot.
+struct Pending {
+    claims: std::collections::VecDeque<graph::Claimed>,
+}
+
+impl Pending {
+    async fn new(db: &DurableDb, mut claims: Vec<graph::Claimed>) -> Result<Self, QueueError> {
+        if claims.len() > 1 {
+            let keys = claims
+                .iter()
+                .filter(|c| c.rebuild_group.is_some())
+                .map(|c| hex::encode(stow_types::rebuild::key(&c.task_id)))
+                .collect::<Vec<_>>();
+            let eligible = crate::scheduler::store::rebuild_members(db, &keys).await?;
+            for claim in &mut claims {
+                if claim.rebuild_group.is_some()
+                    && !eligible.contains(&hex::encode(stow_types::rebuild::key(&claim.task_id)))
+                {
+                    claim.rebuild_group = None;
+                }
+            }
+        }
+        Ok(Self {
+            claims: claims.into(),
+        })
+    }
+
+    fn next(&mut self, graph: graph::LoadedGraph<'_>) -> Result<Option<Submission>, QueueError> {
+        let Some(first) = self.claims.pop_front() else {
+            return Ok(None);
+        };
+        let mut payloads = vec![graph.with(|g| g.claimed_payload(&first))?];
+        let group = first.rebuild_group;
+        let mut claims = vec![first];
+        let mut encoded = payloads[0].encode_dispatch_task();
+        if let Some(group) = group
+            && let Ok(single) = &encoded
+        {
+            let mut bytes = single.len();
+            while let Some(pos) = self
+                .claims
+                .iter()
+                .position(|c| c.rebuild_group == Some(group))
+            {
+                let next = graph.with(|g| g.claimed_payload(&self.claims[pos]))?;
+                bytes += stow_types::api::json_len(&next)
+                    .map_err(|e| QueueError::Invariant(e.to_string()))?;
+                payloads.push(next);
+                if !stow_types::rebuild::fits(&payloads, bytes)
+                    .map_err(|e| QueueError::Invariant(e.to_string()))?
+                {
+                    payloads.pop();
+                    break;
+                }
+                claims.push(self.claims.remove(pos).expect("position found"));
+            }
+            if claims.len() > 1 {
+                match stow_types::rebuild::encode(&payloads) {
+                    Ok(Some(wire)) => encoded = Ok(wire),
+                    Ok(None) => {
+                        return Err(QueueError::Invariant("miscounted rebuild input".into()));
+                    }
+                    Err(error) => {
+                        tracing::error!(%error,"invalid rebuild group; validate each member independently");
+                        for mut claim in claims.drain(1..).rev() {
+                            claim.rebuild_group = None;
+                            self.claims.push_front(claim);
+                        }
+                        if let Err(error) = payloads[0].verified_dependency_graph() {
+                            encoded = Err(error);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(Submission {
+            claims,
+            encoded: encoded.map_err(|e| DispatchError::Response(format!("encode task: {e}"))),
+        }))
+    }
+}
+
+struct Submission {
+    claims: Vec<graph::Claimed>,
+    encoded: Result<String, DispatchError>,
+}
+
 async fn submit_claim<T: CiTransport>(
-    graph: graph::LoadedGraph<'_>,
     backend: &CiInterface<T>,
     order: usize,
-    claim: graph::Claimed,
-) -> Result<ClaimOutcome, QueueError> {
-    let encoded = graph
-        .with(|graph| graph.claimed_payload(&claim))?
-        .encode_dispatch_task()
-        .map_err(|error| DispatchError::Response(format!("encode task: {error}")));
-    let outcome = match encoded {
+    submission: Submission,
+) -> ClaimOutcome {
+    let result = match submission.encoded {
         Ok(encoded) => backend.submit(&encoded).await,
         Err(error) => Err(error),
     };
-    Ok(ClaimOutcome {
+    ClaimOutcome {
         order,
-        claim,
-        result: outcome,
-    })
+        claims: submission.claims,
+        result,
+    }
 }
 
 /// At most four requests are active. Observe each completion immediately so
@@ -90,19 +172,20 @@ pub async fn dispatch_claims<T: CiTransport, S: AlertSink + Sync>(
     now: impl Fn() -> i64,
     iso_now: impl Fn() -> String,
 ) -> Result<(), QueueError> {
-    let mut pending = claims.into_iter().enumerate();
+    let mut pending = Pending::new(db, claims).await?;
     let mut active = FuturesUnordered::new();
-    for (order, claim) in pending
-        .by_ref()
-        .take(crate::fetch_guard::MAX_OUTBOUND_INFLIGHT)
-    {
-        active.push(submit_claim(graph, backend, order, claim));
+    let mut order = 0;
+    while order < crate::fetch_guard::MAX_OUTBOUND_INFLIGHT {
+        let Some(submission) = pending.next(graph)? else {
+            break;
+        };
+        active.push(submit_claim(backend, order, submission));
+        order += 1;
     }
     let mut outcomes = Vec::new();
     let mut state_read = false;
     let mut inactive: Option<String> = None;
-    while let Some(result) = active.next().await {
-        let outcome = result?;
+    while let Some(outcome) = active.next().await {
         if let Err(error) = &outcome.result {
             retain_ci_limit(graph, db, error, now()).await?;
             if matches!(error, DispatchError::Api { .. }) && !replace(&mut state_read, true) {
@@ -119,32 +202,34 @@ pub async fn dispatch_claims<T: CiTransport, S: AlertSink + Sync>(
         outcomes.push(outcome);
         if inactive.is_none()
             && !graph.with(|graph| graph.ci_waiting(now()))
-            && let Some((order, claim)) = pending.next()
+            && let Some(submission) = pending.next(graph)?
         {
-            active.push(submit_claim(graph, backend, order, claim));
+            active.push(submit_claim(backend, order, submission));
+            order += 1;
         }
     }
-    let mut refused: Vec<_> = pending.map(|(_, claim)| wire_claim(claim)).collect();
+    let mut refused: Vec<_> = pending.claims.into_iter().map(wire_claim).collect();
     outcomes.sort_unstable_by_key(|outcome| outcome.order);
     let mut bindings = Vec::new();
     let mut failures = Vec::new();
     for outcome in outcomes {
-        let claim = outcome.claim;
-        match outcome.result {
-            Ok(run) => bindings.push(stow_types::api::DispatchBinding {
-                task_id: claim.task_id,
-                generation: claim.generation,
-                run_id: run.workflow_run_id.to_string(),
-            }),
-            Err(error)
-                if error.rate_limit(now() / 1_000).is_some()
-                    || (inactive.is_some() && matches!(error, DispatchError::Api { .. })) =>
-            {
-                refused.push(wire_claim(claim));
-            }
-            Err(error) => {
-                tracing::error!(task_id = %claim.task_id, %error, "failed to dispatch build");
-                failures.push((claim.task_id, claim.generation, error.to_string()));
+        for claim in outcome.claims {
+            match &outcome.result {
+                Ok(run) => bindings.push(stow_types::api::DispatchBinding {
+                    task_id: claim.task_id,
+                    generation: claim.generation,
+                    run_id: run.workflow_run_id.to_string(),
+                }),
+                Err(error)
+                    if error.rate_limit(now() / 1_000).is_some()
+                        || (inactive.is_some() && matches!(error, DispatchError::Api { .. })) =>
+                {
+                    refused.push(wire_claim(claim));
+                }
+                Err(error) => {
+                    tracing::error!(task_id = %claim.task_id, %error, "failed to dispatch build");
+                    failures.push((claim.task_id, claim.generation, error.to_string()));
+                }
             }
         }
     }
@@ -282,6 +367,46 @@ mod tests {
             };
             std::future::ready(Ok(response))
         }
+    }
+
+    #[tokio::test]
+    async fn signed_rebuild_members_share_setup_and_ordinary_claims_stay_single() {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = graph::GraphCell::default();
+        let settings = fixture::claim_settings(500, 50);
+        let graph = owner.install(graph::tests::rebuild_fixture(12));
+        graph.with(|g| g.rebuild_active = true);
+        let claims = graph.with(|g| g.claim(&settings, 3_600_000, 12)).unwrap();
+        let first = &claims[0];
+        let pair = claims
+            .iter()
+            .filter(|c| c.rebuild_group == first.rebuild_group)
+            .take(2)
+            .map(|c| hex::encode(stow_types::rebuild::key(&c.task_id)))
+            .collect::<Vec<_>>();
+        assert_eq!(pair.len(), 2);
+        crate::scheduler::store::rebuild_membership(
+            &db,
+            &stow_types::rebuild::Membership {
+                buckets: pair,
+                remove: false,
+            },
+        )
+        .await
+        .unwrap();
+        let mut pending = Pending::new(&db, claims).await.unwrap();
+        let mut counts = vec![];
+        while let Some(submission) = pending.next(graph).unwrap() {
+            let decoded = stow_types::rebuild::decode(&submission.encoded.unwrap()).unwrap();
+            assert!(
+                decoded
+                    .iter()
+                    .map(|t| &t.task_id)
+                    .eq(submission.claims.iter().map(|c| &c.task_id))
+            );
+            counts.push(decoded.len());
+        }
+        assert_eq!(counts, [2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
     }
 
     async fn refused_pass(

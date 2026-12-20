@@ -1482,7 +1482,7 @@ fn build_crate_run_name_concurrency_and_jobs() {
     assert_eq!(
         at(&wf, "jobs.build.name").map(scalar).as_deref(),
         Some(
-            "build ${{ fromJSON(inputs.task).crate_name }} ${{ fromJSON(inputs.task).version }} (${{ fromJSON(inputs.task).target }})"
+            "build ${{ fromJSON(inputs.task).crate_name || 'signed' }} ${{ fromJSON(inputs.task).version || 'rebuild' }} (${{ fromJSON(inputs.task).target }})"
         )
     );
     assert_eq!(

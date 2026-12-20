@@ -42,6 +42,7 @@ pub mod periodic;
 pub mod platform;
 pub mod pow;
 pub mod public_cache;
+pub mod rebuild;
 pub mod records;
 pub mod registry;
 pub mod runs;

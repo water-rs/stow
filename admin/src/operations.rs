@@ -146,7 +146,12 @@ pub fn traced(
     };
     let carried: &[&str] = match command {
         crate::Command::Scheduler(a) => match &a.command {
-            crate::scheduler::SchedulerCommand::Reset { yes } if *yes => &[],
+            crate::scheduler::SchedulerCommand::Reset { yes }
+            | crate::scheduler::SchedulerCommand::RebuildMembership { yes, .. }
+                if *yes =>
+            {
+                &[]
+            }
             crate::scheduler::SchedulerCommand::DemandFeed { .. } => &[],
             _ => return None,
         },

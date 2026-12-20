@@ -2513,6 +2513,8 @@ mod tests {
         "POST /dispatch-cap",
         "GET /dispatch-rate",
         "POST /dispatch-rate",
+        // Two operator passes over the roster: install and retire.
+        "POST /rebuild-membership",
         "GET /release-priority",
         "POST /release-priority",
         "GET /min-cli-version",
