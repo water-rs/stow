@@ -802,3 +802,18 @@ async fn fetch_body(
     }
     Ok(response)
 }
+
+/// Forward a rebuild membership page under the verified operator identity.
+pub async fn rebuild_membership(
+    namespace: &CfDurableNamespace,
+    page: &stow_types::rebuild::Membership,
+    actor: &str,
+) -> Result<usize, SchedulerClientError> {
+    post_json_as(
+        namespace,
+        "https://scheduler.internal/rebuild-membership",
+        page,
+        actor,
+    )
+    .await
+}

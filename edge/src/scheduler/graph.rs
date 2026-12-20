@@ -211,10 +211,9 @@ struct IdKeys {
 
 impl IdKeys {
     fn of(task_id: &str) -> Self {
-        let hash = blake3::hash(task_id.as_bytes());
-        let mut key = [0u8; 16];
-        key.copy_from_slice(&hash.as_bytes()[..16]);
-        Self { key }
+        Self {
+            key: stow_types::rebuild::key(task_id),
+        }
     }
 
     /// The id index's probe hash of `key`: its first four bytes.
@@ -639,6 +638,11 @@ pub struct Graph {
     /// too, so a failing listing waits out the interval instead of
     /// re-arming the alarm at once (stow#940).
     reconcile_attempted_at: i64,
+    /// Last examined generation of an incomplete sweep. A wake scans
+    /// outstanding claims from the beginning, with no persisted cursor.
+    settlement_after: Option<u64>,
+    /// Recovered from indexed operator metadata on wake, outside snapshots.
+    pub(super) rebuild_active: bool,
     /// Generations this isolate's dispatch pass claimed but has not
     /// yet settled (stow#940) — in memory only, so a woken graph
     /// parks nothing: a completion for a replayed dispatched-unbound
@@ -733,6 +737,8 @@ const FREEZE_HISTORY: usize = 25;
 pub struct Claimed {
     /// The task id (re-materialized from the interner).
     pub task_id: String,
+    /// Only first dispatches can share a runner. Retries retain source replay.
+    pub rebuild_group: Option<(u8, u8)>,
     /// The minted generation.
     pub generation: u64,
     /// The attempt cycle.
@@ -2860,6 +2866,14 @@ impl Graph {
             .map(|node| {
                 Ok(Claimed {
                     task_id: self.mint_owned(node.ix, digests)?,
+                    rebuild_group: {
+                        let n = self.node(node.ix);
+                        (self.rebuild_active
+                            && self.dispatch_attempts_of(node.ix) == 1
+                            && node.attempt == 1
+                            && !n.flags.preserve())
+                        .then_some((n.target, n.rustc))
+                    },
                     generation: node.generation,
                     attempt: node.attempt,
                 })
@@ -3299,6 +3313,32 @@ impl Graph {
         true
     }
 
+    // A binding event contains all claims dispatched by one pass.
+    // Refund one provisional start per additional member, once.
+    fn bind_runs(&mut self, bindings: &[stow_types::api::DispatchBinding], now: i64) {
+        let mut runs = HashSet::new();
+        for binding in bindings {
+            if let Ok(run_id) = binding.run_id.parse::<u64>() {
+                let fresh = self
+                    .node_ix(&binding.task_id)
+                    .filter(|&ix| self.run_id_of(ix) == 0);
+                if self.bind(&binding.task_id, binding.generation, run_id, now)
+                    && !runs.insert(run_id)
+                    && let Some(ix) = fresh
+                {
+                    self.refund_start(ix);
+                }
+            }
+        }
+    }
+
+    fn refund_start(&mut self, ix: u32) {
+        let claimed_at = self.claimed_at_of(ix);
+        if let Some(at) = self.recent_claims.iter().rposition(|&at| at == claimed_at) {
+            self.recent_claims.remove(at);
+        }
+    }
+
     /// Return a claim proven not to have created a run, without spending
     /// its dispatch attempt. Generation and binding fences reject stale returns.
     fn return_refused_claim(&mut self, claim: &stow_types::api::DispatchClaim, now: i64) {
@@ -3314,10 +3354,7 @@ impl Graph {
         self.settling.remove(&claim.generation);
         // A claim that created no run wrote nothing to the registry:
         // it gives its place in the rate window back.
-        let claimed_at = self.claimed_at_of(ix);
-        if let Some(at) = self.recent_claims.iter().rposition(|&at| at == claimed_at) {
-            self.recent_claims.remove(at);
-        }
+        self.refund_start(ix);
         self.set_status(ix, Status::Pending);
         self.state_mut(ix).touch(now);
         // The claim's fields go; the attempt counters stay, the
@@ -3412,41 +3449,60 @@ impl Graph {
         self.reconcile_attempted_at = now;
         self.external_runs.clear();
         for run in runs {
-            if let Some((_, task_id)) = stow_types::records::parse_run_title(&run.title)
-                && let Some(ix) = self.node_ix(task_id)
-                && self.node(ix).status.in_flight()
-            {
-                let bound = self.run_id_of(ix);
-                if bound == 0 {
-                    let generation = self.generation_of(ix);
-                    self.bind(task_id, generation, run.workflow_run_id, now);
-                }
-                if bound == 0 || bound == run.workflow_run_id {
-                    // A parked completion the binding consumed may
-                    // already have ended the claim; a listed run that
-                    // still holds it renews the lease and moves
-                    // `in_progress` to `Running`.
-                    if self.node(ix).status.in_flight() {
-                        self.edit_extra(ix, |extra| extra.lease_at = now);
-                        if run.status == CiRunStatus::InProgress {
-                            if self.node(ix).status != Status::Running {
-                                self.set_status(ix, Status::Running);
-                                self.state_mut(ix).touch(now);
+            let mut matched = false;
+            if let Some((rustc, task_id)) = stow_types::records::parse_run_title(&run.title) {
+                if let Some(keys) = stow_types::rebuild::members(task_id) {
+                    for key in keys {
+                        if let Some(ix) = self.find_key(key)
+                            && self.rustc_lookup(rustc) == Some(self.node(ix).rustc)
+                            && self.node(ix).status.in_flight()
+                            && self.dispatch_attempts_of(ix) == 1
+                        {
+                            if self.run_id_of(ix) == 0 {
+                                // Rebuilds have no per-member webhook. Recover a
+                                // lost POST response from the member keys.
+                                if matched {
+                                    self.refund_start(ix);
+                                }
+                                self.settling.remove(&self.generation_of(ix));
+                                self.edit_extra(ix, |extra| extra.run_id = run.workflow_run_id);
                             }
-                            // Active poll observed the run holding a runner —
-                            // stamp the health check's liveness clock so long
-                            // builds stay healthy while polling runs (stow#1819).
-                            self.last_run_update_ms = Some(now);
+                            matched |= self.observe_run(ix, run, now);
                         }
                     }
-                    continue;
+                } else if let Some(ix) = self.node_ix(task_id)
+                    && self.node(ix).status.in_flight()
+                {
+                    if self.run_id_of(ix) == 0 {
+                        self.bind(task_id, self.generation_of(ix), run.workflow_run_id, now);
+                        matched = true;
+                    }
+                    matched |= self.observe_run(ix, run, now);
                 }
+            }
+            if matched {
+                continue;
             }
             self.external_runs.insert(
                 run.workflow_run_id,
                 run.family.map_or(0, |family| 1u8 << (family as u8)),
             );
         }
+    }
+
+    fn observe_run(&mut self, ix: u32, run: &CiRunListing, now: i64) -> bool {
+        if !self.node(ix).status.in_flight() || self.run_id_of(ix) != run.workflow_run_id {
+            return false;
+        }
+        self.edit_extra(ix, |extra| extra.lease_at = now);
+        if run.status == CiRunStatus::InProgress {
+            if self.node(ix).status != Status::Running {
+                self.set_status(ix, Status::Running);
+                self.state_mut(ix).touch(now);
+            }
+            self.last_run_update_ms = Some(now);
+        }
+        true
     }
 
     /// Bound in-flight claims whose persisted workflow run id is absent from
@@ -3456,7 +3512,8 @@ impl Graph {
     /// `node_digests` only when this set is non-empty, keeping the steady-state
     /// cost at zero SQLite reads and zero extra GitHub calls.
     #[must_use]
-    pub fn bound_in_flight_missing_from(&self, runs: &[CiRunListing]) -> Vec<u32> {
+    pub fn bound_in_flight_missing_from(&mut self, runs: &[CiRunListing]) -> Vec<u32> {
+        let after = self.settlement_after.take();
         let active: HashSet<u64> = runs.iter().map(|run| run.workflow_run_id).collect();
         let mut missing: Vec<u32> = self
             .inflight
@@ -3467,9 +3524,10 @@ impl Graph {
                 run_id != 0
                     && !self.settling.contains(&self.generation_of(ix))
                     && !active.contains(&run_id)
+                    && after.is_none_or(|generation| self.generation_of(ix) > generation)
             })
             .collect();
-        missing.sort_by_key(|&ix| (self.claimed_at_of(ix), ix));
+        missing.sort_by_key(|&ix| self.generation_of(ix));
         missing
     }
 
@@ -4977,20 +5035,23 @@ impl Graph {
         .unwrap_or(u32::MAX)
     }
 
-    /// In-flight (dispatched + running) count, total and per family.
+    /// Unbound claims reserve a whole slot each until GitHub confirms
+    /// which tasks actually share a runner.
     pub fn inflight(&self) -> (u32, u32) {
-        let macos = self
-            .targets
-            .iter()
-            .filter(|target| target.family == Some(RunnerFamily::MacOs))
-            .map(|target| {
-                target.counts[Status::Dispatched.index()] + target.counts[Status::Running.index()]
-            })
-            .sum();
-        (
-            u32::try_from(self.inflight.len()).unwrap_or(u32::MAX),
-            macos,
-        )
+        let mut seen = HashSet::new();
+        let mut total = 0;
+        let mut macos = 0;
+        for &ix in &self.inflight {
+            let run = self.run_id_of(ix);
+            if run != 0 && !seen.insert(run) {
+                continue;
+            }
+            total += 1;
+            if self.targets[usize::from(self.node(ix).target)].family == Some(RunnerFamily::MacOs) {
+                macos += 1;
+            }
+        }
+        (total, macos)
     }
 
     /// `status` reconciles the delivery-tracked external set at most
@@ -5011,7 +5072,8 @@ impl Graph {
             return false;
         }
         if let Some(anchor) = self.settle_anchor() {
-            return now - anchor >= Self::settle_interval_ms(settings);
+            return self.settlement_after.is_some()
+                || now - anchor >= Self::settle_interval_ms(settings);
         }
         self.freeze.is_none()
             && !matches!(settings.dispatch, queue::Dispatch::Paused)
@@ -5037,6 +5099,11 @@ impl Graph {
                 && !matches!(settings.dispatch, queue::Dispatch::Paused))
     }
 
+    /// Continue a paged reconciliation in the next alarm invocation.
+    pub const fn continue_settlement(&mut self, generation: u64) {
+        self.settlement_after = Some(generation);
+    }
+
     /// Whether CI requests must wait for a rate-limit recovery.
     pub const fn ci_waiting(&self, now: i64) -> bool {
         self.ci_not_before > now
@@ -5045,6 +5112,7 @@ impl Graph {
     /// A listing attempt that failed: the next one waits the interval
     /// like a successful one, and the delivery-tracked state stands.
     pub const fn reconcile_failed(&mut self, now: i64) {
+        self.settlement_after = None;
         self.reconcile_attempted_at = now;
     }
 
@@ -5256,13 +5324,7 @@ impl Graph {
                     self.return_refused_claim(claim, now);
                 }
             }
-            SchedulerEvent::Bindings { bindings } => {
-                for binding in bindings {
-                    if let Ok(run_id) = binding.run_id.parse::<u64>() {
-                        self.bind(&binding.task_id, binding.generation, run_id, now);
-                    }
-                }
-            }
+            SchedulerEvent::Bindings { bindings } => self.bind_runs(bindings, now),
             SchedulerEvent::RunUpdate => {
                 self.last_run_update_ms = Some(now);
             }
@@ -6769,7 +6831,7 @@ impl Graph {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::scheduler::fixture::claim_settings;
     use stow_types::api::{MutationKind, SubmissionSource};
@@ -9243,6 +9305,92 @@ mod tests {
             family: Some(RunnerFamily::Linux),
             status,
         }
+    }
+
+    pub fn rebuild_fixture(count: usize) -> Graph {
+        let nodes = (0..count)
+            .map(|i| {
+                let mut node = sub(&format!("leaf{i}"));
+                node.dependency_identity = DependencyIdentity::leaf().unwrap();
+                node.task_id = minted_id(&node);
+                node
+            })
+            .collect();
+        let mut graph = Graph::default();
+        graph
+            .merge(&forest(SubmissionSource::CacheMiss, nodes), 0)
+            .unwrap();
+        graph
+    }
+
+    #[test]
+    fn signed_rebuild_settlement_moves_past_unverified_claims_then_retries() {
+        let (mut graph, settings, now) = rate_fixture(3);
+        let claims = graph.claim(&settings, now, 3).unwrap();
+        for task in &claims {
+            assert!(graph.bind(&task.task_id, task.generation, 42, now));
+        }
+        let all = graph.bound_in_flight_missing_from(&[]);
+        assert_eq!(all.len(), 3);
+        graph.continue_settlement(claims[1].generation);
+        graph.mark_reconcile_finished(now);
+        assert!(graph.reconcile_due(now, &settings));
+        graph.reconcile_runs(&[], now);
+        assert_eq!(graph.bound_in_flight_missing_from(&[]), all[2..]);
+        assert!(!graph.reconcile_due(now, &settings));
+        assert_eq!(graph.bound_in_flight_missing_from(&[]), all);
+    }
+
+    #[test]
+    fn signed_rebuild_replay_counts_one_run_and_recovers_missing_bindings() {
+        let mut graph = rebuild_fixture(3);
+        graph.rebuild_active = true;
+        let settings = claim_settings(45, 16);
+        let now = 3_600_000;
+        graph.apply(&rate_event(Some(2)), now);
+        let claims = graph.claim(&settings, now, u32::MAX).unwrap();
+        assert_eq!(claims.len(), 2);
+        assert!(claims.iter().all(|c| c.rebuild_group.is_some()));
+        let tasks = claims
+            .iter()
+            .map(|c| graph.claimed_payload(c).unwrap())
+            .collect::<Vec<_>>();
+        let wire = stow_types::rebuild::encode(&tasks).unwrap().unwrap();
+        let event: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        let title = stow_types::records::run_title(
+            tasks[0].rustc_version.as_str(),
+            event["task_id"].as_str().unwrap(),
+        );
+        let mut recovered = round_trip(&graph);
+        recovered.reconcile_runs(&[listing(42, &title, CiRunStatus::InProgress)], now + 1);
+        assert_eq!(recovered.inflight().0, 1);
+        assert_eq!(recovered.dispatch_rate_view(now + 1).started_last_minute, 1);
+        recovered.reconcile_runs(&[listing(42, &title, CiRunStatus::InProgress)], now + 2);
+        assert_eq!(recovered.dispatch_rate_view(now + 2).started_last_minute, 1);
+        for c in &claims {
+            let ix = recovered.node_ix(&c.task_id).unwrap();
+            assert_eq!(recovered.run_id_of(ix), 42);
+            assert_eq!(recovered.node(ix).status, Status::Running);
+        }
+        let bindings = SchedulerEvent::Bindings {
+            bindings: claims
+                .iter()
+                .map(|c| stow_types::api::DispatchBinding {
+                    task_id: c.task_id.clone(),
+                    generation: c.generation,
+                    run_id: "42".into(),
+                })
+                .collect(),
+        };
+        graph.apply(&bindings, now + 1);
+        let mut restored = round_trip(&graph);
+        restored.apply(&bindings, now + 2);
+        assert_eq!(restored.inflight().0, 1);
+        assert_eq!(restored.dispatch_rate_view(now + 2).started_last_minute, 1);
+        assert_eq!(
+            restored.claim(&settings, now + 2, u32::MAX).unwrap().len(),
+            1
+        );
     }
 
     /// stow#940: a claim replayed `dispatched`-unbound binds by title

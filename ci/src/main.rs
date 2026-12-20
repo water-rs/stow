@@ -76,6 +76,9 @@ enum Stage {
         /// Directory to write the build output into (created if missing).
         #[arg(long)]
         output_dir: PathBuf,
+        /// Existing signed members selected before entering the untrusted step.
+        #[arg(long)]
+        selection: Option<PathBuf>,
     },
     /// Independently replay a failed compilation without stow cache artifacts.
     VerifyFailure {
@@ -110,7 +113,10 @@ enum Stage {
     /// records already exist under its `built-<rustc>-<task_id hash>`
     /// marker (stow#877). `build-crate.yml` runs this before the
     /// untrusted stage so a duplicate dispatch exits without building.
-    RecordsExist,
+    RecordsExist {
+        #[arg(long)]
+        selection: Option<PathBuf>,
+    },
     /// Dev-only local dispatch server standing in for GitHub Actions.
     Serve {
         /// Socket address to listen on.
@@ -139,7 +145,10 @@ fn main() -> stow_types::error::Result<()> {
     }
     let cli = Cli::parse();
     match cli.command {
-        Stage::Build { output_dir } => smol::block_on(build_stage(&output_dir)),
+        Stage::Build {
+            output_dir,
+            selection,
+        } => smol::block_on(build_stage(&output_dir, selection.as_deref())),
         Stage::VerifyFailure {
             input_dir,
             output_dir,
@@ -152,7 +161,9 @@ fn main() -> stow_types::error::Result<()> {
             rustc_version,
             concurrency,
         } => tokio_runtime()?.block_on(repack_stage(&rustc_version, concurrency.get())),
-        Stage::RecordsExist => tokio_runtime()?.block_on(records_exist_stage()),
+        Stage::RecordsExist { selection } => {
+            tokio_runtime()?.block_on(records_exist_stage(selection.as_deref()))
+        }
         Stage::Serve { listen, unmeasured } => {
             tokio_runtime()?.block_on(serve_stage(listen, unmeasured))
         }
@@ -166,7 +177,58 @@ fn tokio_runtime() -> stow_types::error::Result<tokio::runtime::Runtime> {
         .map_err(|error| stow_types::stow_error!("build tokio runtime: {error}"))
 }
 
-async fn build_stage(output_dir: &std::path::Path) -> stow_types::error::Result<()> {
+fn member_path(root: &std::path::Path, task: &BuildTaskPayload) -> PathBuf {
+    root.join(hex::encode(stow_types::rebuild::key(&task.task_id)))
+}
+
+async fn build_stage(
+    output_dir: &std::path::Path,
+    selection: Option<&std::path::Path>,
+) -> stow_types::error::Result<()> {
+    let tasks = load_tasks()?;
+    if let [task] = tasks.as_slice() {
+        return build_one(task, output_dir).await;
+    }
+    let selection =
+        selection.ok_or_else(|| stow_types::stow_error!("missing signed rebuild selection"))?;
+    let skip_build: std::collections::BTreeSet<String> =
+        serde_json::from_slice(&async_fs::read(selection).await?)?;
+    async_fs::create_dir_all(output_dir).await?;
+    // Each Cargo invocation owns the runner's compilation parallelism. Keep
+    // staging outside the upload tree until the member is complete.
+    let mut completed = Vec::new();
+    for task in &tasks {
+        if skip_build.contains(&task.task_id) {
+            continue;
+        }
+        let stage = tempfile::tempdir_in(
+            output_dir
+                .parent()
+                .ok_or_else(|| stow_types::stow_error!("missing staging parent"))?,
+        )?;
+        match build_one(task, stage.path()).await {
+            Ok(()) => {
+                async_fs::rename(stage.path(), member_path(output_dir, task)).await?;
+                completed.push(&task.task_id);
+            }
+            Err(error) => tracing::error!(task_id=%task.task_id,%error,"rebuild member failed"),
+        }
+    }
+    if completed.is_empty() && skip_build.is_empty() {
+        return Err(stow_types::stow_error!("no rebuild member compiled"));
+    }
+    async_fs::write(
+        output_dir.join("members.json"),
+        serde_json::to_vec(&completed)?,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn build_one(
+    task: &BuildTaskPayload,
+    output_dir: &std::path::Path,
+) -> stow_types::error::Result<()> {
     // The mock compiler exists only in a `mock-compile` build; a switch
     // that reaches any other build must not quietly compile for real.
     #[cfg(not(feature = "mock-compile"))]
@@ -176,10 +238,9 @@ async fn build_stage(output_dir: &std::path::Path) -> stow_types::error::Result<
              `mock-compile` feature"
         ));
     }
-    let task = load_task_payload()?;
-    let verified = task::probe_run_toolchain(&task).await?;
+    let verified = task::probe_run_toolchain(task).await?;
     async_fs::create_dir_all(output_dir).await?;
-    let built = match task::build(&task).await? {
+    let built = match task::build(task).await? {
         Ok(built) => built,
         Err(candidate) => {
             async_fs::write(
@@ -196,7 +257,7 @@ async fn build_stage(output_dir: &std::path::Path) -> stow_types::error::Result<
             ));
         }
     };
-    let report = dep_scan::scan_artifacts(&built, &task).await?;
+    let report = dep_scan::scan_artifacts(&built, task).await?;
     let dependency_task_ids = task
         .verified_dependency_graph()?
         .dependency_task_ids(0)
@@ -211,7 +272,7 @@ async fn build_stage(output_dir: &std::path::Path) -> stow_types::error::Result<
     .await?;
     stage::write_build_output(
         output_dir,
-        &task,
+        task,
         &report,
         &upload_plan,
         &verified.full_version,
@@ -234,13 +295,18 @@ async fn verify_failure_stage(
     input_dir: &std::path::Path,
     output_dir: &std::path::Path,
 ) -> stow_types::error::Result<()> {
-    let task = load_task_payload()?;
+    let tasks = load_tasks()?;
+    let [task] = tasks.as_slice() else {
+        return Err(stow_types::stow_error!(
+            "source replay requires an individual dispatch"
+        ));
+    };
     let report: failure::FailureReport =
         serde_json::from_slice(&async_fs::read(input_dir.join("failure-candidate.json")).await?)?;
     let build = build_run_from_env()?;
     let candidate = report.for_run(build)?;
     async_fs::create_dir_all(output_dir).await?;
-    let verified = task::verify_source_failure(&task, candidate).await?;
+    let verified = task::verify_source_failure(task, candidate).await?;
     async_fs::write(
         output_dir.join("verified-source-failure.json"),
         serde_json::to_vec(&failure::VerifiedFailureReport {
@@ -250,16 +316,6 @@ async fn verify_failure_stage(
     )
     .await?;
     tracing::info!(task_id = %task.task_id, "source failure reproduced without cached artifacts");
-    Ok(())
-}
-
-async fn publish_stage(input_dir: &std::path::Path) -> stow_types::error::Result<()> {
-    let task = load_task_payload()?;
-    let pushed = publish(&task, input_dir).await.map_err(|error| {
-        tracing::error!(task_id = %task.task_id, %error, "publish stage failed");
-        error
-    })?;
-    tracing::info!(task_id = %task.task_id, pushed, "artifacts pushed");
     Ok(())
 }
 
@@ -277,9 +333,11 @@ async fn repack_stage(rustc_version: &str, concurrency: usize) -> stow_types::er
 /// task's `built-<rustc>-<task_id hash>` marker names a records
 /// manifest carrying the task-id annotation — the dispatch is a
 /// duplicate and the run exits without building (stow#877).
-async fn records_exist_stage() -> stow_types::error::Result<()> {
-    let task = load_task_payload()?;
-    let verified = task::probe_run_toolchain(&task).await?;
+async fn records_exist_stage(selection: Option<&std::path::Path>) -> stow_types::error::Result<()> {
+    use futures_util::StreamExt as _;
+    let tasks = load_tasks()?;
+    let task = &tasks[0];
+    let verified = task::probe_run_toolchain(task).await?;
     let provisional = task::provisional_build_from_env()?;
     let credentials = stow_oci::RegistryCredentials::from_env()?;
     let http = stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT).await?;
@@ -290,9 +348,33 @@ async fn records_exist_stage() -> stow_types::error::Result<()> {
         &stow_oci::WriteBudget::from_env()?,
     );
     let trust = stow_oci::verify::records_trust().await?;
-    let exists = published_manifest(&task, &session, &trust, &verified.full_version, provisional)
-        .await?
-        .is_some();
+    let mut checks = futures_util::stream::iter(tasks.iter().map(|task| {
+        let result =
+            published_manifest(task, &session, &trust, &verified.full_version, provisional);
+        async move { (task, result.await) }
+    }))
+    .buffer_unordered(std::thread::available_parallelism()?.get());
+    let mut skip_build = Vec::new();
+    let mut found = 0;
+    while let Some((task, result)) = checks.next().await {
+        match result {
+            Ok(None) => continue,
+            Ok(Some(_)) => found += 1,
+            Err(error) if tasks.len() == 1 => return Err(error),
+            Err(error) => {
+                // An unreadable marker permits neither reuse nor a duplicate
+                // build. The publisher checks it again in its own trust domain.
+                tracing::error!(task_id=%task.task_id,%error,"cannot verify rebuild marker");
+            }
+        }
+        skip_build.push(task.task_id.as_str());
+    }
+    let exists = found == tasks.len();
+    if tasks.len() > 1 && !exists {
+        let path =
+            selection.ok_or_else(|| stow_types::stow_error!("missing rebuild selection path"))?;
+        async_fs::write(path, serde_json::to_vec(&skip_build)?).await?;
+    }
     println!("{exists}");
     Ok(())
 }
@@ -470,10 +552,10 @@ fn marker_supplies_missing_keys(
     }))
 }
 
-async fn publish(
-    task: &BuildTaskPayload,
-    input_dir: &std::path::Path,
-) -> stow_types::error::Result<u32> {
+async fn publish_stage(input_dir: &std::path::Path) -> stow_types::error::Result<()> {
+    use futures_util::StreamExt as _;
+    let tasks = load_tasks()?;
+    let task = &tasks[0];
     let verified = task::probe_run_toolchain(task).await?;
     let provisional = task::provisional_build_from_env()?;
     // One client for the whole publish: the artifact push and the
@@ -489,15 +571,55 @@ async fn publish(
     )?;
     let session =
         publisher.session(&stow_types::registry::cache_repository(&task.rustc_version))?;
+    let mut publications = futures_util::stream::iter(tasks.iter().map(|task| {
+        let dir = if tasks.len() == 1 {
+            input_dir.to_owned()
+        } else {
+            member_path(input_dir, task)
+        };
+        let (publisher, session, trust, verified) = (&publisher, &session, &trust, &verified);
+        async move {
+            (
+                task,
+                publish(task, &dir, publisher, session, trust, verified, provisional).await,
+            )
+        }
+    }))
+    .buffer_unordered(std::thread::available_parallelism()?.get());
+    let mut failed = Vec::new();
+    while let Some((task, result)) = publications.next().await {
+        match result {
+            Ok(pushed) => tracing::info!(task_id=%task.task_id,pushed,"artifacts pushed"),
+            Err(error) => {
+                tracing::error!(task_id=%task.task_id,%error,"publish stage failed");
+                failed.push(error);
+            }
+        }
+    }
+    if let Some(error) = failed.into_iter().next() {
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn publish(
+    task: &BuildTaskPayload,
+    input_dir: &std::path::Path,
+    publisher: &stow_oci::Publisher,
+    session: &stow_oci::RegistrySession,
+    trust: &stow_oci::verify::Trust,
+    verified: &task::VerifiedToolchain,
+    provisional: bool,
+) -> stow_types::error::Result<u32> {
     // A run whose task's signed records already exist re-tags the
     // proven manifest under its own `records-<…>-<run_id>-<attempt>`
     // tag — the webhook's per-run check still resolves — instead of
     // validating and pushing a second build (stow#877, stow#1627).
     if let Some(signed_manifest) =
-        published_manifest(task, &session, &trust, &verified.full_version, provisional).await?
+        published_manifest(task, session, trust, &verified.full_version, provisional).await?
     {
         stow_oci::retag_records_with(
-            &session,
+            session,
             &task.rustc_version,
             &task.task_id,
             build_run_from_env()?,
@@ -515,7 +637,7 @@ async fn publish(
     }
     let output = validated_build_output(task, input_dir, &task::cargo_home()?).await?;
     let upload_outcome =
-        stow_oci::push_artifacts(&output.plan, &task.rustc_version, &publisher).await?;
+        stow_oci::push_artifacts(&output.plan, &task.rustc_version, publisher).await?;
     let artifact_records = stow_types::upload_plan::build_artifact_records(
         &output.plan,
         &upload_outcome.published_by_reference,
@@ -528,7 +650,7 @@ async fn publish(
     // overwrites an earlier build's rows — and the webhook handler reads
     // this run's tag back before marking the task done.
     let records = stow_oci::push_records(
-        &publisher,
+        publisher,
         &task.rustc_version,
         &task.task_id,
         build_run_from_env()?,
@@ -699,7 +821,7 @@ async fn serve_stage(
 /// run was dispatched with. The task rides the `workflow_dispatch`
 /// event file (`GITHUB_EVENT_PATH`), so the publish job's copy comes
 /// from the scheduler, never from the build job.
-fn load_task_payload() -> stow_types::error::Result<BuildTaskPayload> {
+fn load_tasks() -> stow_types::error::Result<Vec<BuildTaskPayload>> {
     task_from_event_file(std::path::Path::new(&env_required(GITHUB_EVENT_PATH_ENV)?))
 }
 
@@ -719,7 +841,7 @@ struct DispatchInputs {
 /// (`.inputs.task`, a JSON-encoded [`BuildTaskPayload`]).
 fn task_from_event_file(
     event_path: &std::path::Path,
-) -> stow_types::error::Result<BuildTaskPayload> {
+) -> stow_types::error::Result<Vec<BuildTaskPayload>> {
     let raw = std::fs::read(event_path).map_err(|error| {
         stow_types::stow_error!(
             "read the dispatch event file {GITHUB_EVENT_PATH_ENV}={}: {error}",
@@ -734,7 +856,7 @@ fn task_from_event_file(
 pub(crate) fn task_from_event(
     raw: &[u8],
     event_path: &std::path::Path,
-) -> stow_types::error::Result<BuildTaskPayload> {
+) -> stow_types::error::Result<Vec<BuildTaskPayload>> {
     let event: DispatchEvent = serde_json::from_slice(raw).map_err(|error| {
         stow_types::stow_error!(
             "parse the dispatch event file {}: {error}",
@@ -747,7 +869,7 @@ pub(crate) fn task_from_event(
             event_path.display()
         )
     })?;
-    serde_json::from_str(&task).map_err(|error| {
+    stow_types::rebuild::decode(&task).map_err(|error| {
         stow_types::stow_error!("parse `inputs.task` of {}: {error}", event_path.display())
     })
 }
@@ -829,12 +951,79 @@ mod tests {
         file
     }
 
+    fn leaf(name: &str) -> stow_types::api::BuildTaskPayload {
+        let mut task = super::task_fixture::task(name);
+        task.task_id = task
+            .task_node_identity()
+            .task_id(&stow_types::identity::DependencyIdentity::leaf().unwrap());
+        task
+    }
+
+    #[test]
+    fn signed_rebuild_round_trips_only_independent_first_attempts() {
+        use stow_types::rebuild::{decode, encode, key, members};
+        let a = leaf("itoa");
+        let b = leaf("ryu");
+        let pair = [a.clone(), b.clone()];
+        let wire = encode(&pair).unwrap().unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            members(value["task_id"].as_str().unwrap()).unwrap(),
+            [key(&a.task_id), key(&b.task_id)]
+        );
+        let event = event_file(&serde_json::json!({"inputs":{"task":wire}}));
+        let tasks = task_from_event_file(event.path()).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_ne!(
+            super::member_path(std::path::Path::new("output"), &tasks[0]),
+            super::member_path(std::path::Path::new("output"), &tasks[1])
+        );
+        value["rebuild"].as_array_mut().unwrap().reverse();
+        assert!(decode(&value.to_string()).is_err());
+        let mut ordinary = serde_json::to_value(&a).unwrap();
+        ordinary["rebuild"] = value["rebuild"].take();
+        assert!(decode(&ordinary.to_string()).is_err());
+        ordinary["rebuild"] = serde_json::Value::Null;
+        assert!(decode(&ordinary.to_string()).is_err());
+        assert_eq!(
+            encode(std::slice::from_ref(&a)).unwrap().unwrap(),
+            a.encode_dispatch_task().unwrap()
+        );
+        assert!(encode(&[a.clone(), a.clone()]).is_err());
+        let mut retry = b.clone();
+        retry.attempt = 2;
+        assert!(encode(&[a.clone(), retry]).is_err());
+        let mut bad = b.clone();
+        bad.task_id.push('x');
+        assert!(encode(&[a.clone(), bad]).is_err());
+        let mut parent = b;
+        parent.dependency_subgraph.root_deps.push(0);
+        parent
+            .dependency_subgraph
+            .nodes
+            .push(stow_types::api::SubgraphNode {
+                crate_name: a.crate_name.clone(),
+                version: a.version.clone(),
+                features_json: a.features_json.clone(),
+                host_side: false,
+                profile: a.profile,
+                keys_apart: false,
+                deps: Vec::new(),
+            });
+        parent.task_id = parent.task_node_identity().task_id(
+            &stow_types::identity::DependencyIdentity::from_task_ids([a.task_id.as_str()]).unwrap(),
+        );
+        parent.verified_dependency_graph().unwrap();
+        assert!(encode(&[a, parent]).is_err());
+    }
+
     #[test]
     fn a_task_is_read_from_the_event_files_inputs() {
         let event = event_file(&serde_json::json!({
             "inputs": { "task": encoded_task("tokio") }
         }));
-        let task = task_from_event_file(event.path()).unwrap();
+        let tasks = task_from_event_file(event.path()).unwrap();
+        let task = &tasks[0];
         assert_eq!(task.task_id, "task-tokio");
         assert_eq!(task.crate_name.as_str(), "tokio");
         assert_eq!(task.rustc_version.as_str(), "1.91.1");

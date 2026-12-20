@@ -25,8 +25,8 @@ const RELEASE_NOTES_URL: &str =
     "https://raw.githubusercontent.com/rust-lang/rust/master/RELEASES.md";
 
 /// `GET url` → the response body.
-async fn get_text(url: &str) -> stow_types::error::Result<String> {
-    let mut client = zenwave::client();
+pub async fn get_text(url: &str) -> stow_types::error::Result<String> {
+    let mut client = zenwave::client().follow_redirect();
     let response = client
         .get(url)
         .map_err(|error| stow_error!("GET {url}: {error}"))?

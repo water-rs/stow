@@ -30,6 +30,16 @@ pub struct SchedulerArgs {
 
 #[derive(Subcommand)]
 pub enum SchedulerCommand {
+    /// Install or retire the exact key list for the signed input rebuild.
+    RebuildMembership {
+        /// SHA-256 digest of the immutable members.txt release asset.
+        #[arg(long)]
+        digest: String,
+        #[arg(long)]
+        remove: bool,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
     /// Reset the scheduler store: drop every table, index and trigger
     /// and re-execute `schema.sql`. This destroys the queue and every
     /// recorded slice, so the command refuses to run without `--yes`.
@@ -86,6 +96,16 @@ pub async fn run(
     output: Output,
 ) -> stow_types::error::Result<()> {
     match args.command {
+        SchedulerCommand::RebuildMembership {
+            digest,
+            remove,
+            yes,
+        } => {
+            if !yes {
+                return Err(stow_types::stow_error!("rebuild membership requires --yes"));
+            }
+            rebuild_membership(edge, &digest, remove).await
+        }
         SchedulerCommand::Reset { yes } => reset(edge, yes, output).await,
         SchedulerCommand::Budget {
             queue_rows,
@@ -304,6 +324,78 @@ fn render_budget_table(report: &SchedulerBudgetReport) -> String {
     out
 }
 
+fn rebuild_buckets(body: &str, hash: &str) -> stow_types::error::Result<(usize, Vec<String>)> {
+    use sha2::{Digest as _, Sha256};
+    use stow_types::rebuild::{PREFIX, valid_key};
+    use stow_types::stow_error;
+    if hex::encode(Sha256::digest(body.as_bytes())) != hash {
+        return Err(stow_error!("rebuild membership digest mismatch"));
+    }
+    let keys = body.lines().collect::<Vec<_>>();
+    if keys.is_empty()
+        || !keys.iter().all(|k| valid_key(k))
+        || !keys.windows(2).all(|w| w[0] < w[1])
+    {
+        return Err(stow_error!("expected unique, sorted rebuild task keys"));
+    }
+    let buckets = keys
+        .chunk_by(|a, b| a[..PREFIX] == b[..PREFIX])
+        .map(|group| group.join("."))
+        .collect::<Vec<_>>();
+    Ok((keys.len(), buckets))
+}
+
+async fn rebuild_membership(
+    edge: &Edge,
+    digest: &str,
+    remove: bool,
+) -> stow_types::error::Result<()> {
+    use stow_types::rebuild::Membership;
+    use stow_types::stow_error;
+    if !stow_types::registry::is_sha256_digest(digest) {
+        return Err(stow_error!(
+            "expected a sha256: digest for the signed rebuild list"
+        ));
+    }
+    let hash = &digest[7..];
+    let url =
+        format!("https://github.com/water-rs/stow/releases/download/rebuild-{hash}/members.txt");
+    let body = crate::rust_channel::get_text(&url).await?;
+    let (members, buckets) = rebuild_buckets(&body, hash)?;
+    // The signed cohort averages 16 members per bucket. Keep each page
+    // below the edge's body limit and verify the exact stored page.
+    for chunk in buckets.chunks(1024) {
+        let page = Membership {
+            buckets: chunk.to_owned(),
+            remove,
+        };
+        if stow_types::api::json_len(&page)? > stow_types::api::REQUEST_BODY_LIMIT_BYTES {
+            return Err(stow_error!("rebuild page exceeds the request limit"));
+        }
+        let observed: usize = edge
+            .post_json_retried(
+                "/api/v1/admin/rebuild-membership",
+                &page,
+                stow_types::transient::Backoff::new(),
+            )
+            .await?;
+        if observed != chunk.len() {
+            return Err(stow_error!(
+                "rebuild page: expected {} confirmed buckets, received {observed}",
+                chunk.len()
+            ));
+        }
+    }
+    tracing::info!(
+        digest,
+        remove,
+        members,
+        buckets = buckets.len(),
+        "verified rebuild membership"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -345,6 +437,26 @@ mod tests {
             .cloned()
             .unwrap_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": key})));
         (status, axum::Json(payload)).into_response()
+    }
+
+    #[test]
+    fn signed_rebuild_roster_requires_exact_bytes_and_sorted_unique_keys() {
+        use sha2::{Digest as _, Sha256};
+        let hash = |body: &str| hex::encode(Sha256::digest(body.as_bytes()));
+        let keys = [0, 1, u128::MAX].map(|n| format!("{n:032x}"));
+        let body = keys.join("\n");
+        let (count, buckets) = super::rebuild_buckets(&body, &hash(&body)).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(buckets, [keys[..2].join("."), keys[2].clone()]);
+        assert!(super::rebuild_buckets(&body, &hash("")).is_err());
+        for bad in [
+            String::new(),
+            "bad".into(),
+            [&keys[0][..], &keys[0][..]].join("\n"),
+            [&keys[2][..], &keys[1][..]].join("\n"),
+        ] {
+            assert!(super::rebuild_buckets(&bad, &hash(&bad)).is_err());
+        }
     }
 
     async fn spawn_stub(routes: RouteMap) -> StubEdge {

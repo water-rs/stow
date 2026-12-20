@@ -334,23 +334,25 @@ const _: () = assert!(
     "epoch 1 upper bound must fit JS safe integers"
 );
 
-/// The committed snapshot `(watermark_seq, epoch)` (`(0, 0)` before the
-/// first snapshot).
+/// The committed watermark and epoch (zero before the first snapshot)
+/// and the presence of any signed rebuild buckets.
 ///
 /// # Errors
 /// `QueueError::Sql` on a failed read, `QueueError::Invariant` on an
 /// unknown epoch.
-pub(super) async fn snapshot_state(db: &DurableDb) -> Result<(i64, i64), QueueError> {
+pub(super) async fn snapshot_state(db: &DurableDb) -> Result<(i64, i64, bool), QueueError> {
     let rows = db
-        .query("SELECT key, value FROM store_meta WHERE key IN ('snapshot_seq', 'snapshot_epoch')")
+        .query("SELECT key, value FROM store_meta WHERE key IN ('snapshot_seq', 'snapshot_epoch') UNION ALL SELECT 'rebuild', EXISTS(SELECT 1 FROM store_meta WHERE key GLOB 'rebuild.*')")
         .fetch_all::<SnapshotMetaRow>()
         .await
         .map_err(|error| QueueError::Sql(format!("snapshot meta: {error}")))?;
     let mut seq = 0;
     let mut epoch = 0;
+    let mut active = false;
     for row in rows {
         match row.key.as_str() {
             "snapshot_seq" => seq = row.value,
+            "rebuild" => active = row.value != 0,
             "snapshot_epoch" if matches!(row.value, 0 | 1) => epoch = row.value,
             "snapshot_epoch" => {
                 return Err(QueueError::Invariant(format!(
@@ -361,7 +363,7 @@ pub(super) async fn snapshot_state(db: &DurableDb) -> Result<(i64, i64), QueueEr
             _ => {}
         }
     }
-    Ok((seq, epoch))
+    Ok((seq, epoch, active))
 }
 
 async fn clear_epoch(db: &DurableDb, epoch: i64) -> Result<(), QueueError> {
@@ -555,7 +557,7 @@ pub async fn write_snapshot_parts(
     cell: &GraphCell,
     now_ms: i64,
 ) -> Result<WrittenSnapshot, QueueError> {
-    let (_, cur_epoch) = snapshot_state(db).await?;
+    let (_, cur_epoch, _) = snapshot_state(db).await?;
     let covered = db
         .query("SELECT COALESCE(MAX(seq), 0) FROM event_log")
         .fetch_scalar::<i64>()
@@ -1009,7 +1011,7 @@ struct SnapshotRow {
 /// covered `seq` — and the snapshot watermark the log tail starts
 /// after.
 async fn load(db: &DurableDb, budget: u64) -> Result<(Graph, i64), QueueError> {
-    let (seq, epoch) = snapshot_state(db).await?;
+    let (seq, epoch, active) = snapshot_state(db).await?;
     let (epoch_base, epoch_end) = epoch_bounds(epoch);
     let mut loader = SnapshotLoader::new(budget);
     let mut key = epoch_base - 1;
@@ -1036,6 +1038,7 @@ async fn load(db: &DurableDb, budget: u64) -> Result<(Graph, i64), QueueError> {
         }
     }
     let (mut graph, needs) = loader.finish()?;
+    graph.rebuild_active = active;
     let mut masks = read_published(db, &needs).await?;
     graph.restore_coverage(&needs, &mut masks)?;
     let row = db
@@ -1249,6 +1252,63 @@ impl TailReplay {
     }
 }
 
+/// A membership page is operator metadata, independent of the queue and
+/// snapshot. Each indexed key stores a complete two-byte prefix bucket.
+/// A retry writes exactly the same keys. Retirement deletes only those keys.
+pub(super) async fn rebuild_membership(
+    db: &DurableDb,
+    page: &stow_types::rebuild::Membership,
+) -> Result<usize, QueueError> {
+    use stow_types::rebuild::{PREFIX, valid_key};
+    if page.buckets.is_empty() {
+        return Err(QueueError::Invariant(
+            "empty rebuild membership page".into(),
+        ));
+    }
+    for bucket in &page.buckets {
+        if !bucket
+            .split('.')
+            .all(|key| valid_key(key) && key[..PREFIX] == bucket[..PREFIX])
+        {
+            return Err(QueueError::Invariant("malformed rebuild key bucket".into()));
+        }
+    }
+    let sql = if page.remove {
+        "DELETE FROM store_meta WHERE key IN (SELECT 'rebuild.' || value || '.' FROM json_each(?))"
+    } else {
+        "INSERT OR IGNORE INTO store_meta(key,value) SELECT 'rebuild.' || value || '.',1 FROM json_each(?)"
+    };
+    execute_listed(db, sql, &page.buckets, "rebuild membership").await?;
+    let found=db.query("SELECT COUNT(*) FROM json_each(?) AS j CROSS JOIN store_meta AS m ON m.key='rebuild.' || j.value || '.'")
+        .bind(list_json(&page.buckets,"membership verification")?)
+        .fetch_scalar::<i64>().await.map_err(|e|QueueError::Sql(format!("verify membership: {e}")))?;
+    let expected = if page.remove { 0 } else { page.buckets.len() };
+    if usize::try_from(found) != Ok(expected) {
+        return Err(QueueError::Invariant(format!(
+            "observed {found} rebuild buckets, expected {expected}"
+        )));
+    }
+    Ok(page.buckets.len())
+}
+
+#[derive(skyzen::FromRow)]
+struct RebuildMember {
+    digest: String,
+}
+
+/// One indexed range per first dispatch, followed by exact delimited-key
+/// membership. CROSS JOIN keeps `json_each` on the outside of the index seek.
+pub(super) async fn rebuild_members(
+    db: &DurableDb,
+    keys: &[String],
+) -> Result<std::collections::BTreeSet<String>, QueueError> {
+    let mut eligible = std::collections::BTreeSet::new();
+    fetch_listed(db,"SELECT j.value AS digest FROM json_each(?) AS j CROSS JOIN store_meta AS m ON m.key >= 'rebuild.' || substr(j.value,1,4) AND m.key < 'rebuild.' || substr(j.value,1,4) || 'g' WHERE instr(m.key, '.' || j.value || '.') > 0", keys,"rebuild lookup",|_,rows:Vec<RebuildMember>|{
+        eligible.extend(rows.into_iter().map(|r|r.digest));Ok(())
+    }).await?;
+    Ok(eligible)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,6 +1329,38 @@ mod tests {
     const TARGET: &str = "x86_64-unknown-linux-gnu";
     const RUSTC: &str = "1.85.0";
     const NOW_MS: i64 = 0;
+
+    #[tokio::test]
+    async fn rebuild_membership_matches_whole_keys_and_replays_both_operations() {
+        let db = test_db::memory_db().await.unwrap();
+        let keys = (0..4).map(|i| format!("{i:032x}")).collect::<Vec<_>>();
+        let mut page = stow_types::rebuild::Membership {
+            buckets: vec![keys[..2].join(".")],
+            remove: false,
+        };
+        for _ in 0..2 {
+            assert_eq!(rebuild_membership(&db, &page).await.unwrap(), 1);
+            assert!(restore(&db, u64::MAX).await.unwrap().0.rebuild_active);
+            assert_eq!(
+                rebuild_members(&db, &keys)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                keys[..2]
+            );
+        }
+        page.remove = true;
+        for _ in 0..2 {
+            rebuild_membership(&db, &page).await.unwrap();
+            assert!(!restore(&db, u64::MAX).await.unwrap().0.rebuild_active);
+            assert!(rebuild_members(&db, &keys).await.unwrap().is_empty());
+        }
+        page.buckets[0].push_str(".bad");
+        assert!(rebuild_membership(&db, &page).await.is_err());
+        page.buckets.clear();
+        assert!(rebuild_membership(&db, &page).await.is_err());
+    }
 
     #[tokio::test]
     async fn published_probes_keep_the_slice_and_mask_across_the_binding_limit() {
@@ -2798,7 +2890,7 @@ mod tests {
         assert!(err.to_string().contains("simulated isolate OOM"));
         assert_eq!(
             snapshot_state(&db).await.expect("snapshot state"),
-            (covered1, 0)
+            (covered1, 0, false)
         );
 
         // Wake must recover cleanly from the untouched committed epoch and
@@ -2818,7 +2910,7 @@ mod tests {
         assert!(covered2 > covered1);
         assert_eq!(
             snapshot_state(&db).await.expect("snapshot state"),
-            (covered2, 1)
+            (covered2, 1, false)
         );
         let (reloaded, replayed2) = restore(&db, u64::MAX)
             .await

@@ -957,9 +957,12 @@ fn validate_probed_build_run(
             probed.head_branch
         ));
     }
-    if stow_types::records::parse_run_title(&probed.display_title)
-        != Some((claim.rustc_version.as_str(), claim.task_id.as_str()))
-    {
+    if !stow_types::records::parse_run_title(&probed.display_title).is_some_and(|(rustc, id)| {
+        rustc == claim.rustc_version
+            && (id == claim.task_id
+                || stow_types::rebuild::members(id)
+                    .is_some_and(|keys| keys.contains(&stow_types::rebuild::key(&claim.task_id))))
+    }) {
         return Err(format!(
             "workflow title {:?} does not match {}-{}",
             probed.display_title, claim.rustc_version, claim.task_id
@@ -994,8 +997,13 @@ where
         run_id: probed.id,
         run_attempt: probed.run_attempt,
     };
+    // A shared runner can fail after publishing one or more members.
+    // Verify each run-scoped tag even on cancellation. Never apply the
+    // verdict of a sibling's source replay to this task.
+    let shared = stow_types::records::parse_run_title(&probed.display_title)
+        .is_some_and(|(_, id)| stow_types::rebuild::members(id).is_some());
     match probed.conclusion.as_deref() {
-        Some("success") => match records
+        conclusion if shared || conclusion == Some("success") => match records
             .verify_records_artifact(&claim.rustc_version, &claim.task_id, build)
             .await
         {
@@ -1015,8 +1023,12 @@ where
                 MissingProbeResult::Settle(stow_types::api::WorkflowRunComplete {
                     task_id: claim.task_id.clone(),
                     success: false,
-                    error: Some(stow_types::records::missing_records_error(&claim.task_id)),
-                    cancelled: false,
+                    error: Some(if conclusion == Some("success") {
+                        stow_types::records::missing_records_error(&claim.task_id)
+                    } else {
+                        run_conclusion_error(probed)
+                    }),
+                    cancelled: conclusion == Some("cancelled"),
                     github_run_id: probed.id.to_string(),
                     github_run_attempt: probed.run_attempt,
                     source_failure: None,
@@ -1224,14 +1236,16 @@ where
     if indices.is_empty() {
         return Ok(ReconcileMissingOutcome::default());
     }
+    let more = indices.len() > MAX_BATCH_SETTLE_PER_PASS;
     indices.truncate(MAX_BATCH_SETTLE_PER_PASS);
     let missing = with_digests(graph, db, &MissingBoundClaims { indices: &indices }).await?;
     if missing.is_empty() {
         return Ok(ReconcileMissingOutcome::default());
     }
 
+    let last_generation = missing.last().expect("nonempty claim page").generation;
     let target_ids: HashSet<u64> = missing.iter().map(|claim| claim.run_id).collect();
-    let mut completed_by_id: HashMap<u64, stow_types::ci::WorkflowRunDetails> = match interface
+    let completed_by_id: HashMap<u64, stow_types::ci::WorkflowRunDetails> = match interface
         .completed_build_runs(&target_ids, MAX_COMPLETED_PAGES)
         .await
     {
@@ -1253,7 +1267,7 @@ where
         .by_ref()
         .take(crate::fetch_guard::MAX_OUTBOUND_INFLIGHT)
     {
-        let matched = completed_by_id.remove(&claim.run_id);
+        let matched = completed_by_id.get(&claim.run_id).cloned();
         active.push(settle_listed_or_probe_claim(
             interface, records, claim, matched,
         ));
@@ -1266,7 +1280,7 @@ where
         if !graph.with(|graph| graph.ci_waiting(now))
             && let Some(claim) = pending.next()
         {
-            let matched = completed_by_id.remove(&claim.run_id);
+            let matched = completed_by_id.get(&claim.run_id).cloned();
             active.push(settle_listed_or_probe_claim(
                 interface, records, claim, matched,
             ));
@@ -1290,6 +1304,9 @@ where
         }
     }
 
+    if more && outcome.probed as usize == MAX_BATCH_SETTLE_PER_PASS {
+        graph.with(|g| g.continue_settlement(last_generation));
+    }
     Ok(outcome)
 }
 
@@ -3393,7 +3410,7 @@ mod snapshot_trigger_tests {
     }
 
     async fn tail_bytes(db: &DurableDb) -> u64 {
-        let (covered, _) = store::snapshot_state(db).await.expect("watermark");
+        let (covered, _, _) = store::snapshot_state(db).await.expect("watermark");
         db.query("SELECT COALESCE(SUM(LENGTH(event)), 0) FROM event_log WHERE seq > ?")
             .bind(covered)
             .fetch_scalar::<i64>()
@@ -4417,6 +4434,77 @@ mod backlog_tests {
                 .get(task_id)
                 .cloned()
                 .unwrap_or(crate::records_verify::RecordsVerdict::Missing)))
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_rebuild_failed_run_settles_only_members_with_valid_records() {
+        use crate::records_verify::RecordsVerdict;
+        use stow_types::ci::{CiInterface, WorkflowRunDetails};
+        let interface = CiInterface::github(
+            "water-rs/stow",
+            "tok",
+            crate::edge_release_tag(),
+            StubMissingTransport {
+                responses: std::collections::HashMap::new(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            },
+        );
+        let verifier = MapRecordsVerifier {
+            verdicts: std::collections::HashMap::from([
+                ("good".into(), RecordsVerdict::Verified),
+                (
+                    "invalid".into(),
+                    RecordsVerdict::Invalid("wrong signature".into()),
+                ),
+            ]),
+        };
+        let keys = ["good", "invalid", "absent"]
+            .map(|id| hex::encode(stow_types::rebuild::key(id)))
+            .join(".");
+        let mut run = WorkflowRunDetails {
+            id: 99,
+            display_title: format!("1.91.1-rebuild-x86_64_unknown_linux_gnu-{keys}"),
+            path: BUILD_WORKFLOW_PATH.into(),
+            event: "workflow_dispatch".into(),
+            head_branch: crate::edge_release_tag().to_string(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            run_attempt: 1,
+            html_url: None,
+        };
+        for conclusion in ["failure", "cancelled", "success"] {
+            run.conclusion = Some(conclusion.into());
+            for id in ["good", "invalid", "absent", "unrelated"] {
+                let claim = crate::scheduler::graph::MissingBoundClaim {
+                    task_id: id.into(),
+                    rustc_version: "1.91.1".into(),
+                    generation: 8,
+                    run_id: 99,
+                };
+                let checked = validate_probed_build_run(&claim, &run);
+                if id == "unrelated" {
+                    assert!(checked.is_err());
+                    continue;
+                }
+                checked.unwrap();
+                let result =
+                    settle_completed_missing_claim(&interface, &verifier, &claim, &run).await;
+                if id == "invalid" {
+                    assert!(matches!(result, MissingProbeResult::Unapplied(_)));
+                    continue;
+                }
+                let MissingProbeResult::Settle(report) = result else {
+                    panic!("missing member verdict")
+                };
+                assert_eq!(report.task_id, id);
+                assert_eq!(report.success, id == "good");
+                assert_eq!(
+                    report.cancelled,
+                    id == "absent" && conclusion == "cancelled"
+                );
+                assert!(report.source_failure.is_none());
+            }
         }
     }
 

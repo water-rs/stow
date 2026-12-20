@@ -352,6 +352,7 @@ impl Scheduler {
                     .post(write_dispatch_cap),
                 // The operator's dispatch rate bound (stow#1568):
                 // reached from `GET`/`POST /api/v1/admin/dispatch-rate`.
+                "/rebuild-membership".post(rebuild_membership),
                 "/dispatch-rate"
                     .at(read_dispatch_rate)
                     .post(write_dispatch_rate),
@@ -2784,4 +2785,25 @@ struct InsertedResponse {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 struct OkResponse {
     ok: bool,
+}
+
+async fn rebuild_membership(
+    State(graph): State<graph::GraphCell>,
+    env: WasmEnv,
+    db: DurableDb,
+    actor: Actor,
+    Json(page): Json<stow_types::rebuild::Membership>,
+) -> Result<Json<usize>> {
+    let loaded = ensure_graph(&env, &db, &graph).await?;
+    let stored = store::rebuild_membership(&db, &page)
+        .await
+        .map_err(route_error)?;
+    let active = if page.remove {
+        store::snapshot_state(&db).await.map_err(route_error)?.2
+    } else {
+        stored > 0
+    };
+    loaded.with(|graph| graph.rebuild_active = active);
+    tracing::info!(actor=%actor.0,stored,remove=page.remove,"verified signed rebuild page");
+    Ok(Json(stored))
 }

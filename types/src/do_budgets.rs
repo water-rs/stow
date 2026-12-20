@@ -960,6 +960,14 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 300,
     },
     DriveBudget {
+        // 1,024 indexed inserts, readback and exact membership probes.
+        name: "POST /rebuild-membership",
+        statements: 3,
+        rows_read: 5 * 1024,
+        rows_written: 2 * 1024,
+        wall_ms: 500,
+    },
+    DriveBudget {
         name: "GET /dispatch-rate",
         statements: 2,
         rows_read: 4,

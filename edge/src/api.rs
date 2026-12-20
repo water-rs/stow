@@ -1768,6 +1768,17 @@ impl GetArtifactError {
     }
 }
 
+/// Install or retire one page of signed-rebuild task ids through operations.
+pub async fn rebuild_membership(
+    Mutator { actor, .. }: Mutator<OperatorRoute>,
+    Json(page): Json<stow_types::rebuild::Membership>,
+    State(scheduler): State<CfDurableNamespace>,
+) -> Result<Json<usize>, GetArtifactError> {
+    Ok(Json(
+        scheduler_client::rebuild_membership(&scheduler, &page, &actor).await?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SubmitIdsRoute, SubmitRoute};
