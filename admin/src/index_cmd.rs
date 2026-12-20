@@ -1198,7 +1198,15 @@ impl FoldedDelta {
                 .insert(tag.to_owned());
         }
         if disposition == RecordDisposition::Fold {
-            self.new_records.artifacts.extend(records.artifacts);
+            // Every row must supersede its predecessor above. Only the
+            // exported delta can discard retired bytes at pull time.
+            self.new_records
+                .artifacts
+                .extend(records.artifacts.into_iter().filter(|record| {
+                    options
+                        .withdrawals
+                        .is_none_or(|policy| !policy.excludes_record(record))
+                }));
             self.new_records
                 .local_programs
                 .extend(records.local_programs);
@@ -1332,12 +1340,6 @@ where
         delta.fold(tag, records, folded_union.contains(tag), options)?;
     }
     drop(pulls);
-    if let Some(withdrawals) = options.withdrawals {
-        delta
-            .new_records
-            .artifacts
-            .retain(|record| !withdrawals.excludes_record(record));
-    }
     Ok(ExportPass {
         slices: merge_exports(
             prev,
@@ -3846,6 +3848,46 @@ mod tests {
                 changed
             );
         }
+    }
+
+    #[test]
+    fn retired_artifacts_leave_the_delta_as_each_build_folds() {
+        let previous = record("aaaa1111");
+        let mut withdrawn = previous.clone();
+        withdrawn.bundle_digest = stow_types::registry::sha256_digest(b"withdrawn");
+        let policy = stow_types::records::Withdrawals::parse(&withdrawn.bundle_digest).unwrap();
+        let mut unbound = record("bbbb2222");
+        unbound.output_instance = None;
+        let kept = record("cccc3333");
+        let options = ExportOptions {
+            withdrawals: Some(&policy),
+            ..ExportOptions::default()
+        };
+        let mut delta = FoldedDelta::default();
+        for (run, artifacts) in [
+            (1, vec![previous.clone()]),
+            (2, vec![withdrawn.clone(), unbound, kept.clone()]),
+        ] {
+            delta
+                .fold(
+                    &records_tag(RUSTC, "aaaa1111", build(run)),
+                    BuildRecords {
+                        artifacts,
+                        ..BuildRecords::default()
+                    },
+                    false,
+                    options,
+                )
+                .unwrap();
+        }
+        assert_eq!(delta.new_records.artifacts, [previous, kept]);
+        let key = (withdrawn.target.clone(), withdrawn.rustc_version.clone());
+        assert_eq!(delta.new_folded[&key].len(), 2);
+        assert!(
+            delta.new_rows[&key]
+                .values()
+                .any(|row| row.bundle_digest == withdrawn.bundle_digest)
+        );
     }
 
     #[test]
