@@ -1296,14 +1296,14 @@ struct RebuildMember {
     digest: String,
 }
 
-/// One indexed range per first dispatch, followed by exact delimited-key
-/// membership. CROSS JOIN keeps `json_each` on the outside of the index seek.
+/// Stop the indexed range scan at the first exact match. Advancing the
+/// cursor past a matching bucket also bills a read of its neighbour.
 pub(super) async fn rebuild_members(
     db: &DurableDb,
     keys: &[String],
 ) -> Result<std::collections::BTreeSet<String>, QueueError> {
     let mut eligible = std::collections::BTreeSet::new();
-    fetch_listed(db,"SELECT j.value AS digest FROM json_each(?) AS j CROSS JOIN store_meta AS m ON m.key >= 'rebuild.' || substr(j.value,1,4) AND m.key < 'rebuild.' || substr(j.value,1,4) || 'g' WHERE instr(m.key, '.' || j.value || '.') > 0", keys,"rebuild lookup",|_,rows:Vec<RebuildMember>|{
+    fetch_listed(db,"SELECT j.value AS digest FROM json_each(?) AS j WHERE EXISTS (SELECT 1 FROM store_meta AS m WHERE m.key >= 'rebuild.' || substr(j.value,1,4) AND m.key < 'rebuild.' || substr(j.value,1,4) || 'g' AND instr(m.key, '.' || j.value || '.') > 0 LIMIT 1)", keys,"rebuild lookup",|_,rows:Vec<RebuildMember>|{
         eligible.extend(rows.into_iter().map(|r|r.digest));Ok(())
     }).await?;
     Ok(eligible)
@@ -1350,6 +1350,22 @@ mod tests {
                 keys[..2]
             );
         }
+        let mut second = stow_types::rebuild::Membership {
+            buckets: vec![keys[2].clone()],
+            remove: false,
+        };
+        rebuild_membership(&db, &second).await.unwrap();
+        assert_eq!(
+            rebuild_members(&db, &keys)
+                .await
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            keys[..3]
+        );
+        second.remove = true;
+        rebuild_membership(&db, &second).await.unwrap();
+        assert_eq!(rebuild_members(&db, &keys).await.unwrap().len(), 2);
         page.remove = true;
         for _ in 0..2 {
             rebuild_membership(&db, &page).await.unwrap();
