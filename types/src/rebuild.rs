@@ -64,14 +64,7 @@ pub fn members(id: &str) -> Option<Vec<[u8; 16]>> {
 /// Match a persisted claim to the original task or an exact signed-rebuild
 /// member. The caller still checks the workflow, release tag and run id.
 #[must_use]
-pub fn matches_claim(title: &str, status: &str, compiler: &str, task: &str) -> bool {
-    // GitHub can report the workflow name before rendering run-name.
-    // A queued observation only renews a previously bound lease.
-    if title == crate::trusted_builder::WORKFLOW_NAME
-        && matches!(status, "queued" | "pending" | "waiting" | "requested")
-    {
-        return true;
-    }
+pub fn matches_claim(title: &str, compiler: &str, task: &str) -> bool {
     crate::records::parse_run_title(title).is_some_and(|(rustc, id)| {
         rustc == compiler
             && (id == task || members(id).is_some_and(|keys| keys.contains(&key(task))))

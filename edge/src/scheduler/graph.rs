@@ -3497,18 +3497,14 @@ impl Graph {
             );
         }
         // A queued run may still show the workflow name. Only a persisted
-        // binding can attribute it. Renew every sibling sharing that id.
+        // binding can attribute it. A title can remain pending indefinitely,
+        // so it cannot establish liveness or extend the dispatch lease.
         if !pending_titles.is_empty() {
-            let bound: Vec<_> = self
-                .inflight
-                .iter()
-                .copied()
-                .filter(|&ix| pending_titles.contains(&self.run_id_of(ix)))
-                .collect();
-            for ix in bound {
+            for &ix in &self.inflight {
                 let id = self.run_id_of(ix);
-                self.external_runs.remove(&id);
-                self.edit_extra(ix, |extra| extra.lease_at = now);
+                if pending_titles.contains(&id) {
+                    self.external_runs.remove(&id);
+                }
             }
         }
     }
@@ -9417,7 +9413,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn reconcile_queued_workflow_name_only_renews_bound_claims() {
+    fn reconcile_queued_workflow_name_counts_once_without_renewing() {
         let mut graph = Graph::default();
         graph.merge(&solo(), 0).unwrap();
         let task = id("solo");
@@ -9437,8 +9433,12 @@ pub(super) mod tests {
         graph.reconcile_runs(&pending, 3000);
         assert_eq!(graph.external_total(), 1);
         assert!(graph.external_runs.contains_key(&12));
-        assert_eq!(graph.lease_since_of(ix), 3000);
+        assert_eq!(graph.lease_since_of(ix), 0);
         assert_eq!(graph.node(ix).status, Status::Dispatched);
+        let settings = claim_settings(45, 16);
+        let expired = i64::from(settings.stale_dispatch_minutes) * 60_000;
+        assert_eq!(graph.recover_stale_leases(&settings, expired), 1);
+        assert_eq!(graph.node(ix).status, Status::Pending);
     }
 
     /// stow#940: a claim replayed `dispatched`-unbound binds by title

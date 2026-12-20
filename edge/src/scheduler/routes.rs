@@ -965,7 +965,6 @@ fn validate_probed_build_run(
     }
     if !stow_types::rebuild::matches_claim(
         &probed.display_title,
-        &probed.status,
         &claim.rustc_version,
         &claim.task_id,
     ) {
@@ -4491,6 +4490,10 @@ mod backlog_tests {
                 let mut wrong_run = run.clone();
                 wrong_run.id = 100;
                 assert!(validate_probed_build_run(&claim, &wrong_run).is_err());
+                let mut pending = run.clone();
+                pending.status = "queued".into();
+                pending.display_title = stow_types::trusted_builder::WORKFLOW_NAME.into();
+                assert!(validate_probed_build_run(&claim, &pending).is_err());
                 let checked = validate_probed_build_run(&claim, &run);
                 if id == "unrelated" {
                     assert!(checked.is_err());

@@ -638,6 +638,18 @@ async fn settle_completed_run(
     InFlightStep::Applied(row.task_id.clone())
 }
 
+fn title_matches_or_pending(run: &WireRunDetails, row: &AdminInFlight) -> bool {
+    // GitHub can return the workflow name before rendering run-name.
+    // Defer the title check without renewing or settling the binding.
+    if run.display_title == stow_types::trusted_builder::WORKFLOW_NAME {
+        return matches!(
+            run.status.as_str(),
+            "queued" | "waiting" | "pending" | "requested"
+        );
+    }
+    stow_types::rebuild::matches_claim(&run.display_title, row.rustc_version.as_str(), &row.task_id)
+}
+
 async fn check_one_in_flight(
     row: &AdminInFlight,
     prober: &impl RunProber,
@@ -712,12 +724,7 @@ async fn check_one_in_flight(
         || run.path != BUILD_WORKFLOW_PATH
         || run.event != "workflow_dispatch"
         || run.head_branch.parse::<ReleaseTag>().is_err()
-        || !stow_types::rebuild::matches_claim(
-            &run.display_title,
-            &run.status,
-            row.rustc_version.as_str(),
-            &row.task_id,
-        )
+        || !title_matches_or_pending(&run, row)
     {
         return InFlightStep::Finding(DriftFinding {
             kind: DriftKind::RunIdentityMismatch,
