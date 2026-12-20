@@ -61,6 +61,30 @@ pub fn members(id: &str) -> Option<Vec<[u8; 16]>> {
     (keys.len() > 1).then_some(keys)
 }
 
+/// Match a persisted claim to the original task or an exact signed-rebuild
+/// member. The caller still checks the workflow, release tag and run id.
+#[must_use]
+pub fn matches_claim(title: &str, status: &str, compiler: &str, task: &str) -> bool {
+    // GitHub can report the workflow name before rendering run-name.
+    // A queued observation only renews a previously bound lease.
+    if title == crate::trusted_builder::WORKFLOW_NAME
+        && matches!(status, "queued" | "pending" | "waiting" | "requested")
+    {
+        return true;
+    }
+    crate::records::parse_run_title(title).is_some_and(|(rustc, id)| {
+        rustc == compiler
+            && (id == task || members(id).is_some_and(|keys| keys.contains(&key(task))))
+    })
+}
+
+/// A partial publication can survive a failed or cancelled shared run.
+#[must_use]
+pub fn requires_records(title: &str, conclusion: Option<&str>) -> bool {
+    conclusion == Some("success")
+        || crate::records::parse_run_title(title).is_some_and(|(_, id)| members(id).is_some())
+}
+
 /// Whether the complete input fits, including the title used for recovery.
 /// The empty array already includes both brackets. Count only member bytes
 /// and the commas separating them.

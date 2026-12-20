@@ -935,6 +935,12 @@ fn validate_probed_build_run(
     claim: &super::graph::MissingBoundClaim,
     probed: &stow_types::ci::WorkflowRunDetails,
 ) -> Result<(), String> {
+    if probed.id != claim.run_id {
+        return Err(format!(
+            "workflow run {} does not match bound run {}",
+            probed.id, claim.run_id
+        ));
+    }
     if probed.path != BUILD_WORKFLOW_PATH {
         return Err(format!(
             "workflow path `{}` does not match {BUILD_WORKFLOW_PATH}",
@@ -957,12 +963,12 @@ fn validate_probed_build_run(
             probed.head_branch
         ));
     }
-    if !stow_types::records::parse_run_title(&probed.display_title).is_some_and(|(rustc, id)| {
-        rustc == claim.rustc_version
-            && (id == claim.task_id
-                || stow_types::rebuild::members(id)
-                    .is_some_and(|keys| keys.contains(&stow_types::rebuild::key(&claim.task_id))))
-    }) {
+    if !stow_types::rebuild::matches_claim(
+        &probed.display_title,
+        &probed.status,
+        &claim.rustc_version,
+        &claim.task_id,
+    ) {
         return Err(format!(
             "workflow title {:?} does not match {}-{}",
             probed.display_title, claim.rustc_version, claim.task_id
@@ -1000,50 +1006,50 @@ where
     // A shared runner can fail after publishing one or more members.
     // Verify each run-scoped tag even on cancellation. Never apply the
     // verdict of a sibling's source replay to this task.
-    let shared = stow_types::records::parse_run_title(&probed.display_title)
-        .is_some_and(|(_, id)| stow_types::rebuild::members(id).is_some());
     match probed.conclusion.as_deref() {
-        conclusion if shared || conclusion == Some("success") => match records
-            .verify_records_artifact(&claim.rustc_version, &claim.task_id, build)
-            .await
-        {
-            Ok(crate::records_verify::RecordsVerdict::Verified) => {
-                MissingProbeResult::Settle(stow_types::api::WorkflowRunComplete {
-                    task_id: claim.task_id.clone(),
-                    success: true,
-                    error: None,
-                    cancelled: false,
-                    github_run_id: probed.id.to_string(),
-                    github_run_attempt: probed.run_attempt,
-                    source_failure: None,
-                    generation: Some(claim.generation),
-                })
+        conclusion if stow_types::rebuild::requires_records(&probed.display_title, conclusion) => {
+            match records
+                .verify_records_artifact(&claim.rustc_version, &claim.task_id, build)
+                .await
+            {
+                Ok(crate::records_verify::RecordsVerdict::Verified) => {
+                    MissingProbeResult::Settle(stow_types::api::WorkflowRunComplete {
+                        task_id: claim.task_id.clone(),
+                        success: true,
+                        error: None,
+                        cancelled: false,
+                        github_run_id: probed.id.to_string(),
+                        github_run_attempt: probed.run_attempt,
+                        source_failure: None,
+                        generation: Some(claim.generation),
+                    })
+                }
+                Ok(crate::records_verify::RecordsVerdict::Missing) => {
+                    MissingProbeResult::Settle(stow_types::api::WorkflowRunComplete {
+                        task_id: claim.task_id.clone(),
+                        success: false,
+                        error: Some(if conclusion == Some("success") {
+                            stow_types::records::missing_records_error(&claim.task_id)
+                        } else {
+                            run_conclusion_error(probed)
+                        }),
+                        cancelled: conclusion == Some("cancelled"),
+                        github_run_id: probed.id.to_string(),
+                        github_run_attempt: probed.run_attempt,
+                        source_failure: None,
+                        generation: Some(claim.generation),
+                    })
+                }
+                Ok(crate::records_verify::RecordsVerdict::Invalid(reason)) => {
+                    MissingProbeResult::Unapplied(format!(
+                        "records signature/identity verification failed: {reason}"
+                    ))
+                }
+                Err(error) => MissingProbeResult::Unapplied(format!(
+                    "records verification fetch failed: {error}"
+                )),
             }
-            Ok(crate::records_verify::RecordsVerdict::Missing) => {
-                MissingProbeResult::Settle(stow_types::api::WorkflowRunComplete {
-                    task_id: claim.task_id.clone(),
-                    success: false,
-                    error: Some(if conclusion == Some("success") {
-                        stow_types::records::missing_records_error(&claim.task_id)
-                    } else {
-                        run_conclusion_error(probed)
-                    }),
-                    cancelled: conclusion == Some("cancelled"),
-                    github_run_id: probed.id.to_string(),
-                    github_run_attempt: probed.run_attempt,
-                    source_failure: None,
-                    generation: Some(claim.generation),
-                })
-            }
-            Ok(crate::records_verify::RecordsVerdict::Invalid(reason)) => {
-                MissingProbeResult::Unapplied(format!(
-                    "records signature/identity verification failed: {reason}"
-                ))
-            }
-            Err(error) => {
-                MissingProbeResult::Unapplied(format!("records verification fetch failed: {error}"))
-            }
-        },
+        }
         Some("cancelled") => MissingProbeResult::Settle(stow_types::api::WorkflowRunComplete {
             task_id: claim.task_id.clone(),
             success: false,
@@ -4482,6 +4488,9 @@ mod backlog_tests {
                     generation: 8,
                     run_id: 99,
                 };
+                let mut wrong_run = run.clone();
+                wrong_run.id = 100;
+                assert!(validate_probed_build_run(&claim, &wrong_run).is_err());
                 let checked = validate_probed_build_run(&claim, &run);
                 if id == "unrelated" {
                     assert!(checked.is_err());

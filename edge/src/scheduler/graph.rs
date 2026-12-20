@@ -3448,7 +3448,14 @@ impl Graph {
     pub fn reconcile_runs(&mut self, runs: &[CiRunListing], now: i64) {
         self.reconcile_attempted_at = now;
         self.external_runs.clear();
+        let mut pending_titles = HashSet::new();
         for run in runs {
+            if run.status == CiRunStatus::Queued
+                && run.title == stow_types::trusted_builder::WORKFLOW_NAME
+                && run.workflow_run_id != 0
+            {
+                pending_titles.insert(run.workflow_run_id);
+            }
             let mut matched = false;
             if let Some((rustc, task_id)) = stow_types::records::parse_run_title(&run.title) {
                 if let Some(keys) = stow_types::rebuild::members(task_id) {
@@ -3471,6 +3478,7 @@ impl Graph {
                         }
                     }
                 } else if let Some(ix) = self.node_ix(task_id)
+                    && self.rustc_lookup(rustc) == Some(self.node(ix).rustc)
                     && self.node(ix).status.in_flight()
                 {
                     if self.run_id_of(ix) == 0 {
@@ -3487,6 +3495,21 @@ impl Graph {
                 run.workflow_run_id,
                 run.family.map_or(0, |family| 1u8 << (family as u8)),
             );
+        }
+        // A queued run may still show the workflow name. Only a persisted
+        // binding can attribute it. Renew every sibling sharing that id.
+        if !pending_titles.is_empty() {
+            let bound: Vec<_> = self
+                .inflight
+                .iter()
+                .copied()
+                .filter(|&ix| pending_titles.contains(&self.run_id_of(ix)))
+                .collect();
+            for ix in bound {
+                let id = self.run_id_of(ix);
+                self.external_runs.remove(&id);
+                self.edit_extra(ix, |extra| extra.lease_at = now);
+            }
         }
     }
 
@@ -9391,6 +9414,31 @@ pub(super) mod tests {
             restored.claim(&settings, now + 2, u32::MAX).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn reconcile_queued_workflow_name_only_renews_bound_claims() {
+        let mut graph = Graph::default();
+        graph.merge(&solo(), 0).unwrap();
+        let task = id("solo");
+        let ix = graph.node_ix(&task).unwrap();
+        graph.mark_claimed(ix, 7, 0);
+        let pending = [11, 12].map(|id| {
+            listing(
+                id,
+                stow_types::trusted_builder::WORKFLOW_NAME,
+                CiRunStatus::Queued,
+            )
+        });
+        graph.reconcile_runs(&pending, 1000);
+        assert_eq!(graph.run_id_of(ix), 0);
+        assert_eq!(graph.external_total(), 2);
+        assert!(graph.bind(&task, 7, 11, 2000));
+        graph.reconcile_runs(&pending, 3000);
+        assert_eq!(graph.external_total(), 1);
+        assert!(graph.external_runs.contains_key(&12));
+        assert_eq!(graph.lease_since_of(ix), 3000);
+        assert_eq!(graph.node(ix).status, Status::Dispatched);
     }
 
     /// stow#940: a claim replayed `dispatched`-unbound binds by title
