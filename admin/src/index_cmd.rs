@@ -888,6 +888,7 @@ type NodeBundle = (
 #[derive(Default)]
 struct RowsByIdentity {
     scripts: stow_types::index::TaskBundles,
+    retired_scripts: BTreeSet<String>,
     rows: BTreeMap<RowKey, ArtifactIndexRow>,
     by_bundle: BTreeMap<NodeBundle, BundleRows>,
 }
@@ -1067,6 +1068,7 @@ fn validate_export_options(
 
 #[derive(Default)]
 struct FoldedDelta {
+    script_rows: BTreeMap<(String, String), (TargetTriple, ArtifactIndexRow)>,
     new_rows: BTreeMap<(TargetTriple, WireRustcVersion), RowsByIdentity>,
     new_folded: BTreeMap<(TargetTriple, WireRustcVersion), BTreeSet<String>>,
     shared_tags: BTreeMap<String, Vec<String>>,
@@ -1135,10 +1137,15 @@ impl FoldedDelta {
         let mut named = BTreeSet::new();
         let mut owner = None;
         for record in &records.artifacts {
-            if disposition == RecordDisposition::Fold
-                && record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript
-                && !stow_types::records::Withdrawals::default().excludes_record(record)
-            {
+            let key = (record.target.clone(), record.rustc_version.clone());
+            named.insert(key.clone());
+            if disposition != RecordDisposition::Fold {
+                continue;
+            }
+            if record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript {
+                if stow_types::records::Withdrawals::default().excludes_record(record) {
+                    continue;
+                }
                 let (target, rustc, task) = match &owner {
                     Some(owner) => owner,
                     None => owner.insert(script_owner(tag, &records)?),
@@ -1156,12 +1163,15 @@ impl FoldedDelta {
                             invocation: record.unit_shape.invocation,
                         },
                     );
-            }
-            let key = (record.target.clone(), record.rustc_version.clone());
-            named.insert(key.clone());
-            if disposition == RecordDisposition::Fold {
-                let row = record_to_index_row(record);
-                fold_row(self.new_rows.entry(key).or_default(), row)?;
+                self.script_rows.insert(
+                    (record.compile_key.clone(), record.bundle_digest.clone()),
+                    (record.target.clone(), record_to_index_row(record)),
+                );
+            } else {
+                fold_row(
+                    self.new_rows.entry(key).or_default(),
+                    record_to_index_row(record),
+                )?;
             }
         }
         for program in &records.local_programs {
@@ -1212,6 +1222,141 @@ impl FoldedDelta {
                 .extend(records.local_programs);
         }
         Ok(())
+    }
+
+    /// A host lookup has one row per script key, but each owning task
+    /// advances its digest independently. Resolve the owners first, then
+    /// use the same task hash order as a full fold for the shared lookup.
+    fn script_changes(
+        &mut self,
+        prev: &BTreeMap<(TargetTriple, WireRustcVersion), PrevSlice>,
+        reset: &BTreeSet<(TargetTriple, WireRustcVersion)>,
+        policy: &stow_types::records::Withdrawals,
+    ) -> BTreeMap<String, (String, String)> {
+        let mut winners = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        let previous = prev.iter().filter(|(key, _)| !reset.contains(*key));
+        for scripts in previous
+            .clone()
+            .map(|(_, slice)| &slice.index.outputs.scripts)
+            .chain(self.new_rows.values().map(|rows| &rows.scripts))
+        {
+            for (task, keys) in scripts {
+                for (key, output) in keys {
+                    owners.insert((task, key), output);
+                }
+            }
+        }
+        for ((task, key), output) in owners {
+            if !policy.contains(&output.bundle_digest) {
+                let candidate = (
+                    stow_types::records::task_id_hash(task),
+                    output.bundle_digest.clone(),
+                );
+                let selected = winners
+                    .entry(key.clone())
+                    .or_insert_with(|| candidate.clone());
+                if candidate > *selected {
+                    *selected = candidate;
+                }
+            }
+        }
+
+        for (slice_key, slice) in previous {
+            for row in &slice.index.build_scripts {
+                if winners
+                    .get(&row.compile_key)
+                    .is_some_and(|(_, digest)| digest == &row.bundle_digest)
+                    && !policy.excludes_row(row)
+                {
+                    winners.remove(&row.compile_key);
+                } else {
+                    self.new_rows
+                        .entry(slice_key.clone())
+                        .or_default()
+                        .retired_scripts
+                        .insert(row.compile_key.clone());
+                }
+            }
+        }
+
+        winners
+    }
+
+    async fn resolve_scripts<R>(
+        &mut self,
+        prev: &BTreeMap<(TargetTriple, WireRustcVersion), PrevSlice>,
+        reset: &BTreeSet<(TargetTriple, WireRustcVersion)>,
+        folded: &BTreeSet<&str>,
+        pull: &R,
+        rustc: &WireRustcVersion,
+        options: ExportOptions<'_>,
+    ) -> stow_types::error::Result<usize>
+    where
+        R: Fn(&str) -> PullFut<'static, BuildRecords> + Sync,
+    {
+        let empty = stow_types::records::Withdrawals::default();
+        let policy = options.withdrawals.unwrap_or(&empty);
+        let winners = self.script_changes(prev, reset, policy);
+        let mut missing = BTreeSet::new();
+        for (key, (hash, digest)) in &winners {
+            if !self
+                .script_rows
+                .contains_key(&(key.clone(), digest.clone()))
+            {
+                missing.insert(hash.as_str());
+            }
+        }
+        // The previous host slice only retained its winner. A withdrawal
+        // can expose another owner's script without a new build. Read
+        // only that owner's signed history, without replaying its library.
+        let mut recovered = 0;
+        if !missing.is_empty() {
+            let mut tags: Vec<_> = folded
+                .iter()
+                .filter_map(|&tag| {
+                    let parsed = parse_records_tag(tag)?;
+                    (parsed.rustc_version == rustc.as_str() && missing.contains(parsed.task_hash))
+                        .then_some((parsed.task_hash, parsed.build, tag))
+                })
+                .collect();
+            tags.sort_unstable();
+            let mut reads = futures_util::stream::iter(tags.into_iter().map(|(hash, _, tag)| {
+                let read = pull(tag);
+                async move { read.await.map(|records| (tag, hash, records)) }
+            }))
+            .buffered(RECORDS_PULL_CONCURRENCY);
+            while let Some((tag, hash, records)) = reads.try_next().await? {
+                recovered += 1;
+                if classify_records(&records, options) != RecordDisposition::Fold {
+                    continue;
+                }
+                for record in &records.artifacts {
+                    if record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript
+                        && !policy.excludes_record(record)
+                        && winners
+                            .get(&record.compile_key)
+                            .is_some_and(|(owner, digest)| {
+                                owner == hash && digest == &record.bundle_digest
+                            })
+                    {
+                        script_owner(tag, &records)?;
+                        self.script_rows.insert(
+                            (record.compile_key.clone(), record.bundle_digest.clone()),
+                            (record.target.clone(), record_to_index_row(record)),
+                        );
+                    }
+                }
+            }
+        }
+        for (key, (hash, digest)) in winners {
+            let (host, row) = self
+                .script_rows
+                .remove(&(key.clone(), digest))
+                .ok_or_else(|| stow_error!("no signed build script for {key} from task {hash}"))?;
+            fold_row(self.new_rows.entry((host, rustc.clone())).or_default(), row)?;
+        }
+        Ok(recovered)
     }
 }
 
@@ -1340,6 +1485,16 @@ where
         delta.fold(tag, records, folded_union.contains(tag), options)?;
     }
     drop(pulls);
+    let recovered = delta
+        .resolve_scripts(
+            &prev,
+            &reset_slices,
+            &folded_union,
+            &pull_records,
+            rustc,
+            options,
+        )
+        .await?;
     Ok(ExportPass {
         slices: merge_exports(
             prev,
@@ -1352,7 +1507,7 @@ where
         )?,
         shared_tags: delta.shared_tags,
         new_records: delta.new_records,
-        pulled: pulled_count,
+        pulled: pulled_count + recovered,
     })
 }
 
@@ -1577,6 +1732,7 @@ fn merge_exports(
         let mut incoming = new_rows.remove(key).unwrap_or_default();
         let mut outputs = stow_types::index::TaskOutputs::default();
         let incoming_scripts = std::mem::take(&mut incoming.scripts);
+        let retired_scripts = std::mem::take(&mut incoming.retired_scripts);
         let programs = merge_local_programs(
             prev_slice.as_ref().filter(|_| !reset),
             new_programs.get(key),
@@ -1592,7 +1748,13 @@ fn merge_exports(
                     .index
                     .rows
                     .into_iter()
-                    .chain(slice.index.build_scripts)
+                    .chain(
+                        slice
+                            .index
+                            .build_scripts
+                            .into_iter()
+                            .filter(|row| !retired_scripts.contains(&row.compile_key)),
+                    )
                     .chain(incoming.into_values())
                 {
                     fold_row(&mut merged, row)?;
@@ -4081,6 +4243,95 @@ mod tests {
             semantic_rows(&index).unwrap()
         );
         assert_eq!(delta_slice(next, repaired).unwrap().added.len(), 1);
+    }
+
+    #[test]
+    fn host_scripts_survive_another_owners_retired_copy() {
+        let rustc = WireRustcVersion::parse(RUSTC).unwrap();
+        let mut builds = ["left", "right"].map(|dep| {
+            let lib = shared_unit_record(&[dep]);
+            let mut script =
+                record_for_target(TARGET, "bbbb2222", ArtifactKind::BuildScript, "serde");
+            script.bundle_digest = stow_types::registry::sha256_digest(dep.as_bytes());
+            (owner_tag(&lib), vec![lib, script])
+        });
+        builds.sort_by(|a, b| a.0.cmp(&b.0));
+        let [(first, kept), (second, retired)] = builds;
+        let tags = [first.clone(), second.clone()];
+        let policy = stow_types::records::Withdrawals::parse(&retired[1].bundle_digest).unwrap();
+        let options = ExportOptions {
+            withdrawals: Some(&policy),
+            ..ExportOptions::default()
+        };
+        let records = BTreeMap::from([
+            (first.clone(), kept.clone()),
+            (second.clone(), retired.clone()),
+        ]);
+        let before = block_on(export_pass(
+            &tags,
+            pull_no_prev(),
+            pull_records_by_tag(records.clone()),
+            false,
+            &rustc,
+        ))
+        .unwrap();
+        let host = target_slice(&before).index.clone();
+        assert_eq!(host.build_scripts, [record_to_index_row(&retired[1])]);
+        let incremental = block_on(export_pass_with(
+            &[folded_tag(TARGET, RUSTC)],
+            pull_only_prev(host, tags.clone().into()),
+            pull_records_by_tag(BTreeMap::from([(first.clone(), kept.clone())])),
+            options,
+            &rustc,
+        ))
+        .unwrap();
+        assert_eq!(incremental.pulled, 1);
+        assert_eq!(
+            incremental.new_records.artifacts,
+            [] as [stow_types::api::ArtifactRecord; 0]
+        );
+        let repaired = &target_slice(&incremental).index;
+        assert_eq!(repaired.build_scripts, [record_to_index_row(&kept[1])]);
+        assert_eq!(repaired.outputs.missing.len(), 1);
+        let full = block_on(export_pass_with(
+            &tags,
+            pull_no_prev(),
+            pull_records_by_tag(records),
+            ExportOptions {
+                full: true,
+                ..options
+            },
+            &rustc,
+        ))
+        .unwrap();
+        assert_eq!(
+            content_sha256(repaired).unwrap(),
+            content_sha256(&target_slice(&full).index).unwrap()
+        );
+        let idle = block_on(export_pass_with(
+            &[folded_tag(TARGET, RUSTC)],
+            pull_only_prev(repaired.clone(), tags.clone().into()),
+            pull_records_by_tag(BTreeMap::new()),
+            options,
+            &rustc,
+        ))
+        .unwrap();
+        assert_eq!(idle.pulled, 0);
+        assert!(idle.slices.iter().all(|s| s.target.as_str() != TARGET));
+        let mut unbound = retired;
+        unbound[1].output_instance = None;
+        let legacy = block_on(export_pass_with(
+            &tags,
+            pull_no_prev(),
+            pull_records_by_tag(BTreeMap::from([(first, kept), (second, unbound)])),
+            options,
+            &rustc,
+        ))
+        .unwrap();
+        assert_eq!(
+            target_slice(&legacy).index.build_scripts,
+            repaired.build_scripts
+        );
     }
 
     /// A build script is an output of its crate's node: its record joins
