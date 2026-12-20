@@ -257,21 +257,55 @@ pub fn read_build_script_directives(
 }
 
 fn normalize_build_script_directive(line: &str, out_dir: &Path) -> String {
-    let Some((prefix, rest)) = line
-        .strip_prefix("cargo::rustc-env=")
-        .map(|rest| ("cargo::rustc-env=", rest))
-        .or_else(|| {
-            line.strip_prefix("cargo:rustc-env=")
-                .map(|rest| ("cargo:rustc-env=", rest))
-        })
+    let Some(body) = line
+        .strip_prefix("cargo::")
+        .or_else(|| line.strip_prefix("cargo:"))
     else {
         return line.to_owned();
     };
-    let Some((key, value)) = rest.split_once('=') else {
+    let Some((name, argument)) = body.split_once('=') else {
         return line.to_owned();
     };
-    let normalized = crate::rustc::normalize_out_dir_env_value(value, Some(out_dir));
-    format!("{prefix}{key}={normalized}")
+    let value = match name {
+        "rustc-env" | "metadata" => {
+            let Some((_, value)) = argument.split_once('=') else {
+                return line.to_owned();
+            };
+            value
+        }
+        "rustc-link-search" => match argument.split_once('=') {
+            Some(("native" | "framework" | "dependency" | "crate" | "all", path)) => path,
+            _ => argument,
+        },
+        // Cargo's original metadata syntax is cargo:KEY=VALUE.
+        _ if line.starts_with("cargo::") || name.starts_with("rustc-") => return line.to_owned(),
+        _ => argument,
+    };
+    let prefix = &line[..line.len() - value.len()];
+    if name == "rustc-env" {
+        let normalized = crate::rustc::normalize_out_dir_env_value(value, Some(out_dir));
+        return format!("{prefix}{normalized}");
+    }
+    // Compare repeated captures across Cargo's native and --target trees.
+    // A literal dollar-prefixed value must never alias a relocated path.
+    if value.starts_with('$') {
+        return format!("{prefix}${value}");
+    }
+    let Ok(relative) = Path::new(value).strip_prefix(out_dir) else {
+        return line.to_owned();
+    };
+    if relative
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return line.to_owned();
+    }
+    let root = crate::rustc::OUT_DIR_ENV_PLACEHOLDER;
+    if relative.as_os_str().is_empty() {
+        format!("{prefix}{root}")
+    } else {
+        format!("{prefix}{root}/{}", relative.display())
+    }
 }
 
 /// The directory of one build script run, which holds its `OUT_DIR` and
@@ -633,6 +667,68 @@ mod tests {
             error.to_string().contains(&out_dir.display().to_string())
                 && error.to_string().contains("cargo's build-directory layout"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn relocated_native_search_and_metadata_preserve_their_identity() {
+        let capture = |layout| {
+            let root = tempfile::tempdir().unwrap();
+            let (run, stdout) = run_dir(root.path(), layout);
+            let out = run.join("out");
+            let lib = out.join("lib=release");
+            std::fs::create_dir_all(&lib).unwrap();
+            std::fs::write(lib.join("libzstd.a"), b"!<arch>\narchive").unwrap();
+            let directives = [
+                format!("cargo:rustc-link-search=native={}", out.display()),
+                format!("cargo:root={}", out.display()),
+                format!("cargo::rustc-link-search={}", lib.display()),
+                format!("cargo::metadata=include={}", lib.display()),
+                "cargo:rustc-link-lib=static=zstd".to_owned(),
+            ];
+            std::fs::write(stdout, directives.join("\n")).unwrap();
+            super::compiler_inputs("zstd-sys", Some(&out), &[lib], None)
+                .unwrap()
+                .unwrap()
+        };
+        let first = capture(Layout::Shared);
+        assert_eq!(first, capture(Layout::BuildUnit));
+        assert_eq!(
+            first.cargo_directives,
+            [
+                "cargo:rustc-link-search=native=$OUT_DIR",
+                "cargo:root=$OUT_DIR",
+                "cargo::rustc-link-search=$OUT_DIR/lib=release",
+                "cargo::metadata=include=$OUT_DIR/lib=release",
+                "cargo:rustc-link-lib=static=zstd",
+            ]
+        );
+    }
+
+    #[test]
+    fn search_paths_and_metadata_do_not_alias_other_inputs() {
+        let out = Path::new("/build/out");
+        let normalize = |line| super::normalize_build_script_directive(line, out);
+        for line in [
+            "cargo:root=/build/outside",
+            "cargo::metadata=root=/build/out/../other",
+            "cargo:rustc-link-search=native=/usr/lib",
+            "cargo::rustc-link-arg=/build/out/linker.ld",
+            "cargo:rustc-cfg=/build/out",
+        ] {
+            assert_eq!(normalize(line), line);
+        }
+        let original = normalize("cargo:rustc-link-search=native=/build/out/lib");
+        for line in [
+            "cargo:rustc-link-search=native=$OUT_DIR/lib",
+            "cargo:rustc-link-search=dependency=/build/out/lib",
+            "cargo:rustc-link-search=native=/build/out/bin",
+        ] {
+            assert_ne!(normalize(line), original);
+        }
+        assert_ne!(
+            normalize("cargo:root=/build/out"),
+            normalize("cargo:include=/build/out")
         );
     }
 
