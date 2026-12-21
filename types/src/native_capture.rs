@@ -286,31 +286,49 @@ fn normalize_build_script_directive(line: &str, out_dir: &Path) -> String {
         let normalized = crate::rustc::normalize_out_dir_env_value(value, Some(out_dir));
         return format!("{prefix}{normalized}");
     }
-    // Compare repeated captures across Cargo's native and --target trees.
+    // Links metadata can carry a search list (libpng-sys uses join_paths
+    // for DEP_PNG_INCLUDE). Only treat losslessly encoded lists as paths.
+    // In particular, split_paths strips quotes on Windows.
+    let metadata = name != "rustc-link-search";
+    if metadata && value.contains(if cfg!(windows) { ';' } else { ':' }) {
+        let paths = std::env::split_paths(value).collect::<Vec<_>>();
+        if std::env::join_paths(&paths).is_ok_and(|joined| joined == value) {
+            let entries = paths
+                .iter()
+                .map(|path| normalize_directive_path(&path.to_string_lossy(), out_dir, true));
+            let joined = std::env::join_paths(entries)
+                .expect("relocating a path cannot introduce a path list separator");
+            return format!("{prefix}{}", joined.to_string_lossy());
+        }
+        return line.to_owned();
+    }
+    let path = normalize_directive_path(value, out_dir, metadata);
+    format!("{prefix}{path}")
+}
+
+fn normalize_directive_path(value: &str, out_dir: &Path, metadata: bool) -> String {
     // A literal dollar-prefixed value must never alias a relocated path.
     if value.starts_with('$') {
-        return format!("{prefix}${value}");
+        return format!("${value}");
     }
     let path = Path::new(value);
     let (root, relative) = if let Ok(relative) = path.strip_prefix(out_dir) {
         (crate::rustc::OUT_DIR_ENV_PLACEHOLDER, relative)
-    } else if name != "rustc-link-search"
-        && let Some(relative) = forwarded_metadata_path(out_dir, path)
-    {
+    } else if metadata && let Some(relative) = forwarded_metadata_path(out_dir, path) {
         ("$CARGO_PROFILE_DIR", relative)
     } else {
-        return line.to_owned();
+        return value.to_owned();
     };
     if relative
         .components()
         .any(|part| part == std::path::Component::ParentDir)
     {
-        return line.to_owned();
+        return value.to_owned();
     }
     if relative.as_os_str().is_empty() {
-        format!("{prefix}{root}")
+        root.to_owned()
     } else {
-        format!("{prefix}{root}/{}", relative.display())
+        format!("{root}/{}", relative.display())
     }
 }
 
@@ -755,6 +773,62 @@ mod tests {
             normalize("cargo:root=/build/out"),
             normalize("cargo:include=/build/out")
         );
+    }
+
+    #[test]
+    fn metadata_path_lists_preserve_each_entry_and_its_position() {
+        let root = tempfile::tempdir().unwrap();
+        let capture = |phase: &str, key: &str, paths: &[&str]| {
+            let dir = root.path().join(phase);
+            let (run, stdout) = run_dir(&dir, Layout::Shared);
+            let out = run.join("out");
+            let sibling = dir.join("debug/build/crypto-sys-fedcba9876543210/out");
+            let list = std::env::join_paths(paths.iter().map(|path| match *path {
+                "own" => out.clone(),
+                "dep" => sibling.join("include"),
+                "escape" => out.join("../include"),
+                "" | "$OUT_DIR" => PathBuf::from(*path),
+                other => root.path().join(other),
+            }))
+            .unwrap();
+            let line = format!("{key}{}", list.to_str().unwrap());
+            std::fs::write(stdout, line).unwrap();
+            read_build_script_directives("demo", &out).unwrap()
+        };
+        for key in ["cargo:include=", "cargo::metadata=include="] {
+            let paths = ["vendor", "dep", "own"];
+            let expected = capture("native", key, &paths);
+            assert_eq!(expected, capture("explicit", key, &paths));
+            #[cfg(windows)]
+            {
+                let quoted = capture("native", key, &["vendor;headers", "own"]);
+                assert_eq!(quoted, capture("explicit", key, &["vendor;headers", "own"]));
+                assert_ne!(
+                    quoted,
+                    capture("explicit", key, &["vendor", "headers", "own"])
+                );
+            }
+            assert_ne!(
+                capture("native", key, &["vendor", "", "own"]),
+                capture("explicit", key, &["vendor", "own"])
+            );
+            for different in [
+                ["vendor", "own", "dep"],
+                ["system", "dep", "own"],
+                ["vendor", "dep", "$OUT_DIR"],
+                ["vendor", "dep", ""],
+                ["vendor", "dep", "escape"],
+            ] {
+                assert_ne!(expected, capture("explicit", key, &different));
+            }
+        }
+        for key in ["cargo:rustc-link-search=native=", "cargo:rustc-env=DIRS="] {
+            let paths = ["vendor", "own"];
+            assert_ne!(
+                capture("native", key, &paths),
+                capture("explicit", key, &paths)
+            );
+        }
     }
 
     #[test]
