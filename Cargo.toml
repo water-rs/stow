@@ -49,7 +49,7 @@ thiserror = "2"
 stow-types = { path = "types", version = "0.30.1" }
 stow-shim = { path = "shim", version = "0.30.1" }
 stow-oci = { path = "oci", version = "0.30.1" }
-stow-cli = { path = "cli", version = "0.26.1" }
+stow-cli = { path = "cli", version = "0.26.2" }
 stow-resolver = { path = "resolver", version = "0.6.0" }
 anyhow = "1.0.102"
 toml = "1"

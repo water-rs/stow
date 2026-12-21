@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.6](https://github.com/water-rs/stow/compare/v0.28.5...v0.28.6) - 2026-12-21
+
+### Other
+
+- Merge pull request #2119 from water-rs/fix/builder-registry-retries
+
 ## [0.28.5](https://github.com/water-rs/stow/compare/v0.28.4...v0.28.5) - 2026-12-21
 
 ### Fixed
