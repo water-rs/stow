@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0](https://github.com/water-rs/stow/compare/types/v0.29.2...types/v0.30.0) - 2026-12-21
+
+### Fixed
+
+- *(types)* [**breaking**] capture and restore complete mixed library output sets
+
 ## [0.29.2](https://github.com/water-rs/stow/compare/types/v0.29.1...types/v0.29.2) - 2026-12-21
 
 ### Other

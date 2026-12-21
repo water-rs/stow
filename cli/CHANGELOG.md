@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0](https://github.com/water-rs/stow/compare/stow-cli/v0.25.2...stow-cli/v0.26.0) - 2026-12-21
+
+### Fixed
+
+- *(types)* [**breaking**] capture and restore complete mixed library output sets
+
+### Other
+
+- Merge pull request #2102 from water-rs/fix/mixed-library-outputs
+- Merge pull request #2094 from water-rs/release-plz-2026-12-21T00-30-20Z
+
 ## [0.25.2](https://github.com/water-rs/stow/compare/stow-cli/v0.25.1...stow-cli/v0.25.2) - 2026-12-21
 
 ### Other
