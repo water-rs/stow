@@ -7258,8 +7258,31 @@ pub(super) mod tests {
         let version = semver::Version::new(0, 8, 15);
         let random = package("ahash", version.clone(), &["compile-time-rng"]);
         let runtime = package("ahash", version, &["compile-time-rng", "runtime-rng"]);
+        assert_only_excluded_claim_refused(&random, &runtime, "compile-time randomness");
+    }
+
+    #[test]
+    fn blake3_windows_archives_do_not_block_pure_builds() {
+        let windows = |features: &[&str]| {
+            let mut node = package("blake3", semver::Version::new(1, 8, 7), features);
+            node.target = TargetTriple::parse("x86_64-pc-windows-msvc").unwrap();
+            node.task_id = minted_id(&node);
+            node
+        };
+        assert_only_excluded_claim_refused(
+            &windows(&[]),
+            &windows(&["pure"]),
+            "non-reproducible native archives",
+        );
+    }
+
+    fn assert_only_excluded_claim_refused(
+        excluded: &SubmissionNode,
+        eligible: &SubmissionNode,
+        reason: &str,
+    ) {
         let mut graph = Graph::default();
-        for node in [&random, &runtime] {
+        for node in [excluded, eligible] {
             graph
                 .merge(
                     &SubmissionTree {
@@ -7278,10 +7301,10 @@ pub(super) mod tests {
             .claimed(&pass, &mut graph.test_digest_source())
             .unwrap();
         assert_eq!(minted.claims.len(), 1);
-        assert_eq!(minted.claims[0].task_id, runtime.task_id);
+        assert_eq!(minted.claims[0].task_id, eligible.task_id);
         assert_eq!(minted.refusals.len(), 1);
-        assert_eq!(minted.refusals[0].task_id, random.task_id);
-        assert!(minted.refusals[0].error.contains("compile-time randomness"));
+        assert_eq!(minted.refusals[0].task_id, excluded.task_id);
+        assert!(minted.refusals[0].error.contains(reason));
     }
 
     #[test]
