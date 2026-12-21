@@ -91,43 +91,9 @@ runs:
             exit 1
             ;;
         esac
-        repo="ghcr.io/water-rs/stow-toolchain"
-        ref="${repo}:${TOOLCHAIN_SHA}-linux-env-${key}"
-        with_ghcr_retry() {
-          local extra_pattern="${1:-}"
-          shift
-          local pattern='toomanyrequests|429|502|503|504|i/o timeout|connection reset'
-          if [ -n "$extra_pattern" ]; then
-            pattern="${pattern}|${extra_pattern}"
-          fi
-          local attempt=1 delay=1 err_file
-          err_file="$(mktemp)"
-          while true; do
-            if "$@" 2>"$err_file"; then
-              cat "$err_file" >&2
-              rm -f "$err_file"
-              return 0
-            fi
-            cat "$err_file" >&2
-            if [ "$attempt" -ge 7 ] || ! grep -Eiq "$pattern" "$err_file"; then
-              rm -f "$err_file"
-              return 1
-            fi
-            sleep "$((delay + RANDOM % 2))"
-            attempt=$((attempt + 1))
-            delay=$((delay * 2))
-          done
-        }
-        echo "$GHCR_TOKEN" | oras login ghcr.io \
-          --username "$GITHUB_ACTOR" --password-stdin
-        digest="$(with_ghcr_retry '' oras manifest fetch --descriptor "$ref" | jq -r .digest)"
-        with_ghcr_retry 'no signatures found' cosign verify "${repo}@${digest}" \
-          --certificate-identity-regexp '^https://github\.com/water-rs/stow/\.github/workflows/toolchain-publish\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
-          --certificate-github-workflow-sha "$TOOLCHAIN_SHA" \
-          --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
         bundle="$RUNNER_TEMP/stow-linux-build-env"
         rm -rf "$bundle"
-        with_ghcr_retry '' oras pull "${repo}@${digest}" --output "$bundle"
+        bash "$GITHUB_ACTION_PATH/../stow-toolchain/pull.sh" "linux-env-$key" "$bundle"
         tar -xf "$bundle/stow-linux-build-env.tar" -C "$bundle"
 
         if [ "${STOW_NIX_INSTALLED:-0}" != "1" ]; then
