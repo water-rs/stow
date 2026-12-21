@@ -698,7 +698,7 @@ fn finalize_bundle(
     manifest.config.published_dependencies()?;
     let config = &manifest.config;
     if config.kind != stow_types::artifact::ArtifactKind::BuildScript
-        && stow_types::rustc::uses_compile_time_randomness(
+        && let Some(reason) = stow_types::rustc::library_cache_exclusion(
             config.crate_name.as_str(),
             config.crate_version.as_semver(),
             config.features_json.features(),
@@ -706,7 +706,7 @@ fn finalize_bundle(
         )
     {
         return Err(stow_types::stow_error!(
-            "uncacheable bundle: {} {} embeds compile-time randomness",
+            "uncacheable bundle: {} {} {reason}",
             config.crate_name,
             config.crate_version
         ));

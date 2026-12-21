@@ -144,14 +144,14 @@ pub fn row_refusal(
     host_glibc: Option<GlibcVersion>,
 ) -> Option<&'static str> {
     if row.artifact_kind != stow_types::artifact::ArtifactKind::BuildScript
-        && stow_types::rustc::uses_compile_time_randomness(
+        && let Some(reason) = stow_types::rustc::library_cache_exclusion(
             row.crate_name.as_str(),
             row.version.as_semver(),
             row.features_json.features(),
             target,
         )
     {
-        return Some("artifact embeds compile-time randomness");
+        return Some(reason);
     }
     match (row.min_glibc, host_glibc) {
         (Some(required), Some(host)) if required > host => {
@@ -2887,6 +2887,28 @@ mod tests {
             fc_reachable.candidates.is_empty(),
             "yeslogic-fontconfig-sys [\"dlopen\"] must not serve []"
         );
+    }
+
+    #[test]
+    fn assembler_paths_exclude_the_library_but_not_its_script() {
+        let mut old = row(
+            "cranelift-assembler-x64",
+            "0.117.0",
+            "aaaaaaaaaaaaaaaa",
+            &[],
+            &[],
+        );
+        assert!(!row_servable_on_host(&old, TARGET, None));
+        old.artifact_kind = stow_types::artifact::ArtifactKind::BuildScript;
+        assert!(row_servable_on_host(&old, TARGET, None));
+        let current = row(
+            "cranelift-assembler-x64",
+            "0.120.0",
+            "bbbbbbbbbbbbbbbb",
+            &[],
+            &[],
+        );
+        assert!(row_servable_on_host(&current, TARGET, None));
     }
 
     #[test]

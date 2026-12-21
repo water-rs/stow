@@ -472,7 +472,7 @@ impl ParsedRustcArgs {
             return UnitClass::Uncached(reason);
         }
         if let Ok(crate::public_cache::UnitSource::CratesIo { package, version }) = &source
-            && package == "ahash"
+            && checks_library_inputs(package)
             && !self.is_build_script()
         {
             let Ok(version) = semver::Version::parse(version) else {
@@ -480,12 +480,18 @@ impl ParsedRustcArgs {
                     version.clone(),
                 ));
             };
-            if ahash_embeds_keys(
-                &version,
-                &self.features,
-                false,
-                self.cfgs.contains("test") || (version.minor >= 8 && self.cfgs.contains("fuzzing")),
-            ) {
+            if embeds_build_paths(package, &version) {
+                return UnitClass::Uncached(UncachedReason::EmbeddedBuildPaths);
+            }
+            if package == "ahash"
+                && ahash_embeds_keys(
+                    &version,
+                    &self.features,
+                    false,
+                    self.cfgs.contains("test")
+                        || (version.minor >= 8 && self.cfgs.contains("fuzzing")),
+                )
+            {
                 return UnitClass::Uncached(UncachedReason::CompileTimeRandomness);
             }
         }
@@ -1375,6 +1381,8 @@ impl UnitClass {
 pub enum UncachedReason {
     /// Fresh random constants are part of this compilation's output.
     CompileTimeRandomness,
+    /// The library exposes paths from the producer's temporary directory.
+    EmbeddedBuildPaths,
     /// The registry identity does not identify a package version.
     InvalidRegistryVersion(String),
     /// The input file sits under neither a registry `src/` slot nor a
@@ -1424,19 +1432,38 @@ pub enum UncachedReason {
     UncapturedSidecar(String),
 }
 
-/// Whether this registry library embeds fresh keys when compiled. In ahash,
-/// ordinary builds prefer runtime-rng, but tests and fuzzing reverse the order.
+fn checks_library_inputs(package: &str) -> bool {
+    matches!(package, "ahash" | "cranelift-assembler-x64")
+}
+
+// These releases expose the generated file list in the library. From
+// 0.120.0 only the executable reads it.
+fn embeds_build_paths(package: &str, version: &semver::Version) -> bool {
+    package == "cranelift-assembler-x64"
+        && version.pre.is_empty()
+        && version.build.is_empty()
+        && matches!(
+            (version.major, version.minor, version.patch),
+            (0, 117, 0..=2) | (0, 118, 0) | (0, 119, 0..=1)
+        )
+}
+
+/// Why the registry library must compile in its consumer's build.
+/// Build-script binaries are separate units.
 #[must_use]
-pub fn uses_compile_time_randomness<'a>(
+pub fn library_cache_exclusion<'a>(
     package: &str,
     version: &semver::Version,
     features: impl IntoIterator<Item = &'a String>,
     target: &str,
-) -> bool {
+) -> Option<&'static str> {
+    if embeds_build_paths(package, version) {
+        return Some("embeds temporary build paths");
+    }
     // ahash 0.6 and 0.7 add runtime-rng in build.rs on these OSes.
     // Cargo's graph and published rows omit this cfg. Actual rustc
     // arguments already carry it and need no inference.
-    package == "ahash"
+    (package == "ahash"
         && ahash_embeds_keys(
             version,
             features,
@@ -1467,7 +1494,8 @@ pub fn uses_compile_time_randomness<'a>(
                     )
                 }),
             false,
-        )
+        ))
+    .then_some("embeds compile-time randomness")
 }
 
 fn ahash_embeds_keys<'a>(
@@ -1499,19 +1527,21 @@ fn ahash_embeds_keys<'a>(
 ///
 /// # Errors
 /// Returns a parse error for a malformed registry identity.
-pub fn stored_compile_time_randomness(
+pub fn stored_library_cache_exclusion(
     package: &str,
     version: &str,
     features_json: &str,
     target: &str,
-) -> crate::error::Result<bool> {
-    Ok(package == "ahash"
-        && uses_compile_time_randomness(
-            package,
-            &semver::Version::parse(version)?,
-            &serde_json::from_str::<Vec<String>>(features_json)?,
-            target,
-        ))
+) -> crate::error::Result<Option<&'static str>> {
+    if !checks_library_inputs(package) {
+        return Ok(None);
+    }
+    Ok(library_cache_exclusion(
+        package,
+        &semver::Version::parse(version)?,
+        &serde_json::from_str::<Vec<String>>(features_json)?,
+        target,
+    ))
 }
 
 /// Expand `@response_file` arguments using rustc's own rules: split on
@@ -2858,11 +2888,74 @@ libfoo.d: src/lib.rs\n\
     }
 
     #[test]
+    fn assembler_paths_are_confined_to_the_six_library_releases() {
+        let target = "x86_64-unknown-linux-gnu";
+        let package = "cranelift-assembler-x64";
+        let parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            "cranelift_assembler_x64",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "metadata=0102030405060708",
+            "--out-dir",
+            "target/debug/deps",
+            "src/lib.rs",
+        ]))
+        .unwrap();
+        for version in [
+            "0.117.0", "0.117.1", "0.117.2", "0.118.0", "0.119.0", "0.119.1",
+        ] {
+            assert_eq!(
+                super::stored_library_cache_exclusion(package, version, "[]", target).unwrap(),
+                Some("embeds temporary build paths")
+            );
+            assert_eq!(
+                parsed.unit_class(
+                    Ok(crate::public_cache::UnitSource::CratesIo {
+                        package: package.to_owned(),
+                        version: version.to_owned()
+                    }),
+                    false,
+                    target
+                ),
+                UnitClass::Uncached(UncachedReason::EmbeddedBuildPaths)
+            );
+            assert!(
+                super::stored_library_cache_exclusion(
+                    "cranelift-assembler-x64-meta",
+                    version,
+                    "[]",
+                    target
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+        for version in [
+            "0.116.0",
+            "0.117.0-rc.1",
+            "0.117.3",
+            "0.118.1",
+            "0.119.2",
+            "0.120.0",
+        ] {
+            assert!(
+                super::stored_library_cache_exclusion(package, version, "[]", target)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn compile_time_randomness_accounts_for_build_script_cfgs() {
         let linux = "x86_64-unknown-linux-gnu";
         let compile = r#"["compile-time-rng"]"#;
         let embedded = |version, flags, target| {
-            super::stored_compile_time_randomness("ahash", version, flags, target).unwrap()
+            super::stored_library_cache_exclusion("ahash", version, flags, target)
+                .unwrap()
+                .is_some()
         };
         assert!(embedded("0.5.10", compile, linux));
         assert!(!embedded("0.5.10", r#"["compile-time-rng","std"]"#, linux));
@@ -2918,8 +3011,9 @@ libfoo.d: src/lib.rs\n\
             ("0.2.14", false),
         ] {
             assert_eq!(
-                super::stored_compile_time_randomness("ahash", v, "[]", "x86_64-unknown-linux-gnu")
-                    .unwrap(),
+                super::stored_library_cache_exclusion("ahash", v, "[]", "x86_64-unknown-linux-gnu")
+                    .unwrap()
+                    .is_some(),
                 expected
             );
         }
