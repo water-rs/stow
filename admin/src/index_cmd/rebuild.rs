@@ -528,6 +528,22 @@ async fn recover_missing(
     Ok(())
 }
 
+fn write_rebuild_wrapper(
+    root: &std::path::Path,
+    task: &BuildTaskPayload,
+) -> Result<std::path::PathBuf> {
+    let manifest = root.join("Cargo.toml");
+    std::fs::create_dir(root.join("src"))?;
+    std::fs::write(root.join("src/lib.rs"), "")?;
+    std::fs::write(&manifest, stow_types::wrapper::wrapper_manifest(task)?)?;
+    if task.host_side {
+        // Match the builder's wrapper. Cargo skips build-dependencies
+        // entirely when the consuming package has no custom build.
+        std::fs::write(root.join("build.rs"), "fn main() {}\n")?;
+    }
+    Ok(manifest)
+}
+
 /// The old graph supplies package and feature pins only. Cargo must
 /// evaluate target conditions and native sharing on the new runner.
 fn resolve_runner(
@@ -535,13 +551,10 @@ fn resolve_runner(
     runtime: &tokio::runtime::Handle,
     task: &BuildTaskPayload,
 ) -> Result<EnqueueRequest> {
-    use stow_types::wrapper::{pinned_lockfile, wrapper_manifest};
+    use stow_types::wrapper::pinned_lockfile;
     let scratch = tempfile::tempdir()?;
     let root = scratch.path();
-    let manifest = root.join("Cargo.toml");
-    std::fs::create_dir(root.join("src"))?;
-    std::fs::write(root.join("src/lib.rs"), "")?;
-    std::fs::write(&manifest, wrapper_manifest(task)?)?;
+    let manifest = write_rebuild_wrapper(root, task)?;
     let path = root.join("Cargo.lock");
     let mut lock = pinned_lockfile(task, None)?;
     let outputs = loop {
@@ -846,6 +859,43 @@ mod tests {
         assert_eq!(selected, expected.keys().skip(1).take(2).collect());
     }
 
+    fn assert_wrapper_targets(task: &BuildTaskPayload) {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = write_rebuild_wrapper(dir.path(), task).unwrap();
+        let result = std::process::Command::new(env!("CARGO"))
+            .args([
+                "metadata",
+                "--offline",
+                "--no-deps",
+                "--format-version",
+                "1",
+                "--manifest-path",
+            ])
+            .arg(manifest)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let package = &metadata["packages"][0];
+        let has_script = package["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|target| target["kind"][0] == "custom-build");
+        assert_eq!(has_script, task.host_side);
+        let root = package["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|dep| dep["name"] == task.crate_name.as_str())
+            .unwrap();
+        assert_eq!(root["kind"] == "build", has_script);
+    }
+
     #[test]
     fn script_context_resolves_consumers_with_both_sides_and_their_parents() {
         let mut inputs = Inputs::default();
@@ -866,7 +916,12 @@ mod tests {
         let mut parent = single.clone();
         parent.crate_name = "parent".parse().unwrap();
         parent.dependency_task_ids = vec![index.row_task_id(&both).unwrap()];
-        index.rows.extend([target, host, single, both, parent]);
+        let mut host_consumer = both.clone();
+        host_consumer.crate_name = "host-consumer".parse().unwrap();
+        host_consumer.unit_shape.side = stow_types::public_cache::UnitSide::Host;
+        index
+            .rows
+            .extend([target, host, single, both, parent, host_consumer]);
         inputs.add(index).unwrap();
         let tree = inputs.tree(1).unwrap();
         assert_eq!(
@@ -879,8 +934,11 @@ mod tests {
                 .iter()
                 .map(|t| t.crate_name.as_str())
                 .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["both", "parent"])
+            BTreeSet::from(["both", "host-consumer", "parent"])
         );
+        for task in &moved {
+            assert_wrapper_targets(task);
+        }
         let kept = inputs.tree(1).unwrap();
         assert_eq!(kept.roots.len(), 1);
         assert_eq!(
