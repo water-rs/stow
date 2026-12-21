@@ -513,6 +513,18 @@ fn select_captured_artifacts(
                 captured.crate_types
             )
         })?;
+        if artifact_kind != ArtifactKind::BuildScript {
+            let kinds = stow_types::public_cache::invocation_crate_types(&captured.crate_types)?;
+            for kind in [RustCrateType::Cdylib, RustCrateType::Staticlib] {
+                if kinds.contains(&kind) != package.crate_types.contains(&kind) {
+                    return Err(stow_types::stow_error!(
+                        "rustc and Cargo disagree on {} for {}",
+                        kind.as_str(),
+                        package.name
+                    ));
+                }
+            }
+        }
         let key = (
             package.name.clone(),
             captured.compile_key.clone(),
@@ -782,7 +794,9 @@ fn captured_outputs_match(
         match output.kind {
             // The linker wrote the output path into the file; digest
             // equality is not the rule.
-            CapturedRustcOutputKind::DynamicLibrary | CapturedRustcOutputKind::Executable => {}
+            CapturedRustcOutputKind::DynamicLibrary
+            | CapturedRustcOutputKind::Cdylib
+            | CapturedRustcOutputKind::Executable => {}
             // The digest can only differ through the native members a
             // build script archived — the member-level check decides.
             CapturedRustcOutputKind::Rlib if output.sha256 != peer.sha256 => {
@@ -1304,7 +1318,7 @@ async fn build_scanned_artifact(
         .await?;
         artifact_size = artifact_size.saturating_add(size);
         outputs.push(ScannedArtifactOutput {
-            kind: parsed_file_kind(output.kind),
+            kind: output.kind,
             path: output.path.clone(),
             source_path,
             sha256: output.sha256.clone(),
@@ -2007,15 +2021,6 @@ fn artifact_kind_for_capture(captured: &CapturedRustcArtifact) -> Option<Artifac
     None
 }
 
-const fn parsed_file_kind(kind: CapturedRustcOutputKind) -> ParsedFileKind {
-    match kind {
-        CapturedRustcOutputKind::Rlib => ParsedFileKind::Rlib,
-        CapturedRustcOutputKind::Rmeta => ParsedFileKind::Rmeta,
-        CapturedRustcOutputKind::DynamicLibrary => ParsedFileKind::DynamicLibrary,
-        CapturedRustcOutputKind::Executable => ParsedFileKind::Executable,
-    }
-}
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ScannedArtifact {
     pub crate_name: String,
@@ -2122,13 +2127,7 @@ struct ResolvedArtifact {
     dependencies: Vec<ScannedArtifactDependency>,
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize)]
-pub enum ParsedFileKind {
-    Rlib,
-    Rmeta,
-    DynamicLibrary,
-    Executable,
-}
+pub use stow_types::capture::CapturedRustcOutputKind as ParsedFileKind;
 
 #[cfg(test)]
 mod tests {

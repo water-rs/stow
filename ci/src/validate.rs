@@ -177,6 +177,12 @@ pub fn validate_plan(
             ));
         }
         validate_profile(task, artifact)?;
+        stow_types::bundle_schema::validate_library_outputs(
+            &artifact.crate_types,
+            &artifact.emit,
+            artifact.outputs.iter().map(|o| &o.bundle_file),
+        )
+        .map_err(|e| stow_types::stow_error!("{e}"))?;
         // stow#588: the digest claim is the claim that matters most —
         // an artifact built under a different dependency context is a
         // different artifact the cache must never serve under this

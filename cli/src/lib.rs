@@ -10455,26 +10455,11 @@ pub(crate) fn parsed_artifact_kind(
 pub(crate) fn parsed_crate_types(
     parsed: &rustc_args::ParsedRustcArgs,
 ) -> stow_types::error::Result<Vec<stow_types::artifact::RustCrateType>> {
-    let mut crate_types = parsed
-        .crate_types
-        .iter()
-        .map(|crate_type| match crate_type.as_str() {
-            "lib" => Ok(stow_types::artifact::RustCrateType::Lib),
-            "rlib" => Ok(stow_types::artifact::RustCrateType::Rlib),
-            "dylib" => Ok(stow_types::artifact::RustCrateType::Dylib),
-            "cdylib" => Ok(stow_types::artifact::RustCrateType::Cdylib),
-            "staticlib" => Ok(stow_types::artifact::RustCrateType::Staticlib),
-            "proc-macro" => Ok(stow_types::artifact::RustCrateType::ProcMacro),
-            "bin" => Ok(stow_types::artifact::RustCrateType::Bin),
-            other => Err(stow_types::stow_error!(
-                "unsupported rust crate type `{other}`"
-            )),
-        })
-        .collect::<stow_types::error::Result<std::collections::BTreeSet<_>>>()?
-        .into_iter()
-        .collect::<Vec<_>>();
-    crate_types.sort();
-    Ok(crate_types)
+    // Index rows and bundle manifests carry a sorted set.
+    let mut kinds = stow_types::public_cache::invocation_crate_types(&parsed.crate_types)?;
+    kinds.sort();
+    kinds.dedup();
+    Ok(kinds)
 }
 
 pub(crate) fn log_nonfatal_result(context: &'static str, result: stow_types::error::Result<()>) {
@@ -10627,7 +10612,7 @@ pub(crate) fn build_served_output(
         })?;
         push_artifact(&mut tail_artifacts, artifact, "metadata")?;
     }
-    if parsed.emit.contains("link") {
+    if parsed.emits_link() {
         let before_link = tail_artifacts.len();
         if parsed.produces_rlib() {
             let artifact = parsed.output_rlib_path().ok_or_else(|| {

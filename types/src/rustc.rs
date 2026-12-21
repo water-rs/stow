@@ -520,8 +520,15 @@ impl ParsedRustcArgs {
                     && (self.produces_dylib() || self.produces_cdylib());
                 let local_only = !extra_codegen.is_empty()
                     || primary_package
-                    || self.produces_cdylib()
-                    || self.produces_staticlib()
+                    || ((self.produces_cdylib() || self.produces_staticlib())
+                        && (!self.produces_rlib()
+                            || self.link_options.iter().any(|option| {
+                                // A search path or library argument can select a
+                                // different native input under the same spelling.
+                                (option.starts_with("link-arg=")
+                                    || option.starts_with("link-args="))
+                                    && option != "link-arg=-fuse-ld=mold"
+                            })))
                     || self.has_bundled_static_lib()
                     || !matches!(self.link_input_files(), Ok(files) if files.is_empty())
                     || self.has_consumer_lint_override()
@@ -727,6 +734,12 @@ impl ParsedRustcArgs {
             .any(|opt| opt.contains("-install_name"))
     }
 
+    /// rustc defaults to linking when no --emit option is present.
+    #[must_use]
+    pub fn emits_link(&self) -> bool {
+        self.emit.is_empty() || self.emit.contains("link")
+    }
+
     /// Whether this invocation produces sibling sidecar artifacts that stow
     /// does not capture and materialize (`.dwo`/`.dwp` on Linux/ELF, loose
     /// `.rcgu.o` or `.dSYM` for linked Apple images with debuginfo, Windows
@@ -734,8 +747,7 @@ impl ParsedRustcArgs {
     /// files for linked images with debuginfo) (`stow#1880`).
     #[must_use]
     pub fn uncacheable_sidecar_reason(&self, target: &str) -> Option<UncachedReason> {
-        let emits_link = self.emit.is_empty() || self.emit.contains("link");
-        if !emits_link {
+        if !self.emits_link() {
             return None;
         }
         let effective_target = self.target.as_deref().unwrap_or(target);
@@ -1879,7 +1891,7 @@ fn apply_cfg(value: &str, parsed: &mut ParsedRustcArgs) {
     }
 }
 
-fn dynamic_library_naming(target: &str) -> Result<(&'static str, &'static str), String> {
+pub(crate) fn dynamic_library_naming(target: &str) -> Result<(&'static str, &'static str), String> {
     let triple: Triple = target
         .parse()
         .map_err(|error| format!("parse target triple `{target}`: {error}"))?;
@@ -1887,6 +1899,7 @@ fn dynamic_library_naming(target: &str) -> Result<(&'static str, &'static str), 
         BinaryFormat::Elf => Ok(("lib", "so")),
         BinaryFormat::Macho => Ok(("lib", "dylib")),
         BinaryFormat::Coff => Ok(("", "dll")),
+        BinaryFormat::Wasm => Ok(("", "wasm")),
         other => Err(format!(
             "unsupported binary format `{}` for dynamic library output",
             other.into_str()
@@ -1894,7 +1907,7 @@ fn dynamic_library_naming(target: &str) -> Result<(&'static str, &'static str), 
     }
 }
 
-fn staticlib_naming(target: &str) -> Result<(&'static str, &'static str), String> {
+pub(crate) fn staticlib_naming(target: &str) -> Result<(&'static str, &'static str), String> {
     let triple: Triple = target
         .parse()
         .map_err(|error| format!("parse target triple `{target}`: {error}"))?;
@@ -2100,8 +2113,7 @@ impl ParsedRustcArgs {
         // to `debuginfo = 1` on published GHCR keys, so keep explicit level-1
         // debuginfo spellings on linked units distinct from omitted debuginfo
         // (and from each other) without moving existing GHCR keys.
-        let emits_link = self.emit.is_empty() || self.emit.iter().any(|entry| entry == "link");
-        if emits_link && !self.is_build_script() {
+        if self.emits_link() && !self.is_build_script() {
             match self.debuginfo.as_deref() {
                 Some("1" | "limited") => out.push("-C debuginfo=1".to_owned()),
                 Some("line-tables-only") => out.push("-C debuginfo=line-tables-only".to_owned()),
@@ -3329,6 +3341,36 @@ libfoo.d: src/lib.rs\n\
         .expect("parser should succeed");
 
         assert_eq!(parsed.crate_types, vec!["lib", "cdylib"]);
+    }
+
+    #[test]
+    fn mixed_library_can_use_public_outputs_without_untracked_sidecars() {
+        let mut parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name=ffi",
+            "--crate-type=rlib,cdylib,staticlib",
+            "--emit=link",
+            "--out-dir=/out",
+            "-Cmetadata=abc123",
+            "-Clink-arg=-fuse-ld=mold",
+        ]))
+        .unwrap();
+        let classify = |p: &ParsedRustcArgs, host| p.unit_class(Ok(test_source()), false, host);
+        assert!(matches!(
+            classify(&parsed, "x86_64-unknown-linux-gnu"),
+            UnitClass::Keyed {
+                local_only: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify(&parsed, "x86_64-pc-windows-msvc"),
+            UnitClass::Uncached(UncachedReason::UncapturedSidecar(_))
+        ));
+        parsed.debuginfo = Some("2".into());
+        assert!(matches!(
+            classify(&parsed, "aarch64-apple-darwin"),
+            UnitClass::Uncached(UncachedReason::UncapturedSidecar(_))
+        ));
     }
 
     #[test]

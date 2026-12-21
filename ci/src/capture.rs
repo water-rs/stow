@@ -50,6 +50,33 @@ fn capture_arguments(
     Ok(args)
 }
 
+async fn capture_toolchain(
+    rustc: &std::ffi::OsString,
+    parsed: &ParsedRustcArgs,
+) -> stow_types::error::Result<Option<RustcToolchain>> {
+    if !parsed.is_restorable_artifact()
+        || is_generated_wrapper_unit(
+            parsed,
+            std::env::var_os(STOW_BUILD_WRAPPER_CRATE_NAME_ENV).as_deref(),
+            std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
+        )
+    {
+        return Ok(None);
+    }
+    let toolchain = detect_rustc_toolchain(rustc).await?;
+    // Native invocations can omit --target. Apply the same sidecar check
+    // as for explicit targets before rewriting a mixed library.
+    if parsed.target.is_none()
+        && (parsed.produces_cdylib() || parsed.produces_staticlib())
+        && parsed
+            .uncacheable_sidecar_reason(&toolchain.host_target)
+            .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(toolchain))
+}
+
 pub async fn run_rustc_capture_wrapper(
     args: &[std::ffi::OsString],
 ) -> stow_types::error::Result<()> {
@@ -84,13 +111,7 @@ pub async fn run_rustc_capture_wrapper(
             ));
         }
     };
-    if !original_parsed.is_restorable_artifact()
-        || is_generated_wrapper_unit(
-            &original_parsed,
-            std::env::var_os(STOW_BUILD_WRAPPER_CRATE_NAME_ENV).as_deref(),
-            std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
-        )
-    {
+    let Some(toolchain) = capture_toolchain(rustc, &original_parsed).await? else {
         let started = Instant::now();
         let status = rustc_status(rustc, &args).await?;
         // Cargo units that produce nothing restorable — and the generated
@@ -109,10 +130,10 @@ pub async fn run_rustc_capture_wrapper(
             send_capture_record(record).await?;
         }
         std::process::exit(status.code().unwrap_or(1));
-    }
+    };
 
     let (mut effective_args, effective_parsed, stable_identity, effective_target) =
-        prepare_stable_rustc_invocation(rustc, &args, &original_parsed, &capture_dir).await?;
+        prepare_stable_rustc_invocation(&toolchain, &args, &original_parsed, &capture_dir).await?;
 
     if let (Some(stable_identity), Some(rewritten_parsed)) =
         (stable_identity.as_ref(), effective_parsed.as_ref())
@@ -741,7 +762,7 @@ fn ensure_publishable_shape(
 }
 
 async fn prepare_stable_rustc_invocation(
-    rustc: &std::ffi::OsString,
+    toolchain: &RustcToolchain,
     original_args: &[std::ffi::OsString],
     original_parsed: &ParsedRustcArgs,
     capture_dir: &std::path::Path,
@@ -751,7 +772,6 @@ async fn prepare_stable_rustc_invocation(
     Option<StableUnitIdentity>,
     String,
 )> {
-    let toolchain = detect_rustc_toolchain(rustc).await?;
     // The triple this unit is keyed on. A host unit — a build script, a
     // proc macro — carries no `--target` of its own, because cargo passes
     // one only for a cross-compile, so the argv alone cannot say what the
@@ -970,34 +990,49 @@ async fn materialize_original_output_aliases(
     host: &str,
     capture_dir: &std::path::Path,
 ) -> stow_types::error::Result<()> {
-    materialize_optional_alias(
-        rewritten_parsed.output_rlib_path(),
-        original_parsed.output_rlib_path(),
-        &identity.compile_key,
-        &identity.c_metadata,
-        capture_dir,
-    )
-    .await?;
-    materialize_optional_alias(
-        rewritten_parsed.output_rmeta_path(),
-        original_parsed.output_rmeta_path(),
-        &identity.compile_key,
-        &identity.c_metadata,
-        capture_dir,
-    )
-    .await?;
-    materialize_optional_alias(
-        rewritten_parsed
-            .output_linked_image_path(host)
-            .map_err(stow_types::error::Error::msg)?,
-        original_parsed
-            .output_linked_image_path(host)
-            .map_err(stow_types::error::Error::msg)?,
-        &identity.compile_key,
-        &identity.c_metadata,
-        capture_dir,
-    )
-    .await?;
+    if rewritten_parsed.emit.contains("metadata") {
+        materialize_optional_alias(
+            rewritten_parsed.output_rmeta_path(),
+            original_parsed.output_rmeta_path(),
+            &identity.compile_key,
+            &identity.c_metadata,
+            capture_dir,
+        )
+        .await?;
+    }
+    if rewritten_parsed.emits_link() {
+        materialize_optional_alias(
+            rewritten_parsed.output_rlib_path(),
+            original_parsed.output_rlib_path(),
+            &identity.compile_key,
+            &identity.c_metadata,
+            capture_dir,
+        )
+        .await?;
+        materialize_optional_alias(
+            rewritten_parsed
+                .output_linked_image_path(host)
+                .map_err(stow_types::error::Error::msg)?,
+            original_parsed
+                .output_linked_image_path(host)
+                .map_err(stow_types::error::Error::msg)?,
+            &identity.compile_key,
+            &identity.c_metadata,
+            capture_dir,
+        )
+        .await?;
+
+        for (_, path) in c_library_paths() {
+            materialize_optional_alias(
+                path(rewritten_parsed, host).map_err(stow_types::error::Error::msg)?,
+                path(original_parsed, host).map_err(stow_types::error::Error::msg)?,
+                &identity.compile_key,
+                &identity.c_metadata,
+                capture_dir,
+            )
+            .await?;
+        }
+    }
     materialize_optional_alias(
         rewritten_parsed.output_dep_info_path(),
         original_parsed.output_dep_info_path(),
@@ -1365,6 +1400,21 @@ async fn load_recorded_dependencies(
     Ok(dependencies)
 }
 
+type LibraryPath = fn(&ParsedRustcArgs, &str) -> Result<Option<PathBuf>, String>;
+
+fn c_library_paths() -> [(CapturedRustcOutputKind, LibraryPath); 2] {
+    [
+        (
+            CapturedRustcOutputKind::Cdylib,
+            ParsedRustcArgs::output_cdylib_path,
+        ),
+        (
+            CapturedRustcOutputKind::Staticlib,
+            ParsedRustcArgs::output_staticlib_path,
+        ),
+    ]
+}
+
 fn collect_outputs(
     parsed: &ParsedRustcArgs,
     original_alias_source: Option<&ParsedRustcArgs>,
@@ -1372,10 +1422,11 @@ fn collect_outputs(
 ) -> stow_types::error::Result<Vec<CapturedRustcOutput>> {
     let mut outputs = Vec::new();
     let mut seen_paths = std::collections::BTreeSet::new();
-    let require_dynamic_library = parsed.emit.iter().any(|emit| emit == "link");
-    let stable_rlib_path = parsed.output_rlib_path();
+    let link = parsed.emits_link();
+    let metadata = parsed.emit.contains("metadata");
+    let stable_rlib_path = parsed.output_rlib_path().filter(|_| link);
     let stable_rlib_exists = stable_rlib_path.as_ref().is_some_and(|path| path.exists());
-    let stable_rmeta_path = parsed.output_rmeta_path();
+    let stable_rmeta_path = parsed.output_rmeta_path().filter(|_| metadata);
     let stable_rmeta_exists = stable_rmeta_path.as_ref().is_some_and(|path| path.exists());
     let linked_image_kind = if parsed.is_build_script() {
         CapturedRustcOutputKind::Executable
@@ -1384,7 +1435,8 @@ fn collect_outputs(
     };
     let stable_dynamic_library_path = parsed
         .output_linked_image_path(host)
-        .map_err(stow_types::error::Error::msg)?;
+        .map_err(stow_types::error::Error::msg)?
+        .filter(|_| link);
     let stable_dynamic_library_exists = stable_dynamic_library_path
         .as_ref()
         .is_some_and(|path| path.exists());
@@ -1408,21 +1460,23 @@ fn collect_outputs(
         &mut seen_paths,
         stable_dynamic_library_path,
         linked_image_kind,
-        require_dynamic_library,
+        link,
     )?;
 
     if let Some(original_alias_source) = original_alias_source {
         collect_output_path(
             &mut outputs,
             &mut seen_paths,
-            original_alias_source.output_rlib_path(),
+            original_alias_source.output_rlib_path().filter(|_| link),
             CapturedRustcOutputKind::Rlib,
             stable_rlib_exists,
         )?;
         collect_output_path(
             &mut outputs,
             &mut seen_paths,
-            original_alias_source.output_rmeta_path(),
+            original_alias_source
+                .output_rmeta_path()
+                .filter(|_| metadata),
             CapturedRustcOutputKind::Rmeta,
             stable_rmeta_exists,
         )?;
@@ -1431,12 +1485,26 @@ fn collect_outputs(
             &mut seen_paths,
             original_alias_source
                 .output_linked_image_path(host)
-                .map_err(stow_types::error::Error::msg)?,
+                .map_err(stow_types::error::Error::msg)?
+                .filter(|_| link),
             linked_image_kind,
-            require_dynamic_library && stable_dynamic_library_exists,
+            link && stable_dynamic_library_exists,
         )?;
     }
 
+    if link {
+        for (kind, path) in c_library_paths() {
+            for unit in std::iter::once(parsed).chain(original_alias_source) {
+                collect_output_path(
+                    &mut outputs,
+                    &mut seen_paths,
+                    path(unit, host).map_err(stow_types::error::Error::msg)?,
+                    kind,
+                    true,
+                )?;
+            }
+        }
+    }
     validate_duplicate_output_kinds(&outputs)?;
     Ok(outputs)
 }
@@ -1877,6 +1945,50 @@ mod tests {
         assert!(
             error.to_string().contains("without following symlinks"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn mixed_library_capture_requires_every_linked_file_and_alias() {
+        let dir = tempdir().unwrap();
+        let host = "x86_64-unknown-linux-gnu";
+        let mut stable = parsed_lib("ffi", dir.path().to_owned(), "-47d1962f861b84d6");
+        stable
+            .crate_types
+            .extend(["cdylib".into(), "staticlib".into()]);
+        stable.target = Some(host.into());
+        let mut original = stable.clone();
+        original.extra_filename = "-9168d4b8524764cc".into();
+        for unit in [&stable, &original] {
+            for path in [
+                unit.output_rlib_path(),
+                unit.output_rmeta_path(),
+                unit.output_cdylib_path(host).unwrap(),
+                unit.output_staticlib_path(host).unwrap(),
+            ] {
+                std::fs::write(path.unwrap(), b"captured").unwrap();
+            }
+        }
+        let outputs = collect_outputs(&stable, Some(&original), host).unwrap();
+        assert_eq!(outputs.len(), 8);
+        stable.emit.clear();
+        let linked = collect_outputs(&stable, Some(&original), host).unwrap();
+        assert_eq!(linked.len(), 6);
+        assert!(
+            linked
+                .iter()
+                .all(|o| o.kind != CapturedRustcOutputKind::Rmeta)
+        );
+        stable.emit.insert("metadata".into());
+        stable.emit.insert("link".into());
+        std::fs::remove_file(original.output_staticlib_path(host).unwrap().unwrap()).unwrap();
+        assert!(collect_outputs(&stable, Some(&original), host).is_err());
+        stable.emit.remove("link");
+        let outputs = collect_outputs(&stable, None, host).unwrap();
+        assert!(
+            outputs
+                .iter()
+                .all(|o| o.kind == CapturedRustcOutputKind::Rmeta)
         );
     }
 
@@ -2624,10 +2736,14 @@ mod tests {
             );
             parsed.input_path = Some(PathBuf::from("src/lib.rs"));
 
-            let error =
-                super::prepare_stable_rustc_invocation(&rustc, &args, &parsed, capture_dir.path())
-                    .await
-                    .expect_err("a restorable unit without a stable identity must be fatal");
+            let error = super::prepare_stable_rustc_invocation(
+                &super::detect_rustc_toolchain(&rustc).await.unwrap(),
+                &args,
+                &parsed,
+                capture_dir.path(),
+            )
+            .await
+            .expect_err("a restorable unit without a stable identity must be fatal");
             assert!(error.to_string().contains("no stable identity"), "{error}");
         });
     }

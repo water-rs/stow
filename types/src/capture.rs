@@ -172,6 +172,10 @@ pub enum CapturedRustcOutputKind {
     Rmeta,
     /// A `lib*.{so,dylib,dll}` dynamic library output.
     DynamicLibrary,
+    /// A C-ABI shared library, including a WebAssembly module.
+    Cdylib,
+    /// A static C-ABI archive.
+    Staticlib,
     /// A build script's executable.
     Executable,
 }
