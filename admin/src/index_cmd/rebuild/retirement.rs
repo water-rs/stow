@@ -3,6 +3,92 @@ use super::{BTreeMap, BTreeSet, Edge, Result, SubmissionTree, TargetTriple, Wire
 use stow_types::api::{QueueMutationResult, QueueSelector, QueueTaskStatus};
 use stow_types::stow_error;
 
+/// Project only the graph attested by the original format 7 admissions.
+/// This is never a source of servable bundles or a live index.
+pub(super) fn original_graph(
+    target: &TargetTriple,
+    rustc: &WireRustcVersion,
+    bytes: &[u8],
+) -> Result<super::ArtifactIndex> {
+    use std::io::Read as _;
+    use stow_types::index::{ArtifactIndexHeader, ArtifactIndexRow};
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Original {
+        header: ArtifactIndexHeader,
+        rows: Vec<ArtifactIndexRow>,
+        build_scripts: Vec<ArtifactIndexRow>,
+        local_programs: Vec<stow_types::records::LocalProcMacro>,
+    }
+
+    // Same maximum decompressed size as ArtifactIndex::decode.
+    const MAX_JSON: u64 = 4 * 1024 * 1024 * 1024;
+    let mut json = Vec::new();
+    zstd::stream::Decoder::new(bytes)?
+        .take(MAX_JSON + 1)
+        .read_to_end(&mut json)?;
+    if json.len() as u64 > MAX_JSON {
+        return Err(stow_error!("oversized retirement snapshot"));
+    }
+    let original: Original = serde_json::from_slice(&json)?;
+    let header = original.header;
+    if header.format_version != 7
+        || header.provisional
+        || header.target != *target
+        || header.rustc_version != *rustc
+        || header.row_count != original.rows.len() as u64
+    {
+        return Err(stow_error!(
+            "invalid original retirement graph for {target} {rustc}"
+        ));
+    }
+    Ok(super::ArtifactIndex {
+        header,
+        rows: original.rows,
+        build_scripts: original.build_scripts,
+        local_programs: original.local_programs,
+        outputs: stow_types::index::TaskOutputs::default(),
+    })
+}
+
+#[test]
+fn retirement_graph_is_bound_to_its_original_slice() {
+    use crate::index_cmd::tests::{prev_index, record};
+    use stow_types::records::record_to_index_row;
+    let current = prev_index(vec![record_to_index_row(&record("aaaa1111"))], 7);
+    let target = &current.header.target;
+    let rustc = &current.header.rustc_version;
+    let mut graph = serde_json::to_value(&current).unwrap();
+    let encode = |value: &serde_json::Value| {
+        stow_shim::compress(&serde_json::to_vec(value).unwrap()).unwrap()
+    };
+    assert!(original_graph(target, rustc, &encode(&graph)).is_err());
+    graph.as_object_mut().unwrap().remove("outputs");
+    graph["header"]["format_version"] = 7.into();
+    let bytes = encode(&graph);
+    assert_eq!(
+        original_graph(target, rustc, &bytes).unwrap().rows,
+        current.rows
+    );
+    assert!(super::ArtifactIndex::decode(&bytes).is_err());
+    assert!(original_graph(target, rustc, &bytes[..bytes.len() / 2]).is_err());
+    for (key, value) in [
+        ("provisional", true.into()),
+        ("row_count", 2.into()),
+        ("format_version", 8.into()),
+        ("rustc_version", "1.100.0".into()),
+        ("target", "aarch64-apple-ios".into()),
+    ] {
+        let mut changed = graph.clone();
+        changed["header"][key] = value;
+        assert!(
+            original_graph(target, rustc, &encode(&changed)).is_err(),
+            "{key}"
+        );
+    }
+}
+
 /// Operator attestation from the successful changed-host run. Its counters
 /// cover the whole batch, so a partial or dropped submission proves nothing.
 #[derive(serde::Deserialize)]

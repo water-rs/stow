@@ -9706,6 +9706,7 @@ dependencies = [
  "url",
  "windows-native-keyring-store",
  "zenwave 0.7.1",
+ "zstd",
 ]
 
 [[package]]
