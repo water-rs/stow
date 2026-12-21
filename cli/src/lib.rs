@@ -7445,7 +7445,7 @@ enum ClosureBundle {
 }
 
 impl ClosureBundle {
-    fn embeds_random_keys(&self) -> stow_types::error::Result<bool> {
+    fn excluded_from_cache(&self) -> stow_types::error::Result<bool> {
         let (kind, version, features) = match self {
             Self::Installed(bundle) => (&bundle.kind, &bundle.crate_version, &bundle.features_json),
             Self::Staged(staged) => {
@@ -7458,12 +7458,13 @@ impl ClosureBundle {
             }
         };
         Ok(*kind != stow_types::artifact::ArtifactKind::BuildScript
-            && stow_types::rustc::stored_compile_time_randomness(
+            && stow_types::rustc::stored_library_cache_exclusion(
                 self.crate_name(),
                 version,
                 features,
                 self.target(),
-            )?)
+            )?
+            .is_some())
     }
 
     const fn is_installed(&self) -> bool {
@@ -8036,7 +8037,7 @@ fn check_served_closure_binding(
     let mut stale = Vec::new();
     let mut unbound = false;
     for entry in std::iter::once(cached_bundle).chain(bundles_by_compile_key.values()) {
-        if entry.embeds_random_keys()? {
+        if entry.excluded_from_cache()? {
             return Ok(ClosureBinding {
                 stale,
                 unbound: true,

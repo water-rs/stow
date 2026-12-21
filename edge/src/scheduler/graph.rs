@@ -2910,15 +2910,15 @@ impl Graph {
             semver::Version::parse(self.intern.at(id))
                 .expect("a stored version was a parsed version at merge")
         };
-        let mut random = None;
+        let mut excluded = None;
         let conflict = stow_types::feature_sets::closure_disagreement(
             ix as usize,
             |at| {
                 let node = &self.nodes[at];
                 let name = self.intern.at(node.crate_name);
                 let version = self.intern.at(node.version);
-                if random.is_none()
-                    && stow_types::rustc::stored_compile_time_randomness(
+                if excluded.is_none()
+                    && let Some(reason) = stow_types::rustc::stored_library_cache_exclusion(
                         name,
                         version,
                         self.intern.at(node.features),
@@ -2926,8 +2926,8 @@ impl Graph {
                     )
                     .expect("stored registry identities were validated at admission")
                 {
-                    random = Some(format!(
-                        "uncacheable dependency closure: {name} {version} embeds compile-time randomness"
+                    excluded = Some(format!(
+                        "uncacheable dependency closure: {name} {version} {reason}"
                     ));
                 }
                 stow_types::feature_sets::closure_members(
@@ -2945,7 +2945,7 @@ impl Graph {
             },
         );
         let Some((key, held, other)) = conflict else {
-            return random;
+            return excluded;
         };
         let (crate_name, conflict_versions, package) = match (key, held, other) {
             (
@@ -7282,6 +7282,28 @@ pub(super) mod tests {
         assert_eq!(minted.refusals.len(), 1);
         assert_eq!(minted.refusals[0].task_id, random.task_id);
         assert!(minted.refusals[0].error.contains("compile-time randomness"));
+    }
+
+    #[test]
+    fn assembler_paths_in_a_published_grandchild_refuse_consumers() {
+        let dep = package(
+            "cranelift-assembler-x64",
+            semver::Version::new(0, 119, 1),
+            &[],
+        );
+        let mut graph = graph_with_a_disagreeing_aes(dep, sub("libc"));
+        let pass = graph
+            .claim_nodes(&claim_settings(45, 16), 10000, u32::MAX)
+            .unwrap();
+        let minted = graph
+            .claimed(&pass, &mut graph.test_digest_source())
+            .unwrap();
+        assert!(minted.claims.is_empty());
+        assert_eq!(minted.refusals.len(), 2);
+        assert!(minted.refusals.iter().all(|r| {
+            r.error
+                .contains("cranelift-assembler-x64 0.119.1 embeds temporary build paths")
+        }));
     }
 
     #[test]

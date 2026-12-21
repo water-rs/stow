@@ -275,7 +275,7 @@ fn closure_packages(
                 )
             })?;
             if unit.key.kind == TaskUnitKind::Lib
-                && stow_types::rustc::uses_compile_time_randomness(
+                && let Some(reason) = stow_types::rustc::library_cache_exclusion(
                     &unit.name,
                     &version,
                     &unit.features,
@@ -283,7 +283,7 @@ fn closure_packages(
                 )
             {
                 return Err(stow_types::stow_error!(
-                    "uncacheable dependency closure: {} {} embeds compile-time randomness",
+                    "uncacheable dependency closure: {} {} {reason}",
                     unit.name,
                     unit.version
                 ));
