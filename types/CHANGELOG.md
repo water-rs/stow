@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.2](https://github.com/water-rs/stow/compare/types/v0.29.1...types/v0.29.2) - 2026-12-21
+
+### Other
+
+- Merge pull request #2089 from water-rs/release-plz-2026-12-20T22-37-47Z
+
 ## [0.29.1](https://github.com/water-rs/stow/compare/types/v0.29.0...types/v0.29.1) - 2026-12-20
 
 ### Fixed
