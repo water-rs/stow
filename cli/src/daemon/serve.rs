@@ -1886,19 +1886,52 @@ async fn open_cargo_session<P: Processes>(
     // Armed before the session exists: a cargo that is already gone fails
     // the open rather than leaving a session nothing ends.
     let exited = daemon.processes.watch(owner)?;
+    let nextest = if let Some(dir) = build
+        .config
+        .as_ref()
+        .and_then(|c| super::session::stow_build_dir(c, &build.roots))
+    {
+        nextest_lease(daemon.processes.clone(), owner, dir).await?
+    } else {
+        None
+    };
     let id = SessionId::mint();
     let session = Session::open_cargo(id, owner, build, &handles, &daemon.sessions)
         .await
         .map_err(|error| format!("{error:#}"))?;
     tracing::info!(session = %id, %owner, "opened a session for a cargo");
-    tokio::spawn(end_with_cargo(
-        exited,
-        owner,
-        Arc::clone(&session),
-        daemon.table.clone(),
-        held,
-    ));
+    let ending = end_with_cargo(exited, owner, Arc::clone(&session), daemon.table.clone());
+    tokio::spawn(async move {
+        ending.await;
+        if let Some(lease) = nextest {
+            lease.await;
+        }
+        drop(held);
+    });
     Ok(session)
+}
+
+// Keep a second shared lease without holding the session, its analysis or
+// its journal open while the parent lists and executes the test binaries.
+async fn nextest_lease(
+    processes: impl Processes,
+    owner: CargoOwner,
+    dir: std::path::PathBuf,
+) -> std::result::Result<Option<impl Future<Output = ()>>, String> {
+    let probe = processes.clone();
+    let Some(parent) = smol::unblock(move || probe.nextest_parent(owner)).await else {
+        return Ok(None);
+    };
+    let exited = processes.watch(parent)?;
+    let lease = smol::unblock(move || crate::build_dirs::lease(&dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some(async move {
+        if let Err(error) = exited.await {
+            tracing::warn!(%parent,%error,"watching Nextest for exit failed");
+        }
+        drop(lease);
+    }))
 }
 
 /// End `session` when its cargo has exited, as a driver ends its own at the
@@ -1909,7 +1942,6 @@ async fn end_with_cargo(
     owner: CargoOwner,
     session: Arc<Session<Cargo>>,
     table: SessionTable,
-    held: Held,
 ) {
     let span = session.span().clone();
     async move {
@@ -1928,7 +1960,6 @@ async fn end_with_cargo(
             Err(error) => tracing::warn!(%owner, %error, "a cargo's session did not end cleanly"),
         }
         session.conclude().await;
-        drop(held);
     }
     .instrument(span)
     .await;
@@ -1973,6 +2004,7 @@ mod tests {
     #[derive(Default)]
     struct MachineState {
         cargo_of: std::collections::HashMap<u32, u32>,
+        nextest: Option<CargoOwner>,
         exited: std::collections::HashMap<u32, tokio::sync::watch::Sender<bool>>,
     }
 
@@ -1998,7 +2030,47 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn nextest_lease_outlives_the_cargo_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("build-dir");
+        let dir = root.join("a0/11111111111111");
+        let machine = Machine::default();
+        let owner = CargoOwner {
+            pid: 200,
+            started: 20,
+        };
+        assert!(
+            super::nextest_lease(machine.clone(), owner, dir.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        machine.state.lock().unwrap().nextest = Some(CargoOwner {
+            pid: 100,
+            started: 10,
+        });
+        let cargo = crate::build_dirs::lease(&dir).unwrap();
+        let nextest = super::nextest_lease(machine.clone(), owner, dir.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        cargo.release();
+        assert!(crate::build_dirs::has_active_build_lock(&root).unwrap());
+        crate::build_dirs::clean_all(&root).unwrap();
+        assert!(dir.is_dir());
+        machine.exit(100);
+        nextest.await;
+        assert!(!crate::build_dirs::has_active_build_lock(&root).unwrap());
+        crate::build_dirs::clean_all(&root).unwrap();
+        assert!(!dir.exists());
+    }
+
     impl Processes for Machine {
+        fn nextest_parent(&self, _cargo: CargoOwner) -> Option<CargoOwner> {
+            self.state.lock().unwrap().nextest
+        }
+
         fn owner_of(
             &self,
             peer: u32,

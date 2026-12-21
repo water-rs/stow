@@ -28,6 +28,9 @@ pub trait Processes: Clone + Send + Sync + 'static {
     /// As [`owner_of`].
     fn owner_of(&self, peer: u32, cargo: Option<&Path>) -> Result<CargoOwner, String>;
 
+    /// The Nextest process that will use this Cargo build after compilation.
+    fn nextest_parent(&self, cargo: CargoOwner) -> Option<CargoOwner>;
+
     /// Watch `owner` for exit: the returned future resolves when it has
     /// exited.
     ///
@@ -50,6 +53,10 @@ pub struct OsProcesses {
 impl Processes for OsProcesses {
     fn owner_of(&self, peer: u32, cargo: Option<&Path>) -> Result<CargoOwner, String> {
         owner_of(peer, cargo, &OsProcessTable)
+    }
+
+    fn nextest_parent(&self, cargo: CargoOwner) -> Option<CargoOwner> {
+        nextest_parent(cargo, &OsProcessTable)
     }
 
     fn watch(&self, owner: CargoOwner) -> Result<BoxFuture<'static, io::Result<()>>, String> {
@@ -127,6 +134,24 @@ impl ProcessTable for OsProcessTable {
     fn image(&self, pid: u32) -> io::Result<PathBuf> {
         imp::image(pid)
     }
+}
+
+// Nextest consumes the paths in Cargo's JSON messages after Cargo has
+// released its profile lock. Only its direct child is the test build.
+fn nextest_parent(cargo: CargoOwner, table: &impl ProcessTable) -> Option<CargoOwner> {
+    let pid = table.parent(cargo.pid).ok()?;
+    if pid <= 1 || pid == cargo.pid {
+        return None;
+    }
+    let started = table.started(pid).ok()?;
+    if started > cargo.started || table.started(cargo.pid).ok()? != cargo.started {
+        return None;
+    }
+    let image = table.image(pid).ok()?;
+    image
+        .file_stem()?
+        .eq_ignore_ascii_case("cargo-nextest")
+        .then_some(CargoOwner { pid, started })
 }
 
 /// The cargo that started the wrapper whose connection came from process
@@ -1088,6 +1113,30 @@ mod tests {
             (300, (200, 30, other.clone())),
         ]));
         (table, cargo, other)
+    }
+
+    #[test]
+    fn nextest_parent_checks_both_process_lifetimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut table, _, _) = tree(dir.path());
+        let child = CargoOwner {
+            pid: 200,
+            started: 20,
+        };
+        assert_eq!(super::nextest_parent(child, &table), None);
+        table.0.insert(100, (1, 10, "cargo-nextest.exe".into()));
+        assert_eq!(
+            super::nextest_parent(child, &table),
+            Some(CargoOwner {
+                pid: 100,
+                started: 10
+            })
+        );
+        table.0.get_mut(&100).unwrap().1 = 21;
+        assert_eq!(super::nextest_parent(child, &table), None);
+        table.0.get_mut(&100).unwrap().1 = 10;
+        table.0.get_mut(&200).unwrap().1 = 30;
+        assert_eq!(super::nextest_parent(child, &table), None);
     }
 
     #[test]
