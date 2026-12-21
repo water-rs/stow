@@ -1353,6 +1353,29 @@ pub struct DispatchFreezeTrip {
     pub example_run_urls: Vec<String>,
 }
 
+impl std::fmt::Display for DispatchFreezeTrip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fleet = if self.fleet_tripped {
+            "tripped"
+        } else {
+            "did not trip"
+        };
+        write!(
+            f,
+            "over {}m fleet {fleet} with {}/{} failures ({}%)",
+            self.window_minutes, self.failures, self.outcomes, self.failure_percent
+        )?;
+        for stream in self.targets.iter().filter(|stream| stream.tripped) {
+            write!(
+                f,
+                ", {} tripped with {}/{} failures",
+                stream.target, stream.failures, stream.outcomes
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// One target's contribution to a tripped freeze window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct DispatchFreezeTarget {
@@ -3920,6 +3943,57 @@ mod tests {
     use crate::artifact::ArtifactKind;
     use crate::identity::{DependencyCMetadataJson, FeaturesJson};
     use crate::index::ArtifactIndexRow;
+
+    fn freeze_trip(fleet: bool, target: bool) -> super::DispatchFreezeTrip {
+        super::DispatchFreezeTrip {
+            window_minutes: 60,
+            min_outcomes: 50,
+            fail_percent: 50,
+            failures: if fleet { 2048 } else { 997 },
+            outcomes: 4096,
+            failure_percent: if fleet { 50 } else { 24 },
+            fleet_tripped: fleet,
+            targets: vec![super::DispatchFreezeTarget {
+                target: crate::identity::TargetTriple::parse("wasm32-unknown-unknown").unwrap(),
+                outcomes: 203,
+                failures: if target { 120 } else { 32 },
+                tripped: target,
+            }],
+            classes: Vec::new(),
+            example_run_urls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn freeze_summary_fleet_only_omits_untripped_targets() {
+        assert_eq!(
+            freeze_trip(true, false).to_string(),
+            "over 60m fleet tripped with 2048/4096 failures (50%)"
+        );
+    }
+
+    #[test]
+    fn freeze_summary_target_only_separates_the_fleet_sample() {
+        assert_eq!(
+            freeze_trip(false, true).to_string(),
+            "over 60m fleet did not trip with 997/4096 failures (24%), wasm32-unknown-unknown tripped with 120/203 failures"
+        );
+    }
+
+    #[test]
+    fn freeze_summary_simultaneous_trips_name_each_sample() {
+        let mut trip = freeze_trip(true, true);
+        trip.targets.push(super::DispatchFreezeTarget {
+            target: crate::identity::TargetTriple::parse("x86_64-pc-windows-msvc").unwrap(),
+            outcomes: 312,
+            failures: 312,
+            tripped: true,
+        });
+        assert_eq!(
+            trip.to_string(),
+            "over 60m fleet tripped with 2048/4096 failures (50%), wasm32-unknown-unknown tripped with 120/203 failures, x86_64-pc-windows-msvc tripped with 312/312 failures"
+        );
+    }
 
     /// Every CI target must land in exactly one family, and the families'
     /// `targets()` lists together must be exactly `CI_TARGET_TRIPLES` —

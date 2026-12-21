@@ -1574,27 +1574,7 @@ fn summarize_trigger(trigger: &DispatchFreezeTrigger) -> String {
         DispatchFreezeTrigger::Manual { actor } => {
             format!("manual by {actor} (dispatch-freeze POST)")
         }
-        DispatchFreezeTrigger::Tripped(trip) => {
-            let tripped: Vec<&str> = trip
-                .targets
-                .iter()
-                .filter(|target| target.tripped)
-                .map(|target| target.target.as_str())
-                .collect();
-            let streams = if trip.fleet_tripped {
-                if tripped.is_empty() {
-                    "fleet".to_owned()
-                } else {
-                    format!("fleet + {}", tripped.join(", "))
-                }
-            } else {
-                tripped.join(", ")
-            };
-            format!(
-                "tripped: {}/{} outcomes failed ({}%) over {}m — {}",
-                trip.failures, trip.outcomes, trip.failure_percent, trip.window_minutes, streams
-            )
-        }
+        DispatchFreezeTrigger::Tripped(trip) => trip.to_string(),
         DispatchFreezeTrigger::Cost(cost) => {
             format!(
                 "cost trip: {:?} used {:.0} of a {:.0} daily budget",
