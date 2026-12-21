@@ -1571,6 +1571,7 @@ async fn run_phase(
         .command("cargo")
         .args(args)
         .envs(invocation.environment())
+        .envs(invocation.host_library_env(task)?)
         .env("LANG", phase.probe_locale())
         .env("RUSTUP_TOOLCHAIN", run_toolchain(task))
         .env("RUSTFLAGS", rustflags)
@@ -1695,6 +1696,19 @@ pub enum CargoInvocation {
 }
 
 impl CargoInvocation {
+    fn host_library_env(
+        self,
+        task: &BuildTaskPayload,
+    ) -> stow_types::error::Result<Option<(&'static str, String)>> {
+        if !task.host_side || !matches!(self, Self::Explicit) {
+            return Ok(None);
+        }
+        Ok(Some((
+            crate::capture::STOW_BUILD_OWN_HOST_LIBRARY_ENV,
+            serde_json::to_string(&(&task.crate_name, &task.version))?,
+        )))
+    }
+
     /// Cargo-only unstable options never change rustc's stable-channel probes.
     fn environment(self) -> impl Iterator<Item = (&'static str, &'static str)> {
         [
@@ -3721,6 +3735,15 @@ mod tests {
         );
         assert!(matches!(invocations[0], CargoInvocation::Native));
         assert!(matches!(invocations[1], CargoInvocation::Explicit));
+        assert!(invocations[0].host_library_env(&task).unwrap().is_none());
+        let (key, owner) = invocations[1].host_library_env(&task).unwrap().unwrap();
+        assert_eq!(key, crate::capture::STOW_BUILD_OWN_HOST_LIBRARY_ENV);
+        assert_eq!(
+            serde_json::from_str::<(CrateName, CrateVersion)>(&owner).unwrap(),
+            (task.crate_name.clone(), task.version.clone())
+        );
+        task.host_side = false;
+        assert!(invocations[1].host_library_env(&task).unwrap().is_none());
 
         let task = task_with_features(&["std"]);
         assert_eq!(
