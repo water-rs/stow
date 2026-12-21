@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0](https://github.com/water-rs/stow/compare/types/v0.30.1...types/v0.31.0) - 2026-12-21
+
+### Fixed
+
+- *(types)* [**breaking**] keep non-reproducible Windows blake3 archives local
+- *(types)* [**breaking**] exclude assembler libraries that embed build paths
+
+### Other
+
+- Merge pull request #2134 from water-rs/fix/windows-blake3
+- Merge pull request #2126 from water-rs/fix/assembler-paths
+
 ## [0.30.1](https://github.com/water-rs/stow/compare/types/v0.30.0...types/v0.30.1) - 2026-12-21
 
 ### Fixed

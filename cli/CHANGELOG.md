@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0](https://github.com/water-rs/stow/compare/stow-cli/v0.26.2...stow-cli/v0.27.0) - 2026-12-21
+
+### Fixed
+
+- *(types,resolver)* [**breaking**] preserve Cargo library outputs in task projection
+- *(types)* [**breaking**] exclude assembler libraries that embed build paths
+
 ## [0.26.2](https://github.com/water-rs/stow/compare/stow-cli/v0.26.1...stow-cli/v0.26.2) - 2026-12-21
 
 ### Other
