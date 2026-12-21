@@ -443,8 +443,39 @@ async fn recover(context: &PullContext, rustc: &WireRustcVersion, id: String) ->
     Ok(Inputs(BTreeMap::from([(id, node)])))
 }
 
+// A retirement must replay the original immutable graph, even when
+// recovery follows an earlier manifest for a missing dependency.
+struct Snapshots<'a> {
+    context: &'a PullContext,
+    retiring: bool,
+}
+
+impl Snapshots<'_> {
+    async fn read(
+        &self,
+        target: &TargetTriple,
+        rustc: &WireRustcVersion,
+        digest: &str,
+    ) -> Result<super::SliceManifest> {
+        if !self.retiring {
+            return self.context.linked(target, rustc, digest).await;
+        }
+        let pulled = stow_oci::pull_index_by_digest(&self.context.session, digest).await?;
+        if pulled.manifest_digest != digest {
+            return Err(stow_error!("retirement manifest differs from {digest}"));
+        }
+        self.context
+            .verify_manifest_signature(target, rustc, &pulled, super::Presence::Listed)
+            .await?;
+        Ok(super::SliceManifest {
+            index: retirement::original_graph(target, rustc, &pulled.bytes)?,
+            previous: pulled.previous,
+        })
+    }
+}
+
 async fn recover_missing(
-    context: &PullContext,
+    source: &Snapshots<'_>,
     rustc: &WireRustcVersion,
     inputs: &mut Inputs,
     mut previous: BTreeMap<TargetTriple, String>,
@@ -467,7 +498,7 @@ async fn recover_missing(
                 .iter()
                 .filter(|id| checked.insert((*id).clone()))
                 .cloned()
-                .map(|id| recover(context, rustc, id)),
+                .map(|id| recover(source.context, rustc, id)),
         )
         .buffer_unordered(super::RECORDS_PULL_CONCURRENCY);
         while let Some(recovered) = reads.try_next().await? {
@@ -497,7 +528,7 @@ async fn recover_missing(
         let mut history = futures_util::stream::iter(
             needed
                 .iter()
-                .map(|(target, digest)| context.linked(target, rustc, digest)),
+                .map(|(target, digest)| source.read(target, rustc, digest)),
         )
         .buffer_unordered(2);
         while let Some(snapshot) = history.try_next().await? {
@@ -666,11 +697,15 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
     let mut selection = Selection::new(args.bundles)?;
     let context = PullContext::connect_in(&rustc, IndexChannel::Live).await?;
     let mut inputs = Inputs::default();
+    let source = Snapshots {
+        context: &context,
+        retiring: args.retire_hosts.is_some(),
+    };
     // Keep at most two decoded snapshots resident while projecting the graph.
     let mut snapshots = futures_util::stream::iter(
         manifests
             .iter()
-            .map(|(target, digest)| context.linked(target, &rustc, digest)),
+            .map(|(target, digest)| source.read(target, &rustc, digest)),
     )
     .buffer_unordered(2);
     let mut previous = BTreeMap::new();
@@ -686,7 +721,7 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
         args.limit.map_or(usize::MAX, std::num::NonZeroUsize::get),
         selection.ensure_complete()?,
     );
-    recover_missing(&context, &rustc, &mut inputs, previous, &absent).await?;
+    recover_missing(&source, &rustc, &mut inputs, previous, &absent).await?;
     inputs.restore_spellings(explicit);
     let RebuildPlan { trees, former } = tokio::task::spawn_blocking(move || {
         rebuild_trees(inputs, args.priority, args.changed_hosts_only)

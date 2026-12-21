@@ -609,15 +609,13 @@ impl PullContext {
         })
     }
 
-    /// Verify a pulled index manifest under the index workflow and decode
-    /// it in `self.channel`.
-    async fn verified_manifest(
+    async fn verify_manifest_signature(
         &self,
         target: &TargetTriple,
         rustc_version: &WireRustcVersion,
-        pulled: stow_oci::PulledIndex,
+        pulled: &stow_oci::PulledIndex,
         presence: Presence,
-    ) -> stow_types::error::Result<SliceManifest> {
+    ) -> stow_types::error::Result<oci_client::Reference> {
         let itag = self
             .channel
             .index_tag(target.as_str(), rustc_version.as_str());
@@ -647,6 +645,21 @@ impl PullContext {
                 .await?;
             }
         }
+        Ok(index_reference)
+    }
+
+    /// Verify a pulled index manifest under the index workflow and decode
+    /// it in `self.channel`.
+    async fn verified_manifest(
+        &self,
+        target: &TargetTriple,
+        rustc_version: &WireRustcVersion,
+        pulled: stow_oci::PulledIndex,
+        presence: Presence,
+    ) -> stow_types::error::Result<SliceManifest> {
+        let index_reference = self
+            .verify_manifest_signature(target, rustc_version, &pulled, presence)
+            .await?;
         Ok(SliceManifest {
             index: decode_slice_of(
                 &index_reference,
