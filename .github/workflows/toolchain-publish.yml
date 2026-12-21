@@ -135,38 +135,8 @@ jobs:
           fi
           tar -C "$bin_dir" -czf stow-toolchain.tar.gz "${bins[@]}"
 
-          ref="ghcr.io/water-rs/stow-toolchain:${GITHUB_SHA}-${PLATFORM_KEY}"
-          with_ghcr_retry() {
-            local attempt=1 delay=1 err_file
-            err_file="$(mktemp)"
-            while true; do
-              if "$@" 2>"$err_file"; then
-                cat "$err_file" >&2
-                rm -f "$err_file"
-                return 0
-              fi
-              cat "$err_file" >&2
-              # 7 attempts sleep 1+2+4+8+16+32 = 63s (+ jitter), spanning GHCR's
-              # 60-second 44,000/minute sliding window.
-              if [ "$attempt" -ge 7 ] || ! grep -Eiq 'toomanyrequests|429|502|503|504|i/o timeout|connection reset' "$err_file"; then
-                rm -f "$err_file"
-                return 1
-              fi
-              sleep "$((delay + RANDOM % 2))"
-              attempt=$((attempt + 1))
-              delay=$((delay * 2))
-            done
-          }
-          echo "$GHCR_TOKEN" | oras login ghcr.io \
-            --username "$GITHUB_ACTOR" --password-stdin
-          with_ghcr_retry oras push "$ref" \
+          bash scripts/publish-toolchain.sh "$PLATFORM_KEY" \
             "stow-toolchain.tar.gz:application/vnd.oci.image.layer.v1.tar+gzip"
-          digest="$(with_ghcr_retry oras manifest fetch --descriptor "$ref" | jq -r .digest)"
-          # Sign by digest: the signature attests these exact bytes came
-          # from this workflow on this release tag — the identity the
-          # consumer pins.
-          with_ghcr_retry cosign sign --yes "ghcr.io/water-rs/stow-toolchain@${digest}"
-          echo "published ${ref} digest ${digest}"
 
   # Publishes the locked Linux builder environment (Nix GCC 12 + binutils + mold
   # closures plus sha256-verified glibc-2.28 sysroot and system-libs deb sets)
@@ -220,33 +190,9 @@ jobs:
           PLATFORM_KEY: ${{ matrix.key }}
         run: |
           set -euo pipefail
-          ref="ghcr.io/water-rs/stow-toolchain:${GITHUB_SHA}-linux-env-${PLATFORM_KEY}"
-          with_ghcr_retry() {
-            local attempt=1 delay=1 err_file
-            err_file="$(mktemp)"
-            while true; do
-              if "$@" 2>"$err_file"; then
-                cat "$err_file" >&2
-                rm -f "$err_file"
-                return 0
-              fi
-              cat "$err_file" >&2
-              if [ "$attempt" -ge 7 ] || ! grep -Eiq 'toomanyrequests|429|502|503|504|i/o timeout|connection reset' "$err_file"; then
-                rm -f "$err_file"
-                return 1
-              fi
-              sleep "$((delay + RANDOM % 2))"
-              attempt=$((attempt + 1))
-              delay=$((delay * 2))
-            done
-          }
-          echo "$GHCR_TOKEN" | oras login ghcr.io \
-            --username "$GITHUB_ACTOR" --password-stdin
-          (cd "$RUNNER_TEMP" && with_ghcr_retry oras push "$ref" \
-            "stow-linux-build-env.tar:application/vnd.oci.image.layer.v1.tar")
-          digest="$(with_ghcr_retry oras manifest fetch --descriptor "$ref" | jq -r .digest)"
-          with_ghcr_retry cosign sign --yes "ghcr.io/water-rs/stow-toolchain@${digest}"
-          echo "published ${ref} digest ${digest}"
+          cd "$RUNNER_TEMP"
+          bash "$GITHUB_WORKSPACE/scripts/publish-toolchain.sh" "linux-env-$PLATFORM_KEY" \
+            "stow-linux-build-env.tar:application/vnd.oci.image.layer.v1.tar"
 
   # Deploys the edge from this release once every platform's toolchain and Linux
   # builder environment are published; the dispatched run's ref is the tag, so

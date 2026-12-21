@@ -1179,6 +1179,7 @@ fn linux_toolchain_publish_builds_static_musl() {
     );
     assert!(publish_run.contains("readelf -l"), "{publish_run}");
     assert!(publish_run.contains("readelf -d"), "{publish_run}");
+    assert!(publish_run.contains(r#"bash scripts/publish-toolchain.sh "$PLATFORM_KEY""#));
 }
 
 #[test]
@@ -1370,10 +1371,24 @@ fn toolchain_publish_linux_build_env_and_affected_rules_stay_aligned() {
         .and_then(|step| field(step, "run").map(scalar))
         .expect("Publish the Linux builder environment step");
     assert!(
-        env_publish.contains("${GITHUB_SHA}-linux-env-${PLATFORM_KEY}"),
+        env_publish.contains(
+            r#"bash "$GITHUB_WORKSPACE/scripts/publish-toolchain.sh" "linux-env-$PLATFORM_KEY""#
+        ),
         "{env_publish}"
     );
-    assert!(env_publish.contains("cosign sign --yes"), "{env_publish}");
+    let publisher = include_str!("../../scripts/publish-toolchain.sh");
+    for required in [
+        r#"ref="${repository}:${GITHUB_SHA}-$1""#,
+        r#"oras push --format json "$ref" "$layer""#,
+        r#"digest="$(with_ghcr_retry push_manifest)""#,
+        r#"cosign sign --yes "${repository}@${digest}""#,
+    ] {
+        assert!(
+            publisher.contains(required),
+            "publisher must use {required}"
+        );
+    }
+    assert!(!publisher.contains("oras manifest fetch"));
 
     // `.github/affected-rules.toml` routes edits to these actions into `stow-admin`.
     let rules_path = repo_root.join(".github/affected-rules.toml");
@@ -1403,6 +1418,7 @@ fn toolchain_publish_linux_build_env_and_affected_rules_stay_aligned() {
         ".github/actions/build-environment/**",
         ".github/actions/nix-linux-toolchain/**",
         ".github/actions/stow-toolchain/**",
+        "scripts/publish-toolchain.sh",
     ] {
         assert!(
             admin_globs.contains(glob),
