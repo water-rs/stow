@@ -29,7 +29,7 @@ use crate::stats::StatsDelta;
 pub struct CacheDirHandles {
     state_db: StateDb,
     trust_material: Arc<OnceCell<Arc<crate::verify::TrustMaterial>>>,
-    registry_http: Arc<OnceCell<stow_oci::RegistryHttp>>,
+    registry_http: Arc<crate::config::RegistryClients>,
     artifact_cache_staging: TierStaging,
     version_leases: SharedVersionLeases,
     slices: HeldSlices,

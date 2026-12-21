@@ -814,7 +814,7 @@ pub async fn confirmed_slice(
         IndexChannel::Live,
         None,
         Revalidation::Required,
-        false,
+        true,
         None,
     )
     .await
@@ -846,7 +846,7 @@ pub async fn confirmed_provisional_slice(
         IndexChannel::Provisional,
         Some(expected_rustc_full_version),
         Revalidation::Required,
-        false,
+        true,
         None,
     )
     .await
@@ -1900,6 +1900,22 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn required_registry_reads_share_a_separate_client() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tempdir.path());
+        let other = config.clone();
+        let (first, second, interactive) = tokio::join!(
+            config.patient_registry_http(),
+            other.patient_registry_http(),
+            config.registry_http()
+        );
+        let first = first.expect("required index client");
+        assert!(first.same_client(&second.expect("required bundle client")));
+        assert!(!first.same_client(&interactive.expect("interactive client")));
+    }
+
     #[test]
     fn blob_name_sanitizes_digest_colon() {
         assert_eq!(blob_name("sha256:ab12"), "sha256_ab12");
@@ -2438,9 +2454,18 @@ mod tests {
             .await
             .expect("refresh serves the cached slice");
         assert_eq!(refreshed.manifest_digest.as_deref(), Some("sha256:aaaa"));
+        let config = StowConfig {
+            registry_http: Arc::default(),
+            ..config
+        };
         let error = confirmed_slice(&config, TARGET, RUSTC)
             .await
             .expect_err("the build path takes only the registry's answer");
+        config.registry_http.assert_only_patient_used();
+        confirmed_provisional_slice(&config, TARGET, RUSTC, "rustc 1.91.1")
+            .await
+            .expect_err("provisional reads also require confirmation");
+        config.registry_http.assert_only_patient_used();
         assert!(
             error.to_string().contains(&format!(
                 "revalidate index slice {}",

@@ -91,7 +91,7 @@ impl ConsumeConfig {
     ///
     /// Whatever building the client fails with.
     pub async fn registry_http(&self) -> stow_types::error::Result<stow_oci::RegistryHttp> {
-        self.0.registry_http().await
+        self.0.patient_registry_http().await
     }
 }
 
