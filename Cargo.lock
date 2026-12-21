@@ -9654,7 +9654,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stow-admin"
-version = "0.26.4"
+version = "0.26.5"
 dependencies = [
  "apple-native-keyring-store",
  "askama 0.16.1",
@@ -9711,7 +9711,7 @@ dependencies = [
 
 [[package]]
 name = "stow-build"
-version = "0.26.2"
+version = "0.26.3"
 dependencies = [
  "async-fs",
  "async-net",
@@ -9759,7 +9759,7 @@ dependencies = [
 
 [[package]]
 name = "stow-cli"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "askama 0.16.1",
  "async-fs",
@@ -9833,7 +9833,7 @@ dependencies = [
 
 [[package]]
 name = "stow-edge"
-version = "0.28.3"
+version = "0.28.4"
 dependencies = [
  "askama 0.16.1",
  "async-lock",
@@ -9914,7 +9914,7 @@ dependencies = [
 
 [[package]]
 name = "stow-oci"
-version = "0.29.2"
+version = "0.30.0"
 dependencies = [
  "async-fs",
  "base64 0.23.1",
@@ -9981,7 +9981,7 @@ dependencies = [
 
 [[package]]
 name = "stow-shim"
-version = "0.29.2"
+version = "0.30.0"
 dependencies = [
  "async-lock",
  "dirs 7.0.0",
@@ -10005,7 +10005,7 @@ dependencies = [
 
 [[package]]
 name = "stow-types"
-version = "0.29.2"
+version = "0.30.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",

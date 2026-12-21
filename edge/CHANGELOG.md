@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.4](https://github.com/water-rs/stow/compare/v0.28.3...v0.28.4) - 2026-12-21
+
+### Fixed
+
+- *(stow-build)* compare native inputs within covered Cargo invocations
+- *(admin)* replay the signed graph pinned by ARM retirement receipts
+
+### Other
+
+- Merge pull request #2104 from water-rs/fix/native-input-coverage
+- *(admin)* check both toolchain jobs sign the pushed digest
+
 ## [0.28.3](https://github.com/water-rs/stow/compare/v0.28.2...v0.28.3) - 2026-12-21
 
 ### Fixed
