@@ -23,6 +23,7 @@ fn validate_native_inputs(
     plan: &[PlannedArtifact],
 ) -> stow_types::error::Result<()> {
     let mut generated = BTreeMap::new();
+    let mut by_key = BTreeMap::new();
     for artifact in plan {
         if artifact.kind != stow_types::artifact::ArtifactKind::BuildScript {
             let files = artifact
@@ -47,16 +48,29 @@ fn validate_native_inputs(
                     ));
                 }
             }
-            let unit = (
-                &artifact.crate_name,
-                &artifact.crate_version,
-                &artifact.target,
-                artifact.unit_shape.side,
-            );
+            // Native and explicit target builds can run the script under
+            // different profiles. Check and build must agree within each
+            // invocation, and a shared artifact participates in both.
             let inputs = (files, archives);
-            if generated
-                .insert(unit, inputs)
-                .is_some_and(|prior| prior != inputs)
+            let same_key_conflict = by_key
+                .insert(&artifact.compile_key, inputs)
+                .is_some_and(|prior| prior != inputs);
+            if same_key_conflict
+                || artifact
+                    .unit_shape
+                    .invocation_shapes(artifact.shared_invocations)
+                    .any(|shape| {
+                        let unit = (
+                            &artifact.crate_name,
+                            &artifact.crate_version,
+                            &artifact.target,
+                            shape.side,
+                            shape.invocation,
+                        );
+                        generated
+                            .insert(unit, inputs)
+                            .is_some_and(|prior| prior != inputs)
+                    })
             {
                 return Err(stow_types::stow_error!(
                     "unshareable node {}: generated inputs differ between captures",
@@ -1144,6 +1158,37 @@ pub mod tests {
             &[],
             &crate::dep_scan::ProgramClaims::default(),
         )
+    }
+
+    #[test]
+    fn generated_inputs_follow_the_covered_invocations_and_compiler_identity() {
+        let mut task = nix_task(stow_types::public_cache::ExplicitSpelling::KeysAsNative);
+        task.host_side = true;
+        let mut plan = own_libraries(&task);
+        assert_eq!(plan.len(), 2);
+        for (row, digit) in plan.iter_mut().zip(["1", "2"]) {
+            row.compile_key = digit.repeat(64);
+            row.native = Some(stow_types::artifact::NativeArtifacts {
+                out_dir_files: vec![stow_types::artifact::OutDirFile {
+                    relative_path: "parser.o".to_owned(),
+                    sha256: digit.repeat(64),
+                }],
+                static_libs: Vec::new(),
+                cargo_directives: Vec::new(),
+                dep_env_vars: std::collections::BTreeMap::new(),
+                original_out_dir: std::path::PathBuf::new(),
+            });
+        }
+        super::validate_native_inputs(&task, &plan).expect("independent host builds");
+        for i in 0..2 {
+            plan[i].shared_invocations = true;
+            assert!(super::validate_native_inputs(&task, &plan).is_err());
+            plan[i].shared_invocations = false;
+        }
+        plan[1].compile_key = plan[0].compile_key.clone();
+        assert!(super::validate_native_inputs(&task, &plan).is_err());
+        plan[1].native = plan[0].native.clone();
+        super::validate_native_inputs(&task, &plan).expect("identical inputs under one key");
     }
 
     #[test]
