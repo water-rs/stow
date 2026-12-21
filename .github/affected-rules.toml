@@ -48,6 +48,7 @@ globs = [
     "scripts/deploy-do-workload.sh",
     "scripts/preheat-cost.sh",
     "scripts/production-wave.sh",
+    "scripts/publish-toolchain.sh",
     "scripts/release-flow-e2e.sh",
     "scripts/release-pr.sh",
     "scripts/release-resolve.sh",
