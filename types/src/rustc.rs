@@ -454,6 +454,40 @@ impl ParsedRustcArgs {
             })
     }
 
+    fn registry_library_exclusion(
+        &self,
+        package: &str,
+        version: &str,
+        target: &str,
+    ) -> Option<UncachedReason> {
+        let Ok(version) = semver::Version::parse(version) else {
+            return Some(UncachedReason::InvalidRegistryVersion(version.to_owned()));
+        };
+        if embeds_build_paths(package, &version) {
+            return Some(UncachedReason::EmbeddedBuildPaths);
+        }
+        if package == "blake3"
+            && blake3_windows_archives(
+                &version,
+                &self.features,
+                self.target.as_deref().unwrap_or(target),
+            )
+        {
+            return Some(UncachedReason::NonReproducibleNativeArchives);
+        }
+        if package == "ahash"
+            && ahash_embeds_keys(
+                &version,
+                &self.features,
+                false,
+                self.cfgs.contains("test") || (version.minor >= 8 && self.cfgs.contains("fuzzing")),
+            )
+        {
+            return Some(UncachedReason::CompileTimeRandomness);
+        }
+        None
+    }
+
     /// Classify this invocation for the cache: a keyed unit — its source
     /// and its normalized extra codegen options — or the reason the
     /// cache can never hold it.
@@ -496,26 +530,9 @@ impl ParsedRustcArgs {
         if let Ok(crate::public_cache::UnitSource::CratesIo { package, version }) = &source
             && checks_library_inputs(package)
             && !self.is_build_script()
+            && let Some(reason) = self.registry_library_exclusion(package, version, target)
         {
-            let Ok(version) = semver::Version::parse(version) else {
-                return UnitClass::Uncached(UncachedReason::InvalidRegistryVersion(
-                    version.clone(),
-                ));
-            };
-            if embeds_build_paths(package, &version) {
-                return UnitClass::Uncached(UncachedReason::EmbeddedBuildPaths);
-            }
-            if package == "ahash"
-                && ahash_embeds_keys(
-                    &version,
-                    &self.features,
-                    false,
-                    self.cfgs.contains("test")
-                        || (version.minor >= 8 && self.cfgs.contains("fuzzing")),
-                )
-            {
-                return UnitClass::Uncached(UncachedReason::CompileTimeRandomness);
-            }
+            return UnitClass::Uncached(reason);
         }
         let extra_codegen = self.extra_codegen_for(target);
         if !self.all_crate_types_restorable() {
@@ -1406,6 +1423,8 @@ pub enum UncachedReason {
     CompileTimeRandomness,
     /// The library exposes paths from the producer's temporary directory.
     EmbeddedBuildPaths,
+    /// Repeated native builds produced conflicting archive bytes.
+    NonReproducibleNativeArchives,
     /// The registry identity does not identify a package version.
     InvalidRegistryVersion(String),
     /// The input file sits under neither a registry `src/` slot nor a
@@ -1456,7 +1475,7 @@ pub enum UncachedReason {
 }
 
 fn checks_library_inputs(package: &str) -> bool {
-    matches!(package, "ahash" | "cranelift-assembler-x64")
+    matches!(package, "ahash" | "blake3" | "cranelift-assembler-x64")
 }
 
 // These releases expose the generated file list in the library. From
@@ -1471,6 +1490,30 @@ fn embeds_build_paths(package: &str, version: &semver::Version) -> bool {
         )
 }
 
+// In these two releases build.rs selects x64 assembly or intrinsics
+// unless pure, and ARM64 NEON unless pure or no_neon. The resulting
+// MSVC archives differed between captures of the same unit.
+fn blake3_windows_archives<'a>(
+    version: &semver::Version,
+    features: impl IntoIterator<Item = &'a String>,
+    target: &str,
+) -> bool {
+    if !matches!((version.major, version.minor, version.patch), (1, 8, 2 | 7))
+        || !version.pre.is_empty()
+        || !version.build.is_empty()
+    {
+        return false;
+    }
+    let arm = match target {
+        "x86_64-pc-windows-msvc" => false,
+        "aarch64-pc-windows-msvc" => true,
+        _ => return false,
+    };
+    !features
+        .into_iter()
+        .any(|feature| feature == "pure" || (arm && feature == "no_neon"))
+}
+
 /// Why the registry library must compile in its consumer's build.
 /// Build-script binaries are separate units.
 #[must_use]
@@ -1482,6 +1525,10 @@ pub fn library_cache_exclusion<'a>(
 ) -> Option<&'static str> {
     if embeds_build_paths(package, version) {
         return Some("embeds temporary build paths");
+    }
+    if package == "blake3" {
+        return blake3_windows_archives(version, features, target)
+            .then_some("produces non-reproducible native archives");
     }
     // ahash 0.6 and 0.7 add runtime-rng in build.rs on these OSes.
     // Cargo's graph and published rows omit this cfg. Actual rustc
@@ -2908,6 +2955,73 @@ libfoo.d: src/lib.rs\n\
             parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
             UnitClass::Keyed { .. }
         )
+    }
+
+    #[test]
+    fn blake3_windows_archives_follow_target_features_and_exact_releases() {
+        let x64 = "x86_64-pc-windows-msvc";
+        let arm = "aarch64-pc-windows-msvc";
+        let excluded = |version, target, features| {
+            super::stored_library_cache_exclusion("blake3", version, features, target)
+                .unwrap()
+                .is_some()
+        };
+        for version in ["1.8.2", "1.8.7"] {
+            for target in [x64, arm] {
+                assert!(excluded(version, target, "[]"));
+                assert!(!excluded(version, target, r#"["default","pure","std"]"#));
+            }
+            assert!(excluded(version, x64, r#"["no_neon"]"#));
+            assert!(!excluded(version, arm, r#"["no_neon"]"#));
+            assert!(!excluded(version, "x86_64-unknown-linux-gnu", "[]"));
+            assert!(!excluded(version, "aarch64-apple-darwin", "[]"));
+        }
+        for version in [
+            "1.8.1",
+            "1.8.3",
+            "1.8.6",
+            "1.8.8",
+            "1.8.7-rc.1",
+            "1.8.7+custom",
+        ] {
+            assert!(!excluded(version, x64, "[]"));
+        }
+    }
+
+    #[test]
+    fn blake3_windows_archives_use_the_invocation_target_before_the_host() {
+        let host = "x86_64-unknown-linux-gnu";
+        let windows = "x86_64-pc-windows-msvc";
+        let class = |target, host| {
+            let mut parsed = ParsedRustcArgs::parse(&args(&[
+                "--crate-name",
+                "blake3",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "metadata=0102030405060708",
+                "--out-dir",
+                "target/debug/deps",
+                "src/lib.rs",
+            ]))
+            .unwrap();
+            parsed.target = target;
+            parsed.unit_class(
+                Ok(crate::public_cache::UnitSource::CratesIo {
+                    package: "blake3".into(),
+                    version: "1.8.7".into(),
+                }),
+                false,
+                host,
+            )
+        };
+        let refused = UnitClass::Uncached(UncachedReason::NonReproducibleNativeArchives);
+        assert_eq!(class(None, windows), refused);
+        assert_eq!(class(Some(windows.into()), host), refused);
+        assert!(matches!(
+            class(Some(host.into()), windows),
+            UnitClass::Keyed { .. }
+        ));
     }
 
     #[test]
