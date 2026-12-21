@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.5](https://github.com/water-rs/stow/compare/v0.28.4...v0.28.5) - 2026-12-21
+
+### Fixed
+
+- *(admin)* remove the completed ARM queue migration and legacy snapshot reader
+
 ## [0.28.4](https://github.com/water-rs/stow/compare/v0.28.3...v0.28.4) - 2026-12-21
 
 ### Fixed
