@@ -707,12 +707,14 @@ async fn validated_build_output(
     // trusting the untrusted job's copy. No claims means the old failure
     // surface: never require the network the publish path did not need
     // before.
-    let index_slices = if output.consumed.is_empty() && output.programs.compiled.is_empty() {
-        Vec::new()
+    let (config, index_slices) = if output.consumed.is_empty()
+        && output.programs.compiled.is_empty()
+    {
+        (None, Vec::new())
     } else {
         let config = stow_cli::build_consume::ConsumeConfig::load()
             .map_err(|error| error.wrap_err("load config to verify consumed artifact claims"))?;
-        consume::slices_for_task(
+        let slices = consume::slices_for_task(
             &config,
             task,
             output
@@ -723,7 +725,8 @@ async fn validated_build_output(
             &verified.full_version,
         )
         .await
-        .map_err(|error| error.wrap_err("fetch index slices to verify consumed artifact claims"))?
+        .map_err(|error| error.wrap_err("fetch index slices to verify consumed artifact claims"))?;
+        (Some(config), slices)
     };
     validate::validate_plan(
         task,
@@ -734,7 +737,12 @@ async fn validated_build_output(
         &index_slices,
         &output.programs,
     )?;
-    let inputs = consume::verified_inputs(task, &output.consumed, &index_slices).await?;
+    let inputs = match config {
+        Some(config) => {
+            consume::verified_inputs(&config, task, &output.consumed, &index_slices).await?
+        }
+        None => Vec::new(),
+    };
     validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
     Ok(output)
 }

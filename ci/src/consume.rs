@@ -627,6 +627,7 @@ async fn fetch_and_stage(
 /// Resolve only consumed outputs from the signed rows already checked
 /// by the publisher. No identity is taken from the build's cache directory.
 pub async fn verified_inputs(
+    config: &ConsumeConfig,
     task: &BuildTaskPayload,
     claims: &[dep_scan::ConsumedArtifact],
     slices: &[IndexSlice],
@@ -635,7 +636,6 @@ pub async fn verified_inputs(
     if claims.is_empty() {
         return Ok(Vec::new());
     }
-    let config = ConsumeConfig::load()?;
     let registry = stow_oci::RegistryBase::parse(config.registry_base_url())?;
     let http = config.registry_http().await?;
     let session = registry.session(
@@ -643,7 +643,6 @@ pub async fn verified_inputs(
         &http,
     );
     let session = &session;
-    let config = &config;
     futures_util::stream::iter((0..claims.len()).map(|index| async move {
         let claim = &claims[index];
         let version = semver::Version::parse(&claim.crate_version)?;

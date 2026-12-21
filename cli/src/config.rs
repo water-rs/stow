@@ -77,16 +77,32 @@ const fn default_build_dir_max_bytes() -> u64 {
 const fn default_build_dir_min_free_bytes() -> u64 {
     DEFAULT_BUILD_DIR_MIN_FREE_BYTES
 }
+/// A required registry read can retry setup failures. Keep its pool
+/// separate so it never changes an interactive build's offline latency.
+#[derive(Debug, Default)]
+pub struct RegistryClients {
+    interactive: OnceCell<stow_oci::RegistryHttp>,
+    patient: OnceCell<stow_oci::RegistryHttp>,
+}
+
+#[cfg(test)]
+impl RegistryClients {
+    pub(crate) fn assert_only_patient_used(&self) {
+        assert!(self.patient.initialized());
+        assert!(!self.interactive.initialized());
+    }
+}
+
 /// The consumer's registry connect bound: an unreachable registry
 /// answers in seconds, and its connect/DNS failure never joins the
 /// retry sweep — the build's circuit carries the outage instead of
 /// eight stalled attempts (stow#977). Publishing keeps
 /// [`stow_oci::TransportPolicy::PATIENT`].
 const REGISTRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-/// Connect bound for explicit one-shot setup and `stow index refresh`
+/// Connect bound for builders and explicit one-shot
 /// commands, which retry transient connect/timeout stalls instead of failing
 /// on a single 2 s scheduling pause (stow#1478).
-const SETUP_REGISTRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PATIENT_REGISTRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Which cache layers a stow process may use (stow#1007): the `[cache]` table
 /// of the global config, read by every stow process, with a flag on each
 /// cargo-running command overriding it for one run. The layers are
@@ -364,12 +380,10 @@ pub struct StowConfig {
     /// artifact made verification the whole cost of a cold prefetch.
     #[serde(skip, default = "Arc::default")]
     pub trust_material: Arc<OnceCell<Arc<crate::verify::TrustMaterial>>>,
-    /// Lazily built registry HTTP client, shared by every registry
-    /// session this process opens. Building one loads the platform trust
-    /// store — hundreds of certificate files on Linux — so a client per
-    /// session made each index fetch pay that scan again (stow#624).
+    /// Share clients by transport policy. Building one scans the platform
+    /// trust store, once per fetch with a client per session (stow#624).
     #[serde(skip, default = "Arc::default")]
-    pub registry_http: Arc<OnceCell<stow_oci::RegistryHttp>>,
+    pub registry_http: Arc<RegistryClients>,
     /// Per-tier, per-rustc artifact cache staging directories shared across a
     /// daemon's sessions, created lazily and re-acquired automatically if an
     /// idle version directory was purged or cleaned.
@@ -525,6 +539,7 @@ impl StowConfig {
         self.require_network("a registry request")?;
         let http = self
             .registry_http
+            .interactive
             .get_or_try_init(|| {
                 stow_oci::RegistryHttp::new(stow_oci::TransportPolicy {
                     connect_timeout: Some(REGISTRY_CONNECT_TIMEOUT),
@@ -535,8 +550,8 @@ impl StowConfig {
         Ok(http.clone())
     }
 
-    /// Build a patient registry HTTP client for explicit one-shot commands
-    /// (`stow setup`, `stow index refresh`) that should ride out transient
+    /// Share a patient registry HTTP client for builders and explicit
+    /// one-shot commands that should ride out transient
     /// loopback/connect scheduling stalls rather than fail on a single 2 s
     /// connect timeout (stow#1478).
     ///
@@ -545,11 +560,17 @@ impl StowConfig {
     /// The cache mode does not reach the network, or building the client fails.
     pub async fn patient_registry_http(&self) -> stow_types::error::Result<stow_oci::RegistryHttp> {
         self.require_network("a registry request")?;
-        stow_oci::RegistryHttp::new(stow_oci::TransportPolicy {
-            connect_timeout: Some(SETUP_REGISTRY_CONNECT_TIMEOUT),
-            retry_connect_failures: true,
-        })
-        .await
+        let http = self
+            .registry_http
+            .patient
+            .get_or_try_init(|| {
+                stow_oci::RegistryHttp::new(stow_oci::TransportPolicy {
+                    connect_timeout: Some(PATIENT_REGISTRY_CONNECT_TIMEOUT),
+                    retry_connect_failures: true,
+                })
+            })
+            .await?;
+        Ok(http.clone())
     }
 
     /// Get (lazily creating) this process's staging directory inside
