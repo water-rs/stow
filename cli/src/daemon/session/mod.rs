@@ -1300,7 +1300,7 @@ fn session_config(
 /// The build directory of a build, when stow placed it: the root under
 /// `<cache>/build-dir/`. A build directory elsewhere is not stow's to
 /// collect and is not recorded.
-fn stow_build_dir(config: &StowConfig, roots: &OutputRoots) -> Option<PathBuf> {
+pub(super) fn stow_build_dir(config: &StowConfig, roots: &OutputRoots) -> Option<PathBuf> {
     let parent = config.cache_dir.join(crate::build_dirs::BUILD_DIR_PARENT);
     roots
         .dirs()
