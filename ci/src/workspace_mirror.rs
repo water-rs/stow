@@ -1,6 +1,5 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use stow_types::error::Context;
@@ -26,10 +25,17 @@ pub struct MirrorTaskKey {
     pub preserve_lockfile: bool,
 }
 
+/// The mirror contains mutable capture snapshots and phase outputs.
+/// The build must own the lock until it has staged every referenced file.
+pub struct LockedMirror {
+    pub root: PathBuf,
+    pub lock: File,
+}
+
 pub fn materialize_workspace(
     source_root: &Path,
     key: &MirrorTaskKey,
-) -> stow_types::error::Result<PathBuf> {
+) -> stow_types::error::Result<LockedMirror> {
     let source_root = source_root.canonicalize().wrap_err_with(|| {
         format!(
             "canonicalize source workspace root {}",
@@ -41,10 +47,6 @@ pub fn materialize_workspace(
     std::fs::create_dir_all(base_root.join(LOCKS_DIR))
         .wrap_err_with(|| format!("create stable workspace base {}", base_root.display()))?;
     let mirror_root = base_root.join(&workspace_hash);
-    if mirror_root.exists() && mirror_is_ready(&mirror_root) {
-        return Ok(mirror_root);
-    }
-
     let lock_path = base_root
         .join(LOCKS_DIR)
         .join(format!("{workspace_hash}.lock"));
@@ -53,10 +55,7 @@ pub fn materialize_workspace(
         .lock_exclusive()
         .wrap_err_with(|| format!("lock stable workspace {}", lock_path.display()))?;
 
-    let result = (|| {
-        if mirror_root.exists() && mirror_is_ready(&mirror_root) {
-            return Ok(mirror_root.clone());
-        }
+    if !mirror_is_ready(&mirror_root) {
         if mirror_root.exists() {
             stow_types::fs::remove_dir_all(&mirror_root).wrap_err_with(|| {
                 format!(
@@ -65,65 +64,19 @@ pub fn materialize_workspace(
                 )
             })?;
         }
-
-        let temp_root = base_root.join(format!(
-            "{}.tmp-{}-{}",
-            workspace_hash,
-            std::process::id(),
-            now_nanos()?
-        ));
-        if temp_root.exists() {
-            stow_types::fs::remove_dir_all(&temp_root).wrap_err_with(|| {
-                format!("remove stale temp stable workspace {}", temp_root.display())
-            })?;
-        }
-        std::fs::create_dir_all(&temp_root)
-            .wrap_err_with(|| format!("create temp stable workspace {}", temp_root.display()))?;
-
-        let copy_result = populate_workspace(&source_root, &temp_root);
-        if let Err(error) = copy_result {
-            let _ = stow_types::fs::remove_dir_all(&temp_root);
-            return Err(error);
-        }
-        write_ready_marker(&temp_root)?;
-
-        std::fs::rename(&temp_root, &mirror_root)
-            .or_else(|rename_error| {
-                // If another process raced us and the mirror already exists with a
-                // valid ready marker, clean up our temp copy and proceed. Otherwise
-                // the rename error is real and must propagate.
-                let ready_marker = mirror_root.join(READY_MARKER_FILE);
-                if ready_marker.exists() {
-                    tracing::debug!(
-                        mirror = %mirror_root.display(),
-                        "workspace mirror already exists (concurrent create) — discarding temp copy"
-                    );
-                    stow_types::fs::remove_dir_all(&temp_root).ok();
-                    Ok(())
-                } else {
-                    Err(rename_error)
-                }
-            })
-            .wrap_err_with(|| {
-                format!(
-                    "move stable workspace {} into place at {}",
-                    temp_root.display(),
-                    mirror_root.display()
-                )
-            })?;
-
-        Ok(mirror_root.clone())
-    })();
-
-    let unlock_result = lock_file.unlock();
-    match (result, unlock_result) {
-        (Ok(path), Ok(())) => Ok(path),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(stow_types::stow_error!(
-            "unlock stable workspace {}: {error}",
-            lock_path.display()
-        )),
+        let staging = tempfile::Builder::new()
+            .prefix(&workspace_hash)
+            .tempdir_in(&base_root)
+            .wrap_err_with(|| format!("stage stable workspace in {}", base_root.display()))?;
+        populate_workspace(&source_root, staging.path())?;
+        write_ready_marker(staging.path())?;
+        std::fs::rename(staging.path(), &mirror_root)
+            .wrap_err_with(|| format!("install stable workspace {}", mirror_root.display()))?;
     }
+    Ok(LockedMirror {
+        root: mirror_root,
+        lock: lock_file,
+    })
 }
 
 fn mirror_is_ready(mirror_root: &Path) -> bool {
@@ -293,6 +246,19 @@ fn hash_str_component(hasher: &mut blake3::Hasher, value: &str) {
     hasher.update(value.as_bytes());
 }
 
+#[cfg(test)]
+pub fn open_mirror_probe(root: &Path) -> File {
+    open_lock_file(
+        &root
+            .parent()
+            .unwrap()
+            .join(LOCKS_DIR)
+            .join(root.file_name().unwrap())
+            .with_extension("lock"),
+    )
+    .unwrap()
+}
+
 fn open_lock_file(path: &Path) -> stow_types::error::Result<File> {
     OpenOptions::new()
         .create(true)
@@ -301,13 +267,6 @@ fn open_lock_file(path: &Path) -> stow_types::error::Result<File> {
         .write(true)
         .open(path)
         .wrap_err_with(|| format!("open stable workspace lock {}", path.display()))
-}
-
-fn now_nanos() -> stow_types::error::Result<u128> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| stow_types::stow_error!("system clock before UNIX_EPOCH: {error}"))?
-        .as_nanos())
 }
 
 fn stable_workspace_base() -> PathBuf {
