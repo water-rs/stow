@@ -9710,7 +9710,7 @@ dependencies = [
 
 [[package]]
 name = "stow-build"
-version = "0.26.4"
+version = "0.26.5"
 dependencies = [
  "async-fs",
  "async-net",
@@ -9758,7 +9758,7 @@ dependencies = [
 
 [[package]]
 name = "stow-cli"
-version = "0.26.1"
+version = "0.26.2"
 dependencies = [
  "askama 0.16.1",
  "async-fs",
@@ -9832,7 +9832,7 @@ dependencies = [
 
 [[package]]
 name = "stow-edge"
-version = "0.28.5"
+version = "0.28.6"
 dependencies = [
  "askama 0.16.1",
  "async-lock",
