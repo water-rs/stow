@@ -31,3 +31,16 @@ threads-required = "num-cpus"
 platform = 'cfg(windows)'
 filter = 'binary(build_script_exec_cache) and test(=wrapped_build_script_works_under_default_protect_isolation)'
 threads-required = "num-cpus"
+
+# These two checks time the first confined child from a cold lookup.
+# Keep unrelated cold sandboxes off the runner during that measurement.
+# The burst still runs all 64 scripts across both cache directories.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "linux")'
+filter = '''
+package(=stow-cli) and (
+    test(=build_script_cache::tests::linux_build_script_burst_drains_across_cache_directories)
+    or test(=build_script_cache::tests::linux_build_script_disconnect_reaps_the_runner_and_restores_output)
+)
+'''
+threads-required = "num-cpus"
