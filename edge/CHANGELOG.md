@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0](https://github.com/water-rs/stow/compare/v0.28.6...v0.29.0) - 2026-12-21
+
+### Fixed
+
+- *(types)* [**breaking**] keep non-reproducible Windows blake3 archives local
+- *(types)* [**breaking**] exclude assembler libraries that embed build paths
+- *(ci)* compile the host library when a staged target twin shares its key
+- *(ci)* retain exclusive workspace ownership through artifact staging
+- *(types)* [**breaking**] bind host tasks to shared build-script runs
+- *(admin)* activate host dependencies in signed rebuild wrappers
+
+### Other
+
+- Merge pull request #2126 from water-rs/fix/assembler-paths
+- Merge pull request #2136 from water-rs/fix/mirror-ownership
+- Merge pull request #2128 from water-rs/fix/script-sharing
+
 ## [0.28.6](https://github.com/water-rs/stow/compare/v0.28.5...v0.28.6) - 2026-12-21
 
 ### Other
