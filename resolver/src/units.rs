@@ -96,6 +96,8 @@ pub struct StowUnit {
     pub version: String,
     /// Which target of the package this unit compiles.
     pub unit_kind: StowUnitKind,
+    /// Library outputs requested together, empty for script units.
+    pub crate_types: Vec<stow_types::artifact::RustCrateType>,
     /// Resolved feature set for this side — cargo's `activated_features`.
     pub features: Vec<String>,
     /// Whether the unit's package is a crates.io package — a registry

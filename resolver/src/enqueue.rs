@@ -33,6 +33,7 @@ fn lean_unit(unit: &StowUnit, profile: NodeProfile) -> TaskUnit {
         key: lean_key(&unit.key),
         name: unit.name.clone(),
         version: unit.version.clone(),
+        crate_types: unit.crate_types.clone(),
         features: unit.features.clone(),
         is_crates_io: unit.is_crates_io,
         profile,
@@ -95,7 +96,7 @@ pub struct RequestPlanParts {
     /// The resolve's task graph with Merkle identities (stow#588).
     pub graph: ResolvedTaskGraph,
     /// The requested crate's lib-unit task id — `None` for a
-    /// binary-only root, which legitimately mints no lib task.
+    /// binary-only or local-only root. Its eligible dependencies remain in the graph.
     pub root_task_id: Option<String>,
     /// The root unit's platform, or the requested target when there is
     /// no lib root.
@@ -109,8 +110,7 @@ pub struct RequestPlanParts {
 ///
 /// # Errors
 /// As [`resolved_task_graph`], plus a declared lib root whose complete
-/// [`crate::units::StowUnitKey`] finds no unit or whose unit minted no
-/// node.
+/// [`crate::units::StowUnitKey`] finds no unit.
 pub fn request_plan_parts(
     units: &[StowUnit],
     roots: &[crate::units::StowUnitKey],
@@ -135,23 +135,20 @@ pub fn request_plan_parts(
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             let identity = stow_types::unit_graph::task_identity(&node, rustc_version)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-            let index = graph
+            graph
                 .nodes()
                 .iter()
                 .position(|resolved| resolved.identity == identity)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "root unit {} {} minted no task node in this resolve",
-                        unit.name,
-                        unit.version,
-                    )
-                })?;
-            graph
-                .task_id(index)
-                .map(str::to_owned)
-                .ok_or_else(|| anyhow::anyhow!("resolved node {index} has no task id"))
+                .map(|index| {
+                    graph
+                        .task_id(index)
+                        .map(str::to_owned)
+                        .ok_or_else(|| anyhow::anyhow!("resolved node {index} has no task id"))
+                })
+                .transpose()
         })
-        .transpose()?;
+        .transpose()?
+        .flatten();
     let (root_target, root_host_side) = root_key.map_or_else(
         || (target.to_owned(), false),
         |key| (key.platform.clone(), key.side == StowSide::Host),

@@ -50,6 +50,23 @@ impl PartialOrd for RustCrateType {
     }
 }
 
+impl std::str::FromStr for RustCrateType {
+    type Err = crate::error::Error;
+
+    fn from_str(kind: &str) -> Result<Self, Self::Err> {
+        match kind {
+            "lib" => Ok(Self::Lib),
+            "rlib" => Ok(Self::Rlib),
+            "dylib" => Ok(Self::Dylib),
+            "cdylib" => Ok(Self::Cdylib),
+            "staticlib" => Ok(Self::Staticlib),
+            "proc-macro" => Ok(Self::ProcMacro),
+            "bin" => Ok(Self::Bin),
+            other => Err(crate::stow_error!("unsupported crate type `{other}`")),
+        }
+    }
+}
+
 impl RustCrateType {
     /// The wire string rustc uses for this crate type.
     #[must_use]

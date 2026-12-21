@@ -89,6 +89,11 @@ fn unit(
     deps: Vec<TaskUnitDep>,
 ) -> TaskUnit {
     TaskUnit {
+        crate_types: if key.kind == TaskUnitKind::Lib {
+            vec![stow_types::artifact::RustCrateType::Lib]
+        } else {
+            Vec::new()
+        },
         key,
         name: name.to_owned(),
         version: version.to_owned(),

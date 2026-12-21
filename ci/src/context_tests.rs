@@ -637,6 +637,74 @@ fn consumer_project(dir: &Path, deps: &Value, build_deps: &Value) -> PathBuf {
     manifest
 }
 
+#[test]
+fn mixed_library_projection_keeps_only_supported_chains() {
+    let (cargo_home, reg) = registry_home();
+    let scratch = tempfile::tempdir().unwrap();
+    for (name, deps) in [
+        ("leaf", vec![]),
+        ("mixed", vec![("leaf", "1", &[] as &[&str])]),
+        ("parent", vec![("mixed", "1", &[])]),
+    ] {
+        let fixture = Fixture {
+            name,
+            version: "1.0.0",
+            deps,
+            build_deps: vec![],
+            features: &[],
+            proc_macro: false,
+        };
+        let mut manifest = fixture_manifest(&fixture, &[]);
+        if name == "mixed" {
+            manifest["lib"] = json!({"crate-type": ["rlib", "cdylib"]});
+        }
+        publish_manifest(&reg, &fixture, &manifest);
+    }
+    let manifest = consumer_project(scratch.path(), &json!({"parent": "1"}), &json!({}));
+    let resolver = resolver_at(cargo_home.path());
+    let targets = [
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+    ]
+    .map(str::to_owned);
+    let outputs = resolver
+        .resolve(
+            &manifest,
+            &stow_resolver::ResolveOptions::default(),
+            &targets,
+        )
+        .unwrap();
+    assert_eq!(outputs.len(), targets.len());
+    for (target, output) in outputs {
+        let parent = output.units.iter().find(|u| u.name == "parent").unwrap();
+        let plan = stow_resolver::request_plan_parts(
+            &output.units,
+            std::slice::from_ref(&parent.key),
+            &target,
+            pinned_rustc_version(),
+        )
+        .unwrap();
+        let supported = target == "x86_64-unknown-linux-gnu";
+        assert_eq!(plan.root_task_id.is_some(), supported, "{target}");
+        let names = plan
+            .graph
+            .nodes()
+            .iter()
+            .map(|n| n.identity.crate_name.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            names,
+            if supported {
+                BTreeSet::from(["leaf", "mixed", "parent"])
+            } else {
+                BTreeSet::from(["leaf"])
+            },
+            "{target}"
+        );
+    }
+}
+
 /// Resolve `manifest` on the host triple and return the minted
 /// `EnqueueRequest`s — the resolver path's task ids.
 fn resolve_requests(cargo_home: &Path, manifest: &Path) -> Vec<EnqueueRequest> {
