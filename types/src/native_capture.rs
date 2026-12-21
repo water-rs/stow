@@ -291,7 +291,14 @@ fn normalize_build_script_directive(line: &str, out_dir: &Path) -> String {
     if value.starts_with('$') {
         return format!("{prefix}${value}");
     }
-    let Ok(relative) = Path::new(value).strip_prefix(out_dir) else {
+    let path = Path::new(value);
+    let (root, relative) = if let Ok(relative) = path.strip_prefix(out_dir) {
+        (crate::rustc::OUT_DIR_ENV_PLACEHOLDER, relative)
+    } else if name != "rustc-link-search"
+        && let Some(relative) = forwarded_metadata_path(out_dir, path)
+    {
+        ("$CARGO_PROFILE_DIR", relative)
+    } else {
         return line.to_owned();
     };
     if relative
@@ -300,12 +307,30 @@ fn normalize_build_script_directive(line: &str, out_dir: &Path) -> String {
     {
         return line.to_owned();
     }
-    let root = crate::rustc::OUT_DIR_ENV_PLACEHOLDER;
     if relative.as_os_str().is_empty() {
         format!("{prefix}{root}")
     } else {
         format!("{prefix}{root}/{}", relative.display())
     }
+}
+
+/// A links crate can forward DEP_* metadata from another build script.
+/// Keep the sibling's package, Cargo unit hash and full output suffix.
+fn forwarded_metadata_path<'a>(out_dir: &Path, path: &'a Path) -> Option<&'a Path> {
+    use crate::cargo_layout::UnitDir;
+
+    let owner = UnitDir::new(out_dir).ok()?;
+    let relative = path.strip_prefix(owner.profile_dir()).ok()?;
+    path.ancestors()
+        .take_while(|dir| *dir != owner.profile_dir())
+        .any(|dir| {
+            UnitDir::new(dir).is_ok_and(|unit| {
+                unit.profile_dir() == owner.profile_dir()
+                    && unit.layout() == owner.layout()
+                    && unit.build_script_stdout().is_ok()
+            })
+        })
+        .then_some(relative)
 }
 
 /// The directory of one build script run, which holds its `OUT_DIR` and
@@ -730,6 +755,57 @@ mod tests {
             normalize("cargo:root=/build/out"),
             normalize("cargo:include=/build/out")
         );
+    }
+
+    #[test]
+    fn forwarded_metadata_preserves_the_sibling_unit_and_only_relocates_its_root() {
+        let root = tempfile::tempdir().unwrap();
+        for (layout, sibling) in [
+            (Layout::Shared, "crypto-sys-fedcba9876543210"),
+            (Layout::BuildUnit, "crypto-sys/fedcba9876543210"),
+        ] {
+            let capture = |phase: &str, key: &str, unit: &str, suffix: &str| {
+                let dir = root.path().join(phase);
+                let (run, stdout) = run_dir(&dir, layout);
+                let value = dir.join("debug/build").join(unit).join(suffix);
+                std::fs::write(stdout, format!("{key}{}", value.display())).unwrap();
+                read_build_script_directives("demo", &run.join("out")).unwrap()
+            };
+            for key in ["cargo:include=", "cargo::metadata=include="] {
+                let first = capture("check", key, sibling, "out/include");
+                assert_eq!(first, capture("build", key, sibling, "out/include"));
+                assert_ne!(first, capture("build", key, sibling, "out/lib"));
+                assert_ne!(
+                    first,
+                    capture(
+                        "build",
+                        key,
+                        &sibling.replace("fedc", "abcd"),
+                        "out/include"
+                    )
+                );
+                assert_ne!(
+                    first,
+                    capture(
+                        "build",
+                        key,
+                        &sibling.replace("crypto", "other"),
+                        "out/include"
+                    )
+                );
+            }
+            for (key, suffix) in [
+                ("cargo:include=", "out/../outside"),
+                ("cargo:include=", "other/include"),
+                ("cargo:rustc-link-search=native=", "out/lib"),
+                ("cargo::rustc-env=LIB_DIR=", "out/lib"),
+            ] {
+                assert_ne!(
+                    capture("check", key, sibling, suffix),
+                    capture("build", key, sibling, suffix)
+                );
+            }
+        }
     }
 
     #[test]
