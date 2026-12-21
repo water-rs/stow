@@ -3482,6 +3482,7 @@ mod tests {
         features: &[&str],
     ) -> stow_types::unit_graph::TaskUnit {
         stow_types::unit_graph::TaskUnit {
+            crate_types: vec![stow_types::artifact::RustCrateType::Lib],
             key: stow_types::unit_graph::TaskUnitKey {
                 pkg: format!(
                     "registry+https://github.com/rust-lang/crates.io-index#{name}@{version}"

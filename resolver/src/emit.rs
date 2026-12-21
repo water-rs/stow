@@ -324,6 +324,7 @@ pub fn emit_units(
                 name: pkg_id.name().to_string(),
                 version: pkg_id.version().to_string(),
                 unit_kind: kind,
+                crate_types: Vec::new(),
                 features: features.clone(),
                 is_crates_io,
                 deps,
@@ -379,8 +380,15 @@ pub fn emit_units(
                 proc_macro: false,
             });
         }
-        if pkg.library().is_some() {
-            units.push(push_unit(platform, side, StowUnitKind::Lib, lib_deps));
+        if let Some(lib) = pkg.library() {
+            let mut unit = push_unit(platform, side, StowUnitKind::Lib, lib_deps);
+            unit.crate_types = lib
+                .rustc_crate_types()
+                .iter()
+                .map(|kind| kind.as_str().parse())
+                .collect::<stow_types::error::Result<_>>()
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            units.push(unit);
         }
     }
 

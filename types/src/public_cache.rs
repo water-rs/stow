@@ -834,19 +834,7 @@ fn parsed_crate_types(parsed: &ParsedRustcArgs) -> crate::error::Result<Vec<Rust
 /// # Errors
 /// Returns an error if the invocation contains an unknown crate type.
 pub fn invocation_crate_types(types: &[String]) -> crate::error::Result<Vec<RustCrateType>> {
-    types
-        .iter()
-        .map(|crate_type| match crate_type.as_str() {
-            "lib" => Ok(RustCrateType::Lib),
-            "rlib" => Ok(RustCrateType::Rlib),
-            "dylib" => Ok(RustCrateType::Dylib),
-            "cdylib" => Ok(RustCrateType::Cdylib),
-            "staticlib" => Ok(RustCrateType::Staticlib),
-            "proc-macro" => Ok(RustCrateType::ProcMacro),
-            "bin" => Ok(RustCrateType::Bin),
-            other => Err(crate::stow_error!("unsupported crate type `{other}`")),
-        })
-        .collect()
+    types.iter().map(|kind| kind.parse()).collect()
 }
 
 #[cfg(test)]

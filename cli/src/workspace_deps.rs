@@ -1245,6 +1245,37 @@ struct UnitTarget<'a> {
     src_path: Option<PathBuf>,
 }
 
+impl UnitTarget<'_> {
+    fn task_kind(&self, mode: &str) -> Option<stow_types::unit_graph::TaskUnitKind> {
+        use stow_types::unit_graph::TaskUnitKind;
+        Some(if mode == "run-custom-build" {
+            TaskUnitKind::RunBuildScript
+        } else if self.kind == ["custom-build"] {
+            TaskUnitKind::BuildScript
+        } else if self.kind.iter().any(|kind| LIB_KINDS.contains(kind))
+            && COMPILE_MODES.contains(&mode)
+        {
+            TaskUnitKind::Lib
+        } else {
+            return None;
+        })
+    }
+
+    fn library_types(
+        &self,
+        kind: stow_types::unit_graph::TaskUnitKind,
+    ) -> stow_types::error::Result<Vec<stow_types::artifact::RustCrateType>> {
+        use stow_types::unit_graph::TaskUnitKind;
+        // Cargo serializes TargetKind::Lib as its rustc crate types.
+        // Script kinds name a Cargo action and have no library outputs.
+        if kind == TaskUnitKind::Lib {
+            self.kind.iter().map(|kind| kind.parse()).collect()
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct UnitDependency<'a> {
     index: u32,
@@ -1605,15 +1636,7 @@ fn unit_graph_task_units(
     let native = target.is_none();
     let mut converted: Vec<Vec<TaskUnit>> = Vec::with_capacity(graph.units.len());
     for (index, unit) in graph.units.iter().enumerate() {
-        let kind = if unit.mode == "run-custom-build" {
-            TaskUnitKind::RunBuildScript
-        } else if unit.target.kind == ["custom-build"] {
-            TaskUnitKind::BuildScript
-        } else if unit.target.kind.iter().any(|kind| LIB_KINDS.contains(kind))
-            && COMPILE_MODES.contains(&unit.mode)
-        {
-            TaskUnitKind::Lib
-        } else {
+        let Some(kind) = unit.target.task_kind(unit.mode) else {
             // Bins, tests, benches, examples and doctest units compile
             // nothing the cache serves — the resolver drops them too.
             converted.push(Vec::new());
@@ -1629,7 +1652,9 @@ fn unit_graph_task_units(
         let (name, version, crates_io) = parse_pkg_id(unit.pkg_id);
         let platform = unit.platform.unwrap_or(host_triple).to_owned();
         let profile = task_unit_profile(unit, crates_io)?;
+        let crate_types = unit.target.library_types(kind)?;
         let emit = |side: TaskUnitSide| TaskUnit {
+            crate_types: crate_types.clone(),
             key: TaskUnitKey {
                 // `pkg_id` is the full cargo package id — source
                 // included — exactly what `PackageIdSpec` stringifies.
@@ -5023,6 +5048,42 @@ mod unit_graph_tests {
         let hashes = super::local_manifest_hashes(&graph).expect("hashes");
         assert_eq!(hashes.len(), 1);
         assert_eq!(hashes[0].path, project.join("Cargo.toml"));
+    }
+
+    #[test]
+    fn mixed_library_projection_filters_lookup_and_miss_entries() {
+        let unit = |pkg_id: &str, kind: &[&str], deps: serde_json::Value| {
+            serde_json::json!({
+                "pkg_id": pkg_id, "target": {"kind": kind, "crate_types": kind},
+                "platform": null, "mode":"build",
+                "profile":{"name":"dev","opt_level":"0","debuginfo":2,"debug_assertions":true,
+                    "overflow_checks":true,"panic":"unwind","strip":{"deferred":"None"}},
+                "features":[], "dependencies":deps
+            })
+        };
+        let data = serde_json::to_vec(&serde_json::json!({
+            "version":1,"roots":[0],"units":[
+                unit("registry+https://github.com/rust-lang/crates.io-index#parent@1.0.0", &["lib"],
+                    serde_json::json!([{"index":1,"extern_crate_name":"mixed"}])),
+                unit("registry+https://github.com/rust-lang/crates.io-index#mixed@1.0.0", &["rlib","cdylib"],
+                    serde_json::json!([{"index":2,"extern_crate_name":"leaf"}])),
+                unit("registry+https://github.com/rust-lang/crates.io-index#leaf@1.0.0", &["lib"], serde_json::json!([]))
+            ]
+        })).unwrap();
+        let graph: UnitGraph<'_> = serde_json::from_slice(&data).unwrap();
+        for (target, expected) in [
+            ("aarch64-apple-darwin", vec!["leaf"]),
+            ("x86_64-pc-windows-msvc", vec!["leaf"]),
+            ("x86_64-unknown-linux-gnu", vec!["leaf", "mixed", "parent"]),
+        ] {
+            let (entries, _, _) = emit_expanded_graph(&graph, None, target, rustc_test()).unwrap();
+            let mut names = entries
+                .iter()
+                .map(|e| e.crate_name.as_str())
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            assert_eq!(names, expected, "{target}");
+        }
     }
 
     /// A `version` other than 1 fails fast — the projection can only be

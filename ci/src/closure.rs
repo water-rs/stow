@@ -350,6 +350,11 @@ mod tests {
     /// `registry+…` pkg id into, whichever phase's graph carried it.
     fn unit(name: &str, version: &str, kind: TaskUnitKind) -> TaskUnit {
         TaskUnit {
+            crate_types: if kind == TaskUnitKind::Lib {
+                vec![stow_types::artifact::RustCrateType::Lib]
+            } else {
+                Vec::new()
+            },
             key: TaskUnitKey {
                 pkg: format!(
                     "registry+https://github.com/rust-lang/crates.io-index#{name}@{version}"
@@ -371,6 +376,7 @@ mod tests {
     /// like everything else in the graph but is never publishable.
     fn path_unit(name: &str, version: &str) -> TaskUnit {
         TaskUnit {
+            crate_types: vec![stow_types::artifact::RustCrateType::Lib],
             key: TaskUnitKey {
                 pkg: format!("path+file:///tmp/closure/wrapper#{version}"),
                 platform: "x86_64-unknown-linux-gnu".to_owned(),

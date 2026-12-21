@@ -89,6 +89,8 @@ pub struct TaskUnit {
     pub name: String,
     /// Crate version (semver).
     pub version: String,
+    /// Library outputs Cargo requests together. Empty for script units.
+    pub crate_types: Vec<crate::artifact::RustCrateType>,
     /// The resolved feature set the unit compiles with.
     pub features: Vec<String>,
     /// Whether the package came from crates.io — only crates.io units
@@ -175,7 +177,8 @@ pub fn task_graph(units: &[TaskUnit]) -> Result<TaskGraph> {
 
 /// Every lib unit of `units` that mints a task node (stow#1566).
 ///
-/// A crates.io lib mints only when every lib it links — its own lib
+/// A crates.io lib needs restorable linked outputs on its own platform.
+/// It mints only when every lib it links — its own lib
 /// deps and its build script's — mints too. A crates.io package built
 /// against a path or git package (a `[patch]` or a direct non-registry
 /// dependency of a registry crate), or against a lib compiled under a
@@ -256,6 +259,14 @@ impl<'u> UnitIndex<'u> {
                 if children_done {
                     visiting.remove(&current.key);
                     let mints = current.is_crates_io
+                        && crate::rustc::public_library_outputs(
+                            current
+                                .crate_types
+                                .iter()
+                                .map(crate::artifact::RustCrateType::as_str),
+                            &current.key.platform,
+                            true,
+                        )
                         && deps.iter().all(|dep| verdicts.get(&dep.key) == Some(&true));
                     verdicts.insert(&current.key, mints);
                     continue;
@@ -790,6 +801,7 @@ mod tests {
 
     fn crates_io_lib(name: &str, version: &str, side: TaskUnitSide, features: &[&str]) -> TaskUnit {
         TaskUnit {
+            crate_types: vec![crate::artifact::RustCrateType::Lib],
             key: TaskUnitKey {
                 pkg: format!(
                     "registry+https://github.com/rust-lang/crates.io-index#{name}@{version}"
@@ -807,6 +819,42 @@ mod tests {
             is_crates_io: true,
             deps: Vec::new(),
             profile: crate::node_profile::NodeProfile::Dev,
+        }
+    }
+
+    #[test]
+    fn linked_outputs_follow_the_unit_platform_and_propagate_through_build_dependencies() {
+        use crate::artifact::RustCrateType::{Cdylib, Dylib, ProcMacro, Rlib, Staticlib};
+        for (target, kinds, eligible) in [
+            ("aarch64-apple-darwin", vec![Rlib, Cdylib], false),
+            ("aarch64-apple-ios", vec![Rlib, Dylib], false),
+            ("aarch64-apple-darwin", vec![Rlib, Staticlib], true),
+            ("x86_64-pc-windows-msvc", vec![Rlib, Cdylib], false),
+            ("aarch64-pc-windows-msvc", vec![Rlib, Staticlib], true),
+            ("x86_64-pc-windows-msvc", vec![ProcMacro], true),
+            (
+                "x86_64-unknown-linux-gnu",
+                vec![Rlib, Cdylib, Staticlib],
+                true,
+            ),
+            ("x86_64-unknown-linux-gnu", vec![Staticlib], false),
+        ] {
+            let mut lib = crates_io_lib("mixed", "1.0.0", TaskUnitSide::Host, &[]);
+            lib.key.platform = target.into();
+            lib.crate_types = kinds;
+            let owner = crates_io_lib("consumer", "1.0.0", TaskUnitSide::Target, &[]);
+            let mut script = with_lib_deps(owner.clone(), &[&lib]);
+            script.key.kind = TaskUnitKind::BuildScript;
+            script.key.side = TaskUnitSide::Host;
+            script.key.platform = target.into();
+            script.crate_types.clear();
+            let parent = with_lib_deps(
+                crates_io_lib("parent", "1.0.0", TaskUnitSide::Target, &[]),
+                &[&owner],
+            );
+            let units = [lib, script, owner, parent];
+            let minted = super::minting_libs(&units).unwrap();
+            assert_eq!(minted.len(), if eligible { 3 } else { 0 }, "{units:?}");
         }
     }
 
@@ -1019,6 +1067,7 @@ mod tests {
         let mut pm_dep = dep_on(&pm);
         pm_dep.proc_macro = true;
         let script = TaskUnit {
+            crate_types: Vec::new(),
             key: TaskUnitKey {
                 pkg: "registry+https://github.com/rust-lang/crates.io-index#x@1.0.0".to_owned(),
                 platform: PLATFORM.to_owned(),
@@ -1095,6 +1144,7 @@ mod tests {
         let serde_h = crates_io_lib("serde", "1.0.0", TaskUnitSide::Host, &["derive"]);
         let serde_t = crates_io_lib("serde", "1.0.0", TaskUnitSide::Target, &["std"]);
         let script = TaskUnit {
+            crate_types: Vec::new(),
             key: TaskUnitKey {
                 pkg: "registry+https://github.com/rust-lang/crates.io-index#swift-rs@1.0.9"
                     .to_owned(),
@@ -1180,6 +1230,7 @@ mod tests {
             &[&leaf_t],
         );
         let make_script = |name: &str| TaskUnit {
+            crate_types: Vec::new(),
             key: TaskUnitKey {
                 pkg: format!("registry+https://github.com/rust-lang/crates.io-index#{name}@1.0.0"),
                 platform: PLATFORM.to_owned(),

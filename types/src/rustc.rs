@@ -231,6 +231,28 @@ pub struct ParsedRustcArgs {
     pub virtual_path_remaps: Vec<(String, String)>,
 }
 
+/// A task must restore all linked library outputs. Apple dynamic
+/// libraries carry the producer's install name, Windows dynamic libraries
+/// need import libraries, and standalone C libraries lack a Rust output.
+pub(crate) fn public_library_outputs<'a>(
+    kinds: impl Iterator<Item = &'a str>,
+    target: &str,
+    link: bool,
+) -> bool {
+    let mut rust = false;
+    let mut c = false;
+    let mut dynamic = false;
+    for kind in kinds {
+        rust |= matches!(kind, "lib" | "rlib");
+        c |= matches!(kind, "cdylib" | "staticlib");
+        dynamic |= matches!(kind, "cdylib" | "dylib");
+    }
+    if dynamic && (target.contains("-apple-") || (link && target.contains("-windows-"))) {
+        return false;
+    }
+    !c || rust
+}
+
 impl ParsedRustcArgs {
     /// Parse a captured rustc argv into `ParsedRustcArgs` without a working
     /// directory for relative `@response_file` arguments.
@@ -522,24 +544,25 @@ impl ParsedRustcArgs {
             Err(reason) => UnitClass::Uncached(reason),
             Ok(source) => {
                 let effective_target = self.target.as_deref().unwrap_or(target);
-                let apple_dylib = effective_target.contains("-apple-")
-                    && (self.produces_dylib() || self.produces_cdylib());
+                let local_link = !public_library_outputs(
+                    self.crate_types.iter().map(String::as_str),
+                    effective_target,
+                    self.emits_link(),
+                );
                 let local_only = !extra_codegen.is_empty()
                     || primary_package
                     || ((self.produces_cdylib() || self.produces_staticlib())
-                        && (!self.produces_rlib()
-                            || self.link_options.iter().any(|option| {
-                                // A search path or library argument can select a
-                                // different native input under the same spelling.
-                                (option.starts_with("link-arg=")
-                                    || option.starts_with("link-args="))
-                                    && option != "link-arg=-fuse-ld=mold"
-                            })))
+                        && self.link_options.iter().any(|option| {
+                            // A search path or library argument can select a
+                            // different native input under the same spelling.
+                            (option.starts_with("link-arg=") || option.starts_with("link-args="))
+                                && option != "link-arg=-fuse-ld=mold"
+                        }))
                     || self.has_bundled_static_lib()
                     || !matches!(self.link_input_files(), Ok(files) if files.is_empty())
                     || self.has_consumer_lint_override()
                     || custom_target
-                    || apple_dylib
+                    || local_link
                     || matches!(
                         source,
                         crate::public_cache::UnitSource::Git { .. }
