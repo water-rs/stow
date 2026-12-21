@@ -20,6 +20,7 @@ pub const STOW_BUILD_TARGET_DIR_REMAP_ENV: &str = "STOW_BUILD_TARGET_DIR_REMAP";
 /// build — compile-key-addressed, mounted read-only into the phase sandbox.
 /// Absent means consumption is disabled and every unit compiles as before.
 pub const STOW_BUILD_CONSUME_STORE_ENV: &str = "STOW_BUILD_CONSUME_STORE";
+pub const STOW_BUILD_OWN_HOST_LIBRARY_ENV: &str = "STOW_BUILD_OWN_HOST_LIBRARY";
 const STOW_CAPTURE_COMMAND: &str = "stow-capture";
 const OUTPUT_IDENTITY_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_IDENTITY_WAIT_INTERVAL: Duration = Duration::from_millis(10);
@@ -446,6 +447,23 @@ fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+// With an explicit Cargo target, only host rustc invocations lack
+// --target. A pinned target twin can have the same stable key as this
+// host library. Consuming it would leave the host task without a row.
+fn owns_host_library(
+    parsed: &ParsedRustcArgs,
+    package: &str,
+    version: &str,
+    owner: Option<&std::ffi::OsStr>,
+) -> stow_types::error::Result<bool> {
+    let Some(owner) = owner else { return Ok(false) };
+    let (name, release): (String, String) = serde_json::from_slice(owner.as_encoded_bytes())?;
+    Ok(parsed.target.is_none()
+        && !parsed.is_build_script()
+        && name == package
+        && release == version)
+}
+
 /// Serve a restorable unit from the verified bundles the host prefetch
 /// staged for this build — the same artifact a user's CLI would inject for
 /// this rustc invocation (stow#299).
@@ -478,6 +496,15 @@ async fn serve_consumed_artifact(
     let Some(store_dir) = std::env::var_os(STOW_BUILD_CONSUME_STORE_ENV).map(PathBuf::from) else {
         return Ok(None);
     };
+    let owner = std::env::var_os(STOW_BUILD_OWN_HOST_LIBRARY_ENV);
+    if owns_host_library(
+        original_parsed,
+        &stable_identity.crate_name,
+        &stable_identity.version,
+        owner.as_deref(),
+    )? {
+        return Ok(None);
+    }
     // The prefetch stages every bundle under the target of the slice the
     // index vouches for it in; the unit's own effective target is the only
     // namespace a serve may draw from — a hit anywhere else would be a
@@ -1840,6 +1867,36 @@ mod tests {
             BTreeSet::from(["a".to_owned(), "b".to_owned()]),
             "`unix` is a cfg, not a feature"
         );
+    }
+
+    #[test]
+    fn explicit_host_library_keeps_ownership_with_a_staged_target_twin() {
+        let mut parsed = parsed_lib("renamed", PathBuf::from("out"), "-1234");
+        parsed.target = None;
+        let owner = Some(std::ffi::OsStr::new(r#"["libc","0.2.192"]"#));
+        let owns = |parsed: &ParsedRustcArgs| {
+            super::owns_host_library(parsed, "libc", "0.2.192", owner).unwrap()
+        };
+        assert!(owns(&parsed));
+        assert!(!super::owns_host_library(&parsed, "libc", "0.2.191", owner).unwrap());
+        assert!(!super::owns_host_library(&parsed, "other", "0.2.192", owner).unwrap());
+        assert!(!super::owns_host_library(&parsed, "libc", "0.2.192", None).unwrap());
+        assert!(
+            super::owns_host_library(
+                &parsed,
+                "libc",
+                "0.2.192",
+                Some(std::ffi::OsStr::new("invalid"))
+            )
+            .is_err()
+        );
+        parsed.target = Some("aarch64-apple-darwin".to_owned());
+        assert!(!owns(&parsed));
+        parsed.target = None;
+        parsed.crate_types = vec!["bin".to_owned()];
+        parsed.crate_name = "build_script_build".to_owned();
+        assert!(parsed.is_build_script());
+        assert!(!owns(&parsed));
     }
 
     fn parsed_lib(crate_name: &str, out_dir: PathBuf, extra_filename: &str) -> ParsedRustcArgs {
