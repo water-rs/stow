@@ -7,10 +7,12 @@
 
 use std::io::Cursor;
 
+use crate::artifact::RustCrateType;
 use crate::bundle::{
     ArtifactBlobConfig, ArtifactBundleFile, ArtifactBundleManifest, STOW_BUILD_SCRIPT_MEDIA_TYPE,
-    STOW_BUNDLE_MANIFEST_PATH, STOW_DYLIB_MEDIA_TYPE, STOW_PROC_MACRO_MEDIA_TYPE,
-    STOW_RLIB_MEDIA_TYPE, STOW_RMETA_MEDIA_TYPE,
+    STOW_BUNDLE_MANIFEST_PATH, STOW_CDYLIB_MEDIA_TYPE, STOW_DYLIB_MEDIA_TYPE,
+    STOW_PROC_MACRO_MEDIA_TYPE, STOW_RLIB_MEDIA_TYPE, STOW_RMETA_MEDIA_TYPE,
+    STOW_STATICLIB_MEDIA_TYPE,
 };
 use crate::public_cache::stable_c_metadata_for_compile_key;
 
@@ -56,7 +58,85 @@ pub fn validate_bundle_schema(bytes: &[u8]) -> Result<(), BundleSchemaError> {
     Ok(())
 }
 
+/// Check that a C-ABI library invocation can be restored in full.
+///
+/// # Errors
+/// Reject missing, duplicated or undeclared files before any output is installed.
+pub fn validate_library_outputs<'a, 'e>(
+    types: &[RustCrateType],
+    emit: impl IntoIterator<Item = &'e String>,
+    files: impl IntoIterator<Item = &'a ArtifactBundleFile>,
+) -> Result<(), BundleSchemaError> {
+    let mut files = files.into_iter();
+    if !types
+        .iter()
+        .any(|t| matches!(t, RustCrateType::Cdylib | RustCrateType::Staticlib))
+    {
+        if files.any(|f| {
+            matches!(
+                f.media_type.as_str(),
+                STOW_CDYLIB_MEDIA_TYPE | STOW_STATICLIB_MEDIA_TYPE
+            )
+        }) {
+            return Err(BundleSchemaError("undeclared C library".into()));
+        }
+        return Ok(());
+    }
+    let mut expected = std::collections::BTreeSet::new();
+    let mut emit = emit.into_iter().peekable();
+    let mut link = emit.peek().is_none();
+    for mode in emit {
+        match mode.as_str() {
+            "metadata" => {
+                expected.insert(STOW_RMETA_MEDIA_TYPE);
+            }
+            "link" => link = true,
+            "dep-info" => (),
+            other => {
+                return Err(BundleSchemaError(format!(
+                    "unsupported library emit {other}"
+                )));
+            }
+        }
+    }
+    if link {
+        for ty in types {
+            expected.insert(match ty {
+                RustCrateType::Lib | RustCrateType::Rlib => STOW_RLIB_MEDIA_TYPE,
+                RustCrateType::Dylib => STOW_DYLIB_MEDIA_TYPE,
+                RustCrateType::Cdylib => STOW_CDYLIB_MEDIA_TYPE,
+                RustCrateType::Staticlib => STOW_STATICLIB_MEDIA_TYPE,
+                RustCrateType::ProcMacro | RustCrateType::Bin => {
+                    return Err(BundleSchemaError(
+                        "incompatible C library crate types".into(),
+                    ));
+                }
+            });
+        }
+    }
+    if expected.is_empty() {
+        return Err(BundleSchemaError(
+            "library requested no restorable output".into(),
+        ));
+    }
+    for file in files {
+        if !expected.remove(file.media_type.as_str()) {
+            return Err(BundleSchemaError(format!(
+                "unexpected library output {}",
+                file.file_name
+            )));
+        }
+    }
+    if !expected.is_empty() {
+        return Err(BundleSchemaError(format!(
+            "missing library outputs {expected:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_bundle_config_identity(config: &ArtifactBlobConfig) -> Result<(), BundleSchemaError> {
+    validate_library_outputs(&config.crate_types, &config.emit, &config.outputs)?;
     config
         .published_dependencies()
         .map_err(|e| BundleSchemaError(e.to_string()))?;
@@ -131,6 +211,9 @@ fn is_canonical_output(
         BundleOutputKind::Executable => output.file_name == canonical_executable_name(config, stem),
         BundleOutputKind::Rlib => output.file_name == format!("{canonical_stem}.rlib"),
         BundleOutputKind::Rmeta => output.file_name == format!("{canonical_stem}.rmeta"),
+        BundleOutputKind::CLibrary(prefix, ext) => {
+            output.file_name == format!("{prefix}{stem}{}.{ext}", config.extra_filename)
+        }
         BundleOutputKind::Dynamic => {
             // Dynamic output names are platform-shaped: unix takes
             // `lib<crate><extra>.{so,dylib}`, Windows takes
@@ -151,6 +234,7 @@ enum BundleOutputKind {
     Rlib,
     Rmeta,
     Dynamic,
+    CLibrary(&'static str, &'static str),
     Executable,
 }
 
@@ -184,6 +268,23 @@ fn classify_bundle_output(
             return Ok((
                 output_executable_stem(&output.file_name, config.target.is_windows())?,
                 BundleOutputKind::Executable,
+            ));
+        }
+        STOW_CDYLIB_MEDIA_TYPE | STOW_STATICLIB_MEDIA_TYPE => {
+            let (prefix, ext) = if output.media_type == STOW_CDYLIB_MEDIA_TYPE {
+                crate::rustc::dynamic_library_naming(config.target.as_str())
+            } else {
+                crate::rustc::staticlib_naming(config.target.as_str())
+            }
+            .map_err(BundleSchemaError)?;
+            let body = output
+                .file_name
+                .strip_prefix(prefix)
+                .and_then(|name| name.strip_suffix(&format!(".{ext}")))
+                .ok_or_else(|| malformed_output(&output.file_name))?;
+            return Ok((
+                artifact_stem(body, &output.file_name)?,
+                BundleOutputKind::CLibrary(prefix, ext),
             ));
         }
         STOW_DYLIB_MEDIA_TYPE | STOW_PROC_MACRO_MEDIA_TYPE => {
@@ -418,6 +519,60 @@ mod tests {
         )
         .unwrap();
         tar.into_inner().unwrap()
+    }
+
+    #[test]
+    fn mixed_library_binds_the_full_platform_output_set() {
+        use crate::bundle::{STOW_CDYLIB_MEDIA_TYPE, STOW_STATICLIB_MEDIA_TYPE};
+        for (target, dynamic, archive) in [
+            (
+                "x86_64-unknown-linux-gnu",
+                "libffi-df1c5df8d44a9ede.so",
+                "libffi-df1c5df8d44a9ede.a",
+            ),
+            (
+                "aarch64-apple-darwin",
+                "libffi-df1c5df8d44a9ede.dylib",
+                "libffi-df1c5df8d44a9ede.a",
+            ),
+            (
+                "x86_64-pc-windows-msvc",
+                "ffi-df1c5df8d44a9ede.dll",
+                "ffi-df1c5df8d44a9ede.lib",
+            ),
+            (
+                "wasm32-unknown-unknown",
+                "ffi-df1c5df8d44a9ede.wasm",
+                "libffi-df1c5df8d44a9ede.a",
+            ),
+        ] {
+            let mut config = stable_config(vec![
+                bundle_file("libffi-df1c5df8d44a9ede.rlib", STOW_RLIB_MEDIA_TYPE),
+                bundle_file(dynamic, STOW_CDYLIB_MEDIA_TYPE),
+                bundle_file(archive, STOW_STATICLIB_MEDIA_TYPE),
+                bundle_file("libffi-df1c5df8d44a9ede.rmeta", STOW_RMETA_MEDIA_TYPE),
+            ]);
+            config.target = TargetTriple::parse(target).unwrap();
+            config.crate_types = vec![
+                RustCrateType::Cdylib,
+                RustCrateType::Rlib,
+                RustCrateType::Staticlib,
+            ];
+            config.emit = vec!["link".into(), "metadata".into()];
+            validate_bundle_schema(&bundle_bytes(config.clone())).unwrap();
+            for i in 0..config.outputs.len() {
+                let mut partial = config.clone();
+                partial.outputs.remove(i);
+                assert!(validate_bundle_schema(&bundle_bytes(partial)).is_err());
+            }
+            let mut wrong = config.clone();
+            wrong.outputs[1].file_name.push_str(".extra");
+            assert!(validate_bundle_schema(&bundle_bytes(wrong)).is_err());
+            config.emit.remove(0);
+            assert!(validate_bundle_schema(&bundle_bytes(config.clone())).is_err());
+            config.outputs.drain(..3);
+            validate_bundle_schema(&bundle_bytes(config)).unwrap();
+        }
     }
 
     #[test]

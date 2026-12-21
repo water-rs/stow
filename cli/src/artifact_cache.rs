@@ -662,13 +662,15 @@ pub async fn load_cached_bundle_in_tier(
             return Ok(None);
         };
 
+        let Some(shape) = EntryShape::parse(&entry, &outputs, &rustc_version, &cache_key)? else {
+            return Ok(None);
+        };
         let now = now_millis();
         if now.saturating_sub(recorded_millis(entry.last_accessed_ms)) > LRU_STAMP_INTERVAL_MS
             && let Some(write_pool) = config.existing_tier_db_pool(tier).await?
         {
             touch_artifact_cache_entry(&write_pool, &rustc_version, &cache_key, now).await?;
         }
-        let shape = EntryShape::parse(&entry, &rustc_version, &cache_key)?;
         let env_deps = parse_env_deps_json(&entry.env_deps_json, &rustc_version, &cache_key)?;
         let min_glibc =
             parse_min_glibc_column(entry.min_glibc.as_deref(), &rustc_version, &cache_key)?;
@@ -751,9 +753,10 @@ struct EntryShape {
 impl EntryShape {
     fn parse(
         entry: &ArtifactCacheEntryRow,
+        outputs: &[ArtifactBundleFile],
         rustc_version: &str,
         cache_key: &str,
-    ) -> stow_types::error::Result<Self> {
+    ) -> stow_types::error::Result<Option<Self>> {
         let profile = serde_json::from_str::<Profile>(&entry.profile_json).wrap_err_with(|| {
             format!(
                 "parse artifact cache profile_json for rustc {rustc_version} cache key {cache_key}"
@@ -775,12 +778,18 @@ impl EntryShape {
                     "parse artifact cache crate_types_json for rustc {rustc_version} cache key {cache_key}"
                 )
             })?;
-        Ok(Self {
+        if let Err(error) =
+            stow_types::bundle_schema::validate_library_outputs(&crate_types, &emit, outputs)
+        {
+            tracing::warn!(%cache_key, %error, "skipping incomplete cached library");
+            return Ok(None);
+        }
+        Ok(Some(Self {
             profile,
             emit,
             kind,
             crate_types,
-        })
+        }))
     }
 }
 
@@ -1015,6 +1024,14 @@ pub fn load_bundle_entry_dir(
         manifest,
     } = serde_json::from_slice(&manifest_bytes)
         .wrap_err_with(|| format!("parse bundle entry manifest {}", manifest_path.display()))?;
+    if let Err(error) = stow_types::bundle_schema::validate_library_outputs(
+        &manifest.config.crate_types,
+        &manifest.config.emit,
+        &manifest.config.outputs,
+    ) {
+        tracing::warn!(%cache_key,%error,"skipping incomplete staged library");
+        return Ok(None);
+    }
     let lease_lock = acquire_entry_shared_lock(lease_dir, cache_key)?;
     Ok(Some(CachedArtifactBundle {
         bundle_digest,
@@ -2930,7 +2947,7 @@ pub async fn record_materialized_bundle_outputs(
         parsed_with_stable_identity(parsed, &stable_c_metadata, &stable_extra_filename);
 
     let mut paths = Vec::with_capacity(bundle.outputs.len() * 3);
-    for file in &bundle.outputs {
+    for file in crate::inject::requested_outputs(parsed, bundle) {
         let output_path = crate::inject::expected_output_path(parsed, out_dir, file, host)?;
         let original_path = crate::inject::closure_output_path(out_dir, bundle, file)?;
         let stable_output_path =
@@ -2995,10 +3012,15 @@ pub fn materialized_output_paths(
         return Ok(Vec::new());
     }
     let mut paths = Vec::new();
-    if let Some(path) = parsed.output_rlib_path() {
+    if parsed.emit.contains("metadata")
+        && let Some(path) = parsed.output_rmeta_path()
+    {
         paths.push(path);
     }
-    if let Some(path) = parsed.output_rmeta_path() {
+    if !parsed.emits_link() {
+        return Ok(paths);
+    }
+    if let Some(path) = parsed.output_rlib_path() {
         paths.push(path);
     }
     if let Some(path) = parsed
@@ -3820,7 +3842,7 @@ pub fn local_build_output_specs(
     host: &str,
 ) -> stow_types::error::Result<Vec<LocalBuildOutput>> {
     let mut outputs = Vec::new();
-    if parsed.emit.contains("link") && parsed.produces_rlib() {
+    if parsed.emits_link() && parsed.produces_rlib() {
         outputs.push(LocalBuildOutput {
             source: parsed.output_rlib_path().ok_or_else(|| {
                 stow_types::stow_error!(
@@ -3858,9 +3880,7 @@ pub fn local_build_output_specs(
             min_glibc: None,
         });
     }
-    if parsed.emit.contains("link")
-        && (parsed.produces_dynamic_library() || parsed.is_build_script())
-    {
+    if parsed.emits_link() && (parsed.produces_dynamic_library() || parsed.is_build_script()) {
         let mut source = parsed
             .output_linked_image_path(host)
             .map_err(stow_types::error::Error::msg)?
@@ -3905,10 +3925,10 @@ pub fn local_build_output_specs(
             min_glibc: None,
         });
     }
-    if parsed.emit.contains("link") && parsed.produces_cdylib() {
+    if parsed.emits_link() && parsed.produces_cdylib() {
         outputs.push(cdylib_output_spec(parsed, stable_parsed, host)?);
     }
-    if parsed.emit.contains("link") && parsed.produces_staticlib() {
+    if parsed.emits_link() && parsed.produces_staticlib() {
         outputs.push(staticlib_output_spec(parsed, stable_parsed, host)?);
     }
     Ok(outputs)
@@ -10748,7 +10768,7 @@ pub mod tests {
             cfgs: BTreeSet::default(),
             cfg_args: Vec::new(),
             check_cfgs: Vec::new(),
-            emit: BTreeSet::default(),
+            emit: BTreeSet::from(["metadata".into(), "link".into()]),
             json: BTreeSet::default(),
             error_format: None,
             color: None,

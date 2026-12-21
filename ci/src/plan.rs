@@ -454,6 +454,8 @@ const fn output_media_type(
 ) -> &'static str {
     match output_kind {
         ParsedFileKind::Rlib => STOW_RLIB_MEDIA_TYPE,
+        ParsedFileKind::Cdylib => stow_types::bundle::STOW_CDYLIB_MEDIA_TYPE,
+        ParsedFileKind::Staticlib => stow_types::bundle::STOW_STATICLIB_MEDIA_TYPE,
         ParsedFileKind::Rmeta => STOW_RMETA_MEDIA_TYPE,
         ParsedFileKind::DynamicLibrary => match artifact_kind {
             ArtifactKind::ProcMacro => STOW_PROC_MACRO_MEDIA_TYPE,

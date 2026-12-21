@@ -450,7 +450,7 @@ fn is_registry_package_slot(dir: &std::path::Path) -> bool {
 /// cannot be parsed.
 pub fn normalized_cache_profile(parsed: &ParsedRustcArgs) -> crate::error::Result<Profile> {
     let mut profile = parsed.profile().map_err(crate::error::Error::msg)?;
-    if parsed.debuginfo.is_none() || !parsed.emit.iter().any(|entry| entry == "link") {
+    if parsed.debuginfo.is_none() || !parsed.emits_link() {
         profile.debuginfo = 1;
     }
     if !produces_linked_artifact(parsed) {
@@ -826,8 +826,15 @@ fn parsed_artifact_kind(parsed: &ParsedRustcArgs) -> crate::error::Result<Artifa
 }
 
 fn parsed_crate_types(parsed: &ParsedRustcArgs) -> crate::error::Result<Vec<RustCrateType>> {
-    parsed
-        .crate_types
+    invocation_crate_types(&parsed.crate_types)
+}
+
+/// Parse crate types in rustc argument order, which the compile key preserves.
+///
+/// # Errors
+/// Returns an error if the invocation contains an unknown crate type.
+pub fn invocation_crate_types(types: &[String]) -> crate::error::Result<Vec<RustCrateType>> {
+    types
         .iter()
         .map(|crate_type| match crate_type.as_str() {
             "lib" => Ok(RustCrateType::Lib),

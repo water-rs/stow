@@ -11,6 +11,23 @@ use stow_types::public_cache::{StableUnitIdentity, stable_c_metadata_for_compile
 use crate::artifact_cache::CachedArtifactBundle;
 use crate::rustc_args::ParsedRustcArgs;
 
+// A semantic hit can carry a linked library for a metadata-only request.
+// Select the same files for Cargo, stable aliases and the dependency catalog.
+pub fn requested_outputs<'a>(
+    parsed: &'a ParsedRustcArgs,
+    bundle: &'a CachedArtifactBundle,
+) -> impl Iterator<Item = &'a ArtifactBundleFile> {
+    let mixed = parsed.produces_cdylib() || parsed.produces_staticlib();
+    bundle.outputs.iter().filter(move |file| {
+        !mixed
+            || if file.media_type == stow_types::bundle::STOW_RMETA_MEDIA_TYPE {
+                parsed.emit.contains("metadata")
+            } else {
+                parsed.emits_link()
+            }
+    })
+}
+
 const MATERIALIZED_MARKERS_DIR: &str = ".stow-materialized";
 const MATERIALIZED_MARKER_VERSION: &str = "stow-materialized-v1";
 
@@ -82,8 +99,16 @@ pub async fn write_artifacts_with_tracked_files_gated(
         .await
         .wrap_err_with(|| format!("create rustc out dir {}", out_dir.display()))?;
 
+    if parsed.produces_cdylib() || parsed.produces_staticlib() {
+        stow_types::bundle_schema::validate_library_outputs(
+            &crate::parsed_crate_types(parsed)?,
+            &parsed.emit,
+            requested_outputs(parsed, bundle),
+        )
+        .map_err(|e| stow_types::stow_error!("{e}"))?;
+    }
     let mut materialized_outputs = BTreeSet::new();
-    for file in &bundle.outputs {
+    for file in requested_outputs(parsed, bundle) {
         let output_path = expected_output_path(parsed, out_dir, file, host)?;
         if materialized_outputs.insert(output_path.clone()) {
             write_artifact_file(&output_path, file, bundle, writers, exec_write_gate).await?;
@@ -301,7 +326,7 @@ async fn materialize_cached_bundle_stable_aliases(
     let stable_parsed =
         parsed_with_stable_identity(parsed, &stable_c_metadata, &format!("-{alias_id}"));
 
-    for file in &bundle.outputs {
+    for file in requested_outputs(parsed, bundle) {
         let alias_path = expected_output_path(&stable_parsed, out_dir, file, host)?;
         if materialized_outputs.insert(alias_path.clone()) {
             write_artifact_file(&alias_path, file, bundle, writers, exec_write_gate).await?;
@@ -1303,6 +1328,90 @@ mod tests {
         );
         assert!(link.is_symlink());
         assert_eq!(std::fs::read(&sibling).unwrap(), b"existing");
+    }
+
+    #[tokio::test]
+    async fn mixed_library_restore_is_complete_before_success() {
+        use stow_types::bundle::{
+            ArtifactBundleFile, STOW_CDYLIB_MEDIA_TYPE, STOW_RLIB_MEDIA_TYPE,
+            STOW_STATICLIB_MEDIA_TYPE,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("deps");
+        let mut parsed = semantic_test_parsed_args(&out);
+        let host = "x86_64-unknown-linux-gnu";
+        parsed.target = Some(host.to_owned());
+        parsed
+            .crate_types
+            .extend(["cdylib".into(), "staticlib".into()]);
+        parsed.emit.insert("link".into());
+        let mut bundle = semantic_test_bundle(
+            root.path().join("cache"),
+            root.path(),
+            "libitoa-0123abcd.rlib",
+        );
+        bundle.outputs.clear();
+        for (ext, media) in [
+            ("rlib", STOW_RLIB_MEDIA_TYPE),
+            ("so", STOW_CDYLIB_MEDIA_TYPE),
+            ("a", STOW_STATICLIB_MEDIA_TYPE),
+        ] {
+            let file = ArtifactBundleFile {
+                file_name: format!("libitoa-0123abcd.{ext}"),
+                media_type: media.into(),
+                sha256: hex::encode(sha2::Sha256::digest(ext.as_bytes())),
+            };
+            let path = bundle.output_source_path(&file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, ext).unwrap();
+            bundle.outputs.push(file);
+        }
+        let mut metadata = parsed.clone();
+        metadata.emit = ["metadata".into()].into();
+
+        let meta = ArtifactBundleFile {
+            file_name: "libitoa-0123abcd.rmeta".into(),
+            media_type: stow_types::bundle::STOW_RMETA_MEDIA_TYPE.into(),
+            sha256: hex::encode(sha2::Sha256::digest(b"metadata")),
+        };
+        std::fs::write(bundle.output_source_path(&meta), b"metadata").unwrap();
+        bundle.outputs.push(meta);
+        super::write_artifacts(&metadata, &bundle, host, OutputDirWriters::StowOnly)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(metadata.output_rmeta_path().unwrap()).unwrap(),
+            b"metadata"
+        );
+        assert!(!metadata.output_rlib_path().unwrap().exists());
+        assert!(!metadata.output_cdylib_path(host).unwrap().unwrap().exists());
+        assert!(
+            !metadata
+                .output_staticlib_path(host)
+                .unwrap()
+                .unwrap()
+                .exists()
+        );
+        bundle.outputs.pop().unwrap();
+        let archive = bundle.outputs.pop().unwrap();
+        let err = super::write_artifacts(&parsed, &bundle, host, OutputDirWriters::StowOnly)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("missing library outputs"), "{err}");
+        assert!(!parsed.output_rlib_path().unwrap().exists());
+        bundle.outputs.push(archive);
+        super::write_artifacts(&parsed, &bundle, host, OutputDirWriters::StowOnly)
+            .await
+            .unwrap();
+        let alias = bundle.stable_alias_identity().unwrap();
+        for ext in ["rlib", "so", "a"] {
+            for name in ["expected", &alias] {
+                assert_eq!(
+                    std::fs::read(out.join(format!("libitoa-{name}.{ext}"))).unwrap(),
+                    ext.as_bytes()
+                );
+            }
+        }
     }
 
     /// `ParsedRustcArgs` fixture for the semantic-bundle test: an `itoa` lib

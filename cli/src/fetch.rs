@@ -713,6 +713,13 @@ fn finalize_bundle(
     }
     validate_sigstore_payload_paths(&manifest.sigstore_signatures)?;
     validate_output_file_names(&manifest)?;
+    let config = &manifest.config;
+    stow_types::bundle_schema::validate_library_outputs(
+        &config.crate_types,
+        &config.emit,
+        &config.outputs,
+    )
+    .map_err(|e| stow_types::stow_error!("{e}"))?;
     validate_declared_bundle_entries(&manifest, &files)?;
     validate_oci_manifest(&manifest, &files)?;
     unpack_outputs(&manifest, &mut files)?;

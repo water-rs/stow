@@ -278,7 +278,7 @@ fn planned_outputs(
             kind: OutputKind::Data,
         });
     }
-    if parsed.emit.contains("link") {
+    if parsed.emits_link() {
         let naming = Naming::of(parsed.target.as_deref().unwrap_or(host));
         for crate_type in &parsed.crate_types {
             let (file_name, kind) = match crate_type.as_str() {
@@ -325,7 +325,7 @@ fn build_script_run_path(
     host: &str,
 ) -> stow_types::error::Result<Option<PlannedOutput>> {
     let built_for_host = parsed.target.is_none();
-    let is_build_script = parsed.is_build_script() && parsed.emit.contains("link");
+    let is_build_script = parsed.is_build_script() && parsed.emits_link();
     let host_suffix = Naming::of(host).exe_suffix;
     let Some(out_dir) = parsed.out_dir.as_deref() else {
         return Ok(None);
@@ -503,6 +503,30 @@ mod tests {
                 out_dir.join("libserde-0123456789abcdef.rlib"),
             ]
         );
+    }
+
+    #[test]
+    fn mixed_library_links_by_default() {
+        let argv = args(&[
+            "--crate-name=ffi",
+            "src/lib.rs",
+            "--crate-type=rlib,cdylib,staticlib",
+            "--out-dir=/t/deps",
+        ]);
+        let parsed = ParsedRustcArgs::parse(&argv).unwrap();
+        for target in stow_types::api::CI_TARGET_TRIPLES {
+            let files = planned_outputs(&parsed, target).unwrap();
+            assert!(files.iter().all(|file| file.emit == "link"));
+            assert_eq!(
+                files.into_iter().map(|f| f.path).collect::<Vec<_>>(),
+                [
+                    parsed.output_rlib_path().unwrap(),
+                    parsed.output_cdylib_path(target).unwrap().unwrap(),
+                    parsed.output_staticlib_path(target).unwrap().unwrap(),
+                ],
+                "{target}"
+            );
+        }
     }
 
     #[test]
