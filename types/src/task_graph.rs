@@ -724,9 +724,7 @@ pub enum ContextIncoherence {
         /// Its target-side child.
         child: usize,
     },
-    /// The host-side node `owner` carries a self-twin edge to `twin`
-    /// although a native build shares the pair, or lacks one although
-    /// the build keeps the pair apart.
+    /// The host-side node lacks the target pin required by its dependencies.
     SelfTwin {
         /// The host-side node.
         owner: usize,
@@ -788,20 +786,11 @@ impl ContextIncoherence {
 ///   through host-side edges (`dedup_shadow_edges`);
 /// - a host-side node's target-side children are those twins and its own
 ///   twin, nothing else — a host unit links host units only;
-/// - a host-side node `X` whose twin the closure holds depends on it
-///   exactly when a native build keeps the pair apart
-///   (`self_twin_edges`): cargo shares the pair when both sides' raw
-///   dependencies pair up — each identical host-side dep with itself,
-///   and each host/target twin dep pair sharing in turn. Because the
-///   flat task graph merges a target node's raw dependencies with its
-///   shadow edges, non-shadow target-side children of the twin are
-///   definitely raw dependencies and must pair with a sharing host-side
-///   child of `X`, while shadow target-side children may be pure
-///   shadows or also raw dependencies (for example, a crate that
-///   declares the same dependency in both `[dependencies]` and
-///   `[build-dependencies]`). `twins_share_bounds` brackets both
-///   extremes so every graph `unit_graph` emits passes while any
-///   provably missing or spurious self-twin edge is caught.
+/// - a host-side node whose raw dependencies cannot share with
+///   its twin needs a self-twin edge. Even shareable libraries can
+///   require this pin for a shared build-script run. The flat graph
+///   omits run units, so the builder checks the exact pin against its
+///   Cargo projection before accepting any compiled output.
 ///
 /// `identity` keys a node without its side; `deps` pushes a node's
 /// direct dependencies. A cycle is not this check's to report, so an
@@ -928,7 +917,7 @@ pub fn context_incoherence_below<K: Ord>(
         })
         .collect();
 
-    let mut pairs = HashMap::<(usize, usize), ShareBounds>::new();
+    let mut pairs = HashMap::<(usize, usize), bool>::new();
     for at in 0..len {
         let shadows = &shadows_of[at];
         if let Some(&twin) = shadows.iter().find(|&&twin| !has(at, twin)) {
@@ -948,8 +937,9 @@ pub fn context_incoherence_below<K: Ord>(
                 child: order[child],
             });
         }
-        if let Some(own) = twin[at] {
-            let bounds = twins_share_bounds(
+        if let Some(own) = twin[at]
+            && !has(at, own)
+            && !twins_can_share(
                 at,
                 own,
                 &children,
@@ -958,39 +948,24 @@ pub fn context_incoherence_below<K: Ord>(
                 &host_twin,
                 &shadows_of,
                 &mut pairs,
-            );
-            let has_edge = has(at, own);
-            if (has_edge && bounds.must) || (!has_edge && !bounds.can) {
-                return Some(ContextIncoherence::SelfTwin {
-                    owner: order[at],
-                    twin: order[own],
-                });
-            }
+            )
+        {
+            return Some(ContextIncoherence::SelfTwin {
+                owner: order[at],
+                twin: order[own],
+            });
         }
     }
     None
 }
 
-/// Bounds on whether a native build shares `host` with its target-side
-/// twin `target`, read from the flat task graph.
-///
-/// Target-side children of `target` that also appear in `shadows[target]`
-/// may be raw dependencies, pure shadows, or both: `can` holds when some
-/// choice of those ambiguous edges makes cargo share the pair, and `must`
-/// holds when every choice does.
-#[derive(Clone, Copy)]
-struct ShareBounds {
-    can: bool,
-    must: bool,
-}
-
-/// Memoized [`ShareBounds`] for `(host, target)`. Both are local indexes;
-/// the closure is acyclic, so the recursion ends.
+/// Whether any assignment of ambiguous shadow edges lets the raw
+/// library dependencies share. A shadow can also be a normal dependency.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper over context_incoherence_below's precomputed local index slices"
 )]
-fn twins_share_bounds(
+fn twins_can_share(
     host: usize,
     target: usize,
     children: &[Vec<usize>],
@@ -998,8 +973,8 @@ fn twins_share_bounds(
     twin: &[Option<usize>],
     host_twin: &[Option<usize>],
     shadows: &[Vec<usize>],
-    pairs: &mut std::collections::HashMap<(usize, usize), ShareBounds>,
-) -> ShareBounds {
+    pairs: &mut std::collections::HashMap<(usize, usize), bool>,
+) -> bool {
     if let Some(&bounds) = pairs.get(&(host, target)) {
         return bounds;
     }
@@ -1011,68 +986,34 @@ fn twins_share_bounds(
     let host_children_match = children[target]
         .iter()
         .all(|&child| !host_side[child] || has(host, child));
-    let mut can = host_children_match;
-    let mut must = host_children_match;
-
-    // Every host-side child of `host` is a raw dependency of `host` and
-    // must pair with itself or a sharing target-side twin on `target`.
-    if can {
-        for &child in children[host].iter().filter(|&&child| host_side[child]) {
-            if has(target, child) {
-                continue;
-            }
-            let Some(child_twin) = twin[child].filter(|&target_child| has(target, target_child))
-            else {
-                can = false;
-                must = false;
-                break;
-            };
-            let child_bounds = twins_share_bounds(
-                child, child_twin, children, host_side, twin, host_twin, shadows, pairs,
-            );
-            can &= child_bounds.can;
-            must &= child_bounds.must && !is_shadow(target, child_twin);
-            if !can {
-                break;
-            }
-        }
-    }
-
-    // Non-shadow target-side children of `target` are definitely raw
-    // dependencies and must pair with a sharing host-side child of `host`.
-    // Shadow target-side children may also be raw dependencies (e.g. a
-    // crate declaring the same dep in both `[dependencies]` and
-    // `[build-dependencies]`), so an unshared shadow drops `must` without
-    // ruling out `can`.
-    if can {
-        for &child in children[target].iter().filter(|&&child| !host_side[child]) {
-            let shadowed = is_shadow(target, child);
-            if let Some(host_child) = host_twin[child].filter(|&host_child| has(host, host_child)) {
-                let child_bounds = twins_share_bounds(
-                    host_child, child, children, host_side, twin, host_twin, shadows, pairs,
-                );
-                if !shadowed {
-                    can &= child_bounds.can;
-                }
-                must &= child_bounds.must;
-            } else {
-                if !shadowed {
-                    can = false;
-                }
-                must = false;
-            }
-            if !can {
-                break;
-            }
-        }
-    }
-
-    let bounds = ShareBounds {
-        can,
-        must: can && must,
-    };
-    pairs.insert((host, target), bounds);
-    bounds
+    let can = host_children_match
+        && children[host]
+            .iter()
+            .copied()
+            .filter(|&child| host_side[child])
+            .all(|child| {
+                has(target, child)
+                    || twin[child].is_some_and(|other| {
+                        has(target, other)
+                            && twins_can_share(
+                                child, other, children, host_side, twin, host_twin, shadows, pairs,
+                            )
+                    })
+            })
+        && children[target]
+            .iter()
+            .copied()
+            .filter(|&child| !host_side[child] && !is_shadow(target, child))
+            .all(|child| {
+                host_twin[child].is_some_and(|other| {
+                    has(host, other)
+                        && twins_can_share(
+                            other, child, children, host_side, twin, host_twin, shadows, pairs,
+                        )
+                })
+            });
+    pairs.insert((host, target), can);
+    can
 }
 
 // The wire shape is the input nodes alone: computed digests and task

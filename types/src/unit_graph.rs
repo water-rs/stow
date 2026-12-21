@@ -161,7 +161,17 @@ pub fn task_graph(units: &[TaskUnit]) -> Result<TaskGraph> {
     for (node, shadows) in dedup_shadow_edges(units, &index)? {
         edges.entry(node).or_default().extend(shadows);
     }
-    for (host, target) in twins_kept_apart(units, &index)? {
+    for (host, target) in native_twins(units, &index, |host, shared| {
+        // A merged build-mode library has one run-custom-build dependency.
+        // In cargo check the libraries split by mode, but that same run
+        // still sees the target's promoted DEBUG. Pin the target in the
+        // host wrapper so a host-only build cannot supply this archive.
+        !shared
+            || host
+                .deps
+                .iter()
+                .any(|dep| dep.key.kind == TaskUnitKind::RunBuildScript)
+    })? {
         if !index.mints(host) || !index.mints(target) {
             continue;
         }
@@ -358,13 +368,15 @@ impl<'u> UnitIndex<'u> {
 /// A lib dep ref that names no unit in this resolve — a unit-source
 /// inconsistency, never a dropped edge.
 pub fn self_twin_edges(units: &[TaskUnit]) -> Result<Vec<(&TaskUnit, &TaskUnit)>> {
-    twins_kept_apart(units, &UnitIndex::new(units)?)
+    native_twins(units, &UnitIndex::new(units)?, |_, shared| !shared)
 }
 
-/// [`self_twin_edges`] over an index the caller already built.
-fn twins_kept_apart<'u>(
+/// Select native twins by their library sharing verdict. A task can
+/// need its twin for script execution even when the libraries merge.
+fn native_twins<'u>(
     units: &'u [TaskUnit],
     index: &UnitIndex<'u>,
+    select: impl Fn(&TaskUnit, bool) -> bool,
 ) -> Result<Vec<(&'u TaskUnit, &'u TaskUnit)>> {
     let mut memo = BTreeMap::new();
     let mut twins = Vec::new();
@@ -385,7 +397,7 @@ fn twins_kept_apart<'u>(
         if !same_features(unit, target) || !unit.profile.host_can_share_target(target.profile) {
             continue;
         }
-        if !twins_shareable(index, unit, target, &mut memo)? {
+        if select(unit, twins_shareable(index, unit, target, &mut memo)?) {
             twins.push((unit, target));
         }
     }
@@ -719,9 +731,7 @@ fn dedup_shadow_edges<'u>(
         }
         // The node's own target twin is pin-context dedup, not an edge:
         // the task already compiles that unit, so it must not pin it.
-        // The outcome-3 self-twin edge a host node carries when cargo
-        // keeps its own pair apart is a different edge —
-        // `self_twin_edges` adds it in `task_graph`.
+        // The host node’s own twin context is added in `task_graph`.
         shadows.remove(&node);
         extra_edges.entry(node).or_default().extend(shadows);
     }
@@ -892,9 +902,48 @@ mod tests {
         vec![x_h, x_t, dep_h, dep_t]
     }
 
+    #[test]
+    fn script_pin_changes_the_host_and_its_consumers_without_splitting_the_library() {
+        let rustc = WireRustcVersion::parse("1.99.1").unwrap();
+        let side = |side| {
+            let mut lib = crates_io_lib("psm", "0.1.32", side, &[]);
+            let mut run = lib.clone();
+            run.key.kind = TaskUnitKind::RunBuildScript;
+            lib.deps.push(dep_on(&run));
+            (lib, run)
+        };
+        let (host, run_h) = side(TaskUnitSide::Host);
+        let parent = with_lib_deps(
+            crates_io_lib("stacker", "0.1.25", TaskUnitSide::Host, &[]),
+            &[&host],
+        );
+        let mut units = vec![parent, host, run_h];
+        let single = resolved_task_graph(&units, &rustc).unwrap();
+        units.extend(<[TaskUnit; 2]>::from(side(TaskUnitSide::Target)));
+        let shared = resolved_task_graph(&units, &rustc).unwrap();
+        assert_eq!(super::self_twin_edges(&units).unwrap().len(), 0);
+        assert_eq!(check_coherence(&shared), None);
+        let id = |graph: &ResolvedTaskGraph, name: &str| {
+            let at = graph
+                .nodes()
+                .iter()
+                .position(|node| {
+                    node.identity.host_side && node.identity.crate_name.as_str() == name
+                })
+                .unwrap();
+            graph.task_id(at).unwrap().to_owned()
+        };
+        for name in ["psm", "stacker"] {
+            assert_ne!(id(&single, name), id(&shared, name));
+        }
+        units[3].features.push("other".into());
+        let different = resolved_task_graph(&units, &rustc).unwrap();
+        assert_eq!(id(&single, "psm"), id(&different, "psm"));
+    }
+
     /// stow#723: a same-feature twin pair whose lib dep lists pair up —
     /// recursively — is the pair cargo merges into one unit (outcome
-    /// 2), and the host node carries no self-twin edge.
+    /// 2). Without a script there is no self-twin edge.
     #[test]
     fn a_shareable_twin_pair_adds_no_self_edge() {
         let units = twin_scenario(&[], &[]);
@@ -1164,8 +1213,7 @@ mod tests {
     /// shadow edge regardless of whether the crate also lists that dep in
     /// `[dependencies]`. Both shapes emitted by `unit_graph` (with a
     /// self-twin edge when also a normal dep, without one when build-only)
-    /// must pass `context_incoherence_below`, while a spurious self-twin
-    /// edge on a definitely shareable pair is still rejected.
+    /// must pass `context_incoherence_below`.
     #[test]
     fn shadow_overlap_on_unshared_dep_is_coherent_both_ways() {
         let rustc = WireRustcVersion::parse("1.85.0").expect("rustc");
@@ -1236,31 +1284,5 @@ mod tests {
         )
         .expect("build-only resolve");
         assert_eq!(check_coherence(&build_only_graph), None);
-
-        // Spurious self-twin edge on a definitely shareable pair is still caught.
-        let plain_h = crates_io_lib("plain", "1.0.0", TaskUnitSide::Host, &[]);
-        let plain_t = crates_io_lib("plain", "1.0.0", TaskUnitSide::Target, &[]);
-        let plain_graph = resolved_task_graph(&[plain_h, plain_t], &rustc).expect("plain resolve");
-        assert_eq!(check_coherence(&plain_graph), None);
-        let host_idx = plain_graph
-            .nodes()
-            .iter()
-            .position(|node| node.identity.host_side)
-            .expect("host plain");
-        let target_idx = plain_graph
-            .nodes()
-            .iter()
-            .position(|node| !node.identity.host_side)
-            .expect("target plain");
-        let mut spurious_nodes = plain_graph.nodes().to_vec();
-        spurious_nodes[host_idx].dependencies.push(target_idx);
-        let spurious = ResolvedTaskGraph::resolve(spurious_nodes).expect("spurious resolve");
-        assert_eq!(
-            check_coherence(&spurious),
-            Some(crate::task_graph::ContextIncoherence::SelfTwin {
-                owner: host_idx,
-                twin: target_idx,
-            })
-        );
     }
 }
