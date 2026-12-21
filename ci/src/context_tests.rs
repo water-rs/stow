@@ -2110,12 +2110,9 @@ fn host_reached_md(raw: &[u8]) -> (usize, Option<u64>, Vec<String>) {
 /// debuginfo). In o3 the consumer additionally depends on `flags[std]`,
 /// so `md`'s host unit links `flags[]` while its target unit links
 /// `flags[std]` — cargo keeps them apart, and the host `md` unit
-/// retains `debuginfo=2` as a distinct unit. The o3 host task's id
-/// must differ from o1's (the self-twin edge re-mints it), its wrapper
-/// must pin the target twin, and in o1 and o3 the host task's compiled
-/// md unit — debuginfo and linked dependency units — must be the one
-/// the consumer's graph computes. In o2 the consumer's build reads the
-/// shared target unit, and the host task keeps o1's id.
+/// retains `debuginfo=2` as a distinct unit. All three contexts must
+/// reproduce the consumer's units. The shared script in o2 and the
+/// distinct dependencies in o3 each require their own host identity.
 #[test]
 #[allow(clippy::too_many_lines)] // one scenario per outcome; splitting hides the comparison
 fn outcome3_host_task_mints_a_distinct_id_and_verifies() {
@@ -2262,25 +2259,10 @@ fn outcome3_host_task_mints_a_distinct_id_and_verifies() {
             .await
             .unwrap_or_else(|error| panic!("{label} wrapper native build unit graph: {error}"));
             let wrapper = host_reached_md(&wrapper_native.raw_unit_graph);
-            if *label == "o2" {
-                // Outcome 2: the consumer's build-phase md is the shared
-                // unit the target task publishes; the host task compiles
-                // the weakened unit its check phase and no-twin consumers
-                // need, under the same id as o1.
-                assert_eq!(
-                    (wrapper.0, wrapper.1),
-                    (1, Some(0)),
-                    "o2: the host task compiles the weakened host md unit"
-                );
-            } else {
-                // Outcomes 1 and 3: the host task's own md unit is the
-                // consumer's — same sharing verdict, debuginfo and linked
-                // dependency units.
-                assert_eq!(
-                    wrapper, consumer,
-                    "{label}: the host task compiles the consumer's host md unit"
-                );
-            }
+            assert_eq!(
+                wrapper, consumer,
+                "{label}: the host task compiles the consumer's host md unit"
+            );
             let graphs = task::phase_unit_graphs(
                 cargo_home.path(),
                 &task,
@@ -2347,13 +2329,115 @@ fn outcome3_host_task_mints_a_distinct_id_and_verifies() {
             }
         }
         assert_eq!(
-            host_task_ids[0], host_task_ids[1],
-            "o1 and o2 mint the same host task id — outcome 2 keeps the plain identity"
+            host_task_ids.into_iter().collect::<BTreeSet<_>>().len(),
+            3,
+            "host-only, shared script, and distinct library dependencies must not alias"
         );
-        assert_ne!(
-            host_task_ids[0], host_task_ids[2],
-            "the outcome-3 self-twin edge re-mints the host task id"
+    });
+}
+
+#[test]
+fn scriptless_library_rejects_a_spurious_target_pin() {
+    let (cargo_home, reg) = registry_home();
+    let scratch = tempfile::tempdir().unwrap();
+    publish(
+        &reg,
+        &Fixture {
+            name: "plain",
+            version: "1.0.0",
+            deps: vec![],
+            build_deps: vec![],
+            features: &[],
+            proc_macro: false,
+        },
+    );
+    let deps = json!({"plain":"1"});
+    let path = consumer_project(scratch.path(), &deps, &deps);
+    let requests = resolve_requests(cargo_home.path(), &path);
+    let mut host = requests.into_iter().find(|r| r.host_side).unwrap();
+    assert_eq!(
+        host.dependency_subgraph.nodes,
+        [] as [stow_types::api::SubgraphNode; 0]
+    );
+    host.dependency_subgraph
+        .nodes
+        .push(stow_types::api::SubgraphNode {
+            crate_name: host.crate_name.clone(),
+            version: host.version.clone(),
+            features_json: host.features_json.clone(),
+            host_side: false,
+            profile: host.profile,
+            keys_apart: false,
+            deps: vec![],
+        });
+    host.dependency_subgraph.root_deps.push(0);
+    let task = payload_for(&host);
+    smol::block_on(async {
+        let (_root, workspace) = wrapper_workspace(&reg, &task).await;
+        let error = verify(cargo_home.path(), &task, &workspace)
+            .await
+            .expect_err("no shared script justifies the target pin");
+        assert!(
+            error.to_string().contains("different dependency context"),
+            "{error}"
         );
+    });
+}
+
+#[test]
+fn shared_script_pins_the_target_in_every_cargo_phase() {
+    let (cargo_home, reg) = registry_home();
+    let scratch = tempfile::tempdir().unwrap();
+    let fixture = Fixture {
+        name: "scripted",
+        version: "1.0.0",
+        deps: vec![],
+        build_deps: vec![],
+        features: &[],
+        proc_macro: false,
+    };
+    let mut manifest = fixture_manifest(&fixture, &[]);
+    manifest["package"]["build"] = json!("build.rs");
+    publish_manifest(&reg, &fixture, &manifest);
+    let resolve = |label: &str, deps: Value| {
+        let path = consumer_project(&scratch.path().join(label), &deps, &json!({"scripted":"1"}));
+        let requests = resolve_requests(cargo_home.path(), &path);
+        payload_for(
+            requests
+                .iter()
+                .find(|r| r.host_side && r.crate_name.as_str() == "scripted")
+                .unwrap(),
+        )
+    };
+    let single = resolve("single", json!({}));
+    let shared = resolve("shared", json!({"scripted":"1"}));
+    assert_ne!(single.task_id, shared.task_id);
+    assert_eq!(
+        single.dependency_subgraph.nodes,
+        [] as [stow_types::api::SubgraphNode; 0]
+    );
+    assert_eq!(shared.dependency_subgraph.nodes.len(), 1);
+    smol::block_on(async {
+        for task in [&single, &shared] {
+            let (_root, workspace) = wrapper_workspace(&reg, task).await;
+            let units = verify(cargo_home.path(), task, &workspace).await.unwrap();
+            assert_eq!(units.len(), 4);
+            let other = if task.task_id == single.task_id {
+                &shared
+            } else {
+                &single
+            };
+            let graphs = task::phase_unit_graphs(
+                cargo_home.path(),
+                task,
+                &workspace,
+                CargoSubcommand::Build,
+            )
+            .await
+            .unwrap();
+            task::verify_dependency_context(other, &graphs)
+                .expect_err("reject missing and extra target pins");
+        }
     });
 }
 

@@ -269,9 +269,15 @@ impl Inputs {
         (count, absent)
     }
 
-    /// Split after selecting historical offsets. Re-resolve only roots
-    /// whose dispatch wire would assign a different host to a dependency.
-    fn take_foreign_roots(&mut self, tree: &SubmissionTree) -> Result<Vec<BuildTaskPayload>> {
+    /// Split after selecting historical offsets. An old runner needs a new
+    /// host graph. A host dependency and its target shadow may also share
+    /// a script run that older graphs omitted. Resolve their consumers
+    /// again so Cargo decides which script contexts need a new identity.
+    fn take_changed_roots(
+        &mut self,
+        tree: &SubmissionTree,
+        changed_hosts_only: bool,
+    ) -> Result<Vec<BuildTaskPayload>> {
         let mut consumers = vec![Vec::new(); tree.nodes.len()];
         let mut pending = Vec::new();
         for (ix, node) in tree.nodes.iter().enumerate() {
@@ -280,7 +286,10 @@ impl Inputs {
                 .host_triple();
             for &dep in &node.deps {
                 let child = &tree.nodes[dep as usize];
-                if child.host_side && child.target.as_str() != host {
+                if child.host_side
+                    && (child.target.as_str() != host
+                        || (!changed_hosts_only && needs_script_resolution(tree, node, child)))
+                {
                     pending.push(ix);
                 }
                 consumers[dep as usize].push(ix);
@@ -612,13 +621,31 @@ fn resolve_changed(tasks: &[BuildTaskPayload], priority: i64) -> Result<Submissi
     SubmissionTree::from_enqueue_requests(SubmissionSource::Operations { priority }, &requests)
 }
 
+fn needs_script_resolution(
+    tree: &SubmissionTree,
+    parent: &SubmissionNode,
+    host: &SubmissionNode,
+) -> bool {
+    parent.deps.iter().any(|&other| {
+        let twin = &tree.nodes[other as usize];
+        !twin.host_side
+            && twin.crate_name == host.crate_name
+            && twin.version == host.version
+            && twin.features_json == host.features_json
+            && twin.target == host.target
+            && twin.rustc_version == host.rustc_version
+            && host.profile.host_can_share_target(twin.profile)
+            && !host.deps.contains(&other)
+    })
+}
+
 fn rebuild_trees(
     mut inputs: Inputs,
     priority: i64,
     changed_only: bool,
 ) -> Result<Vec<SubmissionTree>> {
     let original = inputs.tree(priority)?;
-    let tasks = inputs.take_foreign_roots(&original)?;
+    let tasks = inputs.take_changed_roots(&original, changed_only)?;
     let mut trees = Vec::new();
     if !changed_only {
         let kept = if tasks.is_empty() {
@@ -739,7 +766,7 @@ mod tests {
         }
         assert_eq!(inputs.batch(0, 2, BTreeSet::new()).0, 2);
         let original = inputs.tree(1).unwrap();
-        let moved = inputs.take_foreign_roots(&original).unwrap();
+        let moved = inputs.take_changed_roots(&original, true).unwrap();
         assert_eq!(moved.len(), 1);
         assert_eq!(moved[0].target.as_str(), "aarch64-unknown-linux-gnu");
         assert!(moved[0].verified_dependency_graph().is_err());
@@ -817,6 +844,49 @@ mod tests {
             .map(|&ix| &batch.nodes[ix as usize].task_id)
             .collect::<BTreeSet<_>>();
         assert_eq!(selected, expected.keys().skip(1).take(2).collect());
+    }
+
+    #[test]
+    fn script_context_resolves_consumers_with_both_sides_and_their_parents() {
+        let mut inputs = Inputs::default();
+        let mut index = prev_index(Vec::new(), 7);
+        index.header.target = TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let target = record_to_index_row(&record("aaaa1111"));
+        let mut host = target.clone();
+        host.unit_shape.side = stow_types::public_cache::UnitSide::Host;
+        let mut single = record_to_index_row(&record("bbbb2222"));
+        single.crate_name = "single".parse().unwrap();
+        single.output_instance = None;
+        single.dependency_task_ids = vec![index.row_task_id(&host).unwrap()];
+        let mut both = single.clone();
+        both.crate_name = "both".parse().unwrap();
+        both.dependency_task_ids
+            .push(index.row_task_id(&target).unwrap());
+        both.dependency_task_ids.sort();
+        let mut parent = single.clone();
+        parent.crate_name = "parent".parse().unwrap();
+        parent.dependency_task_ids = vec![index.row_task_id(&both).unwrap()];
+        index.rows.extend([target, host, single, both, parent]);
+        inputs.add(index).unwrap();
+        let tree = inputs.tree(1).unwrap();
+        assert_eq!(
+            inputs.take_changed_roots(&tree, true).unwrap(),
+            [] as [stow_types::api::BuildTaskPayload; 0]
+        );
+        let moved = inputs.take_changed_roots(&tree, false).unwrap();
+        assert_eq!(
+            moved
+                .iter()
+                .map(|t| t.crate_name.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["both", "parent"])
+        );
+        let kept = inputs.tree(1).unwrap();
+        assert_eq!(kept.roots.len(), 1);
+        assert_eq!(
+            kept.nodes[kept.roots[0] as usize].crate_name.as_str(),
+            "single"
+        );
     }
 
     #[test]
