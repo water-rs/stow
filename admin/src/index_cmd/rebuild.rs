@@ -19,8 +19,6 @@ use stow_types::trusted_builder::TrustedWorkflow;
 use super::{PullContext, SliceHistory};
 use crate::Edge;
 
-mod retirement;
-
 #[derive(Args)]
 pub struct RebuildArgs {
     #[arg(long)]
@@ -42,10 +40,7 @@ pub struct RebuildArgs {
     /// Revisit a submitted range for roots whose runner host changed.
     #[arg(long)]
     changed_hosts_only: bool,
-    /// Retire superseded ARM rows against a verified prior operations receipt.
-    #[arg(long, requires_all = ["changed_hosts_only", "limit"])]
-    retire_hosts: Option<String>,
-    /// Submit the verified tree or apply a verified retirement through operations.
+    /// Submit the verified tree through operations.
     #[arg(long, requires = "limit")]
     pub yes: bool,
 }
@@ -443,39 +438,8 @@ async fn recover(context: &PullContext, rustc: &WireRustcVersion, id: String) ->
     Ok(Inputs(BTreeMap::from([(id, node)])))
 }
 
-// A retirement must replay the original immutable graph, even when
-// recovery follows an earlier manifest for a missing dependency.
-struct Snapshots<'a> {
-    context: &'a PullContext,
-    retiring: bool,
-}
-
-impl Snapshots<'_> {
-    async fn read(
-        &self,
-        target: &TargetTriple,
-        rustc: &WireRustcVersion,
-        digest: &str,
-    ) -> Result<super::SliceManifest> {
-        if !self.retiring {
-            return self.context.linked(target, rustc, digest).await;
-        }
-        let pulled = stow_oci::pull_index_by_digest(&self.context.session, digest).await?;
-        if pulled.manifest_digest != digest {
-            return Err(stow_error!("retirement manifest differs from {digest}"));
-        }
-        self.context
-            .verify_manifest_signature(target, rustc, &pulled, super::Presence::Listed)
-            .await?;
-        Ok(super::SliceManifest {
-            index: retirement::original_graph(target, rustc, &pulled.bytes)?,
-            previous: pulled.previous,
-        })
-    }
-}
-
 async fn recover_missing(
-    source: &Snapshots<'_>,
+    context: &PullContext,
     rustc: &WireRustcVersion,
     inputs: &mut Inputs,
     mut previous: BTreeMap<TargetTriple, String>,
@@ -498,7 +462,7 @@ async fn recover_missing(
                 .iter()
                 .filter(|id| checked.insert((*id).clone()))
                 .cloned()
-                .map(|id| recover(source.context, rustc, id)),
+                .map(|id| recover(context, rustc, id)),
         )
         .buffer_unordered(super::RECORDS_PULL_CONCURRENCY);
         while let Some(recovered) = reads.try_next().await? {
@@ -528,7 +492,7 @@ async fn recover_missing(
         let mut history = futures_util::stream::iter(
             needed
                 .iter()
-                .map(|(target, digest)| source.read(target, rustc, digest)),
+                .map(|(target, digest)| context.linked(target, rustc, digest)),
         )
         .buffer_unordered(2);
         while let Some(snapshot) = history.try_next().await? {
@@ -648,12 +612,11 @@ fn resolve_changed(tasks: &[BuildTaskPayload], priority: i64) -> Result<Submissi
     SubmissionTree::from_enqueue_requests(SubmissionSource::Operations { priority }, &requests)
 }
 
-struct RebuildPlan {
-    trees: Vec<SubmissionTree>,
-    former: Vec<String>,
-}
-
-fn rebuild_trees(mut inputs: Inputs, priority: i64, changed_only: bool) -> Result<RebuildPlan> {
+fn rebuild_trees(
+    mut inputs: Inputs,
+    priority: i64,
+    changed_only: bool,
+) -> Result<Vec<SubmissionTree>> {
     let original = inputs.tree(priority)?;
     let tasks = inputs.take_foreign_roots(&original)?;
     let mut trees = Vec::new();
@@ -678,10 +641,7 @@ fn rebuild_trees(mut inputs: Inputs, priority: i64, changed_only: bool) -> Resul
         tree.ensure_closure_agreement()?;
         tree.ensure_context_coherence()?;
     }
-    Ok(RebuildPlan {
-        trees,
-        former: tasks.into_iter().map(|task| task.task_id).collect(),
-    })
+    Ok(trees)
 }
 
 pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
@@ -697,15 +657,11 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
     let mut selection = Selection::new(args.bundles)?;
     let context = PullContext::connect_in(&rustc, IndexChannel::Live).await?;
     let mut inputs = Inputs::default();
-    let source = Snapshots {
-        context: &context,
-        retiring: args.retire_hosts.is_some(),
-    };
     // Keep at most two decoded snapshots resident while projecting the graph.
     let mut snapshots = futures_util::stream::iter(
         manifests
             .iter()
-            .map(|(target, digest)| source.read(target, &rustc, digest)),
+            .map(|(target, digest)| context.linked(target, &rustc, digest)),
     )
     .buffer_unordered(2);
     let mut previous = BTreeMap::new();
@@ -721,9 +677,9 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
         args.limit.map_or(usize::MAX, std::num::NonZeroUsize::get),
         selection.ensure_complete()?,
     );
-    recover_missing(&source, &rustc, &mut inputs, previous, &absent).await?;
+    recover_missing(&context, &rustc, &mut inputs, previous, &absent).await?;
     inputs.restore_spellings(explicit);
-    let RebuildPlan { trees, former } = tokio::task::spawn_blocking(move || {
+    let trees = tokio::task::spawn_blocking(move || {
         rebuild_trees(inputs, args.priority, args.changed_hosts_only)
     })
     .await
@@ -731,26 +687,6 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
     let roots: usize = trees.iter().map(|tree| tree.roots.len()).sum();
     let nodes: usize = trees.iter().map(|tree| tree.nodes.len()).sum();
     let bodies = SubmissionTree::into_bodies(&trees, stow_types::api::REQUEST_BODY_LIMIT_BYTES)?;
-    if let Some(receipt) = args.retire_hosts {
-        let [tree] = trees.as_slice() else {
-            return Err(stow_error!("expected one changed-host tree"));
-        };
-        let submitted = bodies.iter().flatten().map(|piece| piece.nodes.len()).sum();
-        let batch = retirement::Batch {
-            rustc: &rustc,
-            manifests: &manifests,
-            offset: args.offset,
-            limit: args
-                .limit
-                .ok_or_else(|| stow_error!("missing batch limit"))?
-                .get(),
-            priority: args.priority,
-            total,
-            batches: bodies.len(),
-            submitted,
-        };
-        return retirement::run(edge, serde_json::from_str(&receipt)?, &batch, former, tree).await;
-    }
     let (outcome, preview) = if let Some(edge) = edge {
         (
             Some(crate::projects::submit_bodies(edge, &bodies).await?),
