@@ -280,7 +280,8 @@ check_children_alive() {
 # what this lane tests.
 isolated_env() {
     local name
-    local -a dropped=(-u CARGO_TARGET_DIR)
+    # cargo clean removes both directories, including a separate build tree.
+    local -a dropped=(-u CARGO_TARGET_DIR -u CARGO_BUILD_BUILD_DIR)
     for name in $(compgen -e); do
         case "$name" in
             CARGO_PROFILE_*) dropped+=(-u "$name") ;;
