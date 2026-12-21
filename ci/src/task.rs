@@ -43,6 +43,7 @@ const STOW_PROBE_FORBIDDEN_PATH_ENV: &str = "STOW_PROBE_FORBIDDEN_PATH";
 
 pub struct BuildWorkspace {
     _tempdir: Option<TempDir>,
+    _mirror_lock: Option<std::fs::File>,
     manifest_path: PathBuf,
     workspace_root: PathBuf,
     capture_dir: PathBuf,
@@ -133,6 +134,7 @@ pub async fn create_workspace(
 
     Ok(BuildWorkspace {
         _tempdir: tempdir,
+        _mirror_lock: None,
         manifest_path,
         workspace_root,
         capture_dir,
@@ -151,6 +153,7 @@ pub const fn resolution_build_workspace(
 ) -> BuildWorkspace {
     BuildWorkspace {
         _tempdir: None,
+        _mirror_lock: None,
         manifest_path,
         workspace_root,
         capture_dir: PathBuf::new(),
@@ -2668,7 +2671,10 @@ async fn stabilize_workspace(
         })?
         .to_path_buf();
     let mirror_key_owned = mirror_key.clone();
-    let stable_root = smol::unblock(move || {
+    let workspace_mirror::LockedMirror {
+        root: stable_root,
+        lock,
+    } = smol::unblock(move || {
         workspace_mirror::materialize_workspace(&source_root, &mirror_key_owned)
     })
     .await?;
@@ -2689,6 +2695,7 @@ async fn stabilize_workspace(
 
     Ok(BuildWorkspace {
         _tempdir: None,
+        _mirror_lock: Some(lock),
         manifest_path: stable_root.join(manifest_relative),
         workspace_root: stable_root,
         capture_dir,
@@ -3106,31 +3113,73 @@ mod tests {
         );
     }
 
+    async fn prepare_mirror(task: &BuildTaskPayload) -> stow_types::error::Result<BuildWorkspace> {
+        let dir = TempDir::new().expect("source workspace");
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("Cargo.toml"), wrapper_manifest(task).unwrap()).unwrap();
+        let workspace = BuildWorkspace {
+            _tempdir: Some(dir),
+            _mirror_lock: None,
+            manifest_path: root.join("Cargo.toml"),
+            workspace_root: root,
+            capture_dir: PathBuf::new(),
+            bundled_lockfile: None,
+        };
+        super::stabilize_workspace(
+            workspace,
+            &crate::workspace_mirror::MirrorTaskKey {
+                task_id: task.task_id.clone(),
+                preserve_lockfile: task.preserve_lockfile,
+            },
+        )
+        .await
+    }
+
+    #[test]
+    fn same_node_holds_the_capture_mirror_until_staging_finishes() {
+        smol::block_on(async {
+            use fs2::FileExt;
+            let namespace = TempDir::new().unwrap();
+            let mut task = task_with_features(&[]);
+            task.task_id = namespace.path().display().to_string();
+            let first = prepare_mirror(&task).await.unwrap();
+            let root = first.workspace_root().to_owned();
+            let snapshot = first.capture_dir().join("live-output.rmeta");
+            std::fs::write(&snapshot, b"active capture").unwrap();
+            let other = crate::workspace_mirror::open_mirror_probe(&root);
+            assert_eq!(
+                other.try_lock_exclusive().unwrap_err().raw_os_error(),
+                fs2::lock_contended_error().raw_os_error()
+            );
+            assert_eq!(std::fs::read(&snapshot).unwrap(), b"active capture");
+            drop(first);
+            other.try_lock_exclusive().unwrap();
+            FileExt::unlock(&other).unwrap();
+
+            let second = prepare_mirror(&task).await.unwrap();
+            assert_eq!(second.workspace_root(), root);
+            assert!(!snapshot.exists());
+            assert_eq!(
+                other.try_lock_exclusive().unwrap_err().raw_os_error(),
+                fs2::lock_contended_error().raw_os_error()
+            );
+            drop(second);
+            std::fs::write(root.join("target"), b"not a directory").unwrap();
+            let Err(error) = prepare_mirror(&task).await else {
+                panic!("phase directory cleanup must fail on a regular file");
+            };
+            assert!(
+                error.to_string().contains("remove existing target dir"),
+                "{error}"
+            );
+            other.try_lock_exclusive().unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
     #[test]
     fn distinct_node_profiles_preserve_each_others_capture_snapshots() {
         smol::block_on(async {
-            async fn prepare(task: &BuildTaskPayload) -> BuildWorkspace {
-                let dir = TempDir::new().expect("source workspace");
-                let root = dir.path().to_path_buf();
-                std::fs::write(root.join("Cargo.toml"), wrapper_manifest(task).unwrap()).unwrap();
-                let workspace = BuildWorkspace {
-                    _tempdir: Some(dir),
-                    manifest_path: root.join("Cargo.toml"),
-                    workspace_root: root,
-                    capture_dir: PathBuf::new(),
-                    bundled_lockfile: None,
-                };
-                super::stabilize_workspace(
-                    workspace,
-                    &crate::workspace_mirror::MirrorTaskKey {
-                        task_id: task.task_id.clone(),
-                        preserve_lockfile: task.preserve_lockfile,
-                    },
-                )
-                .await
-                .expect("prepare stable workspace")
-            }
-
             let namespace = TempDir::new().expect("test namespace");
             let mut dev = task_with_features(&[]);
             dev.task_id = format!("{}-dev", namespace.path().display());
@@ -3142,10 +3191,10 @@ mod tests {
                 wrapper_manifest(&release).unwrap()
             );
 
-            let first = prepare(&dev).await;
+            let first = prepare_mirror(&dev).await.unwrap();
             let snapshot = first.capture_dir().join("live-output.rmeta");
             std::fs::write(&snapshot, b"first node output").unwrap();
-            let second = prepare(&release).await;
+            let second = prepare_mirror(&release).await.unwrap();
             let survived = std::fs::read(&snapshot);
             let distinct = first.workspace_root() != second.workspace_root();
             std::fs::remove_dir_all(first.workspace_root()).unwrap();
@@ -4268,6 +4317,7 @@ checksum = "33"
         let tools_dir = TempDir::new().expect("tools dir");
         let workspace = BuildWorkspace {
             _tempdir: None,
+            _mirror_lock: None,
             manifest_path: root.join("Cargo.toml"),
             workspace_root: root.to_path_buf(),
             capture_dir,
@@ -4855,6 +4905,7 @@ checksum = "33"
 
             let workspace = BuildWorkspace {
                 _tempdir: None,
+                _mirror_lock: None,
                 manifest_path: workspace_root.path().join("Cargo.toml"),
                 workspace_root: workspace_root.path().to_path_buf(),
                 capture_dir: workspace_root.path().join(".stow-rustc-capture"),
