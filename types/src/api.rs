@@ -2684,6 +2684,10 @@ fn pack_part_shares(
 /// row outside its transition domain.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct QueueSelector {
+    /// Fence a signed output repair to a single completed run on the retry route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<u64>, minimum = 1)]
+    pub completed_run: Option<std::num::NonZeroU64>,
     /// Explicit task ids.
     #[serde(default)]
     pub task_ids: Vec<String>,
@@ -3943,6 +3947,16 @@ mod tests {
     use crate::artifact::ArtifactKind;
     use crate::identity::{DependencyCMetadataJson, FeaturesJson};
     use crate::index::ArtifactIndexRow;
+
+    #[test]
+    fn retry_missing_requires_a_nonzero_run_and_leaves_ordinary_selectors_unset() {
+        let mut wire = serde_json::to_value(super::QueueSelector::default()).unwrap();
+        assert!(wire.get("completed_run").is_none());
+        let selector: super::QueueSelector = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(selector.completed_run, None);
+        wire["completed_run"] = 0.into();
+        assert!(serde_json::from_value::<super::QueueSelector>(wire).is_err());
+    }
 
     fn freeze_trip(fleet: bool, target: bool) -> super::DispatchFreezeTrip {
         super::DispatchFreezeTrip {
@@ -7834,8 +7848,14 @@ pub struct ScriptMigrationReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MutationKind {
-    /// Re-queue a terminal task.
+    /// Re-queue a failed task.
     Retry,
+    /// Retry an unpublished completion after the operator verifies a signed gap.
+    RetryMissing {
+        /// Only this completion may be reopened, including on log replay.
+        #[schema(value_type = u64, minimum = 1)]
+        run_id: std::num::NonZeroU64,
+    },
     /// Drop a pending task.
     Cancel,
     /// Move a task to the human lane.

@@ -4053,9 +4053,13 @@ impl Graph {
         Ok(())
     }
 
+    fn matches_completion(&self, ix: u32, run_id: std::num::NonZeroU64) -> bool {
+        self.node(ix).status == Status::Completed && self.run_id_of(ix) == run_id.get()
+    }
+
     /// Operator mutations over explicit task ids. Returns the rows
     /// affected; each verb's own status/lane predicate bounds its
-    /// domain, so a selector can only narrow it — `retry` revives only
+    /// domain, so a selector can only narrow it — ordinary `retry` revives only
     /// `failed` rows, `cancel` fails only live ones, `promote` moves
     /// only pending miss-lane rows, `purge` removes only terminal ones.
     pub fn mutate(
@@ -4076,6 +4080,14 @@ impl Graph {
             }
             // `rose` — the node left `failed`; `fell` — it entered it.
             let (changed, rose, fell) = match op {
+                MutationKind::RetryMissing { run_id }
+                    if task_ids.len() == 1 && self.matches_completion(ix, run_id) =>
+                {
+                    // A covering index report moves the node out of Completed
+                    // or frees it. Preserve its state slot, rank and edges.
+                    self.reset_completion(ix, FIRST_ATTEMPT);
+                    (true, false, false)
+                }
                 MutationKind::Retry if status == Status::Failed => {
                     self.set_status(ix, Status::Pending);
                     self.edit_extra(ix, |extra| {
@@ -4743,16 +4755,20 @@ impl Graph {
         if self.node(ix).status != Status::Completed {
             return false;
         }
-        self.set_status(ix, Status::Pending);
-        let slot = self.node(ix).state;
-        let dispatch_attempts = self.dispatch_attempts_of(ix);
-        self.extras.remove(&slot);
-        self.edit_extra(ix, |extra| {
-            extra.attempt = 0;
-            extra.dispatch_attempts = dispatch_attempts;
-        });
+        self.reset_completion(ix, 0);
         self.refresh_ready(ix);
         true
+    }
+
+    fn reset_completion(&mut self, ix: u32, attempt: u8) {
+        self.set_status(ix, Status::Pending);
+        self.edit_extra(ix, |extra| {
+            *extra = Extra {
+                dispatch_attempts: extra.dispatch_attempts,
+                attempt,
+                ..Extra::default()
+            };
+        });
     }
 
     /// The earliest expiry among currently in-flight leases, clamped to
@@ -6045,8 +6061,12 @@ impl Graph {
                 .task_ids
                 .iter()
                 .filter(|id| {
-                    self.node_ix(id)
-                        .is_some_and(|ix| self.node(ix).status.has_state())
+                    self.node_ix(id).is_some_and(|ix| match op {
+                        stow_types::api::MutationKind::RetryMissing { run_id } => {
+                            self.matches_completion(ix, run_id)
+                        }
+                        _ => self.node(ix).status.has_state(),
+                    })
                 })
                 .cloned()
                 .collect());
@@ -9493,6 +9513,33 @@ pub(super) mod tests {
 
     /// Edges onto one leaf: more than the reverse index's rebuild floor.
     const REBUILD_PROBE: usize = 9_000;
+
+    #[test]
+    fn retry_missing_cannot_revive_a_published_or_newer_run() {
+        use stow_types::api::MutationKind;
+        let mut graph = Graph::default();
+        graph.merge(&solo(), 0).unwrap();
+        let ids = [id("solo")];
+        let retry = MutationKind::RetryMissing {
+            run_id: std::num::NonZeroU64::new(41).unwrap(),
+        };
+        for (run, now) in [(41, 1_000), (42, 100_000)] {
+            let claim = graph.claim(&claim_settings(45, 16), now, u32::MAX).unwrap();
+            assert_eq!(claim.len(), 1);
+            assert!(graph.bind(&ids[0], claim[0].generation, run, now + 1));
+            assert_eq!(graph.mutate(retry, &ids, now + 2), 0);
+            graph.run_finished(&ids[0], completion(run, true, false, None), now + 3);
+            assert_eq!(status_of(&graph, "solo"), Some(Status::Completed));
+            if run == 41 {
+                let mut published = round_trip(&graph);
+                publish(&mut published, "solo");
+                assert_eq!(published.mutate(retry, &ids, now + 4), 0);
+                assert_eq!(graph.mutate(retry, &ids, now + 4), 1);
+            }
+        }
+        assert_eq!(graph.mutate(retry, &ids, 200_000), 0);
+        assert_eq!(status_of(&graph, "solo"), Some(Status::Completed));
+    }
 
     #[test]
     fn completion_without_binding_parks_and_applies_on_bind() {

@@ -669,6 +669,46 @@ enum Presence {
     Listed,
 }
 
+pub async fn verify_missing_output(
+    task: &stow_types::api::QueueTask,
+    build: stow_types::records::BuildRun,
+    key: &str,
+) -> stow_types::error::Result<()> {
+    let context = PullContext::connect(&task.rustc_version).await?;
+    let tag = stow_types::records::records_tag(task.rustc_version.as_str(), &task.task_id, build);
+    let (slice, records) = tokio::try_join!(
+        context.live(&task.target, &task.rustc_version),
+        context.records(&tag)
+    )?;
+    let (target, rustc, owner) = script_owner(&tag, &records)?;
+    if owner != task.task_id || target != task.target || rustc != task.rustc_version {
+        return Err(stow_error!(
+            "signed run {tag} does not match {}",
+            task.task_id
+        ));
+    }
+    let signed = slice.ok_or_else(|| stow_error!("no live signed slice for {}", task.task_id))?;
+    require_missing_output(&signed.index, &task.task_id, key)
+}
+
+fn require_missing_output(
+    index: &ArtifactIndex,
+    task_id: &str,
+    key: &str,
+) -> stow_types::error::Result<()> {
+    if !index
+        .outputs
+        .missing
+        .get(task_id)
+        .is_some_and(|keys| keys.contains_key(key))
+    {
+        return Err(stow_error!(
+            "signed slice does not record missing key {key} for {task_id}"
+        ));
+    }
+    Ok(())
+}
+
 /// One published manifest of a slice: its verified index, and the
 /// manifest it replaced on the slice's tag (`None` on a first push).
 struct SliceManifest {
@@ -3929,6 +3969,28 @@ mod tests {
     fn delta_base(slice: &SliceExport) -> ArtifactIndex {
         let base = slice.prev.as_ref().expect("previous index");
         ArtifactIndex::decode(&base.encoded).unwrap()
+    }
+
+    #[test]
+    fn retry_missing_requires_the_exact_owner_and_key() {
+        let mut index = prev_index(Vec::new(), 1);
+        let key = "c".repeat(64);
+        let task = "owner";
+        let output = stow_types::index::TaskOutput {
+            bundle_digest: stow_types::registry::sha256_digest(b"withdrawn"),
+            invocation: stow_types::public_cache::UnitInvocation::Native,
+        };
+        index
+            .outputs
+            .missing
+            .entry(task.to_owned())
+            .or_default()
+            .insert(key.clone(), output);
+        assert!(require_missing_output(&index, task, &key).is_ok());
+        assert!(require_missing_output(&index, "other", &key).is_err());
+        assert!(require_missing_output(&index, task, &"d".repeat(64)).is_err());
+        index.outputs.missing.clear();
+        assert!(require_missing_output(&index, task, &key).is_err());
     }
 
     pub(super) fn prev_index(rows: Vec<ArtifactIndexRow>, generation: i64) -> ArtifactIndex {
