@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0](https://github.com/water-rs/stow/compare/v0.29.0...v0.30.0) - 2026-12-22
+
+### Fixed
+
+- *(stow-types)* [**breaking**] migrate queued roots to shared build-script identities
+
 ## [0.29.0](https://github.com/water-rs/stow/compare/v0.28.6...v0.29.0) - 2026-12-21
 
 ### Fixed
