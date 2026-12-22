@@ -513,12 +513,7 @@ impl QueueProbe for EdgeReconcileClient<'_> {
         }
         let selector = QueueSelector {
             task_ids: task_ids.to_vec(),
-            status: None,
-            target: None,
-            crate_name: None,
-            rustc_version: None,
-            older_than_secs: None,
-            limit: None,
+            ..QueueSelector::default()
         };
         let path = queue::selector_path(&selector)?;
         self.0.get_json(&path).await

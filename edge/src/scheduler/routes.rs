@@ -768,6 +768,17 @@ pub(super) async fn mutate(
     actor: Option<&str>,
     now: i64,
 ) -> Result<u32, QueueError> {
+    let op = match selector.completed_run {
+        Some(run_id) if op == MutationKind::Retry && selector.task_ids.len() == 1 => {
+            MutationKind::RetryMissing { run_id }
+        }
+        Some(_) => {
+            return Err(QueueError::Invariant(
+                "a completed run requires retry with one exact task id".into(),
+            ));
+        }
+        None => op,
+    };
     let task_ids = with_digests(graph, db, &SelectedIds { op, selector, now }).await?;
     let events: Vec<_> = task_ids
         .chunks(MUTATE_PART_IDS)
@@ -2109,6 +2120,103 @@ mod eviction_tests {
             .task_id
             .clone();
         (tree, original, cdylib)
+    }
+
+    #[tokio::test]
+    async fn retry_missing_replays_once_and_preserves_rank_and_dependency_gates() {
+        use stow_types::api::QueueTaskStatus;
+        let db = test_db::memory_db().await.unwrap();
+        let owner = wake(&db).await;
+        let cell = owner.loaded().unwrap();
+        let (fixture, request) = crate::scheduler::drives::script_pair().unwrap();
+        let tree =
+            SubmissionTree::from_enqueue_requests(fixture.source, &[request.replacement.unwrap()])
+                .unwrap();
+        commit_trees(cell, &db, &[tree], None, HOST_NOW_MS)
+            .await
+            .unwrap();
+        let now = HOST_NOW_MS + 10_000;
+        let claims = claim_pass(cell, &db, &settings(), now, 2).await.unwrap();
+        let [claim] = claims.as_slice() else {
+            panic!("only the leaf can run")
+        };
+        let task_id = claim.task_id.clone();
+        let binding = stow_types::api::DispatchBinding {
+            task_id: task_id.clone(),
+            generation: claim.generation,
+            run_id: "42".into(),
+        };
+        settle_dispatch(cell, &db, vec![binding], Vec::new(), now + 1)
+            .await
+            .unwrap();
+        let done = stow_types::api::WorkflowRunComplete {
+            task_id: task_id.clone(),
+            success: true,
+            error: None,
+            cancelled: false,
+            github_run_id: "42".into(),
+            github_run_attempt: 1,
+            source_failure: None,
+            generation: Some(claim.generation),
+        };
+        complete_run(cell, &db, &done, now + 2).await.unwrap();
+        let exact = QueueSelector {
+            task_ids: vec![task_id.clone()],
+            ..Default::default()
+        };
+        let before = list_tasks(cell, &db, &exact, now + 3)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(before.status, QueueTaskStatus::Completed);
+        let retry = async |selector: &QueueSelector| {
+            mutate(
+                cell,
+                &db,
+                MutationKind::Retry,
+                selector,
+                Some("ops"),
+                now + 4,
+            )
+            .await
+        };
+        assert_eq!(retry(&exact).await.unwrap(), 0);
+        let mut selector = exact.clone();
+        selector.completed_run = std::num::NonZeroU64::new(41);
+        assert_eq!(retry(&selector).await.unwrap(), 0);
+        selector.completed_run = std::num::NonZeroU64::new(42);
+        let mut broad = selector.clone();
+        broad.task_ids.push(task_id.clone());
+        assert!(retry(&broad).await.is_err());
+        broad.task_ids.clear();
+        assert!(retry(&broad).await.is_err());
+        assert!(
+            mutate(cell, &db, MutationKind::Cancel, &selector, None, now + 4)
+                .await
+                .is_err()
+        );
+        assert_eq!(retry(&selector).await.unwrap(), 1);
+        assert_eq!(retry(&selector).await.unwrap(), 0);
+        let replay = wake(&db).await;
+        for graph in [cell, replay.loaded().unwrap()] {
+            let after = list_tasks(graph, &db, &exact, now + 5)
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(after.status, QueueTaskStatus::Pending);
+            assert_eq!(after.github_run_id, None);
+            assert_eq!(before.first_requested_at, after.first_requested_at);
+            assert_eq!(before.value, after.value);
+            assert_eq!(before.lane, after.lane);
+            assert_eq!(before.demand, after.demand);
+            assert_eq!(before.dispatch_attempts, after.dispatch_attempts);
+        }
+        let next = claim_pass(replay.loaded().unwrap(), &db, &settings(), now + 120_000, 2)
+            .await
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].task_id, task_id);
+        assert!(next[0].generation > claim.generation);
     }
 
     #[tokio::test]

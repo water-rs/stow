@@ -32,6 +32,24 @@ pub enum QueueCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Retry a completed run whose signed output remains missing.
+    RetryMissing {
+        /// Exact owner in the signed target slice.
+        #[arg(long)]
+        task_id: String,
+        /// Original GitHub Actions run.
+        #[arg(long)]
+        run_id: std::num::NonZeroU64,
+        /// Attempt that published the signed records.
+        #[arg(long)]
+        run_attempt: std::num::NonZeroU32,
+        /// Compile key still missing from that owner.
+        #[arg(long)]
+        compile_key: String,
+        /// Apply the verified retry.
+        #[arg(long)]
+        yes: bool,
+    },
     /// List queue rows, newest transition first.
     List(ListArgs),
     /// Move `failed` rows back to `pending`, clearing the dispatch
@@ -109,6 +127,7 @@ fn parse_duration_secs(raw: &str) -> Result<u64, String> {
 impl SelectorArgs {
     fn selector(&self, limit: Option<u32>) -> stow_types::error::Result<QueueSelector> {
         Ok(QueueSelector {
+            completed_run: None,
             task_ids: self.task_ids.clone(),
             status: self.status,
             target: self
@@ -153,12 +172,92 @@ pub async fn run(edge: &Edge, args: QueueArgs, output: Output) -> stow_types::er
                 .map_err(|error| stow_error!("--rustc-version: {error}"))?;
             migrate_scripts(edge, task_ids, &version, split_local, yes, output).await
         }
+        QueueCommand::RetryMissing {
+            task_id,
+            run_id,
+            run_attempt,
+            compile_key,
+            yes,
+        } => {
+            retry_missing(
+                edge,
+                task_id,
+                run_id,
+                run_attempt,
+                &compile_key,
+                yes,
+                output,
+            )
+            .await
+        }
         QueueCommand::List(args) => list(edge, args, output).await,
         QueueCommand::Retry(args) => mutate(edge, "retry", args, output).await,
         QueueCommand::Cancel(args) => mutate(edge, "cancel", args, output).await,
         QueueCommand::Promote(args) => mutate(edge, "promote", args, output).await,
         QueueCommand::Purge(args) => mutate(edge, "purge", args, output).await,
     }
+}
+
+#[derive(serde::Serialize)]
+struct MissingOutputPlan<'a> {
+    #[serde(flatten)]
+    selector: QueueSelector,
+    run_attempt: std::num::NonZeroU32,
+    compile_key: &'a str,
+}
+
+async fn retry_missing(
+    edge: &Edge,
+    task_id: String,
+    run_id: std::num::NonZeroU64,
+    run_attempt: std::num::NonZeroU32,
+    compile_key: &str,
+    yes: bool,
+    output: Output,
+) -> stow_types::error::Result<()> {
+    let ids = [task_id];
+    let rows = read_retained(edge, &ids).await?;
+    let task = &rows[0];
+    if task.status != QueueTaskStatus::Completed
+        || task.github_run_id.as_deref() != Some(run_id.to_string().as_str())
+    {
+        return Err(stow_error!(
+            "{} is not the completed run {run_id}",
+            task.task_id
+        ));
+    }
+    let build = stow_types::records::BuildRun {
+        run_id: run_id.get(),
+        run_attempt: run_attempt.get(),
+    };
+    crate::index_cmd::verify_missing_output(task, build, compile_key).await?;
+    let selector = QueueSelector {
+        task_ids: ids.into(),
+        completed_run: Some(run_id),
+        ..QueueSelector::default()
+    };
+    render::mutation(
+        output,
+        MissingOutputPlan { selector, run_attempt, compile_key },
+        |report: &render::Planned<MissingOutputPlan<'_>, QueueMutationResult>| {
+            format!(
+                "Retry {} from run {run_id} attempt {run_attempt} for missing key {compile_key}. {}",
+                task.task_id,
+                render::plan_footer(report.dry_run)
+            )
+        },
+        yes.then_some(async move |plan: &MissingOutputPlan<'_>| {
+            let result: QueueMutationResult =
+                edge.post_json("/api/v1/admin/queue/retry", &plan.selector).await?;
+            if result.affected != 1 {
+                return Err(stow_error!(
+                    "completion changed before retry of run {run_id}"
+                ));
+            }
+            Ok(result)
+        }),
+    )
+    .await
 }
 
 #[derive(serde::Serialize)]
