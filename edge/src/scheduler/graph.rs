@@ -7394,6 +7394,21 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn divergent_generated_inputs_do_not_block_other_feature_sets() {
+        let libffi = |features: &[&str]| {
+            let mut node = package("libffi-sys", semver::Version::new(4, 2, 2), features);
+            node.target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
+            node.task_id = minted_id(&node);
+            node
+        };
+        assert_only_excluded_claim_refused(
+            &libffi(&["std"]),
+            &libffi(&[]),
+            "unshareable generated inputs",
+        );
+    }
+
+    #[test]
     fn blake3_windows_archives_do_not_block_pure_builds() {
         let windows = |features: &[&str]| {
             let mut node = package("blake3", semver::Version::new(1, 8, 7), features);

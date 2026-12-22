@@ -2112,6 +2112,51 @@ mod eviction_tests {
     }
 
     #[tokio::test]
+    async fn divergent_generated_inputs_block_only_their_consumers_after_replay() {
+        use stow_types::api::QueueTaskStatus;
+        use stow_types::identity::{CrateName, CrateVersion, FeaturesJson};
+        let db = test_db::memory_db().await.unwrap();
+        let owner = wake(&db).await;
+        let graph = owner.loaded().unwrap();
+        let (fixture, request) = crate::scheduler::drives::script_pair().unwrap();
+        let mut root = request.replacement.unwrap();
+        root.host_side = false;
+        root.dependency_subgraph.nodes[1].deps.clear();
+        let node = &mut root.dependency_subgraph.nodes[0];
+        node.crate_name = CrateName::parse("libnghttp2-sys").unwrap();
+        node.version = CrateVersion::new(semver::Version::parse("0.1.13+1.68.1").unwrap());
+        node.features_json = FeaturesJson::default();
+        let tree = SubmissionTree::from_enqueue_requests(fixture.source, &[root]).unwrap();
+        let selector = QueueSelector {
+            task_ids: tree.nodes.iter().map(|n| n.task_id.clone()).collect(),
+            ..Default::default()
+        };
+        commit_trees(graph, &db, &[tree], Some("ops"), HOST_NOW_MS)
+            .await
+            .unwrap();
+        let now = HOST_NOW_MS + 10_000;
+        let claims = claim_pass(graph, &db, &settings(), now, u32::MAX)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert!(claims[0].task_id.starts_with("libc-"));
+        let replay = wake(&db).await;
+        for cell in [graph, replay.loaded().unwrap()] {
+            let rows = list_tasks(cell, &db, &selector, now).await.unwrap();
+            assert_eq!(rows.len(), 3);
+            let row = |name: &str| rows.iter().find(|r| r.crate_name.as_str() == name).unwrap();
+            assert_eq!(row("libc").status, QueueTaskStatus::Dispatched);
+            assert_eq!(row("libnghttp2-sys").status, QueueTaskStatus::Failed);
+            assert!(
+                row("libnghttp2-sys")
+                    .error
+                    .contains("unshareable generated inputs")
+            );
+            assert_eq!(row("cc").status, QueueTaskStatus::Blocked);
+        }
+    }
+
+    #[tokio::test]
     async fn script_migration_splits_only_unowned_roots_and_replays_children_unchanged() {
         use stow_types::api::{ScriptMigration, ScriptSplit};
         let (db, owner) = seeded().await;

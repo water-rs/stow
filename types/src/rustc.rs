@@ -466,6 +466,15 @@ impl ParsedRustcArgs {
         if embeds_build_paths(package, &version) {
             return Some(UncachedReason::EmbeddedBuildPaths);
         }
+        if let Some(rule) = generated_input_rule(package)
+            && rule.matches(
+                &version,
+                &self.features,
+                self.target.as_deref().unwrap_or(target),
+            )
+        {
+            return Some(UncachedReason::UnshareableGeneratedInputs);
+        }
         if package == "blake3"
             && blake3_windows_archives(
                 &version,
@@ -1425,6 +1434,8 @@ pub enum UncachedReason {
     EmbeddedBuildPaths,
     /// Repeated native builds produced conflicting archive bytes.
     NonReproducibleNativeArchives,
+    /// The build script generates divergent or non-portable files.
+    UnshareableGeneratedInputs,
     /// The registry identity does not identify a package version.
     InvalidRegistryVersion(String),
     /// The input file sits under neither a registry `src/` slot nor a
@@ -1476,6 +1487,55 @@ pub enum UncachedReason {
 
 fn checks_library_inputs(package: &str) -> bool {
     matches!(package, "ahash" | "blake3" | "cranelift-assembler-x64")
+        || generated_input_rule(package).is_some()
+}
+
+struct GeneratedInputRule {
+    target: &'static str,
+    versions: &'static [&'static str],
+    features: &'static [&'static str],
+}
+
+impl GeneratedInputRule {
+    fn matches<'a>(
+        &self,
+        version: &semver::Version,
+        features: impl IntoIterator<Item = &'a String>,
+        target: &str,
+    ) -> bool {
+        if target != self.target || !self.versions.contains(&version.to_string().as_str()) {
+            return false;
+        }
+        let mut actual = features.into_iter().map(String::as_str).collect::<Vec<_>>();
+        actual.sort_unstable();
+        actual == self.features
+    }
+}
+
+// Only these configurations failed repeated capture (stow#2159). Cargo
+// supplies package names and installed bundles can carry rustc spellings.
+fn generated_input_rule(package: &str) -> Option<GeneratedInputRule> {
+    let linux = "aarch64-unknown-linux-gnu";
+    let mac = "aarch64-apple-darwin";
+    let (target, versions, features): (_, &[&str], &[&str]) = match package {
+        "minify-html-common" | "minify_html_common" => (linux, &["0.0.3"], &[]),
+        "libssh2-sys" | "libssh2_sys" => (linux, &["0.3.3", "0.3.4"], &[]),
+        "libgit2-sys" | "libgit2_sys" => (linux, &["0.13.5+1.4.5"], &["vendored"]),
+        "curl-sys" | "curl_sys" => (linux, &["0.4.91+curl-8.22.0"], &["openssl-sys", "ssl"]),
+        "libffi-sys" | "libffi_sys" => (mac, &["4.2.2"], &["std"]),
+        "libnghttp2-sys" | "libnghttp2_sys" => (mac, &["0.1.13+1.68.1"], &[]),
+        "tikv-jemalloc-sys" | "tikv_jemalloc_sys" => (
+            mac,
+            &["0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"],
+            &["background_threads_runtime_support"],
+        ),
+        _ => return None,
+    };
+    Some(GeneratedInputRule {
+        target,
+        versions,
+        features,
+    })
 }
 
 // These releases expose the generated file list in the library. From
@@ -1525,6 +1585,11 @@ pub fn library_cache_exclusion<'a>(
 ) -> Option<&'static str> {
     if embeds_build_paths(package, version) {
         return Some("embeds temporary build paths");
+    }
+    if let Some(rule) = generated_input_rule(package) {
+        return rule
+            .matches(version, features, target)
+            .then_some("produces unshareable generated inputs");
     }
     if package == "blake3" {
         return blake3_windows_archives(version, features, target)
@@ -2955,6 +3020,95 @@ libfoo.d: src/lib.rs\n\
             parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
             UnitClass::Keyed { .. }
         )
+    }
+
+    #[test]
+    fn generated_input_exclusions_match_only_the_observed_library_configurations() {
+        let linux = "aarch64-unknown-linux-gnu";
+        let mac = "aarch64-apple-darwin";
+        for (target, package, version, features) in [
+            (linux, "minify-html-common", "0.0.3", "[]"),
+            (linux, "libssh2-sys", "0.3.3", "[]"),
+            (linux, "libssh2-sys", "0.3.4", "[]"),
+            (linux, "libgit2-sys", "0.13.5+1.4.5", r#"["vendored"]"#),
+            (
+                linux,
+                "curl-sys",
+                "0.4.91+curl-8.22.0",
+                r#"["ssl","openssl-sys"]"#,
+            ),
+            (mac, "libffi-sys", "4.2.2", r#"["std"]"#),
+            (mac, "libnghttp2-sys", "0.1.13+1.68.1", "[]"),
+            (
+                mac,
+                "tikv-jemalloc-sys",
+                "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
+                r#"["background_threads_runtime_support"]"#,
+            ),
+        ] {
+            let excluded = |name: &str, v: &str, flags: &str, platform: &str| {
+                super::stored_library_cache_exclusion(name, v, flags, platform)
+                    .unwrap()
+                    .is_some()
+            };
+            let name = crate::public_cache::canonical_crate_name(package);
+            assert!(excluded(package, version, features, target));
+            assert!(excluded(&name, version, features, target));
+            assert!(!excluded(
+                package,
+                version,
+                features,
+                "x86_64-unknown-linux-gnu"
+            ));
+            assert!(!excluded(
+                package,
+                version,
+                features,
+                if target == mac { linux } else { mac }
+            ));
+            let mut changed = semver::Version::parse(version).unwrap();
+            changed.build = semver::BuildMetadata::new("other").unwrap();
+            assert!(!excluded(package, &changed.to_string(), features, target));
+            let mut parsed = ParsedRustcArgs::parse(&args(&[
+                "--crate-name",
+                &name,
+                "--crate-type",
+                "rlib",
+                "-C",
+                "metadata=0102030405060708",
+                "--out-dir",
+                "target/debug/deps",
+                "src/lib.rs",
+            ]))
+            .unwrap();
+            parsed.features = serde_json::from_str(features).unwrap();
+            let class = |unit: &ParsedRustcArgs| {
+                unit.unit_class(
+                    Ok(crate::public_cache::UnitSource::CratesIo {
+                        package: package.into(),
+                        version: version.into(),
+                    }),
+                    false,
+                    target,
+                )
+            };
+            assert_eq!(
+                class(&parsed),
+                UnitClass::Uncached(UncachedReason::UnshareableGeneratedInputs)
+            );
+            let mut script = parsed.clone();
+            script.crate_name = "build_script_build".into();
+            script.crate_types = vec!["bin".into()];
+            assert!(matches!(class(&script), UnitClass::Keyed { .. }));
+            parsed.features.insert("extra".to_owned());
+            assert!(matches!(class(&parsed), UnitClass::Keyed { .. }));
+            assert!(!excluded(
+                package,
+                version,
+                &serde_json::to_string(&parsed.features).unwrap(),
+                target
+            ));
+        }
     }
 
     #[test]
