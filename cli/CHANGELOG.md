@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.2](https://github.com/water-rs/stow/compare/stow-cli/v0.27.1...stow-cli/v0.27.2) - 2026-12-22
+
+### Other
+
+- Merge pull request #2147 from water-rs/fix/fuse-descriptor-2146
+
 ## [0.27.1](https://github.com/water-rs/stow/compare/stow-cli/v0.27.0...stow-cli/v0.27.1) - 2026-12-22
 
 ### Other
