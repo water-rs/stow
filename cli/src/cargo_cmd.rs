@@ -5300,12 +5300,13 @@ fn render_upgrade_summary(analysis: &WorkspacePrediction) -> String {
     let mut lines = Vec::new();
     let upgraded_cached = predicted_cached_after_upgrades(analysis);
     lines.push(format!(
-        "stow found {} compatible upgrade candidates that can improve semantic cache coverage ({} / {} -> {} / {}).",
+        "Compatible upgrade candidates: {}. Projected direct dependency coverage: {} / {} -> {} / {} ({:.1}%).",
         analysis.candidates.len(),
         analysis.current_cached,
         analysis.current_total,
         upgraded_cached,
         analysis.current_total,
+        percentage(upgraded_cached, analysis.current_total),
     ));
     for candidate in analysis.candidates.iter().take(12) {
         lines.push(format!(
@@ -5351,25 +5352,8 @@ fn render_prediction_summary(analysis: &WorkspacePrediction) -> String {
             analysis.current_total,
             percentage(analysis.current_cached, analysis.current_total),
         ),
-        "    NOTE: 'index has rows for' is an upper bound — the runtime additionally requires the"
-            .to_owned(),
-        "    cached artifact's dependency_c_metadata_json to match the user's lockfile-resolved"
-            .to_owned(),
-        "    transitive graph. Serving is per unit: every covered unit is injected and the"
-            .to_owned(),
-        "    rest compile. For arbitrary projects, populate the cache with `stow-admin".to_owned(),
-        "    preheat top-binaries` against the matching binary lockfile.".to_owned(),
+        "    Index coverage is an upper bound. A cache hit also requires matching compiler inputs and dependency outputs.".to_owned(),
     ];
-
-    if !analysis.candidates.is_empty() {
-        let upgraded_cached = predicted_cached_after_upgrades(analysis);
-        lines.push(format!(
-            "  recommended compatible upgrades: {} / {} direct deps would gain cached artifacts ({:.1}%)",
-            upgraded_cached,
-            analysis.current_total,
-            percentage(upgraded_cached, analysis.current_total),
-        ));
-    }
 
     if !analysis.missing_current.is_empty() {
         lines.push("top currently uncached dependencies:".to_owned());
@@ -9796,9 +9780,11 @@ mod tests {
         assert_eq!(super::predicted_cached_after_upgrades(&already_cached), 18);
         let rendered = super::render_prediction_summary(&already_cached);
         assert!(
-            rendered.contains("18 / 18 direct deps would gain cached artifacts (100.0%)"),
-            "rendered summary must never exceed 100%: {rendered}"
+            rendered.contains("18 / 18 -> 18 / 18 (100.0%)"),
+            "{rendered}"
         );
+        assert!(!rendered.contains("would gain"));
+        assert!(!rendered.contains("top-binaries"));
 
         // (b) Transitive candidate (`depth > DIRECT_DEPENDENCY_DEPTH`) must NOT
         // inflate the direct-dep count.
@@ -9823,6 +9809,10 @@ mod tests {
             super::predicted_cached_after_upgrades(&uncovered_direct),
             18
         );
+
+        let summary = super::render_upgrade_summary(&uncovered_direct);
+        assert!(summary.contains("17 / 18 -> 18 / 18 (100.0%)"), "{summary}");
+        assert!(super::render_prediction_summary(&uncovered_direct).contains(&summary));
 
         // Duplicate candidates for the same uncovered direct package_key count
         // once, and mixed sets only count distinct uncovered direct deps.
