@@ -154,6 +154,11 @@ impl OwnNodeShapes {
         &self.library
     }
 
+    /// Whether the publisher's phase graphs include an own build script.
+    pub fn has_script(&self) -> bool {
+        !self.scripts.is_empty()
+    }
+
     /// The spellings the build script is owed under and the clause naming
     /// the graph that compiles it, for tests.
     #[cfg(test)]

@@ -1829,7 +1829,7 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
                 .await
                 .map_err(|error| error.wrap_err("publish-stage validation"));
         run.log_stage("publish-validation", started, result.is_ok());
-        let mut output = result?;
+        let (mut output, repairs) = result?;
         run.state.fixture_costs(&mut output.plan);
         // `stow-build build` exits non-zero when any cargo phase failed —
         // the outcome is binary: a build that reached here ran to
@@ -1848,6 +1848,7 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
         } else {
             stow_types::records::BuildRecords::default()
         };
+        repairs.verify(&records.artifacts)?;
         records.local_programs = output.programs.completed;
         records.rustc_full_version = Some(output.rustc_full_version);
         records.provisional = crate::task::provisional_build_from_env()?;
@@ -2744,6 +2745,27 @@ mod tests {
         }
     }
 
+    fn write_marker_layer(
+        state: &LocalServerState,
+        root: &std::path::Path,
+        task: &stow_types::api::BuildTaskPayload,
+        tag: &str,
+        bytes: Vec<u8>,
+    ) {
+        let digest = stow_types::registry::sha256_digest(&bytes);
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&blobs).expect("blobs dir");
+        std::fs::write(blobs.join(digest.replace(':', "_")), bytes).expect("layer");
+        let path = state.manifest_path(&task.rustc_version, tag);
+        std::fs::create_dir_all(path.parent().expect("manifest dir")).expect("manifests dir");
+        std::fs::write(
+            path,
+            serde_json::to_vec(&serde_json::json!({ "layers": [{ "digest": digest }] }))
+                .expect("manifest"),
+        )
+        .expect("marker");
+    }
+
     /// The early exit the mock mirrors production's: a `built-` marker
     /// over a record set short of a shape the node owes — the build
     /// script's explicit spelling — is no proof, so the run builds; over
@@ -2765,18 +2787,7 @@ mod tests {
         let mut plan = own_libraries(&task);
         plan.push(script(&task, UnitInvocation::Native, NATIVE_SCRIPT));
         let layer = |tag: &str, bytes: Vec<u8>| {
-            let digest = stow_types::registry::sha256_digest(&bytes);
-            let blobs = root.path().join("blobs");
-            std::fs::create_dir_all(&blobs).expect("blobs dir");
-            std::fs::write(blobs.join(digest.replace(':', "_")), bytes).expect("layer");
-            let path = state.manifest_path(&task.rustc_version, tag);
-            std::fs::create_dir_all(path.parent().expect("manifest dir")).expect("manifests dir");
-            std::fs::write(
-                path,
-                serde_json::to_vec(&serde_json::json!({ "layers": [{ "digest": digest }] }))
-                    .expect("manifest"),
-            )
-            .expect("marker");
+            write_marker_layer(&state, root.path(), &task, tag, bytes);
         };
         let marker = |plan: &[stow_types::upload_plan::PlannedArtifact]| {
             layer(
@@ -2806,6 +2817,18 @@ mod tests {
         assert!(state.records_exist(&task).await.expect("complete marker"));
         let records = records_for(&plan);
         let script = records.artifacts.last().unwrap();
+        index
+            .outputs
+            .scripts
+            .entry(task.task_id.clone())
+            .or_default()
+            .insert(
+                script.compile_key.clone(),
+                stow_types::index::TaskOutput {
+                    bundle_digest: stow_types::registry::sha256_digest(b"withdrawn"),
+                    invocation: script.unit_shape.invocation,
+                },
+            );
         for (key, digest, complete) in [
             ("missing".to_owned(), script.bundle_digest.clone(), false),
             (
@@ -2833,6 +2856,14 @@ mod tests {
             publish(&index);
             assert_eq!(state.records_exist(&task).await.unwrap(), complete);
         }
+        let mut impostor = records;
+        for row in &mut impostor.artifacts {
+            row.artifact_kind = stow_types::artifact::ArtifactKind::Rlib;
+        }
+        assert!(
+            !crate::marker_supplies_missing_keys(&task, &impostor, &index, index.header.channel())
+                .unwrap()
+        );
     }
 
     /// A seeded id at or below one the server already allocated, a

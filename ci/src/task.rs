@@ -3273,7 +3273,7 @@ mod tests {
 
         let error = smol::block_on(crate::consume::slices_for_task_with(
             &task,
-            false,
+            crate::consume::ScriptSlices::default(),
             |_, _| {
                 Box::pin(async {
                     Err(stow_types::stow_error!(

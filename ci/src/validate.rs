@@ -111,6 +111,36 @@ fn validate_generated_files(
     Ok(())
 }
 
+/// Only the verified owner slice supplies these keys and old digests.
+/// The final bundle digest is available after the upload plan is packed.
+#[derive(Debug)]
+pub struct ScriptRepairs(BTreeMap<String, String>);
+
+impl ScriptRepairs {
+    pub fn verify(
+        &self,
+        records: &[stow_types::api::ArtifactRecord],
+    ) -> stow_types::error::Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let policy = stow_types::records::Withdrawals::load()?;
+        for (key, old) in &self.0 {
+            if !records.iter().any(|record| {
+                record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript
+                    && record.compile_key == *key
+                    && record.bundle_digest != *old
+                    && !policy.excludes_record(record)
+            }) {
+                return Err(stow_types::stow_error!(
+                    "missing replacement for withdrawn script {key}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A planned artifact belongs to the task's own node, so it carries the
 /// profile the task was dispatched with.
 fn validate_profile(
@@ -150,7 +180,7 @@ pub fn validate_plan(
     consumed: &[ConsumedArtifact],
     index_slices: &[IndexSlice],
     programs: &crate::dep_scan::ProgramClaims,
-) -> stow_types::error::Result<()> {
+) -> stow_types::error::Result<ScriptRepairs> {
     if built_task != task {
         return Err(stow_types::stow_error!(
             "build output was produced for task {} but the publisher was dispatched for task {}",
@@ -252,8 +282,23 @@ pub fn validate_plan(
         }
     }
 
+    let repairs = crate::consume::missing_script_keys(task, index_slices);
+    for key in repairs.keys() {
+        if !plan.iter().any(|artifact| {
+            artifact.kind == stow_types::artifact::ArtifactKind::BuildScript
+                && artifact.crate_name == task.crate_name
+                && artifact.crate_version == task.version
+                && artifact.compile_key == *key
+        }) {
+            return Err(stow_types::stow_error!(
+                "task {} must republish missing build-script key {key}",
+                task.task_id
+            ));
+        }
+    }
     validate_coverage(task, plan, closure, consumed, programs)?;
-    validate_own_shapes(task, plan, closure, consumed, programs)
+    validate_own_shapes(task, plan, closure, consumed, programs)?;
+    Ok(ScriptRepairs(repairs))
 }
 
 /// The task's own node must be published whole: every shape the
@@ -887,7 +932,7 @@ pub mod tests {
             emit: row.emit.clone(),
             invocations: [stow_types::public_cache::UnitInvocation::Native].into(),
         };
-        let slices = [stow_cli::build_consume::IndexSlice {
+        let mut slices = [stow_cli::build_consume::IndexSlice {
             manifest_digest: Some(format!("sha256:{}", "1".repeat(64))),
             index: std::sync::Arc::new(stow_types::index::ArtifactIndex {
                 outputs: stow_types::index::TaskOutputs::default(),
@@ -921,7 +966,7 @@ pub mod tests {
         validate_plan(
             &task,
             &task,
-            &[library],
+            std::slice::from_ref(&library),
             &closure,
             &claims,
             &slices,
@@ -934,6 +979,72 @@ pub mod tests {
             error.to_string().contains("no build-phase artifact"),
             "{error}"
         );
+
+        let key = claims[0].compile_key.clone();
+        crate::consume::test_support::mark_script_missing(&mut slices[0], &task.task_id, &key);
+        let err = validate_plan(
+            &task,
+            &task,
+            &[library],
+            &closure,
+            &claims,
+            &slices,
+            &programs,
+        )
+        .expect_err("even a verified host hit cannot repair this owner's key");
+        assert!(
+            err.to_string()
+                .contains("must republish missing build-script key"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_cross_target_repair_requires_the_exact_script_even_without_claims() {
+        use stow_types::public_cache::UnitInvocation;
+        let task = nix_cross_task();
+        let closure =
+            closure(&[("nix", "0.31.3")]).with_own_shapes(owed(&task, &[UnitInvocation::Target]));
+        let mut slice = crate::consume::test_support::index_slice(Vec::new());
+        let index = std::sync::Arc::make_mut(&mut slice.index);
+        index.header.target = task.target.clone();
+        index.header.rustc_version = task.rustc_version.clone();
+        let rebuilt = script(&task, UnitInvocation::Target, NATIVE_SCRIPT);
+        crate::consume::test_support::mark_script_missing(
+            &mut slice,
+            &task.task_id,
+            &rebuilt.compile_key,
+        );
+        let check = |plan: &[PlannedArtifact]| {
+            validate_plan(
+                &task,
+                &task,
+                plan,
+                &closure,
+                &[],
+                std::slice::from_ref(&slice),
+                &crate::dep_scan::ProgramClaims::default(),
+            )
+        };
+        let mut plan = own_libraries(&task);
+        assert!(
+            check(&plan)
+                .unwrap_err()
+                .to_string()
+                .contains("must republish")
+        );
+        plan.push(rebuilt);
+        let repairs = check(&plan).expect("the owner supplies the exact script");
+        let mut records = records_for(&plan).artifacts;
+        let script = records.last_mut().unwrap();
+        script.output_instance = Some("a".repeat(64));
+        repairs.verify(&records).expect("fresh script");
+        records.last_mut().unwrap().bundle_digest = format!("sha256:{}", "e".repeat(64));
+        assert!(repairs.verify(&records).is_err());
+        records.pop();
+        assert!(repairs.verify(&records).is_err());
+        plan.last_mut().unwrap().compile_key = "f".repeat(64);
+        assert!(check(&plan).is_err());
     }
 
     /// The claim a build makes for having been served `row`.
@@ -1164,6 +1275,7 @@ pub mod tests {
             &[],
             &crate::dep_scan::ProgramClaims::default(),
         )
+        .map(|_| ())
     }
 
     #[test]
