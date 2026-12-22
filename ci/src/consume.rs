@@ -46,6 +46,15 @@ const PREFETCH_CONCURRENCY: usize = 16;
 /// Verified bundle digest by (slice target, compile key), exactly as staged on disk.
 pub type StagedBundles = BTreeMap<(String, String), String>;
 
+/// Which script records the phase needs in addition to pinned libraries.
+#[derive(Clone, Copy, Default)]
+pub struct ScriptSlices {
+    /// A host script can be served or was claimed as consumed.
+    pub host: bool,
+    /// Only the task's target slice records its outstanding script keys.
+    pub owner: bool,
+}
+
 /// What [`prefetch`] staged for the capture wrapper to serve: the read-only
 /// store the sandbox grant covers and the verified bundles it holds.
 #[derive(Default)]
@@ -58,23 +67,20 @@ pub struct Consumption {
     pub artifacts: StagedBundles,
 }
 
-/// The signed index slices this task's dependency nodes were published
-/// to: the task target's when a node sits on the target side, the host's
-/// when one sits on the host side — proc-macro and build-dependency units
-/// key for the host triple, so their rows live in the host slice, not the
-/// task target's. The scheduler dispatched the task only once every node
-/// was in its slice, so each slice named here exists, and one that cannot
-/// be read is an error; a task with no dependency nodes names none. Each
-/// is signature-verified inside [`build_consume::ensure_slice`] before a
-/// row is ever used.
+/// Fetch each signed dependency slice once. Scripts run on the host, but
+/// their repair obligations live in the owner's target slice even if the
+/// task has no target dependencies. A new target may have an empty index.
+///
+/// # Errors
+/// A slice that cannot be fetched or verified aborts the build.
 pub async fn slices_for_task(
     config: &ConsumeConfig,
     task: &BuildTaskPayload,
-    has_scripts: bool,
+    scripts: ScriptSlices,
     provisional: bool,
     rustc_full_version: &str,
 ) -> stow_types::error::Result<Vec<IndexSlice>> {
-    slices_for_task_with(task, has_scripts, |target, rustc_version| {
+    slices_for_task_with(task, scripts, |target, rustc_version| {
         let expected_full = rustc_full_version.to_owned();
         Box::pin(async move {
             if provisional {
@@ -98,7 +104,7 @@ pub async fn slices_for_task(
 /// real fetch produces needs no environment to reach the error path.
 pub async fn slices_for_task_with<'s>(
     task: &BuildTaskPayload,
-    has_scripts: bool,
+    scripts: ScriptSlices,
     fetch: impl Fn(
         String,
         String,
@@ -108,10 +114,10 @@ pub async fn slices_for_task_with<'s>(
 ) -> stow_types::error::Result<Vec<IndexSlice>> {
     let nodes = &task.dependency_subgraph.nodes;
     let mut targets = BTreeSet::new();
-    if nodes.iter().any(|node| !node.host_side) {
+    if scripts.owner || nodes.iter().any(|node| !node.host_side) {
         targets.insert(task.target.as_str().to_owned());
     }
-    if has_scripts || nodes.iter().any(|node| node.host_side) {
+    if scripts.host || nodes.iter().any(|node| node.host_side) {
         targets.insert(crate::task::compile_host(task).await?);
     }
     let rustc_version = task.rustc_version.as_str().to_owned();
@@ -197,15 +203,18 @@ async fn stage_candidates(
     provisional: bool,
     rustc_full_version: &str,
 ) -> stow_types::error::Result<Consumption> {
-    // Every slice named here holds a dependency the scheduler saw
-    // published before it dispatched the task, so failing to set
-    // consumption up is not a cold cache: building on would compile what
-    // the task was promised it would be served.
     let config = ConsumeConfig::load().wrap_err("load the cache-consumption config")?;
+    let owner = canonical_crate_name(task.crate_name.as_str());
     let slices = slices_for_task(
         &config,
         task,
-        !scripts.is_empty(),
+        ScriptSlices {
+            host: !scripts.is_empty(),
+            owner: scripts.iter().any(|script| {
+                canonical_crate_name(&script.crate_name) == owner
+                    && &script.version == task.version.as_semver()
+            }),
+        },
         provisional,
         rustc_full_version,
     )
@@ -217,7 +226,7 @@ async fn stage_candidates(
             local_programs.push(program.clone());
         }
     }
-    let candidates = candidates(&slices, &dependencies, scripts)?;
+    let candidates = candidates(&slices, &dependencies, scripts, task)?;
 
     // The prefetch pulls bundle blobs straight from GHCR by digest — the
     // offline-edge build never touches the byte path (stow#455). One
@@ -517,6 +526,32 @@ pub fn published_by_pinned_node(
     Ok(pinned.contains(&slice.index.row_task_id(row)?))
 }
 
+/// A usable host copy published by another task cannot close a hole in
+/// this task's signed records. Library holes do not force script rebuilds.
+pub fn missing_script_keys(
+    task: &BuildTaskPayload,
+    slices: &[IndexSlice],
+) -> BTreeMap<String, String> {
+    let Some(slice) = slices.iter().find(|slice| {
+        slice.index.header.target == task.target
+            && slice.index.header.rustc_version == task.rustc_version
+    }) else {
+        return BTreeMap::new();
+    };
+    let outputs = &slice.index.outputs;
+    let (Some(scripts), Some(missing)) = (
+        outputs.scripts.get(&task.task_id),
+        outputs.missing.get(&task.task_id),
+    ) else {
+        return BTreeMap::new();
+    };
+    missing
+        .iter()
+        .filter(|(key, _)| scripts.contains_key(*key))
+        .map(|(key, old)| (key.clone(), old.bundle_digest.clone()))
+        .collect()
+}
+
 /// The `(slice, row)` pairs a build may serve: library rows published by
 /// a node of the task's pinned dependency subtree, and the build-script
 /// rows matching a build script of the build's own unit graph by
@@ -534,7 +569,9 @@ fn candidates<'a>(
     slices: &'a [IndexSlice],
     pinned: &BTreeSet<String>,
     scripts: &[dep_scan::ConsumablePackage],
+    task: &BuildTaskPayload,
 ) -> stow_types::error::Result<Vec<(&'a IndexSlice, &'a ArtifactIndexRow)>> {
+    let missing = missing_script_keys(task, slices);
     let mut scripts_by_name = BTreeMap::<_, Vec<_>>::new();
     for script in scripts {
         scripts_by_name
@@ -546,20 +583,21 @@ fn candidates<'a>(
     for slice in slices {
         for row in slice.index.rows.iter().chain(&slice.index.build_scripts) {
             let serves = if row.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript {
-                scripts_by_name
-                    .get(&canonical_crate_name(row.crate_name.as_str()))
-                    .is_some_and(|candidates| {
-                        let features = row
-                            .features_json
-                            .features()
-                            .iter()
-                            .cloned()
-                            .collect::<BTreeSet<_>>();
-                        candidates.iter().any(|script| {
-                            script.version.to_string() == row.version.to_string()
-                                && script.features == features
+                !missing.contains_key(&row.compile_key)
+                    && scripts_by_name
+                        .get(&canonical_crate_name(row.crate_name.as_str()))
+                        .is_some_and(|candidates| {
+                            let features = row
+                                .features_json
+                                .features()
+                                .iter()
+                                .cloned()
+                                .collect::<BTreeSet<_>>();
+                            candidates.iter().any(|script| {
+                                script.version.to_string() == row.version.to_string()
+                                    && script.features == features
+                            })
                         })
-                    })
             } else {
                 published_by_pinned_node(pinned, slice, row)?
                     && stow_types::rustc::library_cache_exclusion(
@@ -702,6 +740,19 @@ pub mod test_support {
                 build_scripts: Vec::new(),
                 local_programs: Vec::new(),
             }),
+        }
+    }
+
+    pub fn mark_script_missing(slice: &mut IndexSlice, task: &str, key: &str) {
+        let outputs = &mut std::sync::Arc::make_mut(&mut slice.index).outputs;
+        let entry = stow_types::index::TaskOutput {
+            bundle_digest: format!("sha256:{}", "e".repeat(64)),
+            invocation: stow_types::public_cache::UnitInvocation::Target,
+        };
+        for map in [&mut outputs.scripts, &mut outputs.missing] {
+            map.entry(task.to_owned())
+                .or_default()
+                .insert(key.to_owned(), entry.clone());
         }
     }
 
@@ -895,7 +946,7 @@ mod tests {
         ]);
 
         let slices = [slice];
-        let hits = super::candidates(&slices, &pinned, &[]).expect("candidates");
+        let hits = super::candidates(&slices, &pinned, &[], &task).expect("candidates");
         let staged = hits
             .iter()
             .map(|(slice, row)| slice.index.row_task_id(row).expect("task id"))
@@ -921,14 +972,69 @@ mod tests {
                 .unwrap();
         let slices = [index_slice(vec![mislabelled])];
         assert!(
-            super::candidates(&slices, &pinned, &[])
+            super::candidates(&slices, &pinned, &[], &task)
                 .expect("candidates")
                 .is_empty()
         );
     }
 
     #[test]
+    fn the_publisher_reads_the_owner_even_without_dependencies_or_claims() {
+        let mut task = twinned_host_task();
+        task.target = stow_types::identity::TargetTriple::parse("wasm32-unknown-unknown").unwrap();
+        task.dependency_subgraph.nodes.clear();
+        task.dependency_subgraph.root_deps.clear();
+        task.host_side = false;
+        for owner in [false, true] {
+            let slices = smol::block_on(super::slices_for_task_with(
+                &task,
+                super::ScriptSlices { host: false, owner },
+                |target, rustc| {
+                    assert_eq!(target, task.target.as_str());
+                    assert_eq!(rustc, task.rustc_version.as_str());
+                    Box::pin(async { Ok(index_slice(Vec::new())) })
+                },
+            ))
+            .unwrap();
+            assert_eq!(slices.len(), usize::from(owner));
+        }
+    }
+
+    #[test]
+    fn repair_skips_only_the_owners_missing_host_script() {
+        let mut task = twinned_host_task();
+        task.target = stow_types::identity::TargetTriple::parse("wasm32-unknown-unknown").unwrap();
+        let mut owner = index_slice(Vec::new());
+        std::sync::Arc::make_mut(&mut owner.index).header.target = task.target.clone();
+        let mut host = index_slice(Vec::new());
+        let script = |metadata| {
+            let mut row = index_row("serde", "1.0.229", metadata, &["std"], UnitSide::Host);
+            row.artifact_kind = ArtifactKind::BuildScript;
+            row.crate_types = vec![RustCrateType::Bin];
+            row
+        };
+        let first = script("aaaaaaaaaaaaaaaa");
+        let second = script("bbbbbbbbbbbbbbbb");
+        super::test_support::mark_script_missing(&mut owner, &task.task_id, &first.compile_key);
+        super::test_support::mark_script_missing(&mut owner, "other", &second.compile_key);
+        let available = second.compile_key.clone();
+        std::sync::Arc::make_mut(&mut host.index).build_scripts = vec![first, second];
+        let packages = [dep_scan::ConsumablePackage {
+            crate_name: "serde".to_owned(),
+            version: semver::Version::new(1, 0, 229),
+            features: BTreeSet::from(["std".to_owned()]),
+        }];
+        let slices = [host, owner];
+        let missing = super::missing_script_keys(&task, &slices);
+        assert_eq!(missing.len(), 1);
+        let hits = super::candidates(&slices, &BTreeSet::new(), &packages, &task).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1.compile_key, available);
+    }
+
+    #[test]
     fn target_libraries_prefetch_their_host_build_script() {
+        let task = twinned_host_task();
         let mut script = index_row(
             "demo",
             "1.0.0",
@@ -949,13 +1055,13 @@ mod tests {
         }];
         let slices = [slice];
         let pinned = BTreeSet::new();
-        let hits = super::candidates(&slices, &pinned, &packages).expect("candidates");
+        let hits = super::candidates(&slices, &pinned, &packages, &task).expect("candidates");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].1.artifact_kind, ArtifactKind::BuildScript);
         let mut different_features = packages;
         different_features[0].features.clear();
         assert!(
-            super::candidates(&slices, &pinned, &different_features)
+            super::candidates(&slices, &pinned, &different_features, &task)
                 .expect("candidates")
                 .is_empty()
         );

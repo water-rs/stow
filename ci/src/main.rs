@@ -543,10 +543,15 @@ fn marker_supplies_missing_keys(
             task.task_id
         ));
     }
+    let scripts = index.outputs.scripts.get(&task.task_id);
     Ok(index.outputs.missing.get(&task.task_id).is_none_or(|keys| {
         keys.iter().all(|(key, withdrawn)| {
+            let script = scripts.is_some_and(|owned| owned.contains_key(key));
             records.artifacts.iter().any(|record| {
-                record.compile_key == *key && record.bundle_digest != withdrawn.bundle_digest
+                record.compile_key == *key
+                    && record.bundle_digest != withdrawn.bundle_digest
+                    && (record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript)
+                        == script
             })
         })
     }))
@@ -635,7 +640,7 @@ async fn publish(
         );
         return Ok(0);
     }
-    let output = validated_build_output(task, input_dir, &task::cargo_home()?).await?;
+    let (output, repairs) = validated_build_output(task, input_dir, &task::cargo_home()?).await?;
     let upload_outcome =
         stow_oci::push_artifacts(&output.plan, &task.rustc_version, publisher).await?;
     let artifact_records = stow_types::upload_plan::build_artifact_records(
@@ -643,6 +648,7 @@ async fn publish(
         &upload_outcome.published_by_reference,
         &measure_glibc_floors(&output.plan)?,
     )?;
+    repairs.verify(&artifact_records)?;
     // The records artifact is the only record the run writes: signed by
     // this workflow's identity under
     // `records-<rustc>-<task_id hash>-<run_id>-<run_attempt>` — the run
@@ -690,7 +696,7 @@ async fn validated_build_output(
     task: &BuildTaskPayload,
     input_dir: &std::path::Path,
     cargo_home: &std::path::Path,
-) -> stow_types::error::Result<stage::BuildOutput> {
+) -> stow_types::error::Result<(stage::BuildOutput, validate::ScriptRepairs)> {
     let verified = task::probe_run_toolchain(task).await?;
     let provisional = task::provisional_build_from_env()?;
     let mut output = stage::read_build_output(input_dir).await?;
@@ -704,10 +710,11 @@ async fn validated_build_output(
     let closure = closure::resolve(task, cargo_home).await?;
     // Every cache-consumption claim is only as good as the signed index
     // vouching for it — the publisher pulls the slices itself rather than
-    // trusting the untrusted job's copy. No claims means the old failure
-    // surface: never require the network the publish path did not need
-    // before.
-    let (config, index_slices) = if output.consumed.is_empty()
+    // trusting the untrusted job's copy. The publisher's own phase graph
+    // decides whether to check for missing scripts, even with zero claims.
+    let owner = closure.own_shapes().has_script();
+    let (config, index_slices) = if !owner
+        && output.consumed.is_empty()
         && output.programs.compiled.is_empty()
     {
         (None, Vec::new())
@@ -717,10 +724,13 @@ async fn validated_build_output(
         let slices = consume::slices_for_task(
             &config,
             task,
-            output
-                .consumed
-                .iter()
-                .any(|claim| claim.kind == stow_types::artifact::ArtifactKind::BuildScript),
+            consume::ScriptSlices {
+                host: output
+                    .consumed
+                    .iter()
+                    .any(|claim| claim.kind == stow_types::artifact::ArtifactKind::BuildScript),
+                owner,
+            },
             provisional,
             &verified.full_version,
         )
@@ -728,7 +738,7 @@ async fn validated_build_output(
         .map_err(|error| error.wrap_err("fetch index slices to verify consumed artifact claims"))?;
         (Some(config), slices)
     };
-    validate::validate_plan(
+    let repairs = validate::validate_plan(
         task,
         &output.task,
         &output.plan,
@@ -744,7 +754,7 @@ async fn validated_build_output(
         None => Vec::new(),
     };
     validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
-    Ok(output)
+    Ok((output, repairs))
 }
 
 /// Measure every planned artifact's glibc floor from its output bytes —
