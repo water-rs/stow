@@ -2093,10 +2093,11 @@ echo "[mock-e2e] host-deps submit: $(tail -3 "$LOG_DIR/admin-submit-host-deps.lo
 # export/publish/report pass so the next layer can go.
 deadline=$((SECONDS + TASK_DEADLINE))
 wave=0
-last_succeeded=-1
-last_publish=0
+last_succeeded=0
 while :; do
     check_children_alive
+    [ "$SECONDS" -lt "$deadline" ] \
+        || die "scheduler did not finish the host-deps graph within ${TASK_DEADLINE}s (last status: $status_json)"
     status_json="$(curl -fsS --max-time 10 "$SCHEDULER_URL/status" 2>/dev/null || true)"
     runs_json="$(curl -fsS --max-time 10 "http://${LOCAL_CI_ADDR}/tasks" 2>/dev/null || true)"
     if [ -z "$status_json" ] || [ -z "$runs_json" ]; then
@@ -2122,37 +2123,23 @@ while :; do
     echo "[mock-e2e] host-deps: $succeeded_n/$task_count succeeded, $batch_n dispatched, $waiting gated, $inflight in flight, $failed_n failed ($status_json)"
     [ "$failed_n" -eq 0 ] \
         || die "scheduler reported a failed host-deps task: $status_json"
-    if [ "$waiting" -le 0 ] && [ "$inflight" -le 0 ]; then
-        [ "$succeeded_n" -eq "$task_count" ] \
-            || die "host-deps graph drained at $succeeded_n succeeded of $batch_n dispatched tasks, expected $task_count"
-        break
-    fi
-    if [ "$waiting" -gt 0 ] && [ "$inflight" -le 0 ] \
-        && { [ "$succeeded_n" -gt "$last_succeeded" ] || [ "$last_publish" -lt "$((SECONDS - 30))" ]; }; then
-        # Every dispatched task reported; the pending set is gated on
-        # the index — publish the slices so the next wave releases. The
-        # second arm republishes while the queue sits idle-but-pending:
-        # the DO's gate re-evaluates per generation, so a publish that
-        # landed between evaluations is cheap insurance against a
-        # missed wake.
+    # Alarms dispatch the first layer and each subsequent one asynchronously.
+    # Only a settled layer with new successes can supply a slice to report.
+    if [ "$inflight" -le 0 ] && [ "$batch_n" -eq "$succeeded_n" ] \
+        && [ "$succeeded_n" -gt "$last_succeeded" ]; then
         wave=$((wave + 1))
         echo "[mock-e2e] publishing slices (host-deps wave $wave)"
         fg publish_slices "host-deps-wave-$wave"
         last_succeeded="$succeeded_n"
-        last_publish=$SECONDS
     fi
-    [ "$SECONDS" -ge "$deadline" ] \
-        && die "scheduler did not finish the host-deps graph within ${TASK_DEADLINE}s (last status: $status_json)"
+    if [ "$waiting" -le 0 ] && [ "$inflight" -le 0 ]; then
+        [ "$succeeded_n" -eq "$task_count" ] && [ "$last_succeeded" -eq "$task_count" ] \
+            || die "host-deps graph drained at $succeeded_n succeeded of $batch_n dispatched tasks, expected $task_count"
+        break
+    fi
     sleep 5
 done
 echo "[mock-e2e] all $task_count host-deps tasks completed — the own-node check passed on every build"
-
-# One last pass so the final wave's records fold into the slices the
-# consumer lanes fetch and the catalog reads below see every row —
-# every CI_TARGET_TRIPLES member ends an export pass with a slice, so
-# the wasm32 tag `index refresh --target` pulls exists even though no
-# target-side node ever ran.
-fg publish_slices "host-deps-final"
 
 # --- catalog assertions --------------------------------------------------
 #
