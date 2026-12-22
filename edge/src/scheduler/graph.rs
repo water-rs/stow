@@ -2906,7 +2906,8 @@ impl Graph {
     /// parsed once per visit for its range. Interned crate, version and
     /// feature ids compare exactly: the interner holds one id per
     /// string, and a feature set's string is its canonical list.
-    fn closure_disagreement(&self, ix: u32) -> Option<String> {
+    /// A split needs a coherent graph even when an input is local-only.
+    fn closure_disagreement(&self, ix: u32, require_cacheable: bool) -> Option<String> {
         use stow_types::feature_sets::{ClosureConflict, ClosureHeld, ClosureKey};
         let version_of = |id: u32| {
             semver::Version::parse(self.intern.at(id))
@@ -2919,7 +2920,8 @@ impl Graph {
                 let node = &self.nodes[at];
                 let name = self.intern.at(node.crate_name);
                 let version = self.intern.at(node.version);
-                if excluded.is_none()
+                if require_cacheable
+                    && excluded.is_none()
                     && let Some(reason) = stow_types::rustc::stored_library_cache_exclusion(
                         name,
                         version,
@@ -2996,7 +2998,7 @@ impl Graph {
     /// (stow#1566).
     fn closure_refusal(&self, ix: u32) -> Option<String> {
         self.non_stable_rustc(ix)
-            .or_else(|| self.closure_disagreement(ix))
+            .or_else(|| self.closure_disagreement(ix, true))
             .or_else(|| self.foreign_dependency(ix))
             .or_else(|| self.context_incoherence(ix))
     }
@@ -3947,15 +3949,21 @@ impl Graph {
 
     pub(super) fn script_projection(
         &self,
-        id: &str,
+        request: &stow_types::api::ScriptMigration,
         digests: &mut impl DigestSource,
     ) -> Result<stow_types::api::ScriptMigrationReport, QueueError> {
+        let id = request.task_id.as_str();
         let mut report = stow_types::api::ScriptMigrationReport::default();
         let Some(ix) = self.script_candidate(id) else {
             return Ok(report);
         };
         if self.node(ix).refs == 0 {
-            if self.closure_disagreement(ix).is_some() {
+            // Previews are read-only. A split separately proves the local
+            // cdylib and the retained slots before retiring the root.
+            if self
+                .closure_disagreement(ix, request.replacement.is_some())
+                .is_some()
+            {
                 return Ok(report);
             }
             let task = self.task_payload(ix, id)?;
@@ -7600,6 +7608,15 @@ pub(super) mod tests {
     fn a_closure_that_disagrees_in_the_graph_is_refused_at_claim() {
         let (extra, plain) = two_libc_sets();
         let mut graph = graph_with_a_disagreeing_aes(extra, plain);
+        let request = stow_types::api::ScriptMigration {
+            task_id: id("aes-gcm"),
+            replacement: None,
+            split: None,
+        };
+        let report = graph
+            .script_projection(&request, &mut graph.test_digest_source())
+            .unwrap();
+        assert!(report.root.is_none());
         let pass = graph
             .claim_nodes(&claim_settings(45, 16), 10_000, u32::MAX)
             .expect("claim");
