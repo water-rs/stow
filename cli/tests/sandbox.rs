@@ -672,6 +672,42 @@ fn sandboxed_build_creates_its_missing_target_directory() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn networked_builds_can_read_but_cannot_modify_the_host_trust_bundle() {
+    for level in ["protect", "strict"] {
+        let env = sandbox_env(|dir, _| {
+            write_fixture(dir, false);
+            std::fs::write(
+                dir.join("deps/sandbox-probe/build.rs"),
+                include_str!("fixtures/trust_build.rs"),
+            )
+            .unwrap();
+        });
+        let url = build_fixture::refused_url();
+        let output = build_fixture::stow_build_command(
+            &env.dir,
+            &["build", "--isolation", level, "--offline"],
+            &url,
+            &url,
+            &env.cache,
+            &env.cargo_home,
+            &env.target,
+            &[],
+            false,
+        )
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR")
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{level}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// The probes the build script reported refused and succeeded, read out of
 /// the `PROBE-DENIED:` line (`refused=["a", "b"] succeeded=["c"]`).
 fn outcome(stderr: &str) -> (Vec<String>, Vec<String>) {

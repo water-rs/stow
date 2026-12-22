@@ -4708,7 +4708,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "heel"
 version = "0.10.9"
-source = "git+https://github.com/May-Agent/heel?branch=main#a102454f7fbf1cd5900a591eaac4a9728d3b6cef"
+source = "git+https://github.com/May-Agent/heel?branch=main#e7bdab7864fb2320884f1c80e9508a23c95198c9"
 dependencies = [
  "askama 0.12.1",
  "async-channel",
@@ -4751,7 +4751,7 @@ dependencies = [
 [[package]]
 name = "heel-shim"
 version = "0.2.0"
-source = "git+https://github.com/May-Agent/heel?branch=main#a102454f7fbf1cd5900a591eaac4a9728d3b6cef"
+source = "git+https://github.com/May-Agent/heel?branch=main#e7bdab7864fb2320884f1c80e9508a23c95198c9"
 dependencies = [
  "blocking",
  "clap",
@@ -8116,9 +8116,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-native-certs"
-version = "0.8.4"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dab5152771c58876a2146916e53e35057e1a4dfa2b9df0f0305b07f611fdea4d"
+checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
 dependencies = [
  "openssl-probe 0.2.1",
  "rustls-pki-types",
@@ -9789,12 +9789,14 @@ dependencies = [
  "oci-spec 0.10.0",
  "olpc-cjson",
  "pathdiff",
+ "pem-rfc7468 1.0.0",
  "proc-macro2",
  "process-wrap",
  "rcgen",
  "reflink-copy",
  "rustix",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
  "same-file",

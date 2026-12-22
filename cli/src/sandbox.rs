@@ -52,6 +52,9 @@ use stow_types::error::Context;
 
 use crate::isolation::{Confinement, Isolation};
 
+#[cfg(target_os = "macos")]
+mod trust;
+
 /// What a sandboxed build needs besides its grant list.
 pub struct SandboxRequest<'a> {
     /// The level the sandbox enforces.
@@ -128,6 +131,8 @@ enum Network {
 pub struct BuildSandbox {
     network: Network,
     audit: DeniedAccessLog,
+    #[cfg(target_os = "macos")]
+    tls_roots: Option<String>,
 }
 
 /// A command as heel spells it: UTF-8 argv and environment — stow works
@@ -214,20 +219,42 @@ impl BuildSandbox {
         };
         let ipc = request.ipc.take();
         let level = request.isolation.level.as_str();
+        #[cfg(target_os = "macos")]
+        let mut tls_roots = None;
         let network = if request.confinement.network_allowed() {
             let log = NetworkAuditLog::rolling_daily(&audit.dir, audit.files)
                 .map_err(|error| stow_types::stow_error!("open the network audit log: {error}"))?;
             let builder = confined_builder(
                 SandboxConfigBuilder::default().network(Audited::new(AllowAll, log)),
                 &request,
-            )
-            .await?;
+            );
+            #[cfg(target_os = "macos")]
+            let builder = {
+                let (builder, roots) =
+                    futures_util::future::try_join(builder, trust::export(&request)).await?;
+                if let Some(path) = roots {
+                    let resolved = heel::ResolvedPath::new(path).map_err(|error| {
+                        stow_types::stow_error!("resolve TLS trust bundle: {error}")
+                    })?;
+                    tls_roots = Some(utf8(resolved.as_path().as_os_str(), "TLS trust bundle")?);
+                    builder.readable(resolved)
+                } else {
+                    builder
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.await?;
             Network::Allowed(create_sandbox(build_config(builder, ipc), level).await?)
         } else {
             let builder = confined_builder(SandboxConfigBuilder::default(), &request).await?;
             Network::Denied(create_sandbox(build_config(builder, ipc), level).await?)
         };
-        Ok(Self { network, audit })
+        Ok(Self {
+            network,
+            audit,
+            #[cfg(target_os = "macos")]
+            tls_roots,
+        })
     }
 
     /// heel's IPC socket, when a router was configured — the endpoint
@@ -282,7 +309,24 @@ impl BuildSandbox {
                 ));
             }
         };
-        let status = run(sandbox, command).await;
+        let process = sandbox
+            .command(command.program.clone())
+            .args(command.args.iter().cloned());
+        #[cfg(target_os = "macos")]
+        let process = process.envs(
+            self.tls_roots
+                .iter()
+                .map(|file| ("SSL_CERT_FILE".to_owned(), file.clone())),
+        );
+        let status = process
+            .envs(command.envs.iter().cloned())
+            .env(crate::test_sandbox::STOW_IN_SANDBOX_ENV, "1")
+            .current_dir(&command.current_dir)
+            .status()
+            .await
+            .map_err(|error| {
+                stow_types::stow_error!("run sandboxed cargo {}: {error}", command.program)
+            });
         if let Some(recorder) = recorder {
             let denials = recorder.finish().await.map_err(|error| {
                 stow_types::stow_error!("collect the accesses the build sandbox denied: {error}")
@@ -475,6 +519,12 @@ async fn confined_builder<N: NetworkPolicy>(
             request.allow_loopback_outbound
                 && (!cfg!(windows) || request.confinement.network_allowed()),
         );
+    // Xcode discovers the installed Metal toolchain through mobileassetd.
+    // Without it xcrun can return the placeholder shipped with Xcode.
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.allow_mobile_asset_lookup(true);
+    }
     let (env_names, grants): (Vec<String>, Vec<(PathBuf, Access, &'static str)>) = match request
         .confinement
     {
@@ -511,15 +561,14 @@ async fn confined_builder<N: NetworkPolicy>(
                 builder = builder.writable_file_system(false);
                 pure_test_grants(&cargo_home, extra_writes, &mut grants)?;
             } else {
-                builder = builder.writable_file_system(true).write_denylist(
-                    WriteDenylist::persistence()
-                        .deny(request.run_dir.path())
-                        .except(
-                            // Cargo's private git clones: their hooks are never run
-                            // by a user, and cargo creates and removes them itself.
-                            cargo_home.join("git"),
-                        ),
-                );
+                let denied = WriteDenylist::persistence()
+                    .deny(request.run_dir.path())
+                    // Cargo's private git clones: their hooks are never run
+                    // by a user, and cargo creates and removes them itself.
+                    .except(cargo_home.join("git"));
+                #[cfg(target_os = "macos")]
+                let denied = denied.deny(trust::directory(&cargo_home));
+                builder = builder.writable_file_system(true).write_denylist(denied);
             }
             (env_names, grants)
         }
@@ -692,23 +741,6 @@ fn create_output_dirs(request: &SandboxRequest<'_>) -> stow_types::error::Result
         })?;
     }
     Ok(())
-}
-
-async fn run<N: heel::NetworkPolicy>(
-    sandbox: &Sandbox<N>,
-    command: &SandboxedCommand,
-) -> stow_types::error::Result<std::process::ExitStatus> {
-    sandbox
-        .command(command.program.clone())
-        .args(command.args.iter().cloned())
-        .envs(command.envs.iter().cloned())
-        .env(crate::test_sandbox::STOW_IN_SANDBOX_ENV, "1")
-        .current_dir(&command.current_dir)
-        .status()
-        .await
-        .map_err(|error| {
-            stow_types::stow_error!("run sandboxed cargo {}: {error}", command.program)
-        })
 }
 
 /// The identity every stow sandbox shares (stow#815): `heel-id-stow` on
