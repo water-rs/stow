@@ -7780,6 +7780,16 @@ pub struct DispatchBinding {
     pub run_id: String,
 }
 
+/// Evidence from the pinned Cargo resolution of a local-only root.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptSplit {
+    /// Task in the old closure which Cargo builds as a cdylib on macOS.
+    pub cdylib: String,
+    /// All stateful descendants read back before committing.
+    pub retained: Vec<String>,
+}
+
 /// One exact queued graph. Supplying a new projection requests a handoff.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -7788,6 +7798,8 @@ pub struct ScriptMigration {
     pub task_id: String,
     /// Cargo's projection with the recorded versions and features.
     pub replacement: Option<EnqueueRequest>,
+    /// Retire the local-only owner in place of a one-to-one replacement.
+    pub split: Option<ScriptSplit>,
 }
 
 /// A queued root in arrival order, including the within-submit tie break.
@@ -7808,6 +7820,10 @@ pub struct ScriptMigrationReport {
     pub root: Option<QueuedScriptRoot>,
     /// Consumers which must be migrated first.
     pub consumers: Vec<String>,
+    /// Queued descendants, in dependency traversal order.
+    pub retained: Vec<String>,
+    /// The local-only owner removed after checking its descendants.
+    pub retired: Option<String>,
     /// The replacement after admission and retirement of the old root.
     pub accepted: Option<String>,
 }
@@ -8046,6 +8062,13 @@ pub enum SchedulerEvent {
         original: String,
         /// The task accepted under the new projection.
         replacement: String,
+    },
+    /// Detach a local-only root without changing any child's queue state.
+    ScriptSplit {
+        /// The exact original task, now without consumers.
+        original: String,
+        /// The dynamic library in its verified closure.
+        cdylib: String,
     },
     /// A submit-by-id promotion: the missed lane re-requests tasks the
     /// graph already holds, raising their downloads and priority.

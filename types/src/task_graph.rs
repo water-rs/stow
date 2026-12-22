@@ -279,6 +279,29 @@ impl ResolvedTaskGraph {
         &self.nodes
     }
 
+    /// The macOS cdylib manifests confirmed for the one-time queued
+    /// script migration. Never infer ineligibility from a missing root.
+    #[must_use]
+    pub fn contains_local_cdylib(&self, id: &str) -> bool {
+        self.nodes.iter().zip(&self.task_ids).any(|(node, task)| {
+            let key = &node.identity;
+            task == id
+                && key.target.as_str() == "aarch64-apple-darwin"
+                && !key.host_side
+                && matches!(
+                    (key.crate_name.as_str(), key.version.to_string().as_str()),
+                    ("slug", "0.1.6")
+                        | ("htmlentity", "1.3.2")
+                        | ("dprint-plugin-typescript", "0.96.1")
+                )
+                && !crate::rustc::public_library_outputs(
+                    ["lib", "cdylib"].into_iter(),
+                    key.target.as_str(),
+                    true,
+                )
+        })
+    }
+
     /// Whether the new root at index zero differs only by adding pins
     /// from host dependencies to their existing target-side twins.
     /// Neither graph may assign two contexts to the same identity.

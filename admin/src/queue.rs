@@ -25,6 +25,9 @@ pub enum QueueCommand {
         /// Exact queue IDs to inspect in one rustc version.
         #[arg(long = "task-id", required = true)]
         task_ids: Vec<String>,
+        /// Only split proven local-only roots, retaining queued dependencies in place.
+        #[arg(long)]
+        split_local: bool,
         /// Apply each proven replacement and read back the queue.
         #[arg(long)]
         yes: bool,
@@ -143,11 +146,12 @@ pub async fn run(edge: &Edge, args: QueueArgs, output: Output) -> stow_types::er
         QueueCommand::MigrateScripts {
             rustc_version,
             task_ids,
+            split_local,
             yes,
         } => {
             let version = stow_types::identity::WireRustcVersion::parse(rustc_version)
                 .map_err(|error| stow_error!("--rustc-version: {error}"))?;
-            migrate_scripts(edge, task_ids, &version, yes, output).await
+            migrate_scripts(edge, task_ids, &version, split_local, yes, output).await
         }
         QueueCommand::List(args) => list(edge, args, output).await,
         QueueCommand::Retry(args) => mutate(edge, "retry", args, output).await,
@@ -162,6 +166,8 @@ struct ScriptReceipt {
     original: String,
     consumers: Vec<String>,
     replacement: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    split: Option<stow_types::api::ScriptSplit>,
     applied: bool,
     skipped: Option<String>,
 }
@@ -170,6 +176,7 @@ async fn migrate_scripts(
     edge: &Edge,
     ids: Vec<String>,
     version: &stow_types::identity::WireRustcVersion,
+    split_local: bool,
     yes: bool,
     output: Output,
 ) -> stow_types::error::Result<()> {
@@ -183,6 +190,7 @@ async fn migrate_scripts(
                 path,
                 &ScriptMigration {
                     task_id: id.clone(),
+                    split: None,
                     replacement: None,
                 },
             )
@@ -193,6 +201,7 @@ async fn migrate_scripts(
         .await?;
     let mut receipts = Vec::new();
     let mut tasks = Vec::new();
+    let mut retained = Vec::new();
     let mut ordered: Vec<_> = ids.into_iter().zip(previews).collect();
     ordered.sort_by_key(|(_, preview)| {
         preview
@@ -205,6 +214,7 @@ async fn migrate_scripts(
             original,
             consumers: preview.consumers,
             replacement: None,
+            split: None,
             applied: false,
             skipped: None,
         };
@@ -220,6 +230,9 @@ async fn migrate_scripts(
             if task.task_id != row.original {
                 return Err(stow_error!("queue projection returned another task"));
             }
+            if split_local {
+                retained.push(preview.retained);
+            }
             tasks.push((receipts.len(), task));
         } else {
             row.skipped = Some(
@@ -233,7 +246,11 @@ async fn migrate_scripts(
         }
         receipts.push(row);
     }
-    resolve_scripts(edge, path, &tasks, &mut receipts, yes).await?;
+    if split_local {
+        split_scripts(edge, path, &tasks, &mut receipts, retained, yes).await?;
+    } else {
+        resolve_scripts(edge, path, &tasks, &mut receipts, yes).await?;
+    }
     render::emit(output, &receipts, |rows| {
         let mut table = Table::new(&["original", "replacement", "applied", "skipped"]);
         for r in rows {
@@ -246,6 +263,101 @@ async fn migrate_scripts(
         }
         table.render()
     })
+}
+
+async fn split_scripts(
+    edge: &Edge,
+    path: &str,
+    tasks: &[(usize, stow_types::api::BuildTaskPayload)],
+    receipts: &mut [ScriptReceipt],
+    retained: Vec<Vec<String>>,
+    yes: bool,
+) -> stow_types::error::Result<()> {
+    use stow_types::api::{ScriptMigration, ScriptMigrationReport, ScriptSplit};
+    let Some((_, first)) = tasks.first() else {
+        return Ok(());
+    };
+    let pool = crate::resolve::ResolvePool::new(&first.rustc_version)?;
+    let mut resolved = Vec::new();
+    pool.run(
+        tasks,
+        |resolver, runtime, (_, task)| {
+            crate::index_cmd::rebuild::split_evidence(resolver, runtime, task)
+                .map_err(|e| e.to_string())
+        },
+        |ix, _, result| resolved.push((ix, result)),
+    )?;
+    resolved.sort_unstable_by_key(|(ix, _)| *ix);
+    for ((ix, result), retained) in resolved.into_iter().zip(retained) {
+        let (at, old) = &tasks[ix];
+        let row = &mut receipts[*at];
+        let split = ScriptSplit {
+            cdylib: result.map_err(|e| stow_error!("cannot split {}: {e}", old.task_id))?,
+            retained,
+        };
+        if split.retained.is_empty() {
+            return Err(stow_error!("no retained work for {}", old.task_id));
+        }
+        let before = read_retained(edge, &split.retained).await?;
+        if yes {
+            let applied: ScriptMigrationReport = edge
+                .post_json(
+                    path,
+                    &ScriptMigration {
+                        task_id: old.task_id.clone(),
+                        replacement: None,
+                        split: Some(ScriptSplit {
+                            cdylib: split.cdylib.clone(),
+                            retained: split.retained.clone(),
+                        }),
+                    },
+                )
+                .await?;
+            if applied.retired.as_ref() != Some(&old.task_id) || applied.retained != split.retained
+            {
+                return Err(stow_error!("queue changed before split of {}", old.task_id));
+            }
+            let selector = QueueSelector {
+                task_ids: vec![old.task_id.clone()],
+                ..Default::default()
+            };
+            let url = selector_path(&selector)?;
+            let (owner, after) = tokio::try_join!(
+                edge.get_json::<Vec<QueueTask>>(&url),
+                read_retained(edge, &split.retained)
+            )?;
+            if !owner.is_empty() || after != before {
+                return Err(stow_error!("split readback failed for {}", old.task_id));
+            }
+            row.applied = true;
+        }
+        row.split = Some(split);
+    }
+    Ok(())
+}
+
+async fn read_retained(edge: &Edge, ids: &[String]) -> stow_types::error::Result<Vec<QueueTask>> {
+    use futures_util::{StreamExt as _, TryStreamExt as _};
+    // Keep selector URLs below the edge request limit and at most three reads in flight.
+    let pages: Vec<Vec<QueueTask>> =
+        futures_util::stream::iter(ids.chunks(20).map(|chunk| async move {
+            let selector = QueueSelector {
+                task_ids: chunk.to_vec(),
+                ..Default::default()
+            };
+            edge.get_json(&selector_path(&selector)?).await
+        }))
+        .buffered(3)
+        .try_collect()
+        .await?;
+    let mut rows: Vec<_> = pages.into_iter().flatten().collect();
+    rows.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    let mut expected = ids.to_vec();
+    expected.sort();
+    if rows.iter().map(|row| &row.task_id).ne(expected.iter()) {
+        return Err(stow_error!("retained queue dependencies changed"));
+    }
+    Ok(rows)
 }
 
 async fn resolve_scripts(
@@ -293,6 +405,7 @@ async fn resolve_scripts(
                         path,
                         &ScriptMigration {
                             task_id: old.task_id.clone(),
+                            split: None,
                             replacement: Some(next),
                         },
                     )

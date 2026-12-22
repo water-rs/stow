@@ -3959,8 +3959,18 @@ impl Graph {
                 return Ok(report);
             }
             let task = self.task_payload(ix, id)?;
-            task.verified_dependency_graph()
+            let closure = task
+                .verified_dependency_graph()
                 .map_err(|e| QueueError::Invariant(e.to_string()))?;
+            for index in 1..closure.nodes().len() {
+                let child = closure.task_id(index).expect("verified node");
+                let dep = self.node_ix(child).ok_or_else(|| {
+                    QueueError::Invariant(format!("missing retained dependency {child}"))
+                })?;
+                if self.node(dep).status.has_state() {
+                    report.retained.push(child.to_owned());
+                }
+            }
             report.root = Some(stow_types::api::QueuedScriptRoot {
                 first_requested: self.state(ix).first_requested,
                 position: ix,
@@ -3975,6 +3985,18 @@ impl Graph {
                 .collect::<Result<_, _>>()?;
         }
         Ok(report)
+    }
+
+    fn split_script(&mut self, original: &str) -> Result<(), QueueError> {
+        let ix = self
+            .script_candidate(original)
+            .filter(|&ix| self.node(ix).refs == 0)
+            .ok_or_else(|| QueueError::Invariant(format!("invalid split owner {original}")))?;
+        // Zero consumers means this frees the owner. release() only recurses
+        // through published nodes. Stateful descendants keep their slots.
+        self.publish(ix);
+        self.maybe_compact();
+        Ok(())
     }
 
     pub(super) fn script_priority(&self, original: &str, replacement: &str) -> Option<i64> {
@@ -5386,6 +5408,9 @@ impl Graph {
     ) -> Result<(), QueueError> {
         if matches!(event, SchedulerEvent::SliceReport { .. }) {
             self.apply_slice_report_event(event, base)?;
+        } else if let SchedulerEvent::ScriptSplit { original, .. } = event {
+            self.log_since_snapshot += 1;
+            self.split_script(original)?;
         } else if let SchedulerEvent::ScriptHandoff {
             original,
             replacement,
@@ -5461,7 +5486,7 @@ impl Graph {
             // `Submit` parts are reassembled by the replay loop in
             // `store.rs` before this is reached.
             SchedulerEvent::StoreReset | SchedulerEvent::Submit { .. } => {}
-            SchedulerEvent::ScriptHandoff { .. } => {
+            SchedulerEvent::ScriptHandoff { .. } | SchedulerEvent::ScriptSplit { .. } => {
                 unreachable!("script handoff requires checked replay")
             }
             SchedulerEvent::Mutate { op, task_ids } => {
