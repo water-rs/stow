@@ -2099,7 +2099,12 @@ mod linux {
             Ok(())
         }
 
-        fn apply_setattr_on_fd(fd: libc::c_int, params: &SetattrParams) -> Result<(), Errno> {
+        fn setattr_on_file(
+            ino: INodeNo,
+            file: &File,
+            params: &SetattrParams,
+        ) -> Result<FileAttr, Errno> {
+            let fd = file.as_raw_fd();
             if let Some(mode) = params.mode {
                 // SAFETY: `fd` is a valid open file descriptor.
                 if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
@@ -2131,7 +2136,44 @@ mod linux {
                     return Err(io_to_errno(&io::Error::last_os_error()));
                 }
             }
-            Ok(())
+            Self::regular_file_attr(ino, file)
+        }
+
+        fn set_attributes(
+            &self,
+            ino: INodeNo,
+            fh: Option<FileHandle>,
+            params: &SetattrParams,
+        ) -> Result<FileAttr, Errno> {
+            if let Some(size) = params.size {
+                self.ensure_copied_up(ino, size == 0)?;
+                // FATTR_FH distinguishes ftruncate from truncate even when
+                // NO_OPEN uses handle zero. The kernel already authorized
+                // the writable descriptor, including creation with mode 0444.
+                if fh == Some(FileHandle(0)) && self.no_open {
+                    let cached = self.open_write_fd_cached(ino)?;
+                    let CachedFd::Regular { file, .. } = cached.as_ref() else {
+                        return Err(Errno::EBADF);
+                    };
+                    return Self::setattr_on_file(ino, file, params);
+                }
+            }
+            if let Some(handle) = fh.filter(|handle| handle.0 != 0)
+                && let Some(open) = self.handles.get_file(handle)
+                && let OpenFile::Regular(file) = open.as_ref()
+            {
+                return Self::setattr_on_file(ino, file, params);
+            }
+            match self.setattr_by_path(ino, params) {
+                Err(Errno::ENOENT) => {
+                    let open = self.handles.any_file_for_ino(ino).ok_or(Errno::ENOENT)?;
+                    let OpenFile::Regular(file) = open.as_ref() else {
+                        return Err(Errno::ENOENT);
+                    };
+                    Self::setattr_on_file(ino, file, params)
+                }
+                result => result,
+            }
         }
 
         fn setattr_by_path(&self, ino: INodeNo, params: &SetattrParams) -> Result<FileAttr, Errno> {
@@ -2420,13 +2462,6 @@ mod linux {
             _kill_suid_gid: bool,
             reply: ReplyAttr,
         ) {
-            if let Some(new_size) = size
-                && let Err(err) = self.ensure_copied_up(ino, new_size == 0)
-            {
-                reply.error(err);
-                return;
-            }
-
             let params = SetattrParams {
                 mode,
                 uid,
@@ -2436,42 +2471,8 @@ mod linux {
                 mtime,
             };
 
-            let open = fh
-                .filter(|fh| fh.0 != 0)
-                .and_then(|fh| self.handles.get_file(fh));
-
-            if let Some(open) = open.as_ref()
-                && let OpenFile::Regular(file) = open.as_ref()
-            {
-                if let Err(err) = Self::apply_setattr_on_fd(file.as_raw_fd(), &params) {
-                    reply.error(err);
-                    return;
-                }
-                match Self::regular_file_attr(ino, file) {
-                    Ok(attr) => reply.attr(&ATTR_TTL, &attr),
-                    Err(err) => reply.error(err),
-                }
-                return;
-            }
-
-            match self.setattr_by_path(ino, &params) {
+            match self.set_attributes(ino, fh, &params) {
                 Ok(attr) => reply.attr(&ATTR_TTL, &attr),
-                Err(Errno::ENOENT) => {
-                    if let Some(open) = self.handles.any_file_for_ino(ino)
-                        && let OpenFile::Regular(file) = open.as_ref()
-                    {
-                        if let Err(err) = Self::apply_setattr_on_fd(file.as_raw_fd(), &params) {
-                            reply.error(err);
-                            return;
-                        }
-                        match Self::regular_file_attr(ino, file) {
-                            Ok(attr) => reply.attr(&ATTR_TTL, &attr),
-                            Err(err) => reply.error(err),
-                        }
-                        return;
-                    }
-                    reply.error(Errno::ENOENT);
-                }
                 Err(err) => reply.error(err),
             }
         }
@@ -3782,6 +3783,38 @@ mod linux {
             assert!(!escape_dst.exists());
         }
 
+        fn assert_truncate_on_writable_descriptor(mountpoint: &Path) {
+            for mode in [0o444, 0o644] {
+                let path = mountpoint.join(format!("truncate-{mode:o}"));
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .mode(mode)
+                    .open(&path)
+                    .expect("create archive member");
+                file.set_len(0).expect("truncate newly created file");
+                file.write_all_at(b"abcdef", 0)
+                    .expect("write archive member");
+                if mode == 0o644 {
+                    file.set_permissions(std::fs::Permissions::from_mode(0o444))
+                        .expect("make open file read-only");
+                }
+                file.set_len(3)
+                    .expect("truncate through writable descriptor");
+                drop(file);
+                let metadata = std::fs::metadata(&path).expect("stat archive member");
+                assert_eq!(metadata.mode() & 0o777, 0o444);
+                assert_eq!(std::fs::read(&path).expect("read archive member"), b"abc");
+                // Root can bypass ordinary file permissions.
+                if metadata.uid() != 0 {
+                    let err = OpenOptions::new().write(true).open(&path).unwrap_err();
+                    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                }
+                std::fs::remove_file(path).expect("remove archive member");
+            }
+        }
+
         fn assert_no_open_edge_cases(cache_entry: &Path, mountpoint: &Path, expected_len: u64) {
             // Opening a CoW stub read-write, unlinking it, then writing must copy
             // up cleanly into an anonymous backing file under `FUSE_NO_OPEN_SUPPORT`.
@@ -4012,6 +4045,7 @@ mod linux {
             let backing_dir = cache_dir.join(BUILD_DIR_BACKING);
             let mount = mount_filesystem(cache_dir).expect("mount FUSE CoW");
             assert!(is_fuse_mount(&mountpoint));
+            assert_truncate_on_writable_descriptor(&mountpoint);
 
             // Materialize the same cached artifact into two separate worktrees.
             let wt1 = mountpoint.join("aa/wt1/debug/deps/libdemo.rlib");
