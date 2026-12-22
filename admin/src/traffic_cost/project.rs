@@ -2500,6 +2500,7 @@ mod tests {
         "GET /tasks?crate=…",
         "GET /tasks?older_than=86400",
         "GET /tasks?task_ids=…",
+        "POST /tasks/script-migration",
         "POST /tasks/retry",
         "POST /tasks/cancel",
         "POST /tasks/promote",

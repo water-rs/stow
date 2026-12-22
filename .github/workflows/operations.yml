@@ -112,7 +112,7 @@ jobs:
           fi
           # Rebuilds may need Cargo to resolve signed graphs on a new
           # host. The resolver probes the exact release without auto-install.
-          if jq -e '.[0:2] == ["preheat", "rebuild-inputs"]' <<<"$ARGV" >/dev/null; then
+          if jq -e '.[0:2] == ["preheat", "rebuild-inputs"] or .[0:2] == ["queue", "migrate-scripts"]' <<<"$ARGV" >/dev/null; then
             rustc="$(jq -er '
               [range(length) as $i |
                 if .[$i] == "--rustc-version" then .[$i+1]

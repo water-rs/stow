@@ -279,6 +279,65 @@ impl ResolvedTaskGraph {
         &self.nodes
     }
 
+    /// Whether the new root at index zero differs only by adding pins
+    /// from host dependencies to their existing target-side twins.
+    /// Neither graph may assign two contexts to the same identity.
+    #[must_use]
+    pub fn adds_script_pins_to(&self, old: &Self) -> bool {
+        use std::collections::{BTreeMap, BTreeSet};
+        let by_identity = |graph: &Self| {
+            graph
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(ix, node)| (node.identity.clone(), ix))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = by_identity(old);
+        let after = by_identity(self);
+        if self.task_ids.first() == old.task_ids.first()
+            || self.nodes.first().map(|n| &n.identity) != old.nodes.first().map(|n| &n.identity)
+            || before.len() != old.nodes.len()
+            || after.len() != self.nodes.len()
+            || before.keys().ne(after.keys())
+        {
+            return false;
+        }
+        for (id, ix) in &before {
+            let prior = &old.nodes[*ix];
+            let next = &self.nodes[after[id]];
+            let mut remaining = prior
+                .dependencies
+                .iter()
+                .map(|&dep| &old.nodes[dep].identity)
+                .collect::<BTreeSet<_>>();
+            let mut added = false;
+            for dep in next.dependencies.iter().copied() {
+                let child = &self.nodes[dep].identity;
+                if remaining.remove(child) {
+                    continue;
+                }
+                if added
+                    || !id.host_side
+                    || child.host_side
+                    || !id.profile.host_can_share_target(child.profile)
+                    || id.crate_name != child.crate_name
+                    || id.version != child.version
+                    || id.features_json != child.features_json
+                    || id.target != child.target
+                    || id.rustc_version != child.rustc_version
+                {
+                    return false;
+                }
+                added = true;
+            }
+            if !remaining.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The computed task id of the node at `index`, `None` when `index`
     /// is out of range.
     #[must_use]
@@ -1080,6 +1139,47 @@ mod tests {
     }
 
     /// stow#588's shape: `alloc-stdlib` 0.3.0 [] sits over
+    #[test]
+    fn script_pins_require_an_exact_unambiguous_graph_pair() {
+        let root = identity("cc", "1.13.0", &[], TARGET, RUSTC, true);
+        let host = identity("libc", "0.2.191", &[], TARGET, RUSTC, true);
+        let target = identity("libc", "0.2.191", &[], TARGET, RUSTC, false);
+        let old = ResolvedTaskGraph::resolve(vec![
+            node(root.clone(), &[1, 2]),
+            node(host.clone(), &[]),
+            node(target.clone(), &[]),
+        ])
+        .unwrap();
+        let next = vec![node(root, &[1, 2]), node(target, &[]), node(host, &[1])];
+        let new = ResolvedTaskGraph::resolve(next.clone()).unwrap();
+        assert!(new.adds_script_pins_to(&old));
+        assert!(!old.adds_script_pins_to(&new));
+        assert!(!new.adds_script_pins_to(&new));
+        let mut changed = next.clone();
+        changed[1].identity = identity("libc", "0.2.191", &["std"], TARGET, RUSTC, false);
+        assert!(
+            !ResolvedTaskGraph::resolve(changed)
+                .unwrap()
+                .adds_script_pins_to(&old)
+        );
+        let mut missing = next.clone();
+        missing[0].dependencies.remove(0);
+        assert!(
+            !ResolvedTaskGraph::resolve(missing)
+                .unwrap()
+                .adds_script_pins_to(&old)
+        );
+        let mut ambiguous = next;
+        ambiguous.push(ambiguous[2].clone());
+        ambiguous[3].dependencies.clear();
+        ambiguous[0].dependencies.push(3);
+        assert!(
+            !ResolvedTaskGraph::resolve(ambiguous)
+                .unwrap()
+                .adds_script_pins_to(&old)
+        );
+    }
+
     /// `alloc-no-stdlib` 2.0.4 at [] in one consumer's graph and at
     /// `[unsafe]` in another's — the same seven-field tuple mints two task
     /// ids because the dependency subgraphs differ.

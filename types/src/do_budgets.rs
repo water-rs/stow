@@ -656,6 +656,14 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         rows_written: 4,
         wall_ms: 100,
     },
+    // One replacement submission plus a checked handoff in the same turn.
+    DriveBudget {
+        name: "POST /tasks/script-migration",
+        statements: 8,
+        rows_read: 13,
+        rows_written: 11,
+        wall_ms: 600,
+    },
     DriveBudget {
         name: "POST /tasks/retry",
         statements: 3,

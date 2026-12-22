@@ -156,6 +156,7 @@ pub fn traced(
             _ => return None,
         },
         crate::Command::Queue(a) => match &a.command {
+            crate::queue::QueueCommand::MigrateScripts { .. } => &[],
             crate::queue::QueueCommand::Retry(a)
             | crate::queue::QueueCommand::Cancel(a)
             | crate::queue::QueueCommand::Promote(a)

@@ -17,6 +17,18 @@ pub struct QueueArgs {
 
 #[derive(Subcommand)]
 pub enum QueueCommand {
+    /// Resolve queued roots with shared build-script pins. Operations only.
+    MigrateScripts {
+        /// Install and require the exact compiler recorded in these graphs.
+        #[arg(long)]
+        rustc_version: String,
+        /// Exact queue IDs to inspect in one rustc version.
+        #[arg(long = "task-id", required = true)]
+        task_ids: Vec<String>,
+        /// Apply each proven replacement and read back the queue.
+        #[arg(long)]
+        yes: bool,
+    },
     /// List queue rows, newest transition first.
     List(ListArgs),
     /// Move `failed` rows back to `pending`, clearing the dispatch
@@ -128,12 +140,183 @@ impl SelectorArgs {
 
 pub async fn run(edge: &Edge, args: QueueArgs, output: Output) -> stow_types::error::Result<()> {
     match args.command {
+        QueueCommand::MigrateScripts {
+            rustc_version,
+            task_ids,
+            yes,
+        } => {
+            let version = stow_types::identity::WireRustcVersion::parse(rustc_version)
+                .map_err(|error| stow_error!("--rustc-version: {error}"))?;
+            migrate_scripts(edge, task_ids, &version, yes, output).await
+        }
         QueueCommand::List(args) => list(edge, args, output).await,
         QueueCommand::Retry(args) => mutate(edge, "retry", args, output).await,
         QueueCommand::Cancel(args) => mutate(edge, "cancel", args, output).await,
         QueueCommand::Promote(args) => mutate(edge, "promote", args, output).await,
         QueueCommand::Purge(args) => mutate(edge, "purge", args, output).await,
     }
+}
+
+#[derive(serde::Serialize)]
+struct ScriptReceipt {
+    original: String,
+    consumers: Vec<String>,
+    replacement: Option<String>,
+    applied: bool,
+    skipped: Option<String>,
+}
+
+async fn migrate_scripts(
+    edge: &Edge,
+    ids: Vec<String>,
+    version: &stow_types::identity::WireRustcVersion,
+    yes: bool,
+    output: Output,
+) -> stow_types::error::Result<()> {
+    use futures_util::{StreamExt as _, TryStreamExt as _};
+    use stow_types::api::{ScriptMigration, ScriptMigrationReport};
+    let path = "/api/v1/admin/queue/script-migration";
+    // Bound simultaneous graph reads. Ordered buffering retains request order.
+    let previews: Vec<ScriptMigrationReport> =
+        futures_util::stream::iter(ids.iter().map(|id| async move {
+            edge.post_json(
+                path,
+                &ScriptMigration {
+                    task_id: id.clone(),
+                    replacement: None,
+                },
+            )
+            .await
+        }))
+        .buffered(3)
+        .try_collect()
+        .await?;
+    let mut receipts = Vec::new();
+    let mut tasks = Vec::new();
+    let mut ordered: Vec<_> = ids.into_iter().zip(previews).collect();
+    ordered.sort_by_key(|(_, preview)| {
+        preview
+            .root
+            .as_ref()
+            .map(|r| (r.first_requested, r.position))
+    });
+    for (original, preview) in ordered {
+        let mut row = ScriptReceipt {
+            original,
+            consumers: preview.consumers,
+            replacement: None,
+            applied: false,
+            skipped: None,
+        };
+        if let Some(root) = preview.root {
+            let task = root.task;
+            if &task.rustc_version != version {
+                return Err(stow_error!(
+                    "{} requires rustc {}",
+                    row.original,
+                    task.rustc_version
+                ));
+            }
+            if task.task_id != row.original {
+                return Err(stow_error!("queue projection returned another task"));
+            }
+            tasks.push((receipts.len(), task));
+        } else {
+            row.skipped = Some(
+                if row.consumers.is_empty() {
+                    "not an eligible queued root"
+                } else {
+                    "migrate consumers first"
+                }
+                .into(),
+            );
+        }
+        receipts.push(row);
+    }
+    resolve_scripts(edge, path, &tasks, &mut receipts, yes).await?;
+    render::emit(output, &receipts, |rows| {
+        let mut table = Table::new(&["original", "replacement", "applied", "skipped"]);
+        for r in rows {
+            table.push([
+                r.original.clone(),
+                r.replacement.clone().unwrap_or_default(),
+                r.applied.to_string(),
+                r.skipped.clone().unwrap_or_default(),
+            ]);
+        }
+        table.render()
+    })
+}
+
+async fn resolve_scripts(
+    edge: &Edge,
+    path: &str,
+    tasks: &[(usize, stow_types::api::BuildTaskPayload)],
+    receipts: &mut [ScriptReceipt],
+    yes: bool,
+) -> stow_types::error::Result<()> {
+    use stow_types::api::{ScriptMigration, ScriptMigrationReport};
+    if let Some((_, first)) = tasks.first() {
+        let pool = crate::resolve::ResolvePool::new(&first.rustc_version)?;
+        let mut resolved = Vec::new();
+        pool.run(
+            tasks,
+            |resolver, runtime, (_, task)| {
+                crate::index_cmd::rebuild::resolve_runner(resolver, runtime, task)
+                    .map_err(|e| e.to_string())
+            },
+            |ix, _, result| resolved.push((ix, result)),
+        )?;
+        resolved.sort_unstable_by_key(|(ix, _)| *ix);
+        for (ix, resolution) in resolved {
+            let (at, old) = &tasks[ix];
+            let row = &mut receipts[*at];
+            let next = match resolution {
+                Ok(next) => next,
+                Err(message) => {
+                    row.skipped = Some(message);
+                    continue;
+                }
+            };
+            if !next
+                .resolved_dependency_graph()?
+                .adds_script_pins_to(&old.verified_dependency_graph()?)
+            {
+                row.skipped = Some("no unique shared-script change".into());
+                continue;
+            }
+            let id = next.task_id()?;
+            row.replacement = Some(id.clone());
+            if yes {
+                let applied: ScriptMigrationReport = edge
+                    .post_json(
+                        path,
+                        &ScriptMigration {
+                            task_id: old.task_id.clone(),
+                            replacement: Some(next),
+                        },
+                    )
+                    .await?;
+                if applied.accepted.as_ref() != Some(&id) {
+                    row.skipped = Some("queue changed or replacement not admitted".into());
+                    continue;
+                }
+                let selector = QueueSelector {
+                    task_ids: vec![id.clone(), old.task_id.clone()],
+                    ..Default::default()
+                };
+                let rows: Vec<QueueTask> = edge.get_json(&selector_path(&selector)?).await?;
+                if rows.len() != 1 || rows[0].task_id != id {
+                    return Err(stow_error!(
+                        "script migration readback failed for {} to {id}",
+                        old.task_id
+                    ));
+                }
+                row.applied = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn list(edge: &Edge, args: ListArgs, output: Output) -> stow_types::error::Result<()> {

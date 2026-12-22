@@ -546,7 +546,7 @@ fn write_rebuild_wrapper(
 
 /// The old graph supplies package and feature pins only. Cargo must
 /// evaluate target conditions and native sharing on the new runner.
-fn resolve_runner(
+pub fn resolve_runner(
     resolver: &stow_resolver::Resolver,
     runtime: &tokio::runtime::Handle,
     task: &BuildTaskPayload,
