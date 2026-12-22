@@ -117,43 +117,47 @@ def command_line(pid):
     return " ".join(cmdline_argv(pid))
 
 
-def is_daemon_pid(pid):
+def is_cache_service(pid, cache):
     argv = cmdline_argv(pid)
+    # FuseMount re-execs the CLI with the canonical cache path. Killing
+    # that child disconnects build-dir under the live daemon.
+    if argv == ["/proc/self/exe", "__serve-fuse", cache]:
+        return True
     return len(argv) >= 2 and os.path.basename(argv[0]) in DAEMON_BINS and argv[1] == "daemon"
 
 
-def other_pids(ignore_daemon=False):
+def other_pids(keep_cache=None):
     own = os.getpid()
     pids = []
     for token in (CGROUP / "cgroup.procs").read_text().split():
         pid = int(token)
         if pid == own:
             continue
-        if ignore_daemon and is_daemon_pid(pid):
+        if keep_cache is not None and is_cache_service(pid, keep_cache):
             continue
         pids.append(pid)
     return pids
 
 
-def settle(ignore_daemon=False):
+def settle(keep_cache=None):
     """Wait for everything the last command started to exit.
 
-    When `ignore_daemon` is True, the persistent `stow daemon` process is
-    allowed to stay running (for warm follow-up builds and increments).
+    When a cache is reused, its daemon and FUSE server stay running
+    for warm follow-up builds and increments.
     Returns the seconds waited and the command lines of what was still
     running at the deadline; those processes are killed so they cannot
     run into the next sample.
     """
     started = time.monotonic()
-    while other_pids(ignore_daemon=ignore_daemon):
+    while other_pids(keep_cache=keep_cache):
         if time.monotonic() - started > SETTLE_DEADLINE_S:
-            leftovers = {pid: command_line(pid) for pid in other_pids(ignore_daemon=ignore_daemon)}
+            leftovers = {pid: command_line(pid) for pid in other_pids(keep_cache=keep_cache)}
             for pid in leftovers:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            while other_pids(ignore_daemon=ignore_daemon):
+            while other_pids(keep_cache=keep_cache):
                 time.sleep(SETTLE_POLL_S)
             return time.monotonic() - started, sorted(leftovers.values())
         time.sleep(SETTLE_POLL_S)
@@ -381,7 +385,8 @@ class Lab:
         fuse_mounted = is_fuse_mounted(fuse_check_dir) if fuse_check_dir is not None else None
         if stop_daemon_fn is not None:
             stop_daemon_fn()
-        settle_seconds, leftovers = settle(ignore_daemon=keep_daemon)
+        keep_cache = os.path.realpath(env["STOW_CACHE_DIR"]) if keep_daemon else None
+        settle_seconds, leftovers = settle(keep_cache=keep_cache)
         user_settled, system_settled = cpu_usec()
         stdout_text = stdout_path.read_text(errors="replace")
         stderr_text = stderr_path.read_text(errors="replace")
