@@ -486,11 +486,40 @@ pub(super) async fn migrate_script(
     use stow_types::api::{ScriptMigrationReport, SubmissionSource};
     let original = request.task_id;
     let preview = with_digests(graph, db, &ScriptProjection(&original)).await?;
-    let (Some(old), Some(next)) = (&preview.root, request.replacement) else {
+    let Some(old) = &preview.root else {
         return Ok(preview);
     };
+    if request.split.is_none() && request.replacement.is_none() {
+        return Ok(preview);
+    }
     let invalid = |e: stow_types::error::Error| QueueError::Invariant(e.to_string());
     let before = old.task.verified_dependency_graph().map_err(invalid)?;
+    if let Some(split) = request.split {
+        if request.replacement.is_some() || !before.contains_local_cdylib(&split.cdylib) {
+            return Err(QueueError::Invariant(
+                "invalid local-only split evidence".into(),
+            ));
+        }
+        if !graph.with(|g| g.freeze().is_some())
+            || preview.retained.is_empty()
+            || preview.retained != split.retained
+        {
+            return Ok(preview);
+        }
+        let event = SchedulerEvent::ScriptSplit {
+            original: original.clone(),
+            cdylib: split.cdylib,
+        };
+        commit_as(graph, db, Some(actor), &[event], now).await?;
+        return Ok(ScriptMigrationReport {
+            retired: Some(original),
+            retained: preview.retained,
+            ..Default::default()
+        });
+    }
+    let Some(next) = request.replacement else {
+        return Ok(preview);
+    };
     let after = next.resolved_dependency_graph().map_err(invalid)?;
     if next.preserve_lockfile || next.downloads != 0 || !after.adds_script_pins_to(&before) {
         return Err(QueueError::Invariant(
@@ -2059,6 +2088,121 @@ mod eviction_tests {
         checked
     }
 
+    fn local_only_tree() -> (SubmissionTree, String, String) {
+        use stow_types::identity::{CrateName, CrateVersion};
+        let (fixture, request) = crate::scheduler::drives::script_pair().unwrap();
+        let mut root = request.replacement.unwrap();
+        root.crate_name = CrateName::parse("tera").unwrap();
+        root.version = CrateVersion::new(semver::Version::new(1, 20, 1));
+        root.host_side = false;
+        let deps = &mut root.dependency_subgraph.nodes;
+        deps[1].deps.clear();
+        deps[0].crate_name = CrateName::parse("slug").unwrap();
+        deps[0].version = CrateVersion::new(semver::Version::new(0, 1, 6));
+        let original = root.task_id().unwrap();
+        let tree = SubmissionTree::from_enqueue_requests(fixture.source, &[root]).unwrap();
+        let cdylib = tree
+            .nodes
+            .iter()
+            .find(|n| n.crate_name.as_str() == "slug")
+            .unwrap()
+            .task_id
+            .clone();
+        (tree, original, cdylib)
+    }
+
+    #[tokio::test]
+    async fn script_migration_splits_only_unowned_roots_and_replays_children_unchanged() {
+        use stow_types::api::{ScriptMigration, ScriptSplit};
+        let (db, owner) = seeded().await;
+        let graph = owner.loaded().unwrap();
+        let (tree, original, cdylib) = local_only_tree();
+        let selector = QueueSelector {
+            task_ids: tree.nodes.iter().map(|n| n.task_id.clone()).collect(),
+            ..Default::default()
+        };
+        commit_trees(graph, &db, &[tree], Some("ops"), HOST_NOW_MS)
+            .await
+            .unwrap();
+        let initial = list_tasks(graph, &db, &selector, HOST_NOW_MS)
+            .await
+            .unwrap();
+        assert_eq!(initial.len(), 3);
+        let config = settings();
+        let migrate = |id: &str, split| {
+            migrate_script(
+                graph,
+                &db,
+                &config,
+                ScriptMigration {
+                    task_id: id.to_owned(),
+                    replacement: None,
+                    split,
+                },
+                "ops",
+                HOST_NOW_MS,
+            )
+        };
+        let preview = migrate(&original, None).await.unwrap();
+        let retained = preview.retained;
+        assert_eq!(retained.len(), 2);
+        let proof = || {
+            Some(ScriptSplit {
+                cdylib: cdylib.clone(),
+                retained: retained.clone(),
+            })
+        };
+        assert!(migrate(&original, proof()).await.unwrap().retired.is_none());
+        super::attribution_tests::manual(&db, graph, crate::freeze::FreezeAction::Freeze, "ops")
+            .await;
+        let shared = migrate(&cdylib, proof()).await.unwrap();
+        assert_eq!(shared.consumers, std::slice::from_ref(&original));
+        assert!(shared.retired.is_none());
+        assert!(
+            migrate(
+                &original,
+                Some(ScriptSplit {
+                    cdylib: original.clone(),
+                    retained: retained.clone()
+                })
+            )
+            .await
+            .is_err()
+        );
+        let stale = migrate(
+            &original,
+            Some(ScriptSplit {
+                cdylib: cdylib.clone(),
+                retained: vec![cdylib.clone()],
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(stale.retired.is_none());
+        assert_eq!(
+            list_tasks(graph, &db, &selector, HOST_NOW_MS)
+                .await
+                .unwrap(),
+            initial
+        );
+        let result = migrate(&original, proof()).await.unwrap();
+        assert_eq!(result.retired.as_ref(), Some(&original));
+        assert_eq!(result.retained, retained);
+        assert!(migrate(&original, proof()).await.unwrap().retired.is_none());
+        let expected: Vec<_> = initial
+            .into_iter()
+            .filter(|row| row.task_id != original)
+            .collect();
+        let restored = wake(&db).await;
+        for live in [graph, restored.loaded().unwrap()] {
+            assert_eq!(
+                list_tasks(live, &db, &selector, HOST_NOW_MS).await.unwrap(),
+                expected
+            );
+            verify_rows(&db, live).await;
+        }
+    }
+
     #[tokio::test]
     async fn script_migration_keeps_rank_and_replays_once() {
         use crate::scheduler::drives::script_pair;
@@ -2085,6 +2229,7 @@ mod eviction_tests {
         let later = HOST_NOW_MS + 60_000;
         let read = ScriptMigration {
             task_id: original.clone(),
+            split: None,
             replacement: None,
         };
         let preview = migrate_script(graph, &db, &settings(), read, "ops", later)
@@ -2146,6 +2291,7 @@ mod eviction_tests {
         let child_report = migrate(
             ScriptMigration {
                 task_id: child,
+                split: None,
                 replacement: None,
             },
             &full,
@@ -3427,7 +3573,7 @@ mod attribution_tests {
     }
 
     /// One manual transition as `write_dispatch_freeze` runs it.
-    async fn manual(
+    pub(super) async fn manual(
         db: &DurableDb,
         cell: LoadedGraph<'_>,
         action: crate::freeze::FreezeAction,

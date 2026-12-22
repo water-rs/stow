@@ -551,6 +551,15 @@ pub fn resolve_runner(
     runtime: &tokio::runtime::Handle,
     task: &BuildTaskPayload,
 ) -> Result<EnqueueRequest> {
+    let units = runner_units(resolver, runtime, task)?;
+    project_runner(&units, task)
+}
+
+fn runner_units(
+    resolver: &stow_resolver::Resolver,
+    runtime: &tokio::runtime::Handle,
+    task: &BuildTaskPayload,
+) -> Result<Vec<stow_resolver::StowUnit>> {
     use stow_types::wrapper::pinned_lockfile;
     let scratch = tempfile::tempdir()?;
     let root = scratch.path();
@@ -583,12 +592,80 @@ pub fn resolve_runner(
             }
         }
     };
-    let [(_, output)] = outputs.as_slice() else {
-        return Err(stow_error!("expected one resolution for {}", task.task_id));
-    };
-    let graph =
-        stow_resolver::resolved_task_graph(&output.units, &task.rustc_version, task.profile)
-            .map_err(|error| stow_error!("resolve {} graph: {error:#}", task.task_id))?;
+    let [(_, output)] = outputs
+        .try_into()
+        .map_err(|_| stow_error!("expected one resolution for {}", task.task_id))?;
+    Ok(output.units)
+}
+
+/// Prove the pinned graph lost its root specifically to a macOS cdylib.
+/// The diagnostic projection never leaves this function as a submission.
+pub fn split_evidence(
+    resolver: &stow_resolver::Resolver,
+    runtime: &tokio::runtime::Handle,
+    task: &BuildTaskPayload,
+) -> Result<String> {
+    let mut units = runner_units(resolver, runtime, task)?;
+    verify_split(&mut units, task)
+}
+
+fn verify_split(units: &mut [stow_resolver::StowUnit], task: &BuildTaskPayload) -> Result<String> {
+    use stow_types::artifact::RustCrateType;
+    let before = task.verified_dependency_graph()?;
+    let current = stow_resolver::resolved_task_graph(units, &task.rustc_version, task.profile)
+        .map_err(|error| stow_error!("resolve {} graph: {error:#}", task.task_id))?;
+    if current
+        .nodes()
+        .iter()
+        .any(|node| node.identity == task.task_node_identity())
+    {
+        return Err(stow_error!("root is still cacheable"));
+    }
+    let mut evidence = None;
+    for unit in units.iter_mut() {
+        if !unit.is_crates_io
+            || unit.key.side != stow_resolver::StowSide::Target
+            || unit.key.kind != stow_resolver::StowUnitKind::Lib
+            || !unit.crate_types.contains(&RustCrateType::Cdylib)
+        {
+            continue;
+        }
+        for (index, node) in before.nodes().iter().enumerate() {
+            let key = &node.identity;
+            let id = before.task_id(index).expect("verified node");
+            if key.crate_name.as_str() == unit.name
+                && key.version.to_string() == unit.version
+                && key.features_json.features() == unit.features
+                && key.target.as_str() == unit.key.platform
+                && before.contains_local_cdylib(id)
+            {
+                if evidence.replace(id.to_owned()).is_some() {
+                    return Err(stow_error!("ambiguous local-only library"));
+                }
+                unit.crate_types
+                    .retain(|kind| *kind != RustCrateType::Cdylib);
+            }
+        }
+    }
+    let id =
+        evidence.ok_or_else(|| stow_error!("no matching macOS cdylib in the recorded graph"))?;
+    let diagnostic = project_runner(units, task)?.resolved_dependency_graph()?;
+    // A cdylib owner can already have the current script context. Its
+    // exact Merkle root proves equality without a handoff to a new ID.
+    if diagnostic.task_id(0) != Some(task.task_id.as_str())
+        && !diagnostic.adds_script_pins_to(&before)
+    {
+        return Err(stow_error!("closure changed beyond shared-script pins"));
+    }
+    Ok(id)
+}
+
+fn project_runner(
+    units: &[stow_resolver::StowUnit],
+    task: &BuildTaskPayload,
+) -> Result<EnqueueRequest> {
+    let graph = stow_resolver::resolved_task_graph(units, &task.rustc_version, task.profile)
+        .map_err(|error| stow_error!("resolve {} graph: {error:#}", task.task_id))?;
     let expected = task.task_node_identity();
     let ix = graph
         .nodes()
@@ -753,6 +830,54 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::index_cmd::tests::{prev_index, record};
+
+    #[test]
+    fn split_verifies_the_exact_manifest_even_without_new_script_pins() {
+        use stow_types::artifact::RustCrateType;
+        let mut task = BuildTaskPayload {
+            task_id: String::new(),
+            attempt: 1,
+            crate_name: "dprint-plugin-typescript".parse().unwrap(),
+            version: "0.96.1".parse().unwrap(),
+            features_json: stow_types::identity::FeaturesJson::default(),
+            target: TargetTriple::parse("aarch64-apple-darwin").unwrap(),
+            rustc_version: WireRustcVersion::parse("1.100.1").unwrap(),
+            host_side: false,
+            preserve_lockfile: false,
+            profile: stow_types::node_profile::NodeProfile::Dev,
+            explicit_spelling: ExplicitSpelling::KeysAsNative,
+            dependency_subgraph: TaskSubgraph::default(),
+        };
+        task.task_id = task
+            .dependency_subgraph
+            .resolve(&task.task_node_identity(), task.explicit_spelling)
+            .unwrap()
+            .task_id(0)
+            .unwrap()
+            .to_owned();
+        let manifest = serde_json::json!({
+            "pkg": "dprint-plugin-typescript@0.96.1",
+            "platform": task.target,
+            "side": "target",
+            "kind": "lib",
+            "name": task.crate_name,
+            "version": task.version,
+            "unit_kind": "lib",
+            "crate_types": ["lib"],
+            "features": [],
+            "is_crates_io": true,
+            "deps": []
+        });
+        let mut unit: stow_resolver::StowUnit = serde_json::from_value(manifest).unwrap();
+        assert!(verify_split(std::slice::from_mut(&mut unit), &task).is_err());
+        unit.crate_types.push(RustCrateType::Cdylib);
+        assert_eq!(
+            verify_split(&mut [unit.clone()], &task).unwrap(),
+            task.task_id
+        );
+        unit.features.push("default".into());
+        assert!(verify_split(&mut [unit], &task).is_err());
+    }
 
     #[test]
     fn only_consumers_of_a_former_runner_are_resolved_again() {
