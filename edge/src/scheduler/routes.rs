@@ -462,7 +462,7 @@ pub(super) async fn with_digests<R: DigestRead>(
     graph.with(|graph| read.read(graph, &mut rows))
 }
 
-struct ScriptProjection<'a>(&'a str);
+struct ScriptProjection<'a>(&'a stow_types::api::ScriptMigration);
 
 impl DigestRead for ScriptProjection<'_> {
     type Output = stow_types::api::ScriptMigrationReport;
@@ -484,8 +484,8 @@ pub(super) async fn migrate_script(
     now: i64,
 ) -> Result<stow_types::api::ScriptMigrationReport, QueueError> {
     use stow_types::api::{ScriptMigrationReport, SubmissionSource};
+    let preview = with_digests(graph, db, &ScriptProjection(&request)).await?;
     let original = request.task_id;
-    let preview = with_digests(graph, db, &ScriptProjection(&original)).await?;
     let Some(old) = &preview.root else {
         return Ok(preview);
     };
@@ -2099,7 +2099,7 @@ mod eviction_tests {
         checked
     }
 
-    fn local_only_tree() -> (SubmissionTree, String, String) {
+    fn local_only_tree(with_excluded_input: bool) -> (SubmissionTree, String, String) {
         use stow_types::identity::{CrateName, CrateVersion};
         let (fixture, request) = crate::scheduler::drives::script_pair().unwrap();
         let mut root = request.replacement.unwrap();
@@ -2108,6 +2108,10 @@ mod eviction_tests {
         root.host_side = false;
         let deps = &mut root.dependency_subgraph.nodes;
         deps[1].deps.clear();
+        if with_excluded_input {
+            deps[1].crate_name = CrateName::parse("libnghttp2-sys").unwrap();
+            deps[1].version = CrateVersion::new(semver::Version::parse("0.1.13+1.68.1").unwrap());
+        }
         deps[0].crate_name = CrateName::parse("slug").unwrap();
         deps[0].version = CrateVersion::new(semver::Version::new(0, 1, 6));
         let original = root.task_id().unwrap();
@@ -2266,10 +2270,19 @@ mod eviction_tests {
 
     #[tokio::test]
     async fn script_migration_splits_only_unowned_roots_and_replays_children_unchanged() {
+        check_script_split(false).await;
+    }
+
+    #[tokio::test]
+    async fn split_retains_a_local_native_dependency_without_allowing_a_handoff() {
+        check_script_split(true).await;
+    }
+
+    async fn check_script_split(with_excluded_input: bool) {
         use stow_types::api::{ScriptMigration, ScriptSplit};
         let (db, owner) = seeded().await;
         let graph = owner.loaded().unwrap();
-        let (tree, original, cdylib) = local_only_tree();
+        let (tree, original, cdylib) = local_only_tree(with_excluded_input);
         let selector = QueueSelector {
             task_ids: tree.nodes.iter().map(|n| n.task_id.clone()).collect(),
             ..Default::default()
@@ -2297,6 +2310,14 @@ mod eviction_tests {
             )
         };
         let preview = migrate(&original, None).await.unwrap();
+        if with_excluded_input {
+            let (_, mut request) = crate::scheduler::drives::script_pair().unwrap();
+            request.task_id = original.clone();
+            let refused = migrate_script(graph, &db, &config, request, "ops", HOST_NOW_MS)
+                .await
+                .unwrap();
+            assert!(refused.root.is_none() && refused.accepted.is_none());
+        }
         let retained = preview.retained;
         assert_eq!(retained.len(), 2);
         let proof = || {
