@@ -323,10 +323,11 @@ jobs:
           pattern: artifacts-*
           path: artifacts
           merge-multiple: true
-      - name: Cleanup
+      - name: Prepare release files
         run: |
-          # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
+          # The artifact listing can omit the manifest this job just uploaded.
+          cp dist-manifest.json artifacts/
       - name: Create GitHub Release
         env:
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
