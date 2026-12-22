@@ -291,6 +291,7 @@ impl Scheduler {
                 "/submit".post(submit_tasks),
                 "/submit/trusted".post(submit_tasks_trusted),
                 "/submit/ids".post(submit_tasks_by_id),
+                "/script-migration".post(script_migration),
                 "/retry".post(queue_retry),
                 "/cancel".post(queue_cancel),
                 "/promote".post(queue_promote),
@@ -1146,6 +1147,25 @@ async fn apply_queue_mutation(
             })?;
     }
     Ok(Json(stow_types::api::QueueMutationResult { affected }))
+}
+
+async fn script_migration(
+    State(graph): State<graph::GraphCell>,
+    env: WasmEnv,
+    db: DurableDb,
+    alarm: Alarm,
+    actor: Actor,
+    Json(request): Json<stow_types::api::ScriptMigration>,
+) -> Result<Json<stow_types::api::ScriptMigrationReport>> {
+    let graph = ensure_graph(&env, &db, &graph).await?;
+    let settings = scheduler_settings(&env, graph)?;
+    let report = routes::migrate_script(graph, &db, &settings, request, &actor.0, now_ms())
+        .await
+        .map_err(route_error)?;
+    if report.accepted.is_some() {
+        schedule_alarm(&env, &db, &alarm, graph.cell()).await?;
+    }
+    Ok(Json(report))
 }
 
 async fn queue_retry(

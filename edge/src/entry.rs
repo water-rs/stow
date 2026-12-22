@@ -257,12 +257,15 @@ fn trusted_nodes(gate: &github_auth::TrustRateLimitGate) -> [RouteNode; 2] {
                 "/memory-line"
                     .at(api::get_memory_line)
                     .post(api::set_memory_line),
-                "/queue".at(api::admin_queue_list),
-                "/queue/retry".post(api::admin_queue_retry),
-                "/queue/cancel".post(api::admin_queue_cancel),
-                "/queue/promote".post(api::admin_queue_promote),
-                "/queue/purge".post(api::admin_queue_purge),
-                "/queue/complete-run".post(api::admin_queue_complete_run),
+                Route::new((
+                    "/queue".at(api::admin_queue_list),
+                    "/queue/script-migration".post(api::admin_script_migration),
+                    "/queue/retry".post(api::admin_queue_retry),
+                    "/queue/cancel".post(api::admin_queue_cancel),
+                    "/queue/promote".post(api::admin_queue_promote),
+                    "/queue/purge".post(api::admin_queue_purge),
+                    "/queue/complete-run".post(api::admin_queue_complete_run),
+                )),
                 "/scheduler/reset".post(api::admin_scheduler_reset),
                 // Nested to stay under the router's route-tuple arity —
                 // the URLs are unchanged.

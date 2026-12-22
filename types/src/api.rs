@@ -7780,6 +7780,38 @@ pub struct DispatchBinding {
     pub run_id: String,
 }
 
+/// One exact queued graph. Supplying a new projection requests a handoff.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptMigration {
+    /// The queued root before projection.
+    pub task_id: String,
+    /// Cargo's projection with the recorded versions and features.
+    pub replacement: Option<EnqueueRequest>,
+}
+
+/// A queued root in arrival order, including the within-submit tie break.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct QueuedScriptRoot {
+    /// Original arrival in Unix milliseconds.
+    pub first_requested: i64,
+    /// Relative arrival order among simultaneous submissions.
+    pub position: u32,
+    /// The exact graph to resolve.
+    pub task: BuildTaskPayload,
+}
+
+/// A migration preview or the outcome of one checked handoff.
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct ScriptMigrationReport {
+    /// Present only for an eligible root without remaining owners.
+    pub root: Option<QueuedScriptRoot>,
+    /// Consumers which must be migrated first.
+    pub consumers: Vec<String>,
+    /// The replacement after admission and retirement of the old root.
+    pub accepted: Option<String>,
+}
+
 /// The operator mutations `Mutate` records.
 ///
 /// The selector is resolved to ids before the event is written.
@@ -8007,6 +8039,13 @@ pub enum SchedulerEvent {
         op: MutationKind,
         /// The tasks it applied to.
         task_ids: Vec<String>,
+    },
+    /// Transfer a superseded root's queue position to its accepted graph.
+    ScriptHandoff {
+        /// The original task, now without consumers.
+        original: String,
+        /// The task accepted under the new projection.
+        replacement: String,
     },
     /// A submit-by-id promotion: the missed lane re-requests tasks the
     /// graph already holds, raising their downloads and priority.

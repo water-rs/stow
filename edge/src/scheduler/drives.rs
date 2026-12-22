@@ -436,6 +436,58 @@ async fn list(ctx: &DriveContext, db: &DurableDb, selector: &QueueSelector) -> R
 /// each drive prices the attributed row it writes.
 const DRIVE_ACTOR: &str = "cost-drive";
 
+/// A cc closure retaining the two libc units, before and after Cargo
+/// pins the target's script run on the host unit.
+pub(super) fn script_pair() -> Result<(SubmissionTree, stow_types::api::ScriptMigration), String> {
+    use stow_types::api::{
+        EnqueueRequest, EnqueueSource, ScriptMigration, SubgraphNode, TaskSubgraph,
+    };
+    let target = SubgraphNode {
+        crate_name: CrateName::parse("libc").map_err(text)?,
+        version: CrateVersion::new(semver::Version::new(0, 2, 191)),
+        features_json: FeaturesJson::default(),
+        host_side: false,
+        profile: stow_types::node_profile::NodeProfile::Dev,
+        keys_apart: true,
+        deps: Vec::new(),
+    };
+    let host = SubgraphNode {
+        host_side: true,
+        ..target.clone()
+    };
+    let mut next = EnqueueRequest {
+        crate_name: CrateName::parse("cc").map_err(text)?,
+        version: CrateVersion::new(semver::Version::new(1, 13, 0)),
+        features_json: FeaturesJson::default(),
+        target: TargetTriple::parse("aarch64-apple-darwin").map_err(text)?,
+        rustc_version: WireRustcVersion::parse("1.100.1").map_err(text)?,
+        downloads: 0,
+        source: EnqueueSource::CrateUpdate,
+        dependency_subgraph: TaskSubgraph {
+            root_deps: vec![0, 1],
+            nodes: vec![target, host],
+        },
+        host_side: true,
+        profile: stow_types::node_profile::NodeProfile::Dev,
+        explicit_spelling: stow_types::public_cache::ExplicitSpelling::KeysApart,
+        preserve_lockfile: false,
+    };
+    let task_id = next.task_id().map_err(text)?;
+    let old = SubmissionTree::from_enqueue_requests(
+        SubmissionSource::Operations { priority: 7 },
+        std::slice::from_ref(&next),
+    )
+    .map_err(text)?;
+    next.dependency_subgraph.nodes[1].deps.push(0);
+    Ok((
+        old,
+        ScriptMigration {
+            task_id,
+            replacement: Some(next),
+        },
+    ))
+}
+
 async fn mutate(
     ctx: &DriveContext,
     db: &DurableDb,
@@ -1833,6 +1885,65 @@ pub const DRIVES: &[Drive] = &[
             })
         },
         cleanup: None,
+    },
+    Drive {
+        name: "POST /tasks/script-migration",
+        setup: Some(|db, _shape, settings, ctx| {
+            Box::pin(async move {
+                let (tree, _) = script_pair()?;
+                routes::submit_trees(
+                    ctx.loaded(),
+                    db,
+                    settings,
+                    &[tree],
+                    Some(DRIVE_ACTOR),
+                    now_ms(),
+                )
+                .await
+                .map_err(text)?;
+                Ok(())
+            })
+        }),
+        run: |db, _shape, settings, ctx| {
+            Box::pin(async move {
+                let (_, request) = script_pair()?;
+                let report = routes::migrate_script(
+                    ctx.loaded(),
+                    db,
+                    settings,
+                    request,
+                    DRIVE_ACTOR,
+                    now_ms(),
+                )
+                .await
+                .map_err(text)?;
+                if report.accepted.is_none() {
+                    return Err("script migration did not replace the queued root".into());
+                }
+                schedule(ctx, db, settings).await
+            })
+        },
+        cleanup: Some(|db, _shape, _settings, ctx| {
+            Box::pin(async move {
+                let (tree, request) = script_pair()?;
+                let new = SubmissionTree::from_enqueue_requests(
+                    tree.source,
+                    &[request.replacement.expect("fixture replacement")],
+                )
+                .map_err(text)?;
+                let ids = tree
+                    .nodes
+                    .into_iter()
+                    .chain(new.nodes)
+                    .map(|n| n.task_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                cancel_submitted(ctx, db, ids.clone()).await?;
+                mutate(ctx, db, MutationKind::Purge, ids).await?;
+                Ok(())
+            })
+        }),
     },
     Drive {
         // The retried nodes re-enter `pending` with their dependents'

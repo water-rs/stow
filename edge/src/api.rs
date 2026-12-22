@@ -876,6 +876,17 @@ async fn queue_mutation(
         })
 }
 
+/// Project one queued root or apply its verified replacement.
+pub async fn admin_script_migration(
+    Mutator { actor, .. }: Mutator<OperatorRoute>,
+    Json(request): Json<stow_types::api::ScriptMigration>,
+    State(scheduler): State<CfDurableNamespace>,
+) -> Result<Json<stow_types::api::ScriptMigrationReport>, GetArtifactError> {
+    Ok(Json(
+        scheduler_client::script_migration(&scheduler, &request, &actor).await?,
+    ))
+}
+
 /// POST /api/v1/admin/queue/retry — failed → pending, backoff cleared.
 pub async fn admin_queue_retry(
     Mutator { actor, .. }: Mutator<OperatorRoute>,

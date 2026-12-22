@@ -462,6 +462,78 @@ pub(super) async fn with_digests<R: DigestRead>(
     graph.with(|graph| read.read(graph, &mut rows))
 }
 
+struct ScriptProjection<'a>(&'a str);
+
+impl DigestRead for ScriptProjection<'_> {
+    type Output = stow_types::api::ScriptMigrationReport;
+    fn read<D: ReadSource>(
+        &self,
+        graph: &Graph,
+        digests: &mut D,
+    ) -> Result<Self::Output, QueueError> {
+        graph.script_projection(self.0, digests)
+    }
+}
+
+pub(super) async fn migrate_script(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    settings: &SchedulerSettings,
+    request: stow_types::api::ScriptMigration,
+    actor: &str,
+    now: i64,
+) -> Result<stow_types::api::ScriptMigrationReport, QueueError> {
+    use stow_types::api::{ScriptMigrationReport, SubmissionSource};
+    let original = request.task_id;
+    let preview = with_digests(graph, db, &ScriptProjection(&original)).await?;
+    let (Some(old), Some(next)) = (&preview.root, request.replacement) else {
+        return Ok(preview);
+    };
+    let invalid = |e: stow_types::error::Error| QueueError::Invariant(e.to_string());
+    let before = old.task.verified_dependency_graph().map_err(invalid)?;
+    let after = next.resolved_dependency_graph().map_err(invalid)?;
+    if next.preserve_lockfile || next.downloads != 0 || !after.adds_script_pins_to(&before) {
+        return Err(QueueError::Invariant(
+            "not an exact shared-script replacement".into(),
+        ));
+    }
+    let replacement = next.task_id().map_err(invalid)?;
+    let Some(priority) = graph.with(|g| g.script_priority(&original, &replacement)) else {
+        return Ok(preview);
+    };
+    // An operator transfer must not charge the human admission budget again.
+    let tree =
+        SubmissionTree::from_enqueue_requests(SubmissionSource::Operations { priority }, &[next])
+            .map_err(invalid)?;
+    let mut validated = ValidatedSubmission::new(&tree)?;
+    let mut base = read_base(graph, db, std::slice::from_mut(&mut validated)).await?;
+    let fits = graph.with(|g| -> Result<bool, QueueError> {
+        let mut room = Room::of(g);
+        let mut unpublished = Vec::new();
+        let growth = g.merge_growth(&validated, &mut base, &mut unpublished)?;
+        if !unpublished.contains(&replacement) || room.take(settings, growth).is_err() {
+            return Ok(false);
+        }
+        if room.compact() {
+            g.compact();
+        }
+        Ok(true)
+    })?;
+    if !fits {
+        return Ok(preview);
+    }
+    merge_trees(graph, db, &[validated], &[0], &mut base, Some(actor), now).await?;
+    let event = SchedulerEvent::ScriptHandoff {
+        original,
+        replacement: replacement.clone(),
+    };
+    commit_as(graph, db, Some(actor), &[event], now).await?;
+    Ok(ScriptMigrationReport {
+        accepted: Some(replacement),
+        ..Default::default()
+    })
+}
+
 /// The task listing of [`list_tasks`].
 struct ListTasks<'a> {
     selector: &'a QueueSelector,
@@ -1985,6 +2057,172 @@ mod eviction_tests {
             .expect("every live slot's row mints its node's id");
         assert_eq!(checked, slots.len());
         checked
+    }
+
+    #[tokio::test]
+    async fn script_migration_keeps_rank_and_replays_once() {
+        use crate::scheduler::drives::script_pair;
+        use stow_types::api::ScriptMigration;
+        let (db, owner) = seeded().await;
+        let graph = owner.loaded().unwrap();
+        let (tree, request) = script_pair().unwrap();
+        let next = request.replacement.as_ref().unwrap().task_id().unwrap();
+        let original = request.task_id.clone();
+        let selector = QueueSelector {
+            task_ids: vec![original.clone(), next.clone()],
+            ..Default::default()
+        };
+        commit_trees(graph, &db, &[tree], Some("ops"), HOST_NOW_MS)
+            .await
+            .unwrap();
+        let before = list_tasks(graph, &db, &selector, HOST_NOW_MS)
+            .await
+            .unwrap();
+        let [old] = before.as_slice() else {
+            panic!("expected one original")
+        };
+        assert_eq!(old.value, "7");
+        let later = HOST_NOW_MS + 60_000;
+        let read = ScriptMigration {
+            task_id: original.clone(),
+            replacement: None,
+        };
+        let preview = migrate_script(graph, &db, &settings(), read, "ops", later)
+            .await
+            .unwrap();
+        assert_eq!(preview.root.unwrap().task.task_id, original);
+        let outcome = migrate_script(graph, &db, &settings(), request, "ops", later)
+            .await
+            .unwrap();
+        assert_eq!(outcome.accepted.as_ref(), Some(&next));
+        let (_, again) = script_pair().unwrap();
+        assert!(
+            migrate_script(graph, &db, &settings(), again, "ops", later)
+                .await
+                .unwrap()
+                .accepted
+                .is_none()
+        );
+        let restored = wake(&db).await;
+        for live in [graph, restored.loaded().unwrap()] {
+            let after = list_tasks(live, &db, &selector, later).await.unwrap();
+            let [new] = after.as_slice() else {
+                panic!("expected one replacement")
+            };
+            assert_eq!(new.task_id, next);
+            assert_eq!(new.first_requested_at, old.first_requested_at);
+            assert_eq!(new.value, old.value);
+            assert_eq!(new.lane, old.lane);
+            verify_rows(&db, live).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn script_migration_refuses_a_full_queue_and_retained_or_cancelled_roots() {
+        use crate::scheduler::drives::script_pair;
+        use stow_types::api::ScriptMigration;
+        let (db, owner) = seeded().await;
+        let graph = owner.loaded().unwrap();
+        let (tree, request) = script_pair().unwrap();
+        let original = request.task_id.clone();
+        let child = tree
+            .nodes
+            .iter()
+            .find(|n| n.host_side && n.task_id != original)
+            .unwrap()
+            .task_id
+            .clone();
+        commit_trees(graph, &db, &[tree], Some("ops"), HOST_NOW_MS)
+            .await
+            .unwrap();
+        let count = verify_rows(&db, graph).await;
+        let full = SchedulerSettings {
+            memory_line_bytes: 0,
+            small_memory_line_bytes: 0,
+            ..settings()
+        };
+        let migrate =
+            |request, settings| migrate_script(graph, &db, settings, request, "ops", HOST_NOW_MS);
+        let child_report = migrate(
+            ScriptMigration {
+                task_id: child,
+                replacement: None,
+            },
+            &full,
+        )
+        .await
+        .unwrap();
+        assert!(child_report.root.is_none());
+        assert_eq!(child_report.consumers, std::slice::from_ref(&original));
+        assert!(migrate(request, &full).await.unwrap().accepted.is_none());
+        assert_eq!(verify_rows(&db, graph).await, count);
+        let selector = QueueSelector {
+            task_ids: vec![original],
+            ..Default::default()
+        };
+        assert_eq!(
+            mutate(
+                graph,
+                &db,
+                MutationKind::Cancel,
+                &selector,
+                Some("ops"),
+                HOST_NOW_MS
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let (_, again) = script_pair().unwrap();
+        let normal = settings();
+        assert!(migrate(again, &normal).await.unwrap().accepted.is_none());
+        assert_eq!(
+            verify_rows(&db, wake(&db).await.loaded().unwrap()).await,
+            count
+        );
+    }
+
+    #[tokio::test]
+    async fn script_migration_merges_pending_requests_without_restarting_the_wait() {
+        use crate::scheduler::drives::script_pair;
+        use stow_types::api::SubmissionSource;
+        let (db, owner) = seeded().await;
+        let graph = owner.loaded().unwrap();
+        let (mut tree, request) = script_pair().unwrap();
+        tree.source = SubmissionSource::CacheMiss;
+        let replacement = SubmissionTree::from_enqueue_requests(
+            SubmissionSource::Operations { priority: 500 },
+            std::slice::from_ref(request.replacement.as_ref().unwrap()),
+        )
+        .unwrap();
+        let next = request.replacement.as_ref().unwrap().task_id().unwrap();
+        let selector = QueueSelector {
+            task_ids: vec![request.task_id.clone(), next.clone()],
+            ..Default::default()
+        };
+        commit_trees(graph, &db, &[tree], None, HOST_NOW_MS)
+            .await
+            .unwrap();
+        let old = list_tasks(graph, &db, &selector, HOST_NOW_MS)
+            .await
+            .unwrap()
+            .remove(0);
+        let later = HOST_NOW_MS + 60_000;
+        commit_trees(graph, &db, &[replacement], Some("ops"), later)
+            .await
+            .unwrap();
+        let report = migrate_script(graph, &db, &settings(), request, "ops", later)
+            .await
+            .unwrap();
+        assert_eq!(report.accepted, Some(next));
+        let restored = wake(&db).await;
+        let after = list_tasks(restored.loaded().unwrap(), &db, &selector, later)
+            .await
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].first_requested_at, old.first_requested_at);
+        assert_eq!(after[0].lane, old.lane);
+        assert_eq!(after[0].value, "500");
     }
 
     /// Slots free up as nodes publish and the next merge reuses the

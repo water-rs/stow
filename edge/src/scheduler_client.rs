@@ -541,6 +541,21 @@ pub async fn list_tasks(
     get_json(namespace, &url).await
 }
 
+/// Read a stored projection or apply the operator's exact replacement.
+pub async fn script_migration(
+    namespace: &CfDurableNamespace,
+    request: &stow_types::api::ScriptMigration,
+    actor: &str,
+) -> Result<stow_types::api::ScriptMigrationReport, SchedulerClientError> {
+    post_json_as(
+        namespace,
+        &format!("{SCHEDULER_TASKS_URL}/script-migration"),
+        request,
+        actor,
+    )
+    .await
+}
+
 /// One admin mutation (`retry`, `cancel`, `promote`, `purge`) over a
 /// [`QueueSelector`]; returns the affected row count.
 pub async fn queue_mutation(

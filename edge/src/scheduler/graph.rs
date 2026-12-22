@@ -915,6 +915,8 @@ struct NewNode<'a> {
 }
 
 /// Node-slab, index and bookkeeping primitives.
+const OPERATOR_CANCELLATION: &str = "cancelled by operator";
+
 impl Graph {
     fn node(&self, ix: u32) -> &Node {
         &self.nodes[ix as usize]
@@ -3934,6 +3936,101 @@ impl Graph {
         }
     }
 
+    fn script_candidate(&self, id: &str) -> Option<u32> {
+        let ix = self.node_ix(id)?;
+        let n = self.node(ix);
+        (matches!(n.status, Status::Pending | Status::Failed)
+            && !n.flags.preserve()
+            && self.error_of(ix) != Some(OPERATOR_CANCELLATION))
+        .then_some(ix)
+    }
+
+    pub(super) fn script_projection(
+        &self,
+        id: &str,
+        digests: &mut impl DigestSource,
+    ) -> Result<stow_types::api::ScriptMigrationReport, QueueError> {
+        let mut report = stow_types::api::ScriptMigrationReport::default();
+        let Some(ix) = self.script_candidate(id) else {
+            return Ok(report);
+        };
+        if self.node(ix).refs == 0 {
+            if self.closure_disagreement(ix).is_some() {
+                return Ok(report);
+            }
+            let task = self.task_payload(ix, id)?;
+            task.verified_dependency_graph()
+                .map_err(|e| QueueError::Invariant(e.to_string()))?;
+            report.root = Some(stow_types::api::QueuedScriptRoot {
+                first_requested: self.state(ix).first_requested,
+                position: ix,
+                task,
+            });
+        } else {
+            report.consumers = self
+                .dependents_of(ix)
+                .into_iter()
+                .filter(|&i| self.node(i).status.has_state())
+                .map(|i| self.mint(i, digests))
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(report)
+    }
+
+    pub(super) fn script_priority(&self, original: &str, replacement: &str) -> Option<i64> {
+        let ix = self.script_candidate(original)?;
+        if self.node(ix).refs != 0
+            || self.node_ix(replacement).is_some_and(|new| {
+                let n = self.node(new);
+                n.status != Status::Pending || n.flags.preserve()
+            })
+        {
+            return None;
+        }
+        Some(self.operand_of(ix))
+    }
+
+    fn handoff_pair(&self, original: &str, replacement: &str) -> Option<(u32, u32)> {
+        let old = self.script_candidate(original)?;
+        let new = self.script_candidate(replacement)?;
+        (old != new && self.node(old).refs == 0 && self.node(new).status == Status::Pending)
+            .then_some((old, new))
+    }
+
+    fn handoff_script(&mut self, original: &str, replacement: &str) -> Result<(), QueueError> {
+        let (old, new) = self.handoff_pair(original, replacement).ok_or_else(|| {
+            QueueError::Invariant(format!(
+                "invalid script handoff {original} to {replacement}"
+            ))
+        })?;
+        let saved = *self.state(old);
+        let priority = self
+            .priorities
+            .intern(self.operand_of(new).max(self.operand_of(old)));
+        let lane = self.node(old).flags.lane();
+        let slot = self.node(new).state;
+        let demand = self
+            .demand
+            .get(slot)
+            .saturating_add(self.demand.get(self.node(old).state));
+        self.remove_ready(new);
+        self.index_pending(new, false);
+        let state = self.state_mut(new);
+        state.first_requested = state.first_requested.min(saved.first_requested);
+        state.downloads = state.downloads.max(saved.downloads);
+        state.priority = priority;
+        if self.node(new).flags.lane() != Lane::Human {
+            self.node_mut(new).flags.set_lane(lane);
+        }
+        self.demand.set(slot, demand);
+        self.index_pending(new, true);
+        self.refresh_ready(new);
+        // No incoming edge can mistake this removal for publication.
+        self.publish(old);
+        self.maybe_compact();
+        Ok(())
+    }
+
     /// Operator mutations over explicit task ids. Returns the rows
     /// affected; each verb's own status/lane predicate bounds its
     /// domain, so a selector can only narrow it — `retry` revives only
@@ -3974,7 +4071,7 @@ impl Graph {
                 {
                     self.set_status(ix, Status::Failed);
                     self.edit_extra(ix, |extra| {
-                        extra.error = Some("cancelled by operator".into());
+                        extra.error = Some(OPERATOR_CANCELLATION.into());
                         extra.parked = None;
                     });
                     self.tally_outcome(now, self.node(ix).target, false);
@@ -5289,6 +5386,13 @@ impl Graph {
     ) -> Result<(), QueueError> {
         if matches!(event, SchedulerEvent::SliceReport { .. }) {
             self.apply_slice_report_event(event, base)?;
+        } else if let SchedulerEvent::ScriptHandoff {
+            original,
+            replacement,
+        } = event
+        {
+            self.log_since_snapshot += 1;
+            self.handoff_script(original, replacement)?;
         } else {
             self.apply(event, now);
         }
@@ -5357,6 +5461,9 @@ impl Graph {
             // `Submit` parts are reassembled by the replay loop in
             // `store.rs` before this is reached.
             SchedulerEvent::StoreReset | SchedulerEvent::Submit { .. } => {}
+            SchedulerEvent::ScriptHandoff { .. } => {
+                unreachable!("script handoff requires checked replay")
+            }
             SchedulerEvent::Mutate { op, task_ids } => {
                 self.mutate(*op, task_ids, now);
             }
