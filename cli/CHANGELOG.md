@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.4](https://github.com/water-rs/stow/compare/stow-cli/v0.27.3...stow-cli/v0.27.4) - 2026-12-22
+
+### Fixed
+
+- *(cli)* preserve macOS trust roots and Metal lookup in sandboxed builds
+
 ## [0.27.3](https://github.com/water-rs/stow/compare/stow-cli/v0.27.2...stow-cli/v0.27.3) - 2026-12-22
 
 ### Fixed

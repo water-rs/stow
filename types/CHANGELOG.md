@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/water-rs/stow/compare/types/v0.32.0...types/v0.33.0) - 2026-12-22
+
+### Fixed
+
+- *(stow-types)* [**breaking**] fence retries of missing signed outputs to the completed run
+- *(stow-types)* [**breaking**] exclude ARM64 library configurations with unshareable generated inputs
+- *(stow-types)* [**breaking**] retain queued dependencies of local-only script migration roots
+
 ## [0.32.0](https://github.com/water-rs/stow/compare/types/v0.31.0...types/v0.32.0) - 2026-12-22
 
 ### Fixed
