@@ -1712,14 +1712,42 @@ pub(super) async fn persist_freeze(
     Ok(())
 }
 
+/// A single event for the expired subset of the in-flight set, even if
+/// no new claims can be made. An empty scan does no I/O.
+pub(super) async fn recover_stale_leases(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    settings: &SchedulerSettings,
+    now: i64,
+) -> Result<usize, QueueError> {
+    let generations = graph.with(|g| g.expired_generations(settings, now));
+    if generations.is_empty() {
+        return Ok(0);
+    }
+    let count = generations.len();
+    commit(
+        graph,
+        db,
+        &[SchedulerEvent::LeasesExpired {
+            generations,
+            refusals: Vec::new(),
+            claims: Vec::new(),
+        }],
+        now,
+    )
+    .await?;
+    Ok(count)
+}
+
 /// A dispatch pass's claim half: free slots from the dispatch caps and
 /// the external occupancy, then the graph's claim in rank order, with
-/// ONE `Claims` event appended before any `workflow_dispatch` posts.
+/// the decision journaled before any `workflow_dispatch` posts.
 /// `bound` caps the claim count — a completion's inline pass claims at
 /// most one concurrent POST round (`u32::MAX` claims every free slot).
 /// The tasks the claim refused for a disagreeing closure (stow#1481)
-/// take slots of the same bound and ride ONE `ClosuresRefused` row in
-/// the same append; they never reach CI. An empty pass appends nothing.
+/// take slots of the same bound and never reach CI. A pass expiring
+/// leases records refusals and claims in that same event. An empty
+/// pass appends nothing.
 ///
 /// # Errors
 /// `QueueError::Invariant` when a target has no runner family,
@@ -1731,6 +1759,8 @@ pub(super) async fn claim_pass(
     now: i64,
     bound: u32,
 ) -> Result<Vec<Claimed>, QueueError> {
+    // A pass with expiry journals the complete transition in one row.
+    // Like ordinary claims, no dispatch may start before the append.
     graph.with(|graph| graph.set_floor(settings.min_dispatch_value));
     let pass = graph.with(|graph| graph.claim_nodes(settings, now, bound))?;
     if pass.is_empty() {
@@ -1741,30 +1771,37 @@ pub(super) async fn claim_pass(
     let slots = graph.with(|graph| graph.claim_slots(&pass));
     let mut digests = store::read_digests(db, &slots).await?;
     let minted = graph.with(|graph| graph.claimed(&pass, &mut digests))?;
-    let mut events = Vec::with_capacity(2);
-    if !minted.refusals.is_empty() {
-        for refusal in &minted.refusals {
-            tracing::warn!(
-                task_id = %refusal.task_id,
-                error = %refusal.error,
-                "refused a task whose closure disagrees"
-            );
-        }
-        events.push(SchedulerEvent::ClosuresRefused {
-            refusals: minted.refusals,
-        });
+    for refusal in &minted.refusals {
+        tracing::warn!(
+            task_id = %refusal.task_id,
+            error = %refusal.error,
+            "refused a task whose closure disagrees"
+        );
     }
-    if !minted.claims.is_empty() {
-        events.push(SchedulerEvent::Claims {
-            claims: minted
-                .claims
-                .iter()
-                .map(|claim| stow_types::api::DispatchClaim {
-                    task_id: claim.task_id.clone(),
-                    generation: claim.generation,
-                    attempt: claim.attempt,
-                })
-                .collect(),
+    let claims: Vec<_> = minted
+        .claims
+        .iter()
+        .map(|claim| stow_types::api::DispatchClaim {
+            task_id: claim.task_id.clone(),
+            generation: claim.generation,
+            attempt: claim.attempt,
+        })
+        .collect();
+    let generations = pass.generations;
+    let refusals = minted.refusals;
+    let mut events = Vec::with_capacity(2);
+    if generations.is_empty() {
+        if !refusals.is_empty() {
+            events.push(SchedulerEvent::ClosuresRefused { refusals });
+        }
+        if !claims.is_empty() {
+            events.push(SchedulerEvent::Claims { claims });
+        }
+    } else {
+        events.push(SchedulerEvent::LeasesExpired {
+            generations,
+            refusals,
+            claims,
         });
     }
     append(graph, db, None, &events, now).await?;
@@ -2868,6 +2905,39 @@ mod eviction_tests {
             matches!(outcome, Err(QueueError::Invariant(_))),
             "{outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn expired_leases_survive_wake_without_a_following_claim() {
+        let (db, owner) = seeded().await;
+        let live = owner.loaded().unwrap();
+        let settings = settings();
+        let now = HOST_NOW_MS + 86_400_000 + i64::from(settings.stale_dispatch_minutes) * 60_000;
+        let count = live.with(|g| g.inflight().0);
+        assert!(count > 0);
+        let generations = live.with(|g| g.expired_generations(&settings, now));
+        assert_eq!(
+            recover_stale_leases(live, &db, &settings, now)
+                .await
+                .unwrap(),
+            generations.len()
+        );
+        assert_eq!(live.with(|g| g.inflight().0), 0);
+        let restored = wake(&db).await;
+        let woken = restored.loaded().unwrap();
+        assert_eq!(woken.with(|g| g.inflight().0), 0);
+        assert_eq!(
+            recover_stale_leases(woken, &db, &settings, now)
+                .await
+                .unwrap(),
+            0
+        );
+        let fresh = claim_pass(woken, &db, &settings, now, 1).await.unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(woken.with(|g| g.expire_leases(&generations, now)), 0);
+        assert_eq!(woken.with(|g| g.inflight().0), 1);
+        let second = wake(&db).await;
+        assert_eq!(second.loaded().unwrap().with(|g| g.inflight().0), 1);
     }
 
     #[tokio::test]

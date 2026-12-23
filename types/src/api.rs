@@ -8054,6 +8054,15 @@ pub enum SchedulerEvent {
         /// The refused tasks, in pass order.
         refusals: Vec<ClosureRefusal>,
     },
+    /// Expired leases return to pending without refunding starts or attempts.
+    LeasesExpired {
+        /// Scheduler-wide claim generations, including bound claims.
+        generations: BTreeSet<u64>,
+        /// Refusals made after freeing the expired leases.
+        refusals: Vec<ClosureRefusal>,
+        /// Claims made in the same pass, in dispatch order.
+        claims: Vec<DispatchClaim>,
+    },
     /// Claims known not to have created a run, returned without an attempt.
     ClaimsRefused {
         /// Unsent claims or claims explicitly refused by the CI rate limiter.
