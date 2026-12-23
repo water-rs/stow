@@ -292,6 +292,7 @@ impl Scheduler {
                 "/submit/trusted".post(submit_tasks_trusted),
                 "/submit/ids".post(submit_tasks_by_id),
                 "/script-migration".post(script_migration),
+                "/script-scan".post(script_scan),
                 "/retry".post(queue_retry),
                 "/cancel".post(queue_cancel),
                 "/promote".post(queue_promote),
@@ -2826,4 +2827,19 @@ async fn rebuild_membership(
     loaded.with(|graph| graph.rebuild_active = active);
     tracing::info!(actor=%actor.0,stored,remove=page.remove,"verified signed rebuild page");
     Ok(Json(stored))
+}
+
+async fn script_scan(
+    State(graph): State<graph::GraphCell>,
+    env: WasmEnv,
+    db: DurableDb,
+    _actor: Actor,
+    Json(request): Json<stow_types::api::script_scan::Scan>,
+) -> Result<Json<stow_types::api::script_scan::Page>> {
+    let graph = ensure_graph(&env, &db, &graph).await?;
+    Ok(Json(
+        routes::script_scan(graph, &db, request)
+            .await
+            .map_err(route_error)?,
+    ))
 }

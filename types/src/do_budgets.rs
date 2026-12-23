@@ -656,6 +656,15 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         rows_written: 4,
         wall_ms: 100,
     },
+    // One waiting part read for preview, comparison and readback.
+    // The part and the byte counter are the only rows updated.
+    DriveBudget {
+        name: "POST /tasks/script-scan",
+        statements: 5,
+        rows_read: 5,
+        rows_written: 2,
+        wall_ms: 600,
+    },
     // One replacement submission plus a checked handoff in the same turn.
     DriveBudget {
         name: "POST /tasks/script-migration",

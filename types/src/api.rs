@@ -8175,3 +8175,6 @@ pub enum SchedulerEvent {
         trigger: crate::api::DispatchFreezeTrigger,
     },
 }
+
+/// Temporary operations protocol for the shared-script queue migration.
+pub mod script_scan;

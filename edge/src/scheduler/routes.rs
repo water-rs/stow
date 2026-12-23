@@ -462,6 +462,33 @@ pub(super) async fn with_digests<R: DigestRead>(
     graph.with(|graph| read.read(graph, &mut rows))
 }
 
+struct ResidentScripts<'a>(u32, &'a str);
+impl DigestRead for ResidentScripts<'_> {
+    type Output = stow_types::api::script_scan::Page;
+    fn read<D: ReadSource>(
+        &self,
+        graph: &Graph,
+        source: &mut D,
+    ) -> Result<Self::Output, QueueError> {
+        graph.script_page(self.0, self.1, source)
+    }
+}
+
+pub(super) async fn script_scan(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    scan: stow_types::api::script_scan::Scan,
+) -> Result<stow_types::api::script_scan::Page, QueueError> {
+    use stow_types::api::script_scan::Scan;
+    match scan {
+        Scan::Resident { start, version } => {
+            with_digests(graph, db, &ResidentScripts(start, version.as_str())).await
+        }
+        Scan::Waiting(cursor) => backlog::page(db, cursor).await,
+        Scan::Apply(change) => backlog::rewrite(graph, db, &change).await,
+    }
+}
+
 struct ScriptProjection<'a>(&'a stow_types::api::ScriptMigration);
 
 impl DigestRead for ScriptProjection<'_> {
@@ -4393,6 +4420,175 @@ mod backlog_tests {
         );
         assert_eq!(cell.with(|g| g.backlog.entries()), 0);
         assert_eq!(super::backlog::load_tally(&db).await.unwrap().bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn script_scan_validates_and_keeps_paged_multipart_work() {
+        use crate::scheduler::drives::{script_pair, waiting_change};
+        use stow_types::api::script_scan::{Page, Scan};
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let (mut tree, request) = script_pair().unwrap();
+        let mut unrelated = request.replacement.unwrap();
+        unrelated.dependency_subgraph.nodes.clear();
+        unrelated.dependency_subgraph.root_deps.clear();
+        // One more than the stored part boundary, with real derived IDs.
+        for i in 0..1024 {
+            unrelated.crate_name =
+                stow_types::identity::CrateName::parse(format!("other-{i}")).unwrap();
+            tree.roots.push(u32::try_from(tree.nodes.len()).unwrap());
+            tree.nodes.extend(
+                SubmissionTree::from_enqueue_requests(
+                    tree.source,
+                    std::slice::from_ref(&unrelated),
+                )
+                .unwrap()
+                .nodes,
+            );
+        }
+        tree.nodes[2].downloads = 472;
+        backlog::push(cell, &db, &tree, Some("ops"), HOST_NOW_MS)
+            .await
+            .unwrap();
+        let later = chain(SubmissionSource::Preheat, FIRST_ROW, 3);
+        backlog::push(cell, &db, &later, None, HOST_NOW_MS + 1)
+            .await
+            .unwrap();
+        let read = |scan| script_scan(cell, &db, scan);
+        let Page::Waiting(Some(entry)) = read(Scan::Waiting(0)).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(entry.last, entry.first + 1);
+        let change = waiting_change(&entry).unwrap();
+        let expected = entry.rewritten(&change).unwrap();
+        for pins in [
+            vec![(1, 2)],
+            vec![(1, 0)],
+            vec![(2, 3)],
+            vec![(3, 4)],
+            vec![(2, usize::MAX)],
+        ] {
+            let mut invalid = change.clone();
+            invalid.pins = pins.into_iter().collect();
+            assert!(read(Scan::Apply(invalid)).await.is_err());
+        }
+        let mut missing = change.clone();
+        missing.roots.clear();
+        assert!(read(Scan::Apply(missing)).await.is_err());
+        let Page::Waiting(Some(mut actual)) = read(Scan::Apply(change.clone())).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(actual.tree, expected);
+        assert_eq!(actual.tree.nodes[2].downloads, 472);
+        assert_eq!(actual.tree.nodes[3..], tree.nodes[3..]);
+        assert_eq!(actual.tree.roots, tree.roots);
+        actual.tree = tree;
+        assert_eq!(actual, entry);
+        assert!(matches!(
+            read(Scan::Apply(change)).await.unwrap(),
+            Page::Changed
+        ));
+        let Page::Waiting(Some(next)) = read(Scan::Waiting(entry.last)).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(next.tree, later);
+        assert!(matches!(
+            read(Scan::Waiting(next.last)).await.unwrap(),
+            Page::Waiting(None)
+        ));
+        let tally = backlog::load_tally(&db).await.unwrap();
+        assert_eq!(tally, cell.with(|g| g.backlog));
+        assert_eq!(tally.entries(), 2);
+        assert_eq!(
+            backlog::head(&db, Lane::Operations).await.unwrap().tree,
+            expected
+        );
+        assert_eq!(
+            admit_backlog(cell, &db, &SchedulerSettings::default())
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(backlog::load_tally(&db).await.unwrap().bytes(), 0);
+    }
+
+    #[test]
+    fn script_scan_requires_every_affected_root_and_the_original_envelope() {
+        use crate::scheduler::drives::{script_pair, waiting_change};
+        use stow_types::api::script_scan::Waiting;
+        let (mut tree, request) = script_pair().unwrap();
+        let mut other = request.replacement.unwrap();
+        other.crate_name = stow_types::identity::CrateName::parse("other").unwrap();
+        let replacement = other.task_id().unwrap();
+        other.dependency_subgraph.nodes[1].deps.clear();
+        let second = SubmissionTree::from_enqueue_requests(tree.source, &[other]).unwrap();
+        tree.nodes.push(second.nodes[0].clone());
+        tree.roots.push(3);
+        let mut entry = Waiting {
+            first: 1,
+            last: 1,
+            actor: Some("ops".into()),
+            submitted_ms: HOST_NOW_MS,
+            tree,
+        };
+        let mut change = waiting_change(&entry).unwrap();
+        assert!(entry.rewritten(&change).is_err());
+        change.roots.insert(3, replacement);
+        let expected = entry.rewritten(&change).unwrap();
+        assert_eq!(expected.nodes[3].task_id, change.roots[&3]);
+        entry.submitted_ms += 1;
+        assert!(entry.rewritten(&change).is_err());
+        entry.submitted_ms -= 1;
+        entry.actor = None;
+        assert!(entry.rewritten(&change).is_err());
+        entry.tree.nodes[2].preserve_lockfile = true;
+        change.before = entry.digest().unwrap();
+        assert!(entry.rewritten(&change).is_err());
+        entry.tree.nodes[2].preserve_lockfile = false;
+        entry.tree.nodes[0].task_id = expected.nodes[0].task_id.clone();
+        change.before = entry.digest().unwrap();
+        assert!(entry.rewritten(&change).is_err());
+    }
+
+    #[tokio::test]
+    async fn script_scan_respects_compiler_and_skips_already_pinned_roots() {
+        use stow_types::api::script_scan::{Page, Scan};
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let (tree, request) = crate::scheduler::drives::script_pair().unwrap();
+        let version = tree.nodes[0].rustc_version.clone();
+        put(cell, &db, &SchedulerSettings::default(), &[tree]).await;
+        let scan = |version, start| script_scan(cell, &db, Scan::Resident { version, start });
+        let Page::Resident { ids, next } = scan(version.clone(), 0).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(ids, std::slice::from_ref(&request.task_id));
+        assert_eq!(next, None);
+        let other = stow_types::identity::WireRustcVersion::parse("1.99.1").unwrap();
+        for (v, from) in [(other, 0), (version.clone(), 1)] {
+            let Page::Resident { ids, .. } = scan(v, from).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(ids, [] as [std::string::String; 0]);
+        }
+        let applied = migrate_script(
+            cell,
+            &db,
+            &SchedulerSettings::default(),
+            request,
+            "ops",
+            HOST_NOW_MS,
+        )
+        .await
+        .unwrap();
+        assert!(applied.accepted.is_some());
+        let Page::Resident { ids, .. } = scan(version, 0).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(ids, [] as [std::string::String; 0]);
     }
 
     /// What fits merges; what does not is stored whole and the graph

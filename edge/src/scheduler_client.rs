@@ -541,6 +541,21 @@ pub async fn list_tasks(
     get_json(namespace, &url).await
 }
 
+/// Scan queued roots or rewrite an unchanged waiting submission.
+pub async fn script_scan(
+    namespace: &CfDurableNamespace,
+    request: &stow_types::api::script_scan::Scan,
+    actor: &str,
+) -> Result<stow_types::api::script_scan::Page, SchedulerClientError> {
+    post_json_as(
+        namespace,
+        &format!("{SCHEDULER_TASKS_URL}/script-scan"),
+        request,
+        actor,
+    )
+    .await
+}
+
 /// Read a stored projection or apply the operator's exact replacement.
 pub async fn script_migration(
     namespace: &CfDurableNamespace,
