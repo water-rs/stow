@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.2](https://github.com/water-rs/stow/compare/v0.31.1...v0.31.2) - 2026-12-23
+
+### Fixed
+
+- *(scheduler)* scan queued script contexts and repin waiting graphs in place
+
 ## [0.31.1](https://github.com/water-rs/stow/compare/v0.31.0...v0.31.1) - 2026-12-23
 
 ### Fixed

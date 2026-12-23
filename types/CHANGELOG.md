@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.1](https://github.com/water-rs/stow/compare/types/v0.33.0...types/v0.33.1) - 2026-12-23
+
+### Fixed
+
+- *(types)* omit local-only libraries from public task graphs
+- *(scheduler)* scan queued script contexts and repin waiting graphs in place
+
+### Other
+
+- Merge pull request #2175 from water-rs/fix/cache-2172
+
 ## [0.33.0](https://github.com/water-rs/stow/compare/types/v0.32.0...types/v0.33.0) - 2026-12-22
 
 ### Fixed
