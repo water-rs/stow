@@ -247,8 +247,8 @@ async fn stage_candidates(
 
     let started = Instant::now();
     let store_dir = TempDir::new()?;
-    let staged = stage_all(candidates, |slice, row| {
-        fetch_and_stage(&config, &session, slice, row, store_dir.path())
+    let staged = stage_into(store_dir.path(), candidates, |slice, row, entry| {
+        fetch_and_stage(&config, &session, slice, row, entry)
     })
     .await?;
 
@@ -273,6 +273,52 @@ fn stage_key((slice, row): Candidate<'_>) -> StageKey<'_> {
     (slice.index.header.target.as_str(), row.compile_key.as_str())
 }
 
+// Only competing bundles need a private directory. Keep unselected
+// bytes outside the read-only store granted to the sandbox.
+async fn stage_into<'a, Stage, Staging>(
+    store: &Path,
+    candidates: Vec<Candidate<'a>>,
+    stage: Stage,
+) -> stow_types::error::Result<StagedBundles>
+where
+    Stage: Fn(&'a IndexSlice, &'a ArtifactIndexRow, std::path::PathBuf) -> Staging + Send + Sync,
+    Staging: Future<Output = Result<Vec<PublishedDependency>, build_consume::StageFailure>> + Send,
+{
+    use futures_util::TryStreamExt as _;
+    let mut seen = BTreeSet::new();
+    let mut scratch = BTreeMap::new();
+    for key in candidates.iter().copied().map(stage_key) {
+        if !seen.insert(key)
+            && let std::collections::btree_map::Entry::Vacant(slot) = scratch.entry(key)
+        {
+            slot.insert(TempDir::new()?);
+        }
+    }
+    let private = |dir: &TempDir, digest: &str| dir.path().join(digest.replace(':', "-"));
+    let staged = stage_all(candidates, |slice, row| {
+        let key = stage_key((slice, row));
+        let entry = scratch.get(&key).map_or_else(
+            || store.join(key.0).join(key.1),
+            |dir| private(dir, &row.bundle_digest),
+        );
+        stage(slice, row, entry)
+    })
+    .await?;
+    futures_util::stream::iter(scratch.iter().filter_map(|(&(target, key), dir)| {
+        let digest = staged.get(&(target.to_owned(), key.to_owned()))?;
+        let src = private(dir, digest);
+        let dest = store.join(target);
+        Some(async move {
+            smol::fs::create_dir_all(&dest).await?;
+            smol::fs::rename(src, dest.join(key)).await
+        })
+    }))
+    .buffer_unordered(PREFETCH_CONCURRENCY)
+    .try_for_each(|()| std::future::ready(Ok(())))
+    .await?;
+    Ok(staged)
+}
+
 struct Choice<'a> {
     alternatives: Vec<Candidate<'a>>,
     preferred: Candidate<'a>,
@@ -284,6 +330,7 @@ struct Choice<'a> {
 /// Only ambiguous outputs wait for potential parents. Index metadata
 /// identifies the parents, but the signed bundle decides the instance.
 struct StagingChoices<'a> {
+    parents: BTreeMap<&'a str, Vec<Candidate<'a>>>,
     ready: Vec<usize>,
     positions: BTreeMap<StageKey<'a>, usize>,
     choices: Vec<Choice<'a>>,
@@ -361,6 +408,7 @@ impl<'a> StagingChoices<'a> {
             });
         }
         Ok(Self {
+            parents,
             ready,
             positions,
             choices,
@@ -368,9 +416,12 @@ impl<'a> StagingChoices<'a> {
         })
     }
 
-    fn bind(&mut self, edges: Vec<PublishedDependency>) -> stow_types::error::Result<()> {
+    fn bind(
+        &mut self,
+        edges: &[PublishedDependency],
+    ) -> Result<(), (usize, stow_types::error::Error)> {
         for edge in edges {
-            let Some(instance) = edge.instance else {
+            let Some(instance) = &edge.instance else {
                 continue;
             };
             let key = (edge.target.as_str(), edge.key.compile_key.as_str());
@@ -384,22 +435,28 @@ impl<'a> StagingChoices<'a> {
                 .alternatives
                 .iter()
                 .copied()
-                .filter(|(_, row)| row.output_instance.as_ref() == Some(&instance))
+                .filter(|(_, row)| row.output_instance.as_ref() == Some(instance))
                 .max_by_key(|(_, row)| &row.bundle_digest)
                 .ok_or_else(|| {
-                    stow_types::stow_error!(
-                        "no pinned output {instance} for {} on {}",
-                        key.1,
-                        key.0
+                    (
+                        pinned,
+                        stow_types::stow_error!(
+                            "no pinned output {instance} for {} on {}",
+                            key.1,
+                            key.0
+                        ),
                     )
                 })?;
             if let Some((_, previous)) = choice.bound.replace(selected)
                 && previous.output_instance != selected.1.output_instance
             {
-                return Err(stow_types::stow_error!(
-                    "conflicting signed outputs for {} on {}",
-                    key.1,
-                    key.0
+                return Err((
+                    pinned,
+                    stow_types::stow_error!(
+                        "conflicting signed outputs for {} on {}",
+                        key.1,
+                        key.0
+                    ),
                 ));
             }
         }
@@ -422,6 +479,37 @@ impl<'a> StagingChoices<'a> {
     }
 }
 
+// When a binding fails, only an ancestor of that key can change the
+// conflicting pin. Branch on one such choice, keeping even its current
+// digest as an option in case another ancestor must change instead.
+fn alternatives<'a>(
+    choices: &StagingChoices<'a>,
+    conflict: usize,
+) -> Option<(StageKey<'a>, BTreeSet<&'a str>)> {
+    let mut pending = vec![conflict];
+    let mut visited = BTreeSet::new();
+    while let Some(child) = pending.pop() {
+        if !visited.insert(child) {
+            continue;
+        }
+        let metadata = &choices.choices[child].preferred.1.c_metadata;
+        for &source in choices.parents.get(metadata.as_str()).into_iter().flatten() {
+            let i = choices.positions[&stage_key(source)];
+            let parent = &choices.choices[i];
+            let digests = parent
+                .alternatives
+                .iter()
+                .map(|(_, row)| row.bundle_digest.as_str())
+                .collect::<BTreeSet<_>>();
+            if digests.len() > 1 {
+                return Some((stage_key(parent.preferred), digests));
+            }
+            pending.push(i);
+        }
+    }
+    None
+}
+
 /// Stage every candidate, `PREFETCH_CONCURRENCY` at a time, and count
 /// the ones that landed.
 ///
@@ -437,60 +525,104 @@ where
     Stage: Fn(&'a IndexSlice, &'a ArtifactIndexRow) -> Staging + Send + Sync,
     Staging: Future<Output = Result<Vec<PublishedDependency>, build_consume::StageFailure>> + Send,
 {
-    let mut choices = StagingChoices::new(candidates)?;
-    let mut staged = StagedBundles::new();
-    let mut in_flight = futures_util::stream::FuturesUnordered::new();
-    loop {
-        while in_flight.len() < PREFETCH_CONCURRENCY {
-            let Some((slice, row)) = choices.next_ready() else {
+    // A compile key and even its output instance can have several signed
+    // bundles with different pins. Reuse verified bytes across choices.
+    let mut verified = BTreeMap::<_, Option<Vec<PublishedDependency>>>::new();
+    let mut plans = vec![BTreeMap::new()];
+    let mut failure = None;
+    while let Some(plan) = plans.pop() {
+        let selected = candidates
+            .iter()
+            .copied()
+            .filter(|&c| {
+                plan.get(&stage_key(c))
+                    .is_none_or(|digest| *digest == c.1.bundle_digest.as_str())
+            })
+            .collect();
+        let mut choices = StagingChoices::new(selected)?;
+        let mut staged = StagedBundles::new();
+        let mut in_flight = futures_util::stream::FuturesUnordered::new();
+        let mut conflict = None;
+        let mut unavailable = false;
+        loop {
+            while conflict.is_none() && in_flight.len() < PREFETCH_CONCURRENCY {
+                let Some((slice, row)) = choices.next_ready() else {
+                    break;
+                };
+                let key = stage_key((slice, row));
+                let id = (key, row.bundle_digest.as_str());
+                let fetch = (!verified.contains_key(&id)).then(|| stage(slice, row));
+                in_flight.push(async move {
+                    let outcome = match fetch {
+                        Some(fetch) => Some(fetch.await),
+                        None => None,
+                    };
+                    (id, row, outcome)
+                });
+            }
+            let Some((id, row, outcome)) = in_flight.next().await else {
                 break;
             };
-            let staging = stage(slice, row);
-            in_flight.push(async move { (slice.index.header.target.as_str(), row, staging.await) });
-        }
-        let Some((target, row, outcome)) = in_flight.next().await else {
-            break;
-        };
-        match outcome {
-            Ok(dependencies) => {
-                choices.bind(dependencies)?;
+            let (key, _) = id;
+            if let Some(outcome) = outcome {
+                let result = match outcome {
+                    Ok(deps) => Some(deps),
+                    Err(build_consume::StageFailure::Unavailable(error)) => {
+                        tracing::warn!(
+                            crate_name = %row.crate_name.as_str(),
+                            version = %row.version,
+                            compile_key = %row.compile_key,
+                            %error,
+                            "skipping cache-consumption bundle; the unit compiles instead"
+                        );
+                        None
+                    }
+                    Err(build_consume::StageFailure::Unverifiable(error)) => {
+                        return Err(stow_types::stow_error!(
+                            "the signed index vouches for `{}` {} (compile key {}) but its bundle did not verify: {error}",
+                            row.crate_name.as_str(),
+                            row.version,
+                            row.compile_key
+                        ));
+                    }
+                };
+                verified.insert(id, result);
+            }
+            if let Some(deps) = &verified[&id] {
+                if conflict.is_none() {
+                    conflict = choices.bind(deps).err();
+                }
                 staged.insert(
-                    (target.to_owned(), row.compile_key.clone()),
+                    (key.0.to_owned(), row.compile_key.clone()),
                     row.bundle_digest.clone(),
                 );
+            } else if plan.contains_key(&key) {
+                unavailable = true;
             }
-            Err(build_consume::StageFailure::Unavailable(error)) => {
-                tracing::warn!(
-                    crate_name = %row.crate_name.as_str(),
-                    version = %row.version,
-                    compile_key = %row.compile_key,
-                    %error,
-                    "skipping cache-consumption bundle; the unit compiles instead"
-                );
-            }
-            // The signed index vouched for this artifact and its bytes do
-            // not back that up. Compiling past it would turn a broken or
-            // tampered publication into a slow build and nothing else,
-            // on the one machine whose output every user installs.
-            Err(build_consume::StageFailure::Unverifiable(error)) => {
-                // Returning drops the stream, which cancels the
-                // candidates still in flight.
-                return Err(stow_types::stow_error!(
-                    "the signed index vouches for `{}` {} (compile key {}) but its bundle did not verify: {error}",
-                    row.crate_name.as_str(),
-                    row.version,
-                    row.compile_key
-                ));
-            }
+            choices.finished(key);
         }
-        choices.finished((target, &row.compile_key));
+        if unavailable {
+            continue;
+        }
+        if let Some((pinned, err)) = conflict {
+            failure.get_or_insert(err);
+            if let Some((key, digests)) = alternatives(&choices, pinned) {
+                for digest in digests {
+                    let mut branch = plan.clone();
+                    branch.insert(key, digest);
+                    plans.push(branch);
+                }
+            }
+            continue;
+        }
+        if !choices.children.is_empty() {
+            return Err(stow_types::stow_error!(
+                "cycle in signed staging dependencies"
+            ));
+        }
+        return Ok(staged);
     }
-    if !choices.children.is_empty() {
-        return Err(stow_types::stow_error!(
-            "cycle in signed staging dependencies"
-        ));
-    }
-    Ok(staged)
+    Err(failure.expect("only a conflicting signed pin starts a search"))
 }
 
 /// The task ids of the nodes of the task's pinned dependency subtree —
@@ -631,11 +763,8 @@ async fn fetch_and_stage(
     session: &stow_oci::RegistrySession,
     slice: &IndexSlice,
     row: &ArtifactIndexRow,
-    store_dir: &Path,
+    entry_dir: std::path::PathBuf,
 ) -> Result<Vec<PublishedDependency>, build_consume::StageFailure> {
-    let entry_dir = store_dir
-        .join(slice.index.header.target.as_str())
-        .join(&row.compile_key);
     let bytes = session
         .pull_blob(&row.bundle_digest)
         .await
@@ -1282,6 +1411,130 @@ mod tests {
         }
     }
 
+    fn competing_parents() -> super::IndexSlice {
+        // The two anstyle-wincon rows in #2209 have identical outputs.
+        // Only one shares the anstyle instance required by a second key.
+        let child = itoa_row();
+        let mut twin = child.clone();
+        twin.output_instance = Some("b".repeat(64));
+        twin.bundle_digest = format!("sha256:{}", "b".repeat(64));
+        twin.unit_shape.side = UnitSide::Host;
+        let mut parent = serde_row(UnitSide::Target, vec![]);
+        bind_parent(&mut parent, &child);
+        let mut alternate = parent.clone();
+        alternate.bundle_digest = format!("sha256:{}", "0".repeat(64));
+        alternate.unit_shape.side = UnitSide::Host;
+        bind_parent(&mut alternate, &twin);
+        let mut fixed = index_row(
+            "serde_json",
+            "1.0.149",
+            "cccccccccccccccc",
+            &[],
+            UnitSide::Host,
+        );
+        bind_parent(&mut fixed, &twin);
+        index_slice(vec![child, twin, parent, alternate, fixed])
+    }
+
+    #[test]
+    fn incompatible_or_unverifiable_alternatives_never_relax_a_pin() {
+        let slice = competing_parents();
+        let rows = &slice.index.rows;
+        for reason in ["conflicting signed outputs", "bad signature", "unavailable"] {
+            let candidates = rows.iter().map(|r| (&slice, r)).collect();
+            let error = smol::block_on(super::stage_all(candidates, |slice, row| async move {
+                let rows = &slice.index.rows;
+                if row == &rows[3] {
+                    match reason {
+                        "bad signature" => {
+                            return Err(StageFailure::Unverifiable(stow_types::stow_error!(
+                                "bad signature"
+                            )));
+                        }
+                        "unavailable" => {
+                            return Err(StageFailure::Unavailable(stow_types::stow_error!(
+                                "unavailable"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(if row == &rows[4] {
+                    vec![edge((slice, &rows[1]))]
+                } else if row == &rows[2] || row == &rows[3] {
+                    vec![edge((slice, &rows[0]))]
+                } else {
+                    vec![]
+                })
+            }))
+            .unwrap_err();
+            let expected = if reason == "unavailable" {
+                "conflicting signed outputs"
+            } else {
+                reason
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn equal_parent_outputs_can_pin_different_child_instances() {
+        let slice = competing_parents();
+        let rows = &slice.index.rows;
+        for reverse in [false, true] {
+            for delayed in [2, 4] {
+                let mut candidates = rows.iter().map(|r| (&slice, r)).collect::<Vec<_>>();
+                if reverse {
+                    candidates.reverse();
+                }
+                let store = tempfile::tempdir().unwrap();
+                let staged = smol::block_on(super::stage_into(
+                    store.path(),
+                    candidates,
+                    |slice, row, entry| async move {
+                        // A second fetch of the same candidate fails create_dir.
+                        smol::fs::create_dir_all(entry.parent().unwrap())
+                            .await
+                            .unwrap();
+                        smol::fs::create_dir(&entry).await.unwrap();
+                        smol::fs::write(entry.join("digest"), &row.bundle_digest)
+                            .await
+                            .unwrap();
+                        let rows = &slice.index.rows;
+                        if row == &rows[delayed] {
+                            smol::future::yield_now().await;
+                        }
+                        Ok(if row == &rows[2] {
+                            vec![edge((slice, &rows[0]))]
+                        } else if row == &rows[3] || row == &rows[4] {
+                            vec![edge((slice, &rows[1]))]
+                        } else {
+                            vec![]
+                        })
+                    },
+                ))
+                .unwrap();
+                assert_eq!(staged.len(), 3);
+                let target = store.path().join(slice.index.header.target.as_str());
+                assert_eq!(target.read_dir().unwrap().count(), 3);
+                for i in [1, 3, 4] {
+                    assert_eq!(
+                        std::fs::read_to_string(target.join(&rows[i].compile_key).join("digest"))
+                            .unwrap(),
+                        rows[i].bundle_digest
+                    );
+                    assert_eq!(
+                        staged[&(
+                            slice.index.header.target.to_string(),
+                            rows[i].compile_key.clone()
+                        )],
+                        rows[i].bundle_digest
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn cyclic_instance_choices_fail_without_starting_a_download() {
         let mut first = itoa_row();
@@ -1324,22 +1577,24 @@ mod tests {
             super::StagingChoices::new(rows.iter().map(|row| (&slice, row)).collect()).unwrap();
         let first = choices.next_ready().unwrap();
         let _second = choices.next_ready().unwrap();
-        choices.bind(vec![edge((&slice, &rows[0]))]).unwrap();
+        choices.bind(&[edge((&slice, &rows[0]))]).unwrap();
         choices.finished(super::stage_key(first));
         assert!(choices.next_ready().is_none());
         let mut absent = edge((&slice, &rows[1]));
         absent.instance = Some("c".repeat(64));
         assert!(
             choices
-                .bind(vec![absent])
+                .bind(&[absent])
                 .unwrap_err()
+                .1
                 .to_string()
                 .contains("no pinned output")
         );
         assert!(
             choices
-                .bind(vec![edge((&slice, &rows[1]))])
+                .bind(&[edge((&slice, &rows[1]))])
                 .unwrap_err()
+                .1
                 .to_string()
                 .contains("conflicting signed outputs")
         );
