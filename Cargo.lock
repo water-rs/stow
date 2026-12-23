@@ -9834,7 +9834,7 @@ dependencies = [
 
 [[package]]
 name = "stow-edge"
-version = "0.31.0"
+version = "0.31.1"
 dependencies = [
  "askama 0.16.1",
  "async-lock",
