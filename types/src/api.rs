@@ -7838,8 +7838,8 @@ pub struct DispatchBinding {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptSplit {
-    /// Task in the old closure which Cargo builds as a cdylib on macOS.
-    pub cdylib: String,
+    /// Every proved local input in the old closure.
+    pub inputs: BTreeSet<String>,
     /// All stateful descendants read back before committing.
     pub retained: Vec<String>,
 }
@@ -8161,6 +8161,13 @@ pub enum SchedulerEvent {
         original: String,
         /// The dynamic library in its verified closure.
         cdylib: String,
+    },
+    /// Release a root proved local by a set of verified graph inputs.
+    ScriptInputsRetired {
+        /// The unreferenced queued owner.
+        original: String,
+        /// All local inputs confirmed against Cargo and the stored graph.
+        inputs: BTreeSet<String>,
     },
     /// A submit-by-id promotion: the missed lane re-requests tasks the
     /// graph already holds, raising their downloads and priority.

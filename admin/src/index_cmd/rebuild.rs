@@ -598,66 +598,15 @@ fn runner_units(
     Ok(output.units)
 }
 
-/// Prove the pinned graph lost its root specifically to a macOS cdylib.
+/// Prove the pinned graph lost its root to the recorded local inputs.
 /// The diagnostic projection never leaves this function as a submission.
 pub fn split_evidence(
     resolver: &stow_resolver::Resolver,
     runtime: &tokio::runtime::Handle,
     task: &BuildTaskPayload,
-) -> Result<String> {
-    let mut units = runner_units(resolver, runtime, task)?;
-    verify_split(&mut units, task)
-}
-
-fn verify_split(units: &mut [stow_resolver::StowUnit], task: &BuildTaskPayload) -> Result<String> {
-    use stow_types::artifact::RustCrateType;
-    let before = task.verified_dependency_graph()?;
-    let current = stow_resolver::resolved_task_graph(units, &task.rustc_version, task.profile)
-        .map_err(|error| stow_error!("resolve {} graph: {error:#}", task.task_id))?;
-    if current
-        .nodes()
-        .iter()
-        .any(|node| node.identity == task.task_node_identity())
-    {
-        return Err(stow_error!("root is still cacheable"));
-    }
-    let mut evidence = None;
-    for unit in units.iter_mut() {
-        if !unit.is_crates_io
-            || unit.key.side != stow_resolver::StowSide::Target
-            || unit.key.kind != stow_resolver::StowUnitKind::Lib
-            || !unit.crate_types.contains(&RustCrateType::Cdylib)
-        {
-            continue;
-        }
-        for (index, node) in before.nodes().iter().enumerate() {
-            let key = &node.identity;
-            let id = before.task_id(index).expect("verified node");
-            if key.crate_name.as_str() == unit.name
-                && key.version.to_string() == unit.version
-                && key.features_json.features() == unit.features
-                && key.target.as_str() == unit.key.platform
-                && before.contains_local_cdylib(id)
-            {
-                if evidence.replace(id.to_owned()).is_some() {
-                    return Err(stow_error!("ambiguous local-only library"));
-                }
-                unit.crate_types
-                    .retain(|kind| *kind != RustCrateType::Cdylib);
-            }
-        }
-    }
-    let id =
-        evidence.ok_or_else(|| stow_error!("no matching macOS cdylib in the recorded graph"))?;
-    let diagnostic = project_runner(units, task)?.resolved_dependency_graph()?;
-    // A cdylib owner can already have the current script context. Its
-    // exact Merkle root proves equality without a handoff to a new ID.
-    if diagnostic.task_id(0) != Some(task.task_id.as_str())
-        && !diagnostic.adds_script_pins_to(&before)
-    {
-        return Err(stow_error!("closure changed beyond shared-script pins"));
-    }
-    Ok(id)
+) -> Result<BTreeSet<String>> {
+    let units = runner_units(resolver, runtime, task)?;
+    stow_resolver::enqueue::verify_split(&units, task)
 }
 
 fn project_runner(
@@ -833,6 +782,7 @@ mod tests {
 
     #[test]
     fn split_verifies_the_exact_manifest_even_without_new_script_pins() {
+        use stow_resolver::enqueue::verify_split;
         use stow_types::artifact::RustCrateType;
         let mut task = BuildTaskPayload {
             task_id: String::new(),
@@ -869,14 +819,14 @@ mod tests {
             "deps": []
         });
         let mut unit: stow_resolver::StowUnit = serde_json::from_value(manifest).unwrap();
-        assert!(verify_split(std::slice::from_mut(&mut unit), &task).is_err());
+        assert!(verify_split(std::slice::from_ref(&unit), &task).is_err());
         unit.crate_types.push(RustCrateType::Cdylib);
         assert_eq!(
-            verify_split(&mut [unit.clone()], &task).unwrap(),
-            task.task_id
+            verify_split(std::slice::from_ref(&unit), &task).unwrap(),
+            BTreeSet::from([task.task_id.clone()])
         );
         unit.features.push("default".into());
-        assert!(verify_split(&mut [unit], &task).is_err());
+        assert!(verify_split(&[unit], &task).is_err());
     }
 
     #[test]

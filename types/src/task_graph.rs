@@ -49,6 +49,80 @@ pub struct TaskNodeIdentity {
 }
 
 impl TaskNodeIdentity {
+    // The manifests with local dynamic outputs in the queued migration.
+    pub(crate) fn split_cdylib(&self) -> bool {
+        if self.host_side
+            || self.profile != NodeProfile::Dev
+            || self.rustc_version.as_str() != "1.100.1"
+        {
+            return false;
+        }
+        let target = self.target.as_str();
+        let package = (self.crate_name.as_str(), self.version.to_string());
+        let matched = match (package.0, package.1.as_str()) {
+            ("slug", "0.1.6")
+            | ("htmlentity", "1.3.2")
+            | ("dprint-plugin-typescript", "0.96.1")
+            | ("lax-css" | "lax-sql", "0.3.0")
+            | ("lax-markup", "0.3.2")
+            | ("superposition_core", "0.120.1" | "0.120.2")
+            | ("ws_stream_wasm", "0.7.5")
+            | ("iroh" | "iroh-relay", "0.95.1")
+            | ("rustls-platform-verifier", "0.5.3") => target == "aarch64-apple-darwin",
+            ("crc-fast", "1.10.0") => {
+                matches!(target, "aarch64-apple-darwin" | "aarch64-pc-windows-msvc")
+            }
+            _ => false,
+        };
+        matched
+            && !crate::rustc::public_library_outputs(["lib", "cdylib"].into_iter(), target, true)
+    }
+
+    pub(crate) fn split_native(&self, root: &Self) -> bool {
+        if self.profile != NodeProfile::Dev
+            || root.profile != self.profile
+            || self.rustc_version != root.rustc_version
+            || self.target != root.target
+            || self.host_side != root.host_side
+        {
+            return false;
+        }
+        let name = self.crate_name.as_str();
+        let target = self.target.as_str();
+        let version = self.version.as_semver();
+        let matches_chain = match (target, self.host_side, self.rustc_version.as_str(), name) {
+            ("aarch64-apple-darwin", true, "1.100.1", "cranelift-assembler-x64") => {
+                self.version == root.version
+                    && version.to_string() == "0.117.2"
+                    && matches!(
+                        root.crate_name.as_str(),
+                        "cranelift"
+                            | "cranelift-native"
+                            | "cranelift-frontend"
+                            | "cranelift-codegen"
+                            | "cranelift-assembler-x64"
+                    )
+            }
+            ("aarch64-unknown-linux-gnu", false, "1.99.1", "tikv-jemalloc-sys") => {
+                (version.major, version.minor, version.patch) == (0, 7, 1)
+                    && (root == self
+                        || (root.crate_name.as_str() == "tikv-jemallocator"
+                            && root.version.to_string() == "0.7.0"
+                            && root.features_json.features()
+                                == ["background_threads_runtime_support", "default"]))
+            }
+            _ => false,
+        };
+        matches_chain
+            && crate::rustc::library_cache_exclusion(
+                name,
+                version,
+                self.features_json.features(),
+                target,
+            )
+            .is_some()
+    }
+
     /// The identity of the node that published a row of a signed index
     /// slice: the row's own fields, the slice's target and rustc, and the
     /// node's side as the row's unit shape records it. Every reader that
@@ -279,27 +353,27 @@ impl ResolvedTaskGraph {
         &self.nodes
     }
 
-    /// The macOS cdylib manifests confirmed for the one-time queued
-    /// script migration. Never infer ineligibility from a missing root.
+    /// Local inputs reachable from this queued root. Unrelated nodes in
+    /// the same resolve never supply evidence for a split.
     #[must_use]
-    pub fn contains_local_cdylib(&self, id: &str) -> bool {
-        self.nodes.iter().zip(&self.task_ids).any(|(node, task)| {
-            let key = &node.identity;
-            task == id
-                && key.target.as_str() == "aarch64-apple-darwin"
-                && !key.host_side
-                && matches!(
-                    (key.crate_name.as_str(), key.version.to_string().as_str()),
-                    ("slug", "0.1.6")
-                        | ("htmlentity", "1.3.2")
-                        | ("dprint-plugin-typescript", "0.96.1")
-                )
-                && !crate::rustc::public_library_outputs(
-                    ["lib", "cdylib"].into_iter(),
-                    key.target.as_str(),
-                    true,
-                )
-        })
+    pub fn split_inputs(&self) -> BTreeSet<String> {
+        let mut remaining = vec![0];
+        let mut seen = BTreeSet::new();
+        let mut inputs = BTreeSet::new();
+        let Some(root) = self.nodes.first() else {
+            return inputs;
+        };
+        while let Some(index) = remaining.pop() {
+            if !seen.insert(index) {
+                continue;
+            }
+            let node = &self.nodes[index];
+            remaining.extend(node.dependencies.iter().copied());
+            if node.identity.split_cdylib() || node.identity.split_native(&root.identity) {
+                inputs.insert(self.task_ids[index].clone());
+            }
+        }
+        inputs
     }
 
     /// Whether the new root at index zero differs only by adding pins
@@ -1160,6 +1234,93 @@ mod tests {
             identity,
             explicit_spelling: crate::public_cache::ExplicitSpelling::KeysAsNative,
             dependencies: dependencies.to_vec(),
+        }
+    }
+
+    #[test]
+    fn split_inputs_require_the_exact_reachable_native_library() {
+        let mac = |name, version, deps: &[usize]| {
+            node(
+                identity(name, version, &[], "aarch64-apple-darwin", "1.100.1", true),
+                deps,
+            )
+        };
+        let graph = |version, edges: &[usize]| {
+            ResolvedTaskGraph::resolve(vec![
+                mac("cranelift-native", "0.117.2", edges),
+                mac("cranelift-codegen", "0.117.2", &[2, 3]),
+                mac("cranelift-assembler-x64", version, &[]),
+                mac("regalloc2", "0.11.2", &[]),
+            ])
+            .unwrap()
+        };
+        let approved = graph("0.117.2", &[1]);
+        assert_eq!(
+            approved.split_inputs(),
+            BTreeSet::from([approved.task_id(2).unwrap().to_owned()])
+        );
+        assert!(graph("0.117.1", &[1]).split_inputs().is_empty());
+        assert!(graph("0.117.2", &[3]).split_inputs().is_empty());
+        let linux = |name, version, features: &[&str], deps: &[usize]| {
+            node(
+                identity(
+                    name,
+                    version,
+                    features,
+                    "aarch64-unknown-linux-gnu",
+                    "1.99.1",
+                    false,
+                ),
+                deps,
+            )
+        };
+        let jem = |features: &[&str]| {
+            ResolvedTaskGraph::resolve(vec![
+                linux(
+                    "tikv-jemallocator",
+                    "0.7.0",
+                    &["background_threads_runtime_support", "default"],
+                    &[1, 2],
+                ),
+                linux("libc", "0.2.191", &[], &[]),
+                linux(
+                    "tikv-jemalloc-sys",
+                    "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8",
+                    features,
+                    &[],
+                ),
+            ])
+            .unwrap()
+        };
+        let approved = jem(&["background_threads_runtime_support"]);
+        assert_eq!(
+            approved.split_inputs(),
+            BTreeSet::from([approved.task_id(2).unwrap().to_owned()])
+        );
+        assert!(jem(&[]).split_inputs().is_empty());
+    }
+
+    #[test]
+    fn mixed_library_split_tracks_each_local_link() {
+        let mixed = |name, version, target, deps: &[usize]| {
+            node(identity(name, version, &[], target, "1.100.1", false), deps)
+        };
+        let mac = "aarch64-apple-darwin";
+        let graph = ResolvedTaskGraph::resolve(vec![
+            mixed("iroh", "0.95.1", mac, &[1, 2]),
+            mixed("iroh-relay", "0.95.1", mac, &[2]),
+            mixed("rustls-platform-verifier", "0.5.3", mac, &[]),
+        ])
+        .unwrap();
+        assert_eq!(graph.split_inputs().len(), 3);
+        for (platform, count) in [
+            ("aarch64-pc-windows-msvc", 1),
+            ("aarch64-unknown-linux-gnu", 0),
+        ] {
+            let graph =
+                ResolvedTaskGraph::resolve(vec![mixed("crc-fast", "1.10.0", platform, &[])])
+                    .unwrap();
+            assert_eq!(graph.split_inputs().len(), count);
         }
     }
 

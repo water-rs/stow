@@ -431,12 +431,9 @@ async fn split_scripts(
         let (at, old) = &tasks[ix];
         let row = &mut receipts[*at];
         let split = ScriptSplit {
-            cdylib: result.map_err(|e| stow_error!("cannot split {}: {e}", old.task_id))?,
+            inputs: result.map_err(|e| stow_error!("cannot split {}: {e}", old.task_id))?,
             retained,
         };
-        if split.retained.is_empty() {
-            return Err(stow_error!("no retained work for {}", old.task_id));
-        }
         let before = read_retained(edge, &split.retained).await?;
         if yes {
             let applied: ScriptMigrationReport = edge
@@ -447,7 +444,7 @@ async fn split_scripts(
                         task_id: old.task_id.clone(),
                         replacement: None,
                         split: Some(ScriptSplit {
-                            cdylib: split.cdylib.clone(),
+                            inputs: split.inputs.clone(),
                             retained: split.retained.clone(),
                         }),
                     },
