@@ -399,7 +399,7 @@ async fn split_scripts(
     let Some((_, first)) = tasks.first() else {
         return Ok(());
     };
-    let pool = crate::resolve::ResolvePool::new(&first.rustc_version)?;
+    let mut pool = crate::resolve::ResolvePool::new(&first.rustc_version)?;
     let mut resolved = Vec::new();
     pool.run(
         tasks,
@@ -491,7 +491,7 @@ async fn resolve_scripts(
 ) -> stow_types::error::Result<()> {
     use stow_types::api::{ScriptMigration, ScriptMigrationReport};
     if let Some((_, first)) = tasks.first() {
-        let pool = crate::resolve::ResolvePool::new(&first.rustc_version)?;
+        let mut pool = crate::resolve::ResolvePool::new(&first.rustc_version)?;
         let mut resolved = Vec::new();
         pool.run(
             tasks,

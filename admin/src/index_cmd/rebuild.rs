@@ -694,7 +694,7 @@ fn project_runner(
 }
 
 fn resolve_changed(tasks: &[BuildTaskPayload], priority: i64) -> Result<SubmissionTree> {
-    let pool = crate::resolve::ResolvePool::new(&tasks[0].rustc_version)?;
+    let mut pool = crate::resolve::ResolvePool::new(&tasks[0].rustc_version)?;
     let mut resolved = Vec::with_capacity(tasks.len());
     pool.run(
         tasks,

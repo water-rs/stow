@@ -601,7 +601,7 @@ fn resolve_binaries(
             downloads: binary.downloads,
         });
     }
-    let pool = crate::resolve::ResolvePool::new(rustc_version)?;
+    let mut pool = crate::resolve::ResolvePool::new(rustc_version)?;
     let mut slots: Vec<Option<Result<BinaryResolve, String>>> = jobs.iter().map(|_| None).collect();
     pool.run(
         &jobs,

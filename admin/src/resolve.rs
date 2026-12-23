@@ -76,6 +76,8 @@ pub struct ResolvePool {
     /// `binary`/`plan`/`submit` resolves drive it through
     /// `resolver()`/`shared()`.
     resolver: Arc<stow_resolver::Resolver>,
+    /// Initialized once per worker home, retained across batches in this lane.
+    workers: Vec<stow_resolver::Resolver>,
     /// The pinned toolchain version a worker's resolver probes.
     rustc_version: WireRustcVersion,
     /// The executable a worker's resolver copies per family host as
@@ -108,6 +110,7 @@ impl ResolvePool {
         )?;
         Ok(Self {
             resolver: Arc::new(resolver),
+            workers: Vec::new(),
             rustc_version: rustc_version.clone(),
             shim_source: shim,
             root,
@@ -165,7 +168,7 @@ impl ResolvePool {
     /// reported before any item runs rather than as N identical item
     /// failures.
     pub(crate) fn run<T, R, F, G>(
-        &self,
+        &mut self,
         items: &[T],
         work: F,
         mut on_item: G,
@@ -183,23 +186,21 @@ impl ResolvePool {
         }
         let workers = resolve_concurrency()?.min(items.len());
         let git_cache = self.root.path().join("git-cache");
-        let resolvers: Vec<stow_resolver::Resolver> = (0..workers)
-            .map(|worker| {
-                Self::resolver_at(
-                    &self.root.path().join(format!("worker-{worker}")),
-                    &git_cache,
-                    &self.rustc_version,
-                    self.shim_source.clone(),
-                )
-            })
-            .collect::<stow_types::error::Result<_>>()?;
+        let resolvers = worker_sessions(&mut self.workers, workers, |worker| {
+            Self::resolver_at(
+                &self.root.path().join(format!("worker-{worker}")),
+                &git_cache,
+                &self.rustc_version,
+                self.shim_source.clone(),
+            )
+        })?;
         let next = AtomicUsize::new(0);
         let (tx, rx) = mpsc::channel::<Result<(usize, Result<R, String>), String>>();
         let mut cleanup_error = None;
         let work = &work;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
-            for mut resolver in resolvers {
+            for resolver in resolvers {
                 let tx = tx.clone();
                 let next = &next;
                 let runtime = &self.runtime;
@@ -211,7 +212,7 @@ impl ResolvePool {
                         }
                         // A panic is a bug, not an item failure:
                         // The explicit join preserves its original payload.
-                        let result = work(&resolver, runtime, &items[index]);
+                        let result = work(resolver, runtime, &items[index]);
                         let message = resolver
                             .reclaim_sources()
                             .map(|()| (index, result))
@@ -244,6 +245,19 @@ impl ResolvePool {
         }
         Ok(())
     }
+}
+
+// Each scoped thread borrows one session exclusively. A smaller batch leaves
+// surplus sessions idle, keeping their toolchain probes and shims for later.
+fn worker_sessions<T, E>(
+    sessions: &mut Vec<T>,
+    count: usize,
+    mut start: impl FnMut(usize) -> Result<T, E>,
+) -> Result<&mut [T], E> {
+    while sessions.len() < count {
+        sessions.push(start(sessions.len())?);
+    }
+    Ok(&mut sessions[..count])
 }
 
 /// The worker bound: [`default_resolve_concurrency`], or
@@ -327,6 +341,23 @@ fn join_workers(handles: Vec<std::thread::ScopedJoinHandle<'_, ()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_batches_only_start_missing_workers() {
+        let mut sessions = Vec::new();
+        let mut started = Vec::new();
+        for count in [0, 1, 3, 2, 0, 3] {
+            let active = worker_sessions(&mut sessions, count, |i| {
+                started.push(i);
+                Ok::<_, ()>(i)
+            })
+            .unwrap();
+            assert!(active.iter().copied().eq(0..count));
+        }
+        assert_eq!(started, [0, 1, 2]);
+        assert_eq!(worker_sessions(&mut sessions, 4, Err), Err(3));
+        assert_eq!(sessions, [0, 1, 2]);
+    }
 
     #[test]
     fn default_concurrency_uses_available_parallelism() {
