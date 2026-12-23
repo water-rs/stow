@@ -4026,7 +4026,7 @@ impl Graph {
         };
         if self.node(ix).refs == 0 {
             // Previews are read-only. A split separately proves the local
-            // cdylib and the retained slots before retiring the root.
+            // inputs and the retained slots before retiring the root.
             if self
                 .closure_disagreement(ix, request.replacement.is_some())
                 .is_some()
@@ -4042,6 +4042,9 @@ impl Graph {
                 let dep = self.node_ix(child).ok_or_else(|| {
                     QueueError::Invariant(format!("missing retained dependency {child}"))
                 })?;
+                if request.split.is_some() && self.node(dep).status.in_flight() {
+                    return Ok(stow_types::api::ScriptMigrationReport::default());
+                }
                 if self.node(dep).status.has_state() {
                     report.retained.push(child.to_owned());
                 }
@@ -5499,7 +5502,9 @@ impl Graph {
     ) -> Result<(), QueueError> {
         if matches!(event, SchedulerEvent::SliceReport { .. }) {
             self.apply_slice_report_event(event, base)?;
-        } else if let SchedulerEvent::ScriptSplit { original, .. } = event {
+        } else if let SchedulerEvent::ScriptSplit { original, .. }
+        | SchedulerEvent::ScriptInputsRetired { original, .. } = event
+        {
             self.log_since_snapshot += 1;
             self.split_script(original)?;
         } else if let SchedulerEvent::ScriptHandoff {
@@ -5577,7 +5582,9 @@ impl Graph {
             // `Submit` parts are reassembled by the replay loop in
             // `store.rs` before this is reached.
             SchedulerEvent::StoreReset | SchedulerEvent::Submit { .. } => {}
-            SchedulerEvent::ScriptHandoff { .. } | SchedulerEvent::ScriptSplit { .. } => {
+            SchedulerEvent::ScriptHandoff { .. }
+            | SchedulerEvent::ScriptSplit { .. }
+            | SchedulerEvent::ScriptInputsRetired { .. } => {
                 unreachable!("script handoff requires checked replay")
             }
             SchedulerEvent::Mutate { op, task_ids } => {

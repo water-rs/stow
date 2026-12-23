@@ -86,6 +86,21 @@ pub fn resolved_task_graph(
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// Prove which local inputs prevent a queued root from being rebuilt.
+///
+/// # Errors
+/// Cargo no longer reproduces the recorded root and its local inputs.
+pub fn verify_split(
+    units: &[StowUnit],
+    task: &stow_types::api::BuildTaskPayload,
+) -> stow_types::error::Result<BTreeSet<String>> {
+    let lean: Vec<_> = units
+        .iter()
+        .map(|unit| lean_unit(unit, task.profile))
+        .collect();
+    stow_types::unit_graph::verify_split(&lean, task)
+}
+
 /// One target's resolved graph and the request's library root.
 ///
 /// The root is the requested crate's lib unit; when the

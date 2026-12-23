@@ -522,20 +522,20 @@ pub(super) async fn migrate_script(
     let invalid = |e: stow_types::error::Error| QueueError::Invariant(e.to_string());
     let before = old.task.verified_dependency_graph().map_err(invalid)?;
     if let Some(split) = request.split {
-        if request.replacement.is_some() || !before.contains_local_cdylib(&split.cdylib) {
+        if request.replacement.is_some()
+            || split.inputs.is_empty()
+            || before.split_inputs() != split.inputs
+        {
             return Err(QueueError::Invariant(
                 "invalid local-only split evidence".into(),
             ));
         }
-        if !graph.with(|g| g.freeze().is_some())
-            || preview.retained.is_empty()
-            || preview.retained != split.retained
-        {
+        if !graph.with(|g| g.freeze().is_some()) || preview.retained != split.retained {
             return Ok(preview);
         }
-        let event = SchedulerEvent::ScriptSplit {
+        let event = SchedulerEvent::ScriptInputsRetired {
             original: original.clone(),
-            cdylib: split.cdylib,
+            inputs: split.inputs,
         };
         commit_as(graph, db, Some(actor), &[event], now).await?;
         return Ok(ScriptMigrationReport {
@@ -2349,7 +2349,7 @@ mod eviction_tests {
         assert_eq!(retained.len(), 2);
         let proof = || {
             Some(ScriptSplit {
-                cdylib: cdylib.clone(),
+                inputs: std::collections::BTreeSet::from([cdylib.clone()]),
                 retained: retained.clone(),
             })
         };
@@ -2363,7 +2363,7 @@ mod eviction_tests {
             migrate(
                 &original,
                 Some(ScriptSplit {
-                    cdylib: original.clone(),
+                    inputs: std::collections::BTreeSet::from([original.clone()]),
                     retained: retained.clone()
                 })
             )
@@ -2373,7 +2373,7 @@ mod eviction_tests {
         let stale = migrate(
             &original,
             Some(ScriptSplit {
-                cdylib: cdylib.clone(),
+                inputs: std::collections::BTreeSet::from([cdylib.clone()]),
                 retained: vec![cdylib.clone()],
             }),
         )

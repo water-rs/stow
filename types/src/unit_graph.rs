@@ -149,6 +149,10 @@ pub fn serialize_feature_set(features: &BTreeSet<String>) -> Result<String> {
 /// no unit in this resolve.
 pub fn task_graph(units: &[TaskUnit]) -> Result<TaskGraph> {
     let index = UnitIndex::new(units)?;
+    indexed_graph(units, &index)
+}
+
+fn indexed_graph<'u>(units: &'u [TaskUnit], index: &UnitIndex<'u>) -> Result<TaskGraph> {
     let mut nodes = BTreeSet::new();
     let mut edges = BTreeMap::<TaskNode, BTreeSet<TaskNode>>::new();
     for unit in units {
@@ -157,13 +161,13 @@ pub fn task_graph(units: &[TaskUnit]) -> Result<TaskGraph> {
         }
         let node = task_node(unit)?;
         nodes.insert(node.clone());
-        let deps = direct_dep_nodes(unit, &index)?;
+        let deps = direct_dep_nodes(unit, index)?;
         edges.entry(node).or_default().extend(deps);
     }
-    for (node, shadows) in dedup_shadow_edges(units, &index)? {
+    for (node, shadows) in dedup_shadow_edges(units, index)? {
         edges.entry(node).or_default().extend(shadows);
     }
-    for (host, target) in native_twins(units, &index, |host, shared| {
+    for (host, target) in native_twins(units, index, |host, shared| {
         // A merged build-mode library has one run-custom-build dependency.
         // In cargo check the libraries split by mode, but that same run
         // still sees the target's promoted DEBUG. Pin the target in the
@@ -621,7 +625,14 @@ pub fn resolved_task_graph(
     units: &[TaskUnit],
     rustc_version: &WireRustcVersion,
 ) -> Result<ResolvedTaskGraph> {
-    let (nodes, edges) = task_graph(units)?;
+    resolve_edges(units, rustc_version, task_graph(units)?)
+}
+
+fn resolve_edges(
+    units: &[TaskUnit],
+    rustc_version: &WireRustcVersion,
+    (nodes, edges): TaskGraph,
+) -> Result<ResolvedTaskGraph> {
     let spellings = explicit_spellings(units)?;
     let mut spelling_by_node = BTreeMap::<TaskNode, crate::public_cache::ExplicitSpelling>::new();
     for unit in units {
@@ -677,6 +688,75 @@ pub fn resolved_task_graph(
         });
     }
     ResolvedTaskGraph::resolve(resolved)
+}
+
+/// Verify a frozen queue split against the actual Cargo resolve. Only the
+/// local input IDs can leave this check. The diagnostic graph cannot be submitted.
+///
+/// # Errors
+/// The root still mints, the confirmed inputs differ or the pinned closure changed.
+pub fn verify_split(
+    units: &[TaskUnit],
+    task: &crate::api::BuildTaskPayload,
+) -> Result<BTreeSet<String>> {
+    let before = task.verified_dependency_graph()?;
+    let expected = before.split_inputs();
+    if expected.is_empty() {
+        return Err(stow_error!("no approved local input in the recorded graph"));
+    }
+    let root = task.task_node_identity();
+    let mut index = UnitIndex::new(units)?;
+    let mut matched = BTreeSet::new();
+    for unit in index.libs.values().filter(|lib| lib.is_crates_io) {
+        let key = task_identity(&task_node(unit)?, &task.rustc_version)?;
+        if key == root && index.mints(unit) {
+            return Err(stow_error!("root is still cacheable"));
+        }
+        let local = key.split_native(&root)
+            || (key.split_cdylib()
+                && unit
+                    .crate_types
+                    .contains(&crate::artifact::RustCrateType::Cdylib));
+        if local && !matched.insert(key) {
+            return Err(stow_error!("ambiguous local input in split"));
+        }
+    }
+    for (at, node) in before.nodes().iter().enumerate() {
+        let id = before
+            .task_id(at)
+            .ok_or_else(|| stow_error!("missing verified task ID at {at}"))?;
+        if expected.contains(id) && !matched.remove(&node.identity) {
+            return Err(stow_error!(
+                "missing local input for {}",
+                node.identity.crate_name
+            ));
+        }
+    }
+    if !matched.is_empty() {
+        return Err(stow_error!("unexpected local input in split"));
+    }
+    // Reconstruct pre-exclusion edges only inside this comparison. This
+    // includes build dependencies, host twins and shadow dependencies.
+    index.mints = index
+        .libs
+        .values()
+        .filter(|unit| unit.is_crates_io)
+        .map(|unit| &unit.key)
+        .collect();
+    let full = resolve_edges(units, &task.rustc_version, indexed_graph(units, &index)?)?;
+    let at = full
+        .nodes()
+        .iter()
+        .position(|node| node.identity == root)
+        .ok_or_else(|| stow_error!("missing root in pinned Cargo graph"))?;
+    let diagnostic = crate::api::TaskSubgraph::from_resolved(&full, at)?
+        .resolve(&root, full.nodes()[at].explicit_spelling)?;
+    if diagnostic.task_id(0) != Some(task.task_id.as_str())
+        && !diagnostic.adds_script_pins_to(&before)
+    {
+        return Err(stow_error!("closure changed beyond shared-script pins"));
+    }
+    Ok(expected)
 }
 
 /// Mirror the consumer's shared-dep dedup inside the task's own
@@ -937,6 +1017,67 @@ mod tests {
     /// package at the same feature set. A host dep with `[]` pins its
     /// `[]` target twin, and pins nothing when the only target unit
     /// carries `["std"]` (stow#722).
+    #[test]
+    fn native_split_rejects_changed_edges_between_identical_packages() {
+        use super::{ResolvedTaskNode, task_identity, verify_split};
+        use crate::api::{BuildTaskPayload, TaskSubgraph};
+        use crate::public_cache::ExplicitSpelling;
+        let rustc = WireRustcVersion::parse("1.99.1").unwrap();
+        let library = |name, version, features: &[&str]| {
+            let mut unit = crates_io_lib(name, version, TaskUnitSide::Target, features);
+            unit.key.platform = "aarch64-unknown-linux-gnu".into();
+            unit
+        };
+        let libc = library("libc", "0.2.191", &[]);
+        let sys = with_lib_deps(
+            library(
+                "tikv-jemalloc-sys",
+                "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8",
+                &["background_threads_runtime_support"],
+            ),
+            &[&libc],
+        );
+        let root = with_lib_deps(
+            library(
+                "tikv-jemallocator",
+                "0.7.0",
+                &["background_threads_runtime_support", "default"],
+            ),
+            &[&sys, &libc],
+        );
+        let node = |unit, dependencies| ResolvedTaskNode {
+            identity: task_identity(&task_node(unit).unwrap(), &rustc).unwrap(),
+            explicit_spelling: ExplicitSpelling::KeysAsNative,
+            dependencies,
+        };
+        let graph = ResolvedTaskGraph::resolve(vec![
+            node(&root, vec![1, 2]),
+            node(&sys, vec![2]),
+            node(&libc, vec![]),
+        ])
+        .unwrap();
+        let id = &graph.nodes()[0].identity;
+        let task = BuildTaskPayload {
+            task_id: graph.task_id(0).unwrap().to_owned(),
+            attempt: 1,
+            crate_name: id.crate_name.clone(),
+            version: id.version.clone(),
+            features_json: id.features_json.clone(),
+            target: id.target.clone(),
+            rustc_version: rustc,
+            host_side: false,
+            preserve_lockfile: false,
+            profile: id.profile,
+            explicit_spelling: ExplicitSpelling::KeysAsNative,
+            dependency_subgraph: TaskSubgraph::from_resolved(&graph, 0).unwrap(),
+        };
+        let mut units = [root, sys, libc];
+        assert_eq!(verify_split(&units, &task).unwrap(), graph.split_inputs());
+        units[1].deps.clear();
+        let error = verify_split(&units, &task).unwrap_err();
+        assert!(error.to_string().contains("closure changed"));
+    }
+
     #[test]
     fn a_shadow_edge_names_only_a_same_feature_twin() {
         let host_dep = crates_io_lib("dep", "1.0.0", TaskUnitSide::Host, &[]);
