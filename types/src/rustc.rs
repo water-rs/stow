@@ -466,13 +466,12 @@ impl ParsedRustcArgs {
         if embeds_build_paths(package, &version) {
             return Some(UncachedReason::EmbeddedBuildPaths);
         }
-        if let Some(rule) = generated_input_rule(package)
-            && rule.matches(
-                &version,
-                &self.features,
-                self.target.as_deref().unwrap_or(target),
-            )
-        {
+        if divergent_generated_inputs(
+            package,
+            &version,
+            &self.features,
+            self.target.as_deref().unwrap_or(target),
+        ) {
             return Some(UncachedReason::UnshareableGeneratedInputs);
         }
         if package == "blake3"
@@ -1487,55 +1486,125 @@ pub enum UncachedReason {
 
 fn checks_library_inputs(package: &str) -> bool {
     matches!(package, "ahash" | "blake3" | "cranelift-assembler-x64")
-        || generated_input_rule(package).is_some()
+        || !generated_input_rules(package).is_empty()
 }
 
 struct GeneratedInputRule {
-    target: &'static str,
+    target: Option<&'static str>,
     versions: &'static [&'static str],
     features: &'static [&'static str],
 }
 
-impl GeneratedInputRule {
-    fn matches<'a>(
-        &self,
-        version: &semver::Version,
-        features: impl IntoIterator<Item = &'a String>,
-        target: &str,
-    ) -> bool {
-        if target != self.target || !self.versions.contains(&version.to_string().as_str()) {
-            return false;
-        }
-        let mut actual = features.into_iter().map(String::as_str).collect::<Vec<_>>();
-        actual.sort_unstable();
-        actual == self.features
+fn divergent_generated_inputs<'a>(
+    package: &str,
+    version: &semver::Version,
+    features: impl IntoIterator<Item = &'a String>,
+    target: &str,
+) -> bool {
+    let rules = generated_input_rules(package);
+    if rules.is_empty() {
+        return false;
     }
+    let version = version.to_string();
+    let mut actual = features.into_iter().map(String::as_str).collect::<Vec<_>>();
+    actual.sort_unstable();
+    rules.iter().any(|rule| {
+        rule.target.is_none_or(|platform| platform == target)
+            && rule.versions.contains(&version.as_str())
+            && rule.features == actual
+    })
 }
 
-// Only these configurations failed repeated capture (stow#2159). Cargo
-// supplies package names and installed bundles can carry rustc spellings.
-fn generated_input_rule(package: &str) -> Option<GeneratedInputRule> {
-    let linux = "aarch64-unknown-linux-gnu";
-    let mac = "aarch64-apple-darwin";
-    let (target, versions, features): (_, &[&str], &[&str]) = match package {
-        "minify-html-common" | "minify_html_common" => (linux, &["0.0.3"], &[]),
-        "libssh2-sys" | "libssh2_sys" => (linux, &["0.3.3", "0.3.4"], &[]),
-        "libgit2-sys" | "libgit2_sys" => (linux, &["0.13.5+1.4.5"], &["vendored"]),
-        "curl-sys" | "curl_sys" => (linux, &["0.4.91+curl-8.22.0"], &["openssl-sys", "ssl"]),
-        "libffi-sys" | "libffi_sys" => (mac, &["4.2.2"], &["std"]),
-        "libnghttp2-sys" | "libnghttp2_sys" => (mac, &["0.1.13+1.68.1"], &[]),
-        "tikv-jemalloc-sys" | "tikv_jemalloc_sys" => (
-            mac,
-            &["0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"],
-            &["background_threads_runtime_support"],
-        ),
-        _ => return None,
-    };
-    Some(GeneratedInputRule {
-        target,
-        versions,
-        features,
-    })
+// Exact capture failures (stow#2159, stow#2173). Cargo supplies package
+// names and installed bundles can carry rustc spellings.
+fn generated_input_rules(package: &str) -> &'static [GeneratedInputRule] {
+    const LINUX: Option<&str> = Some("aarch64-unknown-linux-gnu");
+    const MAC: Option<&str> = Some("aarch64-apple-darwin");
+    const JEMALLOC_054: &str = "0.5.4+5.3.0-patched";
+    const JEMALLOC_061: &str = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7";
+    const JEMALLOC_071: &str = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8";
+    match package {
+        // 0.3.1 writes Rust source in HashMap iteration order on every host.
+        "font-awesome-as-a-crate" | "font_awesome_as_a_crate" => &[GeneratedInputRule {
+            target: None,
+            versions: &["0.3.1"],
+            features: &[],
+        }],
+        "opusic-sys" | "opusic_sys" => &[GeneratedInputRule {
+            target: LINUX,
+            versions: &["0.7.7"],
+            features: &["bundled", "default"],
+        }],
+        "minify-html-common" | "minify_html_common" => &[GeneratedInputRule {
+            target: LINUX,
+            versions: &["0.0.3"],
+            features: &[],
+        }],
+        "libssh2-sys" | "libssh2_sys" => &[GeneratedInputRule {
+            target: LINUX,
+            versions: &["0.3.3", "0.3.4"],
+            features: &[],
+        }],
+        "libgit2-sys" | "libgit2_sys" => &[GeneratedInputRule {
+            target: LINUX,
+            versions: &["0.13.5+1.4.5"],
+            features: &["vendored"],
+        }],
+        "curl-sys" | "curl_sys" => &[GeneratedInputRule {
+            target: LINUX,
+            versions: &["0.4.91+curl-8.22.0"],
+            features: &["openssl-sys", "ssl"],
+        }],
+        "libffi-sys" | "libffi_sys" => &[GeneratedInputRule {
+            target: MAC,
+            versions: &["4.2.2"],
+            features: &["std"],
+        }],
+        "libnghttp2-sys" | "libnghttp2_sys" => &[GeneratedInputRule {
+            target: MAC,
+            versions: &["0.1.13+1.68.1"],
+            features: &[],
+        }],
+        "tikv-jemalloc-sys" | "tikv_jemalloc_sys" => &[
+            GeneratedInputRule {
+                target: MAC,
+                versions: &[JEMALLOC_061],
+                features: &["background_threads_runtime_support"],
+            },
+            GeneratedInputRule {
+                target: LINUX,
+                versions: &[JEMALLOC_054, JEMALLOC_061, JEMALLOC_071],
+                features: &["background_threads_runtime_support"],
+            },
+            GeneratedInputRule {
+                target: LINUX,
+                versions: &[JEMALLOC_054],
+                features: &[
+                    "background_threads_runtime_support",
+                    "default",
+                    "unprefixed_malloc_on_supported_platforms",
+                ],
+            },
+            GeneratedInputRule {
+                target: LINUX,
+                versions: &[JEMALLOC_061],
+                features: &["background_threads_runtime_support", "default", "stats"],
+            },
+            GeneratedInputRule {
+                target: LINUX,
+                versions: &[JEMALLOC_071],
+                features: &[
+                    "background_threads",
+                    "background_threads_runtime_support",
+                    "default",
+                    "profiling",
+                    "stats",
+                    "unprefixed_malloc_on_supported_platforms",
+                ],
+            },
+        ],
+        _ => &[],
+    }
 }
 
 // These releases expose the generated file list in the library. From
@@ -1586,9 +1655,8 @@ pub fn library_cache_exclusion<'a>(
     if embeds_build_paths(package, version) {
         return Some("embeds temporary build paths");
     }
-    if let Some(rule) = generated_input_rule(package) {
-        return rule
-            .matches(version, features, target)
+    if !generated_input_rules(package).is_empty() {
+        return divergent_generated_inputs(package, version, features, target)
             .then_some("produces unshareable generated inputs");
     }
     if package == "blake3" {
@@ -3023,10 +3091,68 @@ libfoo.d: src/lib.rs\n\
     }
 
     #[test]
+    fn unordered_font_generation_is_specific_to_one_release_on_every_platform() {
+        for target in [
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-unknown-linux-gnu",
+        ] {
+            check_generated_library(target, "font-awesome-as-a-crate", "0.3.1", "[]");
+            for name in ["font-awesome-as-a-crate", "font_awesome_as_a_crate"] {
+                for version in ["0.3.0", "0.3.1", "0.4.0"] {
+                    assert_eq!(
+                        super::stored_library_cache_exclusion(name, version, "[]", target)
+                            .unwrap()
+                            .is_some(),
+                        version == "0.3.1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn generated_input_exclusions_match_only_the_observed_library_configurations() {
         let linux = "aarch64-unknown-linux-gnu";
         let mac = "aarch64-apple-darwin";
         for (target, package, version, features) in [
+            (linux, "opusic-sys", "0.7.7", r#"["bundled","default"]"#),
+            (
+                linux,
+                "tikv-jemalloc-sys",
+                "0.5.4+5.3.0-patched",
+                r#"["background_threads_runtime_support","default","unprefixed_malloc_on_supported_platforms"]"#,
+            ),
+            (
+                linux,
+                "tikv-jemalloc-sys",
+                "0.5.4+5.3.0-patched",
+                r#"["background_threads_runtime_support"]"#,
+            ),
+            (
+                linux,
+                "tikv-jemalloc-sys",
+                "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
+                r#"["background_threads_runtime_support","default","stats"]"#,
+            ),
+            (
+                linux,
+                "tikv-jemalloc-sys",
+                "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
+                r#"["background_threads_runtime_support"]"#,
+            ),
+            (
+                linux,
+                "tikv-jemalloc-sys",
+                "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8",
+                r#"["background_threads","background_threads_runtime_support","default","profiling","stats","unprefixed_malloc_on_supported_platforms"]"#,
+            ),
+            (
+                linux,
+                "tikv-jemalloc-sys",
+                "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8",
+                r#"["background_threads_runtime_support"]"#,
+            ),
             (linux, "minify-html-common", "0.0.3", "[]"),
             (linux, "libssh2-sys", "0.3.3", "[]"),
             (linux, "libssh2-sys", "0.3.4", "[]"),
@@ -3046,69 +3172,83 @@ libfoo.d: src/lib.rs\n\
                 r#"["background_threads_runtime_support"]"#,
             ),
         ] {
-            let excluded = |name: &str, v: &str, flags: &str, platform: &str| {
-                super::stored_library_cache_exclusion(name, v, flags, platform)
-                    .unwrap()
-                    .is_some()
-            };
-            let name = crate::public_cache::canonical_crate_name(package);
-            assert!(excluded(package, version, features, target));
-            assert!(excluded(&name, version, features, target));
+            check_generated_library(target, package, version, features);
+        }
+    }
+
+    fn check_generated_library(target: &str, package: &str, version: &str, features: &str) {
+        let excluded = |name: &str, v: &str, flags: &str, platform: &str| {
+            super::stored_library_cache_exclusion(name, v, flags, platform)
+                .unwrap()
+                .is_some()
+        };
+        let name = crate::public_cache::canonical_crate_name(package);
+        assert!(excluded(package, version, features, target));
+        assert!(excluded(&name, version, features, target));
+        if package != "font-awesome-as-a-crate" {
+            let mac = "aarch64-apple-darwin";
+            let linux = "aarch64-unknown-linux-gnu";
             assert!(!excluded(
                 package,
                 version,
                 features,
                 "x86_64-unknown-linux-gnu"
             ));
-            assert!(!excluded(
-                package,
-                version,
-                features,
-                if target == mac { linux } else { mac }
-            ));
-            let mut changed = semver::Version::parse(version).unwrap();
-            changed.build = semver::BuildMetadata::new("other").unwrap();
-            assert!(!excluded(package, &changed.to_string(), features, target));
-            let mut parsed = ParsedRustcArgs::parse(&args(&[
-                "--crate-name",
-                &name,
-                "--crate-type",
-                "rlib",
-                "-C",
-                "metadata=0102030405060708",
-                "--out-dir",
-                "target/debug/deps",
-                "src/lib.rs",
-            ]))
-            .unwrap();
-            parsed.features = serde_json::from_str(features).unwrap();
-            let class = |unit: &ParsedRustcArgs| {
-                unit.unit_class(
-                    Ok(crate::public_cache::UnitSource::CratesIo {
-                        package: package.into(),
-                        version: version.into(),
-                    }),
-                    false,
-                    target,
-                )
-            };
+            let shared_platforms = package == "tikv-jemalloc-sys"
+                && version.starts_with("0.6.1+")
+                && features == r#"["background_threads_runtime_support"]"#;
             assert_eq!(
-                class(&parsed),
-                UnitClass::Uncached(UncachedReason::UnshareableGeneratedInputs)
+                excluded(
+                    package,
+                    version,
+                    features,
+                    if target == mac { linux } else { mac }
+                ),
+                shared_platforms
             );
-            let mut script = parsed.clone();
-            script.crate_name = "build_script_build".into();
-            script.crate_types = vec!["bin".into()];
-            assert!(matches!(class(&script), UnitClass::Keyed { .. }));
-            parsed.features.insert("extra".to_owned());
-            assert!(matches!(class(&parsed), UnitClass::Keyed { .. }));
-            assert!(!excluded(
-                package,
-                version,
-                &serde_json::to_string(&parsed.features).unwrap(),
-                target
-            ));
         }
+        let mut changed = semver::Version::parse(version).unwrap();
+        changed.build = semver::BuildMetadata::new("other").unwrap();
+        assert!(!excluded(package, &changed.to_string(), features, target));
+        let mut parsed = ParsedRustcArgs::parse(&args(&[
+            "--crate-name",
+            &name,
+            "--crate-type",
+            "rlib",
+            "-C",
+            "metadata=0102030405060708",
+            "--out-dir",
+            "target/debug/deps",
+            "src/lib.rs",
+        ]))
+        .unwrap();
+        parsed.features = serde_json::from_str(features).unwrap();
+        let class = |unit: &ParsedRustcArgs| {
+            unit.unit_class(
+                Ok(crate::public_cache::UnitSource::CratesIo {
+                    package: package.into(),
+                    version: version.into(),
+                }),
+                false,
+                target,
+            )
+        };
+        assert_eq!(
+            class(&parsed),
+            UnitClass::Uncached(UncachedReason::UnshareableGeneratedInputs)
+        );
+        let mut script = parsed.clone();
+        script.crate_name = "build_script_build".into();
+        script.crate_types = vec!["bin".into()];
+        assert!(matches!(class(&script), UnitClass::Keyed { .. }));
+        parsed.features.insert("extra".to_owned());
+        assert!(matches!(class(&parsed), UnitClass::Keyed { .. }));
+        assert!(!excluded(
+            package,
+            version,
+            &serde_json::to_string(&parsed.features).unwrap(),
+            target
+        ));
     }
 
     #[test]
