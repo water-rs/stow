@@ -4703,6 +4703,101 @@ mod backlog_tests {
     }
 
     #[test]
+    fn waiting_pins_follow_each_roots_own_dependency_slots() {
+        use crate::scheduler::drives::{script_pair, waiting_change};
+        use stow_types::api::script_scan::Waiting;
+        use stow_types::public_cache::ExplicitSpelling::{KeysApart, KeysAsNative};
+
+        let (mut tree, _) = script_pair().unwrap();
+        // The second copy puts the host before the target in storage.
+        tree.nodes.extend([
+            tree.nodes[0].clone(),
+            tree.nodes[2].clone(),
+            tree.nodes[1].clone(),
+            tree.nodes[2].clone(),
+        ]);
+        tree.nodes[3].deps = vec![5, 4];
+        tree.nodes[2].explicit_spelling = KeysAsNative;
+        tree.nodes[2].downloads = 71;
+        tree.nodes[5].downloads = 39;
+        tree.nodes[3].downloads = 27;
+        tree.nodes[6].downloads = 11;
+        for roots in [vec![0, 3, 6, 0], vec![6, 3, 0, 3]] {
+            tree.roots = roots;
+            let mut entry = Waiting {
+                first: 1,
+                last: 1,
+                actor: None,
+                submitted_ms: HOST_NOW_MS,
+                tree: tree.clone(),
+            };
+            let mut change = waiting_change(&entry).unwrap();
+            change.pins = [(6, 5)].into();
+            assert!(entry.rewritten(&change).is_err());
+            change.roots.insert(3, change.roots[&0].clone());
+            let expected = entry.rewritten(&change).unwrap();
+            change.pins = [(2, 1)].into();
+            assert_eq!(entry.rewritten(&change).unwrap(), expected);
+            change.pins.insert(4, 5);
+            assert!(entry.rewritten(&change).is_err());
+            change.pins.remove(&4);
+            entry.tree = expected;
+            entry.verified().unwrap();
+            assert!(entry.rewritten(&change).is_err());
+            let result = &entry.tree;
+            assert_eq!(result.nodes.len(), 4);
+            assert_eq!(tree.roots.len(), result.roots.len());
+            for (&old, &new) in tree.roots.iter().zip(&result.roots) {
+                let node = &result.nodes[new as usize];
+                if old == 6 {
+                    assert_eq!(node, &tree.nodes[6]);
+                    continue;
+                }
+                assert_eq!(node.task_id, change.roots[&(old as usize)]);
+                assert_eq!(node.downloads, 27);
+                let target = &result.nodes[node.deps[0] as usize];
+                let host = &result.nodes[node.deps[1] as usize];
+                assert_eq!(target, &tree.nodes[5]);
+                assert_eq!(host.downloads, 71);
+                assert_eq!(host.explicit_spelling, KeysApart);
+                assert_eq!(host.deps, [node.deps[0]]);
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_pins_reject_ambiguous_unreachable_and_corrupt_copies() {
+        use crate::scheduler::drives::{script_pair, waiting_change};
+        use stow_types::api::script_scan::Waiting;
+        let (mut tree, _) = script_pair().unwrap();
+        tree.nodes.push(tree.nodes[2].clone());
+        let mut entry = Waiting {
+            first: 1,
+            last: 1,
+            actor: None,
+            submitted_ms: HOST_NOW_MS,
+            tree,
+        };
+        let reject = |entry: &Waiting, reason: &str| {
+            let change = waiting_change(entry).unwrap();
+            assert!(
+                entry
+                    .rewritten(&change)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(reason)
+            );
+        };
+        reject(&entry, "unreachable waiting node");
+        entry.tree.nodes[0].deps.push(3);
+        reject(&entry, "ambiguous dependency");
+        entry.tree.nodes[0].deps.pop();
+        entry.tree.roots.push(3);
+        entry.tree.nodes[3].task_id = entry.tree.nodes[1].task_id.clone();
+        reject(&entry, "invalid waiting identity");
+    }
+
+    #[test]
     fn script_scan_requires_every_affected_root_and_the_original_envelope() {
         use crate::scheduler::drives::{script_pair, waiting_change};
         use stow_types::api::script_scan::Waiting;
@@ -4721,17 +4816,6 @@ mod backlog_tests {
             submitted_ms: HOST_NOW_MS,
             tree,
         };
-        let other_root = entry.tree.nodes[3].clone();
-        entry.tree.nodes[3] = entry.tree.nodes[2].clone();
-        let invalid = waiting_change(&entry).unwrap();
-        assert!(
-            entry
-                .rewritten(&invalid)
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate input waiting identity")
-        );
-        entry.tree.nodes[3] = other_root;
         let mut change = waiting_change(&entry).unwrap();
         assert!(entry.rewritten(&change).is_err());
         change.roots.insert(3, replacement);

@@ -273,6 +273,15 @@ impl TaskSubgraph {
     /// `root` out of range, or a dep index that does not fit the wire's
     /// `u32` (a graph that large cannot ride a dispatch input anyway).
     pub fn from_resolved(graph: &ResolvedTaskGraph, root: usize) -> crate::error::Result<Self> {
+        Self::project(graph, root).map(|(subgraph, _)| subgraph)
+    }
+
+    // Keep the original dependency slots in wire order for callers that
+    // need to map the projected graph back into a multi-root submission.
+    fn project(
+        graph: &ResolvedTaskGraph,
+        root: usize,
+    ) -> crate::error::Result<(Self, BTreeSet<usize>)> {
         let nodes = graph.nodes();
         if root >= nodes.len() {
             return Err(stow_error!(
@@ -330,10 +339,13 @@ impl TaskSubgraph {
                     .collect::<crate::error::Result<Vec<u32>>>()?,
             });
         }
-        Ok(Self {
-            root_deps,
-            nodes: out,
-        })
+        Ok((
+            Self {
+                root_deps,
+                nodes: out,
+            },
+            reachable,
+        ))
     }
 
     /// Expand the wire inputs into the node list
