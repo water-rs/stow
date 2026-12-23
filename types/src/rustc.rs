@@ -1516,7 +1516,13 @@ impl LibraryBuild<'_> {
                 ("aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-sim", false) => {
                     matches!(
                         package,
-                        "libgit2-sys" | "libssh2-sys" | "libz-ng-sys" | "libz-sys" | "openssl-sys"
+                        "apple-cf"
+                            | "audiopus_sys"
+                            | "libgit2-sys"
+                            | "libssh2-sys"
+                            | "libz-ng-sys"
+                            | "libz-sys"
+                            | "openssl-sys"
                     )
                 }
                 _ => false,
@@ -1568,6 +1574,16 @@ impl LibraryBuild<'_> {
         const WIN: &str = "aarch64-pc-windows-msvc";
         const WIN_X64: &str = "x86_64-pc-windows-msvc";
         match (self.target, self.host_side, package, version, flags) {
+            (MAC | IOS | SIM, false, "audiopus_sys", "0.2.2", ["default"]) => {
+                Some("bundled Opus requires a CMake policy version unsupported by the builder")
+            }
+            (
+                MAC,
+                false,
+                "apple-cf",
+                "0.9.3",
+                ["cg", "cm", "cv", "default", "dispatch", "iosurface"],
+            ) => Some("SwiftPM cannot evaluate the bridge manifest in the build sandbox"),
             (IOS | SIM, false, "openssl-sys", "0.9.118", []) => {
                 Some("requires a target OpenSSL installation")
             }
@@ -3473,6 +3489,74 @@ libfoo.d: src/lib.rs\n\
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn apple_toolchain_exclusions_are_exact_and_target_only() {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile;
+        let mac = "aarch64-apple-darwin";
+        let ios = "aarch64-apple-ios";
+        let sim = "aarch64-apple-ios-sim";
+        for (package, version, features, adjacent) in [
+            (
+                "audiopus_sys",
+                "0.2.2",
+                r#"["default"]"#,
+                r#"["default","static"]"#,
+            ),
+            (
+                "apple-cf",
+                "0.9.3",
+                r#"["iosurface","dispatch","default","cv","cm","cg"]"#,
+                r#"["default"]"#,
+            ),
+        ] {
+            for target in [mac, ios, sim, "aarch64-unknown-linux-gnu"] {
+                let build = LibraryBuild {
+                    rustc_version: "1.100.1",
+                    target,
+                    host_side: false,
+                    profile: NodeProfile::Dev,
+                };
+                let excluded = |unit: LibraryBuild<'_>, v: &str, flags: &str| {
+                    unit.stored_exclusion(package, v, flags).unwrap().is_some()
+                };
+                assert_eq!(
+                    excluded(build, version, features),
+                    target == mac
+                        || (package == "audiopus_sys"
+                            && matches!(target, "aarch64-apple-ios" | "aarch64-apple-ios-sim")),
+                    "{package} {target}"
+                );
+                assert!(!excluded(build, version, adjacent));
+                assert!(!excluded(build, &format!("{version}-rc.1"), features));
+                assert!(!excluded(
+                    LibraryBuild {
+                        host_side: true,
+                        ..build
+                    },
+                    version,
+                    features
+                ));
+                assert!(!excluded(
+                    LibraryBuild {
+                        profile: NodeProfile::Release,
+                        ..build
+                    },
+                    version,
+                    features
+                ));
+                assert!(!excluded(
+                    LibraryBuild {
+                        rustc_version: "1.100.0",
+                        ..build
+                    },
+                    version,
+                    features
+                ));
+            }
+        }
     }
 
     #[test]
