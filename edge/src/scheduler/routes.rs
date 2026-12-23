@@ -4422,19 +4422,12 @@ mod backlog_tests {
         assert_eq!(super::backlog::load_tally(&db).await.unwrap().bytes(), 0);
     }
 
-    #[tokio::test]
-    async fn script_scan_validates_and_keeps_paged_multipart_work() {
-        use crate::scheduler::drives::{script_pair, waiting_change};
-        use stow_types::api::script_scan::{Page, Scan};
-        let db = test_db::memory_db().await.unwrap();
-        let owner = live();
-        let cell = owner.loaded().unwrap();
-        let (mut tree, request) = script_pair().unwrap();
+    fn script_tree_with_nodes(len: usize) -> SubmissionTree {
+        let (mut tree, request) = crate::scheduler::drives::script_pair().unwrap();
         let mut unrelated = request.replacement.unwrap();
         unrelated.dependency_subgraph.nodes.clear();
         unrelated.dependency_subgraph.root_deps.clear();
-        // One more than the stored part boundary, with real derived IDs.
-        for i in 0..1024 {
+        for i in tree.nodes.len()..len {
             unrelated.crate_name =
                 stow_types::identity::CrateName::parse(format!("other-{i}")).unwrap();
             tree.roots.push(u32::try_from(tree.nodes.len()).unwrap());
@@ -4448,6 +4441,18 @@ mod backlog_tests {
             );
         }
         tree.nodes[2].downloads = 472;
+        tree
+    }
+
+    #[tokio::test]
+    async fn script_scan_validates_and_keeps_paged_multipart_work() {
+        use crate::scheduler::drives::waiting_change;
+        use stow_types::api::script_scan::{Page, Scan};
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        // One node past the stored part boundary.
+        let tree = script_tree_with_nodes(1025);
         backlog::push(cell, &db, &tree, Some("ops"), HOST_NOW_MS)
             .await
             .unwrap();
@@ -4512,6 +4517,83 @@ mod backlog_tests {
             2
         );
         assert_eq!(backlog::load_tally(&db).await.unwrap().bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn script_scan_rejects_an_extra_part_before_writing() {
+        use crate::scheduler::drives::waiting_change;
+        use stow_types::api::script_scan::{Page, Scan};
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let read = |scan| script_scan(cell, &db, scan);
+        let mut full = script_tree_with_nodes(1024);
+        full.roots.push(2);
+        // Keeping the standalone host would require another stored part.
+        backlog::push(cell, &db, &full, Some("ops"), HOST_NOW_MS)
+            .await
+            .unwrap();
+        let Page::Waiting(Some(original)) = read(Scan::Waiting(0)).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(original.first, original.last);
+        let tally = backlog::load_tally(&db).await.unwrap();
+        let change = waiting_change(&original).unwrap();
+        assert!(matches!(
+            read(Scan::Apply(change)).await,
+            Err(QueueError::Invariant(reason)) if reason == "waiting part count changed"
+        ));
+        let Page::Waiting(Some(unchanged)) = read(Scan::Waiting(0)).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(unchanged, original);
+        assert_eq!(backlog::load_tally(&db).await.unwrap(), tally);
+        assert_eq!(cell.with(|g| g.backlog), tally);
+    }
+
+    #[test]
+    fn waiting_pin_preserves_a_standalone_host_and_its_consumers() {
+        use crate::scheduler::drives::{script_pair, waiting_change};
+        use stow_types::api::script_scan::Waiting;
+        let (mut tree, request) = script_pair().unwrap();
+        let mut other = request.replacement.unwrap();
+        other.crate_name = stow_types::identity::CrateName::parse("host-consumer").unwrap();
+        other.dependency_subgraph.nodes.remove(0);
+        other.dependency_subgraph.nodes[0].deps.clear();
+        other.dependency_subgraph.root_deps = vec![0];
+        let second = SubmissionTree::from_enqueue_requests(tree.source, &[other]).unwrap();
+        tree.nodes.push(second.nodes[0].clone());
+        tree.nodes[3].deps = vec![2];
+        tree.nodes[2].downloads = 71;
+        for roots in [vec![0, 2, 3], vec![3, 2, 0]] {
+            tree.roots = roots;
+            let entry = Waiting {
+                first: 1,
+                last: 1,
+                actor: None,
+                submitted_ms: HOST_NOW_MS,
+                tree: tree.clone(),
+            };
+            let change = waiting_change(&entry).unwrap();
+            let result = entry.rewritten(&change).unwrap();
+            assert_eq!(result.nodes.len(), 5);
+            for (&original, &next) in tree.roots.iter().zip(&result.roots) {
+                let n = &result.nodes[next as usize];
+                match original {
+                    0 => assert_eq!(n.task_id, change.roots[&0]),
+                    2 => assert_eq!(n, &tree.nodes[2]),
+                    3 => {
+                        assert_eq!(n.task_id, tree.nodes[3].task_id);
+                        assert_eq!(result.nodes[n.deps[0] as usize], tree.nodes[2]);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let mut after = entry;
+            after.tree = result;
+            after.verified().unwrap();
+            assert!(after.rewritten(&change).is_err());
+        }
     }
 
     #[test]

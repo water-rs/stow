@@ -162,66 +162,148 @@ impl Waiting {
             return Err(stow_error!("stale, empty or preserved waiting rewrite"));
         }
         let old = self.verified()?;
-        let mut nodes = old.nodes().to_vec();
-        for (&host, &target) in &change.pins {
-            let n = nodes
-                .get_mut(host)
-                .ok_or_else(|| stow_error!("unknown host slot"))?;
-            if n.dependencies.contains(&target) {
-                return Err(stow_error!("existing shared-script edge"));
-            }
-            n.dependencies.push(target);
+        let slots: BTreeMap<_, _> = self
+            .tree
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.task_id.as_str(), i))
+            .collect();
+        if slots.len() != self.tree.nodes.len() {
+            return Err(stow_error!("duplicate waiting identity"));
         }
-        let next = ResolvedTaskGraph::resolve(nodes)?;
-        let mut roots = BTreeMap::new();
+        let mut output = Variants::new(&self.tree);
         let mut covered = BTreeSet::new();
-        for &r in &self.tree.roots {
-            let i = r as usize;
-            if old.task_id(i) == next.task_id(i) {
-                continue;
-            }
+        let mut roots = BTreeMap::new();
+        for &root in &self.tree.roots {
+            let i = root as usize;
             let before = self.task(&old, i)?.verified_dependency_graph()?;
-            let mut task = self.task(&next, i)?;
-            task.task_id = next
-                .task_id(i)
-                .ok_or_else(|| stow_error!("missing resolved slot {i}"))?
-                .into();
-            if !task
-                .verified_dependency_graph()?
-                .adds_script_pins_to(&before)
-            {
-                return Err(stow_error!("waiting root {i} changes beyond script pins"));
+            let mut original = Vec::with_capacity(before.nodes().len());
+            for index in 0..before.nodes().len() {
+                original.push(
+                    before
+                        .task_id(index)
+                        .and_then(|id| slots.get(id))
+                        .copied()
+                        .ok_or_else(|| stow_error!("unknown dependency in waiting root {i}"))?,
+                );
             }
-            roots.insert(i, task.task_id);
-            let mut stack = vec![i];
-            while let Some(ix) = stack.pop() {
-                if covered.insert(ix) {
-                    stack.extend(&old.nodes()[ix].dependencies);
+            let positions: BTreeMap<_, _> = original
+                .iter()
+                .enumerate()
+                .map(|(pos, &slot)| (slot, pos))
+                .collect();
+            // A shared host can also be a standalone root, or be consumed
+            // through a chain that has no target twin in this Cargo graph.
+            let mut nodes = before.nodes().to_vec();
+            let mut changed = false;
+            for (pos, &slot) in original.iter().enumerate() {
+                if let Some(&target) = change.pins.get(&slot).and_then(|t| positions.get(t)) {
+                    if nodes[pos].dependencies.contains(&target) {
+                        return Err(stow_error!("existing shared-script edge"));
+                    }
+                    nodes[pos].dependencies.push(target);
+                    covered.insert(slot);
+                    changed = true;
                 }
+            }
+            if changed {
+                let next = ResolvedTaskGraph::resolve(nodes)?;
+                if !next.adds_script_pins_to(&before) {
+                    return Err(stow_error!("waiting root {i} changes beyond script pins"));
+                }
+                roots.insert(
+                    i,
+                    next.task_id(0)
+                        .ok_or_else(|| stow_error!("missing waiting root"))?
+                        .to_owned(),
+                );
+                output.merge(&original, &next)?;
+            } else {
+                output.merge(&original, &before)?;
             }
         }
         if roots != change.roots || !change.pins.keys().all(|i| covered.contains(i)) {
             return Err(stow_error!("unproved waiting root or unreachable pin"));
         }
-        let mut tree = self.tree.clone();
-        let mut unique = BTreeSet::new();
-        for (i, n) in tree.nodes.iter_mut().enumerate() {
-            if let Some(&dep) = change.pins.get(&i) {
-                n.deps
-                    .push(u32::try_from(dep).map_err(|_| stow_error!("pin overflow"))?);
-            }
-            n.task_id = next
-                .task_id(i)
-                .ok_or_else(|| stow_error!("missing resolved slot {i}"))?
-                .into();
-            n.dependency_identity = next
-                .dependency_identity(i)
-                .ok_or_else(|| stow_error!("missing resolved slot {i}"))?
-                .clone();
-            if !unique.insert(&n.task_id) {
-                return Err(stow_error!("duplicate waiting identity"));
-            }
+        output.finish()
+    }
+}
+
+// Keep each original slot for its first resolved identity. Append a
+// variant only where another root actually needs a different subtree.
+struct Variants<'a> {
+    original: &'a SubmissionTree,
+    tree: SubmissionTree,
+    assigned: BTreeSet<usize>,
+    slots: BTreeMap<String, (usize, u32)>,
+}
+
+impl<'a> Variants<'a> {
+    fn new(original: &'a SubmissionTree) -> Self {
+        Self {
+            original,
+            tree: SubmissionTree {
+                source: original.source,
+                roots: Vec::new(),
+                nodes: original.nodes.clone(),
+            },
+            assigned: BTreeSet::new(),
+            slots: BTreeMap::new(),
         }
-        Ok(tree)
+    }
+
+    fn merge(&mut self, original: &[usize], graph: &ResolvedTaskGraph) -> Result<()> {
+        let mut mapped = Vec::with_capacity(original.len());
+        let mut fresh = Vec::new();
+        for (pos, &source) in original.iter().enumerate() {
+            let id = graph
+                .task_id(pos)
+                .ok_or_else(|| stow_error!("missing waiting identity"))?;
+            if let Some(&(prior, slot)) = self.slots.get(id) {
+                if prior != source {
+                    return Err(stow_error!("duplicate waiting identity"));
+                }
+                mapped.push(slot);
+                continue;
+            }
+            let slot = if self.assigned.insert(source) {
+                source
+            } else {
+                self.tree.nodes.push(self.original.nodes[source].clone());
+                self.tree.nodes.len() - 1
+            };
+            let node = &mut self.tree.nodes[slot];
+            id.clone_into(&mut node.task_id);
+            node.dependency_identity = graph
+                .dependency_identity(pos)
+                .ok_or_else(|| stow_error!("missing waiting digest"))?
+                .clone();
+            let slot = u32::try_from(slot).map_err(|_| stow_error!("waiting slot overflow"))?;
+            self.slots.insert(id.to_owned(), (source, slot));
+            mapped.push(slot);
+            fresh.push((slot, pos));
+        }
+        for (slot, pos) in fresh {
+            self.tree.nodes[slot as usize].deps = graph.nodes()[pos]
+                .dependencies
+                .iter()
+                .map(|&i| mapped[i])
+                .collect();
+        }
+        self.tree.roots.push(mapped[0]);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<SubmissionTree> {
+        if self.assigned.len() != self.original.nodes.len() {
+            return Err(stow_error!("unreachable waiting node"));
+        }
+        if super::json_len(&self.tree)? > super::REQUEST_BODY_LIMIT_BYTES {
+            return Err(stow_error!(
+                "rewritten submission exceeds the request limit"
+            ));
+        }
+        Ok(self.tree)
     }
 }
