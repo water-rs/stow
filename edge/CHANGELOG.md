@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.3](https://github.com/water-rs/stow/compare/v0.31.2...v0.31.3) - 2026-12-23
+
+### Fixed
+
+- *(types)* scope waiting script pins to each root
+
+### Other
+
+- *(admin)* retain worker resolvers across batches in a lane
+
 ## [0.31.2](https://github.com/water-rs/stow/compare/v0.31.1...v0.31.2) - 2026-12-23
 
 ### Fixed
