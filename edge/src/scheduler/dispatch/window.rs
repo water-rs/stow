@@ -228,7 +228,11 @@ pub async fn dispatch_claims<T: CiTransport, S: AlertSink + Sync>(
                 }
                 Err(error) => {
                     tracing::error!(task_id = %claim.task_id, %error, "failed to dispatch build");
-                    failures.push((claim.task_id, claim.generation, error.to_string()));
+                    failures.push(stow_types::api::DispatchFailure {
+                        task_id: claim.task_id,
+                        generation: claim.generation,
+                        error: error.to_string(),
+                    });
                 }
             }
         }
@@ -543,11 +547,8 @@ mod tests {
         );
     }
 
-    /// A refusal while the workflow is active (a bad input, a revoked
-    /// grant) is no reason to freeze and keeps the failed-POST path:
-    /// every claim still posts, nothing alerts, each claim re-queues in
-    /// memory under the dispatch backoff, and no `ClaimsRefused` row is
-    /// written — a replay finds them dispatched, for the stale lease.
+    /// An active workflow can reject bad input or a revoked grant.
+    /// Every claim keeps its retry delay through replay without freezing.
     #[tokio::test]
     async fn a_refusal_with_an_active_workflow_takes_the_backoff_without_freezing() {
         let (db, owner, ids, mailbox, (posts, reads)) = refused_pass("active").await;
@@ -555,24 +556,22 @@ mod tests {
         assert_eq!(reads, 1, "the state is read once");
         assert!(mailbox.0.lock().expect("mailbox").is_empty());
         let live = owner.loaded().expect("loaded");
-        assert!(live.with(|graph| graph.freeze().is_none()));
-        assert!(all_pending(live, &db, &ids).await);
-        let settings = fixture::claim_settings(500, 50);
-        let reclaimed = routes::claim_pass(live, &db, &settings, HOST_NOW_MS, 12)
-            .await
-            .expect("same-instant pass");
-        assert!(
-            reclaimed.iter().all(|claim| !ids.contains(&claim.task_id)),
-            "a backed-off claim is not reclaimed at once"
-        );
         let recovered_owner = graph::GraphCell::default();
         let recovered = routes::wake_graph(&db, &recovered_owner, u64::MAX, HOST_NOW_MS)
             .await
             .expect("replay");
-        assert!(
-            !all_pending(recovered, &db, &ids).await,
-            "the backoff is memory only: a replay finds the claims dispatched"
-        );
+        let settings = fixture::claim_settings(500, 50);
+        for held in [live, recovered] {
+            assert!(held.with(|graph| graph.freeze().is_none()));
+            assert!(all_pending(held, &db, &ids).await);
+            let reclaimed = routes::claim_pass(held, &db, &settings, HOST_NOW_MS, 12)
+                .await
+                .expect("same-instant pass");
+            assert!(
+                reclaimed.iter().all(|claim| !ids.contains(&claim.task_id)),
+                "a backed-off claim is not reclaimed at once"
+            );
+        }
     }
 
     struct Limited {

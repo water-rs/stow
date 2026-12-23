@@ -3354,9 +3354,14 @@ impl Graph {
         true
     }
 
-    // A binding event contains all claims dispatched by one pass.
-    // Refund one provisional start per additional member, once.
-    fn bind_runs(&mut self, bindings: &[stow_types::api::DispatchBinding], now: i64) {
+    // Bind runs first so a late failure cannot requeue a bound claim.
+    fn apply_dispatch(
+        &mut self,
+        bindings: &[stow_types::api::DispatchBinding],
+        failures: &[stow_types::api::DispatchFailure],
+        now: i64,
+    ) {
+        // Refund one provisional start per additional member, once.
         let mut runs = HashSet::new();
         for binding in bindings {
             if let Ok(run_id) = binding.run_id.parse::<u64>() {
@@ -3370,6 +3375,9 @@ impl Graph {
                     self.refund_start(ix);
                 }
             }
+        }
+        for failure in failures {
+            self.mark_dispatch_failed(&failure.task_id, failure.generation, &failure.error, now);
         }
     }
 
@@ -3415,7 +3423,7 @@ impl Graph {
 
     /// A `workflow_dispatch` failure re-queues the claim under the
     /// dispatch backoff its attempt count earns.
-    pub fn mark_dispatch_failed(&mut self, task_id: &str, generation: u64, error: &str, now: i64) {
+    fn mark_dispatch_failed(&mut self, task_id: &str, generation: u64, error: &str, now: i64) {
         let Some(ix) = self.node_ix(task_id) else {
             return;
         };
@@ -5599,7 +5607,10 @@ impl Graph {
                     self.return_refused_claim(claim, now);
                 }
             }
-            SchedulerEvent::Bindings { bindings } => self.bind_runs(bindings, now),
+            SchedulerEvent::Bindings { bindings } => self.apply_dispatch(bindings, &[], now),
+            SchedulerEvent::DispatchFailed { bindings, failures } => {
+                self.apply_dispatch(bindings, failures, now);
+            }
             SchedulerEvent::RunUpdate => {
                 self.last_run_update_ms = Some(now);
             }
@@ -10451,6 +10462,46 @@ pub(super) mod tests {
         assert_eq!(outcome, FinishOutcome::Applied);
         assert_eq!(graph.run_id_of(ix), 4242);
         assert_eq!(status_of(&graph, "solo"), Some(Status::Completed));
+    }
+
+    #[test]
+    fn replayed_post_failures_keep_the_rate_charge_and_retry_deadline() {
+        let mut graph = Graph::default();
+        graph.merge(&solo(), 0).expect("merge");
+        let settings = claim_settings(45, 16);
+        let mut now = 400_000;
+        for attempt in 1..=2 {
+            let claims = graph.claim(&settings, now, 1).expect("claim");
+            let claim = &claims[0];
+            let charged = graph.recent_claims.clone();
+            assert!(!charged.is_empty());
+            let failure = stow_types::api::DispatchFailure {
+                task_id: claim.task_id.clone(),
+                generation: claim.generation,
+                error: "network error".to_owned(),
+            };
+            let settled = now + 1_000;
+            graph.apply(
+                &SchedulerEvent::DispatchFailed {
+                    bindings: Vec::new(),
+                    failures: vec![failure],
+                },
+                settled,
+            );
+            assert_eq!(graph.recent_claims, charged);
+            now = settled + i64::from(queue::dispatch_backoff_minutes(attempt)) * 60_000;
+            assert_eq!(
+                graph.wake_plan(settled, &settings),
+                queue::AlarmPlan::At(now)
+            );
+            assert!(
+                graph
+                    .claim(&settings, now - 1, 1)
+                    .expect("early")
+                    .is_empty()
+            );
+        }
+        assert_eq!(graph.claim(&settings, now, 1).expect("due").len(), 1);
     }
 
     /// stow#940: a dispatch POST that failed after GitHub created the
