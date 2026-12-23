@@ -127,25 +127,37 @@ impl Waiting {
     /// # Errors
     /// Invalid root or subgraph.
     pub fn task(&self, graph: &ResolvedTaskGraph, i: usize) -> Result<BuildTaskPayload> {
+        self.project(graph, i).map(|(task, _)| task)
+    }
+
+    fn project(
+        &self,
+        graph: &ResolvedTaskGraph,
+        i: usize,
+    ) -> Result<(BuildTaskPayload, BTreeSet<usize>)> {
         let n = self
             .tree
             .nodes
             .get(i)
             .ok_or_else(|| stow_error!("missing waiting root {i}"))?;
-        Ok(BuildTaskPayload {
-            task_id: n.task_id.clone(),
-            attempt: 0,
-            crate_name: n.crate_name.clone(),
-            version: n.version.clone(),
-            features_json: n.features_json.clone(),
-            target: n.target.clone(),
-            rustc_version: n.rustc_version.clone(),
-            preserve_lockfile: n.preserve_lockfile,
-            host_side: n.host_side,
-            profile: n.profile,
-            explicit_spelling: n.explicit_spelling,
-            dependency_subgraph: TaskSubgraph::from_resolved(graph, i)?,
-        })
+        let (dependency_subgraph, slots) = TaskSubgraph::project(graph, i)?;
+        Ok((
+            BuildTaskPayload {
+                task_id: n.task_id.clone(),
+                attempt: 0,
+                crate_name: n.crate_name.clone(),
+                version: n.version.clone(),
+                features_json: n.features_json.clone(),
+                target: n.target.clone(),
+                rustc_version: n.rustc_version.clone(),
+                preserve_lockfile: n.preserve_lockfile,
+                host_side: n.host_side,
+                profile: n.profile,
+                explicit_spelling: n.explicit_spelling,
+                dependency_subgraph,
+            },
+            slots,
+        ))
     }
 
     /// Validate changed roots independently, including roots sharing a
@@ -162,48 +174,49 @@ impl Waiting {
             return Err(stow_error!("stale, empty or preserved waiting rewrite"));
         }
         let old = self.verified()?;
-        let slots: BTreeMap<_, _> = self
-            .tree
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.task_id.as_str(), i))
-            .collect();
-        if slots.len() != self.tree.nodes.len() {
-            return Err(stow_error!("duplicate input waiting identity"));
+        // The runner names a pair by representative slots. Only its
+        // verified IDs travel across roots. Each occurrence keeps its own
+        // source slot and requirements until its new ID is known.
+        let id = |slot: usize| {
+            old.task_id(slot)
+                .ok_or_else(|| stow_error!("unknown waiting slot {slot}"))
+        };
+        let mut pins = BTreeMap::new();
+        for (&host, &target) in &change.pins {
+            if pins.insert(id(host)?, id(target)?).is_some() {
+                return Err(stow_error!("duplicate waiting host pin"));
+            }
         }
         let mut output = Variants::new(&self.tree);
         let mut covered = BTreeSet::new();
         let mut roots = BTreeMap::new();
         for &root in &self.tree.roots {
             let i = root as usize;
-            let before = self.task(&old, i)?.verified_dependency_graph()?;
-            let mut original = Vec::with_capacity(before.nodes().len());
-            for index in 0..before.nodes().len() {
-                original.push(
-                    before
-                        .task_id(index)
-                        .and_then(|id| slots.get(id))
-                        .copied()
-                        .ok_or_else(|| stow_error!("unknown dependency in waiting root {i}"))?,
-                );
+            let (task, dependencies) = self.project(&old, i)?;
+            let before = task.verified_dependency_graph()?;
+            let original: Vec<_> = std::iter::once(i).chain(dependencies).collect();
+            let mut positions = BTreeMap::new();
+            for (pos, &slot) in original.iter().enumerate() {
+                let source = id(slot)?;
+                if before.task_id(pos) != Some(source) {
+                    return Err(stow_error!("waiting dependency changed at {slot}"));
+                }
+                if positions.insert(source, pos).is_some() {
+                    return Err(stow_error!("ambiguous dependency in waiting root {i}"));
+                }
             }
-            let positions: BTreeMap<_, _> = original
-                .iter()
-                .enumerate()
-                .map(|(pos, &slot)| (slot, pos))
-                .collect();
             // A shared host can also be a standalone root, or be consumed
             // through a chain that has no target twin in this Cargo graph.
             let mut nodes = before.nodes().to_vec();
             let mut changed = false;
             for (pos, &slot) in original.iter().enumerate() {
-                if let Some(&target) = change.pins.get(&slot).and_then(|t| positions.get(t)) {
+                let host = id(slot)?;
+                if let Some(&target) = pins.get(host).and_then(|t| positions.get(t)) {
                     if nodes[pos].dependencies.contains(&target) {
                         return Err(stow_error!("existing shared-script edge"));
                     }
                     nodes[pos].dependencies.push(target);
-                    covered.insert(slot);
+                    covered.insert(host);
                     changed = true;
                 }
             }
@@ -223,7 +236,7 @@ impl Waiting {
                 output.merge(&original, &before)?;
             }
         }
-        if roots != change.roots || !change.pins.keys().all(|i| covered.contains(i)) {
+        if roots != change.roots || covered.len() != pins.len() {
             return Err(stow_error!("unproved waiting root or unreachable pin"));
         }
         output.finish()
