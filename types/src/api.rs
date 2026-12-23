@@ -5785,6 +5785,21 @@ pub struct SubmissionNode {
     pub downloads: u64,
 }
 
+impl SubmissionNode {
+    // The task ID commits to the dependency closure. These requirements
+    // travel outside it and must survive every occurrence of that ID.
+    fn merge_requirements(
+        &mut self,
+        spelling: crate::public_cache::ExplicitSpelling,
+        downloads: u64,
+        preserve_lockfile: bool,
+    ) {
+        self.explicit_spelling = self.explicit_spelling.max(spelling);
+        self.downloads = self.downloads.max(downloads);
+        self.preserve_lockfile |= preserve_lockfile;
+    }
+}
+
 /// The largest JSON request body any edge route accepts, in bytes.
 ///
 /// The edge parses a body, and the scheduler parses the edge's forward
@@ -5898,7 +5913,7 @@ impl SubmissionTree {
         source: SubmissionSource,
         requests: &[EnqueueRequest],
     ) -> crate::error::Result<Self> {
-        let mut nodes = Vec::new();
+        let mut nodes = Vec::<SubmissionNode>::new();
         let mut index = std::collections::HashMap::new();
         let mut roots = Vec::with_capacity(requests.len());
         for request in requests {
@@ -5911,7 +5926,14 @@ impl SubmissionTree {
                         stow_error!("resolved dependency graph yields no digest for node {ix}")
                     })?;
                 let task_id = node.identity.task_id(&dependency_identity);
+                let downloads = if ix == 0 { request.downloads } else { 0 };
+                let preserve_lockfile = request.preserve_lockfile && ix == 0;
                 if let Some(&existing) = index.get(&task_id) {
+                    nodes[existing as usize].merge_requirements(
+                        node.explicit_spelling,
+                        downloads,
+                        preserve_lockfile,
+                    );
                     map[ix] = existing;
                     continue;
                 }
@@ -5929,10 +5951,10 @@ impl SubmissionTree {
                     host_side: node.identity.host_side,
                     profile: node.identity.profile,
                     explicit_spelling: node.explicit_spelling,
-                    preserve_lockfile: request.preserve_lockfile && ix == 0,
+                    preserve_lockfile,
                     dependency_identity,
                     deps: Vec::new(),
-                    downloads: if ix == 0 { request.downloads } else { 0 },
+                    downloads,
                 });
             }
             for (ix, node) in graph_nodes.iter().enumerate() {
@@ -6120,6 +6142,17 @@ impl SubmissionTree {
         members: &mut Vec<u32>,
         in_piece: &mut [bool],
     ) -> crate::error::Result<(Self, usize)> {
+        let piece = self.subset(members);
+        for ix in members.drain(..) {
+            in_piece[ix as usize] = false;
+        }
+        let bytes = json_len(&piece)?;
+        Ok((piece, bytes))
+    }
+
+    // Keep a dependency-closed selection in original slot order, including
+    // every occurrence of each selected root.
+    fn subset(&self, members: &mut [u32]) -> Self {
         members.sort_unstable();
         let mut remap = std::collections::HashMap::with_capacity(members.len());
         for (at, &ix) in members.iter().enumerate() {
@@ -6143,16 +6176,11 @@ impl SubmissionTree {
             .iter()
             .filter_map(|root| remap.get(root).copied())
             .collect();
-        for ix in members.drain(..) {
-            in_piece[ix as usize] = false;
-        }
-        let piece = Self {
+        Self {
             source: self.source,
             roots,
             nodes,
-        };
-        let bytes = json_len(&piece)?;
-        Ok((piece, bytes))
+        }
     }
 
     /// Reject a tree naming any non-stable rustc version (`1.X.Y-nightly`,

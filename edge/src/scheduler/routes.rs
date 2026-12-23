@@ -4520,35 +4520,141 @@ mod backlog_tests {
     }
 
     #[tokio::test]
-    async fn script_scan_rejects_an_extra_part_before_writing() {
+    async fn script_scan_rejects_a_change_in_part_count_before_writing() {
         use crate::scheduler::drives::waiting_change;
         use stow_types::api::script_scan::{Page, Scan};
-        let db = test_db::memory_db().await.unwrap();
-        let owner = live();
-        let cell = owner.loaded().unwrap();
-        let read = |scan| script_scan(cell, &db, scan);
+
+        // A standalone host adds a variant. A pinned host already present
+        // as another root lets the same repair remove a slot instead.
         let mut full = script_tree_with_nodes(1024);
         full.roots.push(2);
-        // Keeping the standalone host would require another stored part.
-        backlog::push(cell, &db, &full, Some("ops"), HOST_NOW_MS)
-            .await
-            .unwrap();
-        let Page::Waiting(Some(original)) = read(Scan::Waiting(0)).await.unwrap() else {
-            panic!()
-        };
-        assert_eq!(original.first, original.last);
-        let tally = backlog::load_tally(&db).await.unwrap();
-        let change = waiting_change(&original).unwrap();
-        assert!(matches!(
-            read(Scan::Apply(change)).await,
-            Err(QueueError::Invariant(reason)) if reason == "waiting part count changed"
-        ));
-        let Page::Waiting(Some(unchanged)) = read(Scan::Waiting(0)).await.unwrap() else {
-            panic!()
-        };
-        assert_eq!(unchanged, original);
-        assert_eq!(backlog::load_tally(&db).await.unwrap(), tally);
-        assert_eq!(cell.with(|g| g.backlog), tally);
+        let mut over = script_tree_with_nodes(1024);
+        over.nodes.push(pinned_tree().nodes[2].clone());
+        over.roots.push(1024);
+        for (tree, expected) in [(full, 1025), (over, 1024)] {
+            let db = test_db::memory_db().await.unwrap();
+            let owner = live();
+            let cell = owner.loaded().unwrap();
+            let read = |scan| script_scan(cell, &db, scan);
+            backlog::push(cell, &db, &tree, Some("ops"), HOST_NOW_MS)
+                .await
+                .unwrap();
+            let Page::Waiting(Some(original)) = read(Scan::Waiting(0)).await.unwrap() else {
+                panic!()
+            };
+
+            assert_eq!(original.first == original.last, tree.nodes.len() == 1024);
+            let tally = backlog::load_tally(&db).await.unwrap();
+            let change = waiting_change(&original).unwrap();
+            assert_eq!(original.rewritten(&change).unwrap().nodes.len(), expected);
+            assert!(matches!(
+                read(Scan::Apply(change)).await,
+                Err(QueueError::Invariant(reason)) if reason == "waiting part count changed"
+            ));
+            let Page::Waiting(Some(unchanged)) = read(Scan::Waiting(0)).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(unchanged, original);
+            assert_eq!(backlog::load_tally(&db).await.unwrap(), tally);
+            assert_eq!(cell.with(|g| g.backlog), tally);
+        }
+    }
+
+    #[test]
+    fn a_dependency_requested_as_a_root_keeps_its_requirements_in_either_order() {
+        use stow_types::public_cache::ExplicitSpelling::KeysApart;
+        let (tree, migration) = crate::scheduler::drives::script_pair().unwrap();
+        let mut parent = migration.replacement.unwrap();
+        parent.dependency_subgraph.nodes[0].keys_apart = false;
+        let mut child = parent.clone();
+        let target = &parent.dependency_subgraph.nodes[0];
+        child.crate_name = target.crate_name.clone();
+        child.version = target.version.clone();
+        child.host_side = target.host_side;
+        child.dependency_subgraph.nodes.clear();
+        child.dependency_subgraph.root_deps.clear();
+        child.downloads = 71;
+        child.preserve_lockfile = true;
+        let mut requests = [parent, child];
+        for index in [1, 0] {
+            let result = SubmissionTree::from_enqueue_requests(tree.source, &requests).unwrap();
+            assert_eq!(result.nodes.len(), 3);
+            let node = &result.nodes[result.roots[index] as usize];
+            assert_eq!(node.task_id, tree.nodes[1].task_id);
+            assert_eq!(node.downloads, 71);
+            assert_eq!(node.explicit_spelling, KeysApart);
+            assert!(node.preserve_lockfile);
+            assert!(!result.nodes[result.roots[1 - index] as usize].preserve_lockfile);
+            requests.reverse();
+        }
+    }
+
+    fn pinned_tree() -> SubmissionTree {
+        let (tree, migration) = crate::scheduler::drives::script_pair().unwrap();
+        SubmissionTree::from_enqueue_requests(tree.source, &[migration.replacement.unwrap()])
+            .unwrap()
+    }
+
+    #[test]
+    fn waiting_pins_share_converging_nodes_in_either_root_order() {
+        use crate::scheduler::drives::{script_pair, waiting_change};
+        use stow_types::api::script_scan::Waiting;
+        use stow_types::public_cache::ExplicitSpelling::{KeysApart, KeysAsNative};
+
+        let (mut tree, _) = script_pair().unwrap();
+        let pinned = pinned_tree();
+        tree.nodes.push(pinned.nodes[2].clone());
+        let mut parent = pinned.nodes[0].clone();
+        parent.deps = vec![1, 3];
+        tree.nodes.push(parent);
+        tree.nodes[2].downloads = 71;
+        tree.nodes[2].explicit_spelling = KeysAsNative;
+        tree.nodes[3].explicit_spelling = KeysApart;
+        tree.nodes[4].downloads = 39;
+        for roots in [
+            vec![0, 3, 4],
+            vec![4, 3, 0],
+            vec![0, 3, 2, 4],
+            vec![4, 3, 0, 2],
+            vec![2, 0, 3, 4],
+        ] {
+            tree.roots = roots;
+            let mut entry = Waiting {
+                first: 1,
+                last: 1,
+                actor: None,
+                submitted_ms: HOST_NOW_MS,
+                tree: tree.clone(),
+            };
+            let change = waiting_change(&entry).unwrap();
+            entry.tree = entry.rewritten(&change).unwrap();
+            entry.verified().unwrap();
+            assert!(entry.rewritten(&change).is_err());
+            let result = &entry.tree;
+            assert_eq!(result.roots.len(), tree.roots.len());
+            assert_eq!(result.nodes.len(), 3 + usize::from(tree.roots.contains(&2)));
+            for (&old, &new) in tree.roots.iter().zip(&result.roots) {
+                let n = &result.nodes[new as usize];
+                match old {
+                    0 | 4 => {
+                        assert_eq!(n.task_id, change.roots[&0]);
+                        assert_eq!(n.downloads, 39);
+                        assert_eq!(
+                            result.nodes[n.deps[1] as usize].task_id,
+                            tree.nodes[3].task_id
+                        );
+                    }
+                    2 => assert_eq!(n, &tree.nodes[2]),
+                    3 => {
+                        assert_eq!(n.task_id, tree.nodes[3].task_id);
+                        assert_eq!(n.downloads, 71);
+                        assert_eq!(n.explicit_spelling, KeysApart);
+                        assert_eq!(result.nodes[n.deps[0] as usize], tree.nodes[1]);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
 
     #[test]
@@ -4615,6 +4721,17 @@ mod backlog_tests {
             submitted_ms: HOST_NOW_MS,
             tree,
         };
+        let other_root = entry.tree.nodes[3].clone();
+        entry.tree.nodes[3] = entry.tree.nodes[2].clone();
+        let invalid = waiting_change(&entry).unwrap();
+        assert!(
+            entry
+                .rewritten(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate input waiting identity")
+        );
+        entry.tree.nodes[3] = other_root;
         let mut change = waiting_change(&entry).unwrap();
         assert!(entry.rewritten(&change).is_err());
         change.roots.insert(3, replacement);
