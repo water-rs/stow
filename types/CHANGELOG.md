@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.3](https://github.com/water-rs/stow/compare/types/v0.33.2...types/v0.33.3) - 2026-12-23
+
+### Fixed
+
+- *(types)* merge converging script repairs by resolved task ID
+
 ## [0.33.2](https://github.com/water-rs/stow/compare/types/v0.33.1...types/v0.33.2) - 2026-12-23
 
 ### Fixed
