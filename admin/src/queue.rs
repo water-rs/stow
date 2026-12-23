@@ -38,6 +38,9 @@ pub enum QueueCommand {
         /// Only split proven local-only roots, retaining queued dependencies in place.
         #[arg(long)]
         split_local: bool,
+        /// Only retire a root against an already published, signed replacement graph.
+        #[arg(long,conflicts_with_all=["resident_from","waiting_after","split_local"])]
+        published: bool,
         /// Apply each proven replacement and read back the queue.
         #[arg(long)]
         yes: bool,
@@ -179,6 +182,7 @@ pub async fn run(edge: &Edge, args: QueueArgs, output: Output) -> stow_types::er
             waiting_after,
             pages,
             split_local,
+            published,
             yes,
         } => {
             let version = stow_types::identity::WireRustcVersion::parse(rustc_version)
@@ -191,7 +195,8 @@ pub async fn run(edge: &Edge, args: QueueArgs, output: Output) -> stow_types::er
                     i64::try_from(cursor).map_err(|_| stow_error!("waiting cursor too large"))?;
                 return scripts::waiting(edge, &version, after, pages.get(), yes, output).await;
             }
-            let receipts = migrate_scripts(edge, task_ids, &version, split_local, yes).await?;
+            let receipts =
+                migrate_scripts(edge, task_ids, &version, split_local, published, yes).await?;
             render::emit(output, &receipts, |rows| script_table(rows))
         }
         QueueCommand::RetryMissing {
@@ -298,6 +303,7 @@ async fn migrate_scripts(
     ids: Vec<String>,
     version: &stow_types::identity::WireRustcVersion,
     split_local: bool,
+    published: bool,
     yes: bool,
 ) -> stow_types::error::Result<Vec<ScriptReceipt>> {
     use futures_util::{StreamExt as _, TryStreamExt as _};
@@ -309,6 +315,7 @@ async fn migrate_scripts(
             edge.post_json(
                 path,
                 &ScriptMigration {
+                    published: None,
                     task_id: id.clone(),
                     split: None,
                     replacement: None,
@@ -322,6 +329,7 @@ async fn migrate_scripts(
     let mut receipts = Vec::new();
     let mut tasks = Vec::new();
     let mut retained = Vec::new();
+    let mut fences = Vec::new();
     let mut ordered: Vec<_> = ids.into_iter().zip(previews).collect();
     ordered.sort_by_key(|(_, preview)| {
         preview
@@ -339,6 +347,7 @@ async fn migrate_scripts(
             skipped: None,
         };
         if let Some(root) = preview.root {
+            fences.push((root.first_requested, root.claim_generation));
             let task = root.task;
             if &task.rustc_version != version {
                 return Err(stow_error!(
@@ -369,7 +378,15 @@ async fn migrate_scripts(
     if split_local {
         split_scripts(edge, path, &tasks, &mut receipts, retained, yes).await?;
     } else {
-        resolve_scripts(edge, path, &tasks, &mut receipts, yes).await?;
+        resolve_scripts(
+            edge,
+            path,
+            &tasks,
+            &mut receipts,
+            published.then_some(&fences),
+            yes,
+        )
+        .await?;
     }
     Ok(receipts)
 }
@@ -426,6 +443,7 @@ async fn split_scripts(
                 .post_json(
                     path,
                     &ScriptMigration {
+                        published: None,
                         task_id: old.task_id.clone(),
                         replacement: None,
                         split: Some(ScriptSplit {
@@ -487,6 +505,7 @@ async fn resolve_scripts(
     path: &str,
     tasks: &[(usize, stow_types::api::BuildTaskPayload)],
     receipts: &mut [ScriptReceipt],
+    published: Option<&[(i64, u64)]>,
     yes: bool,
 ) -> stow_types::error::Result<()> {
     use stow_types::api::{ScriptMigration, ScriptMigrationReport};
@@ -512,13 +531,22 @@ async fn resolve_scripts(
                     continue;
                 }
             };
-            if !next
-                .resolved_dependency_graph()?
-                .adds_script_pins_to(&old.verified_dependency_graph()?)
-            {
+            let graph = next.resolved_dependency_graph()?;
+            if !graph.adds_script_pins_to(&old.verified_dependency_graph()?) {
                 row.skipped = Some("no unique shared-script change".into());
                 continue;
             }
+            let proof = if let Some(fences) = published {
+                let (first_requested, claim_generation) = fences[ix];
+                let slices = crate::index_cmd::verify_published_graph(&graph).await?;
+                Some(stow_types::api::PublishedScript {
+                    first_requested,
+                    claim_generation,
+                    slices,
+                })
+            } else {
+                None
+            };
             let id = next.task_id()?;
             row.replacement = Some(id.clone());
             if yes {
@@ -526,13 +554,16 @@ async fn resolve_scripts(
                     .post_json(
                         path,
                         &ScriptMigration {
+                            published: proof,
                             task_id: old.task_id.clone(),
                             split: None,
                             replacement: Some(next),
                         },
                     )
                     .await?;
-                if applied.accepted.as_ref() != Some(&id) {
+                if applied.accepted.as_ref() != Some(&id)
+                    || applied.retired.as_ref() != published.map(|_| &old.task_id)
+                {
                     row.skipped = Some("queue changed or replacement not admitted".into());
                     continue;
                 }
@@ -541,7 +572,12 @@ async fn resolve_scripts(
                     ..Default::default()
                 };
                 let rows: Vec<QueueTask> = edge.get_json(&selector_path(&selector)?).await?;
-                if rows.len() != 1 || rows[0].task_id != id {
+                let readback = match rows.as_slice() {
+                    [] => published.is_some(),
+                    [replacement] => published.is_none() && replacement.task_id == id,
+                    _ => false,
+                };
+                if !readback {
                     return Err(stow_error!(
                         "script migration readback failed for {} to {id}",
                         old.task_id

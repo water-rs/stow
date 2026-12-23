@@ -54,7 +54,7 @@ pub(super) async fn resident(
         next = cursor;
     }
     let roots =
-        super::migrate_scripts(edge, ids.into_iter().collect(), version, false, yes).await?;
+        super::migrate_scripts(edge, ids.into_iter().collect(), version, false, false, yes).await?;
     render::emit(output, &Residents { next, roots }, |r| {
         format!("{}\nnext {:?}", super::script_table(&r.roots), r.next)
     })

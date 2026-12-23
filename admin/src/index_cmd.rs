@@ -669,6 +669,79 @@ enum Presence {
     Listed,
 }
 
+/// Prove every shape of every node against the live signed slices.
+/// The scheduler checks the same generations again at retirement.
+pub async fn verify_published_graph(
+    graph: &stow_types::task_graph::ResolvedTaskGraph,
+) -> stow_types::error::Result<BTreeMap<String, i64>> {
+    let rustc = &graph.nodes()[0].identity.rustc_version;
+    let context = PullContext::connect(rustc).await?;
+    let targets: BTreeSet<_> = graph
+        .nodes()
+        .iter()
+        .map(|node| &node.identity.target)
+        .collect();
+    // Pull at most two signed slices at a time, including the host slice.
+    futures_util::stream::iter(targets)
+        .map(|target| {
+            let context = &context;
+            async move {
+                let slice = context
+                    .live(target, rustc)
+                    .await?
+                    .ok_or_else(|| stow_error!("no live signed slice for {target}"))?;
+                require_published_graph(graph, &slice.index)?;
+                Ok((target.to_string(), slice.index.header.generation))
+            }
+        })
+        .buffer_unordered(2)
+        .try_collect()
+        .await
+}
+
+fn require_published_graph(
+    graph: &stow_types::task_graph::ResolvedTaskGraph,
+    index: &ArtifactIndex,
+) -> stow_types::error::Result<()> {
+    use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
+    let header = &index.header;
+    let target = header.target.as_str();
+    let family = runner_family(target).ok_or_else(|| stow_error!("unknown runner for {target}"))?;
+    let invocation = UnitInvocation::for_task(target, family.host_triple());
+    let mut required = BTreeSet::new();
+    for (at, node) in graph.nodes().iter().enumerate() {
+        let key = &node.identity;
+        if key.target != header.target {
+            continue;
+        }
+        if key.rustc_version != header.rustc_version || header.provisional {
+            return Err(stow_error!("unexpected signed slice for {target}"));
+        }
+        for unit_shape in required_unit_shapes(key.host_side, invocation, node.explicit_spelling) {
+            required.insert(row_key(&PublishedSliceRow {
+                crate_name: key.crate_name.clone(),
+                version: key.version.clone(),
+                features_json: key.features_json.clone(),
+                node_profile: key.profile,
+                dependency_identity: graph
+                    .dependency_identity(at)
+                    .expect("resolved node")
+                    .clone(),
+                unit_shape,
+            }));
+        }
+    }
+    for row in semantic_rows(index)? {
+        required.remove(&row_key(&row));
+    }
+    if let Some((name, version, ..)) = required.first() {
+        return Err(stow_error!(
+            "incomplete signed replacement for {name} {version} on {target}"
+        ));
+    }
+    Ok(())
+}
+
 pub async fn verify_missing_output(
     task: &stow_types::api::QueueTask,
     build: stow_types::records::BuildRun,
@@ -5375,6 +5448,46 @@ mod tests {
         assert_eq!(rows.values().count(), 2);
         assert!(rows.values().any(|row| row == &first));
         assert!(rows.values().any(|row| row == &second));
+    }
+
+    #[test]
+    fn published_script_requires_the_complete_signed_identity() {
+        use stow_types::public_cache::{ExplicitSpelling, UnitKind};
+        use stow_types::task_graph::{ResolvedTaskGraph, ResolvedTaskNode};
+        let linked = record_to_index_row(&record("1234"));
+        let mut unlinked = linked.clone();
+        unlinked.unit_shape.kind = UnitKind::Unlinked;
+        let mut index = prev_index(vec![linked.clone(), unlinked], 3);
+        let graph = ResolvedTaskGraph::resolve(vec![ResolvedTaskNode {
+            identity: index.row_node(&linked),
+            explicit_spelling: ExplicitSpelling::KeysAsNative,
+            dependencies: Vec::new(),
+        }])
+        .unwrap();
+        let verify = |slice: &ArtifactIndex| require_published_graph(&graph, slice);
+        verify(&index).unwrap();
+        index.header.provisional = true;
+        assert!(verify(&index).is_err());
+        index.header.provisional = false;
+        let owner = graph.task_id(0).unwrap();
+        index
+            .outputs
+            .missing
+            .entry(owner.to_owned())
+            .or_default()
+            .insert(
+                "script".into(),
+                stow_types::index::TaskOutput {
+                    bundle_digest: index.rows[0].bundle_digest.clone(),
+                    invocation: index.rows[0].unit_shape.invocation,
+                },
+            );
+        assert!(verify(&index).is_err());
+        index.outputs.missing.clear();
+        index.rows[0].dependency_task_ids.push("different".into());
+        assert!(verify(&index).is_err());
+        index.rows.remove(0);
+        assert!(verify(&index).is_err());
     }
 
     #[test]
