@@ -59,6 +59,25 @@ fn install_skyzen_cli_caches_binary_by_rev() {
         at(&action, "runs.using").map(scalar).as_deref(),
         Some("composite")
     );
+    // A dependency update must invalidate the cached Worker generator.
+    let lock: toml::Table = toml::from_str(include_str!("../../Cargo.lock")).unwrap();
+    let mut runtimes = lock["package"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|package| package["name"].as_str() == Some("skyzen-cloudflare"));
+    let runtime = runtimes.next().expect("locked Worker runtime");
+    assert!(runtimes.next().is_none(), "ambiguous Skyzen runtime");
+    let (_, revision) = runtime["source"]
+        .as_str()
+        .unwrap()
+        .rsplit_once('#')
+        .expect("Skyzen runtime must be pinned to a git commit");
+    assert_eq!(
+        at(&action, "inputs.rev.default").and_then(Value::as_str),
+        Some(revision),
+        "the cached skyzen-cli must generate the shim for the locked runtime"
+    );
     let steps = steps_of(&action, "runs.steps");
 
     // Pin must match the `actions/cache` SHA used elsewhere in workflows.

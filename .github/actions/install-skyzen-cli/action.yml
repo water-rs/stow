@@ -12,7 +12,7 @@ inputs:
       (`cargo install --git --rev`).
     required: false
     # Must equal the skyzen commit in Cargo.lock.
-    default: 1787296d7f618b3b6f44c0589739cc0dd99d03ed
+    default: 4fb35244c2e89ab508d685cf76c8e0312108744c
 runs:
   using: composite
   steps:
