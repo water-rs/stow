@@ -2924,12 +2924,13 @@ impl Graph {
                 let version = self.intern.at(node.version);
                 if require_cacheable
                     && excluded.is_none()
-                    && let Some(reason) = stow_types::rustc::stored_library_cache_exclusion(
-                        name,
-                        version,
-                        self.intern.at(node.features),
-                        &self.targets[usize::from(node.target)].name,
-                    )
+                    && let Some(reason) = (stow_types::rustc::LibraryBuild {
+                        rustc_version: &self.rustcs[usize::from(node.rustc)],
+                        target: &self.targets[usize::from(node.target)].name,
+                        profile: node.flags.profile(),
+                        host_side: node.flags.host(),
+                    })
+                    .stored_exclusion(name, version, self.intern.at(node.features))
                     .expect("stored registry identities were validated at admission")
                 {
                     excluded = Some(format!(
@@ -7533,6 +7534,22 @@ pub(super) mod tests {
             &libffi(&["std"]),
             &libffi(&[]),
             "unshareable generated inputs",
+        );
+    }
+
+    #[test]
+    fn ios_openssl_refusal_is_specific_to_the_observed_compiler() {
+        let openssl = |rustc| {
+            let mut node = package("openssl-sys", semver::Version::new(0, 9, 118), &[]);
+            node.target = TargetTriple::parse("aarch64-apple-ios-sim").unwrap();
+            node.rustc_version = WireRustcVersion::parse(rustc).unwrap();
+            node.task_id = minted_id(&node);
+            node
+        };
+        assert_only_excluded_claim_refused(
+            &openssl("1.100.1"),
+            &openssl("1.100.0"),
+            "requires a target OpenSSL installation",
         );
     }
 

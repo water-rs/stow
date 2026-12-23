@@ -600,13 +600,7 @@ fn candidates<'a>(
                         })
             } else {
                 published_by_pinned_node(pinned, slice, row)?
-                    && stow_types::rustc::library_cache_exclusion(
-                        row.crate_name.as_str(),
-                        row.version.as_semver(),
-                        row.features_json.features(),
-                        slice.index.header.target.as_str(),
-                    )
-                    .is_none()
+                    && slice.index.header.library_exclusion(row).is_none()
             };
             if serves {
                 selected.push((slice, row));
