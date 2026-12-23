@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0](https://github.com/water-rs/stow/compare/stow-cli/v0.27.7...stow-cli/v0.28.0) - 2026-12-23
+
+### Fixed
+
+- *(types)* [**breaking**] scope native input exclusions to the exact compiler and unit
+
 ## [0.27.7](https://github.com/water-rs/stow/compare/stow-cli/v0.27.6...stow-cli/v0.27.7) - 2026-12-23
 
 ### Other

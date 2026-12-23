@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0](https://github.com/water-rs/stow/compare/v0.31.4...v0.32.0) - 2026-12-23
+
+### Fixed
+
+- *(types)* [**breaking**] journal failed dispatches alongside successful bindings
+- *(types)* [**breaking**] retire queued script owners against complete signed replacements
+- *(types)* preserve per-root dependency slots in waiting script migrations
+- *(types)* [**breaking**] scope native input exclusions to the exact compiler and unit
+- *(types)* [**breaking**] preserve compiler-specific eligibility and both script retirement events
+- *(types)* [**breaking**] verify every local input and dependency edge before splitting queued roots
+- *(ci)* match the cached Skyzen CLI to the locked Worker runtime
+
+### Other
+
+- Merge pull request #2202 from water-rs/fix/cache-2201
+- Merge pull request #2199 from water-rs/fix/cache-2194
+
 ## [0.31.4](https://github.com/water-rs/stow/compare/v0.31.3...v0.31.4) - 2026-12-23
 
 ### Fixed

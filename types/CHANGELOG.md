@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0](https://github.com/water-rs/stow/compare/types/v0.33.3...types/v0.34.0) - 2026-12-23
+
+### Fixed
+
+- *(types)* [**breaking**] journal failed dispatches alongside successful bindings
+- *(types)* [**breaking**] retire queued script owners against complete signed replacements
+- *(types)* preserve per-root dependency slots in waiting script migrations
+
+### Other
+
+- Merge pull request #2202 from water-rs/fix/cache-2201
+- Merge pull request #2199 from water-rs/fix/cache-2194
+
 ## [0.33.3](https://github.com/water-rs/stow/compare/types/v0.33.2...types/v0.33.3) - 2026-12-23
 
 ### Fixed
