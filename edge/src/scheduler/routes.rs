@@ -1867,11 +1867,8 @@ pub(super) async fn claim_pass(
     Ok(minted.claims)
 }
 
-/// A dispatch pass's outcome half: ONE `Bindings` row for every
-/// returned binding; POST failures re-queue their claim under backoff
-/// in memory only — the failure is not a persistent event: a wake
-/// replays the claim as dispatched-unbound, which the run-listing
-/// reconcile binds or the stale lease returns.
+/// Commit the pass's bindings and retry delays together. A replay uses
+/// the same settlement time, even if the alarm wakes after a delay.
 ///
 /// # Errors
 /// `QueueError::Sql` on a failed append.
@@ -1879,18 +1876,17 @@ pub(super) async fn settle_dispatch(
     graph: LoadedGraph<'_>,
     db: &DurableDb,
     bindings: Vec<stow_types::api::DispatchBinding>,
-    failures: Vec<(String, u64, String)>,
+    failures: Vec<stow_types::api::DispatchFailure>,
     now: i64,
 ) -> Result<(), QueueError> {
-    if !bindings.is_empty() {
-        commit(graph, db, &[SchedulerEvent::Bindings { bindings }], now).await?;
-    }
-    graph.with(|graph| {
-        for (task_id, generation, error) in failures {
-            graph.mark_dispatch_failed(&task_id, generation, &error, now);
-        }
-    });
-    Ok(())
+    let event = if !failures.is_empty() {
+        SchedulerEvent::DispatchFailed { bindings, failures }
+    } else if !bindings.is_empty() {
+        SchedulerEvent::Bindings { bindings }
+    } else {
+        return Ok(());
+    };
+    commit(graph, db, &[event], now).await
 }
 
 /// The status a request root reports while its tree waits in the
@@ -3234,9 +3230,14 @@ mod inline_dispatch_tests {
 
     async fn seeded() -> (DurableDb, GraphCell) {
         let db = test_db::memory_db().await.expect("memory db");
+        let cell = seed(&db).await;
+        (db, cell)
+    }
+
+    async fn seed(db: &DurableDb) -> GraphCell {
         let cell = GraphCell::default();
         fixture::seed(
-            &db,
+            db,
             &cell,
             SHAPE,
             &crate::scheduler::queue::SchedulerSettings::default(),
@@ -3244,7 +3245,7 @@ mod inline_dispatch_tests {
         )
         .await
         .expect("seed");
-        (db, cell)
+        cell
     }
 
     /// What a woken Durable Object holds: the store replayed.
@@ -3353,6 +3354,108 @@ mod inline_dispatch_tests {
         );
     }
 
+    fn failed_post(claim: &Claimed) -> stow_types::api::DispatchFailure {
+        stow_types::api::DispatchFailure {
+            task_id: claim.task_id.clone(),
+            generation: claim.generation,
+            error: "network error".to_owned(),
+        }
+    }
+
+    fn listed(cell: LoadedGraph<'_>, claim: &Claimed) -> stow_types::api::QueueTask {
+        cell.with(|graph| {
+            graph.list(
+                &stow_types::api::QueueSelector {
+                    task_ids: vec![claim.task_id.clone()],
+                    ..stow_types::api::QueueSelector::default()
+                },
+                HOST_NOW_MS,
+            )
+        })
+        .expect("listed")
+        .remove(0)
+    }
+
+    #[tokio::test]
+    async fn mixed_dispatch_replays_one_row_and_fences_late_failures() {
+        let (db, log) = test_db::counting_memory_db().await.expect("counting db");
+        let owner = seed(&db).await;
+        let cell = owner.loaded().expect("seeded");
+        let claims = claim_pass(cell, &db, &settings(), HOST_NOW_MS, BOUND)
+            .await
+            .expect("claims");
+        let [bound, failed, newer, ..] = &claims[..] else {
+            panic!("expected three claims")
+        };
+        let binding = stow_types::api::DispatchBinding {
+            task_id: bound.task_id.clone(),
+            generation: bound.generation,
+            run_id: "4242".to_owned(),
+        };
+        let mut stale = failed_post(newer);
+        stale.generation -= 1;
+        log.lock().expect("statements").clear();
+        settle_dispatch(
+            cell,
+            &db,
+            vec![binding],
+            vec![failed_post(failed), stale],
+            HOST_NOW_MS,
+        )
+        .await
+        .expect("settle");
+        {
+            let statements = log.lock().expect("statements");
+            assert_eq!(statements.len(), 1);
+            assert_eq!(statements[0].rows_written, 1);
+            assert_eq!(statements[0].rows_read, 1);
+        }
+        settle_dispatch(
+            cell,
+            &db,
+            Vec::new(),
+            vec![failed_post(bound)],
+            HOST_NOW_MS + 1,
+        )
+        .await
+        .expect("late failure");
+        let restored = wake(&db).await;
+        let cold = restored.loaded().expect("restored");
+        for claim in &claims {
+            assert_eq!(listed(cold, claim), listed(cell, claim));
+        }
+        assert_eq!(listed(cold, bound).github_run_id.as_deref(), Some("4242"));
+        assert_eq!(
+            listed(cold, newer).status,
+            stow_types::api::QueueTaskStatus::Dispatched
+        );
+        let retry = listed(cold, failed);
+        assert_eq!(retry.status, stow_types::api::QueueTaskStatus::Pending);
+        assert_eq!(retry.error, "network error");
+        assert_eq!(retry.dispatch_attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_append_leaves_the_claim_untouched() {
+        let (db, owner) = seeded().await;
+        let cell = owner.loaded().expect("seeded");
+        let claims = claim_pass(cell, &db, &settings(), HOST_NOW_MS, 1)
+            .await
+            .expect("claim");
+        let before = listed(cell, &claims[0]);
+        let missing_log = test_db::memory_db_raw().await.expect("empty database");
+        settle_dispatch(
+            cell,
+            &missing_log,
+            Vec::new(),
+            vec![failed_post(&claims[0])],
+            HOST_NOW_MS,
+        )
+        .await
+        .expect_err("missing log");
+        assert_eq!(listed(cell, &claims[0]), before);
+    }
+
     /// A failed `workflow_dispatch` POST in an inline pass re-queues
     /// its claim under the dispatch backoff: the row returns to
     /// `pending`, no pass at the same instant reclaims it, and the
@@ -3368,29 +3471,19 @@ mod inline_dispatch_tests {
             .expect("inline pass");
         let failed_ids: std::collections::BTreeSet<&str> =
             claims.iter().map(|claim| claim.task_id.as_str()).collect();
-        let failures = claims
-            .iter()
-            .map(|claim| (claim.task_id.clone(), claim.generation, "boom".to_owned()))
-            .collect();
+        let failures = claims.iter().map(failed_post).collect();
         settle_dispatch(cell, &db, Vec::new(), failures, HOST_NOW_MS)
             .await
             .expect("settle");
-        let status = cell.with(|graph| {
-            graph
-                .list(
-                    &stow_types::api::QueueSelector {
-                        task_ids: vec![claims[0].task_id.clone()],
-                        ..stow_types::api::QueueSelector::default()
-                    },
-                    HOST_NOW_MS,
-                )
-                .map(|tasks| tasks[0].status)
-        });
-        assert_eq!(
-            status.expect("listed"),
-            stow_types::api::QueueTaskStatus::Pending,
-            "a failed claim re-queues to pending"
-        );
+        let restored = wake(&db).await;
+        let cold = restored.loaded().expect("restored");
+        for claim in &claims {
+            assert_eq!(listed(cold, claim), listed(cell, claim));
+            assert_eq!(
+                listed(cold, claim).status,
+                stow_types::api::QueueTaskStatus::Pending
+            );
+        }
         let second = claim_pass(cell, &db, &settings, HOST_NOW_MS, u32::MAX)
             .await
             .expect("same-instant pass");

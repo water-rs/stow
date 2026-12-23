@@ -7821,6 +7821,17 @@ pub struct ClosureRefusal {
     pub error: String,
 }
 
+/// A failed dispatch POST whose claim keeps its attempt and rate charge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchFailure {
+    /// The claimed task.
+    pub task_id: String,
+    /// The claim to requeue if it is still unbound.
+    pub generation: u64,
+    /// The dispatch error shown in the queue.
+    pub error: String,
+}
+
 /// One dispatch response binding.
 ///
 /// The run a claim's `workflow_dispatch` returned.
@@ -8089,6 +8100,14 @@ pub enum SchedulerEvent {
     Bindings {
         /// The pass's bindings.
         bindings: Vec<DispatchBinding>,
+    },
+    /// A pass with at least one failed POST. The row timestamp starts
+    /// the retry delay for every failed claim.
+    DispatchFailed {
+        /// Successful bindings from the same pass.
+        bindings: Vec<DispatchBinding>,
+        /// Failures in dispatch order.
+        failures: Vec<DispatchFailure>,
     },
     /// A `workflow_run` `in_progress` delivery for a run the scheduler
     /// did not dispatch — external occupancy only; the scheduler's own
