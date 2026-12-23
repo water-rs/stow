@@ -170,7 +170,7 @@ impl Waiting {
             .map(|(i, n)| (n.task_id.as_str(), i))
             .collect();
         if slots.len() != self.tree.nodes.len() {
-            return Err(stow_error!("duplicate waiting identity"));
+            return Err(stow_error!("duplicate input waiting identity"));
         }
         let mut output = Variants::new(&self.tree);
         let mut covered = BTreeSet::new();
@@ -235,8 +235,8 @@ impl Waiting {
 struct Variants<'a> {
     original: &'a SubmissionTree,
     tree: SubmissionTree,
-    assigned: BTreeSet<usize>,
-    slots: BTreeMap<String, (usize, u32)>,
+    visited: BTreeSet<usize>,
+    slots: BTreeMap<String, u32>,
 }
 
 impl<'a> Variants<'a> {
@@ -248,7 +248,7 @@ impl<'a> Variants<'a> {
                 roots: Vec::new(),
                 nodes: original.nodes.clone(),
             },
-            assigned: BTreeSet::new(),
+            visited: BTreeSet::new(),
             slots: BTreeMap::new(),
         }
     }
@@ -260,14 +260,18 @@ impl<'a> Variants<'a> {
             let id = graph
                 .task_id(pos)
                 .ok_or_else(|| stow_error!("missing waiting identity"))?;
-            if let Some(&(prior, slot)) = self.slots.get(id) {
-                if prior != source {
-                    return Err(stow_error!("duplicate waiting identity"));
-                }
+            let first = self.visited.insert(source);
+            if let Some(&slot) = self.slots.get(id) {
+                let input = &self.original.nodes[source];
+                self.tree.nodes[slot as usize].merge_requirements(
+                    input.explicit_spelling,
+                    input.downloads,
+                    input.preserve_lockfile,
+                );
                 mapped.push(slot);
                 continue;
             }
-            let slot = if self.assigned.insert(source) {
+            let slot = if first {
                 source
             } else {
                 self.tree.nodes.push(self.original.nodes[source].clone());
@@ -280,7 +284,7 @@ impl<'a> Variants<'a> {
                 .ok_or_else(|| stow_error!("missing waiting digest"))?
                 .clone();
             let slot = u32::try_from(slot).map_err(|_| stow_error!("waiting slot overflow"))?;
-            self.slots.insert(id.to_owned(), (source, slot));
+            self.slots.insert(id.to_owned(), slot);
             mapped.push(slot);
             fresh.push((slot, pos));
         }
@@ -296,14 +300,22 @@ impl<'a> Variants<'a> {
     }
 
     fn finish(self) -> Result<SubmissionTree> {
-        if self.assigned.len() != self.original.nodes.len() {
+        if self.visited.len() != self.original.nodes.len() {
             return Err(stow_error!("unreachable waiting node"));
         }
-        if super::json_len(&self.tree)? > super::REQUEST_BODY_LIMIT_BYTES {
+        // Convergence leaves unreferenced copies in the original slots.
+        // Compact only after every root has chosen its own variant.
+        let tree = if self.slots.len() == self.tree.nodes.len() {
+            self.tree
+        } else {
+            let mut members: Vec<_> = self.slots.into_values().collect();
+            self.tree.subset(&mut members)
+        };
+        if super::json_len(&tree)? > super::REQUEST_BODY_LIMIT_BYTES {
             return Err(stow_error!(
                 "rewritten submission exceeds the request limit"
             ));
         }
-        Ok(self.tree)
+        Ok(tree)
     }
 }
