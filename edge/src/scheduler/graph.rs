@@ -4047,6 +4047,7 @@ impl Graph {
                 }
             }
             report.root = Some(stow_types::api::QueuedScriptRoot {
+                claim_generation: self.generation_of(ix),
                 first_requested: self.state(ix).first_requested,
                 position: ix,
                 task,
@@ -5499,7 +5500,9 @@ impl Graph {
     ) -> Result<(), QueueError> {
         if matches!(event, SchedulerEvent::SliceReport { .. }) {
             self.apply_slice_report_event(event, base)?;
-        } else if let SchedulerEvent::ScriptSplit { original, .. } = event {
+        } else if let SchedulerEvent::ScriptSplit { original, .. }
+        | SchedulerEvent::ScriptPublished { original, .. } = event
+        {
             self.log_since_snapshot += 1;
             self.split_script(original)?;
         } else if let SchedulerEvent::ScriptHandoff {
@@ -5577,7 +5580,9 @@ impl Graph {
             // `Submit` parts are reassembled by the replay loop in
             // `store.rs` before this is reached.
             SchedulerEvent::StoreReset | SchedulerEvent::Submit { .. } => {}
-            SchedulerEvent::ScriptHandoff { .. } | SchedulerEvent::ScriptSplit { .. } => {
+            SchedulerEvent::ScriptHandoff { .. }
+            | SchedulerEvent::ScriptSplit { .. }
+            | SchedulerEvent::ScriptPublished { .. } => {
                 unreachable!("script handoff requires checked replay")
             }
             SchedulerEvent::Mutate { op, task_ids } => {
@@ -7676,6 +7681,7 @@ pub(super) mod tests {
         let (extra, plain) = two_libc_sets();
         let mut graph = graph_with_a_disagreeing_aes(extra, plain);
         let request = stow_types::api::ScriptMigration {
+            published: None,
             task_id: id("aes-gcm"),
             replacement: None,
             split: None,

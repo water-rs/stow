@@ -502,6 +502,45 @@ impl DigestRead for ScriptProjection<'_> {
     }
 }
 
+async fn published_replacement(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    old: &stow_types::api::QueuedScriptRoot,
+    next: &stow_types::api::EnqueueRequest,
+    proof: &stow_types::api::PublishedScript,
+) -> Result<bool, QueueError> {
+    if proof.first_requested != old.first_requested
+        || proof.claim_generation != old.claim_generation
+    {
+        return Ok(false);
+    }
+    let tree = SubmissionTree::from_enqueue_requests(
+        stow_types::api::SubmissionSource::Operations { priority: 0 },
+        std::slice::from_ref(next),
+    )
+    .map_err(|e| QueueError::Invariant(e.to_string()))?;
+    let mut validated = ValidatedSubmission::new(&tree)?;
+    let mut base = read_base(graph, db, std::slice::from_mut(&mut validated)).await?;
+    graph.with(|g| -> Result<bool, QueueError> {
+        if g.freeze().is_none() {
+            return Ok(false);
+        }
+        let mut targets = std::collections::BTreeSet::new();
+        for node in &tree.nodes {
+            let target = node.target.as_str();
+            targets.insert(target);
+            if !proof.slices.get(target).is_some_and(|&generation| {
+                g.slice_generation(target, node.rustc_version.as_str()) == Some(generation)
+            }) {
+                return Ok(false);
+            }
+        }
+        let mut unpublished = Vec::new();
+        g.merge_growth(&validated, &mut base, &mut unpublished)?;
+        Ok(proof.slices.len() == targets.len() && unpublished.is_empty())
+    })
+}
+
 pub(super) async fn migrate_script(
     graph: LoadedGraph<'_>,
     db: &DurableDb,
@@ -516,6 +555,11 @@ pub(super) async fn migrate_script(
     let Some(old) = &preview.root else {
         return Ok(preview);
     };
+    if request.published.is_some() && (request.split.is_some() || request.replacement.is_none()) {
+        return Err(QueueError::Invariant(
+            "published handoff requires only a replacement".into(),
+        ));
+    }
     if request.split.is_none() && request.replacement.is_none() {
         return Ok(preview);
     }
@@ -554,6 +598,21 @@ pub(super) async fn migrate_script(
         ));
     }
     let replacement = next.task_id().map_err(invalid)?;
+    if let Some(proof) = request.published {
+        if !published_replacement(graph, db, old, &next, &proof).await? {
+            return Ok(preview);
+        }
+        let event = SchedulerEvent::ScriptPublished {
+            original: original.clone(),
+            replacement: replacement.clone(),
+        };
+        commit_as(graph, db, Some(actor), &[event], now).await?;
+        return Ok(ScriptMigrationReport {
+            retired: Some(original),
+            accepted: Some(replacement),
+            ..Default::default()
+        });
+    }
     let Some(priority) = graph.with(|g| g.script_priority(&original, &replacement)) else {
         return Ok(preview);
     };
@@ -2328,6 +2387,7 @@ mod eviction_tests {
                 &db,
                 &config,
                 ScriptMigration {
+                    published: None,
                     task_id: id.to_owned(),
                     replacement: None,
                     split,
@@ -2405,6 +2465,101 @@ mod eviction_tests {
     }
 
     #[tokio::test]
+    async fn published_script_handoff_checks_every_shape_and_replays_only_retirement() {
+        use crate::scheduler::drives::script_pair;
+        use stow_types::api::{PublishedScript, PublishedSliceRow};
+        use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
+        let (db, owner) = seeded().await;
+        let graph = owner.loaded().unwrap();
+        let (tree, request) = script_pair().unwrap();
+        let next = request.replacement.unwrap();
+        let original = request.task_id;
+        let id = next.task_id().unwrap();
+        let selector = QueueSelector {
+            task_ids: vec![original.clone(), id.clone()],
+            ..Default::default()
+        };
+        commit_trees(graph, &db, &[tree], Some("ops"), HOST_NOW_MS)
+            .await
+            .unwrap();
+        let config = settings();
+        let migrate = |generation, claim| {
+            let (_, mut req) = script_pair().unwrap();
+            req.published = Some(PublishedScript {
+                first_requested: HOST_NOW_MS,
+                claim_generation: claim,
+                slices: std::collections::BTreeMap::from([(next.target.to_string(), generation)]),
+            });
+            migrate_script(graph, &db, &config, req, "ops", HOST_NOW_MS)
+        };
+        let resolved = next.resolved_dependency_graph().unwrap();
+        let mut rows = Vec::new();
+        for (at, node) in resolved.nodes().iter().enumerate() {
+            let key = &node.identity;
+            for unit_shape in required_unit_shapes(
+                key.host_side,
+                UnitInvocation::Native,
+                node.explicit_spelling,
+            ) {
+                rows.push(PublishedSliceRow {
+                    crate_name: key.crate_name.clone(),
+                    version: key.version.clone(),
+                    features_json: key.features_json.clone(),
+                    node_profile: key.profile,
+                    unit_shape,
+                    dependency_identity: resolved.dependency_identity(at).unwrap().clone(),
+                });
+            }
+        }
+        let report = |added| {
+            let live = graph
+                .with(|g| g.slice_generation(next.target.as_str(), next.rustc_version.as_str()));
+            SchedulerEvent::SliceReport {
+                target: next.target.clone(),
+                rustc_version: next.rustc_version.clone(),
+                base_generation: live,
+                generation: live.unwrap_or(0) + 1,
+                part: 0,
+                parts: 1,
+                added,
+                retired: Vec::new(),
+            }
+        };
+        let generation = || {
+            graph.with(|g| {
+                g.slice_generation(next.target.as_str(), next.rustc_version.as_str())
+                    .unwrap()
+            })
+        };
+        let missing = rows.pop().unwrap();
+        commit(graph, &db, &[report(rows)], HOST_NOW_MS)
+            .await
+            .unwrap();
+        let partial = generation();
+        assert!(migrate(partial, 0).await.unwrap().retired.is_none());
+        super::attribution_tests::manual(&db, graph, crate::freeze::FreezeAction::Freeze, "ops")
+            .await;
+        assert!(migrate(partial, 0).await.unwrap().retired.is_none());
+        commit(graph, &db, &[report(vec![missing])], HOST_NOW_MS)
+            .await
+            .unwrap();
+        assert!(migrate(partial, 0).await.unwrap().retired.is_none());
+        assert!(migrate(generation(), 1).await.unwrap().retired.is_none());
+        let result = migrate(generation(), 0).await.unwrap();
+        assert_eq!(result.retired, Some(original));
+        assert_eq!(result.accepted, Some(id));
+        assert!(migrate(generation(), 0).await.unwrap().retired.is_none());
+        let restored = wake(&db).await;
+        for live in [graph, restored.loaded().unwrap()] {
+            assert_eq!(
+                list_tasks(live, &db, &selector, HOST_NOW_MS).await.unwrap(),
+                [] as [stow_types::api::QueueTask; 0]
+            );
+            verify_rows(&db, live).await;
+        }
+    }
+
+    #[tokio::test]
     async fn script_migration_keeps_rank_and_replays_once() {
         use crate::scheduler::drives::script_pair;
         use stow_types::api::ScriptMigration;
@@ -2429,6 +2584,7 @@ mod eviction_tests {
         assert_eq!(old.value, "7");
         let later = HOST_NOW_MS + 60_000;
         let read = ScriptMigration {
+            published: None,
             task_id: original.clone(),
             split: None,
             replacement: None,
@@ -2491,6 +2647,7 @@ mod eviction_tests {
             |request, settings| migrate_script(graph, &db, settings, request, "ops", HOST_NOW_MS);
         let child_report = migrate(
             ScriptMigration {
+                published: None,
                 task_id: child,
                 split: None,
                 replacement: None,
