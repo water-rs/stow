@@ -274,14 +274,7 @@ fn closure_packages(
                     unit.version
                 )
             })?;
-            if unit.key.kind == TaskUnitKind::Lib
-                && let Some(reason) = stow_types::rustc::library_cache_exclusion(
-                    &unit.name,
-                    &version,
-                    &unit.features,
-                    &unit.key.platform,
-                )
-            {
+            if let Some(reason) = unit.library_exclusion(&task.rustc_version)? {
                 return Err(stow_types::stow_error!(
                     "uncacheable dependency closure: {} {} {reason}",
                     unit.name,

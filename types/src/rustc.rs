@@ -1484,6 +1484,158 @@ pub enum UncachedReason {
     UncapturedSidecar(String),
 }
 
+/// The build coordinates that can change a registry library's eligibility.
+#[derive(Clone, Copy, Debug)]
+pub struct LibraryBuild<'a> {
+    /// Exact compiler release of the slice or graph.
+    pub rustc_version: &'a str,
+    /// Platform of this unit, including host transitions.
+    pub target: &'a str,
+    /// Cargo profile of the library.
+    pub profile: crate::node_profile::NodeProfile,
+    /// Whether the library is a build dependency or proc macro.
+    pub host_side: bool,
+}
+
+impl LibraryBuild<'_> {
+    // Only the dev builds from the frozen window in #2192. Keep the
+    // existing compiler-independent rules separate.
+    pub(crate) fn affected(self, package: &str) -> bool {
+        self.rustc_version == "1.100.1"
+            && self.profile == crate::node_profile::NodeProfile::Dev
+            && match (self.target, self.host_side) {
+                ("aarch64-pc-windows-msvc", false) => {
+                    package.starts_with("arborium-")
+                        || matches!(
+                            package,
+                            "aws-lc-sys" | "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys"
+                        )
+                }
+                ("aarch64-apple-darwin", true) => matches!(package, "libgit2-sys" | "libz-sys"),
+                ("aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-sim", false) => {
+                    matches!(
+                        package,
+                        "libgit2-sys" | "libssh2-sys" | "libz-ng-sys" | "libz-sys" | "openssl-sys"
+                    )
+                }
+                _ => false,
+            }
+    }
+
+    /// Reason a public library must be built locally under these coordinates.
+    #[must_use]
+    pub fn exclusion(
+        self,
+        package: &str,
+        version: &semver::Version,
+        features: &[String],
+    ) -> Option<&'static str> {
+        if self.affected(package) {
+            let mut flags: Vec<_> = features.iter().map(String::as_str).collect();
+            flags.sort_unstable();
+            if let Some(reason) = self.capture_failure(package, &version.to_string(), &flags) {
+                return Some(reason);
+            }
+        }
+        library_cache_exclusion(package, version, features, self.target)
+    }
+
+    /// Apply the same check to an admitted node without decoding unrelated features.
+    ///
+    /// # Errors
+    /// A stored package version or feature list is invalid.
+    pub fn stored_exclusion(
+        self,
+        package: &str,
+        version: &str,
+        features: &str,
+    ) -> crate::error::Result<Option<&'static str>> {
+        if !self.affected(package) && !checks_library_inputs(package) {
+            return Ok(None);
+        }
+        Ok(self.exclusion(
+            package,
+            &semver::Version::parse(version)?,
+            &serde_json::from_str::<Vec<String>>(features)?,
+        ))
+    }
+
+    fn capture_failure(self, package: &str, version: &str, flags: &[&str]) -> Option<&'static str> {
+        const MAC: &str = "aarch64-apple-darwin";
+        const IOS: &str = "aarch64-apple-ios";
+        const SIM: &str = "aarch64-apple-ios-sim";
+        const WIN: &str = "aarch64-pc-windows-msvc";
+        match (self.target, self.host_side, package, version, flags) {
+            (IOS | SIM, false, "openssl-sys", "0.9.118", []) => {
+                Some("requires a target OpenSSL installation")
+            }
+            (
+                WIN,
+                false,
+                "arborium-bash"
+                | "arborium-c"
+                | "arborium-c-sharp"
+                | "arborium-css"
+                | "arborium-dockerfile"
+                | "arborium-elixir"
+                | "arborium-go"
+                | "arborium-hcl"
+                | "arborium-java"
+                | "arborium-jq"
+                | "arborium-jsdoc"
+                | "arborium-json"
+                | "arborium-kotlin"
+                | "arborium-lua"
+                | "arborium-nix"
+                | "arborium-php"
+                | "arborium-powershell"
+                | "arborium-python"
+                | "arborium-ruby"
+                | "arborium-rust"
+                | "arborium-scala"
+                | "arborium-sql"
+                | "arborium-starlark"
+                | "arborium-swift"
+                | "arborium-toml"
+                | "arborium-xml"
+                | "arborium-yaml",
+                "2.18.2",
+                [],
+            )
+            | (WIN, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
+            | (WIN, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
+            | (WIN, false, "bzip2-sys", "0.1.13+1.0.8", [])
+            | (WIN, false, "lzma-sys", "0.1.20", ["static"])
+            | (
+                WIN,
+                false,
+                "ring",
+                "0.17.14",
+                ["alloc", "default", "dev_urandom_fallback"]
+                | ["alloc", "default", "dev_urandom_fallback", "std"],
+            )
+            | (
+                WIN,
+                false,
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                ["legacy", "std", "zdict_builder", "zstdmt"],
+            )
+            | (MAC | IOS | SIM, false, "libgit2-sys", "0.13.5+1.4.5", ["vendored"])
+            | (MAC, true, "libgit2-sys", "0.18.8+1.9.7", [] | ["https", "openssl-sys"])
+            | (IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
+            | (MAC, false, "libssh2-sys", "0.3.4", [])
+            | (MAC | IOS, false, "libz-ng-sys", "1.1.33", [])
+            | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
+            | (IOS | SIM, false, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
+            | (MAC | IOS | SIM, false, "openssl-sys", "0.9.118", ["openssl-src", "vendored"]) => {
+                Some("produces unshareable generated inputs")
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn checks_library_inputs(package: &str) -> bool {
     matches!(package, "ahash" | "blake3" | "cranelift-assembler-x64")
         || !generated_input_rules(package).is_empty()

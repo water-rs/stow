@@ -1078,10 +1078,20 @@ async fn fetch_slice(
             .map_err(Into::into);
     };
     commit_slice(&dir, &manifest_digest, blob, index.rows.len() as u64).await?;
-    Ok(IndexSlice {
+    Ok(verified_slice(manifest_digest, index))
+}
+
+// Apply the same projection on a fresh download and a verified disk hit.
+// The signed blob and the pointer's row count always describe the full slice.
+fn verified_slice(manifest_digest: String, mut index: ArtifactIndex) -> IndexSlice {
+    index
+        .rows
+        .retain(|r| index.header.library_exclusion(r).is_none());
+    index.header.row_count = index.rows.len() as u64;
+    IndexSlice {
         manifest_digest: Some(manifest_digest),
         index: Arc::new(index),
-    })
+    }
 }
 
 /// The slice an unindexed `(target, rustc)` resolves to when nothing has been
@@ -1351,10 +1361,7 @@ async fn decode_cached(
             if !has_output_bindings(&index) {
                 return Ok(None);
             }
-            Ok(Some(IndexSlice {
-                manifest_digest: Some(manifest_digest),
-                index: Arc::new(index),
-            }))
+            Ok(Some(verified_slice(manifest_digest, index)))
         }
         Err(stow_types::index::IndexDecodeError::Format { .. }) => Ok(None),
         Err(error) => Err(error).wrap_err("decode cached index slice"),
