@@ -1498,13 +1498,16 @@ pub struct LibraryBuild<'a> {
 }
 
 impl LibraryBuild<'_> {
-    // Only the dev captures from #2192 and #2204. Keep the
+    // Only the dev captures from #2192, #2204 and #2206. Keep the
     // compiler-independent rules separate.
     pub(crate) fn affected(self, package: &str) -> bool {
         self.rustc_version == "1.100.1"
             && self.profile == crate::node_profile::NodeProfile::Dev
             && match (self.target, self.host_side) {
-                ("x86_64-pc-windows-msvc", false) => matches!(package, "bzip2-sys" | "zstd-sys"),
+                ("x86_64-pc-windows-msvc", false) => {
+                    matches!(package, "bzip2-sys" | "lzma-sys" | "zstd-sys")
+                }
+                ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
                 ("aarch64-pc-windows-msvc", false) => {
                     package.starts_with("arborium-")
                         || matches!(
@@ -1513,6 +1516,7 @@ impl LibraryBuild<'_> {
                         )
                 }
                 ("aarch64-apple-darwin", true) => matches!(package, "libgit2-sys" | "libz-sys"),
+                ("aarch64-apple-darwin", false) if package == "pq-sys" => true,
                 ("aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-sim", false) => {
                     matches!(
                         package,
@@ -1572,6 +1576,16 @@ impl LibraryBuild<'_> {
                 Some("requires a target OpenSSL installation")
             }
             (
+                "wasm32-unknown-unknown",
+                false,
+                "libsqlite3-sys",
+                "0.39.1",
+                ["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"],
+            ) => Some("requires stdio.h to compile bundled SQLite"),
+            (MAC, false, "pq-sys", "0.7.10", ["default", "pkg-config"]) => {
+                Some("reads OUT_DIR outside a relocatable include in test code")
+            }
+            (
                 WIN,
                 false,
                 "arborium-bash"
@@ -1608,7 +1622,7 @@ impl LibraryBuild<'_> {
             | (WIN, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
             | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
             | (WIN_X64, false, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
-            | (WIN, false, "lzma-sys", "0.1.20", ["static"])
+            | (WIN | WIN_X64, false, "lzma-sys", "0.1.20", ["static"])
             | (
                 WIN,
                 false,
@@ -3407,25 +3421,42 @@ libfoo.d: src/lib.rs\n\
     }
 
     #[test]
-    fn windows_x64_native_captures_require_the_observed_dev_configuration() {
+    fn failed_captures_require_the_observed_dev_configuration() {
         use super::LibraryBuild;
         use crate::node_profile::NodeProfile;
 
-        let build = LibraryBuild {
-            rustc_version: "1.100.1",
-            target: "x86_64-pc-windows-msvc",
-            profile: NodeProfile::Dev,
-            host_side: false,
-        };
-        for (name, version, features, adjacent) in [
-            ("bzip2-sys", "0.1.13+1.0.8", "[]", r#"["static"]"#),
+        let windows = "x86_64-pc-windows-msvc";
+        for (target, name, version, features, adjacent) in [
+            (windows, "bzip2-sys", "0.1.13+1.0.8", "[]", r#"["static"]"#),
             (
+                windows,
                 "zstd-sys",
                 "2.2.0+zstd.1.6.0",
                 r#"["std"]"#,
                 r#"["std","zstdmt"]"#,
             ),
+            (windows, "lzma-sys", "0.1.20", r#"["static"]"#, "[]"),
+            (
+                "aarch64-apple-darwin",
+                "pq-sys",
+                "0.7.10",
+                r#"["pkg-config","default"]"#,
+                "[]",
+            ),
+            (
+                "wasm32-unknown-unknown",
+                "libsqlite3-sys",
+                "0.39.1",
+                r#"["bundled","bundled_bindings","cc","pkg-config","vcpkg"]"#,
+                r#"["bundled","bundled_bindings","cc"]"#,
+            ),
         ] {
+            let build = LibraryBuild {
+                rustc_version: "1.100.1",
+                target,
+                profile: NodeProfile::Dev,
+                host_side: false,
+            };
             let excluded = |unit: LibraryBuild<'_>, version: &str, flags: &str| {
                 let stored = unit.stored_exclusion(name, version, flags).unwrap();
                 let parsed = unit.exclusion(
@@ -3438,11 +3469,10 @@ libfoo.d: src/lib.rs\n\
             };
             assert!(excluded(build, version, features));
             assert!(!excluded(build, version, adjacent));
-            assert!(!excluded(
-                build,
-                version.split_once('+').unwrap().0,
-                features
-            ));
+            if let Some((without_metadata, _)) = version.split_once('+') {
+                assert!(!excluded(build, without_metadata, features));
+            }
+            assert!(!excluded(build, &format!("{version}-rc.1"), features));
             for other in [
                 LibraryBuild {
                     rustc_version: "1.99.1",
@@ -3467,7 +3497,9 @@ libfoo.d: src/lib.rs\n\
         assert!(
             LibraryBuild {
                 target: "aarch64-pc-windows-msvc",
-                ..build
+                rustc_version: "1.100.1",
+                profile: NodeProfile::Dev,
+                host_side: false,
             }
             .stored_exclusion("zstd-sys", "2.2.0+zstd.1.6.0", r#"["std"]"#)
             .unwrap()
