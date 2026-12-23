@@ -1498,12 +1498,13 @@ pub struct LibraryBuild<'a> {
 }
 
 impl LibraryBuild<'_> {
-    // Only the dev builds from the frozen window in #2192. Keep the
-    // existing compiler-independent rules separate.
+    // Only the dev captures from #2192 and #2204. Keep the
+    // compiler-independent rules separate.
     pub(crate) fn affected(self, package: &str) -> bool {
         self.rustc_version == "1.100.1"
             && self.profile == crate::node_profile::NodeProfile::Dev
             && match (self.target, self.host_side) {
+                ("x86_64-pc-windows-msvc", false) => matches!(package, "bzip2-sys" | "zstd-sys"),
                 ("aarch64-pc-windows-msvc", false) => {
                     package.starts_with("arborium-")
                         || matches!(
@@ -1565,6 +1566,7 @@ impl LibraryBuild<'_> {
         const IOS: &str = "aarch64-apple-ios";
         const SIM: &str = "aarch64-apple-ios-sim";
         const WIN: &str = "aarch64-pc-windows-msvc";
+        const WIN_X64: &str = "x86_64-pc-windows-msvc";
         match (self.target, self.host_side, package, version, flags) {
             (IOS | SIM, false, "openssl-sys", "0.9.118", []) => {
                 Some("requires a target OpenSSL installation")
@@ -1604,7 +1606,8 @@ impl LibraryBuild<'_> {
             )
             | (WIN, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
             | (WIN, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
-            | (WIN, false, "bzip2-sys", "0.1.13+1.0.8", [])
+            | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
+            | (WIN_X64, false, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
             | (WIN, false, "lzma-sys", "0.1.20", ["static"])
             | (
                 WIN,
@@ -3401,6 +3404,75 @@ libfoo.d: src/lib.rs\n\
             &serde_json::to_string(&parsed.features).unwrap(),
             target
         ));
+    }
+
+    #[test]
+    fn windows_x64_native_captures_require_the_observed_dev_configuration() {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile;
+
+        let build = LibraryBuild {
+            rustc_version: "1.100.1",
+            target: "x86_64-pc-windows-msvc",
+            profile: NodeProfile::Dev,
+            host_side: false,
+        };
+        for (name, version, features, adjacent) in [
+            ("bzip2-sys", "0.1.13+1.0.8", "[]", r#"["static"]"#),
+            (
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                r#"["std"]"#,
+                r#"["std","zstdmt"]"#,
+            ),
+        ] {
+            let excluded = |unit: LibraryBuild<'_>, version: &str, flags: &str| {
+                let stored = unit.stored_exclusion(name, version, flags).unwrap();
+                let parsed = unit.exclusion(
+                    name,
+                    &semver::Version::parse(version).unwrap(),
+                    &serde_json::from_str::<Vec<String>>(flags).unwrap(),
+                );
+                assert_eq!(stored, parsed);
+                stored.is_some()
+            };
+            assert!(excluded(build, version, features));
+            assert!(!excluded(build, version, adjacent));
+            assert!(!excluded(
+                build,
+                version.split_once('+').unwrap().0,
+                features
+            ));
+            for other in [
+                LibraryBuild {
+                    rustc_version: "1.99.1",
+                    ..build
+                },
+                LibraryBuild {
+                    profile: NodeProfile::Release,
+                    ..build
+                },
+                LibraryBuild {
+                    host_side: true,
+                    ..build
+                },
+                LibraryBuild {
+                    target: "x86_64-unknown-linux-gnu",
+                    ..build
+                },
+            ] {
+                assert!(!excluded(other, version, features));
+            }
+        }
+        assert!(
+            LibraryBuild {
+                target: "aarch64-pc-windows-msvc",
+                ..build
+            }
+            .stored_exclusion("zstd-sys", "2.2.0+zstd.1.6.0", r#"["std"]"#)
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]
