@@ -502,6 +502,45 @@ impl DigestRead for ScriptProjection<'_> {
     }
 }
 
+async fn published_replacement(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    old: &stow_types::api::QueuedScriptRoot,
+    next: &stow_types::api::EnqueueRequest,
+    proof: &stow_types::api::PublishedScript,
+) -> Result<bool, QueueError> {
+    if proof.first_requested != old.first_requested
+        || proof.claim_generation != old.claim_generation
+    {
+        return Ok(false);
+    }
+    let tree = SubmissionTree::from_enqueue_requests(
+        stow_types::api::SubmissionSource::Operations { priority: 0 },
+        std::slice::from_ref(next),
+    )
+    .map_err(|e| QueueError::Invariant(e.to_string()))?;
+    let mut validated = ValidatedSubmission::new(&tree)?;
+    let mut base = read_base(graph, db, std::slice::from_mut(&mut validated)).await?;
+    graph.with(|g| -> Result<bool, QueueError> {
+        if g.freeze().is_none() {
+            return Ok(false);
+        }
+        let mut targets = std::collections::BTreeSet::new();
+        for node in &tree.nodes {
+            let target = node.target.as_str();
+            targets.insert(target);
+            if !proof.slices.get(target).is_some_and(|&generation| {
+                g.slice_generation(target, node.rustc_version.as_str()) == Some(generation)
+            }) {
+                return Ok(false);
+            }
+        }
+        let mut unpublished = Vec::new();
+        g.merge_growth(&validated, &mut base, &mut unpublished)?;
+        Ok(proof.slices.len() == targets.len() && unpublished.is_empty())
+    })
+}
+
 pub(super) async fn migrate_script(
     graph: LoadedGraph<'_>,
     db: &DurableDb,
@@ -516,6 +555,11 @@ pub(super) async fn migrate_script(
     let Some(old) = &preview.root else {
         return Ok(preview);
     };
+    if request.published.is_some() && (request.split.is_some() || request.replacement.is_none()) {
+        return Err(QueueError::Invariant(
+            "published handoff requires only a replacement".into(),
+        ));
+    }
     if request.split.is_none() && request.replacement.is_none() {
         return Ok(preview);
     }
@@ -554,6 +598,21 @@ pub(super) async fn migrate_script(
         ));
     }
     let replacement = next.task_id().map_err(invalid)?;
+    if let Some(proof) = request.published {
+        if !published_replacement(graph, db, old, &next, &proof).await? {
+            return Ok(preview);
+        }
+        let event = SchedulerEvent::ScriptPublished {
+            original: original.clone(),
+            replacement: replacement.clone(),
+        };
+        commit_as(graph, db, Some(actor), &[event], now).await?;
+        return Ok(ScriptMigrationReport {
+            retired: Some(original),
+            accepted: Some(replacement),
+            ..Default::default()
+        });
+    }
     let Some(priority) = graph.with(|g| g.script_priority(&original, &replacement)) else {
         return Ok(preview);
     };
@@ -1712,14 +1771,42 @@ pub(super) async fn persist_freeze(
     Ok(())
 }
 
+/// A single event for the expired subset of the in-flight set, even if
+/// no new claims can be made. An empty scan does no I/O.
+pub(super) async fn recover_stale_leases(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    settings: &SchedulerSettings,
+    now: i64,
+) -> Result<usize, QueueError> {
+    let generations = graph.with(|g| g.expired_generations(settings, now));
+    if generations.is_empty() {
+        return Ok(0);
+    }
+    let count = generations.len();
+    commit(
+        graph,
+        db,
+        &[SchedulerEvent::LeasesExpired {
+            generations,
+            refusals: Vec::new(),
+            claims: Vec::new(),
+        }],
+        now,
+    )
+    .await?;
+    Ok(count)
+}
+
 /// A dispatch pass's claim half: free slots from the dispatch caps and
 /// the external occupancy, then the graph's claim in rank order, with
-/// ONE `Claims` event appended before any `workflow_dispatch` posts.
+/// the decision journaled before any `workflow_dispatch` posts.
 /// `bound` caps the claim count — a completion's inline pass claims at
 /// most one concurrent POST round (`u32::MAX` claims every free slot).
 /// The tasks the claim refused for a disagreeing closure (stow#1481)
-/// take slots of the same bound and ride ONE `ClosuresRefused` row in
-/// the same append; they never reach CI. An empty pass appends nothing.
+/// take slots of the same bound and never reach CI. A pass expiring
+/// leases records refusals and claims in that same event. An empty
+/// pass appends nothing.
 ///
 /// # Errors
 /// `QueueError::Invariant` when a target has no runner family,
@@ -1731,6 +1818,8 @@ pub(super) async fn claim_pass(
     now: i64,
     bound: u32,
 ) -> Result<Vec<Claimed>, QueueError> {
+    // A pass with expiry journals the complete transition in one row.
+    // Like ordinary claims, no dispatch may start before the append.
     graph.with(|graph| graph.set_floor(settings.min_dispatch_value));
     let pass = graph.with(|graph| graph.claim_nodes(settings, now, bound))?;
     if pass.is_empty() {
@@ -1741,30 +1830,37 @@ pub(super) async fn claim_pass(
     let slots = graph.with(|graph| graph.claim_slots(&pass));
     let mut digests = store::read_digests(db, &slots).await?;
     let minted = graph.with(|graph| graph.claimed(&pass, &mut digests))?;
-    let mut events = Vec::with_capacity(2);
-    if !minted.refusals.is_empty() {
-        for refusal in &minted.refusals {
-            tracing::warn!(
-                task_id = %refusal.task_id,
-                error = %refusal.error,
-                "refused a task whose closure disagrees"
-            );
-        }
-        events.push(SchedulerEvent::ClosuresRefused {
-            refusals: minted.refusals,
-        });
+    for refusal in &minted.refusals {
+        tracing::warn!(
+            task_id = %refusal.task_id,
+            error = %refusal.error,
+            "refused a task whose closure disagrees"
+        );
     }
-    if !minted.claims.is_empty() {
-        events.push(SchedulerEvent::Claims {
-            claims: minted
-                .claims
-                .iter()
-                .map(|claim| stow_types::api::DispatchClaim {
-                    task_id: claim.task_id.clone(),
-                    generation: claim.generation,
-                    attempt: claim.attempt,
-                })
-                .collect(),
+    let claims: Vec<_> = minted
+        .claims
+        .iter()
+        .map(|claim| stow_types::api::DispatchClaim {
+            task_id: claim.task_id.clone(),
+            generation: claim.generation,
+            attempt: claim.attempt,
+        })
+        .collect();
+    let generations = pass.generations;
+    let refusals = minted.refusals;
+    let mut events = Vec::with_capacity(2);
+    if generations.is_empty() {
+        if !refusals.is_empty() {
+            events.push(SchedulerEvent::ClosuresRefused { refusals });
+        }
+        if !claims.is_empty() {
+            events.push(SchedulerEvent::Claims { claims });
+        }
+    } else {
+        events.push(SchedulerEvent::LeasesExpired {
+            generations,
+            refusals,
+            claims,
         });
     }
     append(graph, db, None, &events, now).await?;
@@ -2328,6 +2424,7 @@ mod eviction_tests {
                 &db,
                 &config,
                 ScriptMigration {
+                    published: None,
                     task_id: id.to_owned(),
                     replacement: None,
                     split,
@@ -2405,6 +2502,101 @@ mod eviction_tests {
     }
 
     #[tokio::test]
+    async fn published_script_handoff_checks_every_shape_and_replays_only_retirement() {
+        use crate::scheduler::drives::script_pair;
+        use stow_types::api::{PublishedScript, PublishedSliceRow};
+        use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
+        let (db, owner) = seeded().await;
+        let graph = owner.loaded().unwrap();
+        let (tree, request) = script_pair().unwrap();
+        let next = request.replacement.unwrap();
+        let original = request.task_id;
+        let id = next.task_id().unwrap();
+        let selector = QueueSelector {
+            task_ids: vec![original.clone(), id.clone()],
+            ..Default::default()
+        };
+        commit_trees(graph, &db, &[tree], Some("ops"), HOST_NOW_MS)
+            .await
+            .unwrap();
+        let config = settings();
+        let migrate = |generation, claim| {
+            let (_, mut req) = script_pair().unwrap();
+            req.published = Some(PublishedScript {
+                first_requested: HOST_NOW_MS,
+                claim_generation: claim,
+                slices: std::collections::BTreeMap::from([(next.target.to_string(), generation)]),
+            });
+            migrate_script(graph, &db, &config, req, "ops", HOST_NOW_MS)
+        };
+        let resolved = next.resolved_dependency_graph().unwrap();
+        let mut rows = Vec::new();
+        for (at, node) in resolved.nodes().iter().enumerate() {
+            let key = &node.identity;
+            for unit_shape in required_unit_shapes(
+                key.host_side,
+                UnitInvocation::Native,
+                node.explicit_spelling,
+            ) {
+                rows.push(PublishedSliceRow {
+                    crate_name: key.crate_name.clone(),
+                    version: key.version.clone(),
+                    features_json: key.features_json.clone(),
+                    node_profile: key.profile,
+                    unit_shape,
+                    dependency_identity: resolved.dependency_identity(at).unwrap().clone(),
+                });
+            }
+        }
+        let report = |added| {
+            let live = graph
+                .with(|g| g.slice_generation(next.target.as_str(), next.rustc_version.as_str()));
+            SchedulerEvent::SliceReport {
+                target: next.target.clone(),
+                rustc_version: next.rustc_version.clone(),
+                base_generation: live,
+                generation: live.unwrap_or(0) + 1,
+                part: 0,
+                parts: 1,
+                added,
+                retired: Vec::new(),
+            }
+        };
+        let generation = || {
+            graph.with(|g| {
+                g.slice_generation(next.target.as_str(), next.rustc_version.as_str())
+                    .unwrap()
+            })
+        };
+        let missing = rows.pop().unwrap();
+        commit(graph, &db, &[report(rows)], HOST_NOW_MS)
+            .await
+            .unwrap();
+        let partial = generation();
+        assert!(migrate(partial, 0).await.unwrap().retired.is_none());
+        super::attribution_tests::manual(&db, graph, crate::freeze::FreezeAction::Freeze, "ops")
+            .await;
+        assert!(migrate(partial, 0).await.unwrap().retired.is_none());
+        commit(graph, &db, &[report(vec![missing])], HOST_NOW_MS)
+            .await
+            .unwrap();
+        assert!(migrate(partial, 0).await.unwrap().retired.is_none());
+        assert!(migrate(generation(), 1).await.unwrap().retired.is_none());
+        let result = migrate(generation(), 0).await.unwrap();
+        assert_eq!(result.retired, Some(original));
+        assert_eq!(result.accepted, Some(id));
+        assert!(migrate(generation(), 0).await.unwrap().retired.is_none());
+        let restored = wake(&db).await;
+        for live in [graph, restored.loaded().unwrap()] {
+            assert_eq!(
+                list_tasks(live, &db, &selector, HOST_NOW_MS).await.unwrap(),
+                [] as [stow_types::api::QueueTask; 0]
+            );
+            verify_rows(&db, live).await;
+        }
+    }
+
+    #[tokio::test]
     async fn script_migration_keeps_rank_and_replays_once() {
         use crate::scheduler::drives::script_pair;
         use stow_types::api::ScriptMigration;
@@ -2429,6 +2621,7 @@ mod eviction_tests {
         assert_eq!(old.value, "7");
         let later = HOST_NOW_MS + 60_000;
         let read = ScriptMigration {
+            published: None,
             task_id: original.clone(),
             split: None,
             replacement: None,
@@ -2491,6 +2684,7 @@ mod eviction_tests {
             |request, settings| migrate_script(graph, &db, settings, request, "ops", HOST_NOW_MS);
         let child_report = migrate(
             ScriptMigration {
+                published: None,
                 task_id: child,
                 split: None,
                 replacement: None,
@@ -2868,6 +3062,39 @@ mod eviction_tests {
             matches!(outcome, Err(QueueError::Invariant(_))),
             "{outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn expired_leases_survive_wake_without_a_following_claim() {
+        let (db, owner) = seeded().await;
+        let live = owner.loaded().unwrap();
+        let settings = settings();
+        let now = HOST_NOW_MS + 86_400_000 + i64::from(settings.stale_dispatch_minutes) * 60_000;
+        let count = live.with(|g| g.inflight().0);
+        assert!(count > 0);
+        let generations = live.with(|g| g.expired_generations(&settings, now));
+        assert_eq!(
+            recover_stale_leases(live, &db, &settings, now)
+                .await
+                .unwrap(),
+            generations.len()
+        );
+        assert_eq!(live.with(|g| g.inflight().0), 0);
+        let restored = wake(&db).await;
+        let woken = restored.loaded().unwrap();
+        assert_eq!(woken.with(|g| g.inflight().0), 0);
+        assert_eq!(
+            recover_stale_leases(woken, &db, &settings, now)
+                .await
+                .unwrap(),
+            0
+        );
+        let fresh = claim_pass(woken, &db, &settings, now, 1).await.unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(woken.with(|g| g.expire_leases(&generations, now)), 0);
+        assert_eq!(woken.with(|g| g.inflight().0), 1);
+        let second = wake(&db).await;
+        assert_eq!(second.loaded().unwrap().with(|g| g.inflight().0), 1);
     }
 
     #[tokio::test]

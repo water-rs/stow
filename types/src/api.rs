@@ -7844,10 +7844,24 @@ pub struct ScriptSplit {
     pub retained: Vec<String>,
 }
 
+/// The exact owner and signed slices checked before a published handoff.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedScript {
+    /// Queue arrival and claim fence of the inspected owner.
+    pub first_requested: i64,
+    /// Last claim of that owner, zero before its first dispatch.
+    pub claim_generation: u64,
+    /// Signed generation per target of the replacement closure.
+    pub slices: std::collections::BTreeMap<String, i64>,
+}
+
 /// One exact queued graph. Supplying a new projection requests a handoff.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptMigration {
+    /// Retire against a complete signed closure without submitting it.
+    pub published: Option<PublishedScript>,
     /// The queued root before projection.
     pub task_id: String,
     /// Cargo's projection with the recorded versions and features.
@@ -7859,6 +7873,8 @@ pub struct ScriptMigration {
 /// A queued root in arrival order, including the within-submit tie break.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct QueuedScriptRoot {
+    /// Claim fence of the inspected root.
+    pub claim_generation: u64,
     /// Original arrival in Unix milliseconds.
     pub first_requested: i64,
     /// Relative arrival order among simultaneous submissions.
@@ -8054,6 +8070,15 @@ pub enum SchedulerEvent {
         /// The refused tasks, in pass order.
         refusals: Vec<ClosureRefusal>,
     },
+    /// Expired leases return to pending without refunding starts or attempts.
+    LeasesExpired {
+        /// Scheduler-wide claim generations, including bound claims.
+        generations: BTreeSet<u64>,
+        /// Refusals made after freeing the expired leases.
+        refusals: Vec<ClosureRefusal>,
+        /// Claims made in the same pass, in dispatch order.
+        claims: Vec<DispatchClaim>,
+    },
     /// Claims known not to have created a run, returned without an attempt.
     ClaimsRefused {
         /// Unsent claims or claims explicitly refused by the CI rate limiter.
@@ -8121,6 +8146,13 @@ pub enum SchedulerEvent {
         /// The original task, now without consumers.
         original: String,
         /// The task accepted under the new projection.
+        replacement: String,
+    },
+    /// A signed replacement was already complete at the time of retirement.
+    ScriptPublished {
+        /// The unreferenced queued root.
+        original: String,
+        /// Root of the complete signed graph.
         replacement: String,
     },
     /// Detach a local-only root without changing any child's queue state.

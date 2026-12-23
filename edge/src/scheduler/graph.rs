@@ -761,6 +761,8 @@ pub struct ClaimedNode {
 /// and never reach CI.
 #[derive(Debug, Default)]
 pub struct ClaimPass {
+    /// Old claims released before computing the dispatch budget.
+    pub generations: BTreeSet<u64>,
     claims: Vec<ClaimedNode>,
     refusals: Vec<u32>,
 }
@@ -768,8 +770,8 @@ pub struct ClaimPass {
 impl ClaimPass {
     /// Whether the pass took nothing — nothing to mint or log.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.claims.is_empty() && self.refusals.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.claims.is_empty() && self.refusals.is_empty() && self.generations.is_empty()
     }
 }
 
@@ -2922,12 +2924,13 @@ impl Graph {
                 let version = self.intern.at(node.version);
                 if require_cacheable
                     && excluded.is_none()
-                    && let Some(reason) = stow_types::rustc::stored_library_cache_exclusion(
-                        name,
-                        version,
-                        self.intern.at(node.features),
-                        &self.targets[usize::from(node.target)].name,
-                    )
+                    && let Some(reason) = (stow_types::rustc::LibraryBuild {
+                        rustc_version: &self.rustcs[usize::from(node.rustc)],
+                        target: &self.targets[usize::from(node.target)].name,
+                        profile: node.flags.profile(),
+                        host_side: node.flags.host(),
+                    })
+                    .stored_exclusion(name, version, self.intern.at(node.features))
                     .expect("stored registry identities were validated at admission")
                 {
                     excluded = Some(format!(
@@ -3094,8 +3097,6 @@ impl Graph {
 
     /// Settle `ix` refused for its disagreeing closure: it leaves the
     /// ready set and any lease, and fails as an exhausted build does.
-    /// A replayed refusal may meet the node in flight — the stale-lease
-    /// return its live pass ran first is not logged.
     fn refuse_closure(&mut self, ix: u32, error: String, now: i64) {
         self.remove_ready(ix);
         self.state_mut(ix).touch(now);
@@ -3136,18 +3137,35 @@ impl Graph {
         }
     }
 
-    /// Return in-flight nodes whose claim outlived the lease to pending.
-    /// Returns how many expired leases were reclaimed.
-    pub fn recover_stale_leases(&mut self, settings: &queue::SchedulerSettings, now: i64) -> usize {
+    /// Generations are unique across the graph and survive compaction.
+    /// Compute the decision once, before journaling it. A replay never
+    /// consults the current lease duration or re-evaluates the clock.
+    pub fn expired_generations(
+        &self,
+        settings: &queue::SchedulerSettings,
+        now: i64,
+    ) -> BTreeSet<u64> {
         let stale_ms = i64::from(settings.stale_dispatch_minutes) * 60_000;
-        let stale: Vec<u32> = self
-            .inflight
+        self.inflight
             .iter()
             .copied()
             .filter(|&ix| self.lease_since_of(ix) + stale_ms <= now)
+            .map(|ix| self.generation_of(ix))
+            .collect()
+    }
+
+    /// Only the recorded claim can be released. Completion or a new
+    /// generation wins over a repeated or delayed expiry.
+    pub fn expire_leases(&mut self, generations: &BTreeSet<u64>, now: i64) -> usize {
+        let stale: Vec<_> = self
+            .inflight
+            .iter()
+            .copied()
+            .filter(|&ix| generations.contains(&self.generation_of(ix)))
             .collect();
         let recovered = stale.len();
         for ix in stale {
+            self.settling.remove(&self.generation_of(ix));
             self.set_status(ix, Status::Pending);
             self.state_mut(ix).touch(now);
             self.edit_extra(ix, |extra| {
@@ -3169,10 +3187,16 @@ impl Graph {
         bound: u32,
         scans: &mut u64,
     ) -> Result<ClaimPass, QueueError> {
-        self.recover_stale_leases(settings, now);
+        let mut pass = ClaimPass {
+            generations: self.expired_generations(settings, now),
+            ..Default::default()
+        };
+        if !pass.generations.is_empty() {
+            self.expire_leases(&pass.generations, now);
+        }
         self.promote_deferred(now);
         if self.freeze.is_some() || self.ci_not_before > now {
-            return Ok(ClaimPass::default());
+            return Ok(pass);
         }
         self.prune_enterprise_occupancy(now);
         let yielding_bulk = self.has_queued_enterprise_job();
@@ -3195,7 +3219,6 @@ impl Graph {
         // pass whole, so the pass is linear in the entries it examines
         // (stow#1052).
         let mut cursors: BTreeMap<(bool, ReadyClass), Option<(i64, u32)>> = BTreeMap::new();
-        let mut pass = ClaimPass::default();
         let mut macos_taken = 0u32;
         while pass.claims.len() + pass.refusals.len() < total_free as usize
             && pass.claims.len() < rate_free as usize
@@ -3271,6 +3294,20 @@ impl Graph {
             });
         }
         Ok(pass)
+    }
+    fn apply_claims(&mut self, claims: &[stow_types::api::DispatchClaim], now: i64) {
+        for claim in claims {
+            if let Some(ix) = self.node_ix(&claim.task_id)
+                && matches!(
+                    self.node(ix).status,
+                    Status::Pending | Status::Dispatched | Status::Running
+                )
+            {
+                let attempt = u8::try_from(claim.attempt).unwrap_or(u8::MAX);
+                self.edit_extra(ix, |extra| extra.attempt = attempt);
+                self.mark_claimed(ix, claim.generation, now);
+            }
+        }
     }
 
     /// The claim transition shared by [`Self::claim`] and the replay of
@@ -4050,6 +4087,7 @@ impl Graph {
                 }
             }
             report.root = Some(stow_types::api::QueuedScriptRoot {
+                claim_generation: self.generation_of(ix),
                 first_requested: self.state(ix).first_requested,
                 position: ix,
                 task,
@@ -5503,7 +5541,8 @@ impl Graph {
         if matches!(event, SchedulerEvent::SliceReport { .. }) {
             self.apply_slice_report_event(event, base)?;
         } else if let SchedulerEvent::ScriptSplit { original, .. }
-        | SchedulerEvent::ScriptInputsRetired { original, .. } = event
+        | SchedulerEvent::ScriptInputsRetired { original, .. }
+        | SchedulerEvent::ScriptPublished { original, .. } = event
         {
             self.log_since_snapshot += 1;
             self.split_script(original)?;
@@ -5542,24 +5581,16 @@ impl Graph {
             SchedulerEvent::SliceReport { .. } => {
                 unreachable!("a slice report applies through apply_slice_report_event")
             }
-            SchedulerEvent::Claims { claims } => {
-                for claim in claims {
-                    // A claim on an in-flight node is a stale-lease
-                    // recovery the original pass ran before it
-                    // claimed: the lease return is not logged, its
-                    // re-claim is.
-                    if let Some(ix) = self.node_ix(&claim.task_id)
-                        && matches!(
-                            self.node(ix).status,
-                            Status::Pending | Status::Dispatched | Status::Running
-                        )
-                    {
-                        let attempt = u8::try_from(claim.attempt).unwrap_or(u8::MAX);
-                        self.edit_extra(ix, |extra| extra.attempt = attempt);
-                        self.mark_claimed(ix, claim.generation, now);
-                    }
-                }
+            SchedulerEvent::LeasesExpired {
+                generations,
+                refusals,
+                claims,
+            } => {
+                self.expire_leases(generations, now);
+                self.apply_closure_refusals(refusals, now);
+                self.apply_claims(claims, now);
             }
+            SchedulerEvent::Claims { claims } => self.apply_claims(claims, now),
             SchedulerEvent::ClosuresRefused { refusals } => {
                 self.apply_closure_refusals(refusals, now);
             }
@@ -5584,7 +5615,8 @@ impl Graph {
             SchedulerEvent::StoreReset | SchedulerEvent::Submit { .. } => {}
             SchedulerEvent::ScriptHandoff { .. }
             | SchedulerEvent::ScriptSplit { .. }
-            | SchedulerEvent::ScriptInputsRetired { .. } => {
+            | SchedulerEvent::ScriptInputsRetired { .. }
+            | SchedulerEvent::ScriptPublished { .. } => {
                 unreachable!("script handoff requires checked replay")
             }
             SchedulerEvent::Mutate { op, task_ids } => {
@@ -7031,6 +7063,11 @@ impl Graph {
             .expect("a test node's digest was merged")
     }
 
+    fn recover_stale_leases(&mut self, settings: &queue::SchedulerSettings, now: i64) -> usize {
+        let expired = self.expired_generations(settings, now);
+        self.expire_leases(&expired, now)
+    }
+
     pub(crate) fn claim(
         &mut self,
         settings: &queue::SchedulerSettings,
@@ -7511,6 +7548,22 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn ios_openssl_refusal_is_specific_to_the_observed_compiler() {
+        let openssl = |rustc| {
+            let mut node = package("openssl-sys", semver::Version::new(0, 9, 118), &[]);
+            node.target = TargetTriple::parse("aarch64-apple-ios-sim").unwrap();
+            node.rustc_version = WireRustcVersion::parse(rustc).unwrap();
+            node.task_id = minted_id(&node);
+            node
+        };
+        assert_only_excluded_claim_refused(
+            &openssl("1.100.1"),
+            &openssl("1.100.0"),
+            "requires a target OpenSSL installation",
+        );
+    }
+
+    #[test]
     fn blake3_windows_archives_do_not_block_pure_builds() {
         let windows = |features: &[&str]| {
             let mut node = package("blake3", semver::Version::new(1, 8, 7), features);
@@ -7683,6 +7736,7 @@ pub(super) mod tests {
         let (extra, plain) = two_libc_sets();
         let mut graph = graph_with_a_disagreeing_aes(extra, plain);
         let request = stow_types::api::ScriptMigration {
+            published: None,
             task_id: id("aes-gcm"),
             replacement: None,
             split: None,
@@ -11558,6 +11612,45 @@ pub(super) mod tests {
         );
         assert_eq!(graph.run_id_of(ix), 42);
         assert_eq!(graph.dispatch_attempts_of(ix), 1);
+    }
+
+    #[test]
+    fn expiry_replays_only_the_matching_live_claim_without_a_refund() {
+        let settings = claim_settings(45, 16);
+        for bound in [false, true] {
+            let mut graph = Graph::default();
+            graph.merge(&solo(), 0).unwrap();
+            let claim = graph.claim(&settings, 1, 1).unwrap().pop().unwrap();
+            if bound {
+                assert!(graph.bind(&claim.task_id, claim.generation, 42, 2));
+            }
+            let now = 1 + i64::from(settings.stale_dispatch_minutes) * 60_000;
+            assert!(graph.expired_generations(&settings, now - 1).is_empty());
+            let expiry = SchedulerEvent::LeasesExpired {
+                generations: graph.expired_generations(&settings, now),
+                refusals: Vec::new(),
+                claims: Vec::new(),
+            };
+            let mut replay = round_trip(&graph);
+            let ix = replay.node_ix(&claim.task_id).unwrap();
+            let starts = replay.recent_claims.clone();
+            let attempt = replay.attempt_of(ix);
+            replay.apply(&expiry, now);
+            assert_eq!(status_of(&replay, "solo"), Some(Status::Pending));
+            assert_eq!(replay.run_id_of(ix), 0);
+            assert_eq!(replay.dispatch_attempts_of(ix), 1);
+            assert_eq!(replay.attempt_of(ix), attempt);
+            assert_eq!(replay.recent_claims, starts);
+            assert!(!replay.bind(&claim.task_id, claim.generation, 43, now));
+            let next = replay.claim(&settings, now, 1).unwrap().pop().unwrap();
+            assert_ne!(next.generation, claim.generation);
+            replay.apply(&expiry, now + 1);
+            assert!(replay.bind(&next.task_id, next.generation, 44, now + 2));
+            assert_eq!(replay.dispatch_attempts_of(ix), 2);
+            graph.set_status(ix, Status::Completed);
+            graph.apply(&expiry, now);
+            assert_eq!(status_of(&graph, "solo"), Some(Status::Completed));
+        }
     }
 
     #[test]

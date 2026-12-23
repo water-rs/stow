@@ -996,7 +996,9 @@ pub(super) async fn complete_run_pass(
     // what waits in the backlog before claiming.
     admit_backlog(graph, db, &settings).await;
     if graph.with(|graph| graph.freeze().is_some()) {
-        let recovered = graph.with(|graph| graph.recover_stale_leases(&settings, now_ms()));
+        let recovered = routes::recover_stale_leases(graph, db, &settings, now_ms())
+            .await
+            .map_err(route_error)?;
         if recovered > 0 {
             tracing::info!(
                 recovered,
@@ -2359,7 +2361,9 @@ async fn dispatch_pending(
                 admit_backlog(graph, db, &settings).await;
             }
         }
-        let recovered = graph.with(|graph| graph.recover_stale_leases(&settings, now_ms()));
+        let recovered = routes::recover_stale_leases(graph, db, &settings, now_ms())
+            .await
+            .map_err(route_error)?;
         if recovered > 0 {
             tracing::info!(
                 recovered,
@@ -2607,7 +2611,9 @@ pub(super) async fn dispatch_pass(
         settle_ci_state_with(graph, env, db, settings, &interface).await?;
         reconciled = true;
         if matches!(reconcile, PassReconcile::PostWake) {
-            let recovered = graph.with(|graph| graph.recover_stale_leases(settings, now_ms()));
+            let recovered = routes::recover_stale_leases(graph, db, settings, now_ms())
+                .await
+                .map_err(route_error)?;
             if recovered > 0 {
                 tracing::info!(
                     recovered,

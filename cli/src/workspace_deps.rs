@@ -1397,11 +1397,12 @@ impl UnitInfo<'_> {
 /// into it and no lookup. `task_units` carry the cargo unit each was
 /// projected from.
 fn demote_unminted(
+    rustc: &stow_types::identity::WireRustcVersion,
     infos: &mut [UnitInfo<'_>],
     task_units: &[(stow_types::unit_graph::TaskUnit, u32)],
 ) -> stow_types::error::Result<()> {
     let lean: Vec<_> = task_units.iter().map(|(unit, _)| unit.clone()).collect();
-    let mints = stow_types::unit_graph::minting_libs(&lean)?;
+    let mints = stow_types::unit_graph::minting_libs(&lean, rustc)?;
     for (unit, origin) in task_units {
         if unit.key.kind == stow_types::unit_graph::TaskUnitKind::Lib
             && unit.is_crates_io
@@ -1902,7 +1903,7 @@ fn emit_expanded_graph(
     let mut infos = unit_infos(graph)?;
     let sides = unit_sides(graph, target)?;
     let task_units: Vec<_> = unit_graph_task_units(graph, target, host_triple)?;
-    demote_unminted(&mut infos, &task_units)?;
+    demote_unminted(rustc_version, &mut infos, &task_units)?;
     let unit_edges = unit_dep_edges(graph, &infos, &sides)?;
 
     // A package's build-dependencies hang under its build-script
