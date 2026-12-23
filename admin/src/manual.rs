@@ -310,7 +310,7 @@ async fn resolve_sources(
     let dirs = args.dirs.clone();
     let (sources, non_additive, failures, unresolved_projects) =
         tokio::task::spawn_blocking(move || {
-            let pool = crate::resolve::ResolvePool::new(&rustc_version)?;
+            let mut pool = crate::resolve::ResolvePool::new(&rustc_version)?;
             let mut sources = Vec::new();
             let mut non_additive = crate::projects::NonAdditiveFeatures::new();
             let mut unresolved_projects = Vec::new();
@@ -350,7 +350,7 @@ async fn resolve_sources(
             }
             if let Some(path) = &projects {
                 resolve_projects_lane(
-                    &pool,
+                    &mut pool,
                     path,
                     source_trees.as_ref(),
                     &targets,
@@ -413,7 +413,7 @@ async fn resolve_sources(
 /// wave like a `--crates` or `--dirs` failure.
 #[allow(clippy::too_many_arguments)]
 fn resolve_projects_lane(
-    pool: &crate::resolve::ResolvePool,
+    pool: &mut crate::resolve::ResolvePool,
     projects: &Path,
     source_trees: Option<&PathBuf>,
     targets: &[TargetTriple],

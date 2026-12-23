@@ -469,7 +469,7 @@ fn submit(edge: Option<&Edge>, args: &SubmitArgs, output: Output) -> stow_types:
     let published =
         tokio::runtime::Handle::current().block_on(substitution_pool(&targets, &rustc_version))?;
     let coverage = crate::manual::PublishedCoverage::new(&published)?;
-    let pool = crate::resolve::ResolvePool::new(&rustc_version)?;
+    let mut pool = crate::resolve::ResolvePool::new(&rustc_version)?;
     let mut plan = ProjectsPlan {
         file: args.file.display().to_string(),
         trees: Vec::new(),

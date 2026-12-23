@@ -85,7 +85,7 @@ pub(super) async fn waiting(
     yes: bool,
     output: Output,
 ) -> Result<()> {
-    let pool = ResolvePool::new(version)?;
+    let mut pool = ResolvePool::new(version)?;
     let mut next = Some(after);
     let mut entries = Vec::new();
     // Each cursor depends on the last part of the previous tree. Keep
@@ -103,7 +103,7 @@ pub(super) async fn waiting(
             return Err(stow_error!("invalid waiting sequence"));
         }
         next = Some(entry.last);
-        entries.push(migrate(edge, &pool, version, entry, yes).await?);
+        entries.push(migrate(edge, &mut pool, version, entry, yes).await?);
     }
     render::emit(output, &Report { next, entries }, |r| {
         let mut table = Table::new(&["first", "last", "roots", "applied", "skipped"]);
@@ -122,7 +122,7 @@ pub(super) async fn waiting(
 
 async fn migrate(
     edge: &Edge,
-    pool: &ResolvePool,
+    pool: &mut ResolvePool,
     version: &WireRustcVersion,
     mut entry: Waiting,
     yes: bool,
