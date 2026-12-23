@@ -1484,7 +1484,7 @@ pub enum UncachedReason {
     UncapturedSidecar(String),
 }
 
-fn checks_library_inputs(package: &str) -> bool {
+pub(crate) fn checks_library_inputs(package: &str) -> bool {
     matches!(package, "ahash" | "blake3" | "cranelift-assembler-x64")
         || !generated_input_rules(package).is_empty()
 }

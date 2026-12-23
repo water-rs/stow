@@ -187,7 +187,7 @@ pub fn task_graph(units: &[TaskUnit]) -> Result<TaskGraph> {
 
 /// Every lib unit of `units` that mints a task node (stow#1566).
 ///
-/// A crates.io lib needs restorable linked outputs on its own platform.
+/// A crates.io lib needs shareable inputs and restorable outputs on its platform.
 /// It mints only when every lib it links — its own lib
 /// deps and its build script's — mints too. A crates.io package built
 /// against a path or git package (a `[patch]` or a direct non-registry
@@ -277,6 +277,14 @@ impl<'u> UnitIndex<'u> {
                             &current.key.platform,
                             true,
                         )
+                        && (!crate::rustc::checks_library_inputs(&current.name)
+                            || crate::rustc::library_cache_exclusion(
+                                &current.name,
+                                &semver::Version::parse(&current.version)?,
+                                &current.features,
+                                &current.key.platform,
+                            )
+                            .is_none())
                         && deps.iter().all(|dep| verdicts.get(&dep.key) == Some(&true));
                     verdicts.insert(&current.key, mints);
                     continue;
@@ -830,6 +838,54 @@ mod tests {
             deps: Vec::new(),
             profile: crate::node_profile::NodeProfile::Dev,
         }
+    }
+
+    #[test]
+    fn preheat_keeps_the_publishable_branches_of_a_local_library() {
+        let rustc = WireRustcVersion::parse("1.100.1").unwrap();
+        for profile in crate::node_profile::NodeProfile::ALL {
+            let make = |name, version| {
+                let mut unit = crates_io_lib(name, version, TaskUnitSide::Target, &[]);
+                unit.profile = profile;
+                unit.key.platform = "aarch64-unknown-linux-gnu".into();
+                unit
+            };
+            let font = make("font-awesome-as-a-crate", "0.3.1");
+            let shared = make("serde", "1.0.228");
+            let html = with_lib_deps(make("mdbook-html", "0.5.4"), &[&font, &shared]);
+            let driver = with_lib_deps(make("mdbook-driver", "0.5.4"), &[&html]);
+            let other = with_lib_deps(make("serde_json", "1.0.149"), &[&shared]);
+            let baseline = resolved_task_graph(&[shared.clone(), other.clone()], &rustc).unwrap();
+            let units = [font, html, driver, shared, other];
+            let graph = resolved_task_graph(&units, &rustc).unwrap();
+            assert_eq!(graph.nodes().len(), 2);
+            for i in 0..2 {
+                assert_eq!(graph.task_id(i), baseline.task_id(i));
+            }
+        }
+    }
+
+    #[test]
+    fn excluded_build_dependency_leaves_the_pure_windows_variant_eligible() {
+        let target = "x86_64-pc-windows-msvc";
+        let mut native = crates_io_lib("blake3", "1.8.7", TaskUnitSide::Host, &["default", "std"]);
+        native.key.platform = target.into();
+        let mut pure = crates_io_lib(
+            "blake3",
+            "1.8.7",
+            TaskUnitSide::Target,
+            &["default", "pure", "std"],
+        );
+        pure.key.platform = target.into();
+        let mut owner = crates_io_lib("consumer", "1.0.0", TaskUnitSide::Target, &[]);
+        owner.key.platform = target.into();
+        let mut script = with_lib_deps(owner.clone(), &[&native]);
+        script.key.kind = TaskUnitKind::BuildScript;
+        script.key.side = TaskUnitSide::Host;
+        script.crate_types.clear();
+        let eligible = pure.key.clone();
+        let units = [owner, script, native, pure];
+        assert_eq!(super::minting_libs(&units).unwrap(), [eligible].into());
     }
 
     #[test]
