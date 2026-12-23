@@ -489,6 +489,24 @@ pub(super) fn script_pair() -> Result<(SubmissionTree, stow_types::api::ScriptMi
     ))
 }
 
+/// Old cc fixture with the host libc at slot two and the target at one.
+pub(super) fn waiting_change(
+    entry: &stow_types::api::script_scan::Waiting,
+) -> Result<stow_types::api::script_scan::Rewrite, String> {
+    let (_, request) = script_pair()?;
+    let id = request
+        .replacement
+        .expect("fixture replacement")
+        .task_id()
+        .map_err(text)?;
+    Ok(stow_types::api::script_scan::Rewrite {
+        first: entry.first,
+        before: entry.digest().map_err(text)?,
+        pins: [(2, 1)].into(),
+        roots: [(0, id)].into(),
+    })
+}
+
 async fn mutate(
     ctx: &DriveContext,
     db: &DurableDb,
@@ -1886,6 +1904,53 @@ pub const DRIVES: &[Drive] = &[
             })
         },
         cleanup: None,
+    },
+    Drive {
+        name: "POST /tasks/script-scan",
+        setup: Some(|db, _shape, _settings, ctx| {
+            Box::pin(async move {
+                let (tree, _) = script_pair()?;
+                super::backlog::push(ctx.loaded(), db, &tree, Some(DRIVE_ACTOR), now_ms())
+                    .await
+                    .map_err(text)
+            })
+        }),
+        run: |db, _shape, _settings, ctx| {
+            Box::pin(async move {
+                use stow_types::api::script_scan::{Page, Scan};
+                let Page::Waiting(Some(entry)) =
+                    routes::script_scan(ctx.loaded(), db, Scan::Waiting(0))
+                        .await
+                        .map_err(text)?
+                else {
+                    return Err("missing waiting fixture".into());
+                };
+                let change = waiting_change(&entry)?;
+                let expected = entry.rewritten(&change).map_err(text)?;
+                let Page::Waiting(Some(actual)) =
+                    routes::script_scan(ctx.loaded(), db, Scan::Apply(change))
+                        .await
+                        .map_err(text)?
+                else {
+                    return Err("waiting fixture changed".into());
+                };
+                if actual.tree != expected {
+                    return Err("wrong waiting readback".into());
+                }
+                Ok(())
+            })
+        },
+        cleanup: Some(|db, _shape, _settings, ctx| {
+            Box::pin(async move {
+                use super::backlog;
+                let entry = backlog::head(db, backlog::Lane::Operations)
+                    .await
+                    .map_err(text)?;
+                backlog::remove(ctx.loaded(), db, &entry)
+                    .await
+                    .map_err(text)
+            })
+        }),
     },
     Drive {
         name: "POST /tasks/script-migration",

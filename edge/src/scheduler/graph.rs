@@ -3938,6 +3938,73 @@ impl Graph {
         }
     }
 
+    // The cursor is never used to identify work for a mutation. Compaction
+    // can move a root behind it, so repeat scans until no candidates change.
+    pub(super) fn script_page(
+        &self,
+        start: u32,
+        version: &str,
+        digests: &mut impl DigestSource,
+    ) -> Result<stow_types::api::script_scan::Page, QueueError> {
+        let end = u32::try_from(self.nodes.len()).expect("arena fits u32");
+        let mut cursor = start;
+        let mut ids = Vec::new();
+        // Limit both empty slot probes and closure work per operator read.
+        let mut visits = 0;
+        while cursor < end && cursor - start < 2048 && ids.len() < 40 && visits < 16384 {
+            let ix = cursor;
+            cursor += 1;
+            let n = self.node(ix);
+            if n.refs != 0
+                || !matches!(n.status, Status::Pending | Status::Failed)
+                || n.flags.preserve()
+                || self.rustcs[usize::from(n.rustc)].as_ref() != version
+                || self.error_of(ix) == Some(OPERATOR_CANCELLATION)
+            {
+                continue;
+            }
+            let mut seen = BTreeSet::new();
+            let mut targets = HashMap::new();
+            let mut hosts = Vec::new();
+            let mut stack = vec![ix];
+            while let Some(i) = stack.pop() {
+                if !seen.insert(i) {
+                    continue;
+                }
+                visits += 1;
+                let node = self.node(i);
+                let key = (
+                    node.crate_name,
+                    node.version,
+                    node.features,
+                    node.target,
+                    node.rustc,
+                );
+                if node.flags.host() {
+                    hosts.push((i, key));
+                } else {
+                    targets.insert(key, i);
+                }
+                stack.extend(self.deps_of(i));
+            }
+            if hosts.iter().any(|&(h, key)| {
+                targets.get(&key).is_some_and(|&t| {
+                    self.node(h)
+                        .flags
+                        .profile()
+                        .host_can_share_target(self.node(t).flags.profile())
+                        && !self.deps_of(h).any(|i| i == t)
+                })
+            }) {
+                ids.push(self.mint(ix, digests)?);
+            }
+        }
+        Ok(stow_types::api::script_scan::Page::Resident {
+            ids,
+            next: (cursor < end).then_some(cursor),
+        })
+    }
+
     fn script_candidate(&self, id: &str) -> Option<u32> {
         let ix = self.node_ix(id)?;
         let n = self.node(ix);

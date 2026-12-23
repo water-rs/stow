@@ -12,6 +12,7 @@ use std::io::Write as _;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use skyzen_services::durable::DurableDb;
+use stow_types::api::script_scan::{Page, Rewrite, Waiting};
 use stow_types::api::{SchedulerEvent, SubmissionSource, SubmissionTree};
 
 use super::graph::LoadedGraph;
@@ -254,6 +255,8 @@ pub struct Entry {
 
 #[derive(skyzen::FromRow)]
 struct PartRow {
+    lane: i64,
+    part: i64,
     seq: i64,
     parts: i64,
     actor: Option<String>,
@@ -270,7 +273,7 @@ struct PartRow {
 pub async fn head(db: &DurableDb, lane: Lane) -> Result<Entry, QueueError> {
     let first = db
         .query(
-            "SELECT seq, parts, actor, submitted_ms, event FROM backlog WHERE lane = ? \
+            "SELECT seq, lane, part, parts, actor, submitted_ms, event FROM backlog WHERE lane = ? \
              ORDER BY seq LIMIT 1",
         )
         .bind(i64::from(lane as u8))
@@ -283,12 +286,16 @@ pub async fn head(db: &DurableDb, lane: Lane) -> Result<Entry, QueueError> {
             "the backlog tally holds a {lane:?} entry the table does not"
         ))
     })?;
+    decode(db, first, lane).await
+}
+
+async fn decode(db: &DurableDb, first: PartRow, lane: Lane) -> Result<Entry, QueueError> {
     let mut rows = vec![first];
     let parts = rows[0].parts;
     if parts > 1 {
         rows.extend(
             db.query(
-                "SELECT seq, parts, actor, submitted_ms, event FROM backlog \
+                "SELECT seq, lane, part, parts, actor, submitted_ms, event FROM backlog \
                  WHERE seq > ? ORDER BY seq LIMIT ?",
             )
             .bind(rows[0].seq)
@@ -322,6 +329,11 @@ pub async fn head(db: &DurableDb, lane: Lane) -> Result<Entry, QueueError> {
         };
         if usize::try_from(part).ok() != Some(at)
             || row.parts != parts
+            || i64::from(part) != row.part
+            || row.seq != rows[0].seq + i64::from(part)
+            || row.lane != i64::from(lane as u8)
+            || Lane::of(part_source) != lane
+            || (at != 0 && (row.actor.is_some() || !part_roots.is_empty()))
             || row.submitted_ms != rows[0].submitted_ms
         {
             return Err(corrupt("its parts are out of order"));
@@ -407,6 +419,91 @@ fn unpack(packed: &str) -> Result<String, QueueError> {
         ));
     }
     String::from_utf8(output).map_err(codec_error)
+}
+
+async fn after(db: &DurableDb, cursor: i64) -> Result<Option<Entry>, QueueError> {
+    let Some(row)=db.query("SELECT seq, lane, part, parts, actor, submitted_ms, event FROM backlog WHERE seq > ? ORDER BY seq LIMIT 1")
+        .bind(cursor).fetch_all::<PartRow>().await.map_err(|e|QueueError::Sql(format!("script scan: {e}")))?.pop()
+        else{return Ok(None)};
+    let lane = Lane::ALL
+        .into_iter()
+        .find(|l| i64::from(*l as u8) == row.lane)
+        .ok_or_else(|| QueueError::Invariant("unknown waiting lane".into()))?;
+    decode(db, row, lane).await.map(Some)
+}
+
+impl Entry {
+    fn preview(self) -> Waiting {
+        Waiting {
+            first: self.first,
+            last: self.last,
+            actor: self.actor,
+            submitted_ms: self.submitted_ms,
+            tree: self.tree,
+        }
+    }
+}
+
+pub(super) async fn page(db: &DurableDb, cursor: i64) -> Result<Page, QueueError> {
+    Ok(Page::Waiting(after(db, cursor).await?.map(Entry::preview)))
+}
+
+pub(super) async fn rewrite(
+    graph: LoadedGraph<'_>,
+    db: &DurableDb,
+    change: &Rewrite,
+) -> Result<Page, QueueError> {
+    if change.first <= 0 {
+        return Err(QueueError::Invariant("invalid waiting sequence".into()));
+    }
+    let cursor = change.first - 1;
+    let Some(entry) = after(db, cursor).await? else {
+        return Ok(Page::Changed);
+    };
+    let old_bytes = entry.bytes;
+    let prior = entry.preview();
+    let invalid = |e: stow_types::error::Error| QueueError::Invariant(e.to_string());
+    if prior.first != change.first || prior.digest().map_err(invalid)? != change.before {
+        return Ok(Page::Changed);
+    }
+    let tree = prior.rewritten(change).map_err(invalid)?;
+    super::graph::ValidatedSubmission::new(&tree)?;
+    // Finish every validation and compression before issuing any writes.
+    // Like push, all parts and the tally are written in one DO turn.
+    let mut bytes = 0u64;
+    let mut events = Vec::new();
+    for event in store::submission_events(&tree) {
+        let text = store::encode_event(&event)?;
+        bytes += text.len() as u64;
+        events.push(pack(&text)?);
+    }
+    if i64::try_from(events.len()).ok() != Some(prior.last - cursor) {
+        return Err(QueueError::Invariant("waiting part count changed".into()));
+    }
+    let delta =
+        i64::try_from(i128::from(bytes) - i128::from(old_bytes)).expect("bounded submission");
+    let total = graph
+        .with(|g| g.backlog.bytes.checked_add_signed(delta))
+        .ok_or_else(|| QueueError::Invariant("invalid waiting byte tally".into()))?;
+    for (seq, event) in (prior.first..=prior.last).zip(events) {
+        db.query("UPDATE backlog SET event = ? WHERE seq = ?")
+            .bind(event)
+            .bind(seq)
+            .execute()
+            .await
+            .map_err(|e| QueueError::Sql(format!("waiting update: {e}")))?;
+    }
+    db.query("UPDATE store_meta SET value = value + ? WHERE key = ?")
+        .bind(delta)
+        .bind(BYTES_KEY.to_owned())
+        .execute()
+        .await
+        .map_err(|e| QueueError::Sql(format!("waiting bytes: {e}")))?;
+    graph.with(|g| {
+        g.backlog.bytes = total;
+        g.backlog_blocked = None;
+    });
+    page(db, cursor).await
 }
 
 #[cfg(test)]

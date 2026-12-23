@@ -260,6 +260,7 @@ fn trusted_nodes(gate: &github_auth::TrustRateLimitGate) -> [RouteNode; 2] {
                 Route::new((
                     "/queue".at(api::admin_queue_list),
                     "/queue/script-migration".post(api::admin_script_migration),
+                    "/queue/script-scan".post(api::admin_script_scan),
                     "/queue/retry".post(api::admin_queue_retry),
                     "/queue/cancel".post(api::admin_queue_cancel),
                     "/queue/promote".post(api::admin_queue_promote),

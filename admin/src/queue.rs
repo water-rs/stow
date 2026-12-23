@@ -6,6 +6,7 @@ use clap::{Args, Subcommand};
 use stow_types::api::{QueueMutationResult, QueueSelector, QueueTask, QueueTaskStatus};
 use stow_types::stow_error;
 
+mod scripts;
 use crate::Edge;
 use crate::render::{self, Output, Table};
 
@@ -23,8 +24,17 @@ pub enum QueueCommand {
         #[arg(long)]
         rustc_version: String,
         /// Exact queue IDs to inspect in one rustc version.
-        #[arg(long = "task-id", required = true)]
+        #[arg(long="task-id", required_unless_present_any=["resident_from","waiting_after"],conflicts_with_all=["resident_from","waiting_after"])]
         task_ids: Vec<String>,
+        /// Inspect resident roots starting at this arena slot.
+        #[arg(long,conflicts_with_all=["waiting_after","split_local"])]
+        resident_from: Option<u32>,
+        /// Inspect whole waiting submissions after this part sequence.
+        #[arg(long, conflicts_with = "split_local")]
+        waiting_after: Option<u64>,
+        /// Maximum number of scan pages to process.
+        #[arg(long, default_value = "1", conflicts_with = "task_ids")]
+        pages: std::num::NonZeroUsize,
         /// Only split proven local-only roots, retaining queued dependencies in place.
         #[arg(long)]
         split_local: bool,
@@ -165,12 +175,24 @@ pub async fn run(edge: &Edge, args: QueueArgs, output: Output) -> stow_types::er
         QueueCommand::MigrateScripts {
             rustc_version,
             task_ids,
+            resident_from,
+            waiting_after,
+            pages,
             split_local,
             yes,
         } => {
             let version = stow_types::identity::WireRustcVersion::parse(rustc_version)
                 .map_err(|error| stow_error!("--rustc-version: {error}"))?;
-            migrate_scripts(edge, task_ids, &version, split_local, yes, output).await
+            if let Some(start) = resident_from {
+                return scripts::resident(edge, &version, start, pages.get(), yes, output).await;
+            }
+            if let Some(cursor) = waiting_after {
+                let after =
+                    i64::try_from(cursor).map_err(|_| stow_error!("waiting cursor too large"))?;
+                return scripts::waiting(edge, &version, after, pages.get(), yes, output).await;
+            }
+            let receipts = migrate_scripts(edge, task_ids, &version, split_local, yes).await?;
+            render::emit(output, &receipts, |rows| script_table(rows))
         }
         QueueCommand::RetryMissing {
             task_id,
@@ -277,8 +299,7 @@ async fn migrate_scripts(
     version: &stow_types::identity::WireRustcVersion,
     split_local: bool,
     yes: bool,
-    output: Output,
-) -> stow_types::error::Result<()> {
+) -> stow_types::error::Result<Vec<ScriptReceipt>> {
     use futures_util::{StreamExt as _, TryStreamExt as _};
     use stow_types::api::{ScriptMigration, ScriptMigrationReport};
     let path = "/api/v1/admin/queue/script-migration";
@@ -350,18 +371,20 @@ async fn migrate_scripts(
     } else {
         resolve_scripts(edge, path, &tasks, &mut receipts, yes).await?;
     }
-    render::emit(output, &receipts, |rows| {
-        let mut table = Table::new(&["original", "replacement", "applied", "skipped"]);
-        for r in rows {
-            table.push([
-                r.original.clone(),
-                r.replacement.clone().unwrap_or_default(),
-                r.applied.to_string(),
-                r.skipped.clone().unwrap_or_default(),
-            ]);
-        }
-        table.render()
-    })
+    Ok(receipts)
+}
+
+fn script_table(rows: &[ScriptReceipt]) -> String {
+    let mut table = Table::new(&["original", "replacement", "applied", "skipped"]);
+    for r in rows {
+        table.push([
+            r.original.clone(),
+            r.replacement.clone().unwrap_or_default(),
+            r.applied.to_string(),
+            r.skipped.clone().unwrap_or_default(),
+        ]);
+    }
+    table.render()
 }
 
 async fn split_scripts(

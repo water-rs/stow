@@ -876,6 +876,17 @@ async fn queue_mutation(
         })
 }
 
+/// Scan queued roots or rewrite an unchanged waiting submission.
+pub async fn admin_script_scan(
+    Mutator { actor, .. }: Mutator<OperatorRoute>,
+    Json(request): Json<stow_types::api::script_scan::Scan>,
+    State(scheduler): State<CfDurableNamespace>,
+) -> Result<Json<stow_types::api::script_scan::Page>, GetArtifactError> {
+    Ok(Json(
+        scheduler_client::script_scan(&scheduler, &request, &actor).await?,
+    ))
+}
+
 /// Project one queued root or apply its verified replacement.
 pub async fn admin_script_migration(
     Mutator { actor, .. }: Mutator<OperatorRoute>,

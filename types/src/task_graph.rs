@@ -307,7 +307,15 @@ impl ResolvedTaskGraph {
     /// Neither graph may assign two contexts to the same identity.
     #[must_use]
     pub fn adds_script_pins_to(&self, old: &Self) -> bool {
+        self.script_pins_to(old).is_some()
+    }
+
+    /// The exact added host and target pairs in the old graph's index
+    /// space, if the root changed only through shared-script edges.
+    #[must_use]
+    pub fn script_pins_to(&self, old: &Self) -> Option<Vec<(usize, usize)>> {
         use std::collections::{BTreeMap, BTreeSet};
+        let mut pins = Vec::new();
         let by_identity = |graph: &Self| {
             graph
                 .nodes
@@ -324,7 +332,7 @@ impl ResolvedTaskGraph {
             || after.len() != self.nodes.len()
             || before.keys().ne(after.keys())
         {
-            return false;
+            return None;
         }
         for (id, ix) in &before {
             let prior = &old.nodes[*ix];
@@ -350,15 +358,16 @@ impl ResolvedTaskGraph {
                     || id.target != child.target
                     || id.rustc_version != child.rustc_version
                 {
-                    return false;
+                    return None;
                 }
+                pins.push((*ix, before[child]));
                 added = true;
             }
             if !remaining.is_empty() {
-                return false;
+                return None;
             }
         }
-        true
+        Some(pins)
     }
 
     /// The computed task id of the node at `index`, `None` when `index`
