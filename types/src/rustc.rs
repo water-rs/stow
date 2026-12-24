@@ -1533,7 +1533,7 @@ fn conflicting_arborium_grammar(package: &str) -> bool {
 impl LibraryBuild<'_> {
     const WIN_X64: &'static str = "x86_64-pc-windows-msvc";
 
-    // Only the observed dev captures. Keep compiler-independent rules separate.
+    // Only the observed captures. Keep compiler-independent rules separate.
     pub(crate) fn affected(self, package: &str) -> bool {
         if self.rustc_version == "1.99.1" {
             return self.profile == crate::node_profile::NodeProfile::Dev
@@ -1545,101 +1545,111 @@ impl LibraryBuild<'_> {
     }
 
     fn affected_1_100_1(self, package: &str) -> bool {
+        use crate::node_profile::NodeProfile;
         self.rustc_version == "1.100.1"
-            && self.profile == crate::node_profile::NodeProfile::Dev
-            && match (self.target, self.host_side) {
-                ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", _)
-                    if package == "libnghttp2" =>
-                {
-                    true
+            && match self.profile {
+                NodeProfile::Release => {
+                    self.target == Self::WIN_X64
+                        && !self.host_side
+                        && (package.starts_with("arborium-")
+                            || matches!(package, "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys"))
                 }
-                (Self::WIN_X64, false) => {
-                    package.starts_with("arborium-")
-                        || matches!(
-                            package,
-                            "aws-lc-sys"
-                                | "blake3"
-                                | "bzip2-sys"
-                                | "cranelift-assembler-x64"
-                                | "esaxx-rs"
-                                | "link-cplusplus"
-                                | "onig_sys"
-                                | "libnghttp2-sys"
-                                | "libsqlite3-sys"
-                                | "libz-sys"
-                                | "lz4-sys"
-                                | "lzma-sys"
-                                | "psm"
-                                | "ring"
-                                | "secp256k1-sys"
-                                | "tree-sitter"
-                                | "wasmtime-internal-fiber"
-                                | "zstd-sys"
-                        )
-                }
-                ("aarch64-unknown-linux-gnu", false) => matches!(
-                    package,
-                    "cranelift-assembler-x64"
-                        | "knf-rs-sys"
-                        | "libdbus-sys"
-                        | "libz-ng-sys"
-                        | "libz-sys"
-                        | "pg_query"
-                ),
-                ("x86_64-unknown-linux-gnu", false) => {
-                    matches!(
+                NodeProfile::Dev => self.dev_capture_candidate(package),
+            }
+    }
+
+    fn dev_capture_candidate(self, package: &str) -> bool {
+        match (self.target, self.host_side) {
+            ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", _)
+                if package == "libnghttp2" =>
+            {
+                true
+            }
+            (Self::WIN_X64, false) => {
+                package.starts_with("arborium-")
+                    || matches!(
                         package,
                         "aws-lc-sys"
-                            | "libdbus-sys"
-                            | "libz-ng-sys"
+                            | "blake3"
+                            | "bzip2-sys"
+                            | "cranelift-assembler-x64"
+                            | "esaxx-rs"
+                            | "link-cplusplus"
+                            | "onig_sys"
                             | "libnghttp2-sys"
-                            | "librocksdb-sys"
+                            | "libsqlite3-sys"
                             | "libz-sys"
-                            | "pg_query"
-                            | "whisper-rs-sys"
+                            | "lz4-sys"
+                            | "lzma-sys"
+                            | "psm"
+                            | "ring"
+                            | "secp256k1-sys"
+                            | "tree-sitter"
+                            | "wasmtime-internal-fiber"
+                            | "zstd-sys"
                     )
-                }
-                ("aarch64-linux-android", false) => package == "libz-sys",
-                ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", true) => {
-                    package == "libgit2-sys"
-                }
-                (Self::WIN_X64, true) => matches!(
-                    package,
-                    "bzip2-sys" | "libsqlite3-sys" | "ring" | "zstd-sys"
-                ),
-                ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
-                ("aarch64-pc-windows-msvc", false) => {
-                    package.starts_with("arborium-")
-                        || matches!(
-                            package,
-                            "aws-lc-sys"
-                                | "bzip2-sys"
-                                | "libsqlite3-sys"
-                                | "libz-sys"
-                                | "lzma-sys"
-                                | "ring"
-                                | "zstd-sys"
-                        )
-                }
-                ("aarch64-apple-darwin", _) if package == "aws-lc-sys" => true,
-                ("aarch64-apple-darwin", true) => matches!(package, "libgit2-sys" | "libz-sys"),
-                ("aarch64-apple-darwin", false) if matches!(package, "pq-sys" | "rdkafka-sys") => {
-                    true
-                }
-                ("aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-sim", false) => {
-                    matches!(
-                        package,
-                        "apple-cf"
-                            | "audiopus_sys"
-                            | "libgit2-sys"
-                            | "libssh2-sys"
-                            | "libz-ng-sys"
-                            | "libz-sys"
-                            | "openssl-sys"
-                    )
-                }
-                _ => false,
             }
+            ("aarch64-unknown-linux-gnu", false) => matches!(
+                package,
+                "cranelift-assembler-x64"
+                    | "knf-rs-sys"
+                    | "libdbus-sys"
+                    | "libz-ng-sys"
+                    | "libz-sys"
+                    | "pg_query"
+            ),
+            ("x86_64-unknown-linux-gnu", false) => {
+                matches!(
+                    package,
+                    "aws-lc-sys"
+                        | "libdbus-sys"
+                        | "libz-ng-sys"
+                        | "libnghttp2-sys"
+                        | "librocksdb-sys"
+                        | "libz-sys"
+                        | "pg_query"
+                        | "whisper-rs-sys"
+                )
+            }
+            ("aarch64-linux-android", false) => package == "libz-sys",
+            ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", true) => {
+                package == "libgit2-sys"
+            }
+            (Self::WIN_X64, true) => matches!(
+                package,
+                "bzip2-sys" | "libsqlite3-sys" | "ring" | "zstd-sys"
+            ),
+            ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
+            ("aarch64-pc-windows-msvc", false) => {
+                package.starts_with("arborium-")
+                    || matches!(
+                        package,
+                        "aws-lc-sys"
+                            | "bzip2-sys"
+                            | "libsqlite3-sys"
+                            | "libz-sys"
+                            | "lzma-sys"
+                            | "ring"
+                            | "zstd-sys"
+                    )
+            }
+            ("aarch64-apple-darwin", _) if package == "aws-lc-sys" => true,
+            ("aarch64-apple-darwin", true) => matches!(package, "libgit2-sys" | "libz-sys"),
+            ("aarch64-apple-darwin", false) if matches!(package, "pq-sys" | "rdkafka-sys") => true,
+            ("aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-sim", false) => {
+                matches!(
+                    package,
+                    "apple-cf"
+                        | "audiopus_sys"
+                        | "libgit2-sys"
+                        | "libssh2-sys"
+                        | "libz-ng-sys"
+                        | "libz-sys"
+                        | "openssl-sys"
+                )
+            }
+            _ => false,
+        }
     }
 
     /// Reason a public library must be built locally under these coordinates.
@@ -1738,78 +1748,99 @@ impl LibraryBuild<'_> {
     fn windows_capture_conflict(self, package: &str, version: &str, flags: &[&str]) -> bool {
         const WIN: &str = "aarch64-pc-windows-msvc";
         const WIN_X64: &str = LibraryBuild::WIN_X64;
+        // Both profiles on x64 and dev on ARM64 disagree for these target libraries.
+        if matches!(self.target, WIN | WIN_X64)
+            && !self.host_side
+            && match (package, version, flags) {
+                (name, "2.18.2", []) => conflicting_arborium_grammar(name),
+                ("arborium-tree-sitter", "2.18.2", ["default", "std"])
+                | ("bzip2-sys", "0.1.13+1.0.8", [])
+                | ("lzma-sys", "0.1.20", ["static"])
+                | (
+                    "ring",
+                    "0.17.14",
+                    ["alloc", "default", "dev_urandom_fallback"]
+                    | ["alloc", "default", "dev_urandom_fallback", "std"],
+                )
+                | ("zstd-sys", "2.2.0+zstd.1.6.0", ["legacy", "std", "zdict_builder", "zstdmt"]) => {
+                    true
+                }
+                _ => false,
+            }
+        {
+            return true;
+        }
+        if self.profile == crate::node_profile::NodeProfile::Release {
+            return false;
+        }
         if package == "libsqlite3-sys" {
             return self.windows_sqlite_conflict(version, flags);
         }
-        match (self.target, self.host_side, package, version, flags) {
-            (WIN | WIN_X64, false, name, "2.18.2", []) if conflicting_arborium_grammar(name) => {
-                true
-            }
-            (WIN | WIN_X64, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
-            | (WIN | WIN_X64, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
-            | (WIN, false, "bzip2-sys", "0.1.13+1.0.8", [])
-            | (WIN_X64, _, "bzip2-sys", "0.1.13+1.0.8", [])
-            | (WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", ["static"])
-            | (WIN_X64, false, "esaxx-rs", "0.1.10", ["cc", "cpp"])
-            | (WIN_X64, false, "link-cplusplus", "1.0.12", ["default"])
-            | (WIN_X64, false, "onig_sys", "69.9.3", [])
-            | (
-                WIN_X64,
-                false,
-                "ring",
-                "0.17.14",
-                [
-                    "alloc",
-                    "default",
-                    "dev_urandom_fallback",
-                    "std",
-                    "wasm32_unknown_unknown_js",
-                ],
-            )
-            | (
-                WIN_X64,
-                false,
-                "zstd-sys",
-                "2.2.0+zstd.1.6.0",
-                ["default" | "experimental", "legacy", "std", "zdict_builder"],
-            )
-            | (WIN_X64, false, "lz4-sys", "1.11.1+lz4-1.10.0", [])
-            | (WIN | WIN_X64, false, "libz-sys", "1.1.33", ["libc"])
-            | (WIN_X64, false, "libz-sys", "1.1.33", ["default", "libc", "stock-zlib"])
-            | (
-                WIN_X64,
-                false,
-                "blake3",
-                "1.8.9",
-                ["default", "digest", "std", "traits-preview"]
-                | ["default", "mmap", "rayon", "std"]
-                | ["default", "rayon", "std"]
-                | ["default", "std"],
-            )
-            | (WIN_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
-            | (WIN_X64, false, "psm", "0.1.32", [])
-            | (WIN_X64, false, "tree-sitter", "0.20.9", [])
-            | (WIN_X64, false, "tree-sitter", "0.27.2", ["default", "std"])
-            | (WIN_X64, _, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
-            | (WIN | WIN_X64, false, "lzma-sys", "0.1.20", ["static"])
-            | (WIN, false, "ring", "0.17.14", ["alloc", "default", "dev_urandom_fallback"])
-            | (WIN_X64, _, "ring", "0.17.14", ["alloc", "default", "dev_urandom_fallback"])
-            | (
+        matches!(
+            (self.target, self.host_side, package, version, flags),
+            (
                 WIN | WIN_X64,
                 false,
-                "ring",
-                "0.17.14",
-                ["alloc", "default", "dev_urandom_fallback", "std"],
-            )
-            | (
-                WIN | WIN_X64,
-                false,
-                "zstd-sys",
-                "2.2.0+zstd.1.6.0",
-                ["legacy", "std", "zdict_builder", "zstdmt"],
-            ) => true,
-            _ => false,
-        }
+                "aws-lc-sys",
+                "0.47.0",
+                ["prebuilt-nasm"]
+            ) | (WIN_X64, true, "bzip2-sys", "0.1.13+1.0.8", [])
+                | (
+                    WIN_X64,
+                    true,
+                    "ring",
+                    "0.17.14",
+                    ["alloc", "default", "dev_urandom_fallback"]
+                )
+                | (WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", ["static"])
+                | (WIN_X64, false, "esaxx-rs", "0.1.10", ["cc", "cpp"])
+                | (WIN_X64, false, "link-cplusplus", "1.0.12", ["default"])
+                | (WIN_X64, false, "onig_sys", "69.9.3", [])
+                | (
+                    WIN_X64,
+                    false,
+                    "ring",
+                    "0.17.14",
+                    [
+                        "alloc",
+                        "default",
+                        "dev_urandom_fallback",
+                        "std",
+                        "wasm32_unknown_unknown_js",
+                    ],
+                )
+                | (
+                    WIN_X64,
+                    false,
+                    "zstd-sys",
+                    "2.2.0+zstd.1.6.0",
+                    ["default" | "experimental", "legacy", "std", "zdict_builder"],
+                )
+                | (WIN_X64, false, "lz4-sys", "1.11.1+lz4-1.10.0", [])
+                | (WIN | WIN_X64, false, "libz-sys", "1.1.33", ["libc"])
+                | (
+                    WIN_X64,
+                    false,
+                    "libz-sys",
+                    "1.1.33",
+                    ["default", "libc", "stock-zlib"]
+                )
+                | (
+                    WIN_X64,
+                    false,
+                    "blake3",
+                    "1.8.9",
+                    ["default", "digest", "std", "traits-preview"]
+                        | ["default", "mmap", "rayon", "std"]
+                        | ["default", "rayon", "std"]
+                        | ["default", "std"],
+                )
+                | (WIN_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
+                | (WIN_X64, false, "psm", "0.1.32", [])
+                | (WIN_X64, false, "tree-sitter", "0.20.9", [])
+                | (WIN_X64, false, "tree-sitter", "0.27.2", ["default", "std"])
+                | (WIN_X64, _, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
+        )
     }
 
     fn capture_failure(self, package: &str, version: &str, flags: &[&str]) -> Option<&'static str> {
@@ -3710,6 +3741,66 @@ libfoo.d: src/lib.rs\n\
         stored.is_some()
     }
 
+    fn check_release_scope(
+        build: super::LibraryBuild<'_>,
+        name: &str,
+        version: &str,
+        features: &str,
+        adjacent: &str,
+    ) {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile;
+        let excluded =
+            |unit: LibraryBuild<'_>, flags: &str| capture_excluded(unit, name, version, flags);
+        let release = LibraryBuild {
+            profile: NodeProfile::Release,
+            ..build
+        };
+        let both_profiles = build.target == "x86_64-pc-windows-msvc"
+            && !build.host_side
+            && matches!(
+                (name, features),
+                ("arborium-json" | "arborium-tree-sitter" | "lzma-sys", _)
+                    | ("bzip2-sys", "[]")
+                    | (
+                        "ring",
+                        r#"["default","alloc","dev_urandom_fallback"]"#
+                            | r#"["alloc","default","dev_urandom_fallback","std"]"#
+                    )
+                    | ("zstd-sys", r#"["legacy","std","zdict_builder","zstdmt"]"#)
+            );
+        assert_eq!(
+            excluded(release, features),
+            both_profiles,
+            "{name} {features}"
+        );
+        assert!(!excluded(release, adjacent));
+        for other in [
+            LibraryBuild {
+                rustc_version: "1.101.0",
+                ..build
+            },
+            LibraryBuild {
+                rustc_version: "1.99.1",
+                ..build
+            },
+            LibraryBuild {
+                rustc_version: "1.101.0",
+                ..release
+            },
+            LibraryBuild {
+                target: "aarch64-pc-windows-msvc",
+                ..release
+            },
+            LibraryBuild {
+                host_side: true,
+                ..release
+            },
+        ] {
+            assert!(!excluded(other, features));
+        }
+    }
+
     fn check_capture_scope(
         target: &str,
         host_side: bool,
@@ -3781,24 +3872,12 @@ libfoo.d: src/lib.rs\n\
         } else {
             "x86_64-unknown-linux-gnu"
         };
-        for other in [
-            LibraryBuild {
-                rustc_version: "1.101.0",
-                ..build
-            },
-            LibraryBuild {
-                rustc_version: "1.99.1",
-                ..build
-            },
-            LibraryBuild {
-                profile: NodeProfile::Release,
-                ..build
-            },
-            LibraryBuild {
+        check_release_scope(build, name, version, features, adjacent);
+        {
+            let other = LibraryBuild {
                 target: other_target,
                 ..build
-            },
-        ] {
+            };
             assert!(!excluded(other, version, features));
         }
     }
