@@ -587,6 +587,17 @@ type VerifiedOutput = (
     Option<String>,
 );
 
+pub fn bound_instance<'a>(
+    key: &str,
+    instance: Option<&'a str>,
+) -> stow_types::error::Result<&'a str> {
+    instance.ok_or_else(|| {
+        stow_types::stow_error!(
+            "dependency {key} has no published output instance for its local proc macro"
+        )
+    })
+}
+
 fn bind_plan(
     plan: &mut PlannedArtifact,
     known: &BTreeMap<String, VerifiedOutput>,
@@ -612,6 +623,7 @@ fn bind_plan(
                 key.crate_name
             ));
         }
+        bound_instance(&key.compile_key, instance.as_deref())?;
         bindings.push(PublishedDependency {
             key,
             target: target.clone(),
@@ -702,6 +714,7 @@ pub fn bind_outputs(
     }
     for input in consumed {
         for dep in input.published_dependencies()? {
+            bound_instance(&dep.key.compile_key, dep.instance.as_deref())?;
             if twins.contains_key(dep.key.compile_key.as_str()) {
                 return Err(stow_types::stow_error!(
                     "ambiguous dependency outputs for {}",
@@ -2347,6 +2360,16 @@ pub mod tests {
             }])
             .unwrap();
         assert!(super::bind_outputs(&mut [parent.clone()], &[], &programs).is_err());
+        let local = std::collections::BTreeMap::from([(
+            dep.compile_key.clone(),
+            (dep.c_metadata.clone(), dep.target.clone(), None),
+        )]);
+        assert!(
+            super::bind_plan(&mut parent.clone(), &local)
+                .unwrap_err()
+                .to_string()
+                .contains("local proc macro")
+        );
         let bind = |dep| {
             let mut plans = [parent.clone(), dep];
             super::bind_outputs(&mut plans, &[], &programs).unwrap();
