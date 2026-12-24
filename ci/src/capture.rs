@@ -509,8 +509,9 @@ async fn serve_consumed_artifact(
     // index vouches for it in; the unit's own effective target is the only
     // namespace a serve may draw from — a hit anywhere else would be a
     // compile key the claim's slice never published.
+    let target_store = store_dir.join(effective_target);
     let Some(bundle) = stow_cli::build_consume::load_served_bundle(
-        &store_dir.join(effective_target),
+        &target_store,
         capture_dir,
         &stable_identity.compile_key,
     )
@@ -521,6 +522,7 @@ async fn serve_consumed_artifact(
         ))
     })?
     else {
+        crate::consume::check_staged_key(&target_store, &stable_identity.compile_key)?;
         return Ok(None);
     };
     if bundle.compile_key != stable_identity.compile_key {
