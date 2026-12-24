@@ -1551,8 +1551,9 @@ impl LibraryBuild<'_> {
                                 | "zstd-sys"
                         )
                 }
-                ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", false) => {
-                    package == "libz-ng-sys"
+                ("aarch64-unknown-linux-gnu", false) => package == "libz-ng-sys",
+                ("x86_64-unknown-linux-gnu", false) => {
+                    matches!(package, "libz-ng-sys" | "libnghttp2-sys")
                 }
                 ("aarch64-linux-android", false) => package == "libz-sys",
                 ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
@@ -1707,6 +1708,7 @@ impl LibraryBuild<'_> {
             | (MAC, true, "libgit2-sys", "0.18.8+1.9.7", [] | ["https", "openssl-sys"])
             | (IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
+            | (LINUX_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
             | (MAC | IOS | LINUX_ARM64 | LINUX_X64, false, "libz-ng-sys", "1.1.33", [])
             | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
             | (
@@ -3525,7 +3527,9 @@ libfoo.d: src/lib.rs\n\
             assert!(!excluded(build, without_metadata, features));
         }
         assert!(!excluded(build, &format!("{version}-rc.1"), features));
-        let other_target = if name == "libz-ng-sys" {
+        let other_target = if name == "libnghttp2-sys" {
+            "aarch64-unknown-linux-gnu"
+        } else if name == "libz-ng-sys" {
             "x86_64-pc-windows-msvc"
         } else {
             "x86_64-unknown-linux-gnu"
@@ -3560,6 +3564,13 @@ libfoo.d: src/lib.rs\n\
                 "aarch64-unknown-linux-gnu",
                 "libz-ng-sys",
                 "1.1.33",
+                "[]",
+                r#"["static"]"#,
+            ),
+            (
+                "x86_64-unknown-linux-gnu",
+                "libnghttp2-sys",
+                "0.1.13+1.68.1",
                 "[]",
                 r#"["static"]"#,
             ),
