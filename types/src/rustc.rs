@@ -1540,7 +1540,10 @@ impl LibraryBuild<'_> {
                     package.starts_with("arborium-")
                         || matches!(package, "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys")
                 }
-                ("aarch64-unknown-linux-gnu", false) => package == "libz-ng-sys",
+                ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", false) => {
+                    package == "libz-ng-sys"
+                }
+                ("aarch64-linux-android", false) => package == "libz-sys",
                 ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
                 ("aarch64-pc-windows-msvc", false) => {
                     package.starts_with("arborium-")
@@ -1612,6 +1615,8 @@ impl LibraryBuild<'_> {
         const WIN: &str = "aarch64-pc-windows-msvc";
         const WIN_X64: &str = "x86_64-pc-windows-msvc";
         const LINUX_ARM64: &str = "aarch64-unknown-linux-gnu";
+        const LINUX_X64: &str = "x86_64-unknown-linux-gnu";
+        const ANDROID_ARM64: &str = "aarch64-linux-android";
         match (self.target, self.host_side, package, version, flags) {
             (MAC | IOS | SIM, false, "audiopus_sys", "0.2.2", ["default"]) => {
                 Some("bundled Opus requires a CMake policy version unsupported by the builder")
@@ -1670,9 +1675,15 @@ impl LibraryBuild<'_> {
             | (MAC, true, "libgit2-sys", "0.18.8+1.9.7", [] | ["https", "openssl-sys"])
             | (IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
-            | (MAC | IOS | LINUX_ARM64, false, "libz-ng-sys", "1.1.33", [])
+            | (MAC | IOS | LINUX_ARM64 | LINUX_X64, false, "libz-ng-sys", "1.1.33", [])
             | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
-            | (IOS | SIM, false, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
+            | (
+                IOS | SIM | ANDROID_ARM64,
+                false,
+                "libz-sys",
+                "1.1.33",
+                ["cmake", "libc", "zlib-ng"],
+            )
             | (MAC | IOS | SIM, false, "openssl-sys", "0.9.118", ["openssl-src", "vendored"]) => {
                 Some("produces unshareable generated inputs")
             }
@@ -3448,10 +3459,46 @@ libfoo.d: src/lib.rs\n\
         ));
     }
 
-    fn other_capture_builds(build: super::LibraryBuild<'_>) -> [super::LibraryBuild<'_>; 4] {
+    fn check_capture_scope(
+        target: &str,
+        name: &str,
+        version: &str,
+        features: &str,
+        adjacent: &str,
+    ) {
         use super::LibraryBuild;
         use crate::node_profile::NodeProfile;
-        [
+        let build = LibraryBuild {
+            rustc_version: "1.100.1",
+            target,
+            profile: NodeProfile::Dev,
+            host_side: false,
+        };
+        let excluded = |unit: LibraryBuild<'_>, version: &str, flags: &str| {
+            let stored = unit.stored_exclusion(name, version, flags).unwrap();
+            let parsed = unit.exclusion(
+                name,
+                &semver::Version::parse(version).unwrap(),
+                &serde_json::from_str::<Vec<String>>(flags).unwrap(),
+            );
+            assert_eq!(stored, parsed);
+            stored.is_some()
+        };
+        assert!(excluded(build, version, features));
+        assert!(!excluded(build, version, adjacent));
+        if matches!(name, "libz-ng-sys" | "libz-sys") {
+            assert!(!excluded(build, "1.1.32", features));
+        }
+        if let Some((without_metadata, _)) = version.split_once('+') {
+            assert!(!excluded(build, without_metadata, features));
+        }
+        assert!(!excluded(build, &format!("{version}-rc.1"), features));
+        let other_target = if name == "libz-ng-sys" {
+            "x86_64-pc-windows-msvc"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        };
+        for other in [
             LibraryBuild {
                 rustc_version: "1.99.1",
                 ..build
@@ -3465,17 +3512,16 @@ libfoo.d: src/lib.rs\n\
                 ..build
             },
             LibraryBuild {
-                target: "x86_64-unknown-linux-gnu",
+                target: other_target,
                 ..build
             },
-        ]
+        ] {
+            assert!(!excluded(other, version, features));
+        }
     }
 
     #[test]
     fn failed_captures_require_the_observed_dev_configuration() {
-        use super::LibraryBuild;
-        use crate::node_profile::NodeProfile;
-
         let windows = "x86_64-pc-windows-msvc";
         for (target, name, version, features, adjacent) in [
             (
@@ -3484,6 +3530,20 @@ libfoo.d: src/lib.rs\n\
                 "1.1.33",
                 "[]",
                 r#"["static"]"#,
+            ),
+            (
+                "x86_64-unknown-linux-gnu",
+                "libz-ng-sys",
+                "1.1.33",
+                "[]",
+                r#"["static"]"#,
+            ),
+            (
+                "aarch64-linux-android",
+                "libz-sys",
+                "1.1.33",
+                r#"["cmake","libc","zlib-ng"]"#,
+                r#"["libc"]"#,
             ),
             (windows, "bzip2-sys", "0.1.13+1.0.8", "[]", r#"["static"]"#),
             (
@@ -3538,34 +3598,7 @@ libfoo.d: src/lib.rs\n\
                 r#"["legacy","std","zdict_builder"]"#,
             ),
         ] {
-            let build = LibraryBuild {
-                rustc_version: "1.100.1",
-                target,
-                profile: NodeProfile::Dev,
-                host_side: false,
-            };
-            let excluded = |unit: LibraryBuild<'_>, version: &str, flags: &str| {
-                let stored = unit.stored_exclusion(name, version, flags).unwrap();
-                let parsed = unit.exclusion(
-                    name,
-                    &semver::Version::parse(version).unwrap(),
-                    &serde_json::from_str::<Vec<String>>(flags).unwrap(),
-                );
-                assert_eq!(stored, parsed);
-                stored.is_some()
-            };
-            assert!(excluded(build, version, features));
-            assert!(!excluded(build, version, adjacent));
-            if name == "libz-ng-sys" {
-                assert!(!excluded(build, "1.1.32", features));
-            }
-            if let Some((without_metadata, _)) = version.split_once('+') {
-                assert!(!excluded(build, without_metadata, features));
-            }
-            assert!(!excluded(build, &format!("{version}-rc.1"), features));
-            for other in other_capture_builds(build) {
-                assert!(!excluded(other, version, features));
-            }
+            check_capture_scope(target, name, version, features, adjacent);
         }
     }
 
