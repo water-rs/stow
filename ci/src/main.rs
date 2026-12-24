@@ -35,6 +35,7 @@ mod mock_compile;
 mod object_arch;
 mod plan;
 mod repack;
+mod repair;
 mod rlib_members;
 mod runners;
 mod shapes;
@@ -358,8 +359,8 @@ async fn records_exist_stage(selection: Option<&std::path::Path>) -> stow_types:
     let mut found = 0;
     while let Some((task, result)) = checks.next().await {
         match result {
-            Ok(None) => continue,
-            Ok(Some(_)) => found += 1,
+            Ok(Some(prior)) if prior.complete => found += 1,
+            Ok(_) => continue,
             Err(error) if tasks.len() == 1 => return Err(error),
             Err(error) => {
                 // An unreadable marker permits neither reuse nor a duplicate
@@ -401,17 +402,19 @@ fn marker_matches_build(
         })
 }
 
-/// The `built-` marker's canonical signed-manifest JSON when it names a
-/// complete verified records artifact for `task` — `None` when no earlier
-/// run published it or its signature/shapes do not hold. The string is the
-/// value a duplicate run re-signs and puts under its own records tag.
+/// An incomplete marker can still prove individual surviving outputs.
+struct PriorBuild {
+    published: stow_oci::PulledRecords,
+    complete: bool,
+}
+
 async fn published_manifest(
     task: &BuildTaskPayload,
     session: &stow_oci::RegistrySession,
     trust: &stow_oci::verify::Trust,
     current_full_version: &str,
     current_provisional: bool,
-) -> stow_types::error::Result<Option<String>> {
+) -> stow_types::error::Result<Option<PriorBuild>> {
     let tag = stow_types::records::published_tag(task.rustc_version.as_str(), &task.task_id);
     let reference = session.reference(&tag)?;
     let Some(published) = stow_oci::pull_optional_records_by_tag(session, &tag).await? else {
@@ -438,16 +441,6 @@ async fn published_manifest(
     ) {
         return Ok(None);
     }
-    let withdrawals = stow_types::records::Withdrawals::load()?;
-    if published
-        .records
-        .artifacts
-        .iter()
-        .any(|a| withdrawals.excludes_record(a))
-    {
-        tracing::warn!(task_id=%task.task_id,"published marker references withdrawn bytes, rebuilding");
-        return Ok(None);
-    }
     if !marker_matches_build(
         &published.records,
         current_full_version,
@@ -463,20 +456,53 @@ async fn published_manifest(
         );
         return Ok(None);
     }
+    let complete = marker_complete(
+        task,
+        session,
+        trust,
+        current_full_version,
+        current_provisional,
+        &published,
+    )
+    .await?;
+    Ok(Some(PriorBuild {
+        published,
+        complete,
+    }))
+}
+
+async fn marker_complete(
+    task: &BuildTaskPayload,
+    session: &stow_oci::RegistrySession,
+    trust: &stow_oci::verify::Trust,
+    current_full_version: &str,
+    current_provisional: bool,
+    published: &stow_oci::PulledRecords,
+) -> stow_types::error::Result<bool> {
+    let withdrawals = stow_types::records::Withdrawals::load()?;
+    if published
+        .records
+        .artifacts
+        .iter()
+        .any(|a| withdrawals.excludes_record(a))
+    {
+        tracing::warn!(task_id=%task.task_id,"published marker references withdrawn bytes, rebuilding");
+        return Ok(false);
+    }
     if let Some(gap) = shapes::published_records_gap(task, &published.records)? {
         tracing::warn!(
             task_id = %task.task_id,
             "published records are no proof the node is built: {}",
             gap.refusal(task, "the published records")
         );
-        return Ok(None);
+        return Ok(false);
     }
     let channel = if current_provisional {
         stow_types::index::IndexChannel::Provisional
     } else {
         stow_types::index::IndexChannel::Live
     };
-    if !marker_covers_slice(
+    marker_covers_slice(
         task,
         session,
         trust,
@@ -484,11 +510,7 @@ async fn published_manifest(
         current_full_version,
         &published.records,
     )
-    .await?
-    {
-        return Ok(None);
-    }
-    Ok(Some(published.envelope.signed_manifest))
+    .await
 }
 
 // A valid marker describes just one build. A sibling from another
@@ -620,15 +642,17 @@ async fn publish(
     // proven manifest under its own `records-<…>-<run_id>-<attempt>`
     // tag — the webhook's per-run check still resolves — instead of
     // validating and pushing a second build (stow#877, stow#1627).
-    if let Some(signed_manifest) =
-        published_manifest(task, session, trust, &verified.full_version, provisional).await?
+    let prior =
+        published_manifest(task, session, trust, &verified.full_version, provisional).await?;
+    if let Some(prior) = &prior
+        && prior.complete
     {
         stow_oci::retag_records_with(
             session,
             &task.rustc_version,
             &task.task_id,
             build_run_from_env()?,
-            &signed_manifest,
+            &prior.published.envelope.signed_manifest,
             |reference, digest| async move {
                 publisher.signer().sign_detached(&reference, &digest).await
             },
@@ -640,14 +664,20 @@ async fn publish(
         );
         return Ok(0);
     }
-    let (output, repairs) = validated_build_output(task, input_dir, &task::cargo_home()?).await?;
+    let (output, repairs, mut artifact_records) = validated_build_output(
+        task,
+        input_dir,
+        &task::cargo_home()?,
+        prior.as_ref().map(|p| &p.published.records),
+    )
+    .await?;
     let upload_outcome =
         stow_oci::push_artifacts(&output.plan, &task.rustc_version, publisher).await?;
-    let artifact_records = stow_types::upload_plan::build_artifact_records(
+    artifact_records.extend(stow_types::upload_plan::build_artifact_records(
         &output.plan,
         &upload_outcome.published_by_reference,
         &measure_glibc_floors(&output.plan)?,
-    )?;
+    )?);
     repairs.verify(&artifact_records)?;
     // The records artifact is the only record the run writes: signed by
     // this workflow's identity under
@@ -696,7 +726,12 @@ async fn validated_build_output(
     task: &BuildTaskPayload,
     input_dir: &std::path::Path,
     cargo_home: &std::path::Path,
-) -> stow_types::error::Result<(stage::BuildOutput, validate::ScriptRepairs)> {
+    previous: Option<&stow_types::records::BuildRecords>,
+) -> stow_types::error::Result<(
+    stage::BuildOutput,
+    validate::ScriptRepairs,
+    Vec<stow_types::api::ArtifactRecord>,
+)> {
     let verified = task::probe_run_toolchain(task).await?;
     let provisional = task::provisional_build_from_env()?;
     let mut output = stage::read_build_output(input_dir).await?;
@@ -712,7 +747,11 @@ async fn validated_build_output(
     // vouching for it — the publisher pulls the slices itself rather than
     // trusting the untrusted job's copy. The publisher's own phase graph
     // decides whether to check for missing scripts, even with zero claims.
-    let owner = closure.own_shapes().has_script();
+    let previous = previous.filter(|prior| {
+        prior.rustc_full_version.as_deref() == Some(&verified.full_version)
+            && prior.provisional == provisional
+    });
+    let owner = closure.own_shapes().has_script() || previous.is_some();
     let (config, index_slices) = if !owner
         && output.consumed.is_empty()
         && output.programs.compiled.is_empty()
@@ -747,14 +786,19 @@ async fn validated_build_output(
         &index_slices,
         &output.programs,
     )?;
-    let inputs = match config {
-        Some(config) => {
-            consume::verified_inputs(&config, task, &output.consumed, &index_slices).await?
-        }
-        None => Vec::new(),
+    let retained = if let Some(config) = config {
+        let candidates = repair::candidates(task, &output.plan, previous, &index_slices)?;
+        let (inputs, siblings) = futures_util::try_join!(
+            consume::verified_inputs(&config, task, &output.consumed, &index_slices),
+            consume::verified_rows(&config, task, candidates.iter().map(|c| c.row).collect())
+        )?;
+        validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
+        repair::retain(&mut output.plan, &inputs, candidates, siblings)?
+    } else {
+        validate::bind_outputs(&mut output.plan, &[], &output.programs)?;
+        Vec::new()
     };
-    validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
-    Ok((output, repairs))
+    Ok((output, repairs, retained))
 }
 
 /// Measure every planned artifact's glibc floor from its output bytes —

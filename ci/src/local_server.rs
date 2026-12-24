@@ -312,20 +312,30 @@ impl LocalServerState {
         Ok(Some(bytes))
     }
 
+    async fn previous_records(
+        &self,
+        task: &BuildTaskPayload,
+    ) -> stow_types::error::Result<Option<stow_types::records::BuildRecords>> {
+        let marker = self.manifest_path(
+            &task.rustc_version,
+            &stow_types::records::published_tag(task.rustc_version.as_str(), &task.task_id),
+        );
+        self.mock_layer(&marker)
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()
+            .map_err(Into::into)
+    }
+
     /// The `built-<rustc>-<task_id hash>` marker the publish stage
     /// writes — a run whose task already holds one exits without
     /// building, exactly as `build-crate.yml` short-circuits (stow#877) —
     /// and only when the records it names hold the whole node, by the same
     /// rule production applies (`shapes::published_records_gap`).
     async fn records_exist(&self, task: &BuildTaskPayload) -> stow_types::error::Result<bool> {
-        let marker = self.manifest_path(
-            &task.rustc_version,
-            &stow_types::records::published_tag(task.rustc_version.as_str(), &task.task_id),
-        );
-        let Some(bytes) = self.mock_layer(&marker).await? else {
+        let Some(records) = self.previous_records(task).await? else {
             return Ok(false);
         };
-        let records: stow_types::records::BuildRecords = serde_json::from_slice(&bytes)?;
         let policy = stow_types::records::Withdrawals::load()?;
         if records
             .artifacts
@@ -1824,12 +1834,17 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
             return Err(stow_types::stow_error!("expected an isolated member event"));
         };
         let started = Instant::now();
-        let result =
-            crate::validated_build_output(dispatched, &layout.output_dir, runner.cargo_home())
-                .await
-                .map_err(|error| error.wrap_err("publish-stage validation"));
+        let previous = run.state.previous_records(dispatched).await?;
+        let result = crate::validated_build_output(
+            dispatched,
+            &layout.output_dir,
+            runner.cargo_home(),
+            previous.as_ref(),
+        )
+        .await
+        .map_err(|error| error.wrap_err("publish-stage validation"));
         run.log_stage("publish-validation", started, result.is_ok());
-        let (mut output, repairs) = result?;
+        let (mut output, repairs, retained) = result?;
         run.state.fixture_costs(&mut output.plan);
         // `stow-build build` exits non-zero when any cargo phase failed —
         // the outcome is binary: a build that reached here ran to
@@ -1848,6 +1863,7 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
         } else {
             stow_types::records::BuildRecords::default()
         };
+        records.artifacts.extend(retained);
         repairs.verify(&records.artifacts)?;
         records.local_programs = output.programs.completed;
         records.rustc_full_version = Some(output.rustc_full_version);
