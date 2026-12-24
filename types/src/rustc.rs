@@ -1497,6 +1497,39 @@ pub struct LibraryBuild<'a> {
     pub host_side: bool,
 }
 
+fn conflicting_arborium_grammar(package: &str) -> bool {
+    matches!(
+        package,
+        "arborium-bash"
+            | "arborium-c"
+            | "arborium-c-sharp"
+            | "arborium-css"
+            | "arborium-dockerfile"
+            | "arborium-elixir"
+            | "arborium-go"
+            | "arborium-hcl"
+            | "arborium-java"
+            | "arborium-jq"
+            | "arborium-jsdoc"
+            | "arborium-json"
+            | "arborium-kotlin"
+            | "arborium-lua"
+            | "arborium-nix"
+            | "arborium-php"
+            | "arborium-powershell"
+            | "arborium-python"
+            | "arborium-ruby"
+            | "arborium-rust"
+            | "arborium-scala"
+            | "arborium-sql"
+            | "arborium-starlark"
+            | "arborium-swift"
+            | "arborium-toml"
+            | "arborium-xml"
+            | "arborium-yaml"
+    )
+}
+
 impl LibraryBuild<'_> {
     // Only the observed dev captures. Keep compiler-independent rules separate.
     pub(crate) fn affected(self, package: &str) -> bool {
@@ -1504,7 +1537,8 @@ impl LibraryBuild<'_> {
             && self.profile == crate::node_profile::NodeProfile::Dev
             && match (self.target, self.host_side) {
                 ("x86_64-pc-windows-msvc", false) => {
-                    matches!(package, "bzip2-sys" | "lzma-sys" | "zstd-sys")
+                    package.starts_with("arborium-")
+                        || matches!(package, "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys")
                 }
                 ("aarch64-unknown-linux-gnu", false) => package == "libz-ng-sys",
                 ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
@@ -1602,54 +1636,30 @@ impl LibraryBuild<'_> {
             (MAC, false, "pq-sys", "0.7.10", ["default", "pkg-config"]) => {
                 Some("reads OUT_DIR outside a relocatable include in test code")
             }
-            (
-                WIN,
-                false,
-                "arborium-bash"
-                | "arborium-c"
-                | "arborium-c-sharp"
-                | "arborium-css"
-                | "arborium-dockerfile"
-                | "arborium-elixir"
-                | "arborium-go"
-                | "arborium-hcl"
-                | "arborium-java"
-                | "arborium-jq"
-                | "arborium-jsdoc"
-                | "arborium-json"
-                | "arborium-kotlin"
-                | "arborium-lua"
-                | "arborium-nix"
-                | "arborium-php"
-                | "arborium-powershell"
-                | "arborium-python"
-                | "arborium-ruby"
-                | "arborium-rust"
-                | "arborium-scala"
-                | "arborium-sql"
-                | "arborium-starlark"
-                | "arborium-swift"
-                | "arborium-toml"
-                | "arborium-xml"
-                | "arborium-yaml",
-                "2.18.2",
-                [],
-            )
-            | (WIN, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
+            (WIN | WIN_X64, false, name, "2.18.2", []) if conflicting_arborium_grammar(name) => {
+                Some("produces unshareable generated inputs")
+            }
+            (WIN | WIN_X64, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
             | (WIN, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
             | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
             | (WIN_X64, false, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
             | (WIN | WIN_X64, false, "lzma-sys", "0.1.20", ["static"])
             | (
+                WIN | WIN_X64,
+                false,
+                "ring",
+                "0.17.14",
+                ["alloc", "default", "dev_urandom_fallback"],
+            )
+            | (
                 WIN,
                 false,
                 "ring",
                 "0.17.14",
-                ["alloc", "default", "dev_urandom_fallback"]
-                | ["alloc", "default", "dev_urandom_fallback", "std"],
+                ["alloc", "default", "dev_urandom_fallback", "std"],
             )
             | (
-                WIN,
+                WIN | WIN_X64,
                 false,
                 "zstd-sys",
                 "2.2.0+zstd.1.6.0",
@@ -3438,6 +3448,29 @@ libfoo.d: src/lib.rs\n\
         ));
     }
 
+    fn other_capture_builds(build: super::LibraryBuild<'_>) -> [super::LibraryBuild<'_>; 4] {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile;
+        [
+            LibraryBuild {
+                rustc_version: "1.99.1",
+                ..build
+            },
+            LibraryBuild {
+                profile: NodeProfile::Release,
+                ..build
+            },
+            LibraryBuild {
+                host_side: true,
+                ..build
+            },
+            LibraryBuild {
+                target: "x86_64-unknown-linux-gnu",
+                ..build
+            },
+        ]
+    }
+
     #[test]
     fn failed_captures_require_the_observed_dev_configuration() {
         use super::LibraryBuild;
@@ -3482,6 +3515,28 @@ libfoo.d: src/lib.rs\n\
                 r#"["bundled","bundled_bindings","cc","pkg-config","vcpkg"]"#,
                 r#"["bundled","bundled_bindings","cc"]"#,
             ),
+            (windows, "arborium-json", "2.18.2", "[]", r#"["default"]"#),
+            (
+                windows,
+                "arborium-tree-sitter",
+                "2.18.2",
+                r#"["std","default"]"#,
+                "[]",
+            ),
+            (
+                windows,
+                "ring",
+                "0.17.14",
+                r#"["default","alloc","dev_urandom_fallback"]"#,
+                r#"["alloc","default","dev_urandom_fallback","std"]"#,
+            ),
+            (
+                windows,
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                r#"["legacy","std","zdict_builder","zstdmt"]"#,
+                r#"["legacy","std","zdict_builder"]"#,
+            ),
         ] {
             let build = LibraryBuild {
                 rustc_version: "1.100.1",
@@ -3508,27 +3563,16 @@ libfoo.d: src/lib.rs\n\
                 assert!(!excluded(build, without_metadata, features));
             }
             assert!(!excluded(build, &format!("{version}-rc.1"), features));
-            for other in [
-                LibraryBuild {
-                    rustc_version: "1.99.1",
-                    ..build
-                },
-                LibraryBuild {
-                    profile: NodeProfile::Release,
-                    ..build
-                },
-                LibraryBuild {
-                    host_side: true,
-                    ..build
-                },
-                LibraryBuild {
-                    target: "x86_64-unknown-linux-gnu",
-                    ..build
-                },
-            ] {
+            for other in other_capture_builds(build) {
                 assert!(!excluded(other, version, features));
             }
         }
+    }
+
+    #[test]
+    fn std_only_zstd_is_still_eligible_on_windows_arm64() {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile;
         assert!(
             LibraryBuild {
                 target: "aarch64-pc-windows-msvc",
