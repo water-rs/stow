@@ -117,12 +117,10 @@ pub struct CapturedRustcArtifact {
     /// package that owns it can only be read from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
-    /// Whether the compile read `CARGO_MANIFEST_DIR` through `env!` —
-    /// recorded in the dep-info rustc wrote as an `env-dep` line. Its
-    /// output then carries the builder's checkout path, so it is not
-    /// relocatable to another machine.
-    #[serde(default)]
-    pub reads_manifest_dir: bool,
+    /// Whether this build script or proc macro embeds a machine-local
+    /// manifest directory or a nonrelocatable build output path. Consumers
+    /// must compile such programs locally.
+    pub nonrelocatable_program: bool,
     /// All `# env-dep:` environment-variable dependencies recorded in rustc's
     /// `.d` dep-info (excluding ephemeral `OUT_DIR`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

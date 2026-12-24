@@ -1826,6 +1826,16 @@ async fn capture_task_invocations(
 
 #[test]
 fn manifest_relative_proc_macro_is_identified_by_real_capture() {
+    assert_local_proc_macro("CARGO_MANIFEST_DIR");
+}
+
+#[test]
+fn output_relative_proc_macro_is_identified_by_real_capture() {
+    assert_local_proc_macro("OUT_DIR");
+    assert_local_proc_macro("DEBUG_OUTPUT_DIR");
+}
+
+fn assert_local_proc_macro(variable: &str) {
     let (cargo_home, reg) = registry_home();
     let scratch = tempfile::tempdir().unwrap();
     let fixture = Fixture {
@@ -1836,11 +1846,19 @@ fn manifest_relative_proc_macro_is_identified_by_real_capture() {
         features: &[],
         proc_macro: true,
     };
-    publish_manifest_source(
+    let mut package = fixture_manifest(&fixture, &[]);
+    if variable != "CARGO_MANIFEST_DIR" {
+        package["package"]["build"] = json!("build.rs");
+    }
+    let lib = include_str!("../../cli/tests/fixtures/manifest-proc-macro/lib.rs")
+        .replace("CARGO_MANIFEST_DIR", variable);
+    publish_archive(
         &reg,
         &fixture,
-        &fixture_manifest(&fixture, &[]),
-        include_str!("../../cli/tests/fixtures/manifest-proc-macro/lib.rs"),
+        &package,
+        &lib,
+        None,
+        include_str!("../tests/fixtures/output-alias/build.rs"),
     );
     let manifest = consumer_project(
         &scratch.path().join("consumer"),
@@ -1861,7 +1879,7 @@ fn manifest_relative_proc_macro_is_identified_by_real_capture() {
         .iter()
         .find(|record| record.crate_name == "manifest_probe")
         .expect("macro was compiled");
-    assert!(program.reads_manifest_dir);
+    assert!(program.nonrelocatable_program);
     assert!(program.restorable);
     assert!(program.crate_types.iter().any(|kind| kind == "proc-macro"));
     assert!(
