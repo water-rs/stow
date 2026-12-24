@@ -154,10 +154,15 @@ impl<'a> Plan<'a> {
         policy: &Withdrawals,
     ) -> stow_types::error::Result<()> {
         for record in &records.artifacts {
-            let Some((digest, owner)) = self.scripts.remove_entry(record.bundle_digest.as_str())
+            let Some((digest, owner)) = self.scripts.get_key_value(record.bundle_digest.as_str())
             else {
                 continue;
             };
+            // Native and explicit-target records can carry the same bytes.
+            // Keep looking until the signed owner's spelling is present.
+            if record.unit_shape.invocation != owner.output.invocation {
+                continue;
+            }
             let (target, version, task) = super::script_owner(tag, records)?;
             if task != owner.task
                 || version != owner.header.rustc_version
@@ -165,7 +170,6 @@ impl<'a> Plan<'a> {
                 || record.rustc_version != version
                 || record.target != owner.host.target
                 || record.compile_key != owner.key
-                || record.unit_shape.invocation != owner.output.invocation
                 || record.artifact_kind != ArtifactKind::BuildScript
                 || policy.excludes_record(record)
                 || record.oci_reference
@@ -177,7 +181,8 @@ impl<'a> Plan<'a> {
                 ));
             }
             let dest = destination(&record.oci_reference, digest)?;
-            self.ready.insert(dest, (digest, record.bundle_size));
+            self.ready.insert(dest, (*digest, record.bundle_size));
+            self.scripts.remove(record.bundle_digest.as_str());
         }
         Ok(())
     }
@@ -420,6 +425,23 @@ mod tests {
             hidden.ready.values().copied().collect::<Vec<_>>(),
             [(script.bundle_digest.as_str(), script.bundle_size)]
         );
+        let mut other = script.clone();
+        other.unit_shape.invocation = stow_types::public_cache::UnitInvocation::Target;
+        assert_ne!(other.unit_shape.invocation, script.unit_shape.invocation);
+        for at in [1, 2] {
+            let mut both = records.clone();
+            both.artifacts.insert(at, other.clone());
+            let mut plan = pick("b");
+            plan.recover(&tag, &both, &live).unwrap();
+            assert!(plan.scripts.is_empty());
+            assert_eq!(plan.ready, hidden.ready);
+        }
+        let mut wrong_invocation = records.clone();
+        wrong_invocation.artifacts[1] = other;
+        let mut pending = pick("b");
+        pending.recover(&tag, &wrong_invocation, &live).unwrap();
+        assert_eq!(pending.scripts.len(), 1);
+        assert!(pending.ready.is_empty());
         let mut foreign = records.clone();
         foreign.artifacts[0].crate_name =
             stow_types::identity::CrateName::parse("foreign").unwrap();
