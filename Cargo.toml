@@ -46,10 +46,10 @@ blake3 = "1"
 hex = "0.4"
 tracing = "0.1"
 thiserror = "2"
-stow-types = { path = "types", version = "0.34.0" }
-stow-shim = { path = "shim", version = "0.34.0" }
-stow-oci = { path = "oci", version = "0.34.0" }
-stow-cli = { path = "cli", version = "0.28.0" }
+stow-types = { path = "types", version = "0.34.1" }
+stow-shim = { path = "shim", version = "0.34.1" }
+stow-oci = { path = "oci", version = "0.34.1" }
+stow-cli = { path = "cli", version = "0.28.1" }
 stow-resolver = { path = "resolver", version = "0.6.0" }
 anyhow = "1.0.102"
 toml = "1"

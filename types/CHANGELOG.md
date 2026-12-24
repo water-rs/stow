@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.1](https://github.com/water-rs/stow/compare/types/v0.34.0...types/v0.34.1) - 2026-12-24
+
+### Fixed
+
+- *(types)* share verified Windows exclusions across both MSVC targets
+- *(stow-types)* keep unsupported Opus and Swift builds local on Apple targets
+- *(types)* keep divergent Windows x64 bzip2 and zstd captures local
+
+### Other
+
+- Merge pull request #2220 from water-rs/fix/windows-x64-captures
+- *(types)* separate Arborium grammar selection and capture boundary cases
+- Merge pull request #2210 from water-rs/fix/apple-dev-build-inputs
+
 ## [0.34.0](https://github.com/water-rs/stow/compare/types/v0.33.3...types/v0.34.0) - 2026-12-23
 
 ### Fixed
