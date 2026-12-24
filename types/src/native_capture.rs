@@ -249,11 +249,24 @@ pub fn read_build_script_directives(
     crate_name: &str,
     out_dir: &Path,
 ) -> crate::error::Result<Vec<String>> {
-    let directives = RunDir::open(crate_name, out_dir)?.read_directives(crate_name)?;
+    let mut directives = RunDir::open(crate_name, out_dir)?.read_directives(crate_name)?;
+    // A script can enumerate implied features from an unordered set.
+    // Only sort contiguous feature predicates. Never cross a link, env
+    // or other directive, and keep repeated predicates.
+    for features in directives.split_mut(|line| !is_feature_directive(line)) {
+        features.sort_unstable();
+    }
     Ok(directives
         .into_iter()
         .map(|line| normalize_build_script_directive(&line, out_dir))
         .collect())
+}
+
+fn is_feature_directive(line: &str) -> bool {
+    line.strip_prefix("cargo:rustc-cfg=")
+        .or_else(|| line.strip_prefix("cargo::rustc-cfg="))
+        .and_then(crate::rustc::parse_feature_cfg)
+        .is_some()
 }
 
 fn normalize_build_script_directive(line: &str, out_dir: &Path) -> String {
@@ -696,6 +709,34 @@ mod tests {
                 error.to_string().contains(&stdout.display().to_string()),
                 "{layout:?}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn feature_cfg_runs_ignore_order_but_preserve_duplicates_and_link_order() {
+        let root = tempfile::tempdir().unwrap();
+        let (build_dir, stdout) = run_dir(root.path(), Layout::Shared);
+        let out_dir = build_dir.join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        let read = |directives: &[&str]| {
+            std::fs::write(&stdout, directives.join("\n")).unwrap();
+            read_build_script_directives("demo", &out_dir).unwrap()
+        };
+        let a = r#"cargo:rustc-cfg=feature="a""#;
+        let b = r#"cargo::rustc-cfg=feature="b""#;
+        let x = "cargo:rustc-link-lib=x";
+        let y = "cargo:rustc-link-lib=y";
+        let cfg = "cargo:rustc-cfg=custom";
+        let expected = read(&[a, b, b, x, y, cfg, b, a]);
+        assert_eq!(expected, read(&[b, a, b, x, y, cfg, a, b]));
+        for changed in [
+            vec![a, b, x, y, cfg, b, a],
+            vec![a, b, a, x, y, cfg, b, a],
+            vec![a, b, b, y, x, cfg, b, a],
+            vec![a, b, x, b, y, cfg, b, a],
+            vec![a, b, b, x, y, b, cfg, a],
+        ] {
+            assert_ne!(expected, read(&changed));
         }
     }
 
