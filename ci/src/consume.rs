@@ -41,7 +41,7 @@ use crate::dep_scan;
 /// twenty-eight stayed inside the noise of sixteen — the link is full
 /// there, and more in flight only makes each request longer. The
 /// registry refused nothing at any level.
-const PREFETCH_CONCURRENCY: usize = 16;
+pub const PREFETCH_CONCURRENCY: usize = 16;
 
 /// Verified bundle digest by (slice target, compile key), exactly as staged on disk.
 pub type StagedBundles = BTreeMap<(String, String), String>;
@@ -83,20 +83,24 @@ pub async fn slices_for_task(
     slices_for_task_with(task, scripts, |target, rustc_version| {
         let expected_full = rustc_full_version.to_owned();
         Box::pin(async move {
-            if provisional {
-                build_consume::ensure_provisional_slice(
-                    config,
-                    &target,
-                    &rustc_version,
-                    &expected_full,
-                )
-                .await
-            } else {
-                build_consume::ensure_slice(config, &target, &rustc_version).await
-            }
+            confirmed_slice(config, &target, &rustc_version, provisional, &expected_full).await
         })
     })
     .await
+}
+
+pub async fn confirmed_slice(
+    config: &ConsumeConfig,
+    target: &str,
+    rustc: &str,
+    provisional: bool,
+    full: &str,
+) -> stow_types::error::Result<IndexSlice> {
+    if provisional {
+        build_consume::ensure_provisional_slice(config, target, rustc, full).await
+    } else {
+        build_consume::ensure_slice(config, target, rustc).await
+    }
 }
 
 /// [`slices_for_task`] with the slice fetch injected, so a test answers
@@ -266,7 +270,7 @@ async fn stage_candidates(
     })
 }
 
-type Candidate<'a> = (&'a IndexSlice, &'a ArtifactIndexRow);
+pub type Candidate<'a> = (&'a IndexSlice, &'a ArtifactIndexRow);
 type StageKey<'a> = (&'a str, &'a str);
 
 fn stage_key((slice, row): Candidate<'_>) -> StageKey<'_> {
@@ -933,29 +937,8 @@ async fn fetch_and_stage(
     build_consume::stage_bundle_bytes(config, slice, row, &entry_dir, bytes).await
 }
 
-/// Resolve only consumed outputs from the signed rows already checked
-/// by the publisher. No identity is taken from the build's cache directory.
-pub async fn verified_inputs(
-    config: &ConsumeConfig,
-    task: &BuildTaskPayload,
-    claims: &[dep_scan::ConsumedArtifact],
-    slices: &[IndexSlice],
-) -> stow_types::error::Result<Vec<stow_types::bundle::ArtifactBlobConfig>> {
-    let rows = claims
-        .iter()
-        .map(|claim| {
-            let version = semver::Version::parse(&claim.crate_version)?;
-            crate::validate::vouching_rows(claim, &version, slices)
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    stow_types::stow_error!("no signed row for dependency {}", claim.compile_key)
-                })
-        })
-        .collect::<stow_types::error::Result<_>>()?;
-    verified_rows(config, task, rows).await
-}
-
+/// Pull exactly the rows validated by the publisher, without a second
+/// selection among producers sharing the compile key.
 pub async fn verified_rows(
     config: &ConsumeConfig,
     task: &BuildTaskPayload,
