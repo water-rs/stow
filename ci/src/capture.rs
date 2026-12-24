@@ -623,7 +623,7 @@ async fn consumed_capture_record(
         invocation: None,
         compile_millis: 0,
         package: registry_identity.map(|(package, _)| package),
-        reads_manifest_dir: false,
+        nonrelocatable_program: false,
         native: None,
         env_deps: Vec::new(),
         cargo_bin_name: cargo_bin_name_env(),
@@ -726,7 +726,7 @@ fn observed_capture_record(
         invocation: None,
         compile_millis,
         package: None,
-        reads_manifest_dir: false,
+        nonrelocatable_program: false,
         native: None,
         env_deps: Vec::new(),
         cargo_bin_name: cargo_bin_name_env(),
@@ -1302,11 +1302,10 @@ async fn build_capture_record(
     }
     let dependencies = load_recorded_dependencies(capture_dir, parsed).await?;
     let registry_identity = stow_types::public_cache::detect_registry_crate_version(parsed)?;
-    let env_deps = captured_env_deps(parsed).await?;
-    let reads_manifest_dir = (parsed.is_build_script() || parsed.is_proc_macro())
-        && env_deps
-            .iter()
-            .any(|dep| dep.name == stow_types::rustc::MANIFEST_DIR_ENV);
+    let CapturedEnvironment {
+        env_deps,
+        nonrelocatable_program,
+    } = captured_environment(parsed).await?;
 
     Ok(CapturedRustcArtifact {
         crate_name: parsed.crate_name.clone(),
@@ -1340,19 +1339,22 @@ async fn build_capture_record(
         invocation: None,
         compile_millis,
         package: registry_identity.map(|(package, _)| package),
-        reads_manifest_dir,
+        nonrelocatable_program,
         native: None,
         env_deps,
         cargo_bin_name: cargo_bin_name_env(),
     })
 }
 
-/// Read all `# env-dep:` environment-variable dependencies recorded in the
-/// `.d` dep-info file rustc wrote beside the outputs, excluding Cargo's
-/// ephemeral per-target-directory `OUT_DIR` (`stow#1878`).
-async fn captured_env_deps(
+#[derive(Debug)]
+struct CapturedEnvironment {
+    env_deps: Vec<stow_types::rustc::EnvDep>,
+    nonrelocatable_program: bool,
+}
+
+async fn captured_environment(
     parsed: &ParsedRustcArgs,
-) -> stow_types::error::Result<Vec<stow_types::rustc::EnvDep>> {
+) -> stow_types::error::Result<CapturedEnvironment> {
     if !parsed.emit.iter().any(|entry| entry == "dep-info") {
         return Err(stow_types::stow_error!(
             "cacheable rustc invocation for `{}` did not emit dep-info",
@@ -1370,12 +1372,20 @@ async fn captured_env_deps(
         .wrap_err_with(|| format!("read dep-info {}", dep_info_path.display()))?;
     let cwd = std::env::current_dir().wrap_err("capture rustc working directory")?;
     let out_dir = parsed.build_script_out_dir.clone();
+    let proc_macro = parsed.is_proc_macro();
+    let program = proc_macro || parsed.is_build_script();
     smol::unblock(move || {
+        let mut nonrelocatable_program = false;
         if let Some(dir) = out_dir.as_deref() {
             if !stow_cli::build_consume::relocatable_env_paths(&dep_info, dir, Some(&cwd)) {
-                return Err(stow_types::stow_error!(
-                    "unshareable rustc input: OUT_DIR used outside a relocatable include"
-                ));
+                if !proc_macro {
+                    return Err(stow_types::stow_error!(
+                        "unshareable rustc input: OUT_DIR used outside a relocatable include"
+                    ));
+                }
+                // Keep the captured unit for the signed local-program claim.
+                // The scanner excludes its executable from the upload plan.
+                nonrelocatable_program = true;
             }
         } else if stow_types::rustc::parse_dep_info_env_deps(&dep_info)
             .iter()
@@ -1387,10 +1397,16 @@ async fn captured_env_deps(
                 "rustc recorded OUT_DIR without a build script directory"
             ));
         }
-        Ok(stow_types::rustc::parse_tracked_env_deps_with_out_dir(
-            &dep_info,
-            out_dir.as_deref(),
-        ))
+        let env_deps =
+            stow_types::rustc::parse_tracked_env_deps_with_out_dir(&dep_info, out_dir.as_deref());
+        nonrelocatable_program |= program
+            && env_deps
+                .iter()
+                .any(|dep| dep.name == stow_types::rustc::MANIFEST_DIR_ENV);
+        Ok(CapturedEnvironment {
+            env_deps,
+            nonrelocatable_program,
+        })
     })
     .await
 }
@@ -2566,7 +2582,7 @@ mod tests {
             invocation: None,
             compile_millis: 0,
             package: None,
-            reads_manifest_dir: false,
+            nonrelocatable_program: false,
             native: None,
             env_deps: Vec::new(),
             cargo_bin_name: None,
@@ -3037,8 +3053,14 @@ mod tests {
                 "all tracked env-deps except ephemeral OUT_DIR must be captured on every unit"
             );
             assert!(
-                !record.reads_manifest_dir,
-                "reads_manifest_dir remains scoped to build-scripts and proc-macros"
+                !record.nonrelocatable_program,
+                "nonrelocatable_program remains scoped to build-scripts and proc-macros"
+            );
+            std::fs::write(&source, r#"const PATH: &str = env!("OUT_DIR");"#).unwrap();
+            let err = super::captured_environment(&stable).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("OUT_DIR used outside a relocatable include")
             );
         });
     }

@@ -128,7 +128,7 @@ fn scannable_captures(captures: &[CapturedRustcArtifact]) -> Vec<CapturedRustcAr
 /// A compiled build script whose executable carries the builder's checkout
 /// path.
 fn is_manifest_relative_script(captured: &CapturedRustcArtifact) -> bool {
-    captured.restorable && captured.is_build_script() && captured.reads_manifest_dir
+    captured.restorable && captured.is_build_script() && captured.nonrelocatable_program
 }
 
 /// The manifest-relative build scripts among `captures` that belong to the
@@ -319,7 +319,7 @@ async fn plan_selected(
         }
         let artifact = build_scanned_artifact(task, rustc_version, host_target, cx, index).await?;
         if selected_artifact.artifact_kind == ArtifactKind::ProcMacro
-            && selected_artifact.captured.reads_manifest_dir
+            && selected_artifact.captured.nonrelocatable_program
         {
             let program = stow_types::records::LocalProcMacro {
                 node: task.task_node_identity(),
@@ -706,7 +706,7 @@ fn same_captured_unit(
         && left.cargo_bin_name == right.cargo_bin_name
         && left.features == right.features
         && left.c_metadata == right.c_metadata
-        && left.reads_manifest_dir == right.reads_manifest_dir
+        && left.nonrelocatable_program == right.nonrelocatable_program
         && left.crate_types == right.crate_types
         && left.target.as_deref().unwrap_or(host_target)
             == right.target.as_deref().unwrap_or(host_target)
@@ -1072,7 +1072,9 @@ fn local_dependency<'a>(
     artifact: &SelectedCapturedArtifact,
     programs: &'a [stow_types::records::LocalProcMacro],
 ) -> Option<&'a stow_types::records::LocalProcMacro> {
-    if artifact.artifact_kind != ArtifactKind::ProcMacro || !artifact.captured.reads_manifest_dir {
+    if artifact.artifact_kind != ArtifactKind::ProcMacro
+        || !artifact.captured.nonrelocatable_program
+    {
         return None;
     }
     programs.iter().find(|program| {
@@ -2312,7 +2314,7 @@ mod tests {
             invocation: Some(stow_types::public_cache::UnitInvocation::Target),
             compile_millis: 0,
             package: None,
-            reads_manifest_dir: false,
+            nonrelocatable_program: false,
             native: None,
             env_deps: Vec::new(),
             cargo_bin_name: None,
@@ -2384,7 +2386,7 @@ mod tests {
                 record.features.insert("rayon".into());
             },
             |record| record.c_metadata.push('1'),
-            |record| record.reads_manifest_dir = true,
+            |record| record.nonrelocatable_program = true,
         ];
         for change in changes {
             let mut other = original.clone();
@@ -3072,7 +3074,7 @@ mod tests {
         let foreign =
             build_script_capture("libc", "0.2.180", "/tmp/w/target", UnitInvocation::Native);
         let mut manifest_dir = own.clone();
-        manifest_dir.reads_manifest_dir = true;
+        manifest_dir.nonrelocatable_program = true;
         let library = captured("serde_json", "bbbbbbbbbbbbbbbb", "/tmp/w/target/debug/deps");
 
         let kept = super::scannable_captures(&[
@@ -3098,7 +3100,7 @@ mod tests {
         }
         let local = |package: &str, version: &str, invocation| {
             let mut capture = build_script_capture(package, version, "/tmp/w/target", invocation);
-            capture.reads_manifest_dir = true;
+            capture.nonrelocatable_program = true;
             capture
         };
         let relocatable = build_script_capture(
@@ -3662,7 +3664,7 @@ mod tests {
             invocation: Some(stow_types::public_cache::UnitInvocation::Target),
             compile_millis: 0,
             package: None,
-            reads_manifest_dir: false,
+            nonrelocatable_program: false,
             native: None,
             env_deps: Vec::new(),
             cargo_bin_name: None,
@@ -3957,7 +3959,7 @@ mod tests {
             invocation: Some(stow_types::public_cache::UnitInvocation::Target),
             compile_millis: 0,
             package: None,
-            reads_manifest_dir: false,
+            nonrelocatable_program: false,
             native: None,
             env_deps: Vec::new(),
             cargo_bin_name: None,
@@ -4006,7 +4008,7 @@ mod tests {
                 invocation: Some(stow_types::public_cache::UnitInvocation::Target),
                 compile_millis: 0,
                 package: None,
-                reads_manifest_dir: false,
+                nonrelocatable_program: false,
                 native: None,
                 env_deps: Vec::new(),
                 cargo_bin_name: None,
