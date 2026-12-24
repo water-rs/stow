@@ -1890,18 +1890,16 @@ fn best_upgrade_for(
     None
 }
 
-/// The wrapper's exact lookup, resolved locally: the slice row whose
-/// `c_metadata` the invocation asks for. `c_metadata` is unique within a
-/// `(target, rustc_version)` slice and the slice is already scoped to the
-/// pair, so the lookup is a scan — the row's `bundle_digest` is then the
-/// byte-path address the edge serves.
+/// Exact lookup for commands with no Cargo unit preference. Several
+/// signed instances of one compile key may share the requested metadata.
 #[must_use]
 pub fn find_exact_artifact<'a>(
     rows: &'a [ArtifactIndexRow],
     c_metadata: &str,
 ) -> Option<&'a ArtifactIndexRow> {
     rows.iter()
-        .find(|row| row.c_metadata.as_str() == c_metadata)
+        .filter(|row| row.c_metadata.as_str() == c_metadata)
+        .max_by_key(|row| row.output_preference())
 }
 
 /// The identity half of a semantic request — crate, features, dep chain,
@@ -2025,7 +2023,7 @@ pub fn find_semantic_artifact<'a>(
             })
             .then_with(|| row_has_canonical_metadata(right).cmp(&row_has_canonical_metadata(left)))
             .then_with(|| left.emit.len().cmp(&right.emit.len()))
-            .then_with(|| right.bundle_digest.cmp(&left.bundle_digest))
+            .then_with(|| right.output_preference().cmp(&left.output_preference()))
     });
 
     Ok(candidates.into_iter().next())
@@ -2766,6 +2764,50 @@ mod tests {
             prefetch,
             BTreeSet::from([("dep-a", "aaaaaaaaaaaaaaaa"), ("dep-b", "bbbbbbbbbbbbbbbb"),])
         );
+    }
+
+    #[test]
+    fn exact_and_semantic_twins_survive_changes_to_packaging() {
+        use stow_types::public_cache::{UnitInvocation, UnitSide};
+        let meta = "90305334d290b1eb";
+        let mut target = row("foldhash", "0.1.5", meta, &[], &[]);
+        target.output_instance = Some("3".repeat(64));
+        let mut other = target.clone();
+        other.output_instance = Some("1".repeat(64));
+        let mut host = target.clone();
+        host.unit_shape.side = UnitSide::Host;
+        host.unit_shape.invocation = UnitInvocation::Target;
+        host.output_instance = Some("7".repeat(64));
+        let request = SemanticFetchRequest {
+            crate_name: target.crate_name.to_string(),
+            version: target.version.to_string(),
+            features_json: target.features_json.raw(),
+            dependency_c_metadata_json: target.dependency_c_metadata_json.raw(),
+            target: TARGET.to_owned(),
+            rustc_version: RUSTC.to_owned(),
+            profile: target.profile.clone(),
+            emit: target.emit.clone(),
+            kind: target.artifact_kind.clone(),
+            crate_types: target.crate_types.clone(),
+            consumer: stow_types::upload_plan::ConsumerInputs::stock(),
+            build_script: stow_types::upload_plan::BuildScriptInputs::default(),
+            allowed_supersets: BTreeSet::new(),
+            non_additive_features: BTreeSet::new(),
+        };
+        for (a, b, c) in [("0", "f", "e"), ("f", "0", "1")] {
+            target.bundle_digest = format!("sha256:{}", a.repeat(64));
+            other.bundle_digest = format!("sha256:{}", b.repeat(64));
+            host.bundle_digest = format!("sha256:{}", c.repeat(64));
+            let mut rows = [host.clone(), other.clone(), target.clone()];
+            for _ in 0..2 {
+                assert_eq!(find_exact_artifact(&rows, meta), Some(&target));
+                assert_eq!(
+                    find_semantic_artifact(&rows, &request, None, None).unwrap(),
+                    Some(&target)
+                );
+                rows.reverse();
+            }
+        }
     }
 
     /// Semantic lookup matches only the exact requested version — never a

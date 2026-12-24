@@ -173,7 +173,7 @@ impl SliceIndex {
             let selected = by_compile_key
                 .entry(row.compile_key.clone())
                 .or_insert(position);
-            if row.bundle_digest > slice.index.rows[*selected].bundle_digest {
+            if row.output_preference() > slice.index.rows[*selected].output_preference() {
                 *selected = position;
             }
         }
@@ -198,7 +198,7 @@ impl SliceIndex {
         unit: UnitPreference,
     ) -> Option<&ArtifactIndexRow> {
         self.exact_rows(c_metadata)
-            .max_by_key(|row| (unit.rank(row), &row.bundle_digest))
+            .max_by_key(|row| (unit.rank(row), row.output_preference()))
     }
 
     pub(crate) fn preferred_instance(&self, row: &ArtifactIndexRow, unit: UnitPreference) -> bool {

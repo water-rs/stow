@@ -382,7 +382,7 @@ impl<'a> StagingChoices<'a> {
         let mut children = BTreeMap::<_, Vec<_>>::new();
         let mut positions = BTreeMap::new();
         let mut choices = Vec::with_capacity(groups.len());
-        for (key, alternatives) in groups {
+        for (key, mut alternatives) in groups {
             let position = choices.len();
             positions.insert(key, position);
             let mut preferred = alternatives[0];
@@ -402,16 +402,20 @@ impl<'a> StagingChoices<'a> {
                             parent.unit_shape.invocation == row.unit_shape.invocation
                         })
                         .max();
-                    Ok((demand, &row.bundle_digest))
+                    Ok((demand, row.output_preference()))
                 };
-                let mut best = rank(preferred)?;
-                for &candidate in &alternatives[1..] {
-                    let score = rank(candidate)?;
-                    if score > best {
-                        preferred = candidate;
-                        best = score;
-                    }
+                // Keep the same ranking for the initial choice, a signed
+                // constraint and the stack of retries after a conflict.
+                let mut ranked = alternatives
+                    .iter()
+                    .copied()
+                    .map(|candidate| rank(candidate).map(|score| (score, candidate)))
+                    .collect::<stow_types::error::Result<Vec<_>>>()?;
+                ranked.sort_unstable_by_key(|&(score, _)| score);
+                for (slot, (_, candidate)) in alternatives.iter_mut().zip(ranked) {
+                    *slot = candidate;
                 }
+                preferred = alternatives[alternatives.len() - 1];
                 if alternatives
                     .iter()
                     .any(|(_, other)| other.output_instance != preferred.1.output_instance)
@@ -461,8 +465,7 @@ impl<'a> StagingChoices<'a> {
                 .alternatives
                 .iter()
                 .copied()
-                .filter(|(_, row)| row.output_instance.as_ref() == Some(instance))
-                .max_by_key(|(_, row)| &row.bundle_digest)
+                .rfind(|(_, row)| row.output_instance.as_ref() == Some(instance))
                 .ok_or_else(|| BindingFailure {
                     child: pinned,
                     error: stow_types::stow_error!(
@@ -512,7 +515,7 @@ impl<'a> StagingChoices<'a> {
 fn alternatives<'a>(
     choices: &StagingChoices<'a>,
     conflict: usize,
-) -> Option<(StageKey<'a>, BTreeSet<&'a str>)> {
+) -> Option<(StageKey<'a>, Vec<&'a str>)> {
     let mut pending = vec![conflict];
     let mut visited = BTreeSet::new();
     while let Some(child) = pending.pop() {
@@ -523,11 +526,13 @@ fn alternatives<'a>(
         for &source in choices.parents.get(metadata.as_str()).into_iter().flatten() {
             let i = choices.positions[&stage_key(source)];
             let parent = &choices.choices[i];
+            let mut seen = BTreeSet::new();
             let digests = parent
                 .alternatives
                 .iter()
                 .map(|(_, row)| row.bundle_digest.as_str())
-                .collect::<BTreeSet<_>>();
+                .filter(|digest| seen.insert(*digest))
+                .collect::<Vec<_>>();
             if digests.len() > 1 {
                 return Some((stage_key(parent.preferred), digests));
             }
@@ -1831,6 +1836,46 @@ mod tests {
     }
 
     #[test]
+    fn retries_prefer_the_same_compatible_instance_after_a_repack() {
+        for (a, b) in [("1", "f"), ("f", "1")] {
+            let mut slice = competing_parents();
+            let rows = &mut std::sync::Arc::make_mut(&mut slice.index).rows;
+            rows[3].output_instance = Some("3".repeat(64));
+            rows[3].bundle_digest = format!("sha256:{}", a.repeat(64));
+            let mut other = rows[3].clone();
+            other.output_instance = Some("2".repeat(64));
+            other.bundle_digest = format!("sha256:{}", b.repeat(64));
+            rows.push(other);
+            let rows = &slice.index.rows;
+            for reverse in [false, true] {
+                let mut candidates = rows.iter().map(|r| (&slice, r)).collect::<Vec<_>>();
+                if reverse {
+                    candidates.reverse();
+                }
+                let selection =
+                    smol::block_on(super::stage_all(candidates, |slice, row| async move {
+                        let rows = &slice.index.rows;
+                        Ok(if row == &rows[2] {
+                            vec![edge((slice, &rows[0]))]
+                        } else if row == &rows[3] || row == &rows[4] || row == &rows[5] {
+                            vec![edge((slice, &rows[1]))]
+                        } else {
+                            vec![]
+                        })
+                    }))
+                    .unwrap();
+                assert_eq!(
+                    selection.bundles[&(
+                        slice.index.header.target.to_string(),
+                        rows[3].compile_key.clone()
+                    )],
+                    rows[3].bundle_digest
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cyclic_instance_choices_fail_without_starting_a_download() {
         let mut first = itoa_row();
         let mut second = serde_row(UnitSide::Host, vec![]);
@@ -1895,6 +1940,41 @@ mod tests {
                 .to_string()
                 .contains("conflicting signed outputs")
         );
+    }
+
+    #[test]
+    fn unbound_twins_keep_the_target_output_across_repackaging() {
+        let mut target = index_row(
+            "foldhash",
+            "0.1.5",
+            "90305334d290b1eb",
+            &[],
+            UnitSide::Target,
+        );
+        target.output_instance = Some("3".repeat(64));
+        let mut host = target.clone();
+        host.unit_shape.side = UnitSide::Host;
+        host.unit_shape.invocation = stow_types::public_cache::UnitInvocation::Target;
+        host.output_instance = Some("7".repeat(64));
+        for (a, b) in [("0", "f"), ("f", "0")] {
+            target.bundle_digest = format!("sha256:{}", a.repeat(64));
+            host.bundle_digest = format!("sha256:{}", b.repeat(64));
+            let slice = index_slice(vec![host.clone(), target.clone()]);
+            let rows = &slice.index.rows;
+            for (one, two) in [(&rows[0], &rows[1]), (&rows[1], &rows[0])] {
+                let choices =
+                    || super::StagingChoices::new(vec![(&slice, one), (&slice, two)]).unwrap();
+                assert_eq!(choices().next_ready().unwrap().1, &target);
+                let mut pinned = choices();
+                pinned
+                    .bind(
+                        super::stage_key((&slice, &rows[0])),
+                        &[edge((&slice, &rows[0]))],
+                    )
+                    .unwrap();
+                assert_eq!(pinned.next_ready().unwrap().1, &host);
+            }
+        }
     }
 
     #[test]
