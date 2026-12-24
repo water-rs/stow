@@ -11,7 +11,7 @@ use stow_types::records::{
     BuildRecords, Withdrawals, parse_records_tag, record_to_index_row, task_id_hash,
 };
 use stow_types::registry::{
-    bundle_oci_reference, cache_repository, oci_reference_tag, row_oci_reference,
+    BUNDLE_TAG_SUFFIX, bundle_oci_reference, cache_repository, oci_reference_tag, row_oci_reference,
 };
 use stow_types::stow_error;
 
@@ -37,6 +37,9 @@ struct Owner<'a> {
 #[derive(Default)]
 struct Plan<'a> {
     ready: BTreeMap<String, (&'a str, u64)>,
+    // A sibling can already have disappeared through withdrawal or
+    // replacement. Check the old tag even if only one layer remains.
+    singletons: BTreeMap<String, (&'a str, u64)>,
     scripts: BTreeMap<&'a str, Owner<'a>>,
 }
 
@@ -127,11 +130,14 @@ fn collisions<'a>(
         }
     }
     for (reference, layers) in groups {
-        if layers.len() < 2 && !shared.contains(reference.as_str()) {
-            continue;
-        }
+        let singleton = layers.len() == 1 && !shared.contains(reference.as_str());
         for (digest, size) in layers {
-            if matches(digest) {
+            if !matches(digest) {
+                continue;
+            }
+            if singleton {
+                plan.singletons.insert(reference.clone(), (digest, size));
+            } else {
                 plan.ready
                     .insert(destination(&reference, digest)?, (digest, size));
             }
@@ -214,7 +220,39 @@ impl<'a> Plan<'a> {
         if let Some((digest, owner)) = self.scripts.first_key_value() {
             return Err(stow_error!("no signed script {digest} for {}", owner.task));
         }
+        let inspected = futures_util::stream::iter(self.singletons)
+            .map(|(reference, (digest, size))| async move {
+                if still_tagged(&history.session, &reference, digest, size).await? {
+                    return Ok::<_, stow_types::error::Error>(None);
+                }
+                Ok(Some((destination(&reference, digest)?, (digest, size))))
+            })
+            .buffer_unordered(super::PREV_PULL_CONCURRENCY);
+        futures_util::pin_mut!(inspected);
+        while let Some(entry) = inspected.try_next().await? {
+            if let Some((tag, layer)) = entry {
+                self.ready.insert(tag, layer);
+            }
+        }
         Ok(self.ready)
+    }
+}
+
+// The old tag is useful only as proof that the exact signed layer
+// remains referenced. Never use its contents to construct a write.
+async fn still_tagged(
+    session: &stow_oci::RegistrySession,
+    reference: &str,
+    digest: &str,
+    size: u64,
+) -> stow_types::error::Result<bool> {
+    let tag = oci_reference_tag(reference)
+        .ok_or_else(|| stow_error!("invalid artifact reference {reference}"))?;
+    let old = session.reference(&format!("{tag}{BUNDLE_TAG_SUFFIX}"))?;
+    match session.pull_manifest(&old).await {
+        Ok((bytes, _)) => Ok(bytes == stow_oci::bundle_manifest(digest, size)?),
+        Err(e) if e.is_not_found() && !e.is_package_missing() => Ok(false),
+        Err(e) => Err(stow_error!("inspect {old}: {e}")),
     }
 }
 
@@ -269,6 +307,62 @@ mod tests {
     use crate::index_cmd::tests::{prev_index, record};
     use stow_types::records::{BuildRun, records_tag};
 
+    #[tokio::test]
+    async fn only_the_exact_singleton_manifest_keeps_its_original_tag() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use stow_types::registry::sha256_digest;
+
+        let digest = sha256_digest(b"live");
+        let version = WireRustcVersion::parse("1.100.1").unwrap();
+        let repo = cache_repository(&version);
+        let original = stow_oci::bundle_manifest(&digest, 4).unwrap();
+        let scope = format!("/v2/{}/manifests", repo.as_str());
+        let server = Router::new()
+            .route("/live.bundle", get(move || async move { original }))
+            .route(
+                "/gone.bundle",
+                get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::json!({"errors":[{"code":"MANIFEST_UNKNOWN"}]})),
+                    )
+                }),
+            )
+            .route(
+                "/denied.bundle",
+                get(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({"errors":[{"code":"DENIED"}]})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().nest(&scope, server);
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = stow_oci::RegistryBase::parse(&format!("http://{addr}")).unwrap();
+        let http = RegistryHttp::new(TransportPolicy::PATIENT).await.unwrap();
+        let session = base.session(&repo, &http);
+        let live = repo.reference("live");
+        let gone = repo.reference("gone");
+        let denied = repo.reference("denied");
+        let moved = sha256_digest(b"next");
+        let (found, changed, wrong_size, missing, refused) = tokio::join!(
+            still_tagged(&session, &live, &digest, 4),
+            still_tagged(&session, &live, &moved, 4),
+            still_tagged(&session, &live, &digest, 5),
+            still_tagged(&session, &gone, &digest, 4),
+            still_tagged(&session, &denied, &digest, 4),
+        );
+        task.abort();
+        assert!(found.unwrap());
+        assert!(!changed.unwrap());
+        assert!(!wrong_size.unwrap());
+        assert!(!missing.unwrap());
+        assert!(refused.is_err());
+    }
+
     #[test]
     fn retain_both_prefixes_of_a_shared_host_script_from_different_targets() {
         let mut lib = record("aaaa1111");
@@ -312,7 +406,7 @@ mod tests {
         let live = Withdrawals::default();
         let pick = |prefix| collisions([&target, &host].into_iter(), &live, prefix).unwrap();
         let selected = pick("a");
-        assert!(selected.scripts.is_empty());
+        assert!(selected.scripts.is_empty() && selected.singletons.is_empty());
         assert_eq!(
             selected.ready.values().copied().collect::<Vec<_>>(),
             [(winner.bundle_digest.as_str(), winner.bundle_size)]
@@ -337,13 +431,17 @@ mod tests {
         assert!(pick("b").recover(&tag, &records, &policy).is_err());
         let withdrawn = collisions([&host, &target].into_iter(), &policy, "").unwrap();
         assert!(withdrawn.ready.is_empty() && withdrawn.scripts.is_empty());
+        assert_eq!(
+            withdrawn.singletons[&script.oci_reference],
+            (winner.bundle_digest.as_str(), winner.bundle_size)
+        );
         target.outputs.missing = target.outputs.scripts.clone();
         let missing = collisions([&target, &host].into_iter(), &live, "").unwrap();
         assert!(missing.ready.is_empty() && missing.scripts.is_empty());
     }
 
     #[test]
-    fn retention_requires_distinct_eligible_bundles_at_the_same_reference() {
+    fn inspect_singletons_and_retain_distinct_live_layers() {
         let mut a = record_to_index_row(&record("aaaa1111"));
         a.bundle_digest = format!("sha256:{}", "a".repeat(64));
         a.output_instance = Some("1".repeat(64));
@@ -352,12 +450,14 @@ mod tests {
         b.output_instance = Some("2".repeat(64));
         let live = Withdrawals::default();
         let mut index = prev_index(vec![a.clone(), a.clone()], 1);
-        assert!(
-            collisions([&index].into_iter(), &live, "a")
-                .unwrap()
-                .ready
-                .is_empty()
+        let one = collisions([&index].into_iter(), &live, "a").unwrap();
+        assert!(one.ready.is_empty());
+        assert_eq!(
+            one.singletons[&row_oci_reference(&index.header, &a)],
+            (a.bundle_digest.as_str(), a.bundle_size)
         );
+        let other_prefix = collisions([&index].into_iter(), &live, "b").unwrap();
+        assert!(other_prefix.ready.is_empty() && other_prefix.singletons.is_empty());
         index.rows.push(b.clone());
         let tags = collisions([&index].into_iter(), &live, "aa").unwrap().ready;
         assert_eq!(tags.len(), 1);
