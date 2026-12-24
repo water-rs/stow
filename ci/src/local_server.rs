@@ -171,6 +171,17 @@ impl LocalServerState {
         self
     }
 
+    /// An incremental export skips folded records tags. Keep new runs
+    /// above all the builds that survived a local server restart.
+    async fn resume_ids(&self) -> stow_types::error::Result<()> {
+        let manifests = Path::new(&self.mock_registry_root).join("manifests");
+        let next = tokio::task::spawn_blocking(move || next_record_id(&manifests))
+            .await
+            .map_err(|error| stow_types::stow_error!("scan mock records: {error}"))??;
+        self.next_id.fetch_max(next, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// A fresh run or job id — GitHub assigns every dispatch and every
     /// job one, including a repeated dispatch of the same task.
     fn allocate_id(&self) -> u64 {
@@ -771,11 +782,34 @@ struct DispatchResponse {
     html_url: String,
 }
 
+fn next_record_id(manifests: &Path) -> stow_types::error::Result<u64> {
+    use stow_types::error::Context as _;
+    use stow_types::records::parse_records_tag;
+
+    if !manifests.try_exists()? {
+        return Ok(1);
+    }
+    let mut highest = 0;
+    for entry in walkdir::WalkDir::new(manifests) {
+        let entry = entry.wrap_err("read mock registry manifests")?;
+        if entry.file_type().is_file()
+            && let Some(tag) = entry.file_name().to_str().and_then(parse_records_tag)
+            && let Some(build) = tag.build
+        {
+            highest = highest.max(build.run_id);
+        }
+    }
+    highest
+        .checked_add(1)
+        .ok_or_else(|| stow_types::stow_error!("mock registry has exhausted local run IDs"))
+}
+
 /// Bind and serve the dev dispatch endpoint.
 pub async fn serve(
     listen: SocketAddr,
     mut state: LocalServerState,
 ) -> stow_types::error::Result<()> {
+    state.resume_ids().await?;
     let listener = TcpListener::bind(listen)
         .await
         .map_err(|error| stow_types::stow_error!("bind local ci server {}: {error}", listen))?;
@@ -2864,6 +2898,52 @@ mod tests {
             !crate::marker_supplies_missing_keys(&task, &impostor, &index, index.header.channel())
                 .unwrap()
         );
+    }
+
+    fn write_record_tag(root: &std::path::Path, version: &str, run_id: u64) {
+        use stow_types::records::{BuildRun, records_tag};
+        use stow_types::registry::GHCR_CACHE_STEM;
+        let dir = root
+            .join("manifests")
+            .join(format!("{GHCR_CACHE_STEM}{version}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tag = records_tag(
+            version,
+            "itoa",
+            BuildRun {
+                run_id,
+                run_attempt: 2,
+            },
+        );
+        std::fs::write(dir.join(tag), []).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restarting_with_records_resumes_above_all_compiler_repositories() {
+        let root = tempfile::tempdir().unwrap();
+        let mut server = state();
+        server.mock_registry_root = root.path().to_str().unwrap().to_owned();
+        server.resume_ids().await.unwrap();
+        assert_eq!(server.allocate_id(), 1);
+        write_record_tag(root.path(), "1.99.1", 9);
+        write_record_tag(root.path(), "1.100.1", 73);
+        let mut restarted = state();
+        restarted.mock_registry_root = server.mock_registry_root;
+        restarted.resume_ids().await.unwrap();
+        let clash = LocalCiSeededRuns {
+            runs: vec![seeded(Some(73), "itoa", SUCCESS)],
+        };
+        assert!(restarted.seeded_run_ids(&clash).is_err());
+        assert_eq!(restarted.allocate_id(), 74);
+        restarted.resume_ids().await.unwrap();
+        assert_eq!(restarted.allocate_id(), 75);
+    }
+
+    #[test]
+    fn an_exhausted_registry_cannot_restart_at_one() {
+        let root = tempfile::tempdir().unwrap();
+        write_record_tag(root.path(), "1.100.1", u64::MAX);
+        assert!(super::next_record_id(&root.path().join("manifests")).is_err());
     }
 
     /// A seeded id at or below one the server already allocated, a
