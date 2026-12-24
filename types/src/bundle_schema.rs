@@ -153,6 +153,12 @@ fn validate_bundle_config_identity(config: &ArtifactBlobConfig) -> Result<(), Bu
             config.c_metadata, stable_c_metadata
         )));
     }
+    if config.extra_filename.strip_prefix('-') != Some(stable_c_metadata.as_str()) {
+        return Err(BundleSchemaError(format!(
+            "bundle extra_filename {} does not match stable metadata {stable_c_metadata}",
+            config.extra_filename
+        )));
+    }
 
     // The lib name — rustc's `--crate-name`, the stem every artifact file
     // is named after — is not `config.crate_name` underscored: `[lib]
@@ -206,35 +212,17 @@ fn is_canonical_output(
     stem: &str,
     kind: BundleOutputKind,
 ) -> bool {
-    let canonical_stem = format!("lib{stem}{extra}", extra = config.extra_filename);
     match kind {
         BundleOutputKind::Executable => output.file_name == canonical_executable_name(config, stem),
-        BundleOutputKind::Rlib => output.file_name == format!("{canonical_stem}.rlib"),
-        BundleOutputKind::Rmeta => output.file_name == format!("{canonical_stem}.rmeta"),
-        BundleOutputKind::CLibrary(prefix, ext) => {
+        BundleOutputKind::Library(prefix, ext) => {
             output.file_name == format!("{prefix}{stem}{}.{ext}", config.extra_filename)
-        }
-        BundleOutputKind::Dynamic => {
-            // Dynamic output names are platform-shaped: unix takes
-            // `lib<crate><extra>.{so,dylib}`, Windows takes
-            // `<crate><extra>.dll` with no `lib` prefix.
-            let prefix = if config.target.is_windows() {
-                format!("{stem}{extra}.dll", extra = config.extra_filename)
-            } else {
-                format!("{canonical_stem}.")
-            };
-            output.file_name.starts_with(&prefix)
         }
     }
 }
 
-/// Which canonical check a bundle output participates in.
 #[derive(Clone, Copy)]
 enum BundleOutputKind {
-    Rlib,
-    Rmeta,
-    Dynamic,
-    CLibrary(&'static str, &'static str),
+    Library(&'static str, &'static str),
     Executable,
 }
 
@@ -251,48 +239,23 @@ fn classify_bundle_output(
             output.file_name
         )));
     }
-    let stem = match output.media_type.as_str() {
-        STOW_RLIB_MEDIA_TYPE => {
-            return Ok((
-                output_lib_stem(&output.file_name, "rlib")?,
-                BundleOutputKind::Rlib,
-            ));
-        }
-        STOW_RMETA_MEDIA_TYPE => {
-            return Ok((
-                output_lib_stem(&output.file_name, "rmeta")?,
-                BundleOutputKind::Rmeta,
-            ));
-        }
+    // Only remove the prefix rustc adds for this output. On Windows
+    // a leading "lib" in a DLL belongs to the crate name itself.
+    let (prefix, ext) = match output.media_type.as_str() {
+        STOW_RLIB_MEDIA_TYPE => ("lib", "rlib"),
+        STOW_RMETA_MEDIA_TYPE => ("lib", "rmeta"),
         STOW_BUILD_SCRIPT_MEDIA_TYPE => {
             return Ok((
                 output_executable_stem(&output.file_name, config.target.is_windows())?,
                 BundleOutputKind::Executable,
             ));
         }
-        STOW_CDYLIB_MEDIA_TYPE | STOW_STATICLIB_MEDIA_TYPE => {
-            let (prefix, ext) = if output.media_type == STOW_CDYLIB_MEDIA_TYPE {
-                crate::rustc::dynamic_library_naming(config.target.as_str())
-            } else {
-                crate::rustc::staticlib_naming(config.target.as_str())
-            }
-            .map_err(BundleSchemaError)?;
-            let body = output
-                .file_name
-                .strip_prefix(prefix)
-                .and_then(|name| name.strip_suffix(&format!(".{ext}")))
-                .ok_or_else(|| malformed_output(&output.file_name))?;
-            return Ok((
-                artifact_stem(body, &output.file_name)?,
-                BundleOutputKind::CLibrary(prefix, ext),
-            ));
+        STOW_CDYLIB_MEDIA_TYPE | STOW_DYLIB_MEDIA_TYPE | STOW_PROC_MACRO_MEDIA_TYPE => {
+            crate::rustc::dynamic_library_naming(config.target.as_str())
+                .map_err(BundleSchemaError)?
         }
-        STOW_DYLIB_MEDIA_TYPE | STOW_PROC_MACRO_MEDIA_TYPE => {
-            if config.target.is_windows() {
-                output_windows_dynamic_stem(&output.file_name)?
-            } else {
-                output_dynamic_stem(&output.file_name)?
-            }
+        STOW_STATICLIB_MEDIA_TYPE => {
+            crate::rustc::staticlib_naming(config.target.as_str()).map_err(BundleSchemaError)?
         }
         other => {
             return Err(BundleSchemaError(format!(
@@ -301,7 +264,16 @@ fn classify_bundle_output(
             )));
         }
     };
-    Ok((stem, BundleOutputKind::Dynamic))
+    let body = output
+        .file_name
+        .strip_prefix(prefix)
+        .and_then(|name| name.strip_suffix(ext))
+        .and_then(|name| name.strip_suffix('.'))
+        .ok_or_else(|| malformed_output(&output.file_name))?;
+    Ok((
+        artifact_stem(body, &output.file_name)?,
+        BundleOutputKind::Library(prefix, ext),
+    ))
 }
 
 /// The error an output name that names no rustc artifact shape raises.
@@ -336,15 +308,6 @@ fn artifact_stem(body: &str, file_name: &str) -> Result<String, BundleSchemaErro
     Ok(name.to_owned())
 }
 
-/// The lib stem of a `lib<crate>-<metadata>.<ext>` output.
-fn output_lib_stem(file_name: &str, ext: &str) -> Result<String, BundleSchemaError> {
-    let body = file_name
-        .strip_prefix("lib")
-        .and_then(|rest| rest.strip_suffix(&format!(".{ext}")))
-        .ok_or_else(|| malformed_output(file_name))?;
-    artifact_stem(body, file_name)
-}
-
 /// The file name rustc gives a bundle's executable: `<crate><extra>`,
 /// with `.exe` on Windows.
 fn canonical_executable_name(config: &ArtifactBlobConfig, stem: &str) -> String {
@@ -365,33 +328,6 @@ fn output_executable_stem(file_name: &str, windows: bool) -> Result<String, Bund
         Some(file_name)
     }
     .ok_or_else(|| malformed_output(file_name))?;
-    artifact_stem(body, file_name)
-}
-
-/// The lib stem of a unix dynamic output — `lib<crate>-<metadata>.<ext>`
-/// with the extension whatever rustc emitted (`so`, `dylib`, …).
-fn output_dynamic_stem(file_name: &str) -> Result<String, BundleSchemaError> {
-    let body = file_name
-        .strip_prefix("lib")
-        .and_then(|rest| rest.split_once('.'))
-        .map(|(body, _ext)| body)
-        .ok_or_else(|| malformed_output(file_name))?;
-    artifact_stem(body, file_name)
-}
-
-/// The lib stem of a Windows dynamic output — `<crate>-<metadata>.dll`
-/// (and the `.dll.*` companions rustc writes beside it, like the
-/// import library). Windows dynamic artifacts take no `lib` prefix, so
-/// a name carrying one is not a stem the shape can ever have meant —
-/// it is the unix spelling on the wrong platform.
-fn output_windows_dynamic_stem(file_name: &str) -> Result<String, BundleSchemaError> {
-    if file_name.starts_with("lib") {
-        return Err(malformed_output(file_name));
-    }
-    let body = file_name
-        .split_once(".dll")
-        .map(|(body, _ext)| body)
-        .ok_or_else(|| malformed_output(file_name))?;
     artifact_stem(body, file_name)
 }
 
@@ -589,34 +525,78 @@ mod tests {
     }
 
     #[test]
-    fn validate_bundle_schema_accepts_windows_proc_macro_without_lib_prefix() {
-        // Windows dynamic artifacts are `<crate><extra>.dll` — no `lib`
-        // prefix — so a windows-target proc-macro bundle must not be held
-        // to the unix stem (stow#431).
-        let mut config = stable_config(vec![bundle_file(
-            "dyn_stack_macros-df1c5df8d44a9ede.dll",
-            crate::bundle::STOW_PROC_MACRO_MEDIA_TYPE,
-        )]);
-        config.crate_name = CrateName::parse("dyn-stack-macros").unwrap();
-        config.target = TargetTriple::parse("x86_64-pc-windows-msvc").unwrap();
-        config.kind = ArtifactKind::ProcMacro;
-        config.crate_types = vec![RustCrateType::ProcMacro];
-
-        validate_bundle_schema(&bundle_bytes(config)).unwrap();
+    fn dynamic_names_use_the_target_prefix_and_extension() {
+        for (target, name, wrong) in [
+            (
+                "x86_64-pc-windows-msvc",
+                "libdisplay_info_derive-df1c5df8d44a9ede.dll",
+                "libdisplay_info_derive-df1c5df8d44a9ede.dllx",
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "dyn_stack_macros-df1c5df8d44a9ede.dll",
+                "dyn_stack_macros-df1c5df8d44a9ede.dll.extra",
+            ),
+            (
+                "aarch64-apple-darwin",
+                "liblibdisplay_info_derive-df1c5df8d44a9ede.dylib",
+                "liblibdisplay_info_derive-df1c5df8d44a9ede.so",
+            ),
+            (
+                "x86_64-unknown-linux-gnu",
+                "libdyn_stack_macros-df1c5df8d44a9ede.so",
+                "dyn_stack_macros-df1c5df8d44a9ede.so",
+            ),
+        ] {
+            for (ty, kind, media) in [
+                (
+                    RustCrateType::ProcMacro,
+                    ArtifactKind::ProcMacro,
+                    crate::bundle::STOW_PROC_MACRO_MEDIA_TYPE,
+                ),
+                (
+                    RustCrateType::Dylib,
+                    ArtifactKind::Dylib,
+                    crate::bundle::STOW_DYLIB_MEDIA_TYPE,
+                ),
+            ] {
+                let mut config = stable_config(vec![bundle_file(name, media)]);
+                config.target = TargetTriple::parse(target).unwrap();
+                config.kind = kind;
+                config.crate_types = vec![ty];
+                validate_bundle_schema(&bundle_bytes(config.clone())).unwrap();
+                config.outputs[0].file_name = wrong.to_owned();
+                assert!(
+                    validate_bundle_schema(&bundle_bytes(config)).is_err(),
+                    "{wrong}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn validate_bundle_schema_rejects_windows_proc_macro_with_lib_prefix() {
-        let mut config = stable_config(vec![bundle_file(
-            "libdyn_stack_macros-df1c5df8d44a9ede.dll",
-            crate::bundle::STOW_PROC_MACRO_MEDIA_TYPE,
-        )]);
+    fn windows_dll_and_metadata_must_agree_on_the_full_library_name() {
+        let mut config = stable_config(vec![
+            bundle_file(
+                "libdyn_stack_macros-df1c5df8d44a9ede.dll",
+                crate::bundle::STOW_PROC_MACRO_MEDIA_TYPE,
+            ),
+            bundle_file(
+                "libdyn_stack_macros-df1c5df8d44a9ede.rmeta",
+                STOW_RMETA_MEDIA_TYPE,
+            ),
+        ]);
         config.crate_name = CrateName::parse("dyn-stack-macros").unwrap();
         config.target = TargetTriple::parse("x86_64-pc-windows-msvc").unwrap();
         config.kind = ArtifactKind::ProcMacro;
         config.crate_types = vec![RustCrateType::ProcMacro];
-
-        assert!(validate_bundle_schema(&bundle_bytes(config)).is_err());
+        let error = validate_bundle_schema(&bundle_bytes(config.clone())).unwrap_err();
+        assert!(
+            error.to_string().contains("two different lib stems"),
+            "{error}"
+        );
+        config.outputs[0].file_name = "dyn_stack_macros-df1c5df8d44a9ede.dll".to_owned();
+        validate_bundle_schema(&bundle_bytes(config)).unwrap();
     }
 
     #[test]
@@ -704,6 +684,17 @@ mod tests {
             error.to_string().contains("two different lib stems"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn changing_both_the_claimed_suffix_and_the_file_name_cannot_change_the_key() {
+        let mut config = stable_config(vec![bundle_file(
+            "libproc_macro2-68afcc2f66100859.rlib",
+            STOW_RLIB_MEDIA_TYPE,
+        )]);
+        config.extra_filename = "-68afcc2f66100859".to_owned();
+        let error = validate_bundle_schema(&bundle_bytes(config)).unwrap_err();
+        assert!(error.to_string().contains("extra_filename"), "{error}");
     }
 
     #[test]
