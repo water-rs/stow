@@ -2169,22 +2169,39 @@ fn compiler_search_grants() -> Vec<(PathBuf, Access, &'static str)> {
     grants
 }
 
+// Child processes run in another directory. Resolve parent components
+// through the filesystem before the sandbox denies traversal of unrelated
+// directories. Cargo can still create the trailing directories on first use.
+pub fn phase_home(path: &Path) -> stow_types::error::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let Some(parent) = absolute.ancestors().find(|p| p.ends_with("..")) else {
+        return Ok(absolute);
+    };
+    let suffix = absolute
+        .strip_prefix(parent)
+        .expect("ancestor of this home");
+    Ok(parent
+        .canonicalize()
+        .map_err(|error| {
+            stow_types::stow_error!("resolve build home {}: {error}", parent.display())
+        })?
+        .join(suffix))
+}
+
+fn tool_home(variable: &str, default_dir: &str) -> stow_types::error::Result<PathBuf> {
+    let path = std::env::var_os(variable)
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(default_dir)))
+        .ok_or_else(|| stow_types::stow_error!("cannot determine {variable}"))?;
+    phase_home(&path)
+}
+
 pub fn cargo_home() -> stow_types::error::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("CARGO_HOME") {
-        return Ok(PathBuf::from(path));
-    }
-    std::env::home_dir()
-        .map(|home| home.join(".cargo"))
-        .ok_or_else(|| stow_types::stow_error!("cannot determine the cargo home directory"))
+    tool_home("CARGO_HOME", ".cargo")
 }
 
 pub fn rustup_home() -> stow_types::error::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("RUSTUP_HOME") {
-        return Ok(PathBuf::from(path));
-    }
-    std::env::home_dir()
-        .map(|home| home.join(".rustup"))
-        .ok_or_else(|| stow_types::stow_error!("cannot determine the rustup home directory"))
+    tool_home("RUSTUP_HOME", ".rustup")
 }
 
 /// Create cargo's package-cache lock file before the sandbox starts.
@@ -4529,6 +4546,22 @@ checksum = "33"
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_build_home_resolves_symlink_parents_before_creating_the_leaf() {
+        let root = TempDir::new().unwrap();
+        let parent = root.path().join("resolved");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&child, &link).unwrap();
+        for leaf in [".cargo", ".rustup"] {
+            let home = super::phase_home(&link.join("..").join(leaf)).unwrap();
+            assert_eq!(home, parent.canonicalize().unwrap().join(leaf));
+            assert!(!home.exists());
+        }
+    }
+
     /// `std::fs::canonicalize` must work inside the phase sandbox on every
     /// platform: `aws-lc-sys`'s build script canonicalizes its working
     /// directory and panics when it cannot (stow#1419). On Windows the call
@@ -4544,6 +4577,8 @@ checksum = "33"
     fn a_build_script_canonicalizes_its_paths_inside_the_phase_sandbox() {
         smol::block_on(async {
             let cargo_home = cargo_home().expect("cargo home");
+            let cargo_home = super::phase_home(&cargo_home.join("registry").join("..")).unwrap();
+            assert!(cargo_home.is_absolute() && !cargo_home.ends_with(".."));
             // Any unpacked registry crate stands for a dependency's source:
             // the sandbox grants the registry read-only, and the paths a
             // dependency's build script canonicalizes sit under it.
