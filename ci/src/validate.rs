@@ -520,6 +520,114 @@ fn validate_own_node_features(
     Ok(())
 }
 
+/// Compare only after binding the plan's edges. An owner is checked
+/// separately, since host and target twins have different task graphs.
+pub fn same_compiler_inputs(
+    plan: &PlannedArtifact,
+    old: &stow_types::bundle::ArtifactBlobConfig,
+) -> bool {
+    old.compile_key == plan.compile_key
+        && old.crate_name == plan.crate_name
+        && old.crate_version == plan.crate_version
+        && old.c_metadata == plan.c_metadata
+        && old.extra_filename == plan.extra_filename
+        && old.target == plan.target
+        && old.rustc_version == plan.rustc_version
+        && old.features_json == plan.features_json
+        && old.dependency_c_metadata_json == plan.dependency_c_metadata_json
+        && old.dependency_compile_keys_json == plan.dependency_compile_keys_json
+        && old.profile == plan.profile
+        && old.emit == plan.emit
+        && old.kind == plan.kind
+        && old.crate_types == plan.crate_types
+        && old.native == plan.native
+        && old.env_deps == plan.env_deps
+        && old.native_archive.is_none()
+        && old
+            .outputs
+            .iter()
+            .map(|f| (&f.file_name, &f.media_type))
+            .eq(plan
+                .outputs
+                .iter()
+                .map(|o| (&o.bundle_file.file_name, &o.bundle_file.media_type)))
+}
+
+fn pinned_target_twin(
+    plan: &PlannedArtifact,
+    input: &stow_types::bundle::ArtifactBlobConfig,
+) -> bool {
+    use stow_types::public_cache::{UnitInvocation, UnitKind, UnitShape, UnitSide};
+    let explicit_host = UnitShape {
+        side: UnitSide::Host,
+        invocation: UnitInvocation::Target,
+        kind: UnitKind::Linked,
+    };
+    let target = stow_types::task_graph::TaskNodeIdentity::of_published_row(
+        &input.crate_name,
+        &input.crate_version,
+        &input.features_json,
+        &input.target,
+        &input.rustc_version,
+        UnitSide::Target,
+        plan.node_profile,
+    );
+    plan.kind == stow_types::artifact::ArtifactKind::Rlib
+        && plan.unit_shape == explicit_host
+        && !plan.shared_invocations
+        && plan
+            .dependency_task_ids
+            .contains(&target.task_id(&input.dependency_identity))
+        && same_compiler_inputs(plan, input)
+}
+
+type VerifiedOutput = (
+    stow_types::identity::CMetadata,
+    stow_types::identity::TargetTriple,
+    Option<String>,
+);
+
+fn bind_plan(
+    plan: &mut PlannedArtifact,
+    known: &BTreeMap<String, VerifiedOutput>,
+) -> stow_types::error::Result<()> {
+    use stow_types::bundle::PublishedDependency;
+    use stow_types::identity::DependencyCompileKeyIdentity;
+    let keys: Vec<DependencyCompileKeyIdentity> =
+        serde_json::from_str(&plan.dependency_compile_keys_json)?;
+    let mut bindings = Vec::with_capacity(keys.len());
+    for key in keys {
+        let (metadata, target, instance) = known.get(&key.compile_key).ok_or_else(|| {
+            stow_types::stow_error!(
+                "unverified edge from {} to {}",
+                plan.crate_name,
+                key.compile_key
+            )
+        })?;
+        if stow_types::public_cache::stable_c_metadata_for_compile_key(&key.compile_key)?
+            != metadata.as_str()
+        {
+            return Err(stow_types::stow_error!(
+                "invalid dependency metadata for {}",
+                key.crate_name
+            ));
+        }
+        bindings.push(PublishedDependency {
+            key,
+            target: target.clone(),
+            instance: instance.clone(),
+        });
+    }
+    PublishedDependency::validate(
+        &bindings,
+        &plan.compile_key,
+        &plan.dependency_c_metadata_json,
+    )?;
+    plan.dependency_compile_keys_json = serde_json::to_string(&bindings)?;
+
+    Ok(())
+}
+
 /// Replace the untrusted list of keys with the actual verified instances.
 /// Same-task outputs have already been hashed by the stage reader.
 pub fn bind_outputs(
@@ -527,8 +635,7 @@ pub fn bind_outputs(
     consumed: &[stow_types::bundle::ArtifactBlobConfig],
     programs: &crate::dep_scan::ProgramClaims,
 ) -> stow_types::error::Result<()> {
-    use stow_types::bundle::{PublishedDependency, outputs_instance_digest};
-    use stow_types::identity::DependencyCompileKeyIdentity;
+    use stow_types::bundle::outputs_instance_digest;
     let mut known = BTreeMap::new();
     let mut register = |key: &str,
                         metadata: &stow_types::identity::CMetadata,
@@ -554,13 +661,33 @@ pub fn bind_outputs(
             )),
         )?;
     }
+    // A host wrapper may compile a linked library and also consume its
+    // target twin. Withhold a disputed key from every edge lookup until
+    // we can check the two owners against the fully bound plan.
+    let mut twins = BTreeMap::new();
     for input in consumed {
-        register(
+        if let Err(conflict) = register(
             &input.compile_key,
             &input.c_metadata,
             &input.target,
             Some(input.output_instance()),
-        )?;
+        ) {
+            let Some(at) = plans
+                .iter()
+                .position(|p| p.compile_key == input.compile_key)
+            else {
+                return Err(conflict);
+            };
+            if twins
+                .insert(input.compile_key.as_str(), (at, input, conflict))
+                .is_some()
+            {
+                return Err(stow_types::stow_error!(
+                    "duplicate target twin {}",
+                    input.compile_key
+                ));
+            }
+        }
     }
     for program in programs.compiled.iter().chain(&programs.completed) {
         register(
@@ -570,8 +697,17 @@ pub fn bind_outputs(
             None,
         )?;
     }
+    for key in twins.keys() {
+        known.remove(*key);
+    }
     for input in consumed {
         for dep in input.published_dependencies()? {
+            if twins.contains_key(dep.key.compile_key.as_str()) {
+                return Err(stow_types::stow_error!(
+                    "ambiguous dependency outputs for {}",
+                    dep.key.compile_key
+                ));
+            }
             if let Some((_, target, instance)) = known.get(&dep.key.compile_key)
                 && (target != &dep.target || instance != &dep.instance)
             {
@@ -583,38 +719,13 @@ pub fn bind_outputs(
             }
         }
     }
-    for plan in plans {
-        let keys: Vec<DependencyCompileKeyIdentity> =
-            serde_json::from_str(&plan.dependency_compile_keys_json)?;
-        let mut bindings = Vec::with_capacity(keys.len());
-        for key in keys {
-            let (metadata, target, instance) = known.get(&key.compile_key).ok_or_else(|| {
-                stow_types::stow_error!(
-                    "unverified edge from {} to {}",
-                    plan.crate_name,
-                    key.compile_key
-                )
-            })?;
-            if stow_types::public_cache::stable_c_metadata_for_compile_key(&key.compile_key)?
-                != metadata.as_str()
-            {
-                return Err(stow_types::stow_error!(
-                    "invalid dependency metadata for {}",
-                    key.crate_name
-                ));
-            }
-            bindings.push(PublishedDependency {
-                key,
-                target: target.clone(),
-                instance: instance.clone(),
-            });
+    for plan in plans.iter_mut() {
+        bind_plan(plan, &known)?;
+    }
+    for (at, input, conflict) in twins.into_values() {
+        if !pinned_target_twin(&plans[at], input) {
+            return Err(conflict);
         }
-        PublishedDependency::validate(
-            &bindings,
-            &plan.compile_key,
-            &plan.dependency_c_metadata_json,
-        )?;
-        plan.dependency_compile_keys_json = serde_json::to_string(&bindings)?;
     }
     Ok(())
 }
@@ -1717,6 +1828,114 @@ pub mod tests {
             artifact.c_metadata.as_str(),
         );
         artifact
+    }
+
+    use stow_types::bundle::ArtifactBlobConfig;
+
+    pub fn config(p: &PlannedArtifact) -> ArtifactBlobConfig {
+        ArtifactBlobConfig {
+            compile_key: p.compile_key.clone(),
+            crate_name: p.crate_name.clone(),
+            crate_version: p.crate_version.clone(),
+            c_metadata: p.c_metadata.clone(),
+            extra_filename: p.extra_filename.clone(),
+            target: p.target.clone(),
+            rustc_version: p.rustc_version.clone(),
+            features_json: p.features_json.clone(),
+            dependency_c_metadata_json: p.dependency_c_metadata_json.clone(),
+            dependency_identity: p.dependency_identity().unwrap(),
+            dependency_compile_keys_json: p.dependency_compile_keys_json.clone(),
+            profile: p.profile.clone(),
+            emit: p.emit.clone(),
+            artifact_size: p.artifact_size,
+            compile_millis: p.compile_millis,
+            kind: p.kind.clone(),
+            crate_types: p.crate_types.clone(),
+            outputs: p.outputs.iter().map(|o| o.bundle_file.clone()).collect(),
+            native: p.native.clone(),
+            env_deps: p.env_deps.clone(),
+            native_archive: None,
+        }
+    }
+
+    #[test]
+    fn a_host_twin_can_only_diverge_without_any_incoming_binding() {
+        use stow_types::identity::{DependencyCMetadataIdentity, DependencyCompileKeyIdentity};
+        use stow_types::public_cache::{UnitInvocation, UnitSide};
+        let mut host = planned("libc", "0.2.191");
+        host.compile_key = "1".repeat(64);
+        host.c_metadata = CMetadata::parse("1".repeat(16)).unwrap();
+        host.unit_shape.side = UnitSide::Host;
+        host.unit_shape.invocation = UnitInvocation::Target;
+        let target = config(&host);
+        let id = stow_types::task_graph::TaskNodeIdentity::of_published_row(
+            &host.crate_name,
+            &host.crate_version,
+            &host.features_json,
+            &host.target,
+            &host.rustc_version,
+            UnitSide::Target,
+            host.node_profile,
+        )
+        .task_id(&target.dependency_identity);
+        host.dependency_task_ids = vec![id];
+        host.outputs[0].bundle_file.sha256 = "2".repeat(64);
+        let bind = |plans: &mut [PlannedArtifact], inputs: &[ArtifactBlobConfig]| {
+            super::bind_outputs(plans, inputs, &crate::dep_scan::ProgramClaims::default())
+        };
+        let check = |plan: &PlannedArtifact, input: &ArtifactBlobConfig| {
+            bind(&mut [plan.clone()], std::slice::from_ref(input))
+        };
+        check(&host, &target).unwrap();
+        let mut unrelated = host.clone();
+        unrelated.dependency_task_ids.clear();
+        assert!(check(&unrelated, &target).is_err());
+        let mut alternative = host.clone();
+        alternative.unit_shape.invocation = UnitInvocation::Native;
+        assert!(check(&alternative, &target).is_err());
+        alternative = host.clone();
+        alternative.unit_shape.side = UnitSide::Target;
+        assert!(check(&alternative, &target).is_err());
+        let mut wrong = target.clone();
+        wrong.extra_filename.push('x');
+        assert!(check(&host, &wrong).is_err());
+        let mut parent = planned("dep", "1.0.0");
+        parent.compile_key = "3".repeat(64);
+        parent.c_metadata = CMetadata::parse("3".repeat(16)).unwrap();
+        parent.dependency_c_metadata_json =
+            DependencyCMetadataJson::canonicalize(vec![DependencyCMetadataIdentity {
+                crate_name: host.crate_name.clone(),
+                c_metadata: host.c_metadata.clone(),
+            }])
+            .unwrap();
+        let key = DependencyCompileKeyIdentity {
+            crate_name: host.crate_name.clone(),
+            compile_key: host.compile_key.clone(),
+        };
+        parent.dependency_compile_keys_json = serde_json::to_string(&[&key]).unwrap();
+        assert!(
+            bind(
+                &mut [host.clone(), parent.clone()],
+                std::slice::from_ref(&target)
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unverified edge")
+        );
+        let mut prior = config(&parent);
+        prior.dependency_compile_keys_json =
+            serde_json::to_string(&[stow_types::bundle::PublishedDependency {
+                key,
+                target: target.target.clone(),
+                instance: Some(target.output_instance()),
+            }])
+            .unwrap();
+        assert!(
+            bind(&mut [host], &[target, prior])
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous dependency")
+        );
     }
 
     #[test]
