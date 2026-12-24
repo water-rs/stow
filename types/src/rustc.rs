@@ -1565,6 +1565,10 @@ impl LibraryBuild<'_> {
                     matches!(package, "libz-ng-sys" | "libnghttp2-sys")
                 }
                 ("aarch64-linux-android", false) => package == "libz-sys",
+                ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", true) => {
+                    package == "libgit2-sys"
+                }
+                ("x86_64-pc-windows-msvc", true) => package == "ring",
                 ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
                 ("aarch64-pc-windows-msvc", false) => {
                     package.starts_with("arborium-")
@@ -1683,19 +1687,14 @@ impl LibraryBuild<'_> {
             | (WIN_X64, false, "tree-sitter", "0.27.2", ["default", "std"])
             | (WIN_X64, false, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
             | (WIN | WIN_X64, false, "lzma-sys", "0.1.20", ["static"])
-            | (
-                WIN | WIN_X64,
-                false,
-                "ring",
-                "0.17.14",
-                ["alloc", "default", "dev_urandom_fallback"],
-            )
+            | (WIN_X64, _, "ring", "0.17.14", ["alloc", "default", "dev_urandom_fallback"])
             | (
                 WIN,
                 false,
                 "ring",
                 "0.17.14",
-                ["alloc", "default", "dev_urandom_fallback", "std"],
+                ["alloc", "default", "dev_urandom_fallback"]
+                | ["alloc", "default", "dev_urandom_fallback", "std"],
             )
             | (
                 WIN | WIN_X64,
@@ -1746,6 +1745,13 @@ impl LibraryBuild<'_> {
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.13.5+1.4.5", ["vendored"])
             | (MAC, false, "libgit2-sys", "0.15.2+1.6.4", [])
             | (MAC, true, "libgit2-sys", "0.18.8+1.9.7", [] | ["https", "openssl-sys"])
+            | (
+                LINUX_ARM64 | LINUX_X64,
+                true,
+                "libgit2-sys",
+                "0.18.8+1.9.7",
+                ["https", "openssl-sys"],
+            )
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
             | (LINUX_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
@@ -3553,6 +3559,7 @@ libfoo.d: src/lib.rs\n\
 
     fn check_capture_scope(
         target: &str,
+        host_side: bool,
         name: &str,
         version: &str,
         features: &str,
@@ -3564,7 +3571,7 @@ libfoo.d: src/lib.rs\n\
             rustc_version: "1.100.1",
             target,
             profile: NodeProfile::Dev,
-            host_side: false,
+            host_side,
         };
         let excluded = |unit: LibraryBuild<'_>, version: &str, flags: &str| {
             capture_excluded(unit, name, version, flags)
@@ -3578,17 +3585,24 @@ libfoo.d: src/lib.rs\n\
             assert!(!excluded(build, without_metadata, features));
         }
         assert!(!excluded(build, &format!("{version}-rc.1"), features));
-        // The same featureless libgit2 build also failed on the host side.
-        let host = LibraryBuild {
-            host_side: true,
+        let opposite = LibraryBuild {
+            host_side: !build.host_side,
             ..build
         };
         assert_eq!(
-            excluded(host, version, features),
-            (target, name, version, features)
-                == ("aarch64-apple-darwin", "libgit2-sys", "0.18.8+1.9.7", "[]")
+            excluded(opposite, version, features),
+            matches!(
+                (target, name, version, features),
+                ("aarch64-apple-darwin", "libgit2-sys", "0.18.8+1.9.7", "[]")
+                    | (
+                        "x86_64-pc-windows-msvc",
+                        "ring",
+                        "0.17.14",
+                        r#"["default","alloc","dev_urandom_fallback"]"#
+                    )
+            )
         );
-        let other_target = if name == "libz-ng-sys" {
+        let other_target = if name == "libz-ng-sys" || (host_side && name == "libgit2-sys") {
             "x86_64-pc-windows-msvc"
         } else if name == "libnghttp2-sys" {
             "aarch64-unknown-linux-gnu"
@@ -3611,6 +3625,28 @@ libfoo.d: src/lib.rs\n\
         ] {
             assert!(!excluded(other, version, features));
         }
+    }
+
+    #[test]
+    fn conflicting_host_archives_are_scoped_to_the_captured_inputs() {
+        for linux in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            check_capture_scope(
+                linux,
+                true,
+                "libgit2-sys",
+                "0.18.8+1.9.7",
+                r#"["openssl-sys","https"]"#,
+                "[]",
+            );
+        }
+        check_capture_scope(
+            "x86_64-pc-windows-msvc",
+            true,
+            "ring",
+            "0.17.14",
+            r#"["default","alloc","dev_urandom_fallback"]"#,
+            r#"["alloc","default","dev_urandom_fallback","std"]"#,
+        );
     }
 
     #[test]
@@ -3646,7 +3682,7 @@ libfoo.d: src/lib.rs\n\
                 r#"["https","openssl-sys"]"#,
             ),
         ] {
-            check_capture_scope(target, name, version, features, adjacent);
+            check_capture_scope(target, false, name, version, features, adjacent);
         }
     }
 
@@ -3735,7 +3771,7 @@ libfoo.d: src/lib.rs\n\
                 r#"["legacy","std","zdict_builder"]"#,
             ),
         ] {
-            check_capture_scope(target, name, version, features, adjacent);
+            check_capture_scope(target, false, name, version, features, adjacent);
         }
     }
 
@@ -3859,7 +3895,7 @@ libfoo.d: src/lib.rs\n\
                 r#"["dynamic-linking"]"#,
             ),
         ] {
-            check_capture_scope(target, name, version, features, adjacent);
+            check_capture_scope(target, false, name, version, features, adjacent);
         }
     }
 
