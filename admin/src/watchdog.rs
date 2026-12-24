@@ -1368,28 +1368,18 @@ impl Watcher<'_> {
         let repository = stow_types::registry::cache_repository(&rustc_version);
         let session = base.session(&repository, &http);
         let trust = stow_oci::verify::records_trust().await?;
+        let source = crate::manual::Index {
+            session: &session,
+            repository: &repository,
+            trust: &trust,
+        };
         for target in stow_types::api::CI_TARGET_TRIPLES {
-            let tag = stow_types::index::index_tag(target, rustc_version.as_str());
-            let Some(pulled) =
-                stow_oci::pull_index(&session, target, rustc_version.as_str()).await?
+            let target = stow_types::identity::TargetTriple::parse(*target)?;
+            let Some(index) =
+                crate::manual::published_slice(&source, &target, &rustc_version).await?
             else {
                 continue;
             };
-            let reference = session.reference(&tag)?;
-            crate::index_cmd::verify_artifact(
-                &session,
-                &trust,
-                &reference,
-                &repository.reference(&tag),
-                &pulled.manifest_digest,
-                stow_types::trusted_builder::TrustedWorkflow::INDEX,
-            )
-            .await?;
-            let index = crate::index_cmd::decode_published_slice(
-                &reference,
-                &rustc_version,
-                &pulled.bytes,
-            )?;
             if let Some(row) = index.rows.first() {
                 return Ok(Some((rustc_version, row.bundle_digest.clone())));
             }

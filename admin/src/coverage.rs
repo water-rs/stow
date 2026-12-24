@@ -13,7 +13,7 @@ use stow_types::identity::{CrateName, CrateVersion, TargetTriple, WireRustcVersi
 use stow_types::registry::cache_repository;
 use stow_types::stow_error;
 
-use crate::index_cmd::{decode_published_slice, registry_base, verify_artifact};
+use crate::index_cmd::registry_base;
 use crate::render::{self, Output, Table};
 
 /// The concurrent slice-pull bound — one pull per CI target at most.
@@ -82,25 +82,18 @@ impl IndexSource {
     /// has never been published.
     pub async fn verified_index_slice(
         &self,
-        target: &str,
+        target: &TargetTriple,
     ) -> stow_types::error::Result<Option<stow_types::index::ArtifactIndex>> {
-        let Some(pulled) =
-            stow_oci::pull_index(&self.session, target, self.rustc_version.as_str()).await?
-        else {
-            return Ok(None);
-        };
-        let itag = stow_types::index::index_tag(target, self.rustc_version.as_str());
-        let reference = self.session.reference(&itag)?;
-        verify_artifact(
-            &self.session,
-            &self.trust,
-            &reference,
-            &self.repository.reference(&itag),
-            &pulled.manifest_digest,
-            stow_types::trusted_builder::TrustedWorkflow::INDEX,
+        crate::manual::published_slice(
+            &crate::manual::Index {
+                session: &self.session,
+                trust: &self.trust,
+                repository: &self.repository,
+            },
+            target,
+            &self.rustc_version,
         )
-        .await?;
-        decode_published_slice(&reference, &self.rustc_version, &pulled.bytes).map(Some)
+        .await
     }
 }
 
@@ -210,7 +203,7 @@ async fn pull_indexes(
     futures_util::stream::iter(
         targets
             .iter()
-            .map(|target| source.verified_index_slice(target.as_str())),
+            .map(|target| source.verified_index_slice(target)),
     )
     .buffered(PULL_CONCURRENCY)
     .try_collect()
