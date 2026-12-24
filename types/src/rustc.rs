@@ -1568,7 +1568,7 @@ impl LibraryBuild<'_> {
                 }
                 ("aarch64-unknown-linux-gnu", false) => matches!(
                     package,
-                    "cranelift-assembler-x64" | "libz-ng-sys" | "libz-sys"
+                    "cranelift-assembler-x64" | "libz-ng-sys" | "libz-sys" | "pg_query"
                 ),
                 ("x86_64-unknown-linux-gnu", false) => {
                     matches!(
@@ -1835,6 +1835,7 @@ impl LibraryBuild<'_> {
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
             | (LINUX_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
+            | (LINUX_ARM64, false, "pg_query", "18.1.0", [])
             | (LINUX_ARM64 | Self::WIN_X64, false, "cranelift-assembler-x64", "0.135.10", [])
             | (
                 LINUX_ARM64 | LINUX_X64 | Self::WIN_X64,
@@ -3729,6 +3730,7 @@ libfoo.d: src/lib.rs\n\
     fn conflicting_static_libraries_and_generated_paths_are_target_specific() {
         let windows = "x86_64-pc-windows-msvc";
         let arm = "aarch64-unknown-linux-gnu";
+        check_capture_scope(arm, false, "pg_query", "18.1.0", "[]", r#"["default"]"#);
         for target in [windows, arm, "x86_64-unknown-linux-gnu"] {
             check_capture_scope(
                 target,
