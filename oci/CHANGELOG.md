@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0](https://github.com/water-rs/stow/compare/oci/v0.34.1...oci/v0.35.0) - 2026-12-24
+
+### Fixed
+
+- *(index)* retain each task's signed build script across host collisions
+- *(oci)* retain live colliding bundle manifests by digest
+- *(types)* [**breaking**] retain each published bundle under its full digest
+
 ## [0.24.0](https://github.com/water-rs/stow/compare/oci/v0.22.7...oci/v0.24.0) - 2026-12-15
 
 ### Fixed

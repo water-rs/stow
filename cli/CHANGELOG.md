@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.2](https://github.com/water-rs/stow/compare/stow-cli/v0.28.1...stow-cli/v0.28.2) - 2026-12-24
+
+### Fixed
+
+- *(cli)* reuse verified slices after filtering ineligible libraries
+- *(cache)* keep unbound output selection stable across repacks
+
+### Other
+
+- Merge pull request #2300 from water-rs/fix/filtered-index-memo
+
 ## [0.28.1](https://github.com/water-rs/stow/compare/stow-cli/v0.28.0...stow-cli/v0.28.1) - 2026-12-24
 
 ### Other
