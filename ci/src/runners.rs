@@ -61,7 +61,7 @@ impl RunnerPool {
             .map(|index| {
                 let cargo_home = root.join(index.to_string()).join("cargo-home");
                 std::fs::create_dir_all(&cargo_home)?;
-                Ok(Runner::new(cargo_home))
+                Ok(Runner::new(crate::task::phase_home(&cargo_home)?))
             })
             .collect::<stow_types::error::Result<Vec<_>>>()?;
         Ok(Self::new(runners))
