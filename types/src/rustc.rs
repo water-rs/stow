@@ -1538,8 +1538,6 @@ impl LibraryBuild<'_> {
         self.rustc_version == "1.100.1"
             && self.profile == crate::node_profile::NodeProfile::Dev
             && match (self.target, self.host_side) {
-                ("x86_64-unknown-linux-gnu", false) if package == "pg_query" => true,
-                ("aarch64-unknown-linux-gnu", false) if package == "knf-rs-sys" => true,
                 ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", _)
                     if package == "libnghttp2" =>
                 {
@@ -1571,10 +1569,21 @@ impl LibraryBuild<'_> {
                 }
                 ("aarch64-unknown-linux-gnu", false) => matches!(
                     package,
-                    "cranelift-assembler-x64" | "libz-ng-sys" | "libz-sys"
+                    "cranelift-assembler-x64"
+                        | "knf-rs-sys"
+                        | "libz-ng-sys"
+                        | "libz-sys"
+                        | "pg_query"
                 ),
                 ("x86_64-unknown-linux-gnu", false) => {
-                    matches!(package, "libz-ng-sys" | "libnghttp2-sys" | "libz-sys")
+                    matches!(
+                        package,
+                        "libz-ng-sys"
+                            | "libnghttp2-sys"
+                            | "libz-sys"
+                            | "pg_query"
+                            | "whisper-rs-sys"
+                    )
                 }
                 ("aarch64-linux-android", false) => package == "libz-sys",
                 ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", true) => {
@@ -1757,7 +1766,9 @@ impl LibraryBuild<'_> {
                 false,
                 "blake3",
                 "1.8.9",
-                ["default", "mmap", "rayon", "std"] | ["default", "std"],
+                ["default", "digest", "std", "traits-preview"]
+                | ["default", "mmap", "rayon", "std"]
+                | ["default", "std"],
             )
             | (WIN_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
             | (WIN_X64, false, "psm", "0.1.32", [])
@@ -1832,7 +1843,7 @@ impl LibraryBuild<'_> {
             )
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (LINUX_ARM64, false, "knf-rs-sys", "0.3.2", ["default"])
-            | (LINUX_X64, false, "pg_query", "18.1.0", [])
+            | (LINUX_X64 | LINUX_ARM64, false, "pg_query", "18.1.0", [])
             | (Self::WIN_X64, false, "wasmtime-internal-fiber", "48.0.10", ["std"])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
             | (LINUX_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
@@ -1846,6 +1857,7 @@ impl LibraryBuild<'_> {
             )
             | (MAC | IOS | LINUX_ARM64 | LINUX_X64, false, "libz-ng-sys", "1.1.33", [])
             | (LINUX_ARM64 | LINUX_X64, _, "libnghttp2", "1.68.0", [])
+            | (LINUX_X64, false, "whisper-rs-sys", "0.11.1", [])
             | (Self::WIN_X64, false, "secp256k1-sys", "0.10.1", ["alloc", "recovery", "std"])
             | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
             | (
@@ -3703,7 +3715,7 @@ libfoo.d: src/lib.rs\n\
         } else if matches!(name, "libz-ng-sys" | "pg_query") || (host_side && name == "libgit2-sys")
         {
             "x86_64-pc-windows-msvc"
-        } else if name == "libnghttp2-sys" {
+        } else if matches!(name, "libnghttp2-sys" | "whisper-rs-sys") {
             "aarch64-unknown-linux-gnu"
         } else {
             "x86_64-unknown-linux-gnu"
@@ -3758,6 +3770,7 @@ libfoo.d: src/lib.rs\n\
     fn conflicting_static_libraries_and_generated_paths_are_target_specific() {
         let windows = "x86_64-pc-windows-msvc";
         let arm = "aarch64-unknown-linux-gnu";
+        check_capture_scope(arm, false, "pg_query", "18.1.0", "[]", r#"["default"]"#);
         for target in [windows, arm, "x86_64-unknown-linux-gnu"] {
             check_capture_scope(
                 target,
@@ -3819,6 +3832,20 @@ libfoo.d: src/lib.rs\n\
                 "1.11.1+lz4-1.10.0",
                 "[]",
                 r#"["default"]"#,
+            ),
+            (
+                windows,
+                "blake3",
+                "1.8.9",
+                r#"["default","digest","std","traits-preview"]"#,
+                r#"["default","digest","std"]"#,
+            ),
+            (
+                "x86_64-unknown-linux-gnu",
+                "whisper-rs-sys",
+                "0.11.1",
+                "[]",
+                r#"["cuda"]"#,
             ),
             (
                 arm,
