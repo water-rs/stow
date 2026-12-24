@@ -1538,6 +1538,8 @@ impl LibraryBuild<'_> {
         self.rustc_version == "1.100.1"
             && self.profile == crate::node_profile::NodeProfile::Dev
             && match (self.target, self.host_side) {
+                ("x86_64-unknown-linux-gnu", false) if package == "pg_query" => true,
+                ("aarch64-unknown-linux-gnu", false) if package == "knf-rs-sys" => true,
                 ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", _)
                     if package == "libnghttp2" =>
                 {
@@ -1563,6 +1565,7 @@ impl LibraryBuild<'_> {
                                 | "ring"
                                 | "secp256k1-sys"
                                 | "tree-sitter"
+                                | "wasmtime-internal-fiber"
                                 | "zstd-sys"
                         )
                 }
@@ -1828,6 +1831,9 @@ impl LibraryBuild<'_> {
                 ["https", "openssl-sys"],
             )
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
+            | (LINUX_ARM64, false, "knf-rs-sys", "0.3.2", ["default"])
+            | (LINUX_X64, false, "pg_query", "18.1.0", [])
+            | (Self::WIN_X64, false, "wasmtime-internal-fiber", "48.0.10", ["std"])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
             | (LINUX_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
             | (LINUX_ARM64 | Self::WIN_X64, false, "cranelift-assembler-x64", "0.135.10", [])
@@ -3694,7 +3700,8 @@ libfoo.d: src/lib.rs\n\
         );
         let other_target = if name == "libz-sys" && features == r#"["static","libc"]"# {
             "aarch64-linux-android"
-        } else if name == "libz-ng-sys" || (host_side && name == "libgit2-sys") {
+        } else if matches!(name, "libz-ng-sys" | "pg_query") || (host_side && name == "libgit2-sys")
+        {
             "x86_64-pc-windows-msvc"
         } else if name == "libnghttp2-sys" {
             "aarch64-unknown-linux-gnu"
@@ -3717,6 +3724,34 @@ libfoo.d: src/lib.rs\n\
         ] {
             assert!(!excluded(other, version, features));
         }
+    }
+
+    #[test]
+    fn native_capture_conflicts_keep_adjacent_dev_units_eligible() {
+        check_capture_scope(
+            "x86_64-unknown-linux-gnu",
+            false,
+            "pg_query",
+            "18.1.0",
+            "[]",
+            r#"["default"]"#,
+        );
+        check_capture_scope(
+            "aarch64-unknown-linux-gnu",
+            false,
+            "knf-rs-sys",
+            "0.3.2",
+            r#"["default"]"#,
+            "[]",
+        );
+        check_capture_scope(
+            "x86_64-pc-windows-msvc",
+            false,
+            "wasmtime-internal-fiber",
+            "48.0.10",
+            r#"["std"]"#,
+            "[]",
+        );
     }
 
     #[test]
