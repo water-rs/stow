@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0](https://github.com/water-rs/stow/compare/types/v0.34.1...types/v0.35.0) - 2026-12-24
+
+### Fixed
+
+- *(types)* keep the conflicting vendored D-Bus build local on Linux x64
+- *(types)* scope Linux D-Bus and AWS-LC exclusions to conflicting captures
+- *(types)* combine Linux pg_query targets after merging the ARM64 rule
+- *(types)* exclude three conflicting native dev captures on Linux and Windows
+- *(cache)* keep unbound output selection stable across repacks
+- *(types)* keep six conflicting Windows and Linux captures local
+- *(types)* keep conflicting Windows x64 zlib, aws-lc and SQLite builds local
+- *(types)* exclude divergent ring and libgit2-sys host archives
+- *(types)* keep conflicting Windows and macOS dev inputs local
+
+### Other
+
+- Merge pull request #2288 from water-rs/fix/linux-native-inputs-2287
+- Merge pull request #2274 from water-rs/fix/stable-twin-selection
+- Merge pull request #2258 from water-rs/fix/windows-native-capture-variants
+- Merge pull request #2255 from water-rs/fix/host-native-archive-mismatches
+- Merge pull request #2243 from water-rs/fix/nghttp2-linux-capture
+- Merge pull request #2242 from water-rs/fix/feature-cfg-order
+- Merge pull request #2240 from water-rs/fix/exact-native-conflicts
+- Merge pull request #2232 from water-rs/fix/native-capture-eligibility
+- Merge pull request #2228 from water-rs/fix/zlib-ng-native-captures
+
 ## [0.34.1](https://github.com/water-rs/stow/compare/types/v0.34.0...types/v0.34.1) - 2026-12-24
 
 ### Fixed

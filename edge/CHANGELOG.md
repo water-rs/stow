@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.2](https://github.com/water-rs/stow/compare/v0.32.1...v0.32.2) - 2026-12-24
+
+### Fixed
+
+- *(ci)* verify displaced build scripts against live signed owners
+- *(cache)* keep unbound output selection stable across repacks
+- *(ci)* preserve required signed pins across unused host variants
+- *(build)* separate unreferenced host and pinned target outputs
+- *(admin)* check live index headers before using signed rows
+- *(admin)* carry promoted records on their owning index slice
+- *(ci)* provision the exact compiler for operator resolves
+- *(index)* retain live bundles left alone after a tag moved
+- *(index)* retain each task's signed build script across host collisions
+- *(oci)* retain live colliding bundle manifests by digest
+
+### Other
+
+- Merge pull request #2225 from water-rs/fix/admission-reusable-state
+- Merge pull request #2254 from water-rs/fix/stage-required-host-variants
+- Merge pull request #2226 from water-rs/fix/local-records-after-restart
+- Merge pull request #2223 from water-rs/fix/preserve-repair-siblings
+- Merge pull request #2293 from water-rs/fix/promote-owner-fold
+- *(admin)* apply implicit success to ordinary step conditions
+- *(admin)* verify retention and publishing are mutually exclusive
+- Merge pull request #2230 from water-rs/fix/index-respin-records
+
 ## [0.32.1](https://github.com/water-rs/stow/compare/v0.32.0...v0.32.1) - 2026-12-24
 
 ### Fixed
