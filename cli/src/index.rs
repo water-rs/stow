@@ -934,20 +934,25 @@ pub async fn cached_slices(
     Ok(slices)
 }
 
+/// An absence is authoritative only for the pointer observed before the
+/// request. A concurrent fill needs revalidation even on an initially cold read.
 async fn retire_pointer(
     dir: &Path,
     observed: Option<SlicePointer>,
-) -> stow_types::error::Result<()> {
+) -> stow_types::error::Result<bool> {
     let Some(observed) = observed else {
-        return Ok(());
+        return Ok(read_pointer(dir).await?.is_none());
     };
     write_slice(dir, move |slice| {
-        // A refresh of a different generation may have won the race with this request.
-        if slice.pointer().as_ref() == Some(&observed) {
-            std::fs::remove_file(slice.dir.join(POINTER_FILE))
-                .wrap_err("retire missing index package")?;
+        let Some(current) = slice.pointer() else {
+            return Ok(true);
+        };
+        if current != observed {
+            return Ok(false);
         }
-        Ok(())
+        std::fs::remove_file(slice.dir.join(POINTER_FILE))
+            .wrap_err("retire missing index package")?;
+        Ok(true)
     })
     .await
 }
@@ -964,7 +969,7 @@ async fn fetch_slice(
     held_slice: Option<&IndexSlice>,
 ) -> Result<IndexSlice, SliceFetchError> {
     let dir = slice_dir_in(config, target, rustc_version, channel)?;
-    let pointer = read_pointer(&dir).await?;
+    let mut pointer = read_pointer(&dir).await?;
     // A commit landing between the pointer read and the load serves its
     // newer generation, which is at least as fresh.
     if revalidation == Revalidation::PastInterval
@@ -992,93 +997,127 @@ async fn fetch_slice(
     let session = base.session(&repository, &http);
     let reference = session.reference(&tag)?;
 
-    // With a cached pointer the freshness check is one `HEAD`; without one
-    // there is nothing to compare, so the manifest pull itself answers the
-    // digest — the `HEAD` would be a wasted round trip before every cold
-    // fetch (stow#347).
-    if pointer.is_some() {
-        match session.fetch_manifest_digest(&reference).await {
-            // The package itself is absent — the registry's definitive
-            // answer is an empty index; even a cached slice names
-            // artifacts a package reset took away.
-            Err(error) if error.is_package_missing() => {
-                retire_pointer(&dir, pointer).await?;
-                return empty_slice(target, rustc_version, channel, expected_rustc_full_version)
-                    .map_err(Into::into);
-            }
-            Ok(remote_digest) => {
-                if let Some(held) = held_slice
-                    && held.manifest_digest.as_deref() == Some(remote_digest.as_str())
-                {
-                    let confirmed = write_slice(&dir, {
-                        let remote_digest = remote_digest.clone();
-                        move |slice| slice.confirm_held(&remote_digest)
-                    })
-                    .await?;
-                    if confirmed {
-                        return Ok(held.clone());
-                    }
-                }
-                if let Some((pointer, blob)) =
-                    write_slice(&dir, move |slice| slice.confirm(&remote_digest)).await?
-                    && let Some(slice) = decode_cached(
+    let mut conflict = None;
+    loop {
+        let mut missing = false;
+        // With a cached pointer the freshness check is one `HEAD`; without one
+        // there is nothing to compare, so the manifest pull itself answers the
+        // digest — the `HEAD` would be a wasted round trip before every cold
+        // fetch (stow#347).
+        if pointer.is_some() {
+            match session.fetch_manifest_digest(&reference).await {
+                // The package itself is absent — the registry's definitive
+                // answer is an empty index; even a cached slice names
+                // artifacts a package reset took away.
+                Err(error) if error.is_package_missing() => missing = true,
+                Ok(remote_digest) => {
+                    if let Some(slice) = confirm_cached(
                         &dir,
-                        pointer.manifest_digest,
-                        blob,
+                        remote_digest,
+                        held_slice,
                         channel,
                         expected_rustc_full_version,
                     )
                     .await?
-                {
-                    return Ok(slice);
+                    {
+                        return Ok(slice);
+                    }
                 }
-                // The registry moved, or a sibling committed another
-                // generation since the pointer above was read, and the
-                // pull below fetches the registry's; or the tag still
-                // names the foreign-format manifest — it is the
-                // *published* slice that cannot be read, and the pull
-                // surfaces that `Format` error.
-            }
-            Err(error) if revalidation == Revalidation::Required => {
-                return Err(SliceFetchError::registry(
-                    format!("revalidate index slice {tag}"),
-                    &error,
-                ));
-            }
-            Err(error) => {
-                tracing::info!(
-                    error = %error,
-                    tag = %tag,
-                    "index refresh failed; serving cached slice"
-                );
-                if let Some(slice) = load_cached(&dir, channel, expected_rustc_full_version).await?
-                {
-                    return Ok(slice);
+                Err(error) if conflict.is_some() || revalidation == Revalidation::Required => {
+                    return Err(SliceFetchError::registry(
+                        format!("revalidate index slice {tag}"),
+                        &error,
+                    ));
+                }
+                Err(error) => {
+                    tracing::info!(
+                        error = %error,
+                        tag = %tag,
+                        "index refresh failed; serving cached slice"
+                    );
+                    if let Some(slice) =
+                        load_cached(&dir, channel, expected_rustc_full_version).await?
+                    {
+                        return Ok(slice);
+                    }
                 }
             }
         }
-    }
 
-    let Some((blob, manifest_digest, index)) = download_verified_slice(
-        config,
-        &session,
-        &repository,
-        &reference,
-        &tag,
-        target,
-        rustc_version,
-        channel,
-        expected_rustc_full_version,
-        pointer.is_some(),
-    )
-    .await?
-    else {
-        retire_pointer(&dir, pointer).await?;
-        return empty_slice(target, rustc_version, channel, expected_rustc_full_version)
-            .map_err(Into::into);
-    };
-    commit_slice(&dir, &manifest_digest, blob, index.rows.len() as u64).await?;
-    Ok(verified_slice(manifest_digest, index))
+        let download = if missing {
+            None
+        } else {
+            download_verified_slice(
+                config,
+                &session,
+                &repository,
+                &reference,
+                &tag,
+                target,
+                rustc_version,
+                channel,
+                expected_rustc_full_version,
+                pointer.is_some(),
+            )
+            .await?
+        };
+        if let Some(download) = download {
+            if let Some(slice) = commit_download(&dir, pointer, download).await? {
+                return Ok(slice);
+            }
+        } else if retire_pointer(&dir, pointer).await? {
+            return empty_slice(target, rustc_version, channel, expected_rustc_full_version)
+                .map_err(Into::into);
+        }
+
+        // Another refresh won. Confirm its pointer against the registry before
+        // returning anything, including an empty index on a late 404.
+        if conflict
+            .get_or_insert_with(std::time::Instant::now)
+            .elapsed()
+            >= config.request_timeout
+        {
+            return Err(
+                stow_types::stow_error!("index slice {tag} kept changing during refresh").into(),
+            );
+        }
+        pointer = read_pointer(&dir).await?;
+    }
+}
+
+async fn confirm_cached(
+    dir: &Path,
+    remote_digest: String,
+    held_slice: Option<&IndexSlice>,
+    channel: IndexChannel,
+    expected_rustc_full_version: Option<&str>,
+) -> stow_types::error::Result<Option<IndexSlice>> {
+    if let Some(held) = held_slice
+        && held.manifest_digest.as_deref() == Some(remote_digest.as_str())
+    {
+        let confirmed = write_slice(dir, {
+            let remote_digest = remote_digest.clone();
+            move |slice| slice.confirm_held(&remote_digest)
+        })
+        .await?;
+        if confirmed {
+            return Ok(Some(held.clone()));
+        }
+    }
+    if let Some((pointer, blob)) =
+        write_slice(dir, move |slice| slice.confirm(&remote_digest)).await?
+        && let Some(slice) = decode_cached(
+            dir,
+            pointer.manifest_digest,
+            blob,
+            channel,
+            expected_rustc_full_version,
+        )
+        .await?
+    {
+        return Ok(Some(slice));
+    }
+    Ok(None)
 }
 
 // Apply the same projection on a fresh download and a verified disk hit.
@@ -1275,6 +1314,28 @@ fn validate_slice_channel(
     Ok(())
 }
 
+/// Never let a late response undo a competing commit or retirement.
+/// A matching digest already names the same verified manifest, so both
+/// refreshers can finish without another round trip.
+async fn commit_download(
+    dir: &Path,
+    observed: Option<SlicePointer>,
+    (blob, digest, index): (Vec<u8>, String, ArtifactIndex),
+) -> stow_types::error::Result<Option<IndexSlice>> {
+    let manifest_digest = digest.clone();
+    let row_count = index.rows.len() as u64;
+    let committed = write_slice(dir, move |slice| {
+        if slice.pointer() != observed {
+            return slice.confirm_held(&manifest_digest);
+        }
+        slice.commit(&manifest_digest, &blob, row_count)?;
+        Ok(true)
+    })
+    .await?;
+    Ok(committed.then(|| verified_slice(digest, index)))
+}
+
+#[cfg(test)]
 /// What a refresh writes once its download verified, under the slice's
 /// exclusive lock: the blob, the pointer naming it, then the eviction of
 /// every other file.
@@ -2496,7 +2557,7 @@ mod tests {
             .unwrap();
         let observed = super::read_pointer(dir).await.unwrap();
         commit_slice(dir, "sha256:bbbb", blob, 1).await.unwrap();
-        super::retire_pointer(dir, observed).await.unwrap();
+        assert!(!super::retire_pointer(dir, observed).await.unwrap());
         assert_eq!(
             super::read_pointer(dir)
                 .await
@@ -2581,22 +2642,20 @@ mod tests {
         assert_eq!(slice.index.rows.len(), 0);
     }
 
-    /// stow#1736: once the first `build-crate` run for a new stable `rustc`
-    /// pushes `records-<rustc>-*`, `stow-cache-v2-<rustc>` exists (token
-    /// exchange returns `200`), while targets whose `index.<target>.<rustc>`
-    /// tag has not been published yet answer `404 MANIFEST_UNKNOWN`. Before
-    /// any generation is cached locally, that `404` resolves to the empty
-    /// index; once a verified pointer is cached, `404` on an existing package
-    /// stays an error on `confirmed_slice` and serves the cached slice on
-    /// `refresh_slice`.
-    #[tokio::test]
-    async fn an_unindexed_target_on_an_existing_package_serves_empty_only_when_cold() {
+    fn unindexed_registry(cache_dir: &std::path::Path, fill: bool) -> StowConfig {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let tempdir = tempfile::tempdir().expect("tempdir");
         let registry = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = registry.local_addr().expect("local addr");
         let realm = format!("http://{address}/token");
+        let config = StowConfig {
+            cache: crate::config::CacheLayers::default(),
+            registry_base_url: format!("http://{address}"),
+            ..test_config(cache_dir)
+        };
+
+        let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         std::thread::spawn(move || {
+            let mut filled = false;
             for stream in registry.incoming() {
                 let mut stream = stream.expect("accept");
                 let mut request = Vec::new();
@@ -2613,6 +2672,7 @@ mod tests {
                     .nth(1)
                     .unwrap_or_default()
                     .to_vec();
+                let confirmed = filled && request.starts_with(b"HEAD ");
                 let response = if path == b"/v2/" {
                     format!(
                         "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{realm}\",service=\"mock\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -2623,7 +2683,19 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
+                } else if confirmed {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nDocker-Content-Digest: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        generation_digest(2)
+                    )
                 } else {
+                    if fill {
+                        assert!(!filled && request.starts_with(b"GET "));
+                        let (digest, blob) = generation_slice(2);
+                        smol::block_on(commit_slice(&dir, &digest, blob, 1))
+                            .expect("concurrent fill");
+                        filled = true;
+                    }
                     let body =
                         r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}"#;
                     format!(
@@ -2632,14 +2704,37 @@ mod tests {
                     )
                 };
                 stream.write_all(response.as_bytes()).expect("respond");
+                if confirmed {
+                    break;
+                }
             }
         });
-        let config = StowConfig {
-            cache: crate::config::CacheLayers::default(),
-            registry_base_url: format!("http://{address}"),
-            ..test_config(tempdir.path())
-        };
+        config
+    }
 
+    #[tokio::test]
+    async fn late_missing_manifest_revalidates_a_concurrent_fill() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = unindexed_registry(tempdir.path(), true);
+        let slice = confirmed_slice(&config, TARGET, RUSTC)
+            .await
+            .expect("confirm concurrent fill");
+        assert_eq!(slice.manifest_digest, Some(generation_digest(2)));
+        assert_eq!(slice.index.header.generation, 2);
+    }
+
+    /// stow#1736: once the first `build-crate` run for a new stable `rustc`
+    /// pushes `records-<rustc>-*`, `stow-cache-v2-<rustc>` exists (token
+    /// exchange returns `200`), while targets whose `index.<target>.<rustc>`
+    /// tag has not been published yet answer `404 MANIFEST_UNKNOWN`. Before
+    /// any generation is cached locally, that `404` resolves to the empty
+    /// index; once a verified pointer is cached, `404` on an existing package
+    /// stays an error on `confirmed_slice` and serves the cached slice on
+    /// `refresh_slice`.
+    #[tokio::test]
+    async fn an_unindexed_target_on_an_existing_package_serves_empty_only_when_cold() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = unindexed_registry(tempdir.path(), false);
         let cold = ensure_slice(&config, TARGET, RUSTC)
             .await
             .expect("cold missing tag serves empty index");
@@ -2674,6 +2769,36 @@ mod tests {
         index.header.generation = i64::try_from(generation).expect("generation");
         let blob = stow_shim::encode_index(&index).expect("encode");
         (generation_digest(generation), blob)
+    }
+
+    #[tokio::test]
+    async fn late_downloads_cannot_replace_a_concurrent_fill_or_undo_retirement() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let put = async |observed, generation| {
+            let (digest, blob) = generation_slice(generation);
+            let index = super::ArtifactIndex::decode(&blob).unwrap();
+            super::commit_download(dir, observed, (blob, digest, index))
+                .await
+                .unwrap()
+                .is_some()
+        };
+        assert!(put(None, 2).await);
+        assert!(!put(None, 1).await);
+        assert!(!super::retire_pointer(dir, None).await.unwrap());
+        let base = super::read_pointer(dir).await.unwrap();
+        assert!(put(base.clone(), 4).await);
+        assert!(!put(base.clone(), 3).await);
+        assert!(put(base, 4).await);
+        let latest = super::read_pointer(dir).await.unwrap().unwrap();
+        assert_eq!(latest.manifest_digest, generation_digest(4));
+        assert!(
+            super::retire_pointer(dir, Some(latest.clone()))
+                .await
+                .unwrap()
+        );
+        assert!(!put(Some(latest), 5).await);
+        assert!(super::read_pointer(dir).await.unwrap().is_none());
     }
 
     /// One refresher's turn at `generation`: commit it, then re-confirm
