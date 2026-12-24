@@ -52,6 +52,14 @@ struct SlicePointer {
     row_count: u64,
 }
 
+impl SlicePointer {
+    // The digest identifies the verified manifest. The pointer counts all
+    // signed rows, while the in-memory table only holds eligible libraries.
+    fn names(&self, slice: &IndexSlice) -> bool {
+        slice.manifest_digest.as_deref() == Some(self.manifest_digest.as_str())
+    }
+}
+
 /// Why a slice fetch produced nothing usable, with the one class the
 /// build's circuit trips on: `transport` marks a request the registry
 /// never answered — connect, TLS or body-read failure — as opposed to a
@@ -507,8 +515,7 @@ impl HeldSlices {
         };
         let key = slice_key(config, target, rustc_version);
         if let Some(entry) = self.get(&key)
-            && entry.slice.manifest_digest.as_deref() == Some(pointer.manifest_digest.as_str())
-            && entry.slice.index.rows.len() as u64 == pointer.row_count
+            && pointer.names(&entry.slice)
         {
             return Ok(Some(entry.slice));
         }
@@ -520,8 +527,7 @@ impl HeldSlices {
             return Ok(None);
         };
         if let Some(entry) = self.get(&key)
-            && entry.slice.manifest_digest.as_deref() == Some(pointer.manifest_digest.as_str())
-            && entry.slice.index.rows.len() as u64 == pointer.row_count
+            && pointer.names(&entry.slice)
         {
             return Ok(Some(entry.slice));
         }
@@ -549,8 +555,7 @@ impl HeldSlices {
         };
         let key = slice_key(config, target, rustc_version);
         if let Some(entry) = self.get(&key)
-            && entry.slice.manifest_digest.as_deref() == Some(pointer.manifest_digest.as_str())
-            && entry.slice.index.rows.len() as u64 == pointer.row_count
+            && pointer.names(&entry.slice)
             && let Some(indexed) = entry.indexed
         {
             return Ok(Some(indexed));
@@ -563,8 +568,7 @@ impl HeldSlices {
             return Ok(None);
         };
         if let Some(entry) = self.get(&key)
-            && entry.slice.manifest_digest.as_deref() == Some(pointer.manifest_digest.as_str())
-            && entry.slice.index.rows.len() as u64 == pointer.row_count
+            && pointer.names(&entry.slice)
         {
             if let Some(indexed) = entry.indexed {
                 return Ok(Some(indexed));
@@ -671,9 +675,8 @@ impl SliceFetches {
             {
                 let pointer = read_pointer(&slice_dir(config, target, rustc_version)?).await?;
                 let reusable = match (&entry.slice.manifest_digest, pointer.as_ref()) {
-                    (Some(held_digest), Some(pointer)) => {
-                        let same_digest = pointer.manifest_digest == *held_digest
-                            && entry.slice.index.rows.len() as u64 == pointer.row_count;
+                    (_, Some(pointer)) => {
+                        let same_digest = pointer.names(&entry.slice);
                         if same_digest && !config.index_refresh_interval.is_zero() {
                             reusable_for_confirm = Some(entry.slice.clone());
                         }
@@ -688,10 +691,8 @@ impl SliceFetches {
             }
             if let Some(decoded) = predecoded {
                 let pointer = read_pointer(&slice_dir(config, target, rustc_version)?).await?;
-                if let (Some(decoded_digest), Some(pointer)) =
-                    (&decoded.manifest_digest, pointer.as_ref())
-                    && pointer.manifest_digest == *decoded_digest
-                    && decoded.index.rows.len() as u64 == pointer.row_count
+                if let Some(pointer) = pointer.as_ref()
+                    && pointer.names(&decoded)
                 {
                     if pointer_is_fresh(pointer, config.index_refresh_interval) {
                         if let Some(held) = &self.held {
@@ -1839,6 +1840,62 @@ mod tests {
             build_scripts: Vec::new(),
             local_programs: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn filtered_slices_reuse_the_verified_manifest_across_builds() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        let kept = test_row("1111111111111111");
+        let mut excluded = test_row("2222222222222222");
+        excluded.crate_name =
+            stow_types::identity::CrateName::parse("cranelift-assembler-x64").unwrap();
+        excluded.version = stow_types::identity::CrateVersion::new(semver::Version::new(0, 117, 2));
+        let full = test_index(vec![kept.clone(), excluded]);
+        write_cached_test_slice(&config, TARGET, RUSTC, &full)
+            .await
+            .unwrap();
+        let dir = slice_dir(&config, TARGET, RUSTC).unwrap();
+        assert_eq!(
+            super::read_pointer(&dir).await.unwrap().unwrap().row_count,
+            2
+        );
+
+        let held = HeldSlices::default();
+        let first = held
+            .cached_slice_index(&config, TARGET, RUSTC)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.exact_rows("1111111111111111").next().is_some());
+        assert!(first.exact_rows("2222222222222222").next().is_none());
+        let second = held
+            .cached_slice_index(&config, TARGET, RUSTC)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let cached = held
+            .cached_slice(&config, TARGET, RUSTC)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.index.rows, vec![kept]);
+        assert!(Arc::ptr_eq(&first.slice.index, &cached.index));
+        let next = SliceFetches::backed_by(held)
+            .ensure(&config, TARGET, RUSTC)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&next.index, &cached.index));
+
+        let fetches = SliceFetches::default();
+        let decoded = fetches
+            .cached(&config, TARGET, RUSTC)
+            .await
+            .unwrap()
+            .unwrap();
+        let ensured = fetches.ensure(&config, TARGET, RUSTC).await.unwrap();
+        assert!(Arc::ptr_eq(&decoded.index, &ensured.index));
     }
 
     #[tokio::test]
