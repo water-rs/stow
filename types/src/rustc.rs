@@ -1542,6 +1542,7 @@ impl LibraryBuild<'_> {
                             package,
                             "blake3"
                                 | "bzip2-sys"
+                                | "libnghttp2-sys"
                                 | "libsqlite3-sys"
                                 | "libz-sys"
                                 | "lzma-sys"
@@ -1627,12 +1628,81 @@ impl LibraryBuild<'_> {
         ))
     }
 
+    fn windows_capture_conflict(self, package: &str, version: &str, flags: &[&str]) -> bool {
+        const WIN: &str = "aarch64-pc-windows-msvc";
+        const WIN_X64: &str = "x86_64-pc-windows-msvc";
+        match (self.target, self.host_side, package, version, flags) {
+            (WIN | WIN_X64, false, name, "2.18.2", []) if conflicting_arborium_grammar(name) => {
+                true
+            }
+            (WIN | WIN_X64, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
+            | (WIN, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
+            | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
+            | (
+                WIN | WIN_X64,
+                false,
+                "libsqlite3-sys",
+                "0.39.1",
+                ["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"],
+            )
+            | (WIN | WIN_X64, false, "libz-sys", "1.1.33", ["libc"])
+            | (
+                WIN_X64,
+                false,
+                "blake3",
+                "1.8.9",
+                ["default", "mmap", "rayon", "std"] | ["default", "std"],
+            )
+            | (WIN_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
+            | (
+                WIN_X64,
+                false,
+                "libsqlite3-sys",
+                "0.38.2",
+                [
+                    "bundled",
+                    "bundled_bindings",
+                    "cc",
+                    "default",
+                    "min_sqlite_version_3_34_1",
+                    "pkg-config",
+                    "vcpkg",
+                ],
+            )
+            | (WIN_X64, false, "psm", "0.1.32", [])
+            | (WIN_X64, false, "tree-sitter", "0.20.9", [])
+            | (WIN_X64, false, "tree-sitter", "0.27.2", ["default", "std"])
+            | (WIN_X64, false, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
+            | (WIN | WIN_X64, false, "lzma-sys", "0.1.20", ["static"])
+            | (
+                WIN | WIN_X64,
+                false,
+                "ring",
+                "0.17.14",
+                ["alloc", "default", "dev_urandom_fallback"],
+            )
+            | (
+                WIN,
+                false,
+                "ring",
+                "0.17.14",
+                ["alloc", "default", "dev_urandom_fallback", "std"],
+            )
+            | (
+                WIN | WIN_X64,
+                false,
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                ["legacy", "std", "zdict_builder", "zstdmt"],
+            ) => true,
+            _ => false,
+        }
+    }
+
     fn capture_failure(self, package: &str, version: &str, flags: &[&str]) -> Option<&'static str> {
         const MAC: &str = "aarch64-apple-darwin";
         const IOS: &str = "aarch64-apple-ios";
         const SIM: &str = "aarch64-apple-ios-sim";
-        const WIN: &str = "aarch64-pc-windows-msvc";
-        const WIN_X64: &str = "x86_64-pc-windows-msvc";
         const LINUX_ARM64: &str = "aarch64-unknown-linux-gnu";
         const LINUX_X64: &str = "x86_64-unknown-linux-gnu";
         const ANDROID_ARM64: &str = "aarch64-linux-android";
@@ -1660,52 +1730,14 @@ impl LibraryBuild<'_> {
             (MAC, false, "pq-sys", "0.7.10", ["default", "pkg-config"]) => {
                 Some("reads OUT_DIR outside a relocatable include in test code")
             }
-            (WIN | WIN_X64, false, name, "2.18.2", []) if conflicting_arborium_grammar(name) => {
+            _ if self.windows_capture_conflict(package, version, flags) => {
                 Some("produces unshareable generated inputs")
             }
-            (WIN | WIN_X64, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
-            | (WIN, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
-            | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
-            | (
-                WIN | WIN_X64,
-                false,
-                "libsqlite3-sys",
-                "0.39.1",
-                ["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"],
-            )
-            | (WIN | WIN_X64, false, "libz-sys", "1.1.33", ["libc"])
-            | (WIN_X64, false, "blake3", "1.8.9", ["default", "mmap", "rayon", "std"])
-            | (WIN_X64, false, "psm", "0.1.32", [])
-            | (WIN_X64, false, "tree-sitter", "0.20.9", [])
-            | (WIN_X64, false, "tree-sitter", "0.27.2", ["default", "std"])
-            | (MAC, false, "rdkafka-sys", "4.11.1+2.16.0", ["libz", "libz-sys"])
-            | (WIN_X64, false, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
-            | (WIN | WIN_X64, false, "lzma-sys", "0.1.20", ["static"])
-            | (
-                WIN | WIN_X64,
-                false,
-                "ring",
-                "0.17.14",
-                ["alloc", "default", "dev_urandom_fallback"],
-            )
-            | (
-                WIN,
-                false,
-                "ring",
-                "0.17.14",
-                ["alloc", "default", "dev_urandom_fallback", "std"],
-            )
-            | (
-                WIN | WIN_X64,
-                false,
-                "zstd-sys",
-                "2.2.0+zstd.1.6.0",
-                ["legacy", "std", "zdict_builder", "zstdmt"],
-            )
+            (MAC, false, "rdkafka-sys", "4.11.1+2.16.0", ["libz", "libz-sys"])
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.13.5+1.4.5", ["vendored"])
             | (MAC, false, "libgit2-sys", "0.15.2+1.6.4", [])
             | (MAC, true, "libgit2-sys", "0.18.8+1.9.7", [] | ["https", "openssl-sys"])
-            | (IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
+            | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
             | (MAC | IOS | LINUX_ARM64 | LINUX_X64, false, "libz-ng-sys", "1.1.33", [])
             | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
@@ -3525,6 +3557,16 @@ libfoo.d: src/lib.rs\n\
             assert!(!excluded(build, without_metadata, features));
         }
         assert!(!excluded(build, &format!("{version}-rc.1"), features));
+        // The same featureless libgit2 build also failed on the host side.
+        let host = LibraryBuild {
+            host_side: true,
+            ..build
+        };
+        assert_eq!(
+            excluded(host, version, features),
+            (target, name, version, features)
+                == ("aarch64-apple-darwin", "libgit2-sys", "0.18.8+1.9.7", "[]")
+        );
         let other_target = if name == "libz-ng-sys" {
             "x86_64-pc-windows-msvc"
         } else {
@@ -3540,15 +3582,48 @@ libfoo.d: src/lib.rs\n\
                 ..build
             },
             LibraryBuild {
-                host_side: true,
-                ..build
-            },
-            LibraryBuild {
                 target: other_target,
                 ..build
             },
         ] {
             assert!(!excluded(other, version, features));
+        }
+    }
+
+    #[test]
+    fn check_and_link_conflicts_keep_other_feature_sets_eligible() {
+        let windows = "x86_64-pc-windows-msvc";
+        for (target, name, version, features, adjacent) in [
+            (
+                windows,
+                "blake3",
+                "1.8.9",
+                r#"["std","default"]"#,
+                r#"["default","pure","std"]"#,
+            ),
+            (
+                windows,
+                "libnghttp2-sys",
+                "0.1.13+1.68.1",
+                "[]",
+                r#"["static"]"#,
+            ),
+            (
+                windows,
+                "libsqlite3-sys",
+                "0.38.2",
+                r#"["bundled","bundled_bindings","cc","default","min_sqlite_version_3_34_1","pkg-config","vcpkg"]"#,
+                r#"["default","min_sqlite_version_3_34_1","pkg-config","vcpkg"]"#,
+            ),
+            (
+                "aarch64-apple-darwin",
+                "libgit2-sys",
+                "0.18.8+1.9.7",
+                "[]",
+                r#"["https","openssl-sys"]"#,
+            ),
+        ] {
+            check_capture_scope(target, name, version, features, adjacent);
         }
     }
 
