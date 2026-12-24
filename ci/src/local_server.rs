@@ -325,11 +325,12 @@ impl LocalServerState {
 
     async fn previous_records(
         &self,
-        task: &BuildTaskPayload,
+        rustc: &stow_types::identity::WireRustcVersion,
+        id: &str,
     ) -> stow_types::error::Result<Option<stow_types::records::BuildRecords>> {
         let marker = self.manifest_path(
-            &task.rustc_version,
-            &stow_types::records::published_tag(task.rustc_version.as_str(), &task.task_id),
+            rustc,
+            &stow_types::records::published_tag(rustc.as_str(), id),
         );
         self.mock_layer(&marker)
             .await?
@@ -344,7 +345,10 @@ impl LocalServerState {
     /// and only when the records it names hold the whole node, by the same
     /// rule production applies (`shapes::published_records_gap`).
     async fn records_exist(&self, task: &BuildTaskPayload) -> stow_types::error::Result<bool> {
-        let Some(records) = self.previous_records(task).await? else {
+        let Some(records) = self
+            .previous_records(&task.rustc_version, &task.task_id)
+            .await?
+        else {
             return Ok(false);
         };
         let policy = stow_types::records::Withdrawals::load()?;
@@ -1868,12 +1872,21 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
             return Err(stow_types::stow_error!("expected an isolated member event"));
         };
         let started = Instant::now();
-        let previous = run.state.previous_records(dispatched).await?;
+        let previous = run
+            .state
+            .previous_records(&dispatched.rustc_version, &dispatched.task_id)
+            .await?;
         let result = crate::validated_build_output(
             dispatched,
             &layout.output_dir,
             runner.cargo_home(),
             previous.as_ref(),
+            {
+                let state = &run.state;
+                move |id: String| async move {
+                    state.previous_records(&dispatched.rustc_version, &id).await
+                }
+            },
         )
         .await
         .map_err(|error| error.wrap_err("publish-stage validation"));
@@ -2146,7 +2159,7 @@ fn task_workflow_run(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use skyzen::StatusCode;
     use stow_types::api::BuildTaskPayload;
     use stow_types::local_ci::{
@@ -2814,6 +2827,28 @@ mod tests {
                 .expect("manifest"),
         )
         .expect("marker");
+    }
+
+    pub async fn read_marker(
+        task: &BuildTaskPayload,
+        records: Option<&stow_types::records::BuildRecords>,
+        id: String,
+    ) -> stow_types::error::Result<Option<stow_types::records::BuildRecords>> {
+        let root = tempfile::tempdir()?;
+        let mut state = state();
+        state.mock_registry_root = root.path().to_string_lossy().into_owned();
+        if let Some(records) = records {
+            let tag =
+                stow_types::records::published_tag(task.rustc_version.as_str(), &task.task_id);
+            write_marker_layer(
+                &state,
+                root.path(),
+                task,
+                &tag,
+                serde_json::to_vec(records)?,
+            );
+        }
+        state.previous_records(&task.rustc_version, &id).await
     }
 
     /// The early exit the mock mirrors production's: a `built-` marker

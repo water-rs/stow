@@ -172,15 +172,15 @@ fn validate_profile(
 /// `(crate, version, compile_key, c_metadata, target)` the claim carries.
 /// A claim the index does not vouch for is a dropped compile pretending to
 /// be a cache hit, and fails the same way a missing build artifact does.
-pub fn validate_plan(
+pub fn validate_plan<'a>(
     task: &BuildTaskPayload,
     built_task: &BuildTaskPayload,
     plan: &[PlannedArtifact],
     closure: &DependencyClosure,
     consumed: &[ConsumedArtifact],
-    index_slices: &[IndexSlice],
+    evidence: &'a ClaimIndex<'_>,
     programs: &crate::dep_scan::ProgramClaims,
-) -> stow_types::error::Result<ScriptRepairs> {
+) -> stow_types::error::Result<(ScriptRepairs, Vec<crate::consume::Candidate<'a>>)> {
     if built_task != task {
         return Err(stow_types::stow_error!(
             "build output was produced for task {} but the publisher was dispatched for task {}",
@@ -189,8 +189,8 @@ pub fn validate_plan(
         ));
     }
 
-    validate_consumed_claims(task, closure, consumed, index_slices)?;
-    validate_program_claims(task, closure, programs, index_slices)?;
+    let rows = validate_consumed_claims(task, closure, consumed, evidence)?;
+    validate_program_claims(task, closure, programs, evidence.slices)?;
 
     // A task legitimately produces its crate's units on both sides: the
     // target units `cargo` spelled `--target` for, and the host units it
@@ -282,7 +282,7 @@ pub fn validate_plan(
         }
     }
 
-    let repairs = crate::consume::missing_script_keys(task, index_slices);
+    let repairs = crate::consume::missing_script_keys(task, evidence.slices);
     for key in repairs.keys() {
         if !plan.iter().any(|artifact| {
             artifact.kind == stow_types::artifact::ArtifactKind::BuildScript
@@ -298,7 +298,7 @@ pub fn validate_plan(
     }
     validate_coverage(task, plan, closure, consumed, programs)?;
     validate_own_shapes(task, plan, closure, consumed, programs)?;
-    Ok(ScriptRepairs(repairs))
+    Ok((ScriptRepairs(repairs), rows))
 }
 
 /// The task's own node must be published whole: every shape the
@@ -730,27 +730,219 @@ pub fn bind_outputs(
     Ok(())
 }
 
-/// The signed index rows that vouch for `claim`: the same crate, version,
-/// compile key and `c_metadata` on the claim's target, at the claim's emit
-/// set and kind.
-pub fn vouching_rows<'a>(
-    claim: &ConsumedArtifact,
-    claim_version: &semver::Version,
-    index_slices: &'a [IndexSlice],
-) -> Vec<(&'a IndexSlice, &'a stow_types::index::ArtifactIndexRow)> {
-    index_slices
-        .iter()
-        .filter(|slice| slice.index.header.target.as_str() == claim.target)
-        .flat_map(|slice| {
-            slice
-                .index
-                .rows
-                .iter()
-                .chain(&slice.index.build_scripts)
-                .map(move |row| (slice, row))
+/// A host lookup changed while the untrusted job ran. The old bytes must
+/// still belong to a live task and produce the selected executable.
+#[derive(Clone, Copy)]
+struct DisplacedScript<'a, 'c> {
+    host: &'a IndexSlice,
+    selected: &'a stow_types::index::ArtifactIndexRow,
+    output: &'c str,
+}
+
+impl DisplacedScript<'_, '_> {
+    fn owner<'s>(
+        &self,
+        slice: &'s IndexSlice,
+    ) -> Option<(&'s String, &'s stow_types::index::TaskOutput)> {
+        let index = &slice.index;
+        let header = &self.host.index.header;
+        if index.header.rustc_version != header.rustc_version
+            || index.header.channel() != header.channel()
+            || stow_types::api::runner_family(index.header.target.as_str())?.host_triple()
+                != header.target.as_str()
+        {
+            return None;
+        }
+        let key = &self.selected.compile_key;
+        index.outputs.scripts.iter().find_map(|(id, keys)| {
+            let output = keys.get(key)?;
+            (output.bundle_digest == self.output
+                && !index
+                    .outputs
+                    .missing
+                    .get(id)
+                    .is_some_and(|m| m.contains_key(key)))
+            .then_some((id, output))
         })
-        .filter(|(_, row)| {
-            canonical_crate_name(row.crate_name.as_str())
+    }
+}
+
+/// Current signed slices plus the producer records for scripts displaced
+/// between prefetch and publication. These records never enter host lookup.
+pub struct ClaimIndex<'a> {
+    slices: &'a [IndexSlice],
+    policy: stow_types::records::Withdrawals,
+    scripts: Vec<(&'a IndexSlice, stow_types::index::ArtifactIndexRow)>,
+}
+
+impl<'a> ClaimIndex<'a> {
+    pub const fn new(slices: &'a [IndexSlice], policy: stow_types::records::Withdrawals) -> Self {
+        Self {
+            slices,
+            policy,
+            scripts: Vec::new(),
+        }
+    }
+
+    fn displaced<'b>(
+        &self,
+        claim: &'b ConsumedArtifact,
+        provisional: bool,
+    ) -> Option<DisplacedScript<'a, 'b>> {
+        if claim.kind != stow_types::artifact::ArtifactKind::BuildScript
+            || self.policy.contains(&claim.bundle_digest)
+        {
+            return None;
+        }
+        let host = self.slices.iter().find(|s| {
+            let header = &s.index.header;
+            header.target.as_str() == claim.target
+                && header.rustc_version.as_str() == claim.rustc_version
+                && header.provisional == provisional
+        })?;
+        let selected = host
+            .index
+            .build_scripts
+            .iter()
+            .find(|r| r.compile_key == claim.compile_key)?;
+        (selected.bundle_digest != claim.bundle_digest && !self.policy.excludes_row(selected))
+            .then_some(DisplacedScript {
+                host,
+                selected,
+                output: &claim.bundle_digest,
+            })
+    }
+
+    pub async fn resolve_scripts<F, S>(
+        &mut self,
+        claims: &[ConsumedArtifact],
+        full_version: &str,
+        provisional: bool,
+        marker: impl Fn(String) -> F,
+        fetch: impl Fn(&'static str) -> S,
+    ) -> stow_types::error::Result<()>
+    where
+        S: std::future::Future<Output = stow_types::error::Result<IndexSlice>>,
+        F: std::future::Future<
+                Output = stow_types::error::Result<Option<stow_types::records::BuildRecords>>,
+            >,
+    {
+        use futures_util::{StreamExt as _, TryStreamExt as _};
+        use stow_types::artifact::ArtifactKind;
+        use stow_types::records::record_to_index_row;
+        let displaced: Vec<_> = claims
+            .iter()
+            .filter_map(|c| self.displaced(c, provisional))
+            .collect();
+        if displaced.is_empty() {
+            return Ok(());
+        }
+        // An iOS task, for example, can own the script a macOS task used.
+        // Ask only the other targets of the same runner family, and use
+        // their slices for ownership alone. Library pinning stays local.
+        let mut targets = BTreeSet::new();
+        for entry in &displaced {
+            if self.slices.iter().any(|s| entry.owner(s).is_some()) {
+                continue;
+            }
+            if let Some(family) =
+                stow_types::api::runner_family(entry.host.index.header.target.as_str())
+            {
+                for &target in family.targets() {
+                    if !self
+                        .slices
+                        .iter()
+                        .any(|s| s.index.header.target.as_str() == target)
+                    {
+                        targets.insert(target);
+                    }
+                }
+            }
+        }
+        let siblings = futures_util::future::try_join_all(targets.into_iter().map(fetch)).await?;
+        let mut owners = BTreeMap::<_, Vec<_>>::new();
+        for entry in displaced {
+            if let Some((id, output)) = self
+                .slices
+                .iter()
+                .chain(&siblings)
+                .find_map(|s| entry.owner(s))
+            {
+                owners
+                    .entry(id)
+                    .or_default()
+                    .push((entry.host, entry.selected, output));
+            }
+        }
+        let mut jobs = Vec::with_capacity(owners.len());
+        for (id, wanted) in owners {
+            let read = marker(id.clone());
+            jobs.push(async move { read.await.map(|result| (wanted, result)) });
+        }
+        let mut reads =
+            futures_util::stream::iter(jobs).buffer_unordered(crate::consume::PREFETCH_CONCURRENCY);
+        while let Some((wanted, records)) = reads.try_next().await? {
+            let Some(records) = records else { continue };
+            if records.rustc_full_version.as_deref() != Some(full_version)
+                || records.provisional != provisional
+            {
+                continue;
+            }
+            for (host, selected, output) in wanted {
+                let header = &host.index.header;
+                for r in &records.artifacts {
+                    if r.artifact_kind == ArtifactKind::BuildScript
+                        && r.target == header.target
+                        && r.rustc_version == header.rustc_version
+                        && r.compile_key == selected.compile_key
+                        && r.output_instance == selected.output_instance
+                        && r.bundle_digest == output.bundle_digest
+                        && r.unit_shape.invocation == output.invocation
+                        && !self.policy.excludes_record(r)
+                    {
+                        let row = record_to_index_row(r);
+                        if r.oci_reference != stow_types::registry::row_oci_reference(header, &row)
+                        {
+                            return Err(stow_types::stow_error!(
+                                "inconsistent script reference for {}",
+                                r.compile_key
+                            ));
+                        }
+                        self.scripts.push((host, row));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The signed index rows that vouch for `claim`: the same crate, version,
+    /// compile key and `c_metadata` on the claim's target, at the claim's emit
+    /// set and kind.
+    fn vouching_rows<'b>(
+        &'b self,
+        claim: &ConsumedArtifact,
+        claim_version: &semver::Version,
+    ) -> Vec<(&'b IndexSlice, &'b stow_types::index::ArtifactIndexRow)> {
+        self.slices
+            .iter()
+            .filter(|slice| slice.index.header.target.as_str() == claim.target)
+            .flat_map(|slice| {
+                slice
+                    .index
+                    .rows
+                    .iter()
+                    .chain(&slice.index.build_scripts)
+                    .map(move |row| (slice, row))
+            })
+            .chain(
+                self.scripts
+                    .iter()
+                    .map(|(slice, row)| (*slice, row))
+                    .filter(|(slice, _)| slice.index.header.target.as_str() == claim.target),
+            )
+            .filter(|(_, row)| {
+                canonical_crate_name(row.crate_name.as_str())
                 == canonical_crate_name(claim.crate_name.as_str())
                 && row.version.as_semver() == claim_version
                 && row.bundle_digest == claim.bundle_digest
@@ -764,8 +956,9 @@ pub fn vouching_rows<'a>(
                 // rlib the index does not have.
                 && row.emit == claim.emit
                 && row.artifact_kind == claim.kind
-        })
-        .collect()
+            })
+            .collect()
+    }
 }
 
 /// The publisher-side proof behind every `consumed` claim: each claim
@@ -775,13 +968,14 @@ pub fn vouching_rows<'a>(
 /// target)` the claim carries. A claim the index does not vouch for is a
 /// dropped compile pretending to be a cache hit, and fails the same way a
 /// missing build artifact does.
-fn validate_consumed_claims(
+fn validate_consumed_claims<'a>(
     task: &BuildTaskPayload,
     closure: &DependencyClosure,
     consumed: &[ConsumedArtifact],
-    index_slices: &[IndexSlice],
-) -> stow_types::error::Result<()> {
-    let withdrawals = stow_types::records::Withdrawals::load()?;
+    evidence: &'a ClaimIndex<'_>,
+) -> stow_types::error::Result<Vec<crate::consume::Candidate<'a>>> {
+    let mut inputs = Vec::with_capacity(consumed.len());
+    let withdrawals = &evidence.policy;
     let mut seen_compile_keys = BTreeSet::<&str>::new();
     let pinned = if consumed
         .iter()
@@ -830,7 +1024,7 @@ fn validate_consumed_claims(
                 closure.package_count()
             ));
         }
-        let mut vouching = vouching_rows(claim, &claim_version, index_slices);
+        let mut vouching = evidence.vouching_rows(claim, &claim_version);
         vouching.retain(|(_, row)| !withdrawals.excludes_row(row));
         if vouching.is_empty() {
             return Err(stow_types::stow_error!(
@@ -851,24 +1045,27 @@ fn validate_consumed_claims(
         // nothing to publish. A build script's row names no node side
         // to derive an identity from, so it is vouched by the match
         // alone.
-        if claim.kind != stow_types::artifact::ArtifactKind::BuildScript {
-            let mut vouched = false;
-            for (slice, row) in &vouching {
-                vouched |= crate::consume::published_by_pinned_node(&pinned, slice, row)?;
-            }
-            if !vouched {
-                return Err(stow_types::stow_error!(
-                    "consumed artifact {} {} (compile_key {}, target {}) is vouched only by rows of nodes outside the pinned dependency subtree of task {} — a unit is served only from a node the task pins, and never from its own",
-                    claim.crate_name,
-                    claim.crate_version,
-                    claim.compile_key,
-                    claim.target,
-                    task.task_id
-                ));
+        let mut selected = None;
+        for (slice, row) in vouching {
+            if claim.kind == stow_types::artifact::ArtifactKind::BuildScript
+                || crate::consume::published_by_pinned_node(&pinned, slice, row)?
+            {
+                selected.get_or_insert((slice, row));
             }
         }
+        let Some(row) = selected else {
+            return Err(stow_types::stow_error!(
+                "consumed artifact {} {} (compile_key {}, target {}) is vouched only by rows of nodes outside the pinned dependency subtree of task {} — a unit is served only from a node the task pins, and never from its own",
+                claim.crate_name,
+                claim.crate_version,
+                claim.compile_key,
+                claim.target,
+                task.task_id
+            ));
+        };
+        inputs.push(row);
     }
-    Ok(())
+    Ok(inputs)
 }
 
 #[cfg(test)]
@@ -886,9 +1083,30 @@ pub mod tests {
     use stow_types::registry::oci_reference;
     use stow_types::upload_plan::{PlannedArtifact, PlannedArtifactOutput};
 
-    use super::validate_plan;
+    use super::ClaimIndex;
     use crate::closure::DependencyClosure;
     use crate::plan::planned_artifact_key;
+
+    fn validate_plan(
+        task: &BuildTaskPayload,
+        built: &BuildTaskPayload,
+        plan: &[PlannedArtifact],
+        closure: &DependencyClosure,
+        claims: &[crate::dep_scan::ConsumedArtifact],
+        slices: &[stow_cli::build_consume::IndexSlice],
+        programs: &crate::dep_scan::ProgramClaims,
+    ) -> stow_types::error::Result<super::ScriptRepairs> {
+        super::validate_plan(
+            task,
+            built,
+            plan,
+            closure,
+            claims,
+            &ClaimIndex::new(slices, stow_types::records::Withdrawals::default()),
+            programs,
+        )
+        .map(|(repairs, _)| repairs)
+    }
 
     #[test]
     fn a_build_script_keeps_its_nodes_features() {
@@ -1174,6 +1392,153 @@ pub mod tests {
         }
     }
 
+    fn shared_script() -> (
+        BuildTaskPayload,
+        stow_types::records::BuildRecords,
+        crate::dep_scan::ConsumedArtifact,
+        [stow_cli::build_consume::IndexSlice; 2],
+    ) {
+        use crate::consume::test_support::index_slice;
+        use stow_types::public_cache::UnitInvocation;
+        use stow_types::records::record_to_index_row;
+        let task = nix_cross_task();
+        let script = script(&task, UnitInvocation::Target, EXPLICIT_SCRIPT);
+        let mut records = records_for(&[script]);
+        let compiler = "rustc 1.99.0 (test)";
+        records.rustc_full_version = Some(compiler.into());
+        let record = &records.artifacts[0];
+        let row = record_to_index_row(record);
+        let mut claim = claim_for(&row);
+        claim.target = record.target.to_string();
+        claim.rustc_version = task.rustc_version.to_string();
+        let mut slices = [index_slice(vec![]), index_slice(vec![])];
+        for slice in &mut slices {
+            std::sync::Arc::make_mut(&mut slice.index)
+                .header
+                .rustc_version = task.rustc_version.clone();
+        }
+        let host = std::sync::Arc::make_mut(&mut slices[0].index);
+        host.header.target = record.target.clone();
+        let mut selected = row.clone();
+        selected.bundle_digest = stow_types::registry::sha256_digest(b"other owner");
+        host.build_scripts.push(selected);
+        let owner = std::sync::Arc::make_mut(&mut slices[1].index);
+        owner.header.target = task.target.clone();
+        let output = stow_types::index::TaskOutput {
+            bundle_digest: row.bundle_digest.clone(),
+            invocation: UnitInvocation::Target,
+        };
+        owner
+            .outputs
+            .scripts
+            .entry(task.task_id.clone())
+            .or_default()
+            .insert(row.compile_key, output);
+        (task, records, claim, slices)
+    }
+
+    #[test]
+    fn a_sibling_can_prove_a_live_script_but_never_a_withdrawal() {
+        use crate::consume::test_support::index_slice;
+        let (task, records, claim, slices) = shared_script();
+        let compiler = records.rustc_full_version.as_deref().unwrap();
+        let closure = closure(&[("nix", "0.31.3")]);
+        // A native consumer initially pulled only the host. The iOS owner
+        // can prove the script without making any of its libraries eligible.
+        let mut native = ClaimIndex::new(&slices[..1], stow_types::records::Withdrawals::default());
+        let claims = std::slice::from_ref(&claim);
+        smol::block_on(native.resolve_scripts(
+            claims,
+            compiler,
+            false,
+            |id| crate::local_server::tests::read_marker(&task, Some(&records), id),
+            |target| {
+                let mut sibling = slices[1].clone();
+                if target != task.target.as_str() {
+                    sibling = index_slice(vec![]);
+                    std::sync::Arc::make_mut(&mut sibling.index).header.target =
+                        TargetTriple::parse(target).unwrap();
+                }
+                std::future::ready(Ok(sibling))
+            },
+        ))
+        .unwrap();
+        let rows = super::validate_consumed_claims(&task, &closure, claims, &native).unwrap();
+        assert_eq!(rows[0].1.bundle_digest, claim.bundle_digest);
+        assert_eq!(native.slices.len(), 1);
+        let mut withdrawn = ClaimIndex::new(
+            &slices,
+            stow_types::records::Withdrawals::parse(&claim.bundle_digest).unwrap(),
+        );
+        smol::block_on(withdrawn.resolve_scripts(
+            claims,
+            compiler,
+            false,
+            |_| std::future::ready(Err(stow_types::stow_error!("unexpected marker lookup"))),
+            |_| std::future::ready(Err(stow_types::stow_error!("unexpected sibling lookup"))),
+        ))
+        .unwrap();
+        assert!(super::validate_consumed_claims(&task, &closure, claims, &withdrawn).is_err());
+    }
+
+    #[test]
+    fn a_displaced_script_requires_both_a_live_owner_and_its_signed_bytes() {
+        use crate::consume::test_support::index_slice;
+        use stow_types::public_cache::UnitInvocation;
+        let (task, records, claim, mut slices) = shared_script();
+        let compiler = records.rustc_full_version.as_deref().unwrap();
+        let selected = slices[0].index.build_scripts[0].clone();
+        let closure = closure(&[("nix", "0.31.3")]);
+        let accepts = |slices: &[stow_cli::build_consume::IndexSlice],
+                       claim: &crate::dep_scan::ConsumedArtifact,
+                       records: Option<&stow_types::records::BuildRecords>| {
+            let claims = std::slice::from_ref(claim);
+            let mut index = ClaimIndex::new(slices, stow_types::records::Withdrawals::default());
+            smol::block_on(index.resolve_scripts(
+                claims,
+                compiler,
+                false,
+                |id| crate::local_server::tests::read_marker(&task, records, id),
+                |target| {
+                    let mut other = index_slice(vec![]);
+                    std::sync::Arc::make_mut(&mut other.index).header.target =
+                        TargetTriple::parse(target).unwrap();
+                    std::future::ready(Ok(other))
+                },
+            ))
+            .unwrap();
+            super::validate_consumed_claims(&task, &closure, claims, &index).is_ok()
+        };
+        assert!(accepts(&slices, &claim, Some(&records)));
+        assert_eq!(slices[0].index.build_scripts, [selected]);
+        assert!(!accepts(&slices, &claim, None));
+        assert!(!accepts(&slices[..1], &claim, Some(&records)));
+        let changes: &[fn(&mut stow_types::records::BuildRecords)] = &[
+            |r| r.artifacts[0].output_instance = None,
+            |r| r.artifacts[0].output_instance = Some("c".repeat(64)),
+            |r| r.artifacts[0].unit_shape.invocation = UnitInvocation::Native,
+            |r| r.artifacts[0].bundle_digest = stow_types::registry::sha256_digest(b"superseded"),
+            |r| r.artifacts[0].emit.clear(),
+            |r| r.artifacts[0].artifact_kind = ArtifactKind::Rlib,
+            |r| r.provisional = true,
+            |r| r.rustc_full_version = None,
+        ];
+        for change in changes {
+            let mut invalid = records.clone();
+            change(&mut invalid);
+            assert!(!accepts(&slices, &claim, Some(&invalid)));
+        }
+        let owner = std::sync::Arc::make_mut(&mut slices[1].index);
+        let output = owner.outputs.scripts[&task.task_id][&claim.compile_key].clone();
+        owner
+            .outputs
+            .missing
+            .entry(task.task_id.clone())
+            .or_default()
+            .insert(claim.compile_key.clone(), output);
+        assert!(!accepts(&slices, &claim, Some(&records)));
+    }
+
     #[test]
     fn a_replacement_digest_cannot_vouch_for_a_consumed_bundle() {
         use crate::consume::test_support::{index_slice, itoa_row, twin_row, twinned_host_task};
@@ -1185,8 +1550,13 @@ pub mod tests {
         let closure = closure(&[("serde", "1.0.229"), ("itoa", "1.0.18")]);
         let task = twinned_host_task();
         let current = [index_slice(vec![twin_row(), new])];
-        super::validate_consumed_claims(&task, &closure, &claims, &current)
-            .expect_err("old dependency vouched for by different bundle bytes");
+        super::validate_consumed_claims(
+            &task,
+            &closure,
+            &claims,
+            &ClaimIndex::new(&current, stow_types::records::Withdrawals::default()),
+        )
+        .expect_err("old dependency vouched for by different bundle bytes");
     }
 
     /// #1415 result A: the pinned twin's unit is claimed and the twin's own
@@ -1201,18 +1571,21 @@ pub mod tests {
         let task = twinned_host_task();
         let slices = [index_slice(vec![
             itoa_row(),
-            twin_row(),
             serde_row(UnitSide::Host, vec!["itoa-1.0.17-unpinned".to_owned()]),
             serde_row(UnitSide::Target, vec!["bytes-1.11.0-unpinned".to_owned()]),
+            twin_row(),
         ])];
         let closure = closure(&[("serde", "1.0.229"), ("itoa", "1.0.18")]);
-        super::validate_consumed_claims(
+        let index = ClaimIndex::new(&slices, stow_types::records::Withdrawals::default());
+        let inputs = super::validate_consumed_claims(
             &task,
             &closure,
             &[claim_for(&twin_row()), claim_for(&itoa_row())],
-            &slices,
+            &index,
         )
         .expect("a claim vouched by a node of the pinned subtree stands");
+        assert_eq!(inputs[0].1, &twin_row());
+        assert_eq!(inputs[1].1, &itoa_row());
     }
 
     /// #1415 result B: the task's own unit's key, published by a target
@@ -1229,9 +1602,13 @@ pub mod tests {
 
         let unpinned = serde_row(UnitSide::Target, vec!["bytes-1.11.0-unpinned".to_owned()]);
         let slices = [index_slice(vec![itoa_row(), unpinned.clone()])];
-        let error =
-            super::validate_consumed_claims(&task, &closure, &[claim_for(&unpinned)], &slices)
-                .expect_err("a row of a node the task does not pin cannot vouch");
+        let error = super::validate_consumed_claims(
+            &task,
+            &closure,
+            &[claim_for(&unpinned)],
+            &ClaimIndex::new(&slices, stow_types::records::Withdrawals::default()),
+        )
+        .expect_err("a row of a node the task does not pin cannot vouch");
         assert!(
             error
                 .to_string()
@@ -1241,8 +1618,13 @@ pub mod tests {
 
         let own = own_row();
         let slices = [index_slice(vec![itoa_row(), own.clone()])];
-        let error = super::validate_consumed_claims(&task, &closure, &[claim_for(&own)], &slices)
-            .expect_err("the task's own unit is never served to it");
+        let error = super::validate_consumed_claims(
+            &task,
+            &closure,
+            &[claim_for(&own)],
+            &ClaimIndex::new(&slices, stow_types::records::Withdrawals::default()),
+        )
+        .expect_err("the task's own unit is never served to it");
         assert!(
             error
                 .to_string()

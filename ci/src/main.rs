@@ -408,22 +408,21 @@ struct PriorBuild {
     complete: bool,
 }
 
-async fn published_manifest(
-    task: &BuildTaskPayload,
+async fn signed_marker(
+    rustc: &str,
+    task_id: &str,
     session: &stow_oci::RegistrySession,
     trust: &stow_oci::verify::Trust,
-    current_full_version: &str,
-    current_provisional: bool,
-) -> stow_types::error::Result<Option<PriorBuild>> {
-    let tag = stow_types::records::published_tag(task.rustc_version.as_str(), &task.task_id);
+) -> stow_types::error::Result<Option<stow_oci::PulledRecords>> {
+    let tag = stow_types::records::published_tag(rustc, task_id);
     let reference = session.reference(&tag)?;
     let Some(published) = stow_oci::pull_optional_records_by_tag(session, &tag).await? else {
         return Ok(None);
     };
-    if published.task_id != task.task_id {
+    if published.task_id != task_id {
         return Err(stow_types::stow_error!(
             "published marker {reference} does not name a records artifact for {}",
-            task.task_id
+            task_id
         ));
     }
     // Every reader verifies the signature before trusting a row: the
@@ -433,14 +432,24 @@ async fn published_manifest(
     let build_identity =
         stow_oci::verify::ReleaseIdentity::new(stow_types::trusted_builder::TrustedWorkflow::BUILD);
     let repository = format!("{}/{}", reference.registry(), reference.repository());
-    if !published.verify_marker(
-        trust,
-        &repository,
-        task.rustc_version.as_str(),
-        &build_identity,
-    ) {
+    if !published.verify_marker(trust, &repository, rustc, &build_identity) {
         return Ok(None);
     }
+    Ok(Some(published))
+}
+
+async fn published_manifest(
+    task: &BuildTaskPayload,
+    session: &stow_oci::RegistrySession,
+    trust: &stow_oci::verify::Trust,
+    current_full_version: &str,
+    current_provisional: bool,
+) -> stow_types::error::Result<Option<PriorBuild>> {
+    let Some(published) =
+        signed_marker(task.rustc_version.as_str(), &task.task_id, session, trust).await?
+    else {
+        return Ok(None);
+    };
     if !marker_matches_build(
         &published.records,
         current_full_version,
@@ -669,6 +678,13 @@ async fn publish(
         input_dir,
         &task::cargo_home()?,
         prior.as_ref().map(|p| &p.published.records),
+        |id: String| async move {
+            Ok(
+                signed_marker(task.rustc_version.as_str(), &id, session, trust)
+                    .await?
+                    .map(|m| m.records),
+            )
+        },
     )
     .await?;
     let upload_outcome =
@@ -722,11 +738,16 @@ async fn publish(
 /// production would have accepted. `cargo_home` is the cargo home the
 /// closure resolves in: the job's own for `publish`, the runner's for the
 /// local CI.
-async fn validated_build_output(
+async fn validated_build_output<
+    F: std::future::Future<
+            Output = stow_types::error::Result<Option<stow_types::records::BuildRecords>>,
+        >,
+>(
     task: &BuildTaskPayload,
     input_dir: &std::path::Path,
     cargo_home: &std::path::Path,
     previous: Option<&stow_types::records::BuildRecords>,
+    marker: impl Fn(String) -> F,
 ) -> stow_types::error::Result<(
     stage::BuildOutput,
     validate::ScriptRepairs,
@@ -777,19 +798,40 @@ async fn validated_build_output(
         .map_err(|error| error.wrap_err("fetch index slices to verify consumed artifact claims"))?;
         (Some(config), slices)
     };
-    let repairs = validate::validate_plan(
+    let mut evidence =
+        validate::ClaimIndex::new(&index_slices, stow_types::records::Withdrawals::load()?);
+    if let Some(config) = &config {
+        evidence
+            .resolve_scripts(
+                &output.consumed,
+                &verified.full_version,
+                provisional,
+                marker,
+                |target| {
+                    consume::confirmed_slice(
+                        config,
+                        target,
+                        task.rustc_version.as_str(),
+                        provisional,
+                        &verified.full_version,
+                    )
+                },
+            )
+            .await?;
+    }
+    let (repairs, rows) = validate::validate_plan(
         task,
         &output.task,
         &output.plan,
         &closure,
         &output.consumed,
-        &index_slices,
+        &evidence,
         &output.programs,
     )?;
     let retained = if let Some(config) = config {
         let candidates = repair::candidates(task, &output.plan, previous, &index_slices)?;
         let (inputs, siblings) = futures_util::try_join!(
-            consume::verified_inputs(&config, task, &output.consumed, &index_slices),
+            consume::verified_rows(&config, task, rows),
             consume::verified_rows(&config, task, candidates.iter().map(|c| c.row).collect())
         )?;
         validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
