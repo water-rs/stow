@@ -105,32 +105,8 @@ fn select<'a>(
 /// Compare the signed input bindings after `bind_outputs` has replaced
 /// untrusted claims. Only output hashes, size and elapsed time may change.
 fn same_inputs(plan: &PlannedArtifact, old: &ArtifactBlobConfig) -> Result<bool> {
-    Ok(old.compile_key == plan.compile_key
-        && old.crate_name == plan.crate_name
-        && old.crate_version == plan.crate_version
-        && old.c_metadata == plan.c_metadata
-        && old.extra_filename == plan.extra_filename
-        && old.target == plan.target
-        && old.rustc_version == plan.rustc_version
-        && old.features_json == plan.features_json
-        && old.dependency_c_metadata_json == plan.dependency_c_metadata_json
-        && old.dependency_identity == plan.dependency_identity()?
-        && old.dependency_compile_keys_json == plan.dependency_compile_keys_json
-        && old.profile == plan.profile
-        && old.emit == plan.emit
-        && old.kind == plan.kind
-        && old.crate_types == plan.crate_types
-        && old.native == plan.native
-        && old.env_deps == plan.env_deps
-        && old.native_archive.is_none()
-        && old
-            .outputs
-            .iter()
-            .map(|f| (&f.file_name, &f.media_type))
-            .eq(plan
-                .outputs
-                .iter()
-                .map(|o| (&o.bundle_file.file_name, &o.bundle_file.media_type))))
+    Ok(old.dependency_identity == plan.dependency_identity()?
+        && crate::validate::same_compiler_inputs(plan, old))
 }
 
 pub fn retain(
@@ -168,7 +144,7 @@ pub fn retain(
 mod tests {
     use super::*;
     use crate::consume::test_support::{index_slice, mark_script_missing};
-    use crate::validate::tests::{nix_task, own_libraries, records_for};
+    use crate::validate::tests::{config, nix_task, own_libraries, records_for};
     use std::sync::Arc;
     use stow_types::public_cache::ExplicitSpelling;
 
@@ -195,32 +171,6 @@ mod tests {
         mark_script_missing(&mut slice, &task.task_id, &plans[1].compile_key);
         Arc::make_mut(&mut slice.index).outputs.scripts.clear();
         (task, plans, prior, slice)
-    }
-
-    fn config(p: &PlannedArtifact) -> ArtifactBlobConfig {
-        ArtifactBlobConfig {
-            compile_key: p.compile_key.clone(),
-            crate_name: p.crate_name.clone(),
-            crate_version: p.crate_version.clone(),
-            c_metadata: p.c_metadata.clone(),
-            extra_filename: p.extra_filename.clone(),
-            target: p.target.clone(),
-            rustc_version: p.rustc_version.clone(),
-            features_json: p.features_json.clone(),
-            dependency_c_metadata_json: p.dependency_c_metadata_json.clone(),
-            dependency_identity: p.dependency_identity().unwrap(),
-            dependency_compile_keys_json: p.dependency_compile_keys_json.clone(),
-            profile: p.profile.clone(),
-            emit: p.emit.clone(),
-            artifact_size: p.artifact_size,
-            compile_millis: p.compile_millis,
-            kind: p.kind.clone(),
-            crate_types: p.crate_types.clone(),
-            outputs: p.outputs.iter().map(|o| o.bundle_file.clone()).collect(),
-            native: p.native.clone(),
-            env_deps: p.env_deps.clone(),
-            native_archive: None,
-        }
     }
 
     #[test]
