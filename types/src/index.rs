@@ -333,6 +333,20 @@ const fn is_zero_u64(value: &u64) -> bool {
 }
 
 impl ArtifactIndexRow {
+    /// Tie-breaker for eligible rows after the caller has applied unit
+    /// preferences and any required dependency instance. A host build
+    /// can also pin its target twin. Prefer the output a target-only
+    /// consumer can see, then a stable instance, so repackaging identical
+    /// files cannot change which bytes a new parent binds.
+    #[must_use]
+    pub fn output_preference(&self) -> (bool, Option<&str>, &str) {
+        (
+            self.unit_shape.side == crate::public_cache::UnitSide::Target,
+            self.output_instance.as_deref(),
+            &self.bundle_digest,
+        )
+    }
+
     /// The Merkle dependency digest of the dependency subgraph the
     /// artifact was built under (stow#588) — the node's context key,
     /// derived from the carried child task ids so a row can never hold
