@@ -3527,10 +3527,10 @@ libfoo.d: src/lib.rs\n\
             assert!(!excluded(build, without_metadata, features));
         }
         assert!(!excluded(build, &format!("{version}-rc.1"), features));
-        let other_target = if name == "libnghttp2-sys" {
-            "aarch64-unknown-linux-gnu"
-        } else if name == "libz-ng-sys" {
+        let other_target = if name == "libz-ng-sys" {
             "x86_64-pc-windows-msvc"
+        } else if name == "libnghttp2-sys" {
+            "aarch64-unknown-linux-gnu"
         } else {
             "x86_64-unknown-linux-gnu"
         };
