@@ -118,15 +118,15 @@ impl Tally {
     }
 }
 
-/// The head entry the last admission pass could not fit: its lane and
-/// the increment it needed against the most room the graph could make.
+/// The head entry the last admission pass could not fit. Keep counts,
+/// since a completion can free a slot without releasing an arena chunk.
 /// In memory only — a wake re-reads the head once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blocked {
     /// The lane whose head it is.
     pub lane: Lane,
-    /// The bytes the entry would have added.
-    pub increment: u64,
+    /// What the entry would have added at the last read.
+    pub(super) growth: super::graph::Growth,
 }
 
 #[derive(skyzen::FromRow)]

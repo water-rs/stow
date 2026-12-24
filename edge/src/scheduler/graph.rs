@@ -71,7 +71,7 @@ pub struct MissingBoundClaim {
 
 pub use node::RunCompletion;
 use node::{Extra, FIRST_ATTEMPT, Flags, Lane, NO_STATE, Node, State, Status};
-pub(super) use occupancy::{ResidentCounts, Room};
+pub(super) use occupancy::{Growth, ResidentCounts, Room};
 pub use published::{
     Fetched, PublishedNeeds, PublishedRow, PublishedSource, ReadSource, slice_column,
 };
@@ -2054,6 +2054,11 @@ impl Graph {
                 report.merged += 1;
             }
         }
+        // An earlier lane or a retained repair can supply nodes, interned
+        // strings or state slots the waiting head no longer needs to add.
+        if !fresh.is_empty() || report.inserted != 0 {
+            self.backlog_blocked = None;
+        }
         if lane == Lane::Human {
             // Human-lane spend folds in here so replay re-charges
             // identically: a human-source merge pays one task per
@@ -2739,7 +2744,17 @@ impl Graph {
                 self.published_ids -= 1;
             }
         }
-        let Some(ix) = self.find_key(key) else {
+        let held = self.find_key(key);
+        // A new shape for an absent or retained published node can save
+        // one rebuild slot. Keep a lower bound until the next exact read.
+        // A queued node already has a slot, so settling it costs no read.
+        if mask & !old != 0
+            && held.is_none_or(|ix| self.node(ix).status == Status::Published)
+            && let Some(blocked) = &mut self.backlog_blocked
+        {
+            blocked.growth.stateful = blocked.growth.stateful.saturating_sub(1);
+        }
+        let Some(ix) = held else {
             return 0;
         };
         let mut flips = 0;
@@ -5113,7 +5128,7 @@ impl Graph {
         let lane = self.backlog.first_lane()?;
         if let Some(blocked) = self.backlog_blocked
             && blocked.lane == lane
-            && !settings.admits(Room::of(self).reusable_resident(), blocked.increment)
+            && Room::of(self).take(settings, blocked.growth).is_err()
         {
             return None;
         }
@@ -9515,7 +9530,7 @@ pub(super) mod tests {
         assert_eq!(graph.counts[Status::Free.index()], 1_200);
         assert_eq!(graph.free_edges, 600);
 
-        let reusable = Room::of(&graph).reusable_resident();
+        let reusable = Room::of(&graph).reusable_counts().bytes();
         let resident = graph.resident_bytes();
         assert!(reusable < resident, "{reusable} < {resident}");
         let growth = occupancy::Growth {
