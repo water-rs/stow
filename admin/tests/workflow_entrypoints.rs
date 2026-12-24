@@ -1992,6 +1992,18 @@ fn operations_installs_and_checks_the_compiler_only_for_resolves() {
 }
 
 #[test]
+fn conditions_after_failure_require_an_explicit_status_check() {
+    let ctx = actions_ctx();
+    let selected = |condition| support::eval_if(Some(condition), &ctx, Status::Failed);
+    assert!(!selected("'failure()' == 'failure()'"));
+    assert!(!selected("success()"));
+    assert!(selected("${{ failure() && !cancelled() }}"));
+    assert!(selected("always()"));
+    assert!(selected("'run' || failure()"));
+    assert_eq!(substitute("${{ 'run' }}", &ctx, Status::Failed), "run");
+}
+
+#[test]
 fn operations_refuses_a_respin_or_ambiguous_version_before_submission() {
     for argv in [
         r#"["submit","--rustc-version","1.99.0"]"#,
