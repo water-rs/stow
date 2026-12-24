@@ -149,7 +149,7 @@ pub async fn run(
             (None, Some("slow_down")) => {
                 interval = answer
                     .interval
-                    .map_or(interval + Duration::from_secs(5), Duration::from_secs);
+                    .map_or_else(|| interval + Duration::from_secs(5), Duration::from_secs);
             }
             (None, error) => {
                 return Err(stow_error!(

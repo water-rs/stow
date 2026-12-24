@@ -326,7 +326,7 @@ mod tests {
 
         let mut held = Vec::new();
         for _ in 0..MAX_OUTBOUND_INFLIGHT {
-            let mut acquire = Box::pin(pool.slot());
+            let mut acquire = std::pin::pin!(pool.slot());
             match acquire.as_mut().poll(&mut noop_cx) {
                 Poll::Ready(permit) => held.push(permit),
                 Poll::Pending => panic!("slot must be free below the cap"),
@@ -342,7 +342,7 @@ mod tests {
         let woke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let waker = Waker::from(std::sync::Arc::new(Flag(woke.clone())));
         let mut cx = Context::from_waker(&waker);
-        let mut live = Box::pin(pool.slot());
+        let mut live = std::pin::pin!(pool.slot());
         assert!(live.as_mut().poll(&mut cx).is_pending());
 
         drop(held.pop().expect("held slot"));
@@ -365,7 +365,7 @@ mod tests {
 
         let mut held = Vec::new();
         for _ in 0..MAX_OUTBOUND_INFLIGHT {
-            let mut acquire = Box::pin(busy.slot());
+            let mut acquire = std::pin::pin!(busy.slot());
             match acquire.as_mut().poll(&mut noop_cx) {
                 Poll::Ready(permit) => held.push(permit),
                 Poll::Pending => panic!("slot must be free below the cap"),
@@ -383,7 +383,7 @@ mod tests {
 
         // A fresh pool is a different invocation — its slots are free.
         let other_invocation = OutboundPool::new();
-        let mut independent = Box::pin(other_invocation.slot());
+        let mut independent = std::pin::pin!(other_invocation.slot());
         assert!(
             independent.as_mut().poll(&mut noop_cx).is_ready(),
             "another invocation's pool must not queue behind this one"
@@ -392,7 +392,7 @@ mod tests {
         // Once the held permits drop, this invocation's pool frees again.
         drop(shared);
         drop(held);
-        let mut freed = Box::pin(busy.slot());
+        let mut freed = std::pin::pin!(busy.slot());
         assert!(freed.as_mut().poll(&mut noop_cx).is_ready());
     }
 
@@ -430,7 +430,7 @@ mod tests {
 
         let mut held = Vec::new();
         for _ in 0..MAX_OUTBOUND_INFLIGHT {
-            let mut acquire = Box::pin(pool.slot());
+            let mut acquire = std::pin::pin!(pool.slot());
             match acquire.as_mut().poll(&mut noop_cx) {
                 Poll::Ready(permit) => held.push(permit),
                 Poll::Pending => panic!("slot must be free below the cap"),
@@ -440,11 +440,11 @@ mod tests {
         let woke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let waker = Waker::from(std::sync::Arc::new(Flag(woke.clone())));
         let mut cx = Context::from_waker(&waker);
-        let mut queued = Box::pin(pool.slot());
+        let mut queued = std::pin::pin!(pool.slot());
         assert!(queued.as_mut().poll(&mut cx).is_pending());
 
         // The holder releases mid-poll — the waiter is woken, never run inline.
-        let mut release = Box::pin(ReleaseInsidePoll { permit: held.pop() });
+        let mut release = std::pin::pin!(ReleaseInsidePoll { permit: held.pop() });
         assert!(release.as_mut().poll(&mut noop_cx).is_ready());
         assert!(
             woke.load(std::sync::atomic::Ordering::SeqCst),
@@ -482,14 +482,14 @@ mod tests {
 
         let mut held = Vec::new();
         for _ in 0..MAX_OUTBOUND_INFLIGHT {
-            let mut acquire = Box::pin(pool.slot());
+            let mut acquire = std::pin::pin!(pool.slot());
             match acquire.as_mut().poll(&mut noop_cx) {
                 Poll::Ready(permit) => held.push(permit),
                 Poll::Pending => panic!("slot must be free below the cap"),
             }
         }
 
-        let mut front = Box::pin(WaitAndRelease {
+        let mut front = std::pin::pin!(WaitAndRelease {
             acquire: Box::pin(pool.slot()),
             held: held.pop(),
         });
@@ -507,7 +507,7 @@ mod tests {
 
         // And with the pool again full, a fresh waiter queues — nothing
         // was stranded by the mid-poll release.
-        let mut tail = Box::pin(pool.slot());
+        let mut tail = std::pin::pin!(pool.slot());
         assert!(tail.as_mut().poll(&mut noop_cx).is_pending());
         drop(held.pop());
         assert!(tail.as_mut().poll(&mut noop_cx).is_ready());

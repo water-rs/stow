@@ -37,7 +37,7 @@ impl FeatureSet {
 
     /// Whether the set contains no features.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 

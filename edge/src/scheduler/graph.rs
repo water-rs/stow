@@ -770,7 +770,7 @@ pub struct ClaimPass {
 impl ClaimPass {
     /// Whether the pass took nothing — nothing to mint or log.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.claims.is_empty() && self.refusals.is_empty() && self.generations.is_empty()
     }
 }
@@ -1126,7 +1126,7 @@ impl Graph {
     }
 
     /// Whether any node is dispatchable (immediately ready or time-deferred).
-    pub(super) fn has_ready(&self) -> bool {
+    pub(super) const fn has_ready(&self) -> bool {
         !(self.ready.is_empty()
             && self.ready_macos.is_empty()
             && self.deferred.is_empty()

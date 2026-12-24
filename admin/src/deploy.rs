@@ -221,7 +221,7 @@ const CANARY_THRESHOLDS: &[MetricSpec<CanarySample>] = &[
         },
         extract: |sample| {
             let worker = sample.worker?;
-            (worker.requests > 0.0).then(|| worker.errors / worker.requests)
+            (worker.requests > 0.0).then_some(worker.errors / worker.requests)
         },
     },
     MetricSpec {
@@ -273,7 +273,7 @@ const CANARY_THRESHOLDS: &[MetricSpec<CanarySample>] = &[
         },
         extract: |sample| {
             let metrics = sample.do_invocations?;
-            (metrics.requests > 0.0).then(|| metrics.errors / metrics.requests)
+            (metrics.requests > 0.0).then_some(metrics.errors / metrics.requests)
         },
     },
     MetricSpec {
@@ -285,7 +285,7 @@ const CANARY_THRESHOLDS: &[MetricSpec<CanarySample>] = &[
         },
         extract: |sample| {
             let metrics = sample.do_invocations?;
-            (metrics.requests > 0.0).then(|| metrics.wall_us / metrics.requests)
+            (metrics.requests > 0.0).then_some(metrics.wall_us / metrics.requests)
         },
     },
 ];
@@ -300,7 +300,9 @@ const PROMOTED_THRESHOLDS: &[MetricSpec<PromotedSample>] = &[
             max_ratio: 1.25,
             max_abs_delta: 50_000.0,
         },
-        extract: |sample| (sample.do_requests > 0.0).then(|| sample.do_cpu_us / sample.do_requests),
+        extract: |sample| {
+            (sample.do_requests > 0.0).then_some(sample.do_cpu_us / sample.do_requests)
+        },
     },
     MetricSpec {
         name: "durable object rows read",
@@ -310,7 +312,7 @@ const PROMOTED_THRESHOLDS: &[MetricSpec<PromotedSample>] = &[
             max_abs_delta: 1.0,
         },
         extract: |sample| {
-            (sample.do_requests > 0.0).then(|| sample.do_rows_read / sample.do_requests)
+            (sample.do_requests > 0.0).then_some(sample.do_rows_read / sample.do_requests)
         },
     },
     MetricSpec {
@@ -321,7 +323,7 @@ const PROMOTED_THRESHOLDS: &[MetricSpec<PromotedSample>] = &[
             max_abs_delta: 0.5,
         },
         extract: |sample| {
-            (sample.do_requests > 0.0).then(|| sample.do_rows_written / sample.do_requests)
+            (sample.do_requests > 0.0).then_some(sample.do_rows_written / sample.do_requests)
         },
     },
 ];
