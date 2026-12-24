@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.1](https://github.com/water-rs/stow/compare/v0.32.0...v0.32.1) - 2026-12-24
+
+### Fixed
+
+- *(types)* preserve the Cargo library name across wrapper dependency kinds
+- *(stow-build)* resolve signed dependency pins before staging competing bundles
+
 ## [0.32.0](https://github.com/water-rs/stow/compare/v0.31.4...v0.32.0) - 2026-12-23
 
 ### Fixed
