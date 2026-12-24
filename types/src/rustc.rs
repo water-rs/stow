@@ -1531,6 +1531,8 @@ fn conflicting_arborium_grammar(package: &str) -> bool {
 }
 
 impl LibraryBuild<'_> {
+    const WIN_X64: &'static str = "x86_64-pc-windows-msvc";
+
     // Only the observed dev captures. Keep compiler-independent rules separate.
     pub(crate) fn affected(self, package: &str) -> bool {
         self.rustc_version == "1.100.1"
@@ -1541,7 +1543,7 @@ impl LibraryBuild<'_> {
                 {
                     true
                 }
-                ("x86_64-pc-windows-msvc", false) => {
+                (Self::WIN_X64, false) => {
                     package.starts_with("arborium-")
                         || matches!(
                             package,
@@ -1670,7 +1672,6 @@ impl LibraryBuild<'_> {
                 Some("produces unshareable generated inputs")
             }
             (WIN | WIN_X64, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
-            | (WIN_X64, false, "secp256k1-sys", "0.10.1", ["alloc", "recovery", "std"])
             | (WIN, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
             | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
             | (
@@ -1716,6 +1717,7 @@ impl LibraryBuild<'_> {
             | (MAC, false, "libssh2-sys", "0.3.4", [])
             | (MAC | IOS | LINUX_ARM64 | LINUX_X64, false, "libz-ng-sys", "1.1.33", [])
             | (LINUX_ARM64 | LINUX_X64, _, "libnghttp2", "1.68.0", [])
+            | (Self::WIN_X64, false, "secp256k1-sys", "0.10.1", ["alloc", "recovery", "std"])
             | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
             | (
                 IOS | SIM | ANDROID_ARM64,
