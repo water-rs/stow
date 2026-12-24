@@ -1580,6 +1580,7 @@ impl LibraryBuild<'_> {
                     matches!(
                         package,
                         "aws-lc-sys"
+                            | "libdbus-sys"
                             | "libz-ng-sys"
                             | "libnghttp2-sys"
                             | "librocksdb-sys"
@@ -1846,7 +1847,7 @@ impl LibraryBuild<'_> {
             )
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (
-                LINUX_ARM64,
+                LINUX_ARM64 | LINUX_X64,
                 false,
                 "libdbus-sys",
                 "0.2.7",
@@ -3738,7 +3739,8 @@ libfoo.d: src/lib.rs\n\
             "aarch64-unknown-linux-gnu"
         } else if name == "libz-sys" && features == r#"["static","libc"]"# {
             "aarch64-linux-android"
-        } else if matches!(name, "libz-ng-sys" | "pg_query") || (host_side && name == "libgit2-sys")
+        } else if matches!(name, "libdbus-sys" | "libz-ng-sys" | "pg_query")
+            || (host_side && name == "libgit2-sys")
         {
             "x86_64-pc-windows-msvc"
         } else if matches!(name, "libnghttp2-sys" | "librocksdb-sys" | "whisper-rs-sys") {
@@ -3766,14 +3768,16 @@ libfoo.d: src/lib.rs\n\
 
     #[test]
     fn native_capture_conflicts_keep_adjacent_dev_units_eligible() {
-        check_capture_scope(
-            "aarch64-unknown-linux-gnu",
-            false,
-            "libdbus-sys",
-            "0.2.7",
-            r#"["vendored","pkg-config","default","cc"]"#,
-            r#"["default","pkg-config"]"#,
-        );
+        for target in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+            check_capture_scope(
+                target,
+                false,
+                "libdbus-sys",
+                "0.2.7",
+                r#"["vendored","pkg-config","default","cc"]"#,
+                r#"["default","pkg-config"]"#,
+            );
+        }
         check_capture_scope(
             "x86_64-unknown-linux-gnu",
             false,
