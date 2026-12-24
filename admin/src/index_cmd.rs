@@ -42,7 +42,7 @@ use stow_types::index::{
     ARTIFACT_INDEX_FORMAT_VERSION, ArtifactIndex, ArtifactIndexHeader, ArtifactIndexRow,
     IndexChannel, IndexDecodeError, LookupIndex, content_sha256,
 };
-use stow_types::public_cache::UnitShape;
+use stow_types::public_cache::{UnitInvocation, UnitShape};
 use stow_types::records::{parse_records_tag, record_to_index_row};
 use stow_types::registry::{CacheRepository, cache_repository, sha256_digest};
 use stow_types::stow_error;
@@ -1186,7 +1186,7 @@ fn validate_export_options(
 
 #[derive(Default)]
 struct FoldedDelta {
-    script_rows: BTreeMap<(String, String), (TargetTriple, ArtifactIndexRow)>,
+    script_rows: BTreeMap<(String, String, UnitInvocation), (TargetTriple, ArtifactIndexRow)>,
     new_rows: BTreeMap<(TargetTriple, WireRustcVersion), RowsByIdentity>,
     new_folded: BTreeMap<(TargetTriple, WireRustcVersion), BTreeSet<String>>,
     shared_tags: BTreeMap<String, Vec<String>>,
@@ -1282,7 +1282,11 @@ impl FoldedDelta {
                         },
                     );
                 self.script_rows.insert(
-                    (record.compile_key.clone(), record.bundle_digest.clone()),
+                    (
+                        record.compile_key.clone(),
+                        record.bundle_digest.clone(),
+                        record.unit_shape.invocation,
+                    ),
                     (record.target.clone(), record_to_index_row(record)),
                 );
             } else {
@@ -1350,7 +1354,7 @@ impl FoldedDelta {
         prev: &BTreeMap<(TargetTriple, WireRustcVersion), PrevSlice>,
         reset: &BTreeSet<(TargetTriple, WireRustcVersion)>,
         policy: &stow_types::records::Withdrawals,
-    ) -> BTreeMap<String, (String, String)> {
+    ) -> BTreeMap<String, (String, String, UnitInvocation)> {
         let mut winners = BTreeMap::new();
         let mut owners = BTreeMap::new();
         let previous = prev.iter().filter(|(key, _)| !reset.contains(*key));
@@ -1370,6 +1374,7 @@ impl FoldedDelta {
                 let candidate = (
                     stow_types::records::task_id_hash(task),
                     output.bundle_digest.clone(),
+                    output.invocation,
                 );
                 let selected = winners
                     .entry(key.clone())
@@ -1384,7 +1389,9 @@ impl FoldedDelta {
             for row in &slice.index.build_scripts {
                 if winners
                     .get(&row.compile_key)
-                    .is_some_and(|(_, digest)| digest == &row.bundle_digest)
+                    .is_some_and(|(_, digest, invocation)| {
+                        digest == &row.bundle_digest && *invocation == row.unit_shape.invocation
+                    })
                     && !policy.excludes_row(row)
                 {
                     winners.remove(&row.compile_key);
@@ -1417,10 +1424,10 @@ impl FoldedDelta {
         let policy = options.withdrawals.unwrap_or(&empty);
         let winners = self.script_changes(prev, reset, policy);
         let mut missing = BTreeSet::new();
-        for (key, (hash, digest)) in &winners {
+        for (key, (hash, digest, invocation)) in &winners {
             if !self
                 .script_rows
-                .contains_key(&(key.clone(), digest.clone()))
+                .contains_key(&(key.clone(), digest.clone(), *invocation))
             {
                 missing.insert(hash.as_str());
             }
@@ -1452,25 +1459,31 @@ impl FoldedDelta {
                 for record in &records.artifacts {
                     if record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript
                         && !policy.excludes_record(record)
-                        && winners
-                            .get(&record.compile_key)
-                            .is_some_and(|(owner, digest)| {
-                                owner == hash && digest == &record.bundle_digest
-                            })
+                        && winners.get(&record.compile_key).is_some_and(
+                            |(owner, digest, invocation)| {
+                                owner == hash
+                                    && digest == &record.bundle_digest
+                                    && *invocation == record.unit_shape.invocation
+                            },
+                        )
                     {
                         script_owner(tag, &records)?;
                         self.script_rows.insert(
-                            (record.compile_key.clone(), record.bundle_digest.clone()),
+                            (
+                                record.compile_key.clone(),
+                                record.bundle_digest.clone(),
+                                record.unit_shape.invocation,
+                            ),
                             (record.target.clone(), record_to_index_row(record)),
                         );
                     }
                 }
             }
         }
-        for (key, (hash, digest)) in winners {
+        for (key, (hash, digest, invocation)) in winners {
             let (host, row) = self
                 .script_rows
-                .remove(&(key.clone(), digest))
+                .remove(&(key.clone(), digest, invocation))
                 .ok_or_else(|| stow_error!("no signed build script for {key} from task {hash}"))?;
             fold_row(self.new_rows.entry((host, rustc.clone())).or_default(), row)?;
         }
@@ -4443,6 +4456,46 @@ mod tests {
             semantic_rows(&index).unwrap()
         );
         assert_eq!(delta_slice(next, repaired).unwrap().added.len(), 1);
+    }
+
+    #[test]
+    fn a_script_with_the_same_digest_must_match_the_winning_invocation() {
+        let rustc = WireRustcVersion::parse(RUSTC).unwrap();
+        let lib = shared_unit_record(&["left"]);
+        let tag = owner_tag(&lib);
+        let native = record_for_target(TARGET, "bbbb2222", ArtifactKind::BuildScript, "serde");
+        let mut explicit = native.clone();
+        explicit.unit_shape.invocation = UnitInvocation::Target;
+        assert_ne!(native.unit_shape.invocation, explicit.unit_shape.invocation);
+        let before = block_on(export_pass(
+            std::slice::from_ref(&tag),
+            pull_no_prev(),
+            pull_records_by_tag(BTreeMap::from([(
+                tag.clone(),
+                vec![lib.clone(), native.clone(), explicit.clone()],
+            )])),
+            false,
+            &rustc,
+        ))
+        .unwrap();
+        let mut host = target_slice(&before).index.clone();
+        assert_eq!(host.build_scripts, [record_to_index_row(&explicit)]);
+        host.build_scripts[0] = record_to_index_row(&native);
+        let replay = |rows| {
+            block_on(export_pass(
+                &[folded_tag(TARGET, RUSTC)],
+                pull_only_prev(host.clone(), [tag.clone()].into()),
+                pull_records_by_tag(BTreeMap::from([(tag.clone(), rows)])),
+                false,
+                &rustc,
+            ))
+        };
+        let repaired = replay(vec![lib.clone(), explicit.clone(), native.clone()]).unwrap();
+        assert_eq!(
+            target_slice(&repaired).index.build_scripts,
+            [record_to_index_row(&explicit)]
+        );
+        assert!(replay(vec![lib, native]).is_err());
     }
 
     #[test]
