@@ -1026,7 +1026,7 @@ fn normal_and_proc_macro_sides_split() {
 /// `cfg(unix)` dep and a `cfg(target_family = "wasm")` dep. Resolved
 /// for wasm32 at the root's `edition`, returns `b`'s `Lib` units —
 /// one per side (stow#697).
-fn dual_use_bs_lib_units(edition: &str) -> Vec<StowUnit> {
+fn dual_use_bs_lib_units(edition: &str, config: &Value) -> Vec<StowUnit> {
     let work = tempfile::tempdir().unwrap();
     let reg = work.path().join("registry");
     std::fs::create_dir_all(&reg).unwrap();
@@ -1040,6 +1040,7 @@ fn dual_use_bs_lib_units(edition: &str) -> Vec<StowUnit> {
         proc_macro: false,
     };
     publish(&reg, &plain("u"));
+    publish(&reg, &plain("project_only"));
     publish(&reg, &plain("w"));
     publish(
         &reg,
@@ -1048,6 +1049,7 @@ fn dual_use_bs_lib_units(edition: &str) -> Vec<StowUnit> {
             version: "1.0.0",
             deps: vec![],
             target_deps: vec![
+                ("cfg(project_flags)", "project_only", "1"),
                 ("cfg(unix)", "u", "1"),
                 ("cfg(target_family = \"wasm\")", "w", "1"),
             ],
@@ -1062,6 +1064,9 @@ fn dual_use_bs_lib_units(edition: &str) -> Vec<StowUnit> {
         &json!({ "b": "1" }),
         &json!({ "b": "1" }),
     );
+    let cargo = manifest.parent().unwrap().join(".cargo");
+    std::fs::create_dir_all(&cargo).unwrap();
+    std::fs::write(cargo.join("config.toml"), toml_document(config)).unwrap();
     let (_home, resolver) = resolver_at(&reg);
     let out = resolver
         .resolve(
@@ -1092,7 +1097,7 @@ fn dep_names(unit: &StowUnit) -> Vec<&str> {
 /// declares the dep, not the feature key's namespace.
 #[test]
 fn a_resolver_one_host_unit_gates_its_platform_deps_on_the_host() {
-    let libs = dual_use_bs_lib_units("2018");
+    let libs = dual_use_bs_lib_units("2018", &json!({}));
     let host = &libs[1];
     let target = &libs[0];
     assert_eq!(host.key.side, StowSide::Host);
@@ -1108,7 +1113,7 @@ fn a_resolver_one_host_unit_gates_its_platform_deps_on_the_host() {
 /// control that already passed before stow#697's fix.
 #[test]
 fn a_resolver_two_host_unit_gates_its_platform_deps_on_the_host() {
-    let libs = dual_use_bs_lib_units("2021");
+    let libs = dual_use_bs_lib_units("2021", &json!({}));
     let host = &libs[1];
     let target = &libs[0];
     assert_eq!(host.key.side, StowSide::Host);
@@ -1117,6 +1122,20 @@ fn a_resolver_two_host_unit_gates_its_platform_deps_on_the_host() {
     assert_eq!(target.key.side, StowSide::Target);
     assert_eq!(target.key.platform, "wasm32-unknown-unknown");
     assert_eq!(dep_names(target), ["w"]);
+}
+
+#[test]
+fn public_probes_ignore_project_rustflags_and_keep_platform_edges() {
+    let flags = json!({"rustflags": ["--cfg", "project_flags"]});
+    for config in [
+        json!({"build": flags}),
+        json!({"target": {"cfg(all())": flags}}),
+        json!({"target": {"wasm32-unknown-unknown": flags}}),
+    ] {
+        let libs = dual_use_bs_lib_units("2021", &config);
+        assert_eq!(dep_names(&libs[0]), ["w"], "{config}");
+        assert_eq!(dep_names(&libs[1]), ["u"], "{config}");
+    }
 }
 
 /// Raw edges preserve Cargo's feature-resolution sides. Native sharing

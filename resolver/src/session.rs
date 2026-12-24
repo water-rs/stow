@@ -325,6 +325,13 @@ impl Resolver {
     fn sanitized_env() -> HashMap<String, String> {
         std::env::vars()
             .filter(|(name, _)| !env_name::starts_with_any(name, &["CARGO", "RUST"]))
+            // Without an explicit value Cargo probes cfgs with the source
+            // project's rustflags. Public builds use their own flags, so
+            // a project-only cfg must not add or remove task edges.
+            .chain(std::iter::once((
+                "CARGO_ENCODED_RUSTFLAGS".to_owned(),
+                String::new(),
+            )))
             .collect()
     }
 
