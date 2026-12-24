@@ -1550,6 +1550,10 @@ impl LibraryBuild<'_> {
                             "aws-lc-sys"
                                 | "blake3"
                                 | "bzip2-sys"
+                                | "cranelift-assembler-x64"
+                                | "esaxx-rs"
+                                | "link-cplusplus"
+                                | "onig_sys"
                                 | "libnghttp2-sys"
                                 | "libsqlite3-sys"
                                 | "libz-sys"
@@ -1719,6 +1723,29 @@ impl LibraryBuild<'_> {
             | (WIN, false, "bzip2-sys", "0.1.13+1.0.8", [])
             | (WIN_X64, _, "bzip2-sys", "0.1.13+1.0.8", [])
             | (WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", ["static"])
+            | (WIN_X64, false, "esaxx-rs", "0.1.10", ["cc", "cpp"])
+            | (WIN_X64, false, "link-cplusplus", "1.0.12", ["default"])
+            | (WIN_X64, false, "onig_sys", "69.9.3", [])
+            | (
+                WIN_X64,
+                false,
+                "ring",
+                "0.17.14",
+                [
+                    "alloc",
+                    "default",
+                    "dev_urandom_fallback",
+                    "std",
+                    "wasm32_unknown_unknown_js",
+                ],
+            )
+            | (
+                WIN_X64,
+                false,
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                ["default" | "experimental", "legacy", "std", "zdict_builder"],
+            )
             | (WIN_X64, false, "lz4-sys", "1.11.1+lz4-1.10.0", [])
             | (WIN | WIN_X64, false, "libz-sys", "1.1.33", ["libc"])
             | (WIN_X64, false, "libz-sys", "1.1.33", ["default", "libc", "stock-zlib"])
@@ -1803,7 +1830,7 @@ impl LibraryBuild<'_> {
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
             | (LINUX_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
-            | (LINUX_ARM64, false, "cranelift-assembler-x64", "0.135.10", [])
+            | (LINUX_ARM64 | Self::WIN_X64, false, "cranelift-assembler-x64", "0.135.10", [])
             | (
                 LINUX_ARM64 | LINUX_X64 | Self::WIN_X64,
                 false,
@@ -3707,6 +3734,43 @@ libfoo.d: src/lib.rs\n\
             );
         }
         for (target, name, version, flags, adjacent) in [
+            (
+                windows,
+                "cranelift-assembler-x64",
+                "0.135.10",
+                r"[]",
+                r#"["fuzz"]"#,
+            ),
+            (
+                windows,
+                "esaxx-rs",
+                "0.1.10",
+                r#"["cc","cpp"]"#,
+                r#"["cc"]"#,
+            ),
+            (windows, "link-cplusplus", "1.0.12", r#"["default"]"#, r"[]"),
+            (windows, "onig_sys", "69.9.3", r"[]", r#"["generate"]"#),
+            (
+                windows,
+                "ring",
+                "0.17.14",
+                r#"["alloc","default","dev_urandom_fallback","std","wasm32_unknown_unknown_js"]"#,
+                r#"["alloc","default","std","wasm32_unknown_unknown_js"]"#,
+            ),
+            (
+                windows,
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                r#"["default","legacy","std","zdict_builder"]"#,
+                r#"["legacy","std","zdict_builder"]"#,
+            ),
+            (
+                windows,
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                r#"["experimental","legacy","std","zdict_builder"]"#,
+                r#"["legacy","std","zdict_builder"]"#,
+            ),
             (
                 windows,
                 "bzip2-sys",
