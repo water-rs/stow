@@ -2240,11 +2240,41 @@ fn index_publish_scopes_concurrency_per_rustc() {
         at(&wf, "jobs.resolve-rustc.if").map(scalar).as_deref(),
         Some("inputs.rustc_version == ''")
     );
+    let publish = at(&wf, "jobs.publish.if").map(scalar).unwrap();
+    let retain = at(&wf, "jobs.retain.if").map(scalar).unwrap();
+    // A partial retention request must enter validation and never publish.
+    for (prefix, writes) in [("", ""), ("a", ""), ("", "1"), ("a", "1")] {
+        let mut ctx = actions_ctx();
+        set_path(&mut ctx, "inputs.retain_prefix", Val::Str(prefix.into()));
+        set_path(&mut ctx, "inputs.retain_writes", Val::Str(writes.into()));
+        let maintenance = !prefix.is_empty() || !writes.is_empty();
+        assert_eq!(
+            support::eval_if(Some(&retain), &ctx, Status::Ok),
+            maintenance
+        );
+        for result in ["success", "skipped", "failure", "cancelled"] {
+            set_path(
+                &mut ctx,
+                "needs.resolve-rustc.result",
+                Val::Str(result.into()),
+            );
+            assert_eq!(
+                support::eval_if(Some(&publish), &ctx, Status::Ok),
+                !maintenance && matches!(result, "success" | "skipped")
+            );
+        }
+    }
     assert_eq!(
-        at(&wf, "jobs.publish.if").map(scalar).as_deref(),
-        Some(
-            "always() && (needs.resolve-rustc.result == 'success' || needs.resolve-rustc.result == 'skipped')"
-        )
+        at(&wf, "jobs.retain.concurrency.group")
+            .map(scalar)
+            .as_deref(),
+        Some("index-publish-${{ inputs.rustc_version }}")
+    );
+    assert_eq!(
+        at(&wf, "jobs.retain.concurrency.cancel-in-progress")
+            .map(scalar)
+            .as_deref(),
+        Some("false")
     );
     assert_eq!(
         at(&wf, "jobs.publish.concurrency.group")

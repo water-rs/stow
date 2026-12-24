@@ -30,6 +30,16 @@ name: Index publish
 on:
   workflow_dispatch:
     inputs:
+      retain_prefix:
+        description: "Only retain existing live bundles with this SHA-256 prefix (one-time, requires rustc_version and retain_writes)"
+        required: false
+        default: ""
+        type: string
+      retain_writes:
+        description: "Shared registry writes per minute reserved for this retention pass"
+        required: false
+        default: ""
+        type: string
       migrate_records:
         description: "Inline existing .sig signatures onto legacy records-* and built-* manifests of the scoped rustc before the export (the one-time run of stow#1627; rerun-safe)"
         required: false
@@ -84,9 +94,51 @@ jobs:
             | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
           echo "rustc_version=$stable_rustc" >> "$GITHUB_OUTPUT"
 
+  retain:
+    if: inputs.retain_prefix != '' || inputs.retain_writes != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    timeout-minutes: 30
+    concurrency:
+      group: index-publish-${{ inputs.rustc_version }}
+      cancel-in-progress: false
+    steps:
+      - name: Require a release and an explicit retention scope
+        env:
+          VERSION: ${{ inputs.rustc_version }}
+          PREFIX: ${{ inputs.retain_prefix }}
+          WRITES: ${{ inputs.retain_writes }}
+          EXPORT: ${{ inputs.full || inputs.report || inputs.migrate_records }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ -n "$VERSION" && -n "$PREFIX" && "$WRITES" =~ ^[1-9][0-9]*$ && "$EXPORT" == false ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - uses: ./.github/actions/withdrawals
+        with:
+          policy: ${{ vars.STOW_WITHDRAWAL_POLICY }}
+      - uses: ./.github/actions/stow-toolchain
+        with:
+          sha: ${{ github.sha }}
+          binaries: stow-admin
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Retain live bundle manifests by digest
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STOW_GHCR_WRITES_PER_MINUTE: ${{ inputs.retain_writes }}
+          VERSION: ${{ inputs.rustc_version }}
+          PREFIX: ${{ inputs.retain_prefix }}
+        run: stow-admin index retain-bundles --rustc-version "$VERSION" --prefix "$PREFIX"
+
   publish:
     needs: [resolve-rustc]
-    if: always() && (needs.resolve-rustc.result == 'success' || needs.resolve-rustc.result == 'skipped')
+    if: always() && inputs.retain_prefix == '' && inputs.retain_writes == '' && (needs.resolve-rustc.result == 'success' || needs.resolve-rustc.result == 'skipped')
     # Each rustc writes exclusively to `stow-cache-v2-<rustc>`, so scoping the
     # single-writer queue per rustc keeps rapid completions of one toolchain
     # from superseding pending index publishes of another (stow#1736).
