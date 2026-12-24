@@ -794,8 +794,28 @@ pub async fn verified_inputs(
     claims: &[dep_scan::ConsumedArtifact],
     slices: &[IndexSlice],
 ) -> stow_types::error::Result<Vec<stow_types::bundle::ArtifactBlobConfig>> {
+    let rows = claims
+        .iter()
+        .map(|claim| {
+            let version = semver::Version::parse(&claim.crate_version)?;
+            crate::validate::vouching_rows(claim, &version, slices)
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    stow_types::stow_error!("no signed row for dependency {}", claim.compile_key)
+                })
+        })
+        .collect::<stow_types::error::Result<_>>()?;
+    verified_rows(config, task, rows).await
+}
+
+pub async fn verified_rows(
+    config: &ConsumeConfig,
+    task: &BuildTaskPayload,
+    rows: Vec<Candidate<'_>>,
+) -> stow_types::error::Result<Vec<stow_types::bundle::ArtifactBlobConfig>> {
     use futures_util::TryStreamExt as _;
-    if claims.is_empty() {
+    if rows.is_empty() {
         return Ok(Vec::new());
     }
     let registry = stow_oci::RegistryBase::parse(config.registry_base_url())?;
@@ -805,21 +825,15 @@ pub async fn verified_inputs(
         &http,
     );
     let session = &session;
-    futures_util::stream::iter((0..claims.len()).map(|index| async move {
-        let claim = &claims[index];
-        let version = semver::Version::parse(&claim.crate_version)?;
-        let (slice, row) = crate::validate::vouching_rows(claim, &version, slices)
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                stow_types::stow_error!("no signed row for dependency {}", claim.compile_key)
-            })?;
+    let rows = &rows;
+    futures_util::stream::iter((0..rows.len()).map(|index| async move {
+        let (slice, row) = rows[index];
         let bytes = session.pull_blob(&row.bundle_digest).await.map_err(|e| {
             stow_types::stow_error!("fetch signed dependency {}: {e}", row.crate_name)
         })?;
         build_consume::verified_config(config, slice, row, bytes).await
     }))
-    .buffer_unordered(PREFETCH_CONCURRENCY)
+    .buffered(PREFETCH_CONCURRENCY)
     .try_collect()
     .await
 }
