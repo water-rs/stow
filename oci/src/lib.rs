@@ -21,7 +21,7 @@ pub mod verify;
 
 pub use artifacts::{
     UploadOutcome, publish_packed, pull_signature_materials, push_artifacts, push_artifacts_with,
-    verify_artifact_signature, verify_listed_artifact_signature,
+    retain_bundle, verify_artifact_signature, verify_listed_artifact_signature,
 };
 pub use bundle::{PulledBundle, pull_bundle};
 pub use client::{

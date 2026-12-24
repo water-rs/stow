@@ -312,16 +312,7 @@ async fn push_bundle(
                 stow_types::stow_error!("push bundle artifact {bundle_reference}: {error}")
             })?;
     }
-    let manifest = OciImageManifest::build(
-        std::slice::from_ref(&bundle_layer),
-        &Config::new(
-            EMPTY_BUNDLE_CONFIG.to_vec(),
-            STOW_BUNDLE_CONFIG_MEDIA_TYPE.to_owned(),
-            None,
-        ),
-        None,
-    );
-    let manifest_bytes = canonical_manifest_bytes(&manifest)?;
+    let manifest_bytes = bundle_manifest(&bundle_digest, bundle_size)?;
     session
         .put_manifest(&parsed_bundle_reference, &manifest_bytes)
         .await
@@ -335,6 +326,72 @@ async fn push_bundle(
         "pushed bundle artifact to GHCR"
     );
     Ok((bundle_digest, bundle_size))
+}
+
+fn bundle_manifest(digest: &str, size: u64) -> stow_types::error::Result<Vec<u8>> {
+    let mut manifest = OciImageManifest::build(
+        &[],
+        &Config::new(
+            EMPTY_BUNDLE_CONFIG.to_vec(),
+            STOW_BUNDLE_CONFIG_MEDIA_TYPE.to_owned(),
+            None,
+        ),
+        None,
+    );
+    manifest.layers.push(oci_client::manifest::OciDescriptor {
+        digest: digest.to_owned(),
+        size: i64::try_from(size)
+            .map_err(|_| stow_types::stow_error!("invalid bundle size {size}"))?,
+        media_type: STOW_BUNDLE_MEDIA_TYPE.to_owned(),
+        ..Default::default()
+    });
+    canonical_manifest_bytes(&manifest)
+}
+
+/// Attach an independent tag to a bundle in a verified live slice.
+/// Returns true only if the tag was missing. Never uploads a layer.
+///
+/// # Errors
+/// The stored manifest must match the signed layer digest and size.
+/// A different manifest at the destination is never overwritten.
+pub async fn retain_bundle(
+    session: &RegistrySession,
+    tag: &Reference,
+    digest: &str,
+    size: u64,
+) -> stow_types::error::Result<bool> {
+    use stow_types::error::Context as _;
+    let bytes = bundle_manifest(digest, size)?;
+    let expected = sha256_digest(&bytes);
+    let (stored, hash) = session
+        .pull_listed_manifest(&session.digest_reference(&expected)?)
+        .await
+        .wrap_err_with(|| format!("load manifest for {digest}"))?;
+    if hash != expected || stored != bytes {
+        return Err(stow_types::stow_error!("unexpected manifest for {digest}"));
+    }
+    match session.pull_manifest(tag).await {
+        Ok((body, current)) if current == expected && body == stored => return Ok(false),
+        Ok((_, current)) => {
+            return Err(stow_types::stow_error!(
+                "{tag} holds {current}, expected {expected}"
+            ));
+        }
+        Err(e) if e.is_not_found() && !e.is_package_missing() => {}
+        Err(e) => return Err(stow_types::stow_error!("inspect {tag}: {e}")),
+    }
+    let published = session
+        .put_manifest(tag, &stored)
+        .await
+        .wrap_err_with(|| format!("retain {tag}"))?;
+    let (actual, hash) = session
+        .pull_listed_manifest(tag)
+        .await
+        .wrap_err_with(|| format!("read back {tag}"))?;
+    if published != expected || hash != expected || actual != stored {
+        return Err(stow_types::stow_error!("failed readback for {tag}"));
+    }
+    Ok(true)
 }
 
 /// Pull every `sha256-<hex>.sig` signature layer for `oci_digest`.

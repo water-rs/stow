@@ -263,12 +263,49 @@ pub fn verify_oci_digest(bytes: &[u8], expected: &str) -> Result<(), OciDigestMi
 /// share this signed reference.
 #[must_use]
 pub fn oci_reference(key: &ArtifactKey, c_metadata: &str) -> String {
-    let name = crate_tag_segment(&key.crate_id.name);
-    let version = sanitize_oci_tag_component(&key.crate_id.version.to_string());
-    let target_short = key.target.short();
-    let rustc_short = key.rustc_version.short();
-    let feat_hash = key.features.short_hash();
-    let kind_suffix = match key.kind {
+    artifact_reference(
+        &key.crate_id.name,
+        &key.crate_id.version,
+        &key.target,
+        &key.rustc_version.wire(),
+        &key.features,
+        &key.kind,
+        c_metadata,
+    )
+}
+
+/// Reconstruct the signed artifact reference from a verified index row.
+#[must_use]
+pub fn row_oci_reference(
+    header: &crate::index::ArtifactIndexHeader,
+    row: &crate::index::ArtifactIndexRow,
+) -> String {
+    artifact_reference(
+        row.crate_name.as_str(),
+        row.version.as_semver(),
+        &crate::platform::Target(header.target.to_string()),
+        &header.rustc_version,
+        &crate::crate_info::FeatureSet(row.features_json.features().iter().cloned().collect()),
+        &row.artifact_kind,
+        row.c_metadata.as_str(),
+    )
+}
+
+fn artifact_reference(
+    crate_name: &str,
+    crate_version: &semver::Version,
+    target: &crate::platform::Target,
+    rustc: &WireRustcVersion,
+    features: &crate::crate_info::FeatureSet,
+    kind: &crate::artifact::ArtifactKind,
+    c_metadata: &str,
+) -> String {
+    let name = crate_tag_segment(crate_name);
+    let version = sanitize_oci_tag_component(&crate_version.to_string());
+    let target_short = target.short();
+    let rustc_short = rustc.as_str();
+    let feat_hash = features.short_hash();
+    let kind_suffix = match kind {
         crate::artifact::ArtifactKind::Rlib => "",
         crate::artifact::ArtifactKind::Dylib => "-dy",
         crate::artifact::ArtifactKind::ProcMacro => "-pm",
@@ -285,7 +322,7 @@ pub fn oci_reference(key: &ArtifactKey, c_metadata: &str) -> String {
     // is part of the signed artifact reference. Keep its length stable
     // when changing the outer storage tag.
     head.truncate(MAX_OCI_TAG_LEN.saturating_sub(tail.len() + BUNDLE_TAG_SUFFIX.len()));
-    cache_repository(&key.rustc_version.wire()).reference(&format!("{head}{tail}"))
+    cache_repository(rustc).reference(&format!("{head}{tail}"))
 }
 
 /// The registry tag that retains the signed bundle.

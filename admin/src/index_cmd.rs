@@ -27,6 +27,7 @@ use std::sync::Arc;
 use stow_types::records::{BuildRecords, LocalProcMacro};
 
 pub mod rebuild;
+mod retain;
 
 use clap::{Args, Subcommand};
 use futures_util::{StreamExt as _, TryStreamExt as _};
@@ -139,6 +140,8 @@ pub enum IndexCommand {
     /// annotations (stow#1627); `index-publish.yml` runs it with
     /// `migrate_records: true`. Idempotent; deleted once run.
     MigrateRecords(crate::index_migrate_records::IndexMigrateRecordsArgs),
+    /// Retain colliding live bundles by digest without changing the index.
+    RetainBundles(retain::Args),
     /// Resolve the public hit leaderboard's bundle digests to crate
     /// identities through the signed index slices (stow#889) — the
     /// edge keeps no identity store, so the offline join lives here.
@@ -397,6 +400,7 @@ pub async fn run(
             render::emit_line(&CI_TARGET_TRIPLES.join("\n"));
             Ok(())
         }
+        IndexCommand::RetainBundles(args) => retain::run(args).await,
         IndexCommand::MigrateRecords(args) => crate::index_migrate_records::run(args).await,
         IndexCommand::Join(args) => index_join(args).await,
         IndexCommand::PublishLookup(args) => crate::lookup_r2::publish_lookup_files(args).await,

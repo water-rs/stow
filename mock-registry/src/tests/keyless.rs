@@ -1356,3 +1356,46 @@ async fn legacy_records_and_markers_migrate_inline_and_rerun_writes_nothing() {
     ));
     assert_eq!(stack.writes(), writes_rerun, "a rerun writes nothing");
 }
+
+#[tokio::test]
+async fn retention_restores_an_untagged_manifest_once_and_rejects_a_collision() {
+    let stack = Stack::new().await;
+    let session = stack.session(&unbounded());
+    let rows = Stack::publish(
+        &session,
+        &stack.signer(),
+        &[plan(&stack.root, 0), plan(&stack.root, 1)],
+    )
+    .await
+    .unwrap();
+    let row = &rows[0];
+    let tag = super::bundle_tag(&row.oci_reference, &row.bundle_digest);
+    let reference = session.reference(&tag).unwrap();
+    let path = stack
+        .root
+        .join("manifests")
+        .join(super::REPOSITORY)
+        .join(super::manifest_file_name(&tag));
+    let original = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let before = stack.writes();
+    let retain =
+        || stow_oci::retain_bundle(&session, &reference, &row.bundle_digest, row.bundle_size);
+    assert!(retain().await.unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(!retain().await.unwrap());
+    stack.verify(&session, row).await.unwrap();
+    let other = &rows[1];
+    assert!(
+        stow_oci::retain_bundle(
+            &session,
+            &reference,
+            &other.bundle_digest,
+            other.bundle_size
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert_eq!(stack.writes(), before + 1);
+}
