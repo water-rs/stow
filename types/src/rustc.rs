@@ -1535,6 +1535,16 @@ impl LibraryBuild<'_> {
 
     // Only the observed dev captures. Keep compiler-independent rules separate.
     pub(crate) fn affected(self, package: &str) -> bool {
+        if self.rustc_version == "1.99.1" {
+            return self.profile == crate::node_profile::NodeProfile::Dev
+                && !self.host_side
+                && self.target == "aarch64-unknown-linux-gnu"
+                && package == "libgit2-sys";
+        }
+        self.affected_1_100_1(package)
+    }
+
+    fn affected_1_100_1(self, package: &str) -> bool {
         self.rustc_version == "1.100.1"
             && self.profile == crate::node_profile::NodeProfile::Dev
             && match (self.target, self.host_side) {
@@ -1611,6 +1621,7 @@ impl LibraryBuild<'_> {
                                 | "zstd-sys"
                         )
                 }
+                ("aarch64-apple-darwin", _) if package == "aws-lc-sys" => true,
                 ("aarch64-apple-darwin", true) => matches!(package, "libgit2-sys" | "libz-sys"),
                 ("aarch64-apple-darwin", false) if matches!(package, "pq-sys" | "rdkafka-sys") => {
                     true
@@ -1772,6 +1783,7 @@ impl LibraryBuild<'_> {
                 "1.8.9",
                 ["default", "digest", "std", "traits-preview"]
                 | ["default", "mmap", "rayon", "std"]
+                | ["default", "rayon", "std"]
                 | ["default", "std"],
             )
             | (WIN_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
@@ -1801,6 +1813,19 @@ impl LibraryBuild<'_> {
     }
 
     fn capture_failure(self, package: &str, version: &str, flags: &[&str]) -> Option<&'static str> {
+        if self.rustc_version == "1.99.1" {
+            return (package == "libgit2-sys" && version == "0.18.8+1.9.7" && flags.is_empty())
+                .then_some("produces unshareable generated inputs");
+        }
+        self.capture_failure_1_100_1(package, version, flags)
+    }
+
+    fn capture_failure_1_100_1(
+        self,
+        package: &str,
+        version: &str,
+        flags: &[&str],
+    ) -> Option<&'static str> {
         const MAC: &str = "aarch64-apple-darwin";
         const IOS: &str = "aarch64-apple-ios";
         const SIM: &str = "aarch64-apple-ios-sim";
@@ -1837,7 +1862,9 @@ impl LibraryBuild<'_> {
             (MAC, false, "rdkafka-sys", "4.11.1+2.16.0", ["libz", "libz-sys"])
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.13.5+1.4.5", ["vendored"])
             | (MAC, false, "libgit2-sys", "0.15.2+1.6.4", [])
+            | (MAC, true, "libgit2-sys", "0.14.2+1.5.1", [])
             | (MAC, true, "libgit2-sys", "0.18.8+1.9.7", [] | ["https", "openssl-sys"])
+            | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (
                 LINUX_ARM64 | LINUX_X64,
                 true,
@@ -1845,7 +1872,6 @@ impl LibraryBuild<'_> {
                 "0.18.8+1.9.7",
                 ["https", "openssl-sys"],
             )
-            | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (
                 LINUX_ARM64 | LINUX_X64,
                 false,
@@ -1853,8 +1879,9 @@ impl LibraryBuild<'_> {
                 "0.2.7",
                 ["cc", "default", "pkg-config", "vendored"],
             )
+            | (MAC, _, "aws-lc-sys", "0.40.0", ["all-bindings", "default", "prebuilt-nasm"])
             | (
-                LINUX_X64,
+                LINUX_X64 | MAC,
                 false,
                 "aws-lc-sys",
                 "0.41.0",
@@ -3720,6 +3747,12 @@ libfoo.d: src/lib.rs\n\
             matches!(
                 (target, name, version, features),
                 ("aarch64-apple-darwin", "libgit2-sys", "0.18.8+1.9.7", "[]")
+                    | (
+                        "aarch64-apple-darwin",
+                        "aws-lc-sys",
+                        "0.40.0",
+                        r#"["prebuilt-nasm","default","all-bindings"]"#
+                    )
                     | ("x86_64-pc-windows-msvc", "bzip2-sys", "0.1.13+1.0.8", "[]")
                     | (
                         "x86_64-pc-windows-msvc",
@@ -3750,6 +3783,10 @@ libfoo.d: src/lib.rs\n\
         };
         for other in [
             LibraryBuild {
+                rustc_version: "1.101.0",
+                ..build
+            },
+            LibraryBuild {
                 rustc_version: "1.99.1",
                 ..build
             },
@@ -3767,7 +3804,54 @@ libfoo.d: src/lib.rs\n\
     }
 
     #[test]
+    fn libgit2_native_and_target_conflict_is_specific_to_the_older_compiler() {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile;
+        let build = LibraryBuild {
+            target: "aarch64-unknown-linux-gnu",
+            rustc_version: "1.99.1",
+            profile: NodeProfile::Dev,
+            host_side: false,
+        };
+        let excluded = |unit, flags| capture_excluded(unit, "libgit2-sys", "0.18.8+1.9.7", flags);
+        assert!(excluded(build, "[]"));
+        assert!(!excluded(build, r#"["https","openssl-sys"]"#));
+        for other in [
+            LibraryBuild {
+                rustc_version: "1.100.1",
+                ..build
+            },
+            LibraryBuild {
+                rustc_version: "1.101.0",
+                ..build
+            },
+            LibraryBuild {
+                target: "x86_64-unknown-linux-gnu",
+                ..build
+            },
+            LibraryBuild {
+                profile: NodeProfile::Release,
+                ..build
+            },
+            LibraryBuild {
+                host_side: true,
+                ..build
+            },
+        ] {
+            assert!(!excluded(other, "[]"));
+        }
+    }
+
+    #[test]
     fn native_capture_conflicts_keep_adjacent_dev_units_eligible() {
+        check_capture_scope(
+            "aarch64-apple-darwin",
+            true,
+            "libgit2-sys",
+            "0.14.2+1.5.1",
+            "[]",
+            r#"["https","openssl-sys"]"#,
+        );
         for target in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
             check_capture_scope(
                 target,
@@ -3779,13 +3863,23 @@ libfoo.d: src/lib.rs\n\
             );
         }
         check_capture_scope(
-            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
             false,
             "aws-lc-sys",
-            "0.41.0",
-            r#"["ssl","default","bindgen","all-bindings"]"#,
-            r#"["all-bindings","bindgen","default"]"#,
+            "0.40.0",
+            r#"["prebuilt-nasm","default","all-bindings"]"#,
+            r#"["all-bindings","default"]"#,
         );
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            check_capture_scope(
+                target,
+                false,
+                "aws-lc-sys",
+                "0.41.0",
+                r#"["ssl","default","bindgen","all-bindings"]"#,
+                r#"["all-bindings","bindgen","default"]"#,
+            );
+        }
         check_capture_scope(
             "x86_64-unknown-linux-gnu",
             false,
@@ -4172,6 +4266,13 @@ libfoo.d: src/lib.rs\n\
     fn native_archives_require_the_observed_dev_configuration() {
         let windows = "x86_64-pc-windows-msvc";
         for (target, name, version, features, adjacent) in [
+            (
+                windows,
+                "blake3",
+                "1.8.9",
+                r#"["rayon","std","default"]"#,
+                r#"["default","pure","rayon","std"]"#,
+            ),
             (
                 windows,
                 "blake3",
