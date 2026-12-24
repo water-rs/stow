@@ -1498,8 +1498,7 @@ pub struct LibraryBuild<'a> {
 }
 
 impl LibraryBuild<'_> {
-    // Only the dev captures from #2192, #2204 and #2206. Keep the
-    // compiler-independent rules separate.
+    // Only the observed dev captures. Keep compiler-independent rules separate.
     pub(crate) fn affected(self, package: &str) -> bool {
         self.rustc_version == "1.100.1"
             && self.profile == crate::node_profile::NodeProfile::Dev
@@ -1507,6 +1506,7 @@ impl LibraryBuild<'_> {
                 ("x86_64-pc-windows-msvc", false) => {
                     matches!(package, "bzip2-sys" | "lzma-sys" | "zstd-sys")
                 }
+                ("aarch64-unknown-linux-gnu", false) => package == "libz-ng-sys",
                 ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
                 ("aarch64-pc-windows-msvc", false) => {
                     package.starts_with("arborium-")
@@ -1577,6 +1577,7 @@ impl LibraryBuild<'_> {
         const SIM: &str = "aarch64-apple-ios-sim";
         const WIN: &str = "aarch64-pc-windows-msvc";
         const WIN_X64: &str = "x86_64-pc-windows-msvc";
+        const LINUX_ARM64: &str = "aarch64-unknown-linux-gnu";
         match (self.target, self.host_side, package, version, flags) {
             (MAC | IOS | SIM, false, "audiopus_sys", "0.2.2", ["default"]) => {
                 Some("bundled Opus requires a CMake policy version unsupported by the builder")
@@ -1658,7 +1659,7 @@ impl LibraryBuild<'_> {
             | (MAC, true, "libgit2-sys", "0.18.8+1.9.7", [] | ["https", "openssl-sys"])
             | (IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
-            | (MAC | IOS, false, "libz-ng-sys", "1.1.33", [])
+            | (MAC | IOS | LINUX_ARM64, false, "libz-ng-sys", "1.1.33", [])
             | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
             | (IOS | SIM, false, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
             | (MAC | IOS | SIM, false, "openssl-sys", "0.9.118", ["openssl-src", "vendored"]) => {
@@ -3443,6 +3444,13 @@ libfoo.d: src/lib.rs\n\
 
         let windows = "x86_64-pc-windows-msvc";
         for (target, name, version, features, adjacent) in [
+            (
+                "aarch64-unknown-linux-gnu",
+                "libz-ng-sys",
+                "1.1.33",
+                "[]",
+                r#"["static"]"#,
+            ),
             (windows, "bzip2-sys", "0.1.13+1.0.8", "[]", r#"["static"]"#),
             (
                 windows,
@@ -3485,6 +3493,9 @@ libfoo.d: src/lib.rs\n\
             };
             assert!(excluded(build, version, features));
             assert!(!excluded(build, version, adjacent));
+            if name == "libz-ng-sys" {
+                assert!(!excluded(build, "1.1.32", features));
+            }
             if let Some((without_metadata, _)) = version.split_once('+') {
                 assert!(!excluded(build, without_metadata, features));
             }
