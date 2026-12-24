@@ -16,7 +16,7 @@
 //! that cannot see them would compile its whole closure instead of the
 //! one crate it was dispatched for (stow#817).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::time::Instant;
@@ -343,9 +343,9 @@ where
 
 #[derive(Debug)]
 struct BindingFailure<'a> {
-    child: usize,
+    search: VecDeque<usize>,
     error: stow_types::error::Error,
-    conflict: Option<[StageKey<'a>; 2]>,
+    conflict: Option<Box<[StageKey<'a>; 2]>>,
 }
 
 struct Choice<'a> {
@@ -455,23 +455,27 @@ impl<'a> StagingChoices<'a> {
         edges: &[PublishedDependency],
     ) -> Result<(), BindingFailure<'a>> {
         for edge in edges {
-            let Some(instance) = &edge.instance else {
-                continue;
-            };
+            let instance =
+                crate::validate::bound_instance(&edge.key.compile_key, edge.instance.as_deref())
+                    .map_err(|error| BindingFailure {
+                        search: VecDeque::from([self.positions[&source]]),
+                        error,
+                        conflict: None,
+                    })?;
             let key = (edge.target.as_str(), edge.key.compile_key.as_str());
             let Some(&pinned) = self.positions.get(&key) else {
                 // Candidates include build scripts for other unit shapes.
                 // Only a key in this task's staging set has a choice here.
                 continue;
             };
-            let choice = &mut self.choices[pinned];
+            let choice = &self.choices[pinned];
             let selected = choice
                 .alternatives
                 .iter()
                 .copied()
-                .rfind(|(_, row)| row.output_instance.as_ref() == Some(instance))
+                .rfind(|(_, row)| row.output_instance.as_deref() == Some(instance))
                 .ok_or_else(|| BindingFailure {
-                    child: pinned,
+                    search: self.parents_of(pinned).collect(),
                     error: stow_types::stow_error!(
                         "no pinned output {instance} for {} on {}",
                         key.1,
@@ -483,18 +487,27 @@ impl<'a> StagingChoices<'a> {
                 && previous.output_instance != selected.1.output_instance
             {
                 return Err(BindingFailure {
-                    child: pinned,
+                    search: self.parents_of(pinned).collect(),
                     error: stow_types::stow_error!(
                         "conflicting signed outputs for {} on {}",
                         key.1,
                         key.0
                     ),
-                    conflict: Some([parent, source]),
+                    conflict: Some(Box::new([parent, source])),
                 });
             }
-            choice.bound = Some((selected, source));
+            self.choices[pinned].bound = Some((selected, source));
         }
         Ok(())
+    }
+
+    fn parents_of(&self, child: usize) -> impl Iterator<Item = usize> {
+        let metadata = &self.choices[child].preferred.1.c_metadata;
+        self.parents
+            .get(metadata.as_str())
+            .into_iter()
+            .flatten()
+            .map(|&parent| self.positions[&stage_key(parent)])
     }
 
     fn finished(&mut self, key: StageKey<'a>) {
@@ -513,35 +526,29 @@ impl<'a> StagingChoices<'a> {
     }
 }
 
-// When a binding fails, only an ancestor of that key can change the
-// conflicting pin. Branch on one such choice, keeping even its current
-// digest as an option in case another ancestor must change instead.
+// An unbound local macro invalidates its immediate consumer. A conflicting
+// pin starts at the parents that supplied it. Either can have a valid sibling.
 fn alternatives<'a>(
     choices: &StagingChoices<'a>,
-    conflict: usize,
+    mut pending: VecDeque<usize>,
 ) -> Option<(StageKey<'a>, Vec<&'a str>)> {
-    let mut pending = vec![conflict];
     let mut visited = BTreeSet::new();
-    while let Some(child) = pending.pop() {
-        if !visited.insert(child) {
+    while let Some(i) = pending.pop_front() {
+        if !visited.insert(i) {
             continue;
         }
-        let metadata = &choices.choices[child].preferred.1.c_metadata;
-        for &source in choices.parents.get(metadata.as_str()).into_iter().flatten() {
-            let i = choices.positions[&stage_key(source)];
-            let parent = &choices.choices[i];
-            let mut seen = BTreeSet::new();
-            let digests = parent
-                .alternatives
-                .iter()
-                .map(|(_, row)| row.bundle_digest.as_str())
-                .filter(|digest| seen.insert(*digest))
-                .collect::<Vec<_>>();
-            if digests.len() > 1 {
-                return Some((stage_key(parent.preferred), digests));
-            }
-            pending.push(i);
+        let parent = &choices.choices[i];
+        let mut seen = BTreeSet::new();
+        let digests = parent
+            .alternatives
+            .iter()
+            .map(|(_, row)| row.bundle_digest.as_str())
+            .filter(|digest| seen.insert(*digest))
+            .collect::<Vec<_>>();
+        if digests.len() > 1 {
+            return Some((stage_key(parent.preferred), digests));
         }
+        pending.extend(choices.parents_of(i));
     }
     None
 }
@@ -746,14 +753,14 @@ where
         }
         if let Some(reason) = conflict {
             failure.get_or_insert(reason.error);
-            if let Some((key, digests)) = alternatives(&choices, reason.child) {
+            if let Some((key, digests)) = alternatives(&choices, reason.search) {
                 for digest in digests {
                     let mut branch = plan.clone();
                     branch.pins.insert(key, digest);
                     plans.push(branch);
                 }
             } else if let Some(sources) = reason.conflict {
-                plan.try_siblings(&candidates, sources, &mut deferred)?;
+                plan.try_siblings(&candidates, *sources, &mut deferred)?;
             }
             continue;
         }
@@ -1510,6 +1517,39 @@ mod tests {
             target: slice.index.header.target.clone(),
             instance: row.output_instance.clone(),
         }
+    }
+
+    #[test]
+    fn a_library_reexporting_a_local_macro_needs_a_bound_alternative() {
+        let child = itoa_row();
+        let mut parent = serde_row(UnitSide::Host, vec![]);
+        bind_parent(&mut parent, &child);
+        let mut other = parent.clone();
+        other.bundle_digest = format!("sha256:{}", "0".repeat(64));
+        other.unit_shape.side = UnitSide::Target;
+        let slice = index_slice(vec![parent, other, child]);
+        let rows = &slice.index.rows;
+        let candidates = rows[..2].iter().map(|r| (&slice, r)).collect::<Vec<_>>();
+        let preferred = super::StagingChoices::new(candidates.clone())
+            .unwrap()
+            .next_ready()
+            .unwrap()
+            .1;
+        let stage = |slice: &super::IndexSlice, row: &stow_types::index::ArtifactIndexRow| {
+            let mut pin = edge((slice, &rows[2]));
+            if row == preferred {
+                pin.instance = None;
+            }
+            std::future::ready(Ok(vec![pin]))
+        };
+        let error = smol::block_on(super::stage_all(vec![(&slice, preferred)], stage)).unwrap_err();
+        assert!(error.to_string().contains("local proc macro"));
+        let selected = smol::block_on(super::stage_all(candidates, stage)).unwrap();
+        assert_eq!(selected.bundles.len(), 1);
+        assert_ne!(
+            selected.bundles.values().next().unwrap(),
+            &preferred.bundle_digest
+        );
     }
 
     #[test]
