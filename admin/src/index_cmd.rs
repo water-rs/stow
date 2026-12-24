@@ -1078,19 +1078,20 @@ enum RecordDisposition {
     /// while still marking the tag folded so incremental passes do not
     /// re-pull it.
     DiscardAndMarkFolded,
-    /// Ignore the artifact completely (provisional record seen during an
-    /// unpromoted live export).
+    /// Leave a record from the other channel for its own export.
     Ignore,
 }
 
 fn classify_records(records: &BuildRecords, options: ExportOptions<'_>) -> RecordDisposition {
     match options.channel {
         IndexChannel::Provisional => {
+            // A matching promotion carries the folded marks into the live
+            // index. Never mark a live build whose rows we skipped.
+            if !records.provisional {
+                return RecordDisposition::Ignore;
+            }
             let expected = options.rustc_full_version;
-            if records.provisional
-                && expected.is_some()
-                && records.rustc_full_version.as_deref() == expected
-            {
+            if expected.is_some() && records.rustc_full_version.as_deref() == expected {
                 RecordDisposition::Fold
             } else {
                 RecordDisposition::DiscardAndMarkFolded
@@ -1543,8 +1544,15 @@ where
             .buffered(PREV_PULL_CONCURRENCY)
             .try_collect::<Vec<_>>()
             .await?;
+        // A records tag can span slices. When the candidate changes,
+        // any member of the folded union can hide an early build for
+        // the new compiler. Replay signed records for this rustc only.
+        let respun = options.channel.is_provisional()
+            && pairs.iter().flatten().any(|(_, slice)| {
+                slice.index.header.rustc_full_version.as_deref() != options.rustc_full_version
+            });
         for (key, mut slice) in pairs.into_iter().flatten() {
-            if options.full {
+            if options.full || respun {
                 slice.folded.clear();
                 reset_slices.insert(key.clone());
             }
@@ -1556,11 +1564,6 @@ where
                     slice.index.header.provisional,
                     options.channel.is_provisional(),
                 ));
-            }
-            if options.channel.is_provisional()
-                && slice.index.header.rustc_full_version.as_deref() != options.rustc_full_version
-            {
-                reset_slices.insert(key.clone());
             }
             prev.insert(key, slice);
         }
@@ -2107,8 +2110,10 @@ fn build_promoted_slice(
     prev: Option<PrevSlice>,
     all_match: bool,
 ) -> stow_types::error::Result<(SliceExport, u64, u64)> {
+    // A discarded slice cannot vouch for the records it skipped.
     let folded: Vec<String> = prev
         .as_ref()
+        .filter(|_| all_match)
         .map_or_default(|slice| slice.folded.iter().cloned().collect());
     let mut promoted_rows = 0u64;
     let mut discarded_rows = 0u64;
@@ -5024,13 +5029,13 @@ mod tests {
         }
     }
 
-    /// A prev pull answering `folded.<TARGET>.<RUSTC>` with `prev` and
+    /// Answer the previous slice in its own channel and
     /// every other folded tag with `None`.
     fn pull_only_prev(
         index: ArtifactIndex,
         folded: BTreeSet<String>,
     ) -> impl Fn(&str) -> PullFut<'static, PrevPullOut> + Send + Sync {
-        let folded_name = folded_tag(TARGET, RUSTC);
+        let folded_name = index.header.channel().folded_tag(TARGET, RUSTC);
         move |tag: &str| {
             let got = (tag == folded_name).then(|| {
                 (
@@ -7002,40 +7007,39 @@ mod tests {
     }
 
     #[test]
-    fn provisional_export_isolates_slices_and_filters_by_commit() {
+    fn provisional_respin_recovers_early_records_and_leaves_live_tags_unfolded() {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
         let tag_a = records_tag(RUSTC, "prov-a", BUILD);
         let tag_mismatch = records_tag(RUSTC, "prov-other", BUILD);
-        let tags = vec![tag_a.clone(), tag_mismatch.clone()];
-        let no_prev = |_: &str| Box::pin(async { Ok(None) }) as PullFut<'static, _>;
-        let tag_a_id = tag_a.clone();
-        let pull_records = move |tag: &str| {
-            let is_a = tag == tag_a_id;
+        let live = records_tag(RUSTC, "live", BUILD);
+        let tags = vec![tag_a.clone(), tag_mismatch.clone(), live.clone()];
+        let pull_records = |tag: &str| {
+            let is_a = tag == tag_a;
+            let provisional = tag != live;
             Box::pin(async move {
                 Ok(BuildRecords {
                     artifacts: vec![record(if is_a { "aaaa1111" } else { "bbbb2222" })],
                     local_programs: Vec::new(),
-                    rustc_full_version: Some(if is_a {
-                        PRERELEASE_A.to_owned()
-                    } else {
-                        PRERELEASE_B.to_owned()
-                    }),
-                    provisional: true,
+                    rustc_full_version: Some(
+                        if is_a { PRERELEASE_A } else { PRERELEASE_B }.to_owned(),
+                    ),
+                    provisional,
                 })
             }) as PullFut<'static, BuildRecords>
         };
 
+        let candidate = |version| ExportOptions {
+            withdrawals: None,
+            full: false,
+            channel: IndexChannel::Provisional,
+            rustc_full_version: Some(version),
+            promote_provisional: false,
+        };
         let pass1 = block_on(export_pass_with(
             &tags,
             no_prev,
-            pull_records,
-            ExportOptions {
-                withdrawals: None,
-                full: false,
-                channel: IndexChannel::Provisional,
-                rustc_full_version: Some(PRERELEASE_A),
-                promote_provisional: false,
-            },
+            &pull_records,
+            candidate(PRERELEASE_A),
             &rustc,
         ))
         .expect("provisional export 1");
@@ -7056,62 +7060,20 @@ mod tests {
             slice1.folded.contains(&tag_mismatch),
             "mismatched record is marked folded so it is not re-pulled"
         );
-    }
+        assert!(!slice1.folded.contains(&live));
 
-    #[test]
-    fn provisional_export_resets_slices_on_dev_static_respin() {
-        let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
-        let tag_a = records_tag(RUSTC, "prov-a", BUILD);
-        let tag_b = records_tag(RUSTC, "prov-b", BUILD);
-        let mut prev_index_1 = prev_index(vec![record_to_index_row(&record("aaaa1111"))], 1);
-        prev_index_1.header.provisional = true;
-        prev_index_1.header.rustc_full_version = Some(PRERELEASE_A.to_owned());
-        let prev_folded_1 = BTreeSet::from([tag_a.clone()]);
-        let tags2 = vec![
+        let prev_index_1 = slice1.index.clone();
+        let prev_folded_1: BTreeSet<_> = slice1.folded.iter().cloned().collect();
+        let mut tags2 = tags;
+        tags2.extend([
             provisional_index_tag(TARGET, RUSTC),
             provisional_folded_tag(TARGET, RUSTC),
-            tag_a,
-            tag_b.clone(),
-        ];
-        let pull_prev = move |tag: &str| {
-            let expected = provisional_folded_tag(TARGET, RUSTC);
-            let idx = prev_index_1.clone();
-            let folded = prev_folded_1.clone();
-            let matched = tag == expected;
-            Box::pin(async move {
-                Ok(matched.then(|| {
-                    (
-                        (
-                            TargetTriple::parse(TARGET).expect("target"),
-                            WireRustcVersion::parse(RUSTC).expect("rustc"),
-                        ),
-                        previous(idx, folded),
-                    )
-                }))
-            }) as PullFut<'static, _>
-        };
-        let pull_records_2 = move |_: &str| {
-            Box::pin(async move {
-                Ok(BuildRecords {
-                    artifacts: vec![record("cccc3333")],
-                    local_programs: Vec::new(),
-                    rustc_full_version: Some(PRERELEASE_B.to_owned()),
-                    provisional: true,
-                })
-            }) as PullFut<'static, BuildRecords>
-        };
-
+        ]);
         let pass2 = block_on(export_pass_with(
             &tags2,
-            pull_prev,
-            pull_records_2,
-            ExportOptions {
-                withdrawals: None,
-                full: false,
-                channel: IndexChannel::Provisional,
-                rustc_full_version: Some(PRERELEASE_B),
-                promote_provisional: false,
-            },
+            pull_only_prev(prev_index_1, prev_folded_1),
+            pull_records,
+            candidate(PRERELEASE_B),
             &rustc,
         ))
         .expect("provisional export 2 after dev-static respin");
@@ -7129,7 +7091,7 @@ mod tests {
         assert_eq!(slice2.index.rows.len(), 1);
         assert_eq!(
             slice2.index.rows[0].c_metadata.as_str(),
-            "cccc3333",
+            "bbbb2222",
             "old PRERELEASE_A rows must be evicted on respin"
         );
         assert_eq!(
@@ -7137,7 +7099,8 @@ mod tests {
             "aaaa1111",
             "prev sidecar keeps pre-respin rows so delta report retires them"
         );
-        assert!(slice2.folded.contains(&tag_b));
+        assert!(slice2.folded.contains(&tag_mismatch));
+        assert!(!slice2.folded.contains(&live));
     }
 
     #[test]
@@ -7192,7 +7155,7 @@ mod tests {
             &rustc,
             PRERELEASE_B,
             false,
-            vec![(target, previous(prov_index, BTreeSet::from([tag.clone()])))],
+            vec![(target, previous(prov_index, BTreeSet::from([tag])))],
         )
         .expect("discard respin");
 
@@ -7219,11 +7182,7 @@ mod tests {
             .iter()
             .find(|s| s.target.as_str() == TARGET)
             .expect("target slice");
-        assert_eq!(
-            target_slice.folded,
-            vec![tag],
-            "discarded provisional tag stays marked folded so incremental exports skip it"
-        );
+        assert_eq!(target_slice.folded, [] as [std::string::String; 0]);
     }
 
     #[test]
