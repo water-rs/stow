@@ -110,17 +110,28 @@ jobs:
               jq -j --arg name "$name" '.[$name]' <<<"$FILES" >"/tmp/stow-ops-files/$name"
             done < <(jq -j 'keys[] | . + "\u0000"' <<<"$FILES")
           fi
-          # Rebuilds may need Cargo to resolve signed graphs on a new
-          # host. The resolver probes the exact release without auto-install.
-          if jq -e '.[0:2] == ["preheat", "rebuild-inputs"] or .[0:2] == ["queue", "migrate-scripts"]' <<<"$ARGV" >/dev/null; then
+          # ResolvePool requires a named toolchain even when the host's
+          # stable alias happens to point at the same compiler.
+          if jq -e '
+            .[0] == "submit" or .[0:2] == ["queue", "migrate-scripts"] or
+            .[0:3] == ["preheat", "projects", "submit"] or
+            (.[0] == "preheat" and (.[1] | IN("manual", "binary", "top-binaries", "rebuild-inputs", "plan")))
+          ' <<<"$ARGV" >/dev/null; then
             rustc="$(jq -er '
+              . as $args |
               [range(length) as $i |
                 if .[$i] == "--rustc-version" then .[$i+1]
                 elif (.[$i] | startswith("--rustc-version=")) then .[$i] | ltrimstr("--rustc-version=")
                 else empty end]
-              | select(length == 1) | .[0] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+              | if length == 0 and $args[0] == "preheat" and ($args[1] | IN("binary", "plan"))
+                then "stable"
+                else select(length == 1) | .[0] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                end
             ' <<<"$ARGV")"
-            rustup toolchain install "$rustc" --profile minimal
+            channel_args=(--rustc-version "$rustc")
+            if [ "$rustc" = stable ]; then channel_args=(--current-stable); fi
+            python3 .github/actions/build-environment/resolve-toolchain-source.py "${channel_args[@]}"
+            echo "resolve=true" >> "$GITHUB_OUTPUT"
           fi
           # A scheduler reset empties the queue and the recorded slices;
           # the refill step below runs only for it.
@@ -131,6 +142,17 @@ jobs:
           # Last, so a refused input leaves no class for a run step.
           echo "refill=$refill" >> "$GITHUB_OUTPUT"
           echo "class=$class" >> "$GITHUB_OUTPUT"
+      - name: Install the resolver compiler
+        if: steps.command.outputs.resolve == 'true'
+        run: |
+          set -euo pipefail
+          read -r _ rustc _ <<<"$RUSTC_FULL_VERSION"
+          rustup toolchain install "$rustc" --profile minimal
+          actual="$(rustup run "$rustc" rustc --version)"
+          if [ "$actual" != "$RUSTC_FULL_VERSION" ]; then
+            echo "::error::installed $actual, expected $RUSTC_FULL_VERSION"
+            exit 1
+          fi
       - name: Run (edge)
         if: steps.command.outputs.class == 'edge'
         env:

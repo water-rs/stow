@@ -180,6 +180,33 @@ async fn resolve_toolchain_source_handles_shipped_releases() {
         Some("rustc 1.98.1 (111111111 2026-07-01)")
     );
 
+    let current = tmp.path().join("env-current");
+    let out = run_resolver(
+        &static_url,
+        &dev_url,
+        &[
+            "--current-stable",
+            "--github-env",
+            current.to_str().expect("utf8"),
+        ],
+    )
+    .await;
+    assert!(out.status.success());
+    assert_eq!(parse_env_file(&current), vars);
+    let ambiguous = run_resolver(
+        &static_url,
+        &dev_url,
+        &["--current-stable", "--rustc-version", "1.99.0"],
+    )
+    .await;
+    assert!(!ambiguous.status.success());
+
+    let (empty_url, empty) = serve_manifests(BTreeMap::new()).await;
+    let missing = run_resolver(&empty_url, &dev_url, &["--current-stable"]).await;
+    empty.abort();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("returned unexpected HTTP 404"));
+
     // Shipped release refuses explicit dist_server override.
     let bad = run_resolver(
         &static_url,

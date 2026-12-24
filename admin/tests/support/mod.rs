@@ -378,6 +378,7 @@ struct Parser<'a> {
     pos: usize,
     ctx: &'a Val,
     status: Status,
+    checks_status: bool,
 }
 
 impl Parser<'_> {
@@ -478,7 +479,8 @@ impl Parser<'_> {
         }
     }
 
-    fn status_fn(&self, name: &str) -> Result<Val, String> {
+    fn status_fn(&mut self, name: &str) -> Result<Val, String> {
+        self.checks_status = true;
         Ok(Val::Bool(match name {
             "success" => self.status == Status::Ok,
             "failure" => self.status == Status::Failed,
@@ -511,6 +513,10 @@ fn eq(a: &Val, b: &Val) -> bool {
 /// # Errors
 /// The expression uses syntax outside the supported subset.
 pub fn eval(src: &str, ctx: &Val, status: Status) -> Result<Val, String> {
+    evaluate(src, ctx, status).map(|(value, _)| value)
+}
+
+fn evaluate(src: &str, ctx: &Val, status: Status) -> Result<(Val, bool), String> {
     let trimmed = src.trim();
     let inner = trimmed
         .strip_prefix("${{")
@@ -521,12 +527,13 @@ pub fn eval(src: &str, ctx: &Val, status: Status) -> Result<Val, String> {
         pos: 0,
         ctx,
         status,
+        checks_status: false,
     };
     let v = p.or()?;
     if p.pos != p.toks.len() {
         return Err(format!("trailing tokens in {inner:?}"));
     }
-    Ok(v)
+    Ok((v, p.checks_status))
 }
 
 /// Interpolate every `${{ expr }}` inside `text`.
@@ -552,8 +559,8 @@ pub fn substitute(text: &str, ctx: &Val, status: Status) -> String {
     out
 }
 
-/// Evaluate a step `if:` — bare or `${{}}`-wrapped. Absent `if:` is the
-/// implicit `success()`.
+/// Actions applies an implicit `success()` unless the step condition
+/// calls a status function. Ordinary expression substitution is unaffected.
 ///
 /// # Panics
 /// The condition uses unsupported syntax.
@@ -562,9 +569,9 @@ pub fn eval_if(cond: Option<&str>, ctx: &Val, status: Status) -> bool {
     cond.map_or_else(
         || status == Status::Ok,
         |c| {
-            eval(c, ctx, status)
-                .unwrap_or_else(|e| panic!("eval if `{c}`: {e}"))
-                .truthy()
+            let (value, checks_status) =
+                evaluate(c, ctx, status).unwrap_or_else(|e| panic!("eval if `{c}`: {e}"));
+            (checks_status || status == Status::Ok) && value.truthy()
         },
     )
 }
@@ -614,6 +621,9 @@ case "$tool" in
       *channel-rust-stable.toml) cat "${STUB_CHANNEL_TOML:?}"; exit 0;;
       *) exit "${STUB_CURL_EXIT:-0}";;
     esac;;
+  rustup)
+    if [ "$1" = run ]; then shift 2; exec "$@"; fi
+    exit 0;;
   rustc)
     if [ "${1-}" = "--version" ]; then
       printf '%s\n' "${STUB_RUSTC_VERSION:-rustc 1.98.1 (04b871bb4 2026-01-01)}"
@@ -748,6 +758,7 @@ impl Scenario {
             "curl",
             "date",
             "rustc",
+            "rustup",
             "stow-admin",
             "cargo",
             "cosign",
