@@ -345,6 +345,34 @@ pub fn build_dep_info_probe_base_args(parsed: &ParsedRustcArgs) -> Result<Vec<Os
     Ok(args)
 }
 
+pub fn request_expansion(args: &mut Vec<OsString>, parsed: &ParsedRustcArgs) {
+    // Keep the same virtual source locations in expansion metadata
+    // across checkouts. The default remap scope leaves dep-info
+    // on disk paths. Explicit scopes are keyed by the invocation.
+    if !parsed
+        .extra_codegen
+        .iter()
+        .any(|arg| arg.starts_with("--remap-path-scope="))
+    {
+        args.extend(
+            parsed
+                .virtual_path_remaps
+                .iter()
+                .map(|(from, to)| OsString::from(format!("--remap-path-prefix={from}={to}"))),
+        );
+    }
+    // rustc also runs LLVM for MIR output. The probe discards that code.
+    // Keep opt-level intact for Rust cfgs, MIR and metadata.
+    if parsed
+        .opt_level
+        .as_deref()
+        .is_some_and(|level| level != "0")
+    {
+        args.push(OsString::from("-Cno-prepopulate-passes"));
+    }
+    args.push(OsString::from("--emit=mir=-"));
+}
+
 /// Construct the argv for a `rustc --emit=dep-info=<dep_info_out>` discovery
 /// probe from `parsed`.
 ///
@@ -2639,6 +2667,42 @@ mod tests {
             lookup(std::slice::from_ref(&v1_entry)),
             DirectSnapshotLookup::NeedProbe
         ));
+    }
+
+    #[test]
+    fn optimized_expansion_preserves_layout_and_constant_evidence() {
+        let (rustc, _) = test_rustc_and_vv();
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("lib.rs");
+        let probe = |level: &str, source: &str| {
+            std::fs::write(&src, source).unwrap();
+            let parsed = ParsedRustcArgs::parse(&args(&[
+                "--crate-name",
+                "expanded",
+                "--crate-type",
+                "lib",
+                "-C",
+                &format!("opt-level={level}"),
+                src.to_str().unwrap(),
+            ]))
+            .unwrap();
+            let mut argv = build_dep_info_probe_base_args(&parsed).unwrap();
+            let skip = OsString::from("-Cno-prepopulate-passes");
+            assert!(!argv.contains(&skip));
+            super::request_expansion(&mut argv, &parsed);
+            assert_eq!(argv.contains(&skip), level != "0");
+            assert!(argv.contains(&OsString::from(format!("opt-level={level}"))));
+            run_dep_info_probe_in_wrapper(&rustc, &argv, root.path())
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let source = "#[repr(align(8))] pub struct Item; pub const N: u8 = 1;";
+        let first = probe("3", source);
+        assert_eq!(first, probe("3", source));
+        assert_ne!(first, probe("3", &source.replace("align(8)", "align(4)")));
+        assert_ne!(first, probe("3", &source.replace("= 1", "= 2")));
+        assert_ne!(first, probe("0", source));
     }
 
     #[tokio::test]
