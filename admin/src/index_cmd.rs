@@ -2124,6 +2124,33 @@ fn empty_promote_pass(
     }
 }
 
+// Promotion has no record delta from which to reconstruct the shared-tag
+// map. A cross build publishes its host first, so only the owning target
+// can acknowledge it. A host marker alone could hide a failed target
+// forever, even if the provisional target folded set was never written.
+fn promoted_marks(slice: &PrevSlice) -> stow_types::error::Result<Vec<String>> {
+    use stow_types::records::task_id_hash;
+
+    let index = &slice.index;
+    let mut owners = BTreeSet::new();
+    for row in &index.rows {
+        owners.insert(task_id_hash(&index.row_task_id(row)?));
+    }
+    for program in &index.local_programs {
+        owners.insert(task_id_hash(&program.task_id()?));
+    }
+    owners.extend(index.outputs.missing.keys().map(|task| task_id_hash(task)));
+    let mut marks = Vec::new();
+    for tag in &slice.folded {
+        let parsed =
+            parse_records_tag(tag).ok_or_else(|| stow_error!("invalid records tag {tag}"))?;
+        if owners.contains(parsed.task_hash) {
+            marks.push(tag.clone());
+        }
+    }
+    Ok(marks)
+}
+
 fn build_promoted_slice(
     target: TargetTriple,
     rustc: &WireRustcVersion,
@@ -2132,15 +2159,12 @@ fn build_promoted_slice(
     prev: Option<PrevSlice>,
     all_match: bool,
 ) -> stow_types::error::Result<(SliceExport, u64, u64)> {
-    // A discarded slice cannot vouch for the records it skipped.
-    let folded: Vec<String> = prev
-        .as_ref()
-        .filter(|_| all_match)
-        .map_or_default(|slice| slice.folded.iter().cloned().collect());
+    let mut folded = Vec::new();
     let mut promoted_rows = 0u64;
     let mut discarded_rows = 0u64;
     let (rows, build_scripts, local_programs, outputs) = if all_match {
         if let Some(slice) = prev {
+            folded = promoted_marks(&slice)?;
             promoted_rows = slice.index.header.row_count;
             (
                 slice.index.rows,
@@ -7151,13 +7175,81 @@ mod tests {
     }
 
     #[test]
+    fn promotion_replays_only_the_unacknowledged_cross_build() {
+        let rustc = WireRustcVersion::parse(RUSTC).unwrap();
+        let host = "x86_64-unknown-linux-gnu";
+        let target = "aarch64-linux-android";
+        let library = record_for_target(target, "dddd4444", ArtifactKind::Rlib, "rustix");
+        let script = record_for_target(host, "dddd4445", ArtifactKind::BuildScript, "rustix");
+        let local = record_for_target(host, "cccc3333", ArtifactKind::Rlib, "serde");
+        let shared = owner_tag(&library);
+        let unrelated = owner_tag(&local);
+        let records = BTreeMap::from([
+            (shared.clone(), vec![library.clone(), script.clone()]),
+            (unrelated.clone(), vec![local]),
+        ]);
+        let tags = vec![shared.clone(), unrelated];
+        for target_mark in [true, false] {
+            let mut pass = block_on(export_pass(
+                &tags,
+                pull_no_prev(),
+                pull_records_by_tag(records.clone()),
+                false,
+                &rustc,
+            ))
+            .unwrap();
+            let candidate = pass
+                .slices
+                .into_iter()
+                .map(|mut slice| {
+                    slice.index.header.provisional = true;
+                    slice.index.header.rustc_full_version = Some(PRERELEASE_A.to_owned());
+                    if !target_mark && slice.target.as_str() == target {
+                        slice.folded.clear();
+                    }
+                    (
+                        slice.target,
+                        previous(slice.index, slice.folded.into_iter().collect()),
+                    )
+                })
+                .collect();
+            pass.slices = promote_pass(&rustc, PRERELEASE_A, false, candidate)
+                .unwrap()
+                .slices;
+            pass.shared_tags.clear();
+            for failed in [target, ""] {
+                let sim = simulate_publish(&pass, &[host, target], failed);
+                let mut next = tags.clone();
+                next.extend(sim.folded.keys().cloned());
+                let (recovered, pulled) =
+                    run_recovery_export(&sim.indexes, &sim.folded, &records, &next, &rustc);
+                if failed.is_empty() && target_mark {
+                    assert_eq!(pulled, [] as [std::string::String; 0]);
+                } else {
+                    assert_eq!(pulled, std::slice::from_ref(&shared));
+                    let cross = recovered
+                        .slices
+                        .iter()
+                        .find(|s| s.target.as_str() == target)
+                        .unwrap();
+                    assert_eq!(cross.index.rows, [record_to_index_row(&library)]);
+                }
+                assert_eq!(
+                    sim.indexes[&index_tag(host, RUSTC)].build_scripts,
+                    [record_to_index_row(&script)]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn promote_pass_matching_commit_hash_promotes_provisional_slices_to_live() {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
         let target = TargetTriple::parse(TARGET).expect("target");
         let mut prov_index = prev_index(vec![record_to_index_row(&record("aaaa1111"))], 4);
         prov_index.header.provisional = true;
         prov_index.header.rustc_full_version = Some(PRERELEASE_A.to_owned());
-        let tag = records_tag(RUSTC, "prov-task-1", BUILD);
+        let tag = owner_tag(&record("aaaa1111"));
 
         let pass = promote_pass(
             &rustc,
