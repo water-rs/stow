@@ -33,7 +33,7 @@ pub struct UploadOutcome {
 }
 
 /// Publish every plan: sign its artifact, assemble the bundle tar, and
-/// push that as the `<tag>.bundle` artifact.
+/// tag the outer manifest with the bundle digest.
 ///
 /// One session mints one bearer for the whole batch. Plans publish
 /// concurrently, at most [`PUBLISH_CONCURRENCY`] at a time, which bounds the
@@ -55,7 +55,7 @@ pub async fn push_artifacts(
     .await
 }
 
-/// Shared empty OCI config blob of every `<tag>.bundle` manifest: no reader
+/// Shared empty OCI config blob of every outer bundle manifest: no reader
 /// fetches the outer bundle manifest or its config (readers pull
 /// `bundle_digest` directly and verify the signed config inside the tar), so
 /// a constant `{}` blob keeps `bundle_digest` tagged at zero per-artifact
@@ -270,8 +270,8 @@ where
     })
 }
 
-/// Assemble the bundle tar, validate it, and push it as the `<tag>.bundle`
-/// artifact. Returns the bundle layer's digest and size — the coordinates
+/// Assemble the bundle tar, validate it, and publish it under its digest.
+/// Returns the bundle layer's digest and size — the coordinates
 /// the edge streams it by.
 async fn push_bundle(
     session: &RegistrySession,
@@ -285,12 +285,12 @@ async fn push_bundle(
         stow_types::stow_error!("bundle for {oci_reference} failed schema validation: {error}")
     })?;
 
-    let bundle_reference = bundle_oci_reference(oci_reference)
-        .ok_or_else(|| stow_types::stow_error!("no bundle reference fits for {oci_reference}"))?;
     let bundle_size = u64::try_from(bundle_bytes.len())
         .map_err(|_| stow_types::stow_error!("bundle for {oci_reference} exceeds u64 bytes"))?;
     let bundle_layer = ImageLayer::new(bundle_bytes, STOW_BUNDLE_MEDIA_TYPE.to_owned(), None);
     let bundle_digest = bundle_layer.sha256_digest();
+    let bundle_reference = bundle_oci_reference(oci_reference, &bundle_digest)
+        .ok_or_else(|| stow_types::stow_error!("no bundle reference fits for {oci_reference}"))?;
     let parsed_bundle_reference: Reference = bundle_reference.parse().map_err(|error| {
         stow_types::stow_error!("parse bundle reference {bundle_reference}: {error}")
     })?;

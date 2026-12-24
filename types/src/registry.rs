@@ -89,9 +89,7 @@ impl std::fmt::Display for CacheRepository {
     }
 }
 
-/// Tag suffix of the assembled bundle artifact published next to every
-/// signed artifact: `ghcr.io/water-rs/stow-cache-v2-<rustc>:<tag>.bundle`
-/// carries the bundle tar as its single layer.
+/// Suffix identifying the outer, single-layer bundle manifest.
 pub const BUNDLE_TAG_SUFFIX: &str = ".bundle";
 
 /// The OCI distribution spec's tag limit, which GHCR enforces:
@@ -260,11 +258,9 @@ pub fn verify_oci_digest(bytes: &[u8], expected: &str) -> Result<(), OciDigestMi
 /// and a short hash of the feature set keep a typical tag near 50 characters
 /// after the crate name, but neither the crate name (up to 128 by
 /// [`crate::identity::CrateName`]) nor a semver prerelease is bounded
-/// tightly enough to guarantee that, so the readable `{name}.{version}` head
-/// is truncated to whatever the tail leaves. The tail is what carries
-/// identity — `c_metadata` is a prefix of the blake3 compile key over the
-/// whole five-element identity — so a truncated head can never make two
-/// artifacts share a tag.
+/// tightly enough to guarantee that. Truncate the readable head to
+/// preserve the compile key prefix in the tail. Distinct bundles can
+/// share this signed reference.
 #[must_use]
 pub fn oci_reference(key: &ArtifactKey, c_metadata: &str) -> String {
     let name = crate_tag_segment(&key.crate_id.name);
@@ -286,25 +282,30 @@ pub fn oci_reference(key: &ArtifactKey, c_metadata: &str) -> String {
     // Every component is ASCII by construction — crate names are
     // `[A-Za-z0-9_-]` and `sanitize_oci_tag_component` maps anything else to
     // `_` — so truncating by bytes cannot split a character. The budget
-    // reserves room for [`BUNDLE_TAG_SUFFIX`], so the bundle tag derived by
-    // [`bundle_oci_reference`] fits the same limit.
+    // is part of the signed artifact reference. Keep its length stable
+    // when changing the outer storage tag.
     head.truncate(MAX_OCI_TAG_LEN.saturating_sub(tail.len() + BUNDLE_TAG_SUFFIX.len()));
     cache_repository(&key.rustc_version.wire()).reference(&format!("{head}{tail}"))
 }
 
-/// The reference of the assembled bundle artifact published for a canonical
-/// stow `oci_reference`: the same repository, the tag with
-/// [`BUNDLE_TAG_SUFFIX`] appended.
+/// The registry tag that retains the signed bundle.
 ///
-/// Returns `None` when `reference` is not a canonical stow reference or the
-/// suffixed tag would exceed [`MAX_OCI_TAG_LEN`]; [`oci_reference`] reserves
-/// the suffix in its budget, so every reference it produced fits.
+/// Identical compiler inputs can have distinct owners or signatures, so
+/// the complete digest of the signed bundle belongs in the storage tag.
+/// Only the readable prefix may be truncated.
+///
+/// Returns `None` for an invalid artifact reference or bundle digest.
 #[must_use]
-pub fn bundle_oci_reference(reference: &str) -> Option<String> {
+pub fn bundle_oci_reference(reference: &str, digest: &str) -> Option<String> {
     let tag = oci_reference_tag(reference)?;
+    if !is_sha256_digest(digest) {
+        return None;
+    }
+    let hash = digest.strip_prefix("sha256:")?;
+    let suffix = format!(".{hash}{BUNDLE_TAG_SUFFIX}");
+    let prefix = &tag[..tag.len().min(MAX_OCI_TAG_LEN - suffix.len())];
     let base = &reference[..reference.len() - tag.len() - 1];
-    let bundle_tag = format!("{tag}{BUNDLE_TAG_SUFFIX}");
-    is_oci_tag(&bundle_tag).then(|| format!("{base}:{bundle_tag}"))
+    Some(format!("{base}:{prefix}{suffix}"))
 }
 
 /// The crate segment stays lowercase even though OCI tags are
@@ -540,18 +541,25 @@ mod tests {
 
         let reference = oci_reference(&key, "fedcba9876543210");
         let tag = oci_reference_tag(&reference).expect("a legal, canonical tag");
-        // The head leaves exactly the room the bundle suffix needs, so both
-        // tags of the artifact are legal.
+        // Preserve the signed artifact tag even when the outer tag is longer.
         assert_eq!(tag.len(), MAX_OCI_TAG_LEN - BUNDLE_TAG_SUFFIX.len());
         assert!(tag.ends_with("-fedcba9876543210-pm"), "{tag}");
         assert!(tag.starts_with("xxxx"), "{tag}");
-        let bundle = bundle_oci_reference(&reference).expect("bundle tag fits");
+        let digest = sha256_digest(b"first bundle");
+        let bundle = bundle_oci_reference(&reference, &digest).expect("bundle tag fits");
+        assert_ne!(
+            Some(&bundle),
+            bundle_oci_reference(&reference, &sha256_digest(b"second bundle")).as_ref()
+        );
+        assert!(bundle_oci_reference(&reference, "sha256:bad").is_none());
+        assert!(bundle_oci_reference("bad", &digest).is_none());
         let bundle_tag = bundle
             .rsplit_once(':')
             .map(|(_, tag)| tag)
             .expect("bundle reference has a tag");
         assert_eq!(bundle_tag.len(), MAX_OCI_TAG_LEN);
-        assert_eq!(bundle_tag, format!("{tag}{BUNDLE_TAG_SUFFIX}"));
+        assert!(bundle_tag.ends_with(&format!(".{}{BUNDLE_TAG_SUFFIX}", &digest[7..])));
+        assert!(bundle_tag.starts_with("xxxx"));
     }
 
     /// A tag the builder never emits must not be accepted as canonical: the

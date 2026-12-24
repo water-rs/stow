@@ -1076,9 +1076,10 @@ async fn write_mock_registry_entry(
             "size": bundle_size,
         }],
     }))?;
-    let bundle_reference = bundle_oci_reference(&plan.oci_reference).ok_or_else(|| {
-        stow_types::stow_error!("no bundle reference fits for {}", plan.oci_reference)
-    })?;
+    let bundle_reference =
+        bundle_oci_reference(&plan.oci_reference, &bundle_digest).ok_or_else(|| {
+            stow_types::stow_error!("no bundle reference fits for {}", plan.oci_reference)
+        })?;
     let (_, bundle_tag) = split_reference(&bundle_reference)?;
     write_manifest(registry_root, &repo, &bundle_tag, &bundle_manifest_bytes).await?;
 
@@ -3416,6 +3417,11 @@ mod tests {
         (listen, probe)
     }
 
+    fn bundle_tag(reference: &str, digest: &str) -> String {
+        let tagged = bundle_oci_reference(reference, digest).expect("bundle reference");
+        split_reference(&tagged).expect("tagged reference").1
+    }
+
     /// A minimal one-layer plan pushing `serde 1.0.0` — enough shape to
     /// drive every verb the push path sends.
     fn test_plan(root: &std::path::Path) -> PlannedArtifact {
@@ -3657,8 +3663,9 @@ mod tests {
                 "{absent} must never be published"
             );
         }
+        let storage = bundle_tag(&plan.oci_reference, &published.bundle_digest);
         assert!(
-            manifests.join(&repo).join(format!("{tag}.bundle")).exists(),
+            manifests.join(&repo).join(storage).exists(),
             "the bundle is tagged"
         );
     }
@@ -3750,24 +3757,21 @@ mod tests {
         unpublished.oci_reference = unpublished
             .oci_reference
             .replace("serde.1.0.0", "serde.1.0.1");
-        let bundle_tag = |plan: &PlannedArtifact| {
-            split_reference(&bundle_oci_reference(&plan.oci_reference).expect("bundle reference"))
-                .expect("tagged reference")
-                .1
-        };
         let (listen, probe) = serve_probe_registry(root.path()).await;
         let http = stow_oci::RegistryHttp::new(stow_oci::TransportPolicy::PATIENT)
             .await
             .expect("registry http");
         let session = push_session(&listen, &http, &ample_writes());
-        stow_oci::push_artifacts_with(&session, std::slice::from_ref(&plan), mock_sign())
-            .await
-            .expect("initial signed bundle");
+        let outcome =
+            stow_oci::push_artifacts_with(&session, std::slice::from_ref(&plan), mock_sign())
+                .await
+                .expect("initial signed bundle");
+        let digest = &outcome.published_by_reference[&plan.oci_reference].bundle_digest;
         let existing = session
-            .reference(&bundle_tag(&plan))
+            .reference(&bundle_tag(&plan.oci_reference, digest))
             .expect("bundle reference");
         let absent = session
-            .reference(&bundle_tag(&unpublished))
+            .reference(&bundle_tag(&unpublished.oci_reference, digest))
             .expect("new reference");
         let (manifest, digest) = session.pull_manifest(&existing).await.expect("manifest");
         let writes = || probe.write_arrivals().len();

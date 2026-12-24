@@ -526,6 +526,35 @@ async fn a_keyless_signature_verifies_with_the_readers_verifier() {
     );
 }
 
+#[tokio::test]
+async fn two_bundles_at_one_compile_key_keep_both_manifests() {
+    let stack = Stack::new().await;
+    let session = stack.session(&unbounded());
+    let first = plan(&stack.root, 0);
+    let mut second = plan(&stack.root, 1);
+    second.oci_reference.clone_from(&first.oci_reference);
+    let rows = Stack::publish(&session, &stack.signer(), &[first, second])
+        .await
+        .expect("publish both owners");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].compile_key, rows[1].compile_key);
+    assert_eq!(rows[0].oci_reference, rows[1].oci_reference);
+    assert_ne!(rows[0].output_instance, rows[1].output_instance);
+    assert_ne!(rows[0].bundle_digest, rows[1].bundle_digest);
+    assert_eq!(stack.writes(), 6);
+    for row in &rows {
+        let tag = super::bundle_tag(&row.oci_reference, &row.bundle_digest);
+        let reference = session.reference(&tag).expect("tagged reference");
+        let (data, _) = session
+            .pull_manifest(&reference)
+            .await
+            .expect("retained manifest");
+        let doc: serde_json::Value = serde_json::from_slice(&data).expect("OCI image manifest");
+        assert_eq!(doc["layers"][0]["digest"], row.bundle_digest);
+        stack.verify(&session, row).await.expect("signed bundle");
+    }
+}
+
 /// A signature of a manifest published under its own tag lands in cosign's
 /// legacy layout and verifies with the reader's verifier; signing costs
 /// three writes — the payload, the config and the `.sig` manifest.
@@ -928,21 +957,16 @@ async fn independent_publishers_recover_without_re_signing() {
     let plans = (0..500)
         .map(|index| plan(&stack.root, index))
         .collect::<Vec<_>>();
-    let bundle_manifest_path = |plan: &PlannedArtifact| {
-        let reference: stow_oci::Reference = plan.oci_reference.parse().expect("reference");
-        format!(
-            "/manifests/{}{BUNDLE_TAG_SUFFIX}",
-            reference.tag().expect("artifact tag")
-        )
-    };
-    for plan in &plans {
+    // Signing determines the digest. The version prefix is unique to
+    // each job and known before sending its first manifest.
+    for index in 0..plans.len() {
         stack
             .probe
-            .rate_limit(Method::PUT, &bundle_manifest_path(plan), 1);
+            .rate_limit(Method::PUT, &format!("/manifests/serde.1.0.{index}-"), 1);
     }
     // All 500 jobs are polled concurrently, each with an independent
     // 1500-write/minute budget, matching the production default.
-    futures_util::future::try_join_all(plans.iter().enumerate().map(|(index, plan)| {
+    let tags = futures_util::future::try_join_all(plans.iter().enumerate().map(|(index, plan)| {
         let stack = &stack;
         async move {
             let budget = stow_oci::WriteBudget::per_minute(NonZeroU32::new(1500).expect("rate"));
@@ -987,7 +1011,10 @@ async fn independent_publishers_recover_without_re_signing() {
                 &reader_identity(),
             )?;
             stack.verify(&session, &artifacts[0]).await?;
-            Ok::<_, stow_types::error::Error>(())
+            Ok::<_, stow_types::error::Error>(super::bundle_tag(
+                &plan.oci_reference,
+                &artifacts[0].bundle_digest,
+            ))
         }
     }))
     .await
@@ -995,8 +1022,9 @@ async fn independent_publishers_recover_without_re_signing() {
     assert_eq!(stack.sigstore.certificates(), plans.len());
     assert_eq!(stack.sigstore.entries(), plans.len() * 2);
     let requests = stack.probe.request_log();
-    for plan in &plans {
-        let path = bundle_manifest_path(plan);
+    for tag in tags {
+        assert!(tag.ends_with(BUNDLE_TAG_SUFFIX));
+        let path = format!("/manifests/{tag}");
         assert_eq!(
             requests
                 .iter()
