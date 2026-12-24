@@ -1538,7 +1538,18 @@ impl LibraryBuild<'_> {
             && match (self.target, self.host_side) {
                 ("x86_64-pc-windows-msvc", false) => {
                     package.starts_with("arborium-")
-                        || matches!(package, "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys")
+                        || matches!(
+                            package,
+                            "blake3"
+                                | "bzip2-sys"
+                                | "libsqlite3-sys"
+                                | "libz-sys"
+                                | "lzma-sys"
+                                | "psm"
+                                | "ring"
+                                | "tree-sitter"
+                                | "zstd-sys"
+                        )
                 }
                 ("aarch64-unknown-linux-gnu", false) => package == "libz-ng-sys",
                 ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
@@ -1546,11 +1557,19 @@ impl LibraryBuild<'_> {
                     package.starts_with("arborium-")
                         || matches!(
                             package,
-                            "aws-lc-sys" | "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys"
+                            "aws-lc-sys"
+                                | "bzip2-sys"
+                                | "libsqlite3-sys"
+                                | "libz-sys"
+                                | "lzma-sys"
+                                | "ring"
+                                | "zstd-sys"
                         )
                 }
                 ("aarch64-apple-darwin", true) => matches!(package, "libgit2-sys" | "libz-sys"),
-                ("aarch64-apple-darwin", false) if package == "pq-sys" => true,
+                ("aarch64-apple-darwin", false) if matches!(package, "pq-sys" | "rdkafka-sys") => {
+                    true
+                }
                 ("aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-sim", false) => {
                     matches!(
                         package,
@@ -1642,6 +1661,19 @@ impl LibraryBuild<'_> {
             (WIN | WIN_X64, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
             | (WIN, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
             | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
+            | (
+                WIN | WIN_X64,
+                false,
+                "libsqlite3-sys",
+                "0.39.1",
+                ["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"],
+            )
+            | (WIN | WIN_X64, false, "libz-sys", "1.1.33", ["libc"])
+            | (WIN_X64, false, "blake3", "1.8.9", ["default", "mmap", "rayon", "std"])
+            | (WIN_X64, false, "psm", "0.1.32", [])
+            | (WIN_X64, false, "tree-sitter", "0.20.9", [])
+            | (WIN_X64, false, "tree-sitter", "0.27.2", ["default", "std"])
+            | (MAC, false, "rdkafka-sys", "4.11.1+2.16.0", ["libz", "libz-sys"])
             | (WIN_X64, false, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
             | (WIN | WIN_X64, false, "lzma-sys", "0.1.20", ["static"])
             | (
@@ -3448,10 +3480,46 @@ libfoo.d: src/lib.rs\n\
         ));
     }
 
-    fn other_capture_builds(build: super::LibraryBuild<'_>) -> [super::LibraryBuild<'_>; 4] {
+    fn check_capture_scope(
+        target: &str,
+        name: &str,
+        version: &str,
+        features: &str,
+        adjacent: &str,
+    ) {
         use super::LibraryBuild;
         use crate::node_profile::NodeProfile;
-        [
+        let build = LibraryBuild {
+            rustc_version: "1.100.1",
+            target,
+            profile: NodeProfile::Dev,
+            host_side: false,
+        };
+        let excluded = |unit: LibraryBuild<'_>, version: &str, flags: &str| {
+            let stored = unit.stored_exclusion(name, version, flags).unwrap();
+            let parsed = unit.exclusion(
+                name,
+                &semver::Version::parse(version).unwrap(),
+                &serde_json::from_str::<Vec<String>>(flags).unwrap(),
+            );
+            assert_eq!(stored, parsed);
+            stored.is_some()
+        };
+        assert!(excluded(build, version, features));
+        assert!(!excluded(build, version, adjacent));
+        if matches!(name, "libz-ng-sys" | "libz-sys") {
+            assert!(!excluded(build, "1.1.32", features));
+        }
+        if let Some((without_metadata, _)) = version.split_once('+') {
+            assert!(!excluded(build, without_metadata, features));
+        }
+        assert!(!excluded(build, &format!("{version}-rc.1"), features));
+        let other_target = if name == "libz-ng-sys" {
+            "x86_64-pc-windows-msvc"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        };
+        for other in [
             LibraryBuild {
                 rustc_version: "1.99.1",
                 ..build
@@ -3465,17 +3533,16 @@ libfoo.d: src/lib.rs\n\
                 ..build
             },
             LibraryBuild {
-                target: "x86_64-unknown-linux-gnu",
+                target: other_target,
                 ..build
             },
-        ]
+        ] {
+            assert!(!excluded(other, version, features));
+        }
     }
 
     #[test]
     fn failed_captures_require_the_observed_dev_configuration() {
-        use super::LibraryBuild;
-        use crate::node_profile::NodeProfile;
-
         let windows = "x86_64-pc-windows-msvc";
         for (target, name, version, features, adjacent) in [
             (
@@ -3538,34 +3605,7 @@ libfoo.d: src/lib.rs\n\
                 r#"["legacy","std","zdict_builder"]"#,
             ),
         ] {
-            let build = LibraryBuild {
-                rustc_version: "1.100.1",
-                target,
-                profile: NodeProfile::Dev,
-                host_side: false,
-            };
-            let excluded = |unit: LibraryBuild<'_>, version: &str, flags: &str| {
-                let stored = unit.stored_exclusion(name, version, flags).unwrap();
-                let parsed = unit.exclusion(
-                    name,
-                    &semver::Version::parse(version).unwrap(),
-                    &serde_json::from_str::<Vec<String>>(flags).unwrap(),
-                );
-                assert_eq!(stored, parsed);
-                stored.is_some()
-            };
-            assert!(excluded(build, version, features));
-            assert!(!excluded(build, version, adjacent));
-            if name == "libz-ng-sys" {
-                assert!(!excluded(build, "1.1.32", features));
-            }
-            if let Some((without_metadata, _)) = version.split_once('+') {
-                assert!(!excluded(build, without_metadata, features));
-            }
-            assert!(!excluded(build, &format!("{version}-rc.1"), features));
-            for other in other_capture_builds(build) {
-                assert!(!excluded(other, version, features));
-            }
+            check_capture_scope(target, name, version, features, adjacent);
         }
     }
 
@@ -3584,6 +3624,66 @@ libfoo.d: src/lib.rs\n\
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn native_archives_require_the_observed_dev_configuration() {
+        let windows = "x86_64-pc-windows-msvc";
+        for (target, name, version, features, adjacent) in [
+            (
+                windows,
+                "blake3",
+                "1.8.9",
+                r#"["rayon","std","default","mmap"]"#,
+                r#"["default","mmap","pure","rayon","std"]"#,
+            ),
+            (windows, "psm", "0.1.32", "[]", r#"["default"]"#),
+            (windows, "tree-sitter", "0.20.9", "[]", r#"["lazy_static"]"#),
+            (
+                windows,
+                "tree-sitter",
+                "0.27.2",
+                r#"["default","std"]"#,
+                r#"["std"]"#,
+            ),
+            (
+                windows,
+                "libz-sys",
+                "1.1.33",
+                r#"["libc"]"#,
+                r#"["libc","static"]"#,
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "libz-sys",
+                "1.1.33",
+                r#"["libc"]"#,
+                "[]",
+            ),
+            (
+                windows,
+                "libsqlite3-sys",
+                "0.39.1",
+                r#"["bundled","bundled_bindings","cc","pkg-config","vcpkg"]"#,
+                "[]",
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "libsqlite3-sys",
+                "0.39.1",
+                r#"["bundled","bundled_bindings","cc","pkg-config","vcpkg"]"#,
+                "[]",
+            ),
+            (
+                "aarch64-apple-darwin",
+                "rdkafka-sys",
+                "4.11.1+2.16.0",
+                r#"["libz","libz-sys"]"#,
+                r#"["dynamic-linking"]"#,
+            ),
+        ] {
+            check_capture_scope(target, name, version, features, adjacent);
+        }
     }
 
     #[test]
