@@ -1571,6 +1571,7 @@ impl LibraryBuild<'_> {
                     package,
                     "cranelift-assembler-x64"
                         | "knf-rs-sys"
+                        | "libdbus-sys"
                         | "libz-ng-sys"
                         | "libz-sys"
                         | "pg_query"
@@ -1578,7 +1579,8 @@ impl LibraryBuild<'_> {
                 ("x86_64-unknown-linux-gnu", false) => {
                     matches!(
                         package,
-                        "libz-ng-sys"
+                        "aws-lc-sys"
+                            | "libz-ng-sys"
                             | "libnghttp2-sys"
                             | "librocksdb-sys"
                             | "libz-sys"
@@ -1843,6 +1845,20 @@ impl LibraryBuild<'_> {
                 ["https", "openssl-sys"],
             )
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
+            | (
+                LINUX_ARM64,
+                false,
+                "libdbus-sys",
+                "0.2.7",
+                ["cc", "default", "pkg-config", "vendored"],
+            )
+            | (
+                LINUX_X64,
+                false,
+                "aws-lc-sys",
+                "0.41.0",
+                ["all-bindings", "bindgen", "default", "ssl"],
+            )
             | (LINUX_ARM64, false, "knf-rs-sys", "0.3.2", ["default"])
             | (LINUX_X64 | LINUX_ARM64, false, "pg_query", "18.1.0", [])
             | (Self::WIN_X64, false, "wasmtime-internal-fiber", "48.0.10", ["std"])
@@ -3718,7 +3734,9 @@ libfoo.d: src/lib.rs\n\
                     )
             )
         );
-        let other_target = if name == "libz-sys" && features == r#"["static","libc"]"# {
+        let other_target = if name == "aws-lc-sys" {
+            "aarch64-unknown-linux-gnu"
+        } else if name == "libz-sys" && features == r#"["static","libc"]"# {
             "aarch64-linux-android"
         } else if matches!(name, "libz-ng-sys" | "pg_query") || (host_side && name == "libgit2-sys")
         {
@@ -3748,6 +3766,22 @@ libfoo.d: src/lib.rs\n\
 
     #[test]
     fn native_capture_conflicts_keep_adjacent_dev_units_eligible() {
+        check_capture_scope(
+            "aarch64-unknown-linux-gnu",
+            false,
+            "libdbus-sys",
+            "0.2.7",
+            r#"["vendored","pkg-config","default","cc"]"#,
+            r#"["default","pkg-config"]"#,
+        );
+        check_capture_scope(
+            "x86_64-unknown-linux-gnu",
+            false,
+            "aws-lc-sys",
+            "0.41.0",
+            r#"["ssl","default","bindgen","all-bindings"]"#,
+            r#"["all-bindings","bindgen","default"]"#,
+        );
         check_capture_scope(
             "x86_64-unknown-linux-gnu",
             false,
