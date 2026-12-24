@@ -1531,12 +1531,19 @@ fn conflicting_arborium_grammar(package: &str) -> bool {
 }
 
 impl LibraryBuild<'_> {
+    const WIN_X64: &'static str = "x86_64-pc-windows-msvc";
+
     // Only the observed dev captures. Keep compiler-independent rules separate.
     pub(crate) fn affected(self, package: &str) -> bool {
         self.rustc_version == "1.100.1"
             && self.profile == crate::node_profile::NodeProfile::Dev
             && match (self.target, self.host_side) {
-                ("x86_64-pc-windows-msvc", false) => {
+                ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", _)
+                    if package == "libnghttp2" =>
+                {
+                    true
+                }
+                (Self::WIN_X64, false) => {
                     package.starts_with("arborium-")
                         || matches!(
                             package,
@@ -1548,6 +1555,7 @@ impl LibraryBuild<'_> {
                                 | "lzma-sys"
                                 | "psm"
                                 | "ring"
+                                | "secp256k1-sys"
                                 | "tree-sitter"
                                 | "zstd-sys"
                         )
@@ -1742,6 +1750,8 @@ impl LibraryBuild<'_> {
             | (MAC, false, "libssh2-sys", "0.3.4", [])
             | (LINUX_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
             | (MAC | IOS | LINUX_ARM64 | LINUX_X64, false, "libz-ng-sys", "1.1.33", [])
+            | (LINUX_ARM64 | LINUX_X64, _, "libnghttp2", "1.68.0", [])
+            | (Self::WIN_X64, false, "secp256k1-sys", "0.10.1", ["alloc", "recovery", "std"])
             | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
             | (
                 IOS | SIM | ANDROID_ARM64,
@@ -3525,6 +3535,22 @@ libfoo.d: src/lib.rs\n\
         ));
     }
 
+    fn capture_excluded(
+        unit: super::LibraryBuild<'_>,
+        name: &str,
+        version: &str,
+        flags: &str,
+    ) -> bool {
+        let stored = unit.stored_exclusion(name, version, flags).unwrap();
+        let parsed = unit.exclusion(
+            name,
+            &semver::Version::parse(version).unwrap(),
+            &serde_json::from_str::<Vec<String>>(flags).unwrap(),
+        );
+        assert_eq!(stored, parsed);
+        stored.is_some()
+    }
+
     fn check_capture_scope(
         target: &str,
         name: &str,
@@ -3541,14 +3567,7 @@ libfoo.d: src/lib.rs\n\
             host_side: false,
         };
         let excluded = |unit: LibraryBuild<'_>, version: &str, flags: &str| {
-            let stored = unit.stored_exclusion(name, version, flags).unwrap();
-            let parsed = unit.exclusion(
-                name,
-                &semver::Version::parse(version).unwrap(),
-                &serde_json::from_str::<Vec<String>>(flags).unwrap(),
-            );
-            assert_eq!(stored, parsed);
-            stored.is_some()
+            capture_excluded(unit, name, version, flags)
         };
         assert!(excluded(build, version, features));
         assert!(!excluded(build, version, adjacent));
@@ -3738,6 +3757,46 @@ libfoo.d: src/lib.rs\n\
     }
 
     #[test]
+    fn linux_pkg_config_conflicts_cover_both_sides_of_libnghttp2() {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile;
+        let name = "libnghttp2";
+        let version = "1.68.0";
+        for host_side in [false, true] {
+            for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+                let build = LibraryBuild {
+                    rustc_version: "1.100.1",
+                    target,
+                    profile: NodeProfile::Dev,
+                    host_side,
+                };
+                let excluded = |unit: LibraryBuild<'_>, version: &str, flags: &str| {
+                    capture_excluded(unit, name, version, flags)
+                };
+                assert!(excluded(build, version, "[]"));
+                assert!(!excluded(build, version, r#"["static"]"#));
+                assert!(!excluded(build, "1.68.1", "[]"));
+                for other in [
+                    LibraryBuild {
+                        rustc_version: "1.101.0",
+                        ..build
+                    },
+                    LibraryBuild {
+                        profile: NodeProfile::Release,
+                        ..build
+                    },
+                    LibraryBuild {
+                        target: "aarch64-apple-darwin",
+                        ..build
+                    },
+                ] {
+                    assert!(!excluded(other, version, "[]"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_archives_require_the_observed_dev_configuration() {
         let windows = "x86_64-pc-windows-msvc";
         for (target, name, version, features, adjacent) in [
@@ -3747,6 +3806,13 @@ libfoo.d: src/lib.rs\n\
                 "1.8.9",
                 r#"["rayon","std","default","mmap"]"#,
                 r#"["default","mmap","pure","rayon","std"]"#,
+            ),
+            (
+                windows,
+                "secp256k1-sys",
+                "0.10.1",
+                r#"["std","alloc","recovery"]"#,
+                r#"["alloc","std"]"#,
             ),
             (windows, "psm", "0.1.32", "[]", r#"["default"]"#),
             (windows, "tree-sitter", "0.20.9", "[]", r#"["lazy_static"]"#),
