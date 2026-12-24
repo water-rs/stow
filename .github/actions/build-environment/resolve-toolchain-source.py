@@ -93,7 +93,9 @@ def append_github_env(path: str, values: dict[str, str]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rustc-version", required=True)
+    compiler = parser.add_mutually_exclusive_group(required=True)
+    compiler.add_argument("--rustc-version")
+    compiler.add_argument("--current-stable", action="store_true")
     parser.add_argument("--dist-server", default="")
     parser.add_argument("--expected-rustc-full-version", default="")
     parser.add_argument("--github-env", default=os.environ.get("GITHUB_ENV", ""))
@@ -101,13 +103,14 @@ def main() -> int:
     parser.add_argument("--dev-dist-server", default=CANONICAL_DEV_STATIC)
     args = parser.parse_args()
 
-    target_version = args.rustc_version.strip()
-    target_semver = parse_semver(target_version)
     dist_server = args.dist_server.strip().rstrip("/")
     expected_full = args.expected_rustc_full_version.strip()
     static_base = args.static_dist_server.rstrip("/")
     dev_base = args.dev_dist_server.rstrip("/")
 
+    target_version = "stable" if args.current_stable else args.rustc_version.strip()
+    if not args.current_stable:
+        parse_semver(target_version)
     pinned_url = f"{static_base}/dist/channel-rust-{target_version}.toml"
     status, body = fetch(pinned_url)
     if status == 200:
@@ -118,7 +121,7 @@ def main() -> int:
             )
             return 1
         version, full_version = parse_channel_release(body, pinned_url)
-        if version != target_version:
+        if not args.current_stable and version != target_version:
             print(
                 f"::error::{pinned_url} advertised rustc {version}, expected {target_version}",
                 file=sys.stderr,
@@ -142,7 +145,7 @@ def main() -> int:
         print(f"shipped {full_version}")
         return 0
 
-    if status != 404:
+    if status != 404 or args.current_stable:
         print(
             f"::error::probe {pinned_url} returned unexpected HTTP {status}",
             file=sys.stderr,

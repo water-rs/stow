@@ -614,6 +614,9 @@ case "$tool" in
       *channel-rust-stable.toml) cat "${STUB_CHANNEL_TOML:?}"; exit 0;;
       *) exit "${STUB_CURL_EXIT:-0}";;
     esac;;
+  rustup)
+    if [ "$1" = run ]; then shift 2; exec "$@"; fi
+    exit 0;;
   rustc)
     if [ "${1-}" = "--version" ]; then
       printf '%s\n' "${STUB_RUSTC_VERSION:-rustc 1.98.1 (04b871bb4 2026-01-01)}"
@@ -748,6 +751,7 @@ impl Scenario {
             "curl",
             "date",
             "rustc",
+            "rustup",
             "stow-admin",
             "cargo",
             "cosign",

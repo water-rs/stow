@@ -1811,6 +1811,13 @@ fn operations_runner_env<'a>(
     files: Option<&str>,
     env: &[(&str, &str)],
 ) -> support::Runner<'a> {
+    let action = scn.workdir().join(".github/actions/build-environment");
+    std::fs::create_dir_all(&action).unwrap();
+    std::fs::write(
+        action.join("resolve-toolchain-source.py"),
+        include_bytes!("support/operations_channel.py"),
+    )
+    .unwrap();
     let mut ctx = actions_ctx();
     set_path(
         &mut ctx,
@@ -1935,6 +1942,71 @@ fn operations_scopes_secrets_by_command() {
             Some(analytics),
             "{argv}"
         );
+    }
+}
+
+#[test]
+fn operations_installs_and_checks_the_compiler_only_for_resolves() {
+    for argv in [
+        r#"["submit","--rustc-version=1.99.0"]"#,
+        r#"["preheat","manual","--rustc-version","1.99.0"]"#,
+        r#"["preheat","binary","ripgrep","--rustc-version","1.99.0"]"#,
+        r#"["preheat","top-binaries","--rustc-version","1.99.0"]"#,
+        r#"["preheat","projects","submit","--rustc-version","1.99.0"]"#,
+        r#"["preheat","plan","ripgrep","--rustc-version","1.99.0"]"#,
+        r#"["preheat","rebuild-inputs","--rustc-version","1.99.0"]"#,
+        r#"["queue","migrate-scripts","--rustc-version","1.99.0"]"#,
+    ] {
+        let scn = Scenario::new();
+        let runner = operations_runner_with(
+            &scn,
+            argv,
+            &[("STUB_RUSTC_VERSION", "rustc 1.99.0 (a1b2c3d4e 2026-08-17)")],
+        );
+        assert_eq!(runner.status(), Status::Ok, "{argv}: {:?}", runner.outcomes);
+        let calls = scn.calls_of("rustup");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].argv,
+            ["toolchain", "install", "1.99.0", "--profile", "minimal"]
+        );
+        assert_eq!(
+            calls[0].env["RUSTUP_DIST_SERVER"],
+            "https://dev-static.rust-lang.org"
+        );
+        assert_eq!(calls[1].argv, ["run", "1.99.0", "rustc", "--version"]);
+        assert_eq!(operations_calls(&scn).len(), 1);
+    }
+    let scn = Scenario::new();
+    let runner = operations_runner(&scn, r#"["preheat","binary","ripgrep"]"#, None);
+    assert_eq!(runner.status(), Status::Ok);
+    assert_eq!(scn.calls_of("rustup")[0].argv[2], "1.98.1");
+    let scn = Scenario::new();
+    let runner = operations_runner(
+        &scn,
+        r#"["preheat","missed","--rustc-version","1.98.1"]"#,
+        None,
+    );
+    assert_eq!(runner.status(), Status::Ok);
+    assert!(scn.calls_of("rustup").is_empty());
+}
+
+#[test]
+fn operations_refuses_a_respin_or_ambiguous_version_before_submission() {
+    for argv in [
+        r#"["submit","--rustc-version","1.99.0"]"#,
+        r#"["submit","--rustc-version","1.99.0","--rustc-version=1.99.0"]"#,
+        r#"["preheat","manual","--rustc-version=stable"]"#,
+        r#"["preheat","manual"]"#,
+    ] {
+        let scn = Scenario::new();
+        let runner = operations_runner_with(
+            &scn,
+            argv,
+            &[("STUB_RUSTC_VERSION", "rustc 1.99.0 (111111111 2026-08-17)")],
+        );
+        assert_eq!(runner.status(), Status::Failed, "{argv}");
+        assert!(operations_calls(&scn).is_empty());
     }
 }
 
