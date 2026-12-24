@@ -1573,7 +1573,10 @@ impl LibraryBuild<'_> {
                 ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", true) => {
                     package == "libgit2-sys"
                 }
-                (Self::WIN_X64, true) => matches!(package, "ring" | "libsqlite3-sys"),
+                (Self::WIN_X64, true) => matches!(
+                    package,
+                    "bzip2-sys" | "libsqlite3-sys" | "ring" | "zstd-sys"
+                ),
                 ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
                 ("aarch64-pc-windows-msvc", false) => {
                     package.starts_with("arborium-")
@@ -1646,48 +1649,79 @@ impl LibraryBuild<'_> {
         ))
     }
 
+    fn windows_sqlite_conflict(self, version: &str, flags: &[&str]) -> bool {
+        const BUNDLED: &[&str] = &["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"];
+        matches!(
+            (self.target, self.host_side, version, flags),
+            (
+                "aarch64-pc-windows-msvc" | Self::WIN_X64,
+                false,
+                "0.39.1",
+                BUNDLED
+            ) | (Self::WIN_X64, true, "0.37.0" | "0.40.0", BUNDLED)
+                | (
+                    Self::WIN_X64,
+                    false,
+                    "0.30.1" | "0.40.0",
+                    [
+                        "bundled",
+                        "bundled_bindings",
+                        "cc",
+                        "pkg-config",
+                        "unlock_notify",
+                        "vcpkg",
+                    ],
+                )
+                | (
+                    Self::WIN_X64,
+                    false,
+                    "0.38.2",
+                    [
+                        "bundled",
+                        "bundled_bindings",
+                        "cc",
+                        "default",
+                        "min_sqlite_version_3_34_1",
+                        "pkg-config",
+                        "vcpkg",
+                    ],
+                )
+                | (
+                    Self::WIN_X64,
+                    false,
+                    "0.37.0",
+                    [
+                        "bundled",
+                        "bundled_bindings",
+                        "cc",
+                        "default",
+                        "min_sqlite_version_3_34_1",
+                        "pkg-config",
+                        "unlock_notify",
+                        "vcpkg",
+                    ],
+                )
+        )
+    }
+
     fn windows_capture_conflict(self, package: &str, version: &str, flags: &[&str]) -> bool {
         const WIN: &str = "aarch64-pc-windows-msvc";
-        const WIN_X64: &str = "x86_64-pc-windows-msvc";
+        const WIN_X64: &str = LibraryBuild::WIN_X64;
+        if package == "libsqlite3-sys" {
+            return self.windows_sqlite_conflict(version, flags);
+        }
         match (self.target, self.host_side, package, version, flags) {
             (WIN | WIN_X64, false, name, "2.18.2", []) if conflicting_arborium_grammar(name) => {
                 true
             }
             (WIN | WIN_X64, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
             | (WIN | WIN_X64, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
-            | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
+            | (WIN, false, "bzip2-sys", "0.1.13+1.0.8", [])
+            | (WIN_X64, _, "bzip2-sys", "0.1.13+1.0.8", [])
             | (WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", ["static"])
             | (WIN_X64, false, "lz4-sys", "1.11.1+lz4-1.10.0", [])
-            | (
-                WIN | WIN_X64,
-                false,
-                "libsqlite3-sys",
-                "0.39.1",
-                ["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"],
-            )
             | (WIN | WIN_X64, false, "libz-sys", "1.1.33", ["libc"])
             | (WIN_X64, false, "libz-sys", "1.1.33", ["default", "libc", "stock-zlib"])
-            | (
-                WIN_X64,
-                true,
-                "libsqlite3-sys",
-                "0.40.0",
-                ["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"],
-            )
-            | (
-                WIN_X64,
-                false,
-                "libsqlite3-sys",
-                "0.40.0",
-                [
-                    "bundled",
-                    "bundled_bindings",
-                    "cc",
-                    "pkg-config",
-                    "unlock_notify",
-                    "vcpkg",
-                ],
-            )
             | (
                 WIN_X64,
                 false,
@@ -1696,34 +1730,19 @@ impl LibraryBuild<'_> {
                 ["default", "mmap", "rayon", "std"] | ["default", "std"],
             )
             | (WIN_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
-            | (
-                WIN_X64,
-                false,
-                "libsqlite3-sys",
-                "0.38.2",
-                [
-                    "bundled",
-                    "bundled_bindings",
-                    "cc",
-                    "default",
-                    "min_sqlite_version_3_34_1",
-                    "pkg-config",
-                    "vcpkg",
-                ],
-            )
             | (WIN_X64, false, "psm", "0.1.32", [])
             | (WIN_X64, false, "tree-sitter", "0.20.9", [])
             | (WIN_X64, false, "tree-sitter", "0.27.2", ["default", "std"])
-            | (WIN_X64, false, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
+            | (WIN_X64, _, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
             | (WIN | WIN_X64, false, "lzma-sys", "0.1.20", ["static"])
+            | (WIN, false, "ring", "0.17.14", ["alloc", "default", "dev_urandom_fallback"])
             | (WIN_X64, _, "ring", "0.17.14", ["alloc", "default", "dev_urandom_fallback"])
             | (
-                WIN,
+                WIN | WIN_X64,
                 false,
                 "ring",
                 "0.17.14",
-                ["alloc", "default", "dev_urandom_fallback"]
-                | ["alloc", "default", "dev_urandom_fallback", "std"],
+                ["alloc", "default", "dev_urandom_fallback", "std"],
             )
             | (
                 WIN | WIN_X64,
@@ -3631,6 +3650,13 @@ libfoo.d: src/lib.rs\n\
             matches!(
                 (target, name, version, features),
                 ("aarch64-apple-darwin", "libgit2-sys", "0.18.8+1.9.7", "[]")
+                    | ("x86_64-pc-windows-msvc", "bzip2-sys", "0.1.13+1.0.8", "[]")
+                    | (
+                        "x86_64-pc-windows-msvc",
+                        "zstd-sys",
+                        "2.2.0+zstd.1.6.0",
+                        r#"["std"]"#
+                    )
                     | (
                         "x86_64-pc-windows-msvc",
                         "ring",
@@ -3721,6 +3747,30 @@ libfoo.d: src/lib.rs\n\
                 r#"["default","libc"]"#,
             ),
             (false, "aws-lc-sys", "0.47.0", r#"["prebuilt-nasm"]"#, "[]"),
+            (true, "bzip2-sys", "0.1.13+1.0.8", "[]", r#"["static"]"#),
+            (
+                true,
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                r#"["std"]"#,
+                r#"["std","zstdmt"]"#,
+            ),
+            (true, "libsqlite3-sys", "0.37.0", bundled, notify),
+            (false, "libsqlite3-sys", "0.30.1", notify, bundled),
+            (
+                false,
+                "libsqlite3-sys",
+                "0.37.0",
+                r#"["bundled","bundled_bindings","cc","default","min_sqlite_version_3_34_1","pkg-config","unlock_notify","vcpkg"]"#,
+                notify,
+            ),
+            (
+                false,
+                "ring",
+                "0.17.14",
+                r#"["alloc","default","dev_urandom_fallback","std"]"#,
+                r#"["alloc","std"]"#,
+            ),
             (true, "libsqlite3-sys", "0.40.0", bundled, notify),
             (false, "libsqlite3-sys", "0.40.0", notify, bundled),
         ] {
@@ -3868,7 +3918,7 @@ libfoo.d: src/lib.rs\n\
                 "ring",
                 "0.17.14",
                 r#"["default","alloc","dev_urandom_fallback"]"#,
-                r#"["alloc","default","dev_urandom_fallback","std"]"#,
+                r#"["alloc","dev_urandom_fallback"]"#,
             ),
             (
                 windows,
