@@ -1534,16 +1534,19 @@ fn unit_features_json(
             artifact.captured.target_dir.display(),
         ));
     };
+    // Recursive resolution also visits signed local macros compiled by
+    // a target library. Their lib units always belong to the host graph.
+    let host_side = artifact.artifact_kind == ArtifactKind::ProcMacro || cx.task.host_side;
     let key = (
         artifact.package.name.clone(),
         artifact.package.version.to_string(),
-        cx.task.host_side,
+        host_side,
     );
     let Some(features) = phase.lib_features.get(&key) else {
         return Err(stow_types::stow_error!(
             "the {} unit graph holds no {}-side lib unit for {} {} — cannot label its row",
             phase.label,
-            if cx.task.host_side { "host" } else { "target" },
+            if host_side { "host" } else { "target" },
             artifact.package.name,
             artifact.package.version,
         ));
@@ -3776,6 +3779,47 @@ mod tests {
         let consumer = resolve_consumer(&selected).expect("resolve consumer");
         assert_eq!(consumer.dependencies.len(), 1);
         assert_eq!(consumer.dependencies[0].stable_c_metadata, "leaf-raw");
+    }
+
+    #[test]
+    fn local_proc_macro_dependency_requires_the_host_unit_of_its_phase() {
+        let (mut selected, task) = leaf_and_consumer("", "leaf-raw");
+        assert!(!task.host_side);
+        selected[0].package = indexed("sqlparser_derive", "0.7.0");
+        selected[0].artifact_kind = ArtifactKind::ProcMacro;
+        selected[0].captured.crate_name = "sqlparser_derive".to_owned();
+        selected[0].captured.crate_types = vec!["proc-macro".to_owned()];
+        selected[1].captured.dependencies[0].crate_name = "sqlparser_derive".to_owned();
+        let owners = output_owner_index(&selected, &[]).unwrap();
+        let resolve = |host: bool| {
+            let mut units = vec![
+                ("serde_json", "1.0.149", false, &["std"][..]),
+                ("sqlparser_derive", "0.7.0", false, &["target_only"][..]),
+            ];
+            if host {
+                units.push(("sqlparser_derive", "0.7.0", true, &[]));
+            }
+            let mut cx = super::ResolveCx {
+                task: &task,
+                selected: &selected,
+                consumed: &[],
+                output_owners: &owners,
+                phase_units: &phase_units("/tmp/workspace/target", &units),
+                resolved: &mut BTreeMap::new(),
+                visiting: &mut BTreeSet::new(),
+            };
+            let parent = resolve_artifact(&mut cx, 1)?;
+            assert_eq!(parent.features_json, r#"["std"]"#);
+            assert_eq!(cx.resolved[&0].features_json, "[]");
+            Ok::<_, stow_types::error::Error>(())
+        };
+        resolve(true).unwrap();
+        assert!(
+            resolve(false)
+                .unwrap_err()
+                .to_string()
+                .contains("no host-side lib unit for sqlparser_derive")
+        );
     }
 
     /// stow#611: the row's `features_json` is the feature set of the
