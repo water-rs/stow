@@ -58,7 +58,7 @@ pub fn validate_bundle_schema(bytes: &[u8]) -> Result<(), BundleSchemaError> {
     Ok(())
 }
 
-/// Check that a C-ABI library invocation can be restored in full.
+/// Check that a library invocation can be restored in full.
 ///
 /// # Errors
 /// Reject missing, duplicated or undeclared files before any output is installed.
@@ -68,10 +68,7 @@ pub fn validate_library_outputs<'a, 'e>(
     files: impl IntoIterator<Item = &'a ArtifactBundleFile>,
 ) -> Result<(), BundleSchemaError> {
     let mut files = files.into_iter();
-    if !types
-        .iter()
-        .any(|t| matches!(t, RustCrateType::Cdylib | RustCrateType::Staticlib))
-    {
+    if types == [RustCrateType::Bin] {
         if files.any(|f| {
             matches!(
                 f.media_type.as_str(),
@@ -106,10 +103,9 @@ pub fn validate_library_outputs<'a, 'e>(
                 RustCrateType::Dylib => STOW_DYLIB_MEDIA_TYPE,
                 RustCrateType::Cdylib => STOW_CDYLIB_MEDIA_TYPE,
                 RustCrateType::Staticlib => STOW_STATICLIB_MEDIA_TYPE,
+                RustCrateType::ProcMacro if types.len() == 1 => STOW_PROC_MACRO_MEDIA_TYPE,
                 RustCrateType::ProcMacro | RustCrateType::Bin => {
-                    return Err(BundleSchemaError(
-                        "incompatible C library crate types".into(),
-                    ));
+                    return Err(BundleSchemaError("incompatible library crate types".into()));
                 }
             });
         }
@@ -136,7 +132,6 @@ pub fn validate_library_outputs<'a, 'e>(
 }
 
 fn validate_bundle_config_identity(config: &ArtifactBlobConfig) -> Result<(), BundleSchemaError> {
-    validate_library_outputs(&config.crate_types, &config.emit, &config.outputs)?;
     config
         .published_dependencies()
         .map_err(|e| BundleSchemaError(e.to_string()))?;
@@ -203,7 +198,7 @@ fn validate_bundle_config_identity(config: &ArtifactBlobConfig) -> Result<(), Bu
         }
     }
 
-    Ok(())
+    validate_library_outputs(&config.crate_types, &config.emit, &config.outputs)
 }
 
 fn is_canonical_output(
@@ -458,6 +453,30 @@ mod tests {
     }
 
     #[test]
+    fn rust_library_requires_every_emitted_file() {
+        let link = bundle_file("libproc_macro2-df1c5df8d44a9ede.rlib", STOW_RLIB_MEDIA_TYPE);
+        let meta = bundle_file(
+            "libproc_macro2-df1c5df8d44a9ede.rmeta",
+            STOW_RMETA_MEDIA_TYPE,
+        );
+        for ty in [RustCrateType::Lib, RustCrateType::Rlib] {
+            let mut config = stable_config(vec![link.clone(), meta.clone()]);
+            config.crate_types = vec![ty];
+            validate_bundle_schema(&bundle_bytes(config.clone())).unwrap();
+            for files in [vec![], vec![link.clone()], vec![meta.clone()]] {
+                config.outputs = files;
+                assert!(validate_bundle_schema(&bundle_bytes(config.clone())).is_err());
+            }
+            config.emit = vec!["metadata".into()];
+            validate_bundle_schema(&bundle_bytes(config.clone())).unwrap();
+            config.emit.clear();
+            assert!(validate_bundle_schema(&bundle_bytes(config.clone())).is_err());
+            config.outputs = vec![link.clone()];
+            validate_bundle_schema(&bundle_bytes(config)).unwrap();
+        }
+    }
+
+    #[test]
     fn mixed_library_binds_the_full_platform_output_set() {
         use crate::bundle::{STOW_CDYLIB_MEDIA_TYPE, STOW_STATICLIB_MEDIA_TYPE};
         for (target, dynamic, archive) in [
@@ -564,6 +583,7 @@ mod tests {
                 config.target = TargetTriple::parse(target).unwrap();
                 config.kind = kind;
                 config.crate_types = vec![ty];
+                config.emit = vec!["link".into()];
                 validate_bundle_schema(&bundle_bytes(config.clone())).unwrap();
                 config.outputs[0].file_name = wrong.to_owned();
                 assert!(

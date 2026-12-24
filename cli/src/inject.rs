@@ -17,9 +17,9 @@ pub fn requested_outputs<'a>(
     parsed: &'a ParsedRustcArgs,
     bundle: &'a CachedArtifactBundle,
 ) -> impl Iterator<Item = &'a ArtifactBundleFile> {
-    let mixed = parsed.produces_cdylib() || parsed.produces_staticlib();
-    bundle.outputs.iter().filter(move |file| {
-        !mixed
+    let binary = parsed.is_binary();
+    crate::artifact_cache::distinct_outputs(&bundle.outputs).filter(move |file| {
+        binary
             || if file.media_type == stow_types::bundle::STOW_RMETA_MEDIA_TYPE {
                 parsed.emit.contains("metadata")
             } else {
@@ -99,7 +99,7 @@ pub async fn write_artifacts_with_tracked_files_gated(
         .await
         .wrap_err_with(|| format!("create rustc out dir {}", out_dir.display()))?;
 
-    if parsed.produces_cdylib() || parsed.produces_staticlib() {
+    if !parsed.is_binary() {
         stow_types::bundle_schema::validate_library_outputs(
             &crate::parsed_crate_types(parsed)?,
             &parsed.emit,
@@ -1331,6 +1331,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_rust_library_writes_nothing_and_metadata_only_reuses_the_linked_bundle() {
+        use stow_types::bundle::{ArtifactBundleFile, STOW_RLIB_MEDIA_TYPE};
+        let root = tempfile::tempdir().unwrap();
+        let mut parsed = semantic_test_parsed_args(&root.path().join("deps"));
+        let host = "aarch64-apple-darwin";
+        let mut bundle = semantic_test_bundle(
+            root.path().join("cache"),
+            root.path(),
+            "libitoa-0123abcd.rmeta",
+        );
+        let metadata = bundle.outputs.pop().unwrap();
+        let path = bundle.output_source_path(&metadata);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"test").unwrap();
+        let linked = ArtifactBundleFile {
+            file_name: "libitoa-0123abcd.rlib".into(),
+            media_type: STOW_RLIB_MEDIA_TYPE.into(),
+            sha256: hex::encode(sha2::Sha256::digest(b"archive")),
+        };
+        std::fs::write(bundle.output_source_path(&linked), b"archive").unwrap();
+        bundle.outputs.push(linked);
+        parsed.emit.insert("link".into());
+        let error = super::write_artifacts(&parsed, &bundle, host, OutputDirWriters::StowOnly)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("missing library outputs"),
+            "{error}"
+        );
+        assert!(!parsed.output_rlib_path().unwrap().exists());
+        bundle.outputs.push(metadata);
+        parsed.emit.remove("link");
+        super::write_artifacts(&parsed, &bundle, host, OutputDirWriters::StowOnly)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(parsed.output_rmeta_path().unwrap()).unwrap(),
+            b"test"
+        );
+        assert!(!parsed.output_rlib_path().unwrap().exists());
+    }
+
+    #[tokio::test]
     async fn mixed_library_restore_is_complete_before_success() {
         use stow_types::bundle::{
             ArtifactBundleFile, STOW_CDYLIB_MEDIA_TYPE, STOW_RLIB_MEDIA_TYPE,
@@ -1344,7 +1387,7 @@ mod tests {
         parsed
             .crate_types
             .extend(["cdylib".into(), "staticlib".into()]);
-        parsed.emit.insert("link".into());
+        parsed.emit = ["link".into()].into();
         let mut bundle = semantic_test_bundle(
             root.path().join("cache"),
             root.path(),
@@ -1426,7 +1469,7 @@ mod tests {
             cfgs: BTreeSet::default(),
             cfg_args: Vec::new(),
             check_cfgs: Vec::new(),
-            emit: BTreeSet::default(),
+            emit: ["metadata".into()].into(),
             json: BTreeSet::default(),
             error_format: None,
             color: None,

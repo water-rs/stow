@@ -778,9 +778,11 @@ impl EntryShape {
                     "parse artifact cache crate_types_json for rustc {rustc_version} cache key {cache_key}"
                 )
             })?;
-        if let Err(error) =
-            stow_types::bundle_schema::validate_library_outputs(&crate_types, &emit, outputs)
-        {
+        if let Err(error) = stow_types::bundle_schema::validate_library_outputs(
+            &crate_types,
+            &emit,
+            distinct_outputs(outputs),
+        ) {
             tracing::warn!(%cache_key, %error, "skipping incomplete cached library");
             return Ok(None);
         }
@@ -1975,6 +1977,18 @@ fn bundle_identity_conflict(
     )
 }
 
+/// A downloaded entry can hold the same compiler file under several Cargo
+/// names. Keep every name for dependency staging, but count the file once
+/// when checking an invocation's required outputs.
+pub fn distinct_outputs(files: &[ArtifactBundleFile]) -> impl Iterator<Item = &ArtifactBundleFile> {
+    files.iter().enumerate().filter_map(move |(i, file)| {
+        let alias = files[..i]
+            .iter()
+            .any(|prior| prior.media_type == file.media_type && prior.sha256 == file.sha256);
+        (!alias).then_some(file)
+    })
+}
+
 /// Check every incoming output against the entry's recorded ones — a
 /// different digest under one compile key is an identity defect. Returns
 /// the recorded outputs by name.
@@ -1987,29 +2001,37 @@ fn validate_incoming_outputs<'a>(
         .iter()
         .map(|file| (file.file_name.as_str(), file))
         .collect();
-    let recorded_digests: BTreeSet<&str> =
-        recorded.iter().map(|file| file.sha256.as_str()).collect();
+    let recorded_outputs: BTreeSet<_> = recorded
+        .iter()
+        .map(|file| (&file.media_type, &file.sha256))
+        .collect();
     let incoming = &bundle.manifest.config.outputs;
     for output in incoming {
         match recorded_by_name.get(output.file_name.as_str()) {
-            Some(existing) if existing.sha256 == output.sha256 => {}
+            Some(existing)
+                if existing.sha256 == output.sha256 && existing.media_type == output.media_type => {
+            }
             Some(existing) => {
                 return Err(bundle_identity_conflict(
                     entry_bundle,
                     bundle,
                     &format!(
-                        "output {} carries sha256 {}, the entry records it as {}",
-                        output.file_name, output.sha256, existing.sha256
+                        "output {} carries {} sha256 {}, the entry records {} sha256 {}",
+                        output.file_name,
+                        output.media_type,
+                        output.sha256,
+                        existing.media_type,
+                        existing.sha256
                     ),
                 ));
             }
-            None if !recorded_digests.contains(output.sha256.as_str()) => {
+            None if !recorded_outputs.contains(&(&output.media_type, &output.sha256)) => {
                 return Err(bundle_identity_conflict(
                     entry_bundle,
                     bundle,
                     &format!(
-                        "output {} carries sha256 {} the entry does not record",
-                        output.file_name, output.sha256
+                        "output {} carries {} sha256 {} the entry does not record",
+                        output.file_name, output.media_type, output.sha256
                     ),
                 ));
             }
@@ -7372,6 +7394,21 @@ pub mod tests {
     }
 
     #[test]
+    fn merged_aliases_cannot_relabel_metadata_as_a_linked_library() {
+        let mut bundle = sample_bundle("aabbccddeeff0011", "libdemo-d294755568193717.rmeta");
+        let recorded = bundle.manifest.config.outputs.clone();
+        bundle.manifest.config.outputs[0].media_type =
+            stow_types::bundle::STOW_RLIB_MEDIA_TYPE.into();
+        for name in [
+            "libdemo-d294755568193717.rmeta",
+            "libdemo-0123456789abcdef.rlib",
+        ] {
+            bundle.manifest.config.outputs[0].file_name = name.into();
+            assert!(super::validate_incoming_outputs(&bundle, &recorded, "entry").is_err());
+        }
+    }
+
+    #[test]
     fn two_bundles_of_one_compile_key_merge_in_either_order() {
         let first = sample_bundle("aabbccddeeff0011", "libdemo-d294755568193717.rmeta");
         let second =
@@ -9283,7 +9320,9 @@ pub mod tests {
             let build = local_build_artifact(&parsed, stable_c_metadata);
             let request = fetch_request(stable_c_metadata);
             let mut bundle = sample_bundle(stable_c_metadata, "libdemo-1122334455667788.rlib");
-            bundle.manifest.config.emit = vec!["link".to_owned(), "metadata".to_owned()];
+            bundle.manifest.config.emit = vec!["link".to_owned()];
+            bundle.manifest.config.outputs[0].media_type =
+                stow_types::bundle::STOW_RLIB_MEDIA_TYPE.to_owned();
             bundle.manifest.config.crate_types = vec![RustCrateType::Rlib];
 
             run_async(async {

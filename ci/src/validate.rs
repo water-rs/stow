@@ -1074,7 +1074,7 @@ pub mod tests {
 
     use stow_types::api::BuildTaskPayload;
     use stow_types::artifact::{ArtifactKind, RustCrateType};
-    use stow_types::bundle::{ArtifactBundleFile, STOW_RLIB_MEDIA_TYPE};
+    use stow_types::bundle::{ArtifactBundleFile, STOW_RLIB_MEDIA_TYPE, STOW_RMETA_MEDIA_TYPE};
     use stow_types::identity::{
         CMetadata, CrateName, CrateVersion, DependencyCMetadataJson, FeaturesJson, TargetTriple,
         WireRustcVersion,
@@ -1692,6 +1692,13 @@ pub mod tests {
         crate::shapes::OwnNodeShapes::new(library, &scripts)
     }
 
+    fn metadata_only(artifact: &mut PlannedArtifact) {
+        artifact.emit = vec!["dep-info".to_owned(), "metadata".to_owned()];
+        let file = &mut artifact.outputs[0].bundle_file;
+        file.file_name = format!("lib{}.rmeta", artifact.crate_name);
+        file.media_type = STOW_RMETA_MEDIA_TYPE.to_owned();
+    }
+
     /// An own artifact of `task` at `shape`; a script when `script`.
     /// `c_metadata` tells two scripts apart.
     fn own_artifact(
@@ -1710,11 +1717,9 @@ pub mod tests {
         };
         artifact.c_metadata = CMetadata::parse(c_metadata).unwrap();
         artifact.unit_shape = shape;
-        artifact.emit = if shape.kind == stow_types::public_cache::UnitKind::Linked {
-            vec!["link".to_owned()]
-        } else {
-            vec!["dep-info".to_owned(), "metadata".to_owned()]
-        };
+        if shape.kind != stow_types::public_cache::UnitKind::Linked {
+            metadata_only(&mut artifact);
+        }
         if script {
             artifact.kind = ArtifactKind::BuildScript;
             artifact.crate_types = vec![RustCrateType::Bin];
@@ -2610,7 +2615,7 @@ pub mod tests {
         // A `dep-info,metadata` entry is the check-phase unit — it carries no
         // rlib, so it cannot stand in for the build-phase artifact.
         let mut check_only = planned("demo", "1.0.0");
-        check_only.emit = vec!["dep-info".to_owned(), "metadata".to_owned()];
+        metadata_only(&mut check_only);
         check_only.oci_reference = oci_reference(
             &planned_artifact_key(&check_only).unwrap(),
             check_only.c_metadata.as_str(),
