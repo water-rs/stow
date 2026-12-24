@@ -1505,7 +1505,8 @@ impl LibraryBuild<'_> {
             && self.profile == crate::node_profile::NodeProfile::Dev
             && match (self.target, self.host_side) {
                 ("x86_64-pc-windows-msvc", false) => {
-                    matches!(package, "bzip2-sys" | "lzma-sys" | "zstd-sys")
+                    package.starts_with("arborium-")
+                        || matches!(package, "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys")
                 }
                 ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
                 ("aarch64-pc-windows-msvc", false) => {
@@ -1602,7 +1603,7 @@ impl LibraryBuild<'_> {
                 Some("reads OUT_DIR outside a relocatable include in test code")
             }
             (
-                WIN,
+                WIN | WIN_X64,
                 false,
                 "arborium-bash"
                 | "arborium-c"
@@ -1634,21 +1635,27 @@ impl LibraryBuild<'_> {
                 "2.18.2",
                 [],
             )
-            | (WIN, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
+            | (WIN | WIN_X64, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
             | (WIN, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
             | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
             | (WIN_X64, false, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
             | (WIN | WIN_X64, false, "lzma-sys", "0.1.20", ["static"])
             | (
+                WIN | WIN_X64,
+                false,
+                "ring",
+                "0.17.14",
+                ["alloc", "default", "dev_urandom_fallback"],
+            )
+            | (
                 WIN,
                 false,
                 "ring",
                 "0.17.14",
-                ["alloc", "default", "dev_urandom_fallback"]
-                | ["alloc", "default", "dev_urandom_fallback", "std"],
+                ["alloc", "default", "dev_urandom_fallback", "std"],
             )
             | (
-                WIN,
+                WIN | WIN_X64,
                 false,
                 "zstd-sys",
                 "2.2.0+zstd.1.6.0",
@@ -3465,6 +3472,28 @@ libfoo.d: src/lib.rs\n\
                 "0.39.1",
                 r#"["bundled","bundled_bindings","cc","pkg-config","vcpkg"]"#,
                 r#"["bundled","bundled_bindings","cc"]"#,
+            ),
+            (windows, "arborium-json", "2.18.2", "[]", r#"["default"]"#),
+            (
+                windows,
+                "arborium-tree-sitter",
+                "2.18.2",
+                r#"["std","default"]"#,
+                "[]",
+            ),
+            (
+                windows,
+                "ring",
+                "0.17.14",
+                r#"["default","alloc","dev_urandom_fallback"]"#,
+                r#"["alloc","default","dev_urandom_fallback","std"]"#,
+            ),
+            (
+                windows,
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                r#"["legacy","std","zdict_builder","zstdmt"]"#,
+                r#"["legacy","std","zdict_builder"]"#,
             ),
         ] {
             let build = LibraryBuild {
