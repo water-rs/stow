@@ -1547,7 +1547,8 @@ impl LibraryBuild<'_> {
                     package.starts_with("arborium-")
                         || matches!(
                             package,
-                            "blake3"
+                            "aws-lc-sys"
+                                | "blake3"
                                 | "bzip2-sys"
                                 | "libnghttp2-sys"
                                 | "libsqlite3-sys"
@@ -1568,7 +1569,7 @@ impl LibraryBuild<'_> {
                 ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", true) => {
                     package == "libgit2-sys"
                 }
-                ("x86_64-pc-windows-msvc", true) => package == "ring",
+                (Self::WIN_X64, true) => matches!(package, "ring" | "libsqlite3-sys"),
                 ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
                 ("aarch64-pc-windows-msvc", false) => {
                     package.starts_with("arborium-")
@@ -1649,7 +1650,7 @@ impl LibraryBuild<'_> {
                 true
             }
             (WIN | WIN_X64, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
-            | (WIN, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
+            | (WIN | WIN_X64, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
             | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
             | (
                 WIN | WIN_X64,
@@ -1659,6 +1660,28 @@ impl LibraryBuild<'_> {
                 ["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"],
             )
             | (WIN | WIN_X64, false, "libz-sys", "1.1.33", ["libc"])
+            | (WIN_X64, false, "libz-sys", "1.1.33", ["default", "libc", "stock-zlib"])
+            | (
+                WIN_X64,
+                true,
+                "libsqlite3-sys",
+                "0.40.0",
+                ["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"],
+            )
+            | (
+                WIN_X64,
+                false,
+                "libsqlite3-sys",
+                "0.40.0",
+                [
+                    "bundled",
+                    "bundled_bindings",
+                    "cc",
+                    "pkg-config",
+                    "unlock_notify",
+                    "vcpkg",
+                ],
+            )
             | (
                 WIN_X64,
                 false,
@@ -3624,6 +3647,27 @@ libfoo.d: src/lib.rs\n\
             },
         ] {
             assert!(!excluded(other, version, features));
+        }
+    }
+
+    #[test]
+    fn windows_generated_archive_conflicts_require_the_captured_side_and_features() {
+        let windows = "x86_64-pc-windows-msvc";
+        let bundled = r#"["bundled","bundled_bindings","cc","pkg-config","vcpkg"]"#;
+        let notify = r#"["bundled","bundled_bindings","cc","pkg-config","unlock_notify","vcpkg"]"#;
+        for (host, name, version, features, adjacent) in [
+            (
+                false,
+                "libz-sys",
+                "1.1.33",
+                r#"["stock-zlib","default","libc"]"#,
+                r#"["default","libc"]"#,
+            ),
+            (false, "aws-lc-sys", "0.47.0", r#"["prebuilt-nasm"]"#, "[]"),
+            (true, "libsqlite3-sys", "0.40.0", bundled, notify),
+            (false, "libsqlite3-sys", "0.40.0", notify, bundled),
+        ] {
+            check_capture_scope(windows, host, name, version, features, adjacent);
         }
     }
 
