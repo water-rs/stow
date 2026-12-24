@@ -330,7 +330,7 @@ struct IndexPublishSummary {
 /// published index beside the slice file as `<file>.prev`, and the
 /// report sends `base_generation` plus only the rows that moved. `--full`
 /// sends the explicit full report the scheduler diffs itself; so does a
-/// first publish (`generation == 1`), the only slice with no `.prev`.
+/// history root, which has no `.prev`.
 /// A file whose `.prev` is the same generation (the export found no new
 /// content) is not reported. A delta the edge refuses with 409 — the
 /// scheduler does not hold `base_generation` — is replayed once from the
@@ -1668,12 +1668,19 @@ struct MergedSliceInput {
     programs: Vec<LocalProcMacro>,
 }
 
-// A full recovery without a readable base opens a new history. The
+// The scheduler keys generations by target and rustc version across both
+// channels. A live root must not reuse a provisional generation if its
+// first report is interrupted. Like full recovery without a base, the
 // single writer stamps the root with its export time in microseconds,
 // which fits exactly in a JSON number and identifies where replay stops.
 fn recovery_generation(now: &str) -> stow_types::error::Result<i64> {
     let time = time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)?;
     Ok(i64::try_from(time.unix_timestamp_nanos() / 1_000)?)
+}
+
+fn is_history_root(header: &ArtifactIndexHeader) -> bool {
+    header.generation == 1
+        || recovery_generation(&header.generated_at).is_ok_and(|root| root == header.generation)
 }
 
 /// Fold before withdrawing: no older occupant may be exposed by deleting
@@ -1751,7 +1758,7 @@ fn finalize_merged_slice(
             .generation
             .checked_add(1)
             .ok_or_else(|| stow_error!("index generation overflow"))?,
-        None if options.full => recovery_generation(now)?,
+        None if options.full || options.promote_provisional => recovery_generation(now)?,
         None => 1,
     };
     let row_count = u64::try_from(rows.len())
@@ -2092,14 +2099,11 @@ struct PromotePass {
 /// - Every provisional slice carries `provisional == true` and
 ///   `rustc_full_version == Some(shipped_rustc_full_version)` →
 ///   [`PromotionOutcome::Promoted`] (`needs_preheat: false`), emitting live
-///   slices with `provisional = false`, `generation = 1`, and the provisional
-///   rows/folded tags carried over.
+///   history roots with the provisional rows and folded tags.
 /// - Any provisional slice disagrees (a release respin) or lacks a recorded
 ///   commit hash → [`PromotionOutcome::Discarded`] (`needs_preheat: true`),
-///   dropping every provisional row and emitting empty live slices at
-///   `generation = 1` with the discarded provisional tags marked folded so
-///   incremental exports never re-pull them and a `--full` report clears the
-///   scheduler.
+///   emitting empty live history roots without carrying folded marks.
+///   The next export can recover records for the shipped compiler.
 fn empty_promote_pass(
     rustc: &WireRustcVersion,
     shipped_rustc_full_version: &str,
@@ -2174,7 +2178,7 @@ fn build_promoted_slice(
             rustc_full_version: Some(shipped_rustc_full_version.to_owned()),
             provisional: false,
             generated_at: now.to_owned(),
-            generation: 1,
+            generation: recovery_generation(now)?,
             row_count,
         },
         rows,
@@ -2494,27 +2498,26 @@ fn prev_path(out: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// Read the `.prev` sidecar beside `file` — the report's delta base.
-/// `None` means the slice's first publish (`generation == 1`), the only
-/// state with no sidecar to extend: it sends the explicit full report.
+/// A history root has no sidecar and sends a full report.
 /// A missing sidecar at any later generation is broken export wiring —
 /// an error naming the file and the generation, never a silent full
 /// report that turns a bug into an O(slice) resync; every other IO
 /// error propagates.
 async fn read_prev_sidecar(
     file: &std::path::Path,
-    generation: i64,
+    header: &ArtifactIndexHeader,
 ) -> stow_types::error::Result<Option<ArtifactIndex>> {
     let sidecar = prev_path(file);
     let bytes = match tokio::fs::read(&sidecar).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if generation == 1 {
+            if is_history_root(header) {
                 return Ok(None);
             }
             return Err(stow_error!(
                 "missing previous-index sidecar {} for generation {}",
                 sidecar.display(),
-                generation,
+                header.generation,
             ));
         }
         Err(error) => {
@@ -3233,7 +3236,7 @@ async fn slice_report_for(
 
     // The delta base is the `.prev` sidecar — resolved exactly, never
     // silently: a first publish takes the explicit full path.
-    let Some(prev) = read_prev_sidecar(file, index.header.generation).await? else {
+    let Some(prev) = read_prev_sidecar(file, &index.header).await? else {
         return full_slice(&index).map(|slice| Some((slice, channel)));
     };
     if prev.header.generation == index.header.generation {
@@ -3375,10 +3378,7 @@ async fn recovery_reports(
         if generation == held {
             break walked.pop().map(|base| base.index);
         }
-        if generation == 1
-            || recovery_generation(&oldest.index.header.generated_at)
-                .is_ok_and(|root| root == generation)
-        {
+        if is_history_root(&oldest.index.header) {
             break None;
         }
         let Some(previous) = oldest.previous.clone() else {
@@ -5609,21 +5609,19 @@ mod tests {
         ))
     }
 
-    /// The `.prev` rule is exact: generation 1 is the slice's first
-    /// publish — the only state with no sidecar — so the report takes
-    /// the explicit full path; a missing sidecar at any later
-    /// generation is broken wiring and errors naming the file.
     #[test]
     fn a_first_publish_without_a_prev_sends_the_full_report() {
         let file = no_sidecar_file();
-        let prev = block_on(read_prev_sidecar(&file, 1)).expect("first publish");
+        let prev = block_on(read_prev_sidecar(&file, &prev_index(Vec::new(), 1).header))
+            .expect("first publish");
         assert!(prev.is_none());
     }
 
     #[test]
     fn a_missing_prev_after_the_first_publish_is_an_error() {
         let file = no_sidecar_file();
-        let error = block_on(read_prev_sidecar(&file, 7)).expect_err("must fail");
+        let error = block_on(read_prev_sidecar(&file, &prev_index(Vec::new(), 7).header))
+            .expect_err("must fail");
         let message = error.to_string();
         assert!(
             message.contains(&prev_path(&file).display().to_string())
@@ -7121,6 +7119,37 @@ mod tests {
         assert!(!slice2.folded.contains(&live));
     }
 
+    fn check_live_root(index: &ArtifactIndex) {
+        let generation = recovery_generation(&index.header.generated_at).unwrap();
+        assert_eq!(index.header.generation, generation);
+        assert!(
+            block_on(read_prev_sidecar(&no_sidecar_file(), &index.header))
+                .unwrap()
+                .is_none()
+        );
+        let history = FakeHistory::chain(vec![index.clone()]);
+        let replay = |held_generation| {
+            block_on(recovery_reports(
+                &history,
+                history.live_manifest(),
+                Some(held(held_generation)),
+            ))
+            .unwrap()
+        };
+        for provisional in [1, 4] {
+            let reports = replay(provisional);
+            assert_eq!(reports.len(), 1);
+            let report = &reports[0];
+            assert_eq!(report.base_generation, None);
+            assert_eq!(report.generation, generation);
+            assert_eq!(report.added, full_slice(index).unwrap().added);
+        }
+        assert_eq!(
+            replay(generation),
+            [] as [stow_types::api::PublishedSlice; 0]
+        );
+    }
+
     #[test]
     fn promote_pass_matching_commit_hash_promotes_provisional_slices_to_live() {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
@@ -7148,7 +7177,7 @@ mod tests {
             .find(|s| s.target.as_str() == TARGET)
             .expect("promoted target slice");
         assert!(!live.index.header.provisional);
-        assert_eq!(live.index.header.generation, 1);
+        check_live_root(&live.index);
         assert_eq!(
             live.index.header.rustc_full_version.as_deref(),
             Some(PRERELEASE_A)
@@ -7183,7 +7212,7 @@ mod tests {
         assert_eq!(pass.summary.discarded_rows, 1);
         for slice in &pass.slices {
             assert!(!slice.index.header.provisional);
-            assert_eq!(slice.index.header.generation, 1);
+            check_live_root(&slice.index);
             assert_eq!(
                 slice.index.header.rustc_full_version.as_deref(),
                 Some(PRERELEASE_B)
@@ -7201,6 +7230,29 @@ mod tests {
             .find(|s| s.target.as_str() == TARGET)
             .expect("target slice");
         assert_eq!(target_slice.folded, [] as [std::string::String; 0]);
+
+        // The live publish succeeded but its full report was lost. The
+        // scheduler still has generation 1 from the provisional channel.
+        block_on(async {
+            let server = crate::test_server::Loopback::start(vec![
+                respond(200, STATUS_AT_GENERATION_1),
+                respond(200, r#"{"ok":true}"#),
+            ])
+            .await;
+            let edge = Edge::for_test(server.url.clone());
+            let held = held_slices(&edge).await.unwrap();
+            let history = FakeHistory::chain(vec![target_slice.index.clone()]);
+            let summary = reconcile(&edge, &history, vec![history.live_manifest()], &held)
+                .await
+                .unwrap();
+            assert_eq!(summary.full, 1);
+            let requests = server.join().await;
+            assert_eq!(requests.len(), 2);
+            let posted = posted_report(&requests[1]);
+            assert!(posted["base_generation"].is_null());
+            assert_eq!(posted["generation"], target_slice.index.header.generation);
+            assert_eq!(posted["added"], serde_json::json!([]));
+        });
     }
 
     #[test]
@@ -7247,6 +7299,7 @@ mod tests {
             .find(|s| s.target.as_str() == TARGET)
             .expect("target slice");
         assert!(!slice.index.header.provisional);
+        check_live_root(&slice.index);
         assert_eq!(slice.index.rows.len(), 1);
         assert_eq!(slice.index.rows[0].c_metadata.as_str(), "aaaa1111");
         assert!(slice.folded.contains(&tag_match));
