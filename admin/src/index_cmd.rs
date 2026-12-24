@@ -506,25 +506,8 @@ impl PullContext {
         let pulled_folded = if full {
             None
         } else {
-            stow_oci::pull_listed_folded_in(
-                &self.session,
-                target.as_str(),
-                rustc_version.as_str(),
-                self.channel,
-            )
-            .await?
+            self.verified_folded(&target, &rustc_version).await?
         };
-        if let Some(pulled_folded) = &pulled_folded {
-            verify_listed_artifact(
-                &self.session,
-                &self.trust,
-                &self.session.reference(folded)?,
-                &self.repository.reference(folded),
-                &pulled_folded.manifest_digest,
-                TrustedWorkflow::INDEX,
-            )
-            .await?;
-        }
 
         // The folded tag was listed, so its sibling slice is published: its
         // absence is a stale read to retry, not an answer.
@@ -586,6 +569,37 @@ impl PullContext {
                 folded: pulled_folded.map_or_default(|pulled| pulled.tags.into_iter().collect()),
             },
         )))
+    }
+
+    async fn verified_folded(
+        &self,
+        target: &TargetTriple,
+        rustc_version: &WireRustcVersion,
+    ) -> stow_types::error::Result<Option<stow_oci::PulledFolded>> {
+        let name = self
+            .channel
+            .folded_tag(target.as_str(), rustc_version.as_str());
+        let folded = name.as_str();
+        let pulled_folded = stow_oci::pull_listed_folded_in(
+            &self.session,
+            target.as_str(),
+            rustc_version.as_str(),
+            self.channel,
+        )
+        .await?;
+        if let Some(pulled_folded) = &pulled_folded {
+            verify_listed_artifact(
+                &self.session,
+                &self.trust,
+                &self.session.reference(folded)?,
+                &self.repository.reference(folded),
+                &pulled_folded.manifest_digest,
+                TrustedWorkflow::INDEX,
+            )
+            .await?;
+        }
+
+        Ok(pulled_folded)
     }
 
     /// The anonymous registry session, repository and trust the reads
