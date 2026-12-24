@@ -17,7 +17,7 @@
 //! only its local cache instead of paying analysis and remote-fetch
 //! overhead for zero hits.
 
-use std::path::Path;
+use std::ffi::OsString;
 
 use stow_types::error::Context;
 
@@ -37,21 +37,71 @@ impl std::fmt::Display for ProfileDivergence {
     }
 }
 
+// The manifest shortcut only applies to the default dev profile and
+// an unmodified test profile. Leave custom profiles and config overrides
+// to Cargo's resolved unit graph and the per-invocation compiler keys.
+fn uses_default_dev(action: &str, args: &[OsString]) -> bool {
+    if action == "bench" {
+        return false;
+    }
+    let mut iter = args
+        .iter()
+        .take_while(|arg| arg.as_encoded_bytes() != b"--");
+    while let Some(arg) = iter.next() {
+        let bytes = arg.as_encoded_bytes();
+        let name = bytes.split(|&b| b == b'=').next().unwrap_or_default();
+        if matches!(name, b"--release" | b"--profile" | b"--config") {
+            return false;
+        }
+        if let Some(short) = bytes.strip_prefix(b"-")
+            && !short.starts_with(b"-")
+            && short
+                .iter()
+                .take_while(|&&b| matches!(b, b'v' | b'q' | b'r'))
+                .any(|&b| b == b'r')
+        {
+            return false;
+        }
+        if crate::workspace_deps::CARGO_VALUED_OPTIONS.contains(&bytes) {
+            iter.next();
+        }
+    }
+    true
+}
+
 /// Inspect the workspace root manifest's `[profile.dev]` (including the
 /// wildcard package override) and report the first setting that makes
 /// every dependency unit ineligible, or `None` when the cache can apply.
 /// `targets` are the triples the build compiles units for.
 pub async fn dev_profile_divergence(
-    workspace_root: &Path,
+    project: &crate::cargo_cmd::ProjectFacts,
     targets: &[&str],
 ) -> stow_types::error::Result<Option<ProfileDivergence>> {
-    let manifest_path = workspace_root.join("Cargo.toml");
+    let translated;
+    let args = if project.action == "nextest" {
+        translated = crate::workspace_deps::unit_graph_args(&project.action, &project.cargo_args);
+        translated.as_slice()
+    } else {
+        project.cargo_args.as_slice()
+    };
+    if !uses_default_dev(&project.action, args) {
+        return Ok(None);
+    }
+    let manifest_path = project.workspace_root.join("Cargo.toml");
     let contents = async_fs::read_to_string(&manifest_path)
         .await
         .wrap_err_with(|| format!("read workspace manifest {}", manifest_path.display()))?;
     let manifest: toml::Value = toml::from_str(&contents)
         .wrap_err_with(|| format!("parse workspace manifest {}", manifest_path.display()))?;
 
+    if matches!(project.action.as_str(), "test" | "nextest")
+        && manifest
+            .get("profile")
+            .and_then(|p| p.get("test"))
+            .is_some()
+    {
+        return Ok(None);
+    }
     let Some(dev) = manifest
         .get("profile")
         .and_then(|profile| profile.get("dev"))
@@ -113,6 +163,33 @@ fn table_divergence(
 #[cfg(test)]
 mod tests {
     use super::table_divergence;
+
+    #[test]
+    fn only_the_selected_cargo_profile_can_disable_public_lookups() {
+        let applies = |action: &str, args: &[&str]| {
+            let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+            super::uses_default_dev(
+                action,
+                &crate::workspace_deps::unit_graph_args(action, &args),
+            )
+        };
+        for args in [
+            &["--release"][..],
+            &["-r"],
+            &["-vr"],
+            &["--profile", "ci"],
+            &["--profile=release"],
+            &["--config", "profile.dev.lto=false"],
+        ] {
+            assert!(!applies("build", args), "{args:?}");
+        }
+        assert!(!applies("bench", &[]));
+        assert!(!applies("nextest", &["run", "--cargo-profile=release"]));
+        assert!(applies("nextest", &["run", "--profile=ci"]));
+        assert!(applies("test", &["--", "--profile", "release"]));
+        assert!(applies("run", &["--", "--release"]));
+        assert!(applies("build", &["-Fserde", "-p", "printer"]));
+    }
 
     const LINUX: &str = "x86_64-unknown-linux-gnu";
     const APPLE: &str = "aarch64-apple-darwin";

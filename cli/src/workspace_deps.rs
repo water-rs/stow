@@ -906,6 +906,28 @@ fn nextest_unit_graph_args(cargo_args: &[OsString]) -> Vec<OsString> {
         if !bytes.starts_with(b"-") {
             continue;
         }
+        // Nextest has its own execution profile. Only --cargo-profile
+        // selects the Cargo profile used by its underlying test build.
+        if matches!(bytes, b"--profile" | b"-P") {
+            args.next();
+            continue;
+        }
+        if bytes == b"--cargo-profile" {
+            kept.push(OsString::from("--profile"));
+            kept.extend(args.next().cloned());
+            continue;
+        }
+        if let Some(value) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--cargo-profile="))
+        {
+            kept.push(OsString::from("--profile"));
+            kept.push(OsString::from(value));
+            continue;
+        }
+        if bytes.starts_with(b"--profile=") {
+            continue;
+        }
         if NEXTEST_CARGO_FLAGS.contains(&bytes) {
             kept.push(arg.clone());
             continue;
@@ -4806,6 +4828,34 @@ mod unit_graph_tests {
             unit_graph_args("nextest", &args(&["run", "-pfoo"])),
             args(&["-pfoo"])
         );
+    }
+
+    #[test]
+    fn nextest_keeps_the_cargo_profile_separate_from_the_test_runner_profile() {
+        let args = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        for raw in [
+            &["run", "--profile", "ci", "--cargo-profile=tuned"][..],
+            &["list", "--profile=ci", "--cargo-profile", "tuned"],
+            &[
+                "run",
+                "-P",
+                "ci",
+                "--cargo-profile",
+                "tuned",
+                "--",
+                "--release",
+            ],
+        ] {
+            let a = args(raw);
+            let expected = args(&["--profile", "tuned"]);
+            assert_eq!(unit_graph_args("nextest", &a), expected);
+            let norm = crate::lockfile_graph_cache::normalized_args;
+            assert_eq!(norm("nextest", &a), norm("test", &expected));
+            assert_ne!(
+                norm("nextest", &a),
+                norm("nextest", &args(&["run", "--profile", "tuned"]))
+            );
+        }
     }
 
     /// `nextest` forwards the complete set of Cargo valued options and attached
