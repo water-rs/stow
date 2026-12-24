@@ -55,12 +55,11 @@ pub async fn push_artifacts(
     .await
 }
 
-/// Shared empty OCI config blob of every outer bundle manifest: no reader
-/// fetches the outer bundle manifest or its config (readers pull
-/// `bundle_digest` directly and verify the signed config inside the tar), so
-/// a constant `{}` blob keeps `bundle_digest` tagged at zero per-artifact
-/// config writes once the repository holds `{}` (stow#1627).
-const EMPTY_BUNDLE_CONFIG: &[u8] = b"{}";
+/// Shared configuration blob for the outer bundle manifest.
+///
+/// Readers verify the signed configuration inside the tar. The registry
+/// needs only one copy of this empty configuration per repository.
+pub const EMPTY_BUNDLE_CONFIG: &[u8] = b"{}";
 
 /// [`push_artifacts`] with the session and signer supplied — the mock
 /// registry tests push through this with the mock key's signer.
@@ -328,7 +327,12 @@ async fn push_bundle(
     Ok((bundle_digest, bundle_size))
 }
 
-fn bundle_manifest(digest: &str, size: u64) -> stow_types::error::Result<Vec<u8>> {
+/// Serialize the outer OCI manifest shared by publication, fixture creation and retention.
+///
+/// # Errors
+/// Returns an error when the layer size exceeds the OCI descriptor range
+/// or canonical serialization fails.
+pub fn bundle_manifest(digest: &str, size: u64) -> stow_types::error::Result<Vec<u8>> {
     let mut manifest = OciImageManifest::build(
         &[],
         &Config::new(

@@ -29,8 +29,8 @@ use stow_types::api::{ArtifactRecord, DemandFeedHour};
 use stow_types::bundle::{
     ArtifactBlobConfig, BundleParts, BundleSignatureMaterial, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
     SIGSTORE_CERT_ANNOTATION, SIGSTORE_OCI_MEDIA_TYPE, SIGSTORE_SIGNATURE_ANNOTATION,
-    STOW_ARTIFACT_CONFIG_MEDIA_TYPE, STOW_BUNDLE_CONFIG_MEDIA_TYPE, STOW_BUNDLE_MEDIA_TYPE,
-    STOW_PACK_MEDIA_TYPE, assemble_bundle, sigstore_payload_path, sigstore_signature_tag,
+    STOW_ARTIFACT_CONFIG_MEDIA_TYPE, STOW_BUNDLE_MEDIA_TYPE, STOW_PACK_MEDIA_TYPE, assemble_bundle,
+    sigstore_payload_path, sigstore_signature_tag,
 };
 use stow_types::bundle_schema::validate_bundle_schema;
 use stow_types::identity::{TargetTriple, WireRustcVersion};
@@ -1058,24 +1058,18 @@ async fn write_mock_registry_entry(
     })?;
     let bundle_digest = sha256_digest(&bundle_bytes);
     let bundle_size = u64::try_from(bundle_bytes.len())?;
-    write_blob(registry_root, &bundle_digest, &bundle_bytes).await?;
-    let bundle_config_bytes = b"{}";
-    let bundle_config_digest = sha256_digest(bundle_config_bytes);
-    write_blob(registry_root, &bundle_config_digest, bundle_config_bytes).await?;
-    let bundle_manifest_bytes = serde_json::to_vec(&serde_json::json!({
-        "schemaVersion": 2,
-        "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
-        "config": {
-            "mediaType": STOW_BUNDLE_CONFIG_MEDIA_TYPE,
-            "digest": bundle_config_digest,
-            "size": bundle_config_bytes.len(),
-        },
-        "layers": [{
-            "mediaType": STOW_BUNDLE_MEDIA_TYPE,
-            "digest": bundle_digest,
-            "size": bundle_size,
-        }],
-    }))?;
+    let bundle_config_digest = sha256_digest(stow_oci::EMPTY_BUNDLE_CONFIG);
+    tokio::try_join!(
+        write_blob(registry_root, &bundle_digest, &bundle_bytes),
+        write_blob(
+            registry_root,
+            &bundle_config_digest,
+            stow_oci::EMPTY_BUNDLE_CONFIG
+        ),
+    )?;
+    let bundle_manifest_bytes = stow_oci::bundle_manifest(&bundle_digest, bundle_size)?;
+    let outer_digest = sha256_digest(&bundle_manifest_bytes);
+    write_manifest(registry_root, &repo, &outer_digest, &bundle_manifest_bytes).await?;
     let bundle_reference =
         bundle_oci_reference(&plan.oci_reference, &bundle_digest).ok_or_else(|| {
             stow_types::stow_error!("no bundle reference fits for {}", plan.oci_reference)
@@ -3617,6 +3611,39 @@ mod tests {
             "no chunked upload session"
         );
         assert_eq!(log.len(), 7, "the full push in seven requests");
+    }
+
+    #[tokio::test]
+    async fn populated_bundle_keeps_the_publisher_manifest_by_digest_after_untagging() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = tempfile::tempdir().expect("registry root");
+        let plan = test_plan(root.path());
+        let signer = SigStoreKeyPair::ECDSA(
+            sigstore::crypto::signing_key::ecdsa::ECDSAKeys::new(
+                sigstore::crypto::signing_key::ecdsa::EllipticCurve::P256,
+            )
+            .expect("ecdsa key pair"),
+        )
+        .to_sigstore_signer(&SigningScheme::ECDSA_P256_SHA256_ASN1)
+        .expect("mock signer");
+        let published = super::write_mock_registry_entry(root.path(), &signer, &plan)
+            .await
+            .expect("populate");
+        let (repo, _) = split_reference(&plan.oci_reference).expect("reference");
+        let tag = bundle_tag(&plan.oci_reference, &published.bundle_digest);
+        let path = root.path().join("manifests").join(repo).join(&tag);
+        let bytes = async_fs::read(&path).await.unwrap();
+        assert_eq!(
+            bytes,
+            stow_oci::bundle_manifest(&published.bundle_digest, published.bundle_size).unwrap()
+        );
+        async_fs::remove_file(&path).await.unwrap();
+        assert_eq!(
+            bytes,
+            async_fs::read(path.with_file_name(manifest_file_name(&sha256_digest(&bytes))))
+                .await
+                .unwrap()
+        );
     }
 
     /// The signer runs before anything of the node is written, and the
