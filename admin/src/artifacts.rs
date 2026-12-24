@@ -65,7 +65,7 @@ async fn inspect(args: InspectArgs, output: Output) -> stow_types::error::Result
         CMetadata::parse(&args.c_metadata).map_err(|error| stow_error!("c_metadata: {error}"))?;
     let index = IndexSource::new(&rustc_version)
         .await?
-        .verified_index_slice(target.as_str())
+        .verified_index_slice(&target)
         .await?
         .ok_or_else(|| {
             stow_error!("index slice index.{target}.{rustc_version} is not published")
@@ -120,7 +120,7 @@ async fn audit(
     let compiler = WireRustcVersion::parse(rustc).map_err(|e| stow_error!("--rustc: {e}"))?;
     let index = IndexSource::new(&compiler)
         .await?
-        .verified_index_slice(triple.as_str())
+        .verified_index_slice(&triple)
         .await?
         .ok_or_else(|| stow_error!("no signed slice for {target} {rustc}"))?;
     let mut report = Exposure {

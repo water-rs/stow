@@ -796,28 +796,23 @@ pub async fn published_slice(
         ));
     }
     let blob = stow_oci::pull_blob_verified(index.session, layer).await?;
-    let materials =
-        stow_oci::pull_signature_materials(index.session, &reference, &manifest_digest).await?;
-    stow_oci::verify::verify_materials(
+    crate::index_cmd::verify_artifact(
+        index.session,
         index.trust,
+        &reference,
         &index.repository.reference(&tag),
         &manifest_digest,
-        &materials,
-        &stow_oci::verify::ReleaseIdentity::new(
-            stow_types::trusted_builder::TrustedWorkflow::INDEX,
-        ),
-    )?;
-    let index = crate::index_cmd::decode_published_slice(&reference, rustc_version, &blob)?;
-    if index.header.target.as_str() != target.as_str()
-        || index.header.rustc_version.as_str() != rustc_version.as_str()
-    {
-        return Err(stow_error!(
-            "index slice {tag} was published for {}@{}",
-            index.header.target.as_str(),
-            index.header.rustc_version.as_str()
-        ));
-    }
-    Ok(Some(index))
+        stow_types::trusted_builder::TrustedWorkflow::INDEX,
+    )
+    .await?;
+    crate::index_cmd::decode_slice_of(
+        &reference,
+        target,
+        rustc_version,
+        stow_types::index::IndexChannel::Live,
+        &blob,
+    )
+    .map(Some)
 }
 
 #[cfg(test)]

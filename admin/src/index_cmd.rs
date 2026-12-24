@@ -884,7 +884,7 @@ impl PullContext {
 
 /// Decode the verified bytes of a slice and require its header to name that
 /// same target, rustc, and channel.
-fn decode_slice_of(
+pub fn decode_slice_of(
     reference: &oci_client::Reference,
     target: &TargetTriple,
     rustc_version: &WireRustcVersion,
@@ -912,7 +912,7 @@ fn decode_slice_of(
 /// state, not corruption: a `--full` pass refolds every slice of that
 /// rustc from its records artifacts. The callers name that recovery —
 /// the workflow's `full` input plus the rustc the pass must run for.
-pub fn decode_published_slice(
+fn decode_published_slice(
     reference: &oci_client::Reference,
     rustc_version: &WireRustcVersion,
     bytes: &[u8],
@@ -4129,6 +4129,38 @@ mod tests {
             rows,
             build_scripts: Vec::new(),
             local_programs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn signed_slice_must_match_the_requested_coordinates() {
+        let mut index = prev_index(Vec::new(), 1);
+        let target = index.header.target.clone();
+        let rustc = index.header.rustc_version.clone();
+        let other_target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
+        let other_rustc = WireRustcVersion::parse(OTHER_RUSTC).unwrap();
+        for (channel, other) in [
+            (IndexChannel::Live, IndexChannel::Provisional),
+            (IndexChannel::Provisional, IndexChannel::Live),
+        ] {
+            index.header.provisional = channel.is_provisional();
+            index.header.rustc_full_version =
+                index.header.provisional.then(|| PRERELEASE_A.to_owned());
+            let bytes = stow_shim::encode_index(&index).unwrap();
+            let read =
+                |target: &TargetTriple, rustc: &WireRustcVersion, requested: IndexChannel| {
+                    let tag = requested.index_tag(target.as_str(), rustc.as_str());
+                    let reference = cache_repository(rustc).reference(&tag).parse().unwrap();
+                    decode_slice_of(&reference, target, rustc, requested, &bytes)
+                };
+            assert_eq!(read(&target, &rustc, channel).unwrap(), index);
+            for error in [
+                read(&target, &rustc, other),
+                read(&other_target, &rustc, channel),
+                read(&target, &other_rustc, channel),
+            ] {
+                assert!(error.unwrap_err().to_string().contains("carries header"));
+            }
         }
     }
 

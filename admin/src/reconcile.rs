@@ -30,7 +30,7 @@ use stow_types::api::{
     WorkflowRunComplete,
 };
 use stow_types::identity::{TargetTriple, WireRustcVersion};
-use stow_types::index::{ArtifactIndex, ArtifactIndexRow, index_tag};
+use stow_types::index::{ArtifactIndex, ArtifactIndexRow};
 use stow_types::records::{BuildRun, missing_records_error, records_tag};
 use stow_types::registry::cache_repository;
 use stow_types::transient::Backoff;
@@ -466,29 +466,17 @@ impl IndexSliceSource for OciReconcileSource {
     ) -> Result<Option<ArtifactIndex>, String> {
         let repository = cache_repository(rustc_version);
         let session = self.session_for(rustc_version);
-        let tag = index_tag(target.as_str(), rustc_version.as_str());
-        let Some(pulled) = stow_oci::pull_index(&session, target.as_str(), rustc_version.as_str())
-            .await
-            .map_err(|error| format!("pull index {tag}: {error}"))?
-        else {
-            return Ok(None);
-        };
-        let reference = session
-            .reference(&tag)
-            .map_err(|error| format!("index reference {tag}: {error}"))?;
-        index_cmd::verify_artifact(
-            &session,
-            &self.trust,
-            &reference,
-            &repository.reference(&tag),
-            &pulled.manifest_digest,
-            TrustedWorkflow::INDEX,
+        crate::manual::published_slice(
+            &crate::manual::Index {
+                session: &session,
+                repository: &repository,
+                trust: &self.trust,
+            },
+            target,
+            rustc_version,
         )
         .await
-        .map_err(|error| format!("verify index {tag}: {error}"))?;
-        let index = index_cmd::decode_published_slice(&reference, rustc_version, &pulled.bytes)
-            .map_err(|error| format!("decode index {tag}: {error}"))?;
-        Ok(Some(index))
+        .map_err(|error| format!("read index for {target}@{rustc_version}: {error}"))
     }
 }
 
