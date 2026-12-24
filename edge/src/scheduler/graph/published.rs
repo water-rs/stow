@@ -74,7 +74,7 @@ impl Overlay {
         self.changes = BTreeMap::new();
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(super) const fn len(&self) -> usize {
         self.changes.len()
     }
 
@@ -87,7 +87,7 @@ impl Overlay {
     }
 
     /// The entries' own size, excluding the tree's node overhead.
-    pub(super) fn heap_bytes(&self) -> usize {
+    pub(super) const fn heap_bytes(&self) -> usize {
         self.changes.len() * size_of::<(IdKey, (SliceId, u8))>()
     }
 }

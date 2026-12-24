@@ -90,7 +90,7 @@ fn request_bytes(id: &str, record: &RequestRecord) -> usize {
 }
 
 /// A staged slice report's folded `(IdKey -> mask)` map and metadata.
-fn staged_bytes(staged: &StagedSlice) -> usize {
+const fn staged_bytes(staged: &StagedSlice) -> usize {
     size_of::<StagedSlice>() + map_bytes::<super::IdKey, u8>(staged.masks.len())
 }
 

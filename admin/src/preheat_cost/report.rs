@@ -383,7 +383,7 @@ impl KindCost {
         reason = "row counts stay far below f64's exact-integer range"
     )]
     pub fn per_event(&self) -> Option<(f64, f64)> {
-        (self.events > 0).then(|| {
+        (self.events > 0).then_some({
             (
                 self.rows_read as f64 / self.events as f64,
                 self.rows_written as f64 / self.events as f64,
@@ -941,7 +941,7 @@ fn growth_checks(layers: &[LayerCost]) -> Vec<Check> {
         .iter()
         .filter_map(|layer| {
             let dispatch = kind(&layer.kinds, EventKind::Dispatch);
-            (layer.tasks > 0 && dispatch.events > 0).then(|| {
+            (layer.tasks > 0 && dispatch.events > 0).then_some({
                 (
                     layer.layer,
                     (

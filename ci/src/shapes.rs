@@ -155,7 +155,7 @@ impl OwnNodeShapes {
     }
 
     /// Whether the publisher's phase graphs include an own build script.
-    pub fn has_script(&self) -> bool {
+    pub const fn has_script(&self) -> bool {
         !self.scripts.is_empty()
     }
 

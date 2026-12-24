@@ -94,7 +94,7 @@ impl DependencyClosure {
     }
 
     #[must_use]
-    pub fn package_count(&self) -> usize {
+    pub const fn package_count(&self) -> usize {
         self.packages.len()
     }
 

@@ -1166,10 +1166,9 @@ pub async fn load_semantic_cached_bundle_in_tiers(
             }
             let env_deps =
                 parse_env_deps_json(&row.env_deps_json, &request.rustc_version, &row.cache_key)?;
-            let env_ok = invocation_env.as_ref().map_or_else(
-                || env_deps.is_empty(),
-                |env| env.matches_env_deps(&env_deps),
-            );
+            let env_ok = invocation_env
+                .as_ref()
+                .map_or(env_deps.is_empty(), |env| env.matches_env_deps(&env_deps));
             if !env_ok {
                 continue;
             }

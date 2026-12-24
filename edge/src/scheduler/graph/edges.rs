@@ -228,7 +228,7 @@ impl Edges {
     }
 
     /// Heap bytes of the overlay's B-tree.
-    pub(super) fn overlay_bytes(&self) -> usize {
+    pub(super) const fn overlay_bytes(&self) -> usize {
         super::occupancy::btree_bytes(self.overlay.len(), size_of::<(u32, u32)>())
     }
 
