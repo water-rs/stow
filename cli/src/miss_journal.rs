@@ -319,24 +319,23 @@ fn finished_journals(target_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Spawn the detached drainer for a target dir — but only when a journal
-/// is actually pending, so steady-state invocations pay nothing.
-/// Nobody waits on the child, so posting admissions never sits on a
-/// build's wall clock. The drain runs in `env`: the environment of the
-/// build whose misses it posts, which is not the spawning process's when
-/// the daemon spawns it.
-pub fn spawn_drain(target_dir: &Path, env: &SessionEnv) {
-    if finished_journals(target_dir).is_empty() {
-        return;
-    }
-    spawn_drain_unconditional(target_dir, env);
+/// A due usage report also needs a drain on an all-hit build (stow#889).
+/// Journal discovery, waiting for the executable gate and reaping the
+/// intermediate child must all leave the session executor free to run
+/// other builds, including the spawn futures sharing that gate.
+pub async fn spawn_drain(target_dir: PathBuf, env: SessionEnv, report_due: bool) {
+    let span = tracing::Span::current();
+    smol::unblock(move || {
+        span.in_scope(|| {
+            if report_due || !finished_journals(&target_dir).is_empty() {
+                launch_drain(&target_dir, &env);
+            }
+        });
+    })
+    .await;
 }
 
-/// Spawn the detached drainer whether or not a journal is pending — the
-/// day's usage report rides in the same process, and an all-hit build
-/// leaves no journal for [`spawn_drain`] to find (stow#889). The child
-/// exits promptly when it finds nothing to do.
-pub fn spawn_drain_unconditional(target_dir: &Path, env: &SessionEnv) {
+fn launch_drain(target_dir: &Path, env: &SessionEnv) {
     // Under a shim name `current_exe` is the runtime's role name —
     // `expand_wrapper_role` leaves the `__drain-misses` subcommand
     // untouched regardless of argv[0]'s name.
@@ -1415,6 +1414,35 @@ mod tests {
         // never gone.
         assert!(process_alive(std::process::id()));
         assert!(!process_alive(dead_pid()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_startup_yields_while_an_executable_is_being_written() {
+        let dir = tempfile::tempdir().expect("target dir");
+        let target = dir.path().to_owned();
+        let env = SessionEnv::new(Vec::new(), target.clone());
+        let log = target.join(DRAIN_LOG);
+        spawn_drain(target.clone(), env.clone(), false).await;
+        assert!(!log.exists());
+
+        let writer = env.exec_write_gate().clone();
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let writing = tokio::task::spawn_blocking(move || {
+            writer.write_executable(|| {
+                entered.send(()).expect("notify session");
+                wait.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("session must yield while the writer holds the gate");
+            });
+        });
+        ready.await.expect("writer holds the gate");
+        let mut drain = std::pin::pin!(spawn_drain(target, env, true));
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        release.send(()).expect("release writer");
+        writing.await.expect("writer finished");
+        drain.await;
+        assert!(log.is_file());
     }
 
     #[test]

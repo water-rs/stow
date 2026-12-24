@@ -6490,14 +6490,7 @@ async fn admit_build_misses(plan: &CargoRunPlan<'_>, config: &StowConfig) {
     let facts = &plan.project.facts;
     let target_dir =
         resolved_target_dir(facts, &plan.project.env, plan.cargo_args, plan.current_dir);
-    // An all-hit build leaves no journal for `spawn_drain` to find; a due
-    // usage report forces the spawn so the day's deltas still leave the
-    // machine through the detached lane (stow#889).
-    if report_due {
-        crate::miss_journal::spawn_drain_unconditional(&target_dir, &plan.project.env);
-    } else {
-        crate::miss_journal::spawn_drain(&target_dir, &plan.project.env);
-    }
+    crate::miss_journal::spawn_drain(target_dir, plan.project.env.clone(), report_due).await;
     // One session is one build the install ran — counted here rather
     // than by the journal, whose session files the drain skips to keep
     // the count single.

@@ -283,14 +283,8 @@ impl<O: Origin> Session<O> {
             .dirs()
             .first()
             .expect("a build's output roots start with its target directory");
-        // An all-hit build leaves no journal for `spawn_drain` to find; a due
-        // usage report forces the spawn so the day's deltas still leave the
-        // machine through the detached lane (stow#889).
-        if crate::report::report_due_today(config).await {
-            miss_journal::spawn_drain_unconditional(target_dir, &env);
-        } else {
-            miss_journal::spawn_drain(target_dir, &env);
-        }
+        let report_due = crate::report::report_due_today(config).await;
+        miss_journal::spawn_drain(target_dir.to_owned(), env, report_due).await;
         crate::report::bump_build(config).await;
     }
 
