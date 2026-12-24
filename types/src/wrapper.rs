@@ -110,19 +110,30 @@ pub fn wrapper_manifest(task: &BuildTaskPayload) -> crate::error::Result<String>
     // incompatible feature sets must never be unioned or overwritten.
     // The dispatched subgraph stays intact for actual-graph validation.
     //
-    // The one exception is a pin of the task's own package: cargo
-    // requires every declaration from one package to one dependency
-    // package to use the same name across all dependency kinds
-    // (`Resolve::extern_crate_name_and_dep_name`), so it keys on the
-    // task entry's own name. Only an outcome-3 host task's self-twin
-    // edge (stow#723) puts its own package in its subgraph — on the
-    // other side, in the other section; the same side would collide
-    // with the task entry below and fail.
+    // Both sides of the root must leave Cargo's library name intact.
+    // Even a package field equal to the table key counts as a rename
+    // when the library name differs from the package (rust-ini exports ini).
     for node in &task.dependency_subgraph.nodes {
+        let name = node.crate_name.as_str();
+        let (alias, package) = if node.crate_name == task.crate_name && node.version == task.version
+        {
+            if node.host_side == task.host_side {
+                return Err(crate::stow_error!(
+                    "wrapper root {name} {} is also pinned on its own side",
+                    node.version
+                ));
+            }
+            (name.to_owned(), None)
+        } else {
+            (
+                pin_alias(name, &node.version.to_string()),
+                Some(name.to_owned()),
+            )
+        };
         let selection = TaskFeatureSelection::from_features_json(&node.features_json);
         let pinned = Dependency {
             version: format!("={}", node.version),
-            package: Some(node.crate_name.as_str().to_owned()),
+            package,
             default_features: selection.no_default_features.then_some(false),
             features: selection.features,
         };
@@ -130,11 +141,6 @@ pub fn wrapper_manifest(task: &BuildTaskPayload) -> crate::error::Result<String>
             &mut build_dependencies
         } else {
             &mut dependencies
-        };
-        let alias = if node.crate_name == task.crate_name && node.version == task.version {
-            task.crate_name.as_str().to_owned()
-        } else {
-            pin_alias(node.crate_name.as_str(), &node.version.to_string())
         };
         match section.entry(alias) {
             std::collections::btree_map::Entry::Vacant(entry) => {
