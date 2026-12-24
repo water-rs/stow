@@ -3690,37 +3690,34 @@ mod tests {
     /// kinds, so the twin's `[dependencies]` pin keys on the task entry's
     /// own `[build-dependencies]` name.
     #[test]
-    fn wrapper_manifest_pins_the_self_twin_under_the_task_crate_name() {
-        let mut task = task_with_features(&["std"]);
+    fn wrapper_manifest_keeps_both_sides_of_a_renamed_library_unaliased() {
+        // rust-ini exports the library as ini. A redundant package field on
+        // just one side makes Cargo see two different dependency names.
+        let mut task = task_with_features(&["default"]);
         task.host_side = true;
-        task.dependency_subgraph = leaf_pins(vec![SubgraphNode {
+        task.crate_name = CrateName::parse("rust-ini").unwrap();
+        task.version = CrateVersion::new(semver::Version::parse("0.20.0").unwrap());
+        let twin = SubgraphNode {
             crate_name: task.crate_name.clone(),
             version: task.version.clone(),
             features_json: task.features_json.clone(),
             host_side: false,
-            keys_apart: false,
+            keys_apart: true,
             deps: Vec::new(),
             profile: stow_types::node_profile::NodeProfile::Dev,
-        }]);
-        let manifest: toml::Table =
-            toml::from_str(&wrapper_manifest(&task).expect("wrapper manifest"))
-                .expect("generated manifest parses");
-        assert_eq!(
-            manifest["build-dependencies"]["itoa"]["version"].as_str(),
-            Some("=1.0.15"),
-            "the task crate is the wrapper's build-dependency"
-        );
-        let twin = manifest["dependencies"]["itoa"]
-            .as_table()
-            .expect("the target twin pins under the task crate's own name");
-        assert_eq!(twin["version"].as_str(), Some("=1.0.15"));
-        assert_eq!(twin["package"].as_str(), Some("itoa"));
-        assert!(
-            manifest["dependencies"]
-                .as_table()
-                .is_some_and(|deps| deps.len() == 1),
-            "no aliased second name for the task's own package"
-        );
+        };
+        task.dependency_subgraph = leaf_pins(vec![twin]);
+        let manifest: toml::Table = toml::from_str(&wrapper_manifest(&task).unwrap()).unwrap();
+        for section in ["dependencies", "build-dependencies"] {
+            let pins = manifest[section].as_table().unwrap();
+            assert_eq!(pins.len(), 1);
+            let pin = pins["rust-ini"].as_table().unwrap();
+            assert_eq!(pin["version"].as_str(), Some("=0.20.0"));
+            assert!(!pin.contains_key("package"));
+        }
+
+        task.dependency_subgraph.nodes[0].host_side = true;
+        assert!(wrapper_manifest(&task).is_err());
     }
 
     #[test]
