@@ -1656,6 +1656,7 @@ impl LibraryBuild<'_> {
                 ["legacy", "std", "zdict_builder", "zstdmt"],
             )
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.13.5+1.4.5", ["vendored"])
+            | (MAC, false, "libgit2-sys", "0.15.2+1.6.4", [])
             | (MAC, true, "libgit2-sys", "0.18.8+1.9.7", [] | ["https", "openssl-sys"])
             | (IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
@@ -3460,6 +3461,13 @@ libfoo.d: src/lib.rs\n\
                 r#"["std","zstdmt"]"#,
             ),
             (windows, "lzma-sys", "0.1.20", r#"["static"]"#, "[]"),
+            (
+                "aarch64-apple-darwin",
+                "libgit2-sys",
+                "0.15.2+1.6.4",
+                "[]",
+                r#"["https"]"#,
+            ),
             (
                 "aarch64-apple-darwin",
                 "pq-sys",
