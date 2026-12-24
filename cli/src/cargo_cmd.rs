@@ -294,11 +294,8 @@ async fn run_inner(
     // Units compile for the target and, under `--target`, for the host.
     let compiled_targets = project.facts.compiled_targets();
     if public_cache_mode.is_enabled()
-        && let Some(divergence) = crate::profile_guard::dev_profile_divergence(
-            &project.facts.workspace_root,
-            &compiled_targets,
-        )
-        .await?
+        && let Some(divergence) =
+            crate::profile_guard::dev_profile_divergence(&project.facts, &compiled_targets).await?
     {
         let message = format!(
             "warning: stow public cache is disabled for this build because {divergence}; \
