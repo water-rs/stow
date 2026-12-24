@@ -294,10 +294,10 @@ pub(super) async fn submit_trees(
 /// nodes) can hold it, and the memory alert reports that graph.
 ///
 /// The room counts what a compaction would reclaim ([`Room`]). A head
-/// that does not fit is remembered with the increment it needed
+/// that does not fit is remembered with its predicted growth
 /// (`Graph::backlog_blocked`), and a later pass reads it again only once
-/// that room exists or a higher lane's entry heads the backlog, so a
-/// blocked backlog costs a completion no read.
+/// that growth may fit, a merge changes the estimate or the leading
+/// lane changes. The full submission is always priced again before admission.
 ///
 /// An entry merges, and its parts log, at the instant it was submitted,
 /// so its time in the backlog counts toward its rank (priority × time
@@ -344,8 +344,8 @@ async fn admit_pass(
                     }
                     Ok(true)
                 }
-                Err(increment) => {
-                    graph.backlog_blocked = Some(backlog::Blocked { lane, increment });
+                Err(growth) => {
+                    graph.backlog_blocked = Some(backlog::Blocked { lane, growth });
                     Ok(false)
                 }
             }
@@ -4600,6 +4600,106 @@ mod backlog_tests {
     }
 
     #[tokio::test]
+    async fn a_higher_lane_can_supply_the_entire_blocked_head() {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let mut tree = chain(SubmissionSource::Preheat, FIRST_ROW, 1);
+        put(cell, &db, &full(), std::slice::from_ref(&tree)).await;
+        assert_eq!(admit_backlog(cell, &db, &full()).await.unwrap(), 0);
+        assert_eq!(cell.with(|g| g.admission_lane(&full())), None);
+        tree.source = SubmissionSource::CacheMiss;
+        let higher = put(cell, &db, &SchedulerSettings::default(), &[tree]).await;
+        assert_eq!(higher.inserted, 1);
+        assert_eq!(admit_backlog(cell, &db, &full()).await.unwrap(), 1);
+        assert_eq!(cell.with(|g| g.backlog.entries()), 0);
+        assert_eq!(log_sources(&db).await.len(), 1);
+        let (restored, _) = store::restore(&db, u64::MAX).await.unwrap();
+        assert_eq!(restored.backlog.entries(), 0);
+        assert_eq!(restored.status().pending, 1);
+        assert_eq!(restored.shape_by_key(), cell.with(|g| g.shape_by_key()));
+    }
+
+    #[tokio::test]
+    async fn publishing_an_absent_head_saves_its_state_slot() {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let head = chain(SubmissionSource::Preheat, FIRST_ROW, 1);
+        let validated = ValidatedSubmission::new(&head).unwrap();
+        let mut growth = cell.with(|graph| {
+            graph
+                .merge_growth(&validated, &mut PublishedNeeds::default(), &mut Vec::new())
+                .unwrap()
+        });
+        assert_eq!(growth.stateful, 1);
+        growth.stateful = 0;
+        let bytes = cell.with(|graph| graph.resident_counts().grown(growth, 0).bytes());
+        let settings = SchedulerSettings {
+            memory_line_bytes: bytes,
+            small_memory_line_bytes: bytes,
+            ..SchedulerSettings::default()
+        };
+        put(cell, &db, &settings, &[head]).await;
+        assert_eq!(admit_backlog(cell, &db, &settings).await.unwrap(), 0);
+        assert_eq!(cell.with(|g| g.admission_lane(&settings)), None);
+        let targets = u32::try_from(stow_types::api::CI_TARGET_TRIPLES.len()).unwrap();
+        let leaf = (FIRST_ROW + (FIRST_ROW - 1) / 9) * targets;
+        let events = cell.with(|graph| fixture::slice_reports(graph, leaf, leaf));
+        commit(cell, &db, &events, HOST_NOW_MS).await.unwrap();
+        assert_eq!(admit_backlog(cell, &db, &settings).await.unwrap(), 1);
+        assert_eq!(cell.with(|g| g.backlog.entries()), 0);
+        assert_eq!(cell.with(|g| g.status().pending), 0);
+    }
+
+    #[tokio::test]
+    async fn a_blocked_head_reuses_the_next_vacant_state() {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let source = SubmissionSource::Preheat;
+        // Fill a state arena chunk. The first node remains referenced
+        // when published, so only its state slot becomes available.
+        let mut tree = chain(source, FIRST_ROW, 1024);
+        tree.roots = vec![1023];
+        commit_trees(cell, &db, &[tree], None, HOST_NOW_MS)
+            .await
+            .unwrap();
+        let head = chain(source, FIRST_ROW + 1024, 1);
+        let at = HOST_NOW_MS - 17;
+        backlog::push(cell, &db, &head, None, at).await.unwrap();
+        let validated = ValidatedSubmission::new(&head).unwrap();
+        let growth = cell.with(|graph| {
+            graph
+                .merge_growth(&validated, &mut PublishedNeeds::default(), &mut Vec::new())
+                .unwrap()
+        });
+        let bytes = cell.with(|graph| graph.resident_counts().grown(growth, 1).bytes());
+        let settings = SchedulerSettings {
+            memory_line_bytes: bytes,
+            small_memory_line_bytes: bytes,
+            ..SchedulerSettings::default()
+        };
+        assert_eq!(admit_backlog(cell, &db, &settings).await.unwrap(), 0);
+        assert_eq!(cell.with(|g| g.admission_lane(&settings)), None);
+        let targets = u32::try_from(stow_types::api::CI_TARGET_TRIPLES.len()).unwrap();
+        let leaf = (FIRST_ROW + (FIRST_ROW - 1) / 9) * targets;
+        let events = cell.with(|graph| fixture::slice_reports(graph, leaf, leaf));
+        commit(cell, &db, &events, HOST_NOW_MS).await.unwrap();
+        assert_eq!(cell.with(|g| g.vacant_states()), 1);
+        assert!(cell.with(|g| Room::of(g).take(&settings, growth).is_ok()));
+        assert_eq!(admit_backlog(cell, &db, &settings).await.unwrap(), 1);
+        assert_eq!(cell.with(|g| g.backlog.entries()), 0);
+        let (restored, _) = store::restore(&db, u64::MAX).await.unwrap();
+        assert_eq!(
+            restored.shape_by_key(),
+            cell.with(|graph| graph.shape_by_key())
+        );
+        assert_eq!(restored.backlog.entries(), 0);
+        assert_eq!(restored.status().pending, 1024);
+    }
+
+    #[tokio::test]
     async fn stronger_spelling_waits_for_room_and_replays_once() {
         let db = test_db::memory_db().await.unwrap();
         let owner = live();
@@ -5618,7 +5718,7 @@ mod backlog_tests {
             .with(|graph| graph.backlog_blocked)
             .expect("the head is remembered");
         assert_eq!(blocked.lane, Lane::Preheat);
-        assert!(blocked.increment > 0);
+        assert_eq!(blocked.growth.nodes, tree.nodes.len());
         assert_eq!(wake_plan(cell, &full(), HOST_NOW_MS), AlarmPlan::Delete);
         let plan = || wake_plan(cell, &SchedulerSettings::default(), HOST_NOW_MS);
         assert_eq!(plan(), AlarmPlan::At(HOST_NOW_MS));

@@ -213,43 +213,42 @@ impl Room {
         }
     }
 
-    /// The resident bytes the judgement starts from: the counts held,
-    /// less what a compaction would drop when one could run.
-    pub(in crate::scheduler) fn reusable_resident(&self) -> u64 {
+    /// The counts after reclaiming any available space,
+    /// without changing the graph.
+    pub(super) fn reusable_counts(&self) -> ResidentCounts {
         self.freed
             .map_or(self.counts, |freed| self.counts.compacted(freed))
-            .bytes()
     }
 
     /// Take a merge of `growth` when the lines admit its increment,
     /// compacting first (on paper; [`Self::compact`] says whether the
-    /// graph must) when only a compaction makes room. `Err` carries the
-    /// increment against the most room the graph can make.
+    /// graph must) when only a compaction makes room. Return the growth
+    /// on refusal so the next pass can price it against current vacancies.
     pub(in crate::scheduler) fn take(
         &mut self,
         settings: &crate::scheduler::queue::SchedulerSettings,
         growth: Growth,
-    ) -> Result<(), u64> {
+    ) -> Result<(), Growth> {
         let judge = |counts: ResidentCounts| {
             let after = counts.grown(growth, self.vacant_states);
             let resident = counts.bytes();
             let increment = after.bytes().saturating_sub(resident);
-            (settings.admits(resident, increment), after, increment)
+            (settings.admits(resident, increment), after)
         };
-        let (fits, after, increment) = judge(self.counts);
-        let (fits, after, increment) = match self.freed {
-            Some(freed) if !fits => {
-                let judged = judge(self.counts.compacted(freed));
+        let (fits, after) = judge(self.counts);
+        let (fits, after) = match self.freed {
+            Some(_) if !fits => {
+                let judged = judge(self.reusable_counts());
                 if judged.0 {
                     self.freed = None;
                     self.compact = true;
                 }
                 judged
             }
-            _ => (fits, after, increment),
+            _ => (fits, after),
         };
         if !fits {
-            return Err(increment);
+            return Err(growth);
         }
         self.counts = after;
         self.vacant_states -= self.vacant_states.min(growth.stateful);
