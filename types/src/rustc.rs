@@ -1553,6 +1553,7 @@ impl LibraryBuild<'_> {
                                 | "libnghttp2-sys"
                                 | "libsqlite3-sys"
                                 | "libz-sys"
+                                | "lz4-sys"
                                 | "lzma-sys"
                                 | "psm"
                                 | "ring"
@@ -1561,9 +1562,12 @@ impl LibraryBuild<'_> {
                                 | "zstd-sys"
                         )
                 }
-                ("aarch64-unknown-linux-gnu", false) => package == "libz-ng-sys",
+                ("aarch64-unknown-linux-gnu", false) => matches!(
+                    package,
+                    "cranelift-assembler-x64" | "libz-ng-sys" | "libz-sys"
+                ),
                 ("x86_64-unknown-linux-gnu", false) => {
-                    matches!(package, "libz-ng-sys" | "libnghttp2-sys")
+                    matches!(package, "libz-ng-sys" | "libnghttp2-sys" | "libz-sys")
                 }
                 ("aarch64-linux-android", false) => package == "libz-sys",
                 ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", true) => {
@@ -1652,6 +1656,8 @@ impl LibraryBuild<'_> {
             (WIN | WIN_X64, false, "arborium-tree-sitter", "2.18.2", ["default", "std"])
             | (WIN | WIN_X64, false, "aws-lc-sys", "0.47.0", ["prebuilt-nasm"])
             | (WIN | WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", [])
+            | (WIN_X64, false, "bzip2-sys", "0.1.13+1.0.8", ["static"])
+            | (WIN_X64, false, "lz4-sys", "1.11.1+lz4-1.10.0", [])
             | (
                 WIN | WIN_X64,
                 false,
@@ -1778,6 +1784,14 @@ impl LibraryBuild<'_> {
             | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
             | (LINUX_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
+            | (LINUX_ARM64, false, "cranelift-assembler-x64", "0.135.10", [])
+            | (
+                LINUX_ARM64 | LINUX_X64 | Self::WIN_X64,
+                false,
+                "libz-sys",
+                "1.1.33",
+                ["libc", "static"],
+            )
             | (MAC | IOS | LINUX_ARM64 | LINUX_X64, false, "libz-ng-sys", "1.1.33", [])
             | (LINUX_ARM64 | LINUX_X64, _, "libnghttp2", "1.68.0", [])
             | (Self::WIN_X64, false, "secp256k1-sys", "0.10.1", ["alloc", "recovery", "std"])
@@ -3625,7 +3639,9 @@ libfoo.d: src/lib.rs\n\
                     )
             )
         );
-        let other_target = if name == "libz-ng-sys" || (host_side && name == "libgit2-sys") {
+        let other_target = if name == "libz-sys" && features == r#"["static","libc"]"# {
+            "aarch64-linux-android"
+        } else if name == "libz-ng-sys" || (host_side && name == "libgit2-sys") {
             "x86_64-pc-windows-msvc"
         } else if name == "libnghttp2-sys" {
             "aarch64-unknown-linux-gnu"
@@ -3647,6 +3663,47 @@ libfoo.d: src/lib.rs\n\
             },
         ] {
             assert!(!excluded(other, version, features));
+        }
+    }
+
+    #[test]
+    fn conflicting_static_libraries_and_generated_paths_are_target_specific() {
+        let windows = "x86_64-pc-windows-msvc";
+        let arm = "aarch64-unknown-linux-gnu";
+        for target in [windows, arm, "x86_64-unknown-linux-gnu"] {
+            check_capture_scope(
+                target,
+                false,
+                "libz-sys",
+                "1.1.33",
+                r#"["static","libc"]"#,
+                r#"["static"]"#,
+            );
+        }
+        for (target, name, version, flags, adjacent) in [
+            (
+                windows,
+                "bzip2-sys",
+                "0.1.13+1.0.8",
+                r#"["static"]"#,
+                r#"["__disabled"]"#,
+            ),
+            (
+                windows,
+                "lz4-sys",
+                "1.11.1+lz4-1.10.0",
+                "[]",
+                r#"["default"]"#,
+            ),
+            (
+                arm,
+                "cranelift-assembler-x64",
+                "0.135.10",
+                "[]",
+                r#"["default"]"#,
+            ),
+        ] {
+            check_capture_scope(target, false, name, version, flags, adjacent);
         }
     }
 
@@ -3762,7 +3819,13 @@ libfoo.d: src/lib.rs\n\
                 r#"["cmake","libc","zlib-ng"]"#,
                 r#"["libc"]"#,
             ),
-            (windows, "bzip2-sys", "0.1.13+1.0.8", "[]", r#"["static"]"#),
+            (
+                windows,
+                "bzip2-sys",
+                "0.1.13+1.0.8",
+                "[]",
+                r#"["__disabled"]"#,
+            ),
             (
                 windows,
                 "zstd-sys",
@@ -3903,13 +3966,7 @@ libfoo.d: src/lib.rs\n\
                 r#"["default","std"]"#,
                 r#"["std"]"#,
             ),
-            (
-                windows,
-                "libz-sys",
-                "1.1.33",
-                r#"["libc"]"#,
-                r#"["libc","static"]"#,
-            ),
+            (windows, "libz-sys", "1.1.33", r#"["libc"]"#, "[]"),
             (
                 "aarch64-pc-windows-msvc",
                 "libz-sys",
