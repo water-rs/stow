@@ -1556,12 +1556,19 @@ impl LibraryBuild<'_> {
         use crate::node_profile::NodeProfile;
         self.rustc_version == "1.100.1"
             && match self.profile {
-                NodeProfile::Release => {
-                    self.target == Self::WIN_X64
-                        && !self.host_side
-                        && (package.starts_with("arborium-")
-                            || matches!(package, "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys"))
-                }
+                NodeProfile::Release => match (self.target, self.host_side) {
+                    (Self::WIN_X64, false) => {
+                        package.starts_with("arborium-")
+                            || matches!(package, "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys")
+                    }
+                    ("x86_64-unknown-linux-gnu" | "aarch64-linux-android", false) => {
+                        matches!(package, "libz-sys" | "libz-ng-sys")
+                    }
+                    ("x86_64-unknown-linux-gnu", true) | ("wasm32-unknown-unknown", false) => {
+                        package == "libz-sys"
+                    }
+                    _ => false,
+                },
                 NodeProfile::Dev => self.dev_capture_candidate(package),
             }
     }
@@ -1582,6 +1589,8 @@ impl LibraryBuild<'_> {
                             | "bzip2-sys"
                             | "cranelift-assembler-x64"
                             | "esaxx-rs"
+                            | "liblzma-sys"
+                            | "lmdb-master-sys"
                             | "link-cplusplus"
                             | "onig_sys"
                             | "libnghttp2-sys"
@@ -1625,7 +1634,7 @@ impl LibraryBuild<'_> {
             }
             (Self::WIN_X64, true) => matches!(
                 package,
-                "bzip2-sys" | "libsqlite3-sys" | "ring" | "zstd-sys"
+                "aws-lc-sys" | "bzip2-sys" | "libsqlite3-sys" | "psm" | "ring" | "zstd-sys"
             ),
             ("wasm32-unknown-unknown", false) => package == "libsqlite3-sys",
             ("aarch64-pc-windows-msvc", false) => {
@@ -1641,9 +1650,25 @@ impl LibraryBuild<'_> {
                             | "zstd-sys"
                     )
             }
-            ("aarch64-apple-darwin", _) if package == "aws-lc-sys" => true,
+            _ => self.apple_capture_candidate(package),
+        }
+    }
+
+    fn apple_capture_candidate(self, package: &str) -> bool {
+        match (self.target, self.host_side) {
+            ("aarch64-apple-darwin", _) if matches!(package, "aws-lc-sys" | "rquickjs-sys") => true,
+            ("aarch64-apple-ios" | "aarch64-apple-ios-sim", false) if package == "rquickjs-sys" => {
+                true
+            }
             ("aarch64-apple-darwin", true) => matches!(package, "libgit2-sys" | "libz-sys"),
-            ("aarch64-apple-darwin", false) if matches!(package, "pq-sys" | "rdkafka-sys") => true,
+            ("aarch64-apple-darwin", false)
+                if matches!(
+                    package,
+                    "pq-sys" | "rdkafka-sys" | "tikv-jemalloc-sys" | "webrender"
+                ) =>
+            {
+                true
+            }
             ("aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-sim", false) => {
                 matches!(
                     package,
@@ -1724,6 +1749,20 @@ impl LibraryBuild<'_> {
                 | (
                     Self::WIN_X64,
                     false,
+                    "0.30.1",
+                    [
+                        "bundled",
+                        "bundled_bindings",
+                        "cc",
+                        "default",
+                        "min_sqlite_version_3_14_0",
+                        "pkg-config",
+                        "vcpkg"
+                    ],
+                )
+                | (
+                    Self::WIN_X64,
+                    false,
                     "0.38.2",
                     [
                         "bundled",
@@ -1753,33 +1792,34 @@ impl LibraryBuild<'_> {
         )
     }
 
+    // Both profiles on x64 and dev on ARM64 disagree for these target libraries.
+    fn shared_windows_conflict(package: &str, version: &str, flags: &[&str]) -> bool {
+        match (package, version, flags) {
+            (name, "2.18.2", []) => conflicting_arborium_grammar(name),
+            ("arborium-tree-sitter", "2.18.2", ["default", "std"])
+            | ("bzip2-sys", "0.1.13+1.0.8", [])
+            | ("lzma-sys", "0.1.20", ["static"])
+            | (
+                "ring",
+                "0.17.14",
+                ["alloc", "default", "dev_urandom_fallback"]
+                | ["alloc", "default", "dev_urandom_fallback", "std"],
+            )
+            | ("zstd-sys", "2.2.0+zstd.1.6.0", ["legacy", "std", "zdict_builder", "zstdmt"]) => {
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn windows_capture_conflict(self, package: &str, version: &str, flags: &[&str]) -> bool {
         const WIN: &str = "aarch64-pc-windows-msvc";
         const WIN_X64: &str = LibraryBuild::WIN_X64;
-        // Both profiles on x64 and dev on ARM64 disagree for these target libraries.
         if matches!(self.target, WIN | WIN_X64)
             && !self.host_side
-            && match (package, version, flags) {
-                (name, "2.18.2", []) => conflicting_arborium_grammar(name),
-                ("arborium-tree-sitter", "2.18.2", ["default", "std"])
-                | ("bzip2-sys", "0.1.13+1.0.8", [])
-                | ("lzma-sys", "0.1.20", ["static"])
-                | (
-                    "ring",
-                    "0.17.14",
-                    ["alloc", "default", "dev_urandom_fallback"]
-                    | ["alloc", "default", "dev_urandom_fallback", "std"],
-                )
-                | ("zstd-sys", "2.2.0+zstd.1.6.0", ["legacy", "std", "zdict_builder", "zstdmt"]) => {
-                    true
-                }
-                _ => false,
-            }
+            && Self::shared_windows_conflict(package, version, flags)
         {
             return true;
-        }
-        if self.profile == crate::node_profile::NodeProfile::Release {
-            return false;
         }
         if package == "libsqlite3-sys" {
             return self.windows_sqlite_conflict(version, flags);
@@ -1792,7 +1832,26 @@ impl LibraryBuild<'_> {
                 "aws-lc-sys",
                 "0.47.0",
                 ["prebuilt-nasm"]
-            ) | (WIN_X64, true, "bzip2-sys", "0.1.13+1.0.8", [])
+            ) | (
+                WIN_X64,
+                true,
+                "aws-lc-sys",
+                "0.40.0",
+                ["all-bindings", "default", "prebuilt-nasm"]
+            ) | (
+                WIN_X64,
+                true,
+                "aws-lc-sys",
+                "0.47.0",
+                ["prebuilt-nasm"] | ["prebuilt-nasm", "unstable"]
+            ) | (
+                WIN_X64,
+                false,
+                "liblzma-sys",
+                "0.4.9",
+                ["bindgen"] | ["bindgen", "static"]
+            ) | (WIN_X64, false, "lmdb-master-sys", "0.2.6", ["default"])
+                | (WIN_X64, true, "bzip2-sys", "0.1.13+1.0.8", [])
                 | (
                     WIN_X64,
                     true,
@@ -1822,7 +1881,8 @@ impl LibraryBuild<'_> {
                     false,
                     "zstd-sys",
                     "2.2.0+zstd.1.6.0",
-                    ["default" | "experimental", "legacy", "std", "zdict_builder"],
+                    ["legacy", "std", "zdict_builder"]
+                        | ["default" | "experimental", "legacy", "std", "zdict_builder"],
                 )
                 | (WIN_X64, false, "lz4-sys", "1.11.1+lz4-1.10.0", [])
                 | (WIN | WIN_X64, false, "libz-sys", "1.1.33", ["libc"])
@@ -1844,7 +1904,7 @@ impl LibraryBuild<'_> {
                         | ["default", "std"],
                 )
                 | (WIN_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
-                | (WIN_X64, false, "psm", "0.1.32", [])
+                | (WIN_X64, _, "psm", "0.1.32", [])
                 | (WIN_X64, false, "tree-sitter", "0.20.9", [])
                 | (WIN_X64, false, "tree-sitter", "0.27.2", ["default", "std"])
                 | (WIN_X64, _, "zstd-sys", "2.2.0+zstd.1.6.0", ["std"])
@@ -1872,6 +1932,101 @@ impl LibraryBuild<'_> {
         self.capture_failure_1_100_1(package, version, flags)
     }
 
+    fn release_capture_conflict(self, package: &str, version: &str, flags: &[&str]) -> bool {
+        const LINUX_X64: &str = "x86_64-unknown-linux-gnu";
+        const ANDROID_ARM64: &str = "aarch64-linux-android";
+        const WASM: &str = "wasm32-unknown-unknown";
+        if self.target == Self::WIN_X64 {
+            return !self.host_side && Self::shared_windows_conflict(package, version, flags);
+        }
+        matches!(
+            (self.target, self.host_side, package, version, flags),
+            (
+                LINUX_X64 | ANDROID_ARM64,
+                false,
+                "libz-ng-sys",
+                "1.1.33",
+                []
+            ) | (
+                LINUX_X64,
+                _,
+                "libz-sys",
+                "1.1.33",
+                ["cmake", "libc", "zlib-ng"]
+            ) | (
+                ANDROID_ARM64 | WASM,
+                false,
+                "libz-sys",
+                "1.1.33",
+                ["cmake", "libc", "zlib-ng"]
+            ) | (
+                WASM,
+                false,
+                "libz-sys",
+                "1.1.33",
+                ["default", "libc", "stock-zlib"]
+            )
+        )
+    }
+
+    fn apple_generated_conflict(self, package: &str, version: &str, flags: &[&str]) -> bool {
+        const MAC: &str = "aarch64-apple-darwin";
+        const IOS: &str = "aarch64-apple-ios";
+        const SIM: &str = "aarch64-apple-ios-sim";
+        matches!(
+            (self.target, self.host_side, package, version, flags),
+            (
+                MAC,
+                false,
+                "webrender",
+                "0.70.1",
+                ["default", "serde", "static_freetype"]
+            ) | (
+                MAC,
+                false,
+                "tikv-jemalloc-sys",
+                "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
+                ["background_threads_runtime_support", "default", "profiling"],
+            ) | (
+                MAC,
+                false,
+                "tikv-jemalloc-sys",
+                "0.5.4+5.3.0-patched",
+                ["background_threads_runtime_support"],
+            ) | (MAC, _, "rquickjs-sys", "0.14.0", ["bindgen", "bindgen-rs"])
+                | (
+                    IOS | SIM,
+                    false,
+                    "rquickjs-sys",
+                    "0.14.0",
+                    ["bindgen", "bindgen-rs"]
+                )
+                | (
+                    MAC | IOS | SIM,
+                    false,
+                    "libgit2-sys",
+                    "0.13.5+1.4.5",
+                    ["vendored"]
+                )
+                | (
+                    MAC,
+                    false,
+                    "libgit2-sys",
+                    "0.12.26+1.3.0" | "0.15.2+1.6.4",
+                    []
+                )
+                | (MAC, true, "libgit2-sys", "0.14.2+1.5.1", [])
+                | (
+                    MAC,
+                    true,
+                    "libgit2-sys",
+                    "0.18.8+1.9.7",
+                    [] | ["https", "openssl-sys"]
+                )
+                | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
+        )
+    }
+
     fn capture_failure_1_100_1(
         self,
         package: &str,
@@ -1884,6 +2039,11 @@ impl LibraryBuild<'_> {
         const LINUX_ARM64: &str = "aarch64-unknown-linux-gnu";
         const LINUX_X64: &str = "x86_64-unknown-linux-gnu";
         const ANDROID_ARM64: &str = "aarch64-linux-android";
+        if self.profile == crate::node_profile::NodeProfile::Release {
+            return self
+                .release_capture_conflict(package, version, flags)
+                .then_some("produces unshareable generated inputs");
+        }
         match (self.target, self.host_side, package, version, flags) {
             (MAC | IOS | SIM, false, "audiopus_sys", "0.2.2", ["default"]) => {
                 Some("bundled Opus requires a CMake policy version unsupported by the builder")
@@ -1908,15 +2068,12 @@ impl LibraryBuild<'_> {
             (MAC, false, "pq-sys", "0.7.10", ["default", "pkg-config"]) => {
                 Some("reads OUT_DIR outside a relocatable include in test code")
             }
-            _ if self.windows_capture_conflict(package, version, flags) => {
+            _ if self.windows_capture_conflict(package, version, flags)
+                || self.apple_generated_conflict(package, version, flags) =>
+            {
                 Some("produces unshareable generated inputs")
             }
             (MAC, false, "rdkafka-sys", "4.11.1+2.16.0", ["libz", "libz-sys"])
-            | (MAC | IOS | SIM, false, "libgit2-sys", "0.13.5+1.4.5", ["vendored"])
-            | (MAC, false, "libgit2-sys", "0.15.2+1.6.4", [])
-            | (MAC, true, "libgit2-sys", "0.14.2+1.5.1", [])
-            | (MAC, true, "libgit2-sys", "0.18.8+1.9.7", [] | ["https", "openssl-sys"])
-            | (MAC | IOS | SIM, false, "libgit2-sys", "0.18.8+1.9.7", [])
             | (
                 LINUX_ARM64 | LINUX_X64,
                 true,
@@ -3762,6 +3919,213 @@ libfoo.d: src/lib.rs\n\
         stored.is_some()
     }
 
+    fn check_native_conflict(
+        unit: super::LibraryBuild<'_>,
+        name: &str,
+        version: &str,
+        flags: &str,
+    ) {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile::{Dev, Release};
+        let profile = unit.profile;
+        let excluded = |u, f| capture_excluded(u, name, version, f);
+        assert!(excluded(unit, flags), "{name} {flags}");
+        assert!(!excluded(unit, r#"["std","default"]"#));
+        assert!(!excluded(
+            LibraryBuild {
+                rustc_version: "1.101.0",
+                ..unit
+            },
+            flags
+        ));
+        assert!(!excluded(
+            LibraryBuild {
+                profile: if profile == Dev { Release } else { Dev },
+                ..unit
+            },
+            flags
+        ));
+    }
+    #[test]
+    fn windows_native_capture_scope() {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile::Dev;
+        let windows = LibraryBuild::WIN_X64;
+        for (target, host_side, profile, name, version, flags) in [
+            (windows, true, Dev, "psm", "0.1.32", "[]"),
+            (
+                windows,
+                true,
+                Dev,
+                "aws-lc-sys",
+                "0.40.0",
+                r#"["default","all-bindings","prebuilt-nasm"]"#,
+            ),
+            (
+                windows,
+                true,
+                Dev,
+                "aws-lc-sys",
+                "0.47.0",
+                r#"["prebuilt-nasm"]"#,
+            ),
+            (
+                windows,
+                true,
+                Dev,
+                "aws-lc-sys",
+                "0.47.0",
+                r#"["unstable","prebuilt-nasm"]"#,
+            ),
+            (
+                windows,
+                false,
+                Dev,
+                "liblzma-sys",
+                "0.4.9",
+                r#"["bindgen"]"#,
+            ),
+            (
+                windows,
+                false,
+                Dev,
+                "liblzma-sys",
+                "0.4.9",
+                r#"["bindgen","static"]"#,
+            ),
+            (
+                windows,
+                false,
+                Dev,
+                "lmdb-master-sys",
+                "0.2.6",
+                r#"["default"]"#,
+            ),
+            (
+                windows,
+                false,
+                Dev,
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                r#"["legacy","std","zdict_builder"]"#,
+            ),
+            (
+                windows,
+                false,
+                Dev,
+                "libsqlite3-sys",
+                "0.30.1",
+                r#"["bundled","bundled_bindings","cc","default","min_sqlite_version_3_14_0","pkg-config","vcpkg"]"#,
+            ),
+        ] {
+            check_native_conflict(
+                LibraryBuild {
+                    target,
+                    host_side,
+                    profile,
+                    rustc_version: "1.100.1",
+                },
+                name,
+                version,
+                flags,
+            );
+        }
+    }
+
+    #[test]
+    fn native_conflicts_are_scoped_to_the_observed_builds() {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile::{Dev, Release};
+        let mac = "aarch64-apple-darwin";
+        let linux = "x86_64-unknown-linux-gnu";
+        let android = "aarch64-linux-android";
+        let wasm = "wasm32-unknown-unknown";
+        for (target, host_side, profile, name, version, flags) in [
+            (
+                mac,
+                false,
+                Dev,
+                "webrender",
+                "0.70.1",
+                r#"["default","serde","static_freetype"]"#,
+            ),
+            (mac, false, Dev, "libgit2-sys", "0.12.26+1.3.0", "[]"),
+            (
+                mac,
+                false,
+                Dev,
+                "tikv-jemalloc-sys",
+                "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
+                r#"["background_threads_runtime_support","default","profiling"]"#,
+            ),
+            (
+                mac,
+                false,
+                Dev,
+                "tikv-jemalloc-sys",
+                "0.5.4+5.3.0-patched",
+                r#"["background_threads_runtime_support"]"#,
+            ),
+            (
+                wasm,
+                false,
+                Release,
+                "libz-sys",
+                "1.1.33",
+                r#"["default","libc","stock-zlib"]"#,
+            ),
+        ] {
+            check_native_conflict(
+                LibraryBuild {
+                    target,
+                    host_side,
+                    profile,
+                    rustc_version: "1.100.1",
+                },
+                name,
+                version,
+                flags,
+            );
+        }
+        for target in [
+            linux,
+            android,
+            wasm,
+            mac,
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-sim",
+        ] {
+            for host_side in [true, false] {
+                let build = LibraryBuild {
+                    target,
+                    host_side,
+                    profile: Release,
+                    rustc_version: "1.100.1",
+                };
+                assert_eq!(
+                    capture_excluded(build, "libz-ng-sys", "1.1.33", "[]"),
+                    !host_side && [linux, android].contains(&target)
+                );
+                assert_eq!(
+                    capture_excluded(build, "libz-sys", "1.1.33", r#"["libc","cmake","zlib-ng"]"#),
+                    target == linux || (!host_side && [android, wasm].contains(&target))
+                );
+                assert_eq!(
+                    capture_excluded(
+                        LibraryBuild {
+                            profile: Dev,
+                            ..build
+                        },
+                        "rquickjs-sys",
+                        "0.14.0",
+                        r#"["bindgen","bindgen-rs"]"#
+                    ),
+                    target == mac || (!host_side && target.starts_with("aarch64-apple-ios"))
+                );
+            }
+        }
+    }
+
     fn check_release_scope(
         build: super::LibraryBuild<'_>,
         name: &str,
@@ -3777,7 +4141,15 @@ libfoo.d: src/lib.rs\n\
             profile: NodeProfile::Release,
             ..build
         };
-        let both_profiles = build.target == "x86_64-pc-windows-msvc"
+        let both_profiles = matches!(
+            (build.target, name, features),
+            ("x86_64-unknown-linux-gnu", "libz-ng-sys", "[]")
+                | (
+                    "aarch64-linux-android",
+                    "libz-sys",
+                    r#"["cmake","libc","zlib-ng"]"#
+                )
+        ) || build.target == "x86_64-pc-windows-msvc"
             && !build.host_side
             && matches!(
                 (name, features),
@@ -3864,6 +4236,13 @@ libfoo.d: src/lib.rs\n\
                         "aws-lc-sys",
                         "0.40.0",
                         r#"["prebuilt-nasm","default","all-bindings"]"#
+                    )
+                    | ("x86_64-pc-windows-msvc", "psm", "0.1.32", "[]")
+                    | (
+                        "x86_64-pc-windows-msvc",
+                        "aws-lc-sys",
+                        "0.47.0",
+                        r#"["prebuilt-nasm"]"#
                     )
                     | ("x86_64-pc-windows-msvc", "bzip2-sys", "0.1.13+1.0.8", "[]")
                     | (
@@ -4102,14 +4481,14 @@ libfoo.d: src/lib.rs\n\
                 "zstd-sys",
                 "2.2.0+zstd.1.6.0",
                 r#"["default","legacy","std","zdict_builder"]"#,
-                r#"["legacy","std","zdict_builder"]"#,
+                r#"["legacy","std"]"#,
             ),
             (
                 windows,
                 "zstd-sys",
                 "2.2.0+zstd.1.6.0",
                 r#"["experimental","legacy","std","zdict_builder"]"#,
-                r#"["legacy","std","zdict_builder"]"#,
+                r#"["legacy","std"]"#,
             ),
             (
                 windows,
@@ -4350,7 +4729,7 @@ libfoo.d: src/lib.rs\n\
                 "zstd-sys",
                 "2.2.0+zstd.1.6.0",
                 r#"["legacy","std","zdict_builder","zstdmt"]"#,
-                r#"["legacy","std","zdict_builder"]"#,
+                r#"["legacy","std"]"#,
             ),
         ] {
             check_capture_scope(target, false, name, version, features, adjacent);
