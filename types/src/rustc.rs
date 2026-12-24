@@ -1580,6 +1580,7 @@ impl LibraryBuild<'_> {
                         package,
                         "libz-ng-sys"
                             | "libnghttp2-sys"
+                            | "librocksdb-sys"
                             | "libz-sys"
                             | "pg_query"
                             | "whisper-rs-sys"
@@ -1857,6 +1858,13 @@ impl LibraryBuild<'_> {
             )
             | (MAC | IOS | LINUX_ARM64 | LINUX_X64, false, "libz-ng-sys", "1.1.33", [])
             | (LINUX_ARM64 | LINUX_X64, _, "libnghttp2", "1.68.0", [])
+            | (
+                LINUX_X64,
+                false,
+                "librocksdb-sys",
+                "0.11.0+8.1.1",
+                ["default", "lz4", "lz4-sys", "static"],
+            )
             | (LINUX_X64, false, "whisper-rs-sys", "0.11.1", [])
             | (Self::WIN_X64, false, "secp256k1-sys", "0.10.1", ["alloc", "recovery", "std"])
             | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
@@ -3715,7 +3723,7 @@ libfoo.d: src/lib.rs\n\
         } else if matches!(name, "libz-ng-sys" | "pg_query") || (host_side && name == "libgit2-sys")
         {
             "x86_64-pc-windows-msvc"
-        } else if matches!(name, "libnghttp2-sys" | "whisper-rs-sys") {
+        } else if matches!(name, "libnghttp2-sys" | "librocksdb-sys" | "whisper-rs-sys") {
             "aarch64-unknown-linux-gnu"
         } else {
             "x86_64-unknown-linux-gnu"
@@ -3839,6 +3847,13 @@ libfoo.d: src/lib.rs\n\
                 "1.8.9",
                 r#"["default","digest","std","traits-preview"]"#,
                 r#"["default","digest","std"]"#,
+            ),
+            (
+                "x86_64-unknown-linux-gnu",
+                "librocksdb-sys",
+                "0.11.0+8.1.1",
+                r#"["static","lz4-sys","lz4","default"]"#,
+                r#"["default","static"]"#,
             ),
             (
                 "x86_64-unknown-linux-gnu",
