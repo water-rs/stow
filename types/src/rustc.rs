@@ -1622,6 +1622,7 @@ impl LibraryBuild<'_> {
                 matches!(
                     package,
                     "aws-lc-sys"
+                        | "libssh2-sys"
                         | "libdbus-sys"
                         | "libz-ng-sys"
                         | "libnghttp2-sys"
@@ -2155,7 +2156,7 @@ impl LibraryBuild<'_> {
             | (LINUX_ARM64, false, "knf-rs-sys", "0.3.2", ["default"])
             | (LINUX_X64 | LINUX_ARM64 | MAC, false, "pg_query", "18.1.0", [])
             | (Self::WIN_X64, false, "wasmtime-internal-fiber", "48.0.10", ["std"])
-            | (MAC, false, "libssh2-sys", "0.3.4", [])
+            | (MAC | LINUX_X64, false, "libssh2-sys", "0.3.4", [])
             | (LINUX_ARM64 | Self::WIN_X64, false, "cranelift-assembler-x64", "0.135.10", [])
             | (
                 LINUX_ARM64 | LINUX_X64 | Self::WIN_X64,
@@ -4436,8 +4437,10 @@ libfoo.d: src/lib.rs\n\
             "aarch64-unknown-linux-gnu"
         } else if name == "libz-sys" && features == r#"["static","libc"]"# {
             "aarch64-linux-android"
-        } else if matches!(name, "libdbus-sys" | "libz-ng-sys" | "pg_query")
-            || (host_side && name == "libgit2-sys")
+        } else if matches!(
+            name,
+            "libdbus-sys" | "libssh2-sys" | "libz-ng-sys" | "pg_query"
+        ) || (host_side && name == "libgit2-sys")
         {
             "x86_64-pc-windows-msvc"
         } else if matches!(name, "libnghttp2-sys" | "librocksdb-sys" | "whisper-rs-sys") {
@@ -4453,6 +4456,18 @@ libfoo.d: src/lib.rs\n\
             };
             assert!(!excluded(other, version, features));
         }
+    }
+
+    #[test]
+    fn linux_x64_ssh2_requires_the_observed_dev_configuration() {
+        check_capture_scope(
+            "x86_64-unknown-linux-gnu",
+            false,
+            "libssh2-sys",
+            "0.3.4",
+            "[]",
+            r#"["vendored-openssl"]"#,
+        );
     }
 
     #[test]
