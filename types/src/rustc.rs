@@ -1568,7 +1568,9 @@ impl LibraryBuild<'_> {
                             || matches!(package, "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys")
                     }
                     (Self::WIN_X64, true) => package == "psm",
-                    (Self::WIN_ARM64, false) => matches!(package, "ring" | "psm" | "zstd-sys"),
+                    (Self::WIN_ARM64, false) => {
+                        matches!(package, "ring" | "psm" | "pq-sys" | "zstd-sys")
+                    }
                     ("x86_64-unknown-linux-gnu" | "aarch64-linux-android", false) => {
                         matches!(package, "libz-sys" | "libz-ng-sys")
                     }
@@ -1980,6 +1982,13 @@ impl LibraryBuild<'_> {
             (self.target, self.host_side, package, version, flags),
             (Self::WIN_X64, true, "psm", "0.1.32", [])
                 | (Self::WIN_ARM64, false, "psm", "0.1.32", [])
+                | (
+                    Self::WIN_ARM64,
+                    false,
+                    "pq-sys",
+                    "0.7.10",
+                    ["default", "pkg-config"]
+                )
                 | (
                     Self::WIN_ARM64,
                     false,
@@ -4392,7 +4401,8 @@ libfoo.d: src/lib.rs\n\
                 && (bundled
                     || matches!(
                         (name, features),
-                        ("psm", "[]")
+                        ("pq-sys", r#"["pkg-config","default"]"#)
+                            | ("psm", "[]")
                             | (
                                 "ring",
                                 r#"["default","alloc","dev_urandom_fallback"]"#
@@ -4968,6 +4978,38 @@ libfoo.d: src/lib.rs\n\
             ),
         ] {
             check_capture_scope(target, false, name, version, features, adjacent);
+        }
+    }
+
+    #[test]
+    fn windows_arm64_pq_release_scope() {
+        use super::LibraryBuild;
+        let unit = LibraryBuild {
+            target: LibraryBuild::WIN_ARM64,
+            profile: crate::node_profile::NodeProfile::Release,
+            rustc_version: "1.100.1",
+            host_side: false,
+        };
+        let flags = r#"["pkg-config","default"]"#;
+        check_native_conflict(unit, "pq-sys", "0.7.10", flags);
+        assert!(!capture_excluded(unit, "pq-sys", "0.7.9", flags));
+        assert!(!capture_excluded(
+            unit,
+            "pq-sys",
+            "0.7.10",
+            r#"["pkg-config"]"#
+        ));
+        for other in [
+            LibraryBuild {
+                host_side: true,
+                ..unit
+            },
+            LibraryBuild {
+                target: LibraryBuild::WIN_X64,
+                ..unit
+            },
+        ] {
+            assert!(!capture_excluded(other, "pq-sys", "0.7.10", flags));
         }
     }
 
