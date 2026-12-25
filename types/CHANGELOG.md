@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.2](https://github.com/water-rs/stow/compare/types/v0.35.1...types/v0.35.2) - 2026-12-25
+
+### Fixed
+
+- *(types)* skip 22 unpublishable Rust 1.100.1 library configurations
+
 ## [0.35.1](https://github.com/water-rs/stow/compare/types/v0.35.0...types/v0.35.1) - 2026-12-25
 
 ### Fixed
