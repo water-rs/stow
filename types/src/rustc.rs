@@ -1623,12 +1623,15 @@ impl LibraryBuild<'_> {
                         | "libz-ng-sys"
                         | "libnghttp2-sys"
                         | "librocksdb-sys"
+                        | "liblzma-sys"
+                        | "pq-sys"
                         | "libz-sys"
                         | "pg_query"
                         | "whisper-rs-sys"
                 )
             }
             ("aarch64-linux-android", false) => package == "libz-sys",
+            ("x86_64-unknown-linux-gnu", true) if package == "libz-sys" => true,
             ("aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu", true) => {
                 package == "libgit2-sys"
             }
@@ -1969,6 +1972,27 @@ impl LibraryBuild<'_> {
         )
     }
 
+    fn linux_x64_dev_failure(
+        self,
+        package: &str,
+        version: &str,
+        flags: &[&str],
+    ) -> Option<&'static str> {
+        match (self.host_side, package, version, flags) {
+            (false, "liblzma-sys", "0.4.9", ["bindgen"])
+            | (false, "pq-sys", "0.7.10", ["default", "pkg-config"]) => {
+                Some("native search directory contains an archive alias outside its root")
+            }
+            (true, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
+            | (false, "libnghttp2-sys", "0.1.13+1.68.1", [])
+            | (false, "librocksdb-sys", "0.11.0+8.1.1", ["default", "lz4", "lz4-sys", "static"])
+            | (false, "whisper-rs-sys", "0.11.1", []) => {
+                Some("produces unshareable generated inputs")
+            }
+            _ => None,
+        }
+    }
+
     fn apple_generated_conflict(self, package: &str, version: &str, flags: &[&str]) -> bool {
         const MAC: &str = "aarch64-apple-darwin";
         const IOS: &str = "aarch64-apple-ios";
@@ -2100,7 +2124,6 @@ impl LibraryBuild<'_> {
             | (LINUX_X64 | LINUX_ARM64, false, "pg_query", "18.1.0", [])
             | (Self::WIN_X64, false, "wasmtime-internal-fiber", "48.0.10", ["std"])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
-            | (LINUX_X64, false, "libnghttp2-sys", "0.1.13+1.68.1", [])
             | (LINUX_ARM64 | Self::WIN_X64, false, "cranelift-assembler-x64", "0.135.10", [])
             | (
                 LINUX_ARM64 | LINUX_X64 | Self::WIN_X64,
@@ -2111,14 +2134,6 @@ impl LibraryBuild<'_> {
             )
             | (MAC | IOS | LINUX_ARM64 | LINUX_X64, false, "libz-ng-sys", "1.1.33", [])
             | (LINUX_ARM64 | LINUX_X64, _, "libnghttp2", "1.68.0", [])
-            | (
-                LINUX_X64,
-                false,
-                "librocksdb-sys",
-                "0.11.0+8.1.1",
-                ["default", "lz4", "lz4-sys", "static"],
-            )
-            | (LINUX_X64, false, "whisper-rs-sys", "0.11.1", [])
             | (Self::WIN_X64, false, "secp256k1-sys", "0.10.1", ["alloc", "recovery", "std"])
             | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
             | (
@@ -2131,6 +2146,7 @@ impl LibraryBuild<'_> {
             | (MAC | IOS | SIM, false, "openssl-sys", "0.9.118", ["openssl-src", "vendored"]) => {
                 Some("produces unshareable generated inputs")
             }
+            (LINUX_X64, ..) => self.linux_x64_dev_failure(package, version, flags),
             _ => None,
         }
     }
@@ -4259,7 +4275,9 @@ libfoo.d: src/lib.rs\n\
                     )
             )
         );
-        let other_target = if name == "aws-lc-sys" {
+        let other_target = if matches!(name, "aws-lc-sys" | "pq-sys" | "liblzma-sys")
+            || (host_side && name == "libz-sys")
+        {
             "aarch64-unknown-linux-gnu"
         } else if name == "libz-sys" && features == r#"["static","libc"]"# {
             "aarch64-linux-android"
@@ -4751,6 +4769,72 @@ libfoo.d: src/lib.rs\n\
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn linux_dev_native_inputs_keep_the_other_role_eligible() {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile::{Dev, Release};
+        for (host_side, name, version, flags, adjacent) in [
+            (
+                true,
+                "libz-sys",
+                "1.1.33",
+                r#"["zlib-ng","libc","cmake"]"#,
+                r#"["libc"]"#,
+            ),
+            (
+                false,
+                "liblzma-sys",
+                "0.4.9",
+                r#"["bindgen"]"#,
+                r#"["bindgen","static"]"#,
+            ),
+            (
+                false,
+                "pq-sys",
+                "0.7.10",
+                r#"["pkg-config","default"]"#,
+                r#"["default"]"#,
+            ),
+        ] {
+            let unit = LibraryBuild {
+                target: "x86_64-unknown-linux-gnu",
+                rustc_version: "1.100.1",
+                profile: Dev,
+                host_side,
+            };
+            let excluded = |u, f| capture_excluded(u, name, version, f);
+            assert!(excluded(unit, flags));
+            assert!(!excluded(unit, adjacent));
+            for other in [
+                LibraryBuild {
+                    host_side: !host_side,
+                    ..unit
+                },
+                LibraryBuild {
+                    target: "aarch64-unknown-linux-gnu",
+                    ..unit
+                },
+                LibraryBuild {
+                    rustc_version: "1.101.0",
+                    ..unit
+                },
+            ] {
+                assert!(!excluded(other, flags), "{name}");
+            }
+            // The release zlib-ng conflict already covers both roles.
+            assert_eq!(
+                excluded(
+                    LibraryBuild {
+                        profile: Release,
+                        ..unit
+                    },
+                    flags
+                ),
+                name == "libz-sys"
+            );
+        }
     }
 
     #[test]
