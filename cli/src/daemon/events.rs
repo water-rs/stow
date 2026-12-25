@@ -30,9 +30,10 @@ pub const SESSION_SPAN: &str = "stow.session";
 /// `RUST_LOG`: stow's own crates.
 const TRACE_TARGET_PREFIX: &str = "stow_";
 
-/// `SQLx` reports individual slow statements as warnings. Keep their SQL in
-/// the daemon log unless the terminal explicitly requests query diagnostics.
-pub const TERMINAL_DEFAULT: &str = "warn,sqlx::query=error";
+/// Cargo saves wrapper stderr with the unit fingerprint and replays it
+/// on fresh builds. Keep per-operation timings in the daemon log unless
+/// the terminal explicitly requests them.
+pub const TERMINAL_DEFAULT: &str = "warn,sqlx::query=error,sqlx::pool::acquire=error";
 
 /// A tracing level, in a form the wire carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,17 +556,20 @@ mod tests {
     }
 
     #[test]
-    fn query_timing_is_opt_in_but_query_errors_reach_the_terminal() {
-        for filter in [None, Some("sqlx::query=warn")] {
-            for interest in [
-                LogInterest::new(filter, false).expect("driver"),
-                LogInterest::of_wrapper(filter).expect("wrapper"),
-            ] {
-                assert_eq!(
-                    interest.wants("sqlx::query", tracing::Level::WARN),
-                    filter.is_some()
-                );
-                assert!(interest.wants("sqlx::query", tracing::Level::ERROR));
+    fn sql_timings_are_opt_in_but_errors_reach_the_terminal() {
+        for target in ["sqlx::query", "sqlx::pool::acquire"] {
+            let directive = format!("{target}=warn");
+            for filter in [None, Some(directive.as_str())] {
+                for interest in [
+                    LogInterest::new(filter, false).expect("driver"),
+                    LogInterest::of_wrapper(filter).expect("wrapper"),
+                ] {
+                    assert_eq!(
+                        interest.wants(target, tracing::Level::WARN),
+                        filter.is_some()
+                    );
+                    assert!(interest.wants(target, tracing::Level::ERROR));
+                }
             }
         }
     }
