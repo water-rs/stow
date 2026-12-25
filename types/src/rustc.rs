@@ -1547,7 +1547,10 @@ impl LibraryBuild<'_> {
         if self.rustc_version == "1.99.1" {
             return self.profile == crate::node_profile::NodeProfile::Dev
                 && !self.host_side
-                && self.target == "aarch64-unknown-linux-gnu"
+                && matches!(
+                    self.target,
+                    "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin"
+                )
                 && package == "libgit2-sys";
         }
         self.affected_1_100_1(package)
@@ -4318,6 +4321,47 @@ libfoo.d: src/lib.rs\n\
         }
     }
 
+    fn check_other_compilers(
+        build: super::LibraryBuild<'_>,
+        name: &str,
+        version: &str,
+        features: &str,
+        adjacent: &str,
+    ) {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile;
+        let excluded = |unit, flags| capture_excluded(unit, name, version, flags);
+        for other in [
+            LibraryBuild {
+                rustc_version: "1.101.0",
+                ..build
+            },
+            LibraryBuild {
+                rustc_version: "1.99.1",
+                ..build
+            },
+            LibraryBuild {
+                rustc_version: "1.101.0",
+                profile: NodeProfile::Release,
+                ..build
+            },
+        ] {
+            let mac_libgit2 = other.rustc_version == "1.99.1"
+                && other.target == "aarch64-apple-darwin"
+                && !other.host_side
+                && name == "libgit2-sys"
+                && version == "0.18.8+1.9.7"
+                && features == "[]";
+            assert_eq!(
+                excluded(other, features),
+                mac_libgit2,
+                "{name} {features} {}",
+                other.target
+            );
+            assert!(!excluded(other, adjacent));
+        }
+    }
+
     fn check_release_scope(
         build: super::LibraryBuild<'_>,
         name: &str,
@@ -4375,22 +4419,6 @@ libfoo.d: src/lib.rs\n\
             "{name} {features}"
         );
         assert!(!excluded(release, adjacent));
-        for other in [
-            LibraryBuild {
-                rustc_version: "1.101.0",
-                ..build
-            },
-            LibraryBuild {
-                rustc_version: "1.99.1",
-                ..build
-            },
-            LibraryBuild {
-                rustc_version: "1.101.0",
-                ..release
-            },
-        ] {
-            assert!(!excluded(other, features));
-        }
         let arm = LibraryBuild {
             target: LibraryBuild::WIN_ARM64,
             ..release
@@ -4505,6 +4533,7 @@ libfoo.d: src/lib.rs\n\
         } else {
             "x86_64-unknown-linux-gnu"
         };
+        check_other_compilers(build, name, version, features, adjacent);
         check_release_scope(build, name, version, features, adjacent);
         {
             let other = LibraryBuild {
@@ -4580,7 +4609,7 @@ libfoo.d: src/lib.rs\n\
     }
 
     #[test]
-    fn libgit2_native_and_target_conflict_is_specific_to_the_older_compiler() {
+    fn linux_libgit2_capture_conflict_is_specific_to_the_older_compiler() {
         use super::LibraryBuild;
         use crate::node_profile::NodeProfile;
         let build = LibraryBuild {
