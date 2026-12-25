@@ -1572,14 +1572,24 @@ impl LibraryBuild<'_> {
                     }
                     (Self::WIN_X64, true) => package == "psm",
                     (Self::WIN_ARM64, false) => {
-                        matches!(package, "ring" | "psm" | "pq-sys" | "zstd-sys")
+                        matches!(
+                            package,
+                            "ring"
+                                | "psm"
+                                | "pq-sys"
+                                | "zstd-sys"
+                                | "liblzma-sys"
+                                | "lmdb-master-sys"
+                        )
                     }
                     ("x86_64-unknown-linux-gnu" | "aarch64-linux-android", false) => {
                         matches!(package, "libz-sys" | "libz-ng-sys")
                     }
-                    ("x86_64-unknown-linux-gnu", true) | ("wasm32-unknown-unknown", false) => {
-                        package == "libz-sys"
+                    ("aarch64-unknown-linux-gnu", false) => {
+                        matches!(package, "libz-sys" | "liblzma-sys" | "pq-sys")
                     }
+                    ("x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu", true)
+                    | ("wasm32-unknown-unknown", false) => package == "libz-sys",
                     _ => false,
                 },
                 NodeProfile::Dev => self.dev_capture_candidate(package),
@@ -1602,6 +1612,7 @@ impl LibraryBuild<'_> {
                             | "bzip2-sys"
                             | "cranelift-assembler-x64"
                             | "esaxx-rs"
+                            | "libdeflate-sys"
                             | "liblzma-sys"
                             | "lmdb-master-sys"
                             | "link-cplusplus"
@@ -1673,16 +1684,36 @@ impl LibraryBuild<'_> {
 
     fn apple_capture_candidate(self, package: &str) -> bool {
         match (self.target, self.host_side) {
-            ("aarch64-apple-ios", false) if package == "aws-lc-sys" => true,
-            ("aarch64-apple-darwin", _) if matches!(package, "aws-lc-sys" | "rquickjs-sys") => true,
-            ("aarch64-apple-ios" | "aarch64-apple-ios-sim", false) if package == "rquickjs-sys" => {
+            ("aarch64-apple-ios-sim", false)
+                if matches!(package, "librocksdb-sys" | "knf-rs-sys" | "libnghttp2") =>
+            {
                 true
             }
-            ("aarch64-apple-darwin", true) => matches!(package, "libgit2-sys" | "libz-sys"),
+            ("aarch64-apple-ios", false)
+                if matches!(package, "aws-lc-sys" | "knf-rs-sys" | "libnghttp2") =>
+            {
+                true
+            }
+            ("aarch64-apple-darwin", _) if matches!(package, "aws-lc-sys" | "rquickjs-sys") => true,
+            ("aarch64-apple-darwin" | "aarch64-apple-ios", false)
+                if package == "userfaultfd-sys" =>
+            {
+                true
+            }
+            ("aarch64-apple-ios" | "aarch64-apple-ios-sim", false)
+                if matches!(package, "rquickjs-sys" | "libspa-sys") =>
+            {
+                true
+            }
+            ("aarch64-apple-darwin", true) => {
+                matches!(package, "libgit2-sys" | "libz-sys" | "libnghttp2")
+            }
             ("aarch64-apple-darwin", false)
                 if matches!(
                     package,
                     "knf-rs-sys"
+                        | "lindera-unidic"
+                        | "lindera-ko-dic"
                         | "pq-sys"
                         | "rdkafka-sys"
                         | "tikv-jemalloc-sys"
@@ -1751,6 +1782,22 @@ impl LibraryBuild<'_> {
     const BUNDLED_SQLITE: &'static [&'static str] =
         &["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"];
 
+    const SQLITE_3_14: &'static [&'static str] = &[
+        "bundled",
+        "bundled_bindings",
+        "cc",
+        "default",
+        "min_sqlite_version_3_14_0",
+        "pkg-config",
+        "vcpkg",
+    ];
+    const RING_WITH_WASM_JS: &'static [&'static str] = &[
+        "alloc",
+        "default",
+        "dev_urandom_fallback",
+        "std",
+        "wasm32_unknown_unknown_js",
+    ];
     fn windows_sqlite_conflict(self, version: &str, flags: &[&str]) -> bool {
         matches!(
             (self.target, self.host_side, version, flags),
@@ -1771,51 +1818,40 @@ impl LibraryBuild<'_> {
                     "unlock_notify",
                     "vcpkg",
                 ],
-            ) | (
-                Self::WIN_X64,
-                false,
-                "0.30.1",
-                [
-                    "bundled",
-                    "bundled_bindings",
-                    "cc",
-                    "default",
-                    "min_sqlite_version_3_14_0",
-                    "pkg-config",
-                    "vcpkg"
-                ],
-            ) | (
-                Self::WIN_X64,
-                false,
-                "0.38.2",
-                [
-                    "bundled",
-                    "bundled_bindings",
-                    "cc",
-                    "default",
-                    "min_sqlite_version_3_34_1",
-                    "pkg-config",
-                    "vcpkg",
-                ],
-            ) | (
-                Self::WIN_X64,
-                false,
-                "0.37.0",
-                [
-                    "bundled",
-                    "bundled_bindings",
-                    "cc",
-                    "default",
-                    "min_sqlite_version_3_34_1",
-                    "pkg-config",
-                    "unlock_notify",
-                    "vcpkg",
-                ],
-            )
+            ) | (Self::WIN_X64, false, "0.30.1", Self::SQLITE_3_14)
+                | (
+                    Self::WIN_X64,
+                    false,
+                    "0.38.2",
+                    [
+                        "bundled",
+                        "bundled_bindings",
+                        "cc",
+                        "default",
+                        "min_sqlite_version_3_34_1",
+                        "pkg-config",
+                        "vcpkg",
+                    ],
+                )
+                | (
+                    Self::WIN_X64,
+                    false,
+                    "0.37.0",
+                    [
+                        "bundled",
+                        "bundled_bindings",
+                        "cc",
+                        "default",
+                        "min_sqlite_version_3_34_1",
+                        "pkg-config",
+                        "unlock_notify",
+                        "vcpkg",
+                    ],
+                )
         )
     }
 
-    // Both profiles on x64 and dev on ARM64 disagree for these target libraries.
+    // Both profiles on x64 and at least dev on ARM64 disagree for these target libraries.
     fn shared_windows_conflict(package: &str, version: &str, flags: &[&str]) -> bool {
         match (package, version, flags) {
             (name, "2.18.2", []) => conflicting_arborium_grammar(name),
@@ -1886,19 +1922,7 @@ impl LibraryBuild<'_> {
                 | (WIN_X64, false, "esaxx-rs", "0.1.10", ["cc", "cpp"])
                 | (WIN_X64, false, "link-cplusplus", "1.0.12", ["default"])
                 | (WIN_X64, false, "onig_sys", "69.9.3", [])
-                | (
-                    WIN_X64,
-                    false,
-                    "ring",
-                    "0.17.14",
-                    [
-                        "alloc",
-                        "default",
-                        "dev_urandom_fallback",
-                        "std",
-                        "wasm32_unknown_unknown_js",
-                    ],
-                )
+                | (WIN_X64, false, "ring", "0.17.14", Self::RING_WITH_WASM_JS)
                 | (
                     WIN_X64,
                     false,
@@ -1946,6 +1970,19 @@ impl LibraryBuild<'_> {
                 .then_some("produces unshareable generated inputs");
         }
         let release = self.profile == crate::node_profile::NodeProfile::Release;
+        if !self.host_side
+            && matches!(
+                (self.target, release),
+                ("x86_64-unknown-linux-gnu", false) | ("aarch64-unknown-linux-gnu", true)
+            )
+            && matches!(
+                (package, version, flags),
+                ("liblzma-sys", "0.4.9", ["bindgen"])
+                    | ("pq-sys", "0.7.10", ["default", "pkg-config"])
+            )
+        {
+            return Some("native search directory contains an archive alias outside its root");
+        }
         if self.windows_bundled_conflict(package, version, flags)
             || (release && self.release_capture_conflict(package, version, flags))
         {
@@ -1977,14 +2014,37 @@ impl LibraryBuild<'_> {
         const WASM: &str = "wasm32-unknown-unknown";
         if !self.host_side
             && (self.target == Self::WIN_X64
-                || (self.target == Self::WIN_ARM64 && package == "ring"))
+                || (self.target == Self::WIN_ARM64 && matches!(package, "ring" | "zstd-sys")))
+            && Self::shared_windows_conflict(package, version, flags)
         {
-            return Self::shared_windows_conflict(package, version, flags);
+            return true;
         }
         matches!(
             (self.target, self.host_side, package, version, flags),
             (Self::WIN_X64, true, "psm", "0.1.32", [])
                 | (Self::WIN_ARM64, false, "psm", "0.1.32", [])
+                | (
+                    Self::WIN_ARM64,
+                    false,
+                    "ring",
+                    "0.17.14",
+                    Self::RING_WITH_WASM_JS
+                )
+                | (
+                    Self::WIN_ARM64,
+                    false,
+                    "lmdb-master-sys",
+                    "0.2.6",
+                    ["default"]
+                )
+                | (Self::WIN_ARM64, false, "liblzma-sys", "0.4.9", ["bindgen"])
+                | (
+                    Self::WIN_ARM64,
+                    false,
+                    "libsqlite3-sys",
+                    "0.30.1",
+                    Self::SQLITE_3_14
+                )
                 | (
                     Self::WIN_ARM64,
                     false,
@@ -2007,7 +2067,7 @@ impl LibraryBuild<'_> {
                     []
                 )
                 | (
-                    LINUX_X64,
+                    LINUX_X64 | "aarch64-unknown-linux-gnu",
                     _,
                     "libz-sys",
                     "1.1.33",
@@ -2037,10 +2097,6 @@ impl LibraryBuild<'_> {
         flags: &[&str],
     ) -> Option<&'static str> {
         match (self.host_side, package, version, flags) {
-            (false, "liblzma-sys", "0.4.9", ["bindgen"])
-            | (false, "pq-sys", "0.7.10", ["default", "pkg-config"]) => {
-                Some("native search directory contains an archive alias outside its root")
-            }
             (true, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
             | (false, "libnghttp2-sys", "0.1.13+1.68.1", [])
             | (false, "librocksdb-sys", "0.11.0+8.1.1", ["default", "lz4", "lz4-sys", "static"])
@@ -2117,6 +2173,59 @@ impl LibraryBuild<'_> {
         )
     }
 
+    fn dev_build_requirement(
+        self,
+        package: &str,
+        version: &str,
+        flags: &[&str],
+    ) -> Option<&'static str> {
+        const MAC: &str = "aarch64-apple-darwin";
+        const IOS: &str = "aarch64-apple-ios";
+        const SIM: &str = "aarch64-apple-ios-sim";
+        if self.host_side {
+            return None;
+        }
+        match (self.target, package, version, flags) {
+            (SIM, "librocksdb-sys", "0.8.3+7.4.4", ["default", "lz4", "static"])
+            | (SIM, "knf-rs-sys", "0.3.2", ["default"])
+            | (SIM, "libnghttp2", "1.68.0", []) => {
+                Some("bindgen passes an invalid iOS simulator target to Clang")
+            }
+            (MAC | IOS, "userfaultfd-sys", "0.6.0", ["default"]) => {
+                Some("requires Linux userfaultfd headers")
+            }
+            (IOS | SIM, "libspa-sys", "0.10.1", []) => {
+                Some("requires target PipeWire and SPA libraries")
+            }
+            (MAC, "lindera-unidic", "5.3.0", ["embed-unidic"])
+            | (MAC, "lindera-ko-dic", "5.3.0", ["embed-ko-dic"]) => {
+                Some("requires a dictionary download during the build")
+            }
+            (Self::WIN_X64, "libdeflate-sys", "1.27.0", []) => Some(
+                "bundled libdeflate requires C11 atomics unavailable in the selected MSVC mode",
+            ),
+            (MAC | IOS | SIM, "audiopus_sys", "0.2.2", ["default"]) => {
+                Some("bundled Opus requires a CMake policy version unsupported by the builder")
+            }
+            (MAC, "apple-cf", "0.9.3", ["cg", "cm", "cv", "default", "dispatch", "iosurface"]) => {
+                Some("SwiftPM cannot evaluate the bridge manifest in the build sandbox")
+            }
+            (IOS | SIM, "openssl-sys", "0.9.118", []) => {
+                Some("requires a target OpenSSL installation")
+            }
+            (
+                "wasm32-unknown-unknown",
+                "libsqlite3-sys",
+                "0.39.1",
+                ["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"],
+            ) => Some("requires stdio.h to compile bundled SQLite"),
+            (MAC, "pq-sys", "0.7.10", ["default", "pkg-config"]) => {
+                Some("reads OUT_DIR outside a relocatable include in test code")
+            }
+            _ => None,
+        }
+    }
+
     fn dev_capture_failure(
         self,
         package: &str,
@@ -2129,30 +2238,10 @@ impl LibraryBuild<'_> {
         const LINUX_ARM64: &str = "aarch64-unknown-linux-gnu";
         const LINUX_X64: &str = "x86_64-unknown-linux-gnu";
         const ANDROID_ARM64: &str = "aarch64-linux-android";
+        if let Some(reason) = self.dev_build_requirement(package, version, flags) {
+            return Some(reason);
+        }
         match (self.target, self.host_side, package, version, flags) {
-            (MAC | IOS | SIM, false, "audiopus_sys", "0.2.2", ["default"]) => {
-                Some("bundled Opus requires a CMake policy version unsupported by the builder")
-            }
-            (
-                MAC,
-                false,
-                "apple-cf",
-                "0.9.3",
-                ["cg", "cm", "cv", "default", "dispatch", "iosurface"],
-            ) => Some("SwiftPM cannot evaluate the bridge manifest in the build sandbox"),
-            (IOS | SIM, false, "openssl-sys", "0.9.118", []) => {
-                Some("requires a target OpenSSL installation")
-            }
-            (
-                "wasm32-unknown-unknown",
-                false,
-                "libsqlite3-sys",
-                "0.39.1",
-                ["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"],
-            ) => Some("requires stdio.h to compile bundled SQLite"),
-            (MAC, false, "pq-sys", "0.7.10", ["default", "pkg-config"]) => {
-                Some("reads OUT_DIR outside a relocatable include in test code")
-            }
             _ if self.windows_capture_conflict(package, version, flags)
                 || self.apple_generated_conflict(package, version, flags) =>
             {
@@ -2181,7 +2270,7 @@ impl LibraryBuild<'_> {
                 "0.41.0",
                 ["all-bindings", "bindgen", "default", "ssl"],
             )
-            | (LINUX_ARM64 | MAC, false, "knf-rs-sys", "0.3.2", ["default"])
+            | (LINUX_ARM64 | MAC | IOS, false, "knf-rs-sys", "0.3.2", ["default"])
             | (LINUX_X64 | LINUX_ARM64 | MAC, false, "pg_query", "18.1.0", [])
             | (Self::WIN_X64, false, "wasmtime-internal-fiber", "48.0.10", ["std"])
             | (MAC | LINUX_X64, false, "libssh2-sys", "0.3.4", [])
@@ -2195,6 +2284,8 @@ impl LibraryBuild<'_> {
             )
             | (MAC | IOS | LINUX_ARM64 | LINUX_X64, false, "libz-ng-sys", "1.1.33", [])
             | (LINUX_ARM64 | LINUX_X64, _, "libnghttp2", "1.68.0", [])
+            | (MAC, true, "libnghttp2", "1.68.0", [])
+            | (IOS, false, "libnghttp2", "1.68.0", [])
             | (Self::WIN_X64, false, "secp256k1-sys", "0.10.1", ["alloc", "recovery", "std"])
             | (MAC, _, "libz-sys", "1.1.33", ["cmake", "libc", "zlib-ng"])
             | (
@@ -4024,6 +4115,99 @@ libfoo.d: src/lib.rs\n\
         ));
     }
     #[test]
+    fn arm_capture_scope() {
+        use super::LibraryBuild;
+        use crate::node_profile::NodeProfile::{Dev, Release};
+        for (target, profile, name, version, flags) in [
+            (
+                "aarch64-apple-ios",
+                Dev,
+                "knf-rs-sys",
+                "0.3.2",
+                r#"["default"]"#,
+            ),
+            ("aarch64-apple-ios", Dev, "libnghttp2", "1.68.0", "[]"),
+            (
+                LibraryBuild::WIN_ARM64,
+                Release,
+                "lmdb-master-sys",
+                "0.2.6",
+                r#"["default"]"#,
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                Release,
+                "pq-sys",
+                "0.7.10",
+                r#"["pkg-config","default"]"#,
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                Release,
+                "liblzma-sys",
+                "0.4.9",
+                r#"["bindgen"]"#,
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                Release,
+                "libz-sys",
+                "1.1.33",
+                r#"["cmake","libc","zlib-ng"]"#,
+            ),
+        ] {
+            let unit = LibraryBuild {
+                rustc_version: "1.100.1",
+                target,
+                profile,
+                host_side: false,
+            };
+            check_native_conflict(unit, name, version, flags);
+            let host = LibraryBuild {
+                host_side: true,
+                ..unit
+            };
+            if name == "libz-sys" {
+                check_native_conflict(host, name, version, flags);
+            } else {
+                assert!(!capture_excluded(host, name, version, flags));
+            }
+        }
+    }
+
+    #[test]
+    fn simulator_bindings_require_the_observed_dev_configuration() {
+        use super::LibraryBuild;
+        let unit = LibraryBuild {
+            target: "aarch64-apple-ios-sim",
+            rustc_version: "1.100.1",
+            profile: crate::node_profile::NodeProfile::Dev,
+            host_side: false,
+        };
+        for (name, version, flags) in [
+            (
+                "librocksdb-sys",
+                "0.8.3+7.4.4",
+                r#"["lz4","static","default"]"#,
+            ),
+            ("knf-rs-sys", "0.3.2", r#"["default"]"#),
+            ("libnghttp2", "1.68.0", "[]"),
+        ] {
+            check_native_conflict(unit, name, version, flags);
+            assert!(!capture_excluded(
+                LibraryBuild {
+                    host_side: true,
+                    ..unit
+                },
+                name,
+                version,
+                flags
+            ));
+            assert!(!capture_excluded(unit, name, "0.1.0", flags));
+        }
+    }
+
+    #[test]
     fn apple_native_capture_scope() {
         use super::LibraryBuild;
         use crate::node_profile::NodeProfile::Dev;
@@ -4282,6 +4466,28 @@ libfoo.d: src/lib.rs\n\
                 "0.17.14",
                 r#"["alloc","default","dev_urandom_fallback"]"#,
             ),
+            (
+                arm,
+                false,
+                "libsqlite3-sys",
+                "0.30.1",
+                r#"["bundled","bundled_bindings","cc","default","min_sqlite_version_3_14_0","pkg-config","vcpkg"]"#,
+            ),
+            (arm, false, "liblzma-sys", "0.4.9", r#"["bindgen"]"#),
+            (
+                arm,
+                false,
+                "ring",
+                "0.17.14",
+                r#"["alloc","default","dev_urandom_fallback","std","wasm32_unknown_unknown_js"]"#,
+            ),
+            (
+                arm,
+                false,
+                "zstd-sys",
+                "2.2.0+zstd.1.6.0",
+                r#"["legacy","std","zdict_builder","zstdmt"]"#,
+            ),
             (arm, false, "psm", "0.1.32", "[]"),
             (
                 arm,
@@ -4435,8 +4641,14 @@ libfoo.d: src/lib.rs\n\
                                 "ring",
                                 r#"["default","alloc","dev_urandom_fallback"]"#
                                     | r#"["alloc","default","dev_urandom_fallback","std"]"#
+                                    | r#"["alloc","default","dev_urandom_fallback","std","wasm32_unknown_unknown_js"]"#
                             )
-                            | ("zstd-sys", r#"["default","legacy","std","zdict_builder"]"#)
+                            | (
+                                "zstd-sys",
+                                r#"["default","legacy","std","zdict_builder"]"#
+                                    | r#"["legacy","std","zdict_builder","zstdmt"]"#
+                            )
+                            | ("liblzma-sys", r#"["bindgen"]"#)
                     ))
         );
         assert_eq!(
@@ -4542,6 +4754,46 @@ libfoo.d: src/lib.rs\n\
             };
             assert!(!excluded(other, version, features));
         }
+    }
+
+    #[test]
+    fn missing_build_requirements_are_specific_to_the_target_and_features() {
+        let mac = "aarch64-apple-darwin";
+        let ios = "aarch64-apple-ios";
+        for target in [mac, ios] {
+            check_capture_scope(
+                target,
+                false,
+                "userfaultfd-sys",
+                "0.6.0",
+                r#"["default"]"#,
+                "[]",
+            );
+        }
+        for target in [ios, "aarch64-apple-ios-sim"] {
+            check_capture_scope(
+                target,
+                false,
+                "libspa-sys",
+                "0.10.1",
+                "[]",
+                r#"["v0_3_65"]"#,
+            );
+        }
+        for (name, flags) in [
+            ("lindera-unidic", r#"["embed-unidic"]"#),
+            ("lindera-ko-dic", r#"["embed-ko-dic"]"#),
+        ] {
+            check_capture_scope(mac, false, name, "5.3.0", flags, "[]");
+        }
+        check_capture_scope(
+            super::LibraryBuild::WIN_X64,
+            false,
+            "libdeflate-sys",
+            "1.27.0",
+            "[]",
+            r#"["dynamic"]"#,
+        );
     }
 
     #[test]
@@ -5154,12 +5406,17 @@ libfoo.d: src/lib.rs\n\
                         profile: NodeProfile::Release,
                         ..build
                     },
-                    LibraryBuild {
-                        target: "aarch64-apple-darwin",
-                        ..build
-                    },
                 ] {
                     assert!(!excluded(other, version, "[]"));
+                }
+                let mac = LibraryBuild {
+                    target: "aarch64-apple-darwin",
+                    ..build
+                };
+                if host_side {
+                    check_native_conflict(mac, name, version, "[]");
+                } else {
+                    assert!(!excluded(mac, version, "[]"));
                 }
             }
         }
