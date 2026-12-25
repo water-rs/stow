@@ -617,10 +617,13 @@ case "$tool" in
   curl)
     url="${!#}"
     case "$url" in
-      *dev-static.rust-lang.org/dist/channel-rust-stable.toml) cat "${STUB_DEV_CHANNEL_TOML:-${STUB_CHANNEL_TOML:?}}"; exit 0;;
-      *channel-rust-stable.toml) cat "${STUB_CHANNEL_TOML:?}"; exit 0;;
+      *dev-static.rust-lang.org/dist/channel-rust-stable.toml) channel="${STUB_DEV_CHANNEL_TOML:-${STUB_CHANNEL_TOML:?}}";;
+      *channel-rust-stable.toml) channel="${STUB_CHANNEL_TOML:?}";;
       *) exit "${STUB_CURL_EXIT:-0}";;
-    esac;;
+    esac
+    while [[ $# -gt 1 && "$1" != --output ]]; do shift; done
+    [[ "$1" == --output ]] || exit 2
+    cp "$channel" "$2";;
   rustup)
     if [ "$1" = run ]; then shift 2; exec "$@"; fi
     exit 0;;

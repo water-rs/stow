@@ -71,7 +71,17 @@ fn python3_with_tomllib() -> PathBuf {
             return PathBuf::from(candidate);
         }
     }
-    panic!("python3 >= 3.11 with tomllib is required to test resolve-toolchain-source.py")
+    panic!("python3 >= 3.11 with tomllib is required for workflow tests")
+}
+
+#[test]
+fn withdrawal_install_only_exports_verified_downloads() {
+    let result = Command::new(python3_with_tomllib())
+        .current_dir(repo_root())
+        .arg("admin/tests/fixtures/withdrawals.py")
+        .status()
+        .expect("run withdrawal installation tests");
+    assert!(result.success());
 }
 
 async fn serve_manifests(files: BTreeMap<String, String>) -> (String, tokio::task::JoinHandle<()>) {
