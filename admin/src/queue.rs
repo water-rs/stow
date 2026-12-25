@@ -347,7 +347,6 @@ async fn migrate_scripts(
             skipped: None,
         };
         if let Some(root) = preview.root {
-            fences.push((root.first_requested, root.claim_generation));
             let task = root.task;
             if &task.rustc_version != version {
                 return Err(stow_error!(
@@ -359,10 +358,16 @@ async fn migrate_scripts(
             if task.task_id != row.original {
                 return Err(stow_error!("queue projection returned another task"));
             }
-            if split_local {
-                retained.push(preview.retained);
+            if !split_local && !scripts::native_target(task.target.as_str())? {
+                task.verified_dependency_graph()?;
+                row.skipped = Some("no unique shared-script change".into());
+            } else {
+                fences.push((root.first_requested, root.claim_generation));
+                if split_local {
+                    retained.push(preview.retained);
+                }
+                tasks.push((receipts.len(), task));
             }
-            tasks.push((receipts.len(), task));
         } else {
             row.skipped = Some(
                 if row.consumers.is_empty() {

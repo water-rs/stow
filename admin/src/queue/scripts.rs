@@ -151,7 +151,7 @@ async fn migrate(
             continue;
         }
         let task = entry.task(&graph, i)?;
-        if candidate(&task) {
+        if native_target(task.target.as_str())? && candidate(&task) {
             tasks.push((i, task));
         }
     }
@@ -220,6 +220,15 @@ async fn migrate(
     Ok(row)
 }
 
+/// A script pin connects two units on the same triple. Subgraph resolution
+/// assigns the runner's triple to every host dependency and the root's
+/// target to every target dependency, so a cross build cannot add a pin.
+pub(super) fn native_target(target: &str) -> Result<bool> {
+    let family = stow_types::api::runner_family(target)
+        .ok_or_else(|| stow_error!("no runner family for script migration target {target}"))?;
+    Ok(family.host_triple() == target)
+}
+
 fn candidate(task: &BuildTaskPayload) -> bool {
     let nodes = &task.dependency_subgraph.nodes;
     nodes.iter().any(|h| {
@@ -264,4 +273,24 @@ fn record(
     }
     change.roots.insert(index, next.task_id()?);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_target;
+    use stow_types::api::RunnerFamily;
+
+    #[test]
+    fn only_the_host_in_each_runner_family_can_share_scripts() {
+        for family in RunnerFamily::ALL {
+            let eligible: Vec<_> = family
+                .targets()
+                .iter()
+                .copied()
+                .filter(|target| native_target(target).unwrap())
+                .collect();
+            assert_eq!(eligible, [family.host_triple()]);
+        }
+        assert!(native_target("unknown-target").is_err());
+    }
 }
