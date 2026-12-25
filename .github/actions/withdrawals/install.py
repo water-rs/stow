@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import tempfile
@@ -19,19 +20,26 @@ def install():
         raise ValueError("expected a stow withdrawal release asset")
 
     # Each job fetches independently. Never trust the build job's copy in publish.
-    data = subprocess.check_output([
-        "curl", "--disable", "--proto", "=https", "--location", "--fail",
-        "--silent", "--show-error", "--retry", "3", "--max-time", "60", pin["url"],
-    ])
-    if hashlib.sha256(data).hexdigest() != pin["sha256"]:
-        raise ValueError("withdrawal asset SHA-256 mismatch")
-    if not data.strip() or any(not re.fullmatch(rb"sha256:[0-9a-f]{64}", d) for d in data.split()):
-        raise ValueError("expected a nonempty list of withdrawn bundle digests")
-
     with tempfile.NamedTemporaryFile(dir=os.environ["RUNNER_TEMP"], delete=False) as policy:
-        policy.write(data)
+        path = Path(policy.name)
+    try:
+        # curl can discard partial attempts only when it owns the output file.
+        subprocess.run([
+            "curl", "--disable", "--proto", "=https", "--location", "--fail",
+            "--silent", "--show-error", "--retry", "3", "--max-time", "60",
+            "--output", path, pin["url"],
+        ], check=True)
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != pin["sha256"]:
+            raise ValueError("withdrawal asset SHA-256 mismatch")
+        if not data.strip() or any(not re.fullmatch(rb"sha256:[0-9a-f]{64}", d) for d in data.split()):
+            raise ValueError("expected a nonempty list of withdrawn bundle digests")
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        path.unlink(missing_ok=True)
+        raise
+
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-        print(f"STOW_WITHDRAWAL_FILE={policy.name}", file=env)
+        print(f"STOW_WITHDRAWAL_FILE={path}", file=env)
 
 
 if __name__ == "__main__":

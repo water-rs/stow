@@ -90,8 +90,10 @@ jobs:
         id: resolve
         run: |
           set -euo pipefail
-          stable_rustc="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 https://static.rust-lang.org/dist/channel-rust-stable.toml \
-            | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
+          manifest="$(mktemp)"
+          trap 'rm -f "$manifest"' EXIT
+          curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 --output "$manifest" https://static.rust-lang.org/dist/channel-rust-stable.toml
+          stable_rustc="$(python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])' < "$manifest")"
           echo "rustc_version=$stable_rustc" >> "$GITHUB_OUTPUT"
 
   retain:
@@ -189,8 +191,10 @@ jobs:
           INPUT_RUSTC: ${{ inputs.rustc_version }}
         run: |
           set -euo pipefail
-          stable_rustc="$(curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 https://static.rust-lang.org/dist/channel-rust-stable.toml \
-            | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])')"
+          manifest="$(mktemp)"
+          trap 'rm -f "$manifest"' EXIT
+          curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 --output "$manifest" https://static.rust-lang.org/dist/channel-rust-stable.toml
+          stable_rustc="$(python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])' < "$manifest")"
           if [ -n "$INPUT_RUSTC" ]; then
             rustc_version="$INPUT_RUSTC"
           else
