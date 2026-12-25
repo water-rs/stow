@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.4](https://github.com/water-rs/stow/compare/stow-cli/v0.28.3...stow-cli/v0.28.4) - 2026-12-25
+
+### Other
+
+- updated the following local packages: stow-types, stow-shim, stow-oci
+
 ## [0.28.3](https://github.com/water-rs/stow/compare/stow-cli/v0.28.2...stow-cli/v0.28.3) - 2026-12-25
 
 ### Fixed
