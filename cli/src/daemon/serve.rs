@@ -43,7 +43,7 @@ use super::session::{
 };
 use super::table::SessionTable;
 use super::{RunDir, Settings};
-use crate::daemon::session::handler::answer_and_book;
+use crate::daemon::session::handler::{Reports, answer_and_book};
 use crate::daemon::wrapper::{Answer, BuildEnvironment, CompileCommand};
 use crate::file_lock::FileLock;
 
@@ -1579,7 +1579,8 @@ where
                 request,
             ));
             let answer = if build_script {
-                let Some(answer) = while_script_connected(stream, at, every, answering).await?
+                let Some(answer) =
+                    while_script_connected(stream, at, every, session.reports(), answering).await?
                 else {
                     return Ok(());
                 };
@@ -1601,12 +1602,14 @@ where
 
 /// A build-script wrapper waits for exactly one decision. Watch its read
 /// side while the sandbox runs so a killed wrapper drops the sandbox and
-/// restores `OUT_DIR` without waiting for the next heartbeat. Other requests
+/// restores `OUT_DIR` without waiting for the next heartbeat. An orphaned
+/// wrapper keeps the socket open, so also stop when its session ends. Other requests
 /// can own post-compile bookkeeping that must survive the client.
 pub async fn while_script_connected<S, T>(
     stream: &mut S,
     at: Negotiated,
     every: Duration,
+    reports: &Reports,
     work: impl std::future::Future<Output = T>,
 ) -> Result<Option<T>>
 where
@@ -1618,6 +1621,7 @@ where
     let mut byte = [0];
     tokio::select! {
         biased;
+        () = reports.wait_closed() => Ok(None),
         received = read.read(&mut byte) => {
             match received {
                 Ok(0) => {}
@@ -3384,6 +3388,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_ending_cancels_only_its_own_live_script() {
+        let reports = Reports::default();
+        let other = Reports::default();
+        let (mut daemon, _wrapper) = tokio::io::duplex(1024);
+        let at = Negotiated::for_tests();
+        let budget = Duration::from_secs(1);
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        let mut serving = Box::pin(super::while_script_connected(
+            &mut daemon,
+            at,
+            budget,
+            &reports,
+            receiver,
+        ));
+        assert!(futures_util::poll!(&mut serving).is_pending());
+        other.drain(budget).await;
+        assert!(futures_util::poll!(&mut serving).is_pending());
+        reports.drain(budget).await;
+        assert!(
+            tokio::time::timeout(budget, serving)
+                .await
+                .expect("cancel before the next heartbeat")
+                .expect("serve")
+                .is_none()
+        );
+        assert!(sender.is_closed(), "the pending script must be dropped");
+        let late = super::while_script_connected(
+            &mut daemon,
+            at,
+            budget,
+            &reports,
+            std::future::ready(()),
+        )
+        .await
+        .expect("late script");
+        assert!(late.is_none());
+    }
+
+    #[tokio::test]
     async fn connection_reset_and_broken_pipe_end_session_as_driver_gone() {
         use std::pin::Pin;
         use std::task::{Context, Poll};
@@ -3422,6 +3465,21 @@ mod tests {
             }
         }
 
+        // A script can lose the wrapper on either side of a heartbeat.
+        async fn script(
+            stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send),
+            reports: &Reports,
+        ) -> stow_types::error::Result<Option<()>> {
+            super::while_script_connected(
+                stream,
+                Negotiated::for_tests(),
+                Duration::from_millis(1),
+                reports,
+                std::future::pending::<()>(),
+            )
+            .await
+        }
+
         let sessions = tempfile::tempdir().expect("sessions");
         let target = tempfile::tempdir().expect("target");
         let facts = facts(target.path()).await;
@@ -3432,35 +3490,19 @@ mod tests {
         let at = Negotiated::for_tests();
         let retirement = Retirement::new(Duration::from_secs(30));
 
-        // A script can lose the wrapper on either side of a heartbeat.
-        let interval = Duration::from_millis(1);
         let mut reset = tokio::io::join(
             FailReader(std::io::ErrorKind::ConnectionReset),
             tokio::io::sink(),
         );
-        assert_eq!(
-            super::while_script_connected(&mut reset, at, interval, std::future::pending::<()>())
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(script(&mut reset, session.reports()).await.unwrap(), None);
         let (read, _peer) = tokio::io::duplex(64);
         let mut broken = tokio::io::join(read, FailWriter(std::io::ErrorKind::BrokenPipe));
-        assert_eq!(
-            super::while_script_connected(&mut broken, at, interval, std::future::pending::<()>())
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(script(&mut broken, session.reports()).await.unwrap(), None);
         let mut corrupt = tokio::io::join(
             FailReader(std::io::ErrorKind::InvalidData),
             tokio::io::sink(),
         );
-        assert!(
-            super::while_script_connected(&mut corrupt, at, interval, std::future::pending::<()>())
-                .await
-                .is_err()
-        );
+        assert!(script(&mut corrupt, session.reports()).await.is_err());
 
         // 1. ECONNRESET on control read (driver killed with unread events in socket buffer).
         let mut reader = FailReader(std::io::ErrorKind::ConnectionReset);

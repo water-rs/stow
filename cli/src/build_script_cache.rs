@@ -5265,6 +5265,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_build_script_disconnect_reaps_the_runner_and_restores_output() {
+        check_cancelled_script(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_session_end_reaps_the_runner_and_restores_output() {
+        check_cancelled_script(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn check_cancelled_script(disconnect_wrapper: bool) {
         use crate::daemon::{protocol::Negotiated, while_script_connected};
         use std::sync::Arc;
         use std::time::Duration;
@@ -5315,10 +5326,12 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
+        let reports = crate::daemon::session::handler::Reports::default();
         let serving = while_script_connected(
             &mut daemon,
             Negotiated::for_tests(),
             Duration::from_secs(60),
+            &reports,
             Box::pin(plan),
         );
         tokio::pin!(serving);
@@ -5326,10 +5339,14 @@ mod tests {
             result = &mut serving => panic!("script stopped before disconnect: {result:?}"),
             ready = first_script_progress(&cache.runtime, disconnect) => ready,
         };
-        drop(wrapper);
+        if disconnect_wrapper {
+            drop(wrapper);
+        } else {
+            reports.drain(Duration::from_secs(1)).await;
+        }
         let result = tokio::time::timeout(Duration::from_secs(10), serving)
             .await
-            .expect("wrapper disconnect should cancel a live sandbox");
+            .expect("session end or wrapper disconnect should cancel a live sandbox");
         assert!(result.expect("serve").is_none());
         assert!(processes.iter().all(|proc| !proc.exists()), "{processes:?}");
         assert_eq!(
