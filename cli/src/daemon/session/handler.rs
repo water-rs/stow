@@ -207,7 +207,7 @@ pub struct Reports {
 struct ReportTasks {
     running: tokio::task::JoinSet<()>,
     /// Set when the session's end began draining: nothing more is taken.
-    closed: bool,
+    closed: tokio::sync::watch::Sender<bool>,
 }
 
 impl Reports {
@@ -217,7 +217,7 @@ impl Reports {
     /// it would write into a build that is over.
     pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().expect("reports mutex");
-        if tasks.closed {
+        if *tasks.closed.borrow() {
             return;
         }
         // Reap the bookkeeping that already ended so the set holds only
@@ -230,7 +230,17 @@ impl Reports {
     /// request.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.tasks.lock().expect("reports mutex").closed
+        *self.tasks.lock().expect("reports mutex").closed.borrow()
+    }
+
+    /// A script wrapper can outlive Cargo while waiting for its decision.
+    /// Observe the current state as well as transitions during the wait.
+    pub(crate) async fn wait_closed(&self) {
+        let mut closed = self.tasks.lock().expect("reports mutex").closed.subscribe();
+        closed
+            .wait_for(|ended| *ended)
+            .await
+            .expect("the reports own the sender");
     }
 
     /// Close the session to further bookkeeping, then wait for what is
@@ -239,7 +249,7 @@ impl Reports {
     pub async fn drain(&self, budget: Duration) -> usize {
         let mut tasks = {
             let mut tasks = self.tasks.lock().expect("reports mutex");
-            tasks.closed = true;
+            tasks.closed.send_replace(true);
             std::mem::take(&mut tasks.running)
         };
         let drained = tokio::time::timeout(budget, async {
