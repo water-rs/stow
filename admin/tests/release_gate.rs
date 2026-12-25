@@ -1202,6 +1202,25 @@ fn linux_toolchain_publish_builds_static_musl() {
 }
 
 #[test]
+fn distributed_cli_selects_stable_before_building_on_every_runner() {
+    let release = load_yaml(".github/workflows/release.yml");
+    let steps = steps_of(&release, "jobs.build-local-artifacts.steps");
+    let build = steps
+        .iter()
+        .position(|step| field(step, "run").is_some_and(|run| scalar(run).contains("dist build")))
+        .expect("dist build step");
+    assert!(
+        steps[..build].iter().any(|step| {
+            field(step, "uses")
+                .is_some_and(|action| scalar(action).starts_with("dtolnay/rust-toolchain@"))
+                && field(step, "if").is_none()
+                && at(step, "with.toolchain").map(scalar).as_deref() == Some("stable")
+        }),
+        "all CLI archives must build with the current stable compiler"
+    );
+}
+
+#[test]
 fn distributed_cli_builds_static_musl() {
     let dist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist-workspace.toml");
     let dist_text = std::fs::read_to_string(&dist_path)
