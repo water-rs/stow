@@ -525,7 +525,8 @@ async fn run_original_workspace_build(
     let servable_units = analysis
         .as_ref()
         .and_then(|analysis| analysis.servable_units.clone());
-    let cache_policy_entries = deferred_cache_policy(config, public_cache_mode, analysis.as_ref());
+    let deferred_analysis = public_cache_mode.defer_analysis(config);
+    let cache_policy_entries = deferred_cache_policy(deferred_analysis, analysis.as_ref());
     let prefetch_artifacts = prefetch_artifacts.as_deref();
     let covered_units = prefetch_artifacts.map_or(0, <[PrefetchArtifact]>::len);
     run_cargo(&CargoRunPlan {
@@ -544,9 +545,7 @@ async fn run_original_workspace_build(
         inexact_entries: analysis
             .as_ref()
             .map(|analysis| analysis.inexact_entries.as_slice()),
-        // A configured build's facts came from the filesystem-only pass:
-        // the full graph analysis is owed to the build while cargo runs.
-        deferred_analysis: config.is_some_and(|config| config.cache.reaches_network()),
+        deferred_analysis,
         semantic_fallback_enabled,
         covered_units,
         isolation: &invocation.isolation,
@@ -5256,11 +5255,10 @@ async fn prefetch_graph_artifacts(
 /// policy at all; `None` leaves the wrapper treating every invocation
 /// as allowed.
 fn deferred_cache_policy(
-    config: Option<&StowConfig>,
-    public_cache_mode: &PublicCacheMode,
+    deferred_analysis: bool,
     analysis: Option<&WorkspacePrediction>,
 ) -> Option<Vec<CachePolicyEntry>> {
-    (config.is_some() && public_cache_mode.is_enabled() && analysis.is_some()).then(Vec::new)
+    (deferred_analysis && analysis.is_some()).then(Vec::new)
 }
 
 async fn select_upgrades(
@@ -7393,6 +7391,12 @@ impl PublicCacheMode {
         }
     }
 
+    // Enrichment fetches signed slices even if the lite pass found no coverage.
+    // A profile or toolchain exclusion overrides the configured remote layer.
+    fn defer_analysis(&self, config: Option<&StowConfig>) -> bool {
+        self.is_enabled() && config.is_some_and(|config| config.cache.reaches_network())
+    }
+
     pub(crate) const fn is_enabled(&self) -> bool {
         matches!(self, Self::Enabled)
     }
@@ -7498,6 +7502,24 @@ mod tests {
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
             exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         }
+    }
+
+    #[test]
+    fn deferred_analysis_requires_an_eligible_build_and_remote_layer() {
+        let mut config = test_config(Path::new("cache"));
+        let enabled = PublicCacheMode::Enabled;
+        assert!(enabled.defer_analysis(Some(&config)));
+        assert!(!enabled.defer_analysis(None));
+
+        let profile = PublicCacheMode::Disabled {
+            message: Some("divergent profile".to_owned()),
+        };
+        assert!(!profile.defer_analysis(Some(&config)));
+        let nightly = PublicCacheMode::for_build("1.90.0-nightly", config.cache);
+        assert!(!nightly.defer_analysis(Some(&config)));
+
+        config.cache.remote = false;
+        assert!(!enabled.defer_analysis(Some(&config)));
     }
 
     fn project_facts() -> ProjectFacts {
