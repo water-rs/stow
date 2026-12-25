@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.3](https://github.com/water-rs/stow/compare/v0.32.2...v0.32.3) - 2026-12-25
+
+### Fixed
+
+- *(ci)* keep the stable checks green on Rust 1.101
+- *(ci)* resolve parent components before sandboxing build homes
+- *(cache)* require every Rust library output before serving a hit
+- *(admin)* match the signed invocation when recovering build scripts
+
+### Other
+
+- Merge pull request #2314 from water-rs/fix/phase-home-paths
+- *(admin)* skip cross-target resolution for shared-script repairs
+
 ## [0.32.2](https://github.com/water-rs/stow/compare/v0.32.1...v0.32.2) - 2026-12-24
 
 ### Fixed

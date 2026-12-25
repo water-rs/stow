@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.3](https://github.com/water-rs/stow/compare/stow-cli/v0.28.2...stow-cli/v0.28.3) - 2026-12-25
+
+### Fixed
+
+- *(cli)* cancel in-flight build scripts when their session ends
+- *(cache)* require every Rust library output before serving a hit
+- *(ci)* keep the stable checks green on Rust 1.101
+
+### Other
+
+- Merge pull request #2340 from water-rs/fix/stop-script-on-session-end
+- Merge pull request #2324 from water-rs/fix/expansion-passes
+- *(cli)* skip LLVM optimization passes in local expansion probes
+
 ## [0.28.2](https://github.com/water-rs/stow/compare/stow-cli/v0.28.1...stow-cli/v0.28.2) - 2026-12-24
 
 ### Fixed

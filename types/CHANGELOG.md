@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.1](https://github.com/water-rs/stow/compare/types/v0.35.0...types/v0.35.1) - 2026-12-25
+
+### Fixed
+
+- *(types)* keep conflicting Rust 1.99.1 libgit2 captures local on macOS ARM64
+- *(types)* keep Windows ARM64 pq-sys release captures local
+- *(types)* keep three Linux x64 dev captures local on Rust 1.100.1
+- *(types)* keep conflicting host and target captures local on Rust 1.100.1
+- *(types)* exclude conflicting Windows x64 release archives
+- *(ci)* keep the stable checks green on Rust 1.101
+
+### Other
+
+- Merge pull request #2334 from water-rs/fix/pq-win-arm
+- Merge pull request #2326 from water-rs/fix/native-targets
+- Merge pull request #2328 from water-rs/fix/linux-dev-inputs
+- Merge pull request #2316 from water-rs/fix/capture-scope-2315
+- Merge pull request #2310 from water-rs/fix/windows-release-inputs
+- Merge pull request #2302 from water-rs/fix/macos-aws-captures
+
 ## [0.35.0](https://github.com/water-rs/stow/compare/types/v0.34.1...types/v0.35.0) - 2026-12-24
 
 ### Fixed
