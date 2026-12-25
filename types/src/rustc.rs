@@ -1558,6 +1558,11 @@ impl LibraryBuild<'_> {
         self.rustc_version == "1.100.1"
             && match self.profile {
                 NodeProfile::Release => match (self.target, self.host_side) {
+                    (Self::WIN_X64 | Self::WIN_ARM64, false)
+                        if matches!(package, "libsqlite3-sys" | "libz-sys") =>
+                    {
+                        true
+                    }
                     (Self::WIN_X64, false) => {
                         package.starts_with("arborium-")
                             || matches!(package, "bzip2-sys" | "lzma-sys" | "ring" | "zstd-sys")
@@ -1659,6 +1664,7 @@ impl LibraryBuild<'_> {
 
     fn apple_capture_candidate(self, package: &str) -> bool {
         match (self.target, self.host_side) {
+            ("aarch64-apple-ios", false) if package == "aws-lc-sys" => true,
             ("aarch64-apple-darwin", _) if matches!(package, "aws-lc-sys" | "rquickjs-sys") => true,
             ("aarch64-apple-ios" | "aarch64-apple-ios-sim", false) if package == "rquickjs-sys" => {
                 true
@@ -1667,7 +1673,8 @@ impl LibraryBuild<'_> {
             ("aarch64-apple-darwin", false)
                 if matches!(
                     package,
-                    "pq-sys"
+                    "knf-rs-sys"
+                        | "pq-sys"
                         | "rdkafka-sys"
                         | "tikv-jemalloc-sys"
                         | "webrender"
@@ -1732,72 +1739,70 @@ impl LibraryBuild<'_> {
         ))
     }
 
+    const BUNDLED_SQLITE: &'static [&'static str] =
+        &["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"];
+
     fn windows_sqlite_conflict(self, version: &str, flags: &[&str]) -> bool {
-        const BUNDLED: &[&str] = &["bundled", "bundled_bindings", "cc", "pkg-config", "vcpkg"];
         matches!(
             (self.target, self.host_side, version, flags),
             (
-                "aarch64-pc-windows-msvc" | Self::WIN_X64,
+                Self::WIN_X64,
+                true,
+                "0.37.0" | "0.40.0",
+                Self::BUNDLED_SQLITE
+            ) | (
+                Self::WIN_X64,
                 false,
-                "0.39.1",
-                BUNDLED
-            ) | (Self::WIN_X64, true, "0.37.0" | "0.40.0", BUNDLED)
-                | (
-                    Self::WIN_X64,
-                    false,
-                    "0.30.1" | "0.40.0",
-                    [
-                        "bundled",
-                        "bundled_bindings",
-                        "cc",
-                        "pkg-config",
-                        "unlock_notify",
-                        "vcpkg",
-                    ],
-                )
-                | (
-                    Self::WIN_X64,
-                    false,
-                    "0.30.1",
-                    [
-                        "bundled",
-                        "bundled_bindings",
-                        "cc",
-                        "default",
-                        "min_sqlite_version_3_14_0",
-                        "pkg-config",
-                        "vcpkg"
-                    ],
-                )
-                | (
-                    Self::WIN_X64,
-                    false,
-                    "0.38.2",
-                    [
-                        "bundled",
-                        "bundled_bindings",
-                        "cc",
-                        "default",
-                        "min_sqlite_version_3_34_1",
-                        "pkg-config",
-                        "vcpkg",
-                    ],
-                )
-                | (
-                    Self::WIN_X64,
-                    false,
-                    "0.37.0",
-                    [
-                        "bundled",
-                        "bundled_bindings",
-                        "cc",
-                        "default",
-                        "min_sqlite_version_3_34_1",
-                        "pkg-config",
-                        "unlock_notify",
-                        "vcpkg",
-                    ],
-                )
+                "0.30.1" | "0.40.0",
+                [
+                    "bundled",
+                    "bundled_bindings",
+                    "cc",
+                    "pkg-config",
+                    "unlock_notify",
+                    "vcpkg",
+                ],
+            ) | (
+                Self::WIN_X64,
+                false,
+                "0.30.1",
+                [
+                    "bundled",
+                    "bundled_bindings",
+                    "cc",
+                    "default",
+                    "min_sqlite_version_3_14_0",
+                    "pkg-config",
+                    "vcpkg"
+                ],
+            ) | (
+                Self::WIN_X64,
+                false,
+                "0.38.2",
+                [
+                    "bundled",
+                    "bundled_bindings",
+                    "cc",
+                    "default",
+                    "min_sqlite_version_3_34_1",
+                    "pkg-config",
+                    "vcpkg",
+                ],
+            ) | (
+                Self::WIN_X64,
+                false,
+                "0.37.0",
+                [
+                    "bundled",
+                    "bundled_bindings",
+                    "cc",
+                    "default",
+                    "min_sqlite_version_3_34_1",
+                    "pkg-config",
+                    "unlock_notify",
+                    "vcpkg",
+                ],
+            )
         )
     }
 
@@ -1898,13 +1903,6 @@ impl LibraryBuild<'_> {
                 | (
                     WIN_X64,
                     false,
-                    "libz-sys",
-                    "1.1.33",
-                    ["default", "libc", "stock-zlib"]
-                )
-                | (
-                    WIN_X64,
-                    false,
                     "blake3",
                     "1.8.9",
                     ["default", "digest", "std", "traits-preview"]
@@ -1938,7 +1936,30 @@ impl LibraryBuild<'_> {
             return (package == "libgit2-sys" && version == "0.18.8+1.9.7" && flags.is_empty())
                 .then_some("produces unshareable generated inputs");
         }
-        self.capture_failure_1_100_1(package, version, flags)
+        let release = self.profile == crate::node_profile::NodeProfile::Release;
+        if self.windows_bundled_conflict(package, version, flags)
+            || (release && self.release_capture_conflict(package, version, flags))
+        {
+            return Some("produces unshareable generated inputs");
+        }
+        if release {
+            return None;
+        }
+        self.dev_capture_failure(package, version, flags)
+    }
+
+    fn windows_bundled_conflict(self, package: &str, version: &str, flags: &[&str]) -> bool {
+        if self.host_side || !matches!(self.target, Self::WIN_X64 | Self::WIN_ARM64) {
+            return false;
+        }
+        match (package, version, flags) {
+            ("libsqlite3-sys", "0.39.1", Self::BUNDLED_SQLITE) => true,
+            ("libz-sys", "1.1.33", ["default", "libc", "stock-zlib"]) => {
+                self.target == Self::WIN_X64
+                    || self.profile == crate::node_profile::NodeProfile::Release
+            }
+            _ => false,
+        }
     }
 
     fn release_capture_conflict(self, package: &str, version: &str, flags: &[&str]) -> bool {
@@ -2059,7 +2080,7 @@ impl LibraryBuild<'_> {
         )
     }
 
-    fn capture_failure_1_100_1(
+    fn dev_capture_failure(
         self,
         package: &str,
         version: &str,
@@ -2071,11 +2092,6 @@ impl LibraryBuild<'_> {
         const LINUX_ARM64: &str = "aarch64-unknown-linux-gnu";
         const LINUX_X64: &str = "x86_64-unknown-linux-gnu";
         const ANDROID_ARM64: &str = "aarch64-linux-android";
-        if self.profile == crate::node_profile::NodeProfile::Release {
-            return self
-                .release_capture_conflict(package, version, flags)
-                .then_some("produces unshareable generated inputs");
-        }
         match (self.target, self.host_side, package, version, flags) {
             (MAC | IOS | SIM, false, "audiopus_sys", "0.2.2", ["default"]) => {
                 Some("bundled Opus requires a CMake policy version unsupported by the builder")
@@ -2122,13 +2138,13 @@ impl LibraryBuild<'_> {
             )
             | (MAC, _, "aws-lc-sys", "0.40.0", ["all-bindings", "default", "prebuilt-nasm"])
             | (
-                LINUX_X64 | MAC,
+                LINUX_X64 | MAC | IOS,
                 false,
                 "aws-lc-sys",
                 "0.41.0",
                 ["all-bindings", "bindgen", "default", "ssl"],
             )
-            | (LINUX_ARM64, false, "knf-rs-sys", "0.3.2", ["default"])
+            | (LINUX_ARM64 | MAC, false, "knf-rs-sys", "0.3.2", ["default"])
             | (LINUX_X64 | LINUX_ARM64 | MAC, false, "pg_query", "18.1.0", [])
             | (Self::WIN_X64, false, "wasmtime-internal-fiber", "48.0.10", ["std"])
             | (MAC, false, "libssh2-sys", "0.3.4", [])
@@ -3979,7 +3995,7 @@ libfoo.d: src/lib.rs\n\
         ));
     }
     #[test]
-    fn macos_native_capture_scope() {
+    fn apple_native_capture_scope() {
         use super::LibraryBuild;
         use crate::node_profile::NodeProfile::Dev;
         for (target, host_side, profile, name, version, flags) in [
@@ -3990,6 +4006,22 @@ libfoo.d: src/lib.rs\n\
                 "pg_query",
                 "18.1.0",
                 "[]",
+            ),
+            (
+                "aarch64-apple-darwin",
+                false,
+                Dev,
+                "knf-rs-sys",
+                "0.3.2",
+                r#"["default"]"#,
+            ),
+            (
+                "aarch64-apple-ios",
+                false,
+                Dev,
+                "aws-lc-sys",
+                "0.41.0",
+                r#"["ssl","default","bindgen","all-bindings"]"#,
             ),
             (
                 "aarch64-apple-darwin",
@@ -4275,27 +4307,41 @@ libfoo.d: src/lib.rs\n\
             profile: NodeProfile::Release,
             ..build
         };
-        let both_profiles = matches!(
-            (build.target, name, features),
-            ("x86_64-unknown-linux-gnu", "libz-ng-sys", "[]")
-                | (
-                    "aarch64-linux-android",
-                    "libz-sys",
-                    r#"["cmake","libc","zlib-ng"]"#
-                )
-        ) || build.target == "x86_64-pc-windows-msvc"
-            && !build.host_side
+        let bundled = matches!(
+            (name, features),
+            (
+                "libsqlite3-sys",
+                r#"["bundled","bundled_bindings","cc","pkg-config","vcpkg"]"#
+            ) | ("libz-sys", r#"["stock-zlib","default","libc"]"#)
+        );
+        let both_profiles = (bundled
             && matches!(
-                (name, features),
-                ("arborium-json" | "arborium-tree-sitter" | "lzma-sys", _)
-                    | ("bzip2-sys", "[]")
+                build.target,
+                LibraryBuild::WIN_X64 | LibraryBuild::WIN_ARM64
+            )
+            && !build.host_side)
+            || matches!(
+                (build.target, name, features),
+                ("x86_64-unknown-linux-gnu", "libz-ng-sys", "[]")
                     | (
-                        "ring",
-                        r#"["default","alloc","dev_urandom_fallback"]"#
-                            | r#"["alloc","default","dev_urandom_fallback","std"]"#
+                        "aarch64-linux-android",
+                        "libz-sys",
+                        r#"["cmake","libc","zlib-ng"]"#
                     )
-                    | ("zstd-sys", r#"["legacy","std","zdict_builder","zstdmt"]"#)
-            );
+            )
+            || build.target == "x86_64-pc-windows-msvc"
+                && !build.host_side
+                && matches!(
+                    (name, features),
+                    ("arborium-json" | "arborium-tree-sitter" | "lzma-sys", _)
+                        | ("bzip2-sys", "[]")
+                        | (
+                            "ring",
+                            r#"["default","alloc","dev_urandom_fallback"]"#
+                                | r#"["alloc","default","dev_urandom_fallback","std"]"#
+                        )
+                        | ("zstd-sys", r#"["legacy","std","zdict_builder","zstdmt"]"#)
+                );
         let host_psm = build.target == LibraryBuild::WIN_X64 && name == "psm" && features == "[]";
         assert_eq!(
             excluded(release, features),
@@ -4326,16 +4372,17 @@ libfoo.d: src/lib.rs\n\
         assert_eq!(
             excluded(arm, features),
             !arm.host_side
-                && matches!(
-                    (name, features),
-                    ("psm", "[]")
-                        | (
-                            "ring",
-                            r#"["default","alloc","dev_urandom_fallback"]"#
-                                | r#"["alloc","default","dev_urandom_fallback","std"]"#
-                        )
-                        | ("zstd-sys", r#"["default","legacy","std","zdict_builder"]"#)
-                )
+                && (bundled
+                    || matches!(
+                        (name, features),
+                        ("psm", "[]")
+                            | (
+                                "ring",
+                                r#"["default","alloc","dev_urandom_fallback"]"#
+                                    | r#"["alloc","default","dev_urandom_fallback","std"]"#
+                            )
+                            | ("zstd-sys", r#"["default","legacy","std","zdict_builder"]"#)
+                    ))
         );
         assert_eq!(
             excluded(
