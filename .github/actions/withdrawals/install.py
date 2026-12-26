@@ -23,11 +23,12 @@ def install():
     with tempfile.NamedTemporaryFile(dir=os.environ["RUNNER_TEMP"], delete=False) as policy:
         path = Path(policy.name)
     try:
-        # curl can discard partial attempts only when it owns the output file.
+        # A reset during TLS setup falls outside curl's default retry set.
+        # Replaying this GET is safe because curl owns and resets the output file.
         subprocess.run([
             "curl", "--disable", "--proto", "=https", "--location", "--fail",
-            "--silent", "--show-error", "--retry", "3", "--max-time", "60",
-            "--output", path, pin["url"],
+            "--silent", "--show-error", "--retry", "3", "--retry-all-errors",
+            "--max-time", "60", "--output", path, pin["url"],
         ], check=True)
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != pin["sha256"]:
