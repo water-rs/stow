@@ -583,6 +583,36 @@ fn kill_hard(pid: u32) {
     let pid = libc::pid_t::try_from(pid).expect("a peer pid fits pid_t");
     // SAFETY: the kernel identified the connected fixture daemon.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    // Signal delivery alone does not release the listener. A wrapper sent
+    // to the old socket would see a reset instead of the restart refusal.
+    wait_for_daemon_exit(pid, "SIGKILL");
+}
+
+#[cfg(unix)]
+pub fn process_exited(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only probes whether the fixture process exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return false;
+    }
+    let error = std::io::Error::last_os_error();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(libc::ESRCH),
+        "probe daemon {pid}: {error}"
+    );
+    true
+}
+
+#[cfg(unix)]
+pub fn wait_for_daemon_exit(pid: libc::pid_t, after: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !process_exited(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "daemon {pid} stayed resident after {after}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(windows)]

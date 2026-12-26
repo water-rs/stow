@@ -576,15 +576,6 @@ fn a_reexeced_daemon_holds_only_its_own_descriptors() {
     daemon.wait().expect("reap it");
 }
 
-/// Whether `pid` has exited (`kill(pid, 0)` reports `ESRCH`).
-fn process_exited(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 only probes whether `pid` exists.
-    unsafe {
-        libc::kill(pid, 0) != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    }
-}
-
 #[test]
 fn a_daemon_exits_cleanly_when_its_run_directory_is_deleted() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -608,14 +599,7 @@ fn a_daemon_exits_cleanly_when_its_run_directory_is_deleted() {
     // test harness cleaning up with `rm -rf`).
     drop(dir);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !process_exited(pid) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "daemon {pid} stayed resident after its runtime directory was deleted"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    support::wait_for_daemon_exit(pid, "its runtime directory was deleted");
     // `PrivateDaemon::drop` finds no log file once `dir` is gone; the daemon
     // has already exited on its own.
     drop(daemon);
@@ -636,14 +620,7 @@ fn a_daemon_exits_cleanly_when_its_socket_is_unlinked_without_touching_a_replace
         .expect("replacement metadata")
         .ino();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !process_exited(pid) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "daemon {pid} stayed resident after daemon.sock was replaced"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    support::wait_for_daemon_exit(pid, "daemon.sock was replaced");
     assert_eq!(
         std::fs::metadata(&socket)
             .expect("replacement socket must remain intact")
@@ -664,12 +641,5 @@ fn a_reexeced_daemon_exits_when_its_run_directory_is_deleted() {
     retire_and_wait(&fixture);
 
     std::fs::remove_dir_all(fixture.run_dir()).expect("remove run_dir");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !process_exited(pid) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "re-execed daemon {pid} stayed resident after run_dir was deleted"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    support::wait_for_daemon_exit(pid, "run_dir was deleted");
 }
