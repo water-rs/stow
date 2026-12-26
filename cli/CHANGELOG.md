@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.5](https://github.com/water-rs/stow/compare/stow-cli/v0.28.4...stow-cli/v0.28.5) - 2026-12-26
+
+### Fixed
+
+- *(cli)* keep connection timings out of cached compiler diagnostics
+
+### Other
+
+- *(cli)* wait for the private daemon to exit before resuming Cargo
+
 ## [0.28.4](https://github.com/water-rs/stow/compare/stow-cli/v0.28.3...stow-cli/v0.28.4) - 2026-12-25
 
 ### Other

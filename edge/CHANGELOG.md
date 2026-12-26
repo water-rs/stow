@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.5](https://github.com/water-rs/stow/compare/v0.32.4...v0.32.5) - 2026-12-26
+
+### Fixed
+
+- *(ci)* retry connection resets fetching the withdrawal list
+- *(admin)* retry interrupted edge reads and script previews
+
+### Other
+
+- Merge pull request #2350 from water-rs/release-plz-2026-12-25T18-21-37Z
+
 ## [0.32.4](https://github.com/water-rs/stow/compare/v0.32.3...v0.32.4) - 2026-12-25
 
 ### Fixed
