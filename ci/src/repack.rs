@@ -156,6 +156,17 @@ impl Sweeper<'_> {
         let Some(task_id) = pulled.first().map(|records| records.task_id.clone()) else {
             return Ok(0);
         };
+        // Repacking is not a build. It cannot supersede a conflict by
+        // signing older positive rows under a newer run number.
+        if pulled.iter().any(|record| {
+            record
+                .records
+                .local_build
+                .as_ref()
+                .is_some_and(stow_types::eligibility::GeneratedConflict::is_current)
+        }) {
+            return Ok(0);
+        }
         // The rows the index serves: a newer tag's row replaces an older
         // tag's row for the same node.
         let mut seen = BTreeSet::new();
@@ -201,6 +212,7 @@ impl Sweeper<'_> {
             &task_id,
             self.build,
             &stow_types::records::BuildRecords {
+                local_build: None,
                 artifacts: rows,
                 local_programs: first_records.local_programs.clone(),
                 rustc_full_version: first_records.rustc_full_version.clone(),

@@ -1891,30 +1891,36 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
         .await
         .map_err(|error| error.wrap_err("publish-stage validation"));
         run.log_stage("publish-validation", started, result.is_ok());
-        let (mut output, repairs, retained) = result?;
-        run.state.fixture_costs(&mut output.plan);
-        // `stow-build build` exits non-zero when any cargo phase failed —
-        // the outcome is binary: a build that reached here ran to
-        // completion and whatever it plans is the whole closure. An
-        // artifact-less task skips populate but still publishes its
-        // (empty) records artifact — the webhook's existence check must
-        // find it.
-        if !output.plan.is_empty() {
-            async_fs::write(&layout.upload_plan_path, serde_json::to_vec(&output.plan)?).await?;
-            populate_mock_registry(&run.exe, &run.state, layout).await?;
-        }
-        let mut records = if layout.records_path.exists() {
-            serde_json::from_slice::<stow_types::records::BuildRecords>(
-                &async_fs::read(&layout.records_path).await?,
-            )?
-        } else {
-            stow_types::records::BuildRecords::default()
+        let records = match result? {
+            crate::Publication::Local(records) => records,
+            crate::Publication::Outputs(mut output, repairs, retained) => {
+                run.state.fixture_costs(&mut output.plan);
+                // `stow-build build` exits non-zero when any cargo phase failed —
+                // the outcome is binary: a build that reached here ran to
+                // completion and whatever it plans is the whole closure. An
+                // artifact-less task skips populate but still publishes its
+                // (empty) records artifact — the webhook's existence check must
+                // find it.
+                if !output.plan.is_empty() {
+                    async_fs::write(&layout.upload_plan_path, serde_json::to_vec(&output.plan)?)
+                        .await?;
+                    populate_mock_registry(&run.exe, &run.state, layout).await?;
+                }
+                let mut records = if layout.records_path.exists() {
+                    serde_json::from_slice::<stow_types::records::BuildRecords>(
+                        &async_fs::read(&layout.records_path).await?,
+                    )?
+                } else {
+                    stow_types::records::BuildRecords::default()
+                };
+                records.artifacts.extend(retained);
+                repairs.verify(&records.artifacts)?;
+                records.local_programs = output.programs.completed;
+                records.rustc_full_version = Some(output.rustc_full_version);
+                records.provisional = crate::task::provisional_build_from_env()?;
+                records
+            }
         };
-        records.artifacts.extend(retained);
-        repairs.verify(&records.artifacts)?;
-        records.local_programs = output.programs.completed;
-        records.rustc_full_version = Some(output.rustc_full_version);
-        records.provisional = crate::task::provisional_build_from_env()?;
         async_fs::write(&layout.records_path, serde_json::to_vec(&records)?).await?;
     }
     push_records(

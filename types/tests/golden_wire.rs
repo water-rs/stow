@@ -84,6 +84,7 @@ fn submission(profile: NodeProfile) -> SubmissionNode {
 
 fn slice_row(node_profile: NodeProfile) -> PublishedSliceRow {
     PublishedSliceRow {
+        local_build: None,
         crate_name: CrateName::parse("itoa").unwrap(),
         version: CrateVersion::new(semver::Version::new(1, 0, 15)),
         features_json: FeaturesJson::default(),

@@ -1158,22 +1158,8 @@ async fn read_tracked_env_deps(
     let dep_info = async_fs::read_to_string(&path)
         .await
         .wrap_err_with(|| format!("read dep-info {}", path.display()))?;
-    let raw_env_deps = stow_types::rustc::parse_dep_info_env_deps(&dep_info);
+    let mut raw_env_deps = stow_types::rustc::parse_dep_info_env_deps(&dep_info);
     let out_dir = parsed.build_script_out_dir.as_deref();
-    let has_set_out_dir_dep = raw_env_deps
-        .iter()
-        .any(|dep| stow_types::rustc::is_ephemeral_out_dir_env(&dep.name) && dep.value.is_some());
-    let has_out_dir_prefixed_dep = out_dir.is_some()
-        && raw_env_deps.iter().any(|dep| {
-            !stow_types::rustc::is_ephemeral_out_dir_env(&dep.name)
-                && dep.value.as_deref().is_some_and(|value| {
-                    stow_types::rustc::normalize_out_dir_env_value(value, out_dir) != value
-                })
-        });
-    if !has_set_out_dir_dep && !has_out_dir_prefixed_dep {
-        return Ok(Some(raw_env_deps));
-    }
-
     let Some(out_dir) = out_dir else {
         return Ok(Some(raw_env_deps));
     };
@@ -1231,6 +1217,20 @@ async fn read_tracked_env_deps(
             crate_name = %parsed.crate_name,
             "pinning local cache entry to OUT_DIR because its use is not relocatable"
         );
+        // A proc macro can read the environment without registering an
+        // env-dep with rustc. Never let a missing record erase the pin.
+        if !raw_env_deps
+            .iter()
+            .any(|dep| stow_types::rustc::is_ephemeral_out_dir_env(&dep.name))
+        {
+            let Some(value) = out_dir.to_str() else {
+                return Ok(None);
+            };
+            raw_env_deps.push(stow_types::rustc::EnvDep {
+                name: "OUT_DIR".into(),
+                value: Some(value.to_owned()),
+            });
+        }
         return Ok(Some(raw_env_deps));
     }
 
@@ -4321,7 +4321,7 @@ pub(crate) async fn compute_local_fingerprint(
     }
 
     if parsed.build_script_out_dir.is_some() {
-        hasher.update(b"out-dir-usage-v2\0");
+        hasher.update(b"out-dir-usage-v3\0");
     }
     // 6. Bundled static library archive bytes (`-l static:+bundle`, `stow#1880`).
     let effective_target = parsed
@@ -16167,6 +16167,30 @@ mod tests {
                 .unwrap_or_else(|err| panic!("read {name} env deps: {err:?}"))
                 .expect("dep-info present")
         }
+    }
+
+    #[tokio::test]
+    async fn read_tracked_env_deps_pins_a_path_without_an_env_dep() {
+        let harness = TrackedEnvDepsHarness::new().await;
+        let path = harness.out_a.to_str().unwrap();
+        // Source emitted by a macro may contain a literal and no env! call.
+        let source = format!("pub fn value() -> &'static str {{ {path:?} }}");
+        let deps = harness
+            .compile_env_deps(
+                "literal_output",
+                &source,
+                &[("OUT_DIR", path.to_owned())],
+                true,
+            )
+            .await;
+        let matches = |dir: &std::path::Path| {
+            crate::daemon::wrapper::InvocationEnv::for_tests()
+                .with_var("OUT_DIR", dir.to_str().unwrap().to_owned())
+                .matches_env_deps(&deps)
+        };
+        assert!(matches(&harness.out_a));
+        assert!(!matches(&harness.out_b));
+        assert!(!stow_types::rustc::env_deps_are_bucket_portable(&deps));
     }
 
     #[tokio::test]

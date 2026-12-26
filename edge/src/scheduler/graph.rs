@@ -83,6 +83,18 @@ pub use snapshot::{
     SnapshotPlan, SpanEncoder,
 };
 
+// Four bits represent the two Cargo invocation spellings and two emit
+// modes. A proof is disjoint from all four and never satisfies an edge.
+const LOCAL_BUILD_MASK: u8 = 1 << 4;
+
+const fn servable(mask: u8) -> u8 {
+    if mask & LOCAL_BUILD_MASK != 0 {
+        0
+    } else {
+        mask
+    }
+}
+
 /// One published slice row's contribution to a dep key's shape mask.
 const fn shape_bit(shape: UnitShape) -> u8 {
     1 << (shape.invocation.to_int() * 2 + shape.kind.to_int())
@@ -912,6 +924,7 @@ struct NewNode<'a> {
     rustc: &'a str,
     keys: IdKeys,
     flags: Flags,
+    local_build: bool,
     /// `None` inserts the node already published.
     state: Option<State>,
 }
@@ -1522,6 +1535,7 @@ impl Graph {
             refs: 0,
             edges_len: 0,
             incomplete: false,
+            local_build: new.local_build,
             target,
             rustc,
             status,
@@ -1921,7 +1935,7 @@ impl Graph {
         } else {
             self.own_mask(ix)
         };
-        Ok(mask & own != own)
+        Ok(servable(mask) & own != own)
     }
 
     /// The slice the index files `target` and `rustc` under, when the
@@ -2151,9 +2165,10 @@ impl Graph {
         let target = self.target_id(sub.target.as_str())?;
         let own = self.targets[usize::from(target)].own_masks[usize::from(sub.host_side)]
             [usize::from(explicit)];
-        let state = (published & own != own)
+        let state = (servable(published) & own != own)
             .then(|| State::new(now, now, self.priorities.intern(priority), sub.downloads));
         self.insert_node(&NewNode {
+            local_build: published & LOCAL_BUILD_MASK != 0,
             crate_name: sub.crate_name.as_str(),
             version: &sub.version.to_string(),
             features: &sub.features_json.raw(),
@@ -2245,7 +2260,7 @@ impl Graph {
             let mask =
                 self.published_mask(&child.key, base, || Some((child.target, child.rustc)))?;
             self.edges.set_requirement(edge, required);
-            if self.edges.met(edge) && mask & required != required {
+            if self.edges.met(edge) && servable(mask) & required != required {
                 self.edges.set_met(edge, false);
                 changed = true;
             }
@@ -2278,7 +2293,7 @@ impl Graph {
             let published = self.published_mask(&ids[dep_at as usize].key, base, || {
                 self.slice_lookup(dep_sub.target.as_str(), dep_sub.rustc_version.as_str())
             })?;
-            let met = published & required == required;
+            let met = servable(published) & required == required;
             let edge = self.edges.push(owner, dep_ix, required, met)?;
             self.touch_edge(edge);
             self.node_mut(dep_ix).refs += 1;
@@ -2329,8 +2344,10 @@ impl Graph {
     }
 
     fn missing_input(&self, ix: u32) -> bool {
-        self.edge_range(ix)
-            .any(|edge| !self.edges.met(edge) || self.node(self.edges.dep(edge)).incomplete)
+        self.node(ix).local_build
+            || self
+                .edge_range(ix)
+                .any(|edge| !self.edges.met(edge) || self.node(self.edges.dep(edge)).incomplete)
     }
 
     /// Rebuild the reverse edges over the live arena.
@@ -2698,7 +2715,14 @@ impl Graph {
             host_side: row.unit_shape.side == stow_types::public_cache::UnitSide::Host,
             profile: row.node_profile,
         });
-        (IdKeys::of(&task_id), shape_bit(row.unit_shape))
+        (
+            IdKeys::of(&task_id),
+            if row.local_build.is_some() {
+                LOCAL_BUILD_MASK
+            } else {
+                shape_bit(row.unit_shape)
+            },
+        )
     }
 
     fn apply_slice_row(
@@ -2738,17 +2762,17 @@ impl Graph {
     fn set_published(&mut self, slice: SliceId, key: IdKey, old: u8, mask: u8) -> u32 {
         if mask != old {
             self.published.set(slice, key, mask);
-            if old == 0 {
-                self.published_ids += 1;
-            } else if mask == 0 {
-                self.published_ids -= 1;
+            match (servable(old) != 0, servable(mask) != 0) {
+                (false, true) => self.published_ids += 1,
+                (true, false) => self.published_ids -= 1,
+                _ => {}
             }
         }
         let held = self.find_key(key);
         // A new shape for an absent or retained published node can save
         // one rebuild slot. Keep a lower bound until the next exact read.
         // A queued node already has a slot, so settling it costs no read.
-        if mask & !old != 0
+        if servable(mask) & !servable(old) != 0
             && held.is_none_or(|ix| self.node(ix).status == Status::Published)
             && let Some(blocked) = &mut self.backlog_blocked
         {
@@ -2757,6 +2781,13 @@ impl Graph {
         let Some(ix) = held else {
             return 0;
         };
+        let local_build = mask & LOCAL_BUILD_MASK != 0;
+        if self.node(ix).local_build != local_build {
+            self.node_mut(ix).local_build = local_build;
+            self.refresh_closure(ix);
+            self.refresh_ready(ix);
+        }
+        let mask = servable(mask);
         let mut flips = 0;
         let was_failed = self.node(ix).status == Status::Failed;
         let owners = self.dependents_of(ix);
@@ -2804,7 +2835,7 @@ impl Graph {
             }
             let mask =
                 self.published_mask(&IdKeys::of(id).key, base, || self.slice_of_task_id(id))?;
-            if mask != 0 {
+            if servable(mask) != 0 {
                 published.insert(id.clone());
             }
         }
@@ -6524,7 +6555,7 @@ impl Graph {
             let mask = base.mask(&key, || slice)?;
             let dep = self.find_key(key).expect("live snapshot dependency");
             for owner in self.dependents_of(dep) {
-                if self.update_coverage(owner, dep, mask) != 0
+                if self.update_coverage(owner, dep, servable(mask)) != 0
                     && self.node(dep).status == Status::Failed
                 {
                     self.refresh_blocked(owner);
@@ -7697,6 +7728,7 @@ pub(super) mod tests {
     fn graph_with_a_disagreeing_aes(extra: SubmissionNode, plain: SubmissionNode) -> Graph {
         let rows = |node: &SubmissionNode| {
             [UnitKind::Linked, UnitKind::Unlinked].map(|kind| PublishedSliceRow {
+                local_build: None,
                 crate_name: node.crate_name.clone(),
                 version: node.version.clone(),
                 features_json: node.features_json.clone(),
@@ -7962,6 +7994,7 @@ pub(super) mod tests {
         let segmentation_host = segmentation_host();
         let rows = |node: &SubmissionNode, shapes: [(UnitSide, UnitInvocation, UnitKind); 2]| {
             shapes.map(|(side, invocation, kind)| PublishedSliceRow {
+                local_build: None,
                 crate_name: node.crate_name.clone(),
                 version: node.version.clone(),
                 features_json: node.features_json.clone(),
@@ -8114,6 +8147,7 @@ pub(super) mod tests {
                     .map(|kind| (UnitSide::Target, UnitInvocation::Native, kind))
             };
             shapes.map(|(side, invocation, kind)| PublishedSliceRow {
+                local_build: None,
                 crate_name: node.crate_name.clone(),
                 version: node.version.clone(),
                 features_json: node.features_json.clone(),
@@ -8228,6 +8262,7 @@ pub(super) mod tests {
 
     fn published_row(name: &str, kind: UnitKind) -> PublishedSliceRow {
         PublishedSliceRow {
+            local_build: None,
             crate_name: CrateName::parse(name).expect("crate"),
             version: CrateVersion::new(semver::Version::new(1, 0, 0)),
             features_json: FeaturesJson::from_sorted(Vec::new()).expect("features"),
@@ -8238,6 +8273,79 @@ pub(super) mod tests {
             },
             dependency_identity: DependencyIdentity::from_task_ids([name]).expect("dep identity"),
             node_profile: stow_types::node_profile::NodeProfile::Dev,
+        }
+    }
+
+    #[test]
+    fn generated_evidence_survives_snapshot_without_covering_or_dropping_work() {
+        let mut tree = solo();
+        let node = &mut tree.nodes[0];
+        node.dependency_identity = DependencyIdentity::leaf().unwrap();
+        node.task_id = minted_id(node);
+        let id = node.task_id.clone();
+        let task = stow_types::api::BuildTaskPayload {
+            task_id: id.clone(),
+            attempt: 1,
+            crate_name: node.crate_name.clone(),
+            version: node.version.clone(),
+            features_json: node.features_json.clone(),
+            target: node.target.clone(),
+            rustc_version: node.rustc_version.clone(),
+            preserve_lockfile: false,
+            host_side: false,
+            profile: node.profile,
+            explicit_spelling: node.explicit_spelling,
+            dependency_subgraph: stow_types::api::TaskSubgraph::default(),
+        };
+        let mut row = published_row("solo", UnitKind::Linked);
+        row.dependency_identity = node.dependency_identity.clone();
+        row.local_build = Some(Box::new(
+            stow_types::eligibility::GeneratedConflict::observed(
+                &task,
+                &format!("rustc {RUSTC} (04b871bb4 2026-01-01)"),
+                UnitInvocation::Native,
+                std::collections::BTreeSet::new(),
+                "a".repeat(64),
+                ["b".repeat(64), "c".repeat(64)],
+                ["d".repeat(64), "e".repeat(64)],
+            )
+            .unwrap(),
+        ));
+        row.verify_evidence(&task.target, &task.rustc_version, true)
+            .unwrap();
+        let mut other = row.clone();
+        other.crate_name = CrateName::parse("other").unwrap();
+        assert!(
+            other
+                .verify_evidence(&task.target, &task.rustc_version, true)
+                .is_err()
+        );
+        for already_held in [false, true] {
+            let mut graph = Graph::default();
+            if already_held {
+                graph.merge(&tree, 1).unwrap();
+                assert_eq!(ready_count(&graph), 1);
+            }
+            graph.apply_slice_report(TARGET, RUSTC, None, 1, std::slice::from_ref(&row), &[]);
+            assert_eq!(graph.published_ids, 0);
+            graph.merge(&tree, 2).unwrap();
+            assert_eq!(ready_count(&graph), 0);
+            let mut graph = round_trip(&graph);
+            let ix = graph.node_ix(&id).unwrap();
+            assert_eq!(graph.node(ix).status, Status::Pending);
+            assert_eq!(
+                graph.state(ix).first_requested,
+                if already_held { 1 } else { 2 }
+            );
+            assert!(
+                graph
+                    .claim(&claim_settings(45, 16), 3, u32::MAX)
+                    .unwrap()
+                    .is_empty()
+            );
+            graph.apply_slice_report(TARGET, RUSTC, Some(1), 2, &[], std::slice::from_ref(&row));
+            assert_eq!(ready_count(&graph), 1);
+            assert!(!graph.node(ix).local_build);
         }
     }
 

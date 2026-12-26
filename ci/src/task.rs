@@ -1006,7 +1006,12 @@ impl CompilationMode for CachedCompilation {
             task_id: task.task_id.clone(),
             preserve_lockfile: task.preserve_lockfile,
         };
-        let workspace = stabilize_workspace(create_workspace(task).await?, &mirror_key).await?;
+        let workspace = stabilize_workspace(
+            create_workspace(task).await?,
+            &mirror_key,
+            workspace_mirror::stable_workspace_base(),
+        )
+        .await?;
         fetch_workspace_dependencies(cargo_home, task, &workspace).await?;
         Ok(workspace)
     }
@@ -2688,6 +2693,7 @@ async fn create_workspace_root() -> stow_types::error::Result<(Option<TempDir>, 
 async fn stabilize_workspace(
     workspace: BuildWorkspace,
     mirror_key: &workspace_mirror::MirrorTaskKey,
+    base_root: PathBuf,
 ) -> stow_types::error::Result<BuildWorkspace> {
     let source_root = workspace.workspace_root().to_path_buf();
     let manifest_relative = workspace
@@ -2706,7 +2712,7 @@ async fn stabilize_workspace(
         root: stable_root,
         lock,
     } = smol::unblock(move || {
-        workspace_mirror::materialize_workspace(&source_root, &mirror_key_owned)
+        workspace_mirror::materialize_workspace(&source_root, &mirror_key_owned, &base_root)
     })
     .await?;
     remove_existing_phase_target_dirs(&stable_root).await?;
@@ -3144,7 +3150,10 @@ mod tests {
         );
     }
 
-    async fn prepare_mirror(task: &BuildTaskPayload) -> stow_types::error::Result<BuildWorkspace> {
+    async fn prepare_mirror(
+        namespace: &TempDir,
+        task: &BuildTaskPayload,
+    ) -> stow_types::error::Result<BuildWorkspace> {
         let dir = TempDir::new().expect("source workspace");
         let root = dir.path().to_path_buf();
         std::fs::write(root.join("Cargo.toml"), wrapper_manifest(task).unwrap()).unwrap();
@@ -3162,6 +3171,7 @@ mod tests {
                 task_id: task.task_id.clone(),
                 preserve_lockfile: task.preserve_lockfile,
             },
+            namespace.path().to_path_buf(),
         )
         .await
     }
@@ -3173,7 +3183,7 @@ mod tests {
             let namespace = TempDir::new().unwrap();
             let mut task = task_with_features(&[]);
             task.task_id = namespace.path().display().to_string();
-            let first = prepare_mirror(&task).await.unwrap();
+            let first = prepare_mirror(&namespace, &task).await.unwrap();
             let root = first.workspace_root().to_owned();
             let snapshot = first.capture_dir().join("live-output.rmeta");
             std::fs::write(&snapshot, b"active capture").unwrap();
@@ -3187,7 +3197,7 @@ mod tests {
             other.try_lock_exclusive().unwrap();
             FileExt::unlock(&other).unwrap();
 
-            let second = prepare_mirror(&task).await.unwrap();
+            let second = prepare_mirror(&namespace, &task).await.unwrap();
             assert_eq!(second.workspace_root(), root);
             assert!(!snapshot.exists());
             assert_eq!(
@@ -3196,7 +3206,7 @@ mod tests {
             );
             drop(second);
             std::fs::write(root.join("target"), b"not a directory").unwrap();
-            let Err(error) = prepare_mirror(&task).await else {
+            let Err(error) = prepare_mirror(&namespace, &task).await else {
                 panic!("phase directory cleanup must fail on a regular file");
             };
             assert!(
@@ -3222,10 +3232,10 @@ mod tests {
                 wrapper_manifest(&release).unwrap()
             );
 
-            let first = prepare_mirror(&dev).await.unwrap();
+            let first = prepare_mirror(&namespace, &dev).await.unwrap();
             let snapshot = first.capture_dir().join("live-output.rmeta");
             std::fs::write(&snapshot, b"first node output").unwrap();
-            let second = prepare_mirror(&release).await.unwrap();
+            let second = prepare_mirror(&namespace, &release).await.unwrap();
             let survived = std::fs::read(&snapshot);
             let distinct = first.workspace_root() != second.workspace_root();
             std::fs::remove_dir_all(first.workspace_root()).unwrap();

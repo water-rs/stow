@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use stow_types::records::{BuildRecords, LocalProcMacro};
 
+mod eligibility;
 pub mod rebuild;
 mod retain;
 
@@ -737,6 +738,7 @@ fn require_published_graph(
         }
         for unit_shape in required_unit_shapes(key.host_side, invocation, node.explicit_spelling) {
             required.insert(row_key(&PublishedSliceRow {
+                local_build: None,
                 crate_name: key.crate_name.clone(),
                 version: key.version.clone(),
                 features_json: key.features_json.clone(),
@@ -1012,6 +1014,7 @@ type NodeBundle = (
 /// earlier digest leave the slice and rows sharing the current one stay.
 #[derive(Default)]
 struct RowsByIdentity {
+    local_builds: BTreeMap<String, stow_types::eligibility::GeneratedConflict>,
     scripts: stow_types::index::TaskBundles,
     retired_scripts: BTreeSet<String>,
     rows: BTreeMap<RowKey, ArtifactIndexRow>,
@@ -1236,6 +1239,36 @@ fn script_owner(
 }
 
 impl FoldedDelta {
+    fn fold_evidence(
+        &mut self,
+        tag: &str,
+        records: &BuildRecords,
+        disposition: RecordDisposition,
+        named: &mut BTreeSet<(TargetTriple, WireRustcVersion)>,
+    ) -> stow_types::error::Result<()> {
+        if let Some(proof) = &records.local_build {
+            let task = proof.task_id()?;
+            records.validate_outcome(&task)?;
+            let parsed =
+                parse_records_tag(tag).ok_or_else(|| stow_error!("invalid evidence tag {tag}"))?;
+            if parsed.task_hash != stow_types::records::task_id_hash(&task)
+                || parsed.rustc_version != proof.node.rustc_version.as_str()
+            {
+                return Err(stow_error!("evidence does not belong to {tag}"));
+            }
+            let key = (proof.node.target.clone(), proof.node.rustc_version.clone());
+            named.insert(key.clone());
+            if disposition == RecordDisposition::Fold {
+                self.new_rows
+                    .entry(key)
+                    .or_default()
+                    .local_builds
+                    .insert(task, proof.clone());
+            }
+        }
+        Ok(())
+    }
+
     fn fold(
         &mut self,
         tag: &str,
@@ -1254,6 +1287,7 @@ impl FoldedDelta {
         // every named slice's index went live in phase 1.
         let mut named = BTreeSet::new();
         let mut owner = None;
+        self.fold_evidence(tag, &records, disposition, &mut named)?;
         for record in &records.artifacts {
             let key = (record.target.clone(), record.rustc_version.clone());
             named.insert(key.clone());
@@ -1800,11 +1834,6 @@ fn finalize_merged_slice(
     };
     let empty = stow_types::records::Withdrawals::default();
     apply_withdrawals(&mut index, options.withdrawals.unwrap_or(&empty))?;
-    if let Some(slice) = &input.prev_slice
-        && content_sha256(&index)? == slice.content_sha256
-    {
-        index.header = slice.header.clone();
-    }
     Ok(SliceExport {
         index,
         folded: input.folded,
@@ -1817,10 +1846,15 @@ fn finalize_merged_slice(
 /// A script can be withdrawn on the host while the owning target is idle.
 fn needs_withdrawal(index: &ArtifactIndex, policy: &stow_types::records::Withdrawals) -> bool {
     index
-        .rows
-        .iter()
-        .chain(&index.build_scripts)
-        .any(|row| policy.excludes_row(row))
+        .outputs
+        .local_builds
+        .values()
+        .any(|proof| !proof.is_current())
+        || index
+            .rows
+            .iter()
+            .chain(&index.build_scripts)
+            .any(|row| policy.excludes_row(row))
         || index.outputs.scripts.iter().any(|(task, keys)| {
             let missing = index.outputs.missing.get(task);
             keys.iter().any(|(key, output)| {
@@ -1866,11 +1900,21 @@ fn merge_exports(
             touched.insert(key);
         }
     }
+    // A dependency in a host slice can supersede an input on a different
+    // target. Re-evaluate against a single view of all final rows.
+    let evidence = new_rows.values().any(|r| !r.local_builds.is_empty())
+        || prev
+            .values()
+            .any(|s| !s.index.outputs.local_builds.is_empty());
+    if evidence && !touched.is_empty() {
+        touched.extend(prev.keys().cloned());
+    }
     for key in &touched {
         let prev_slice = prev.remove(key);
         let reset = reset_slices.contains(key);
         let mut incoming = new_rows.remove(key).unwrap_or_default();
         let mut outputs = stow_types::index::TaskOutputs::default();
+        let local_builds = std::mem::take(&mut incoming.local_builds);
         let incoming_scripts = std::mem::take(&mut incoming.scripts);
         let retired_scripts = std::mem::take(&mut incoming.retired_scripts);
         let programs = merge_local_programs(
@@ -1917,6 +1961,7 @@ fn merge_exports(
         if let Some(marks) = new_folded.get(key) {
             folded.extend(marks.iter().cloned());
         }
+        outputs.local_builds.extend(local_builds);
         for (task, keys) in incoming_scripts {
             outputs.scripts.entry(task).or_default().extend(keys);
         }
@@ -1930,6 +1975,13 @@ fn merge_exports(
             programs,
         });
     }
+    finalize_exports(slices, options)
+}
+
+fn finalize_exports(
+    mut slices: Vec<MergedSliceInput>,
+    options: ExportOptions<'_>,
+) -> stow_types::error::Result<Vec<SliceExport>> {
     slices.sort_by(|a, b| {
         slice_order_key(a.target.as_str(), a.rustc_version.as_str()).cmp(&slice_order_key(
             b.target.as_str(),
@@ -1939,10 +1991,19 @@ fn merge_exports(
     let now = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|error| stow_error!("format generated_at: {error}"))?;
-    slices
+    let mut exports = slices
         .into_iter()
         .map(|input| finalize_merged_slice(input, &now, options))
-        .collect()
+        .collect::<stow_types::error::Result<Vec<_>>>()?;
+    eligibility::project(&mut exports)?;
+    for export in &mut exports {
+        if let Some(previous) = &export.prev
+            && content_sha256(&export.index)? == previous.content_sha256
+        {
+            export.index.header = previous.header.clone();
+        }
+    }
+    Ok(exports)
 }
 
 fn merge_local_programs(
@@ -2152,6 +2213,13 @@ fn promoted_marks(slice: &PrevSlice) -> stow_types::error::Result<Vec<String>> {
     for program in &index.local_programs {
         owners.insert(task_id_hash(&program.task_id()?));
     }
+    owners.extend(
+        index
+            .outputs
+            .local_builds
+            .keys()
+            .map(|task| task_id_hash(task)),
+    );
     owners.extend(index.outputs.missing.keys().map(|task| task_id_hash(task)));
     let mut marks = Vec::new();
     for tag in &slice.folded {
@@ -2590,6 +2658,7 @@ fn semantic_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Publish
         })
         .map(|row| {
             Ok(PublishedSliceRow {
+                local_build: None,
                 crate_name: row.crate_name.clone(),
                 version: row.version.clone(),
                 features_json: row.features_json.clone(),
@@ -2600,6 +2669,7 @@ fn semantic_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Publish
         })
         .chain(index.local_programs.iter().map(|program| {
             Ok(PublishedSliceRow {
+                local_build: None,
                 crate_name: program.node.crate_name.clone(),
                 version: program.node.version.clone(),
                 features_json: program.node.features_json.clone(),
@@ -2630,6 +2700,30 @@ fn semantic_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Publish
         .collect()
 }
 
+/// Only reports carry local outcomes. Coverage checks and lookup exports
+/// consume positive rows alone.
+fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<PublishedSliceRow>> {
+    let mut rows = semantic_rows(index)?;
+    for proof in index.outputs.local_builds.values() {
+        rows.push(PublishedSliceRow {
+            crate_name: proof.node.crate_name.clone(),
+            version: proof.node.version.clone(),
+            features_json: proof.node.features_json.clone(),
+            node_profile: proof.node.profile,
+            unit_shape: UnitShape {
+                side: stow_types::public_cache::UnitSide::Target,
+                invocation: proof.invocation,
+                kind: stow_types::public_cache::UnitKind::Linked,
+            },
+            dependency_identity: DependencyIdentity::from_task_ids(
+                proof.dependency_task_ids.iter().map(String::as_str),
+            )?,
+            local_build: Some(Box::new(proof.clone())),
+        });
+    }
+    Ok(rows)
+}
+
 /// The identity a publish delta diffs on — the slice's semantic row
 /// key, matching `published_slice_rows`' primary key.
 fn row_key(
@@ -2641,6 +2735,7 @@ fn row_key(
     stow_types::node_profile::NodeProfile,
     stow_types::identity::DependencyIdentity,
     stow_types::public_cache::UnitShape,
+    bool,
 ) {
     (
         row.crate_name.as_str().to_owned(),
@@ -2649,6 +2744,7 @@ fn row_key(
         row.node_profile,
         row.dependency_identity.clone(),
         row.unit_shape,
+        row.local_build.is_some(),
     )
 }
 
@@ -3297,8 +3393,8 @@ fn delta_slice(
     prev: &ArtifactIndex,
     index: &ArtifactIndex,
 ) -> stow_types::error::Result<stow_types::api::PublishedSlice> {
-    let rows = semantic_rows(index)?;
-    let prev_rows = semantic_rows(prev)?;
+    let rows = report_rows(index)?;
+    let prev_rows = report_rows(prev)?;
     let current: std::collections::BTreeSet<_> = rows.iter().map(row_key).collect();
     let previous: std::collections::BTreeSet<_> = prev_rows.iter().map(row_key).collect();
     let added: Vec<PublishedSliceRow> = rows
@@ -3332,7 +3428,7 @@ fn full_slice(index: &ArtifactIndex) -> stow_types::error::Result<stow_types::ap
         generation: index.header.generation,
         part: 0,
         parts: 1,
-        added: semantic_rows(index)?,
+        added: report_rows(index)?,
         retired: Vec::new(),
     })
 }
@@ -4146,6 +4242,149 @@ mod tests {
     }
 
     #[test]
+    fn evidence_removes_only_the_exact_task_and_its_dependents() {
+        use stow_types::api::BuildTaskPayload;
+        use stow_types::eligibility::{GeneratedConflict, InputInstance};
+        let full = "rustc 1.88.0 (04b871bb4 2026-01-01)";
+        let mut owner = record_to_index_row(&record("11111111"));
+        owner.compile_key = "1".repeat(64);
+        let base = prev_index(Vec::new(), 1);
+        let id = base.row_task_id(&owner).unwrap();
+        let task = BuildTaskPayload {
+            task_id: id.clone(),
+            attempt: 1,
+            crate_name: owner.crate_name.clone(),
+            version: owner.version.clone(),
+            features_json: owner.features_json.clone(),
+            target: base.header.target.clone(),
+            rustc_version: base.header.rustc_version.clone(),
+            preserve_lockfile: false,
+            host_side: false,
+            profile: owner.node_profile,
+            explicit_spelling: stow_types::public_cache::ExplicitSpelling::default(),
+            dependency_subgraph: stow_types::api::TaskSubgraph::default(),
+        };
+        let mut parent = record_to_index_row(&record("22222222"));
+        parent.crate_name = CrateName::parse("parent").unwrap();
+        parent.dependency_task_ids = vec![id.clone()];
+        let mut child = record_to_index_row(&record("33333333"));
+        child.dependency_task_ids = vec![base.row_task_id(&parent).unwrap()];
+        let mut other = record_to_index_row(&record("44444444"));
+        other.features_json = FeaturesJson::canonicalize(vec!["other".into()]).unwrap();
+        let mut script = record_to_index_row(&record("55555555"));
+        script.artifact_kind = ArtifactKind::BuildScript;
+        script.compile_key = "5".repeat(64);
+        let binding = InputInstance {
+            target: task.target.clone(),
+            compile_key: script.compile_key.clone(),
+            output_instance: script.output_instance.clone().unwrap(),
+        };
+        let proof = GeneratedConflict::observed(
+            &task,
+            full,
+            UnitInvocation::Native,
+            BTreeSet::from([binding]),
+            "6".repeat(64),
+            ["7".repeat(64), "8".repeat(64)],
+            ["1".repeat(64), "9".repeat(64)],
+        )
+        .unwrap();
+        let records = BuildRecords {
+            local_build: Some(proof),
+            rustc_full_version: Some(full.into()),
+            ..Default::default()
+        };
+        let options = ExportOptions {
+            rustc_full_version: Some(full),
+            ..Default::default()
+        };
+        let mut delta = FoldedDelta::default();
+        assert!(
+            delta
+                .fold(
+                    &records_tag(RUSTC, "another", BUILD),
+                    records.clone(),
+                    false,
+                    options
+                )
+                .is_err()
+        );
+        let tag = records_tag(RUSTC, &id, BUILD);
+        delta.fold(&tag, records, false, options).unwrap();
+        let key = (task.target.clone(), task.rustc_version.clone());
+        let mut prior = prev_index(vec![owner, parent, child, other.clone()], 1);
+        prior.header.rustc_full_version = Some(full.to_owned());
+        prior.build_scripts.push(script);
+        let before = prior.clone();
+        let exports = merge_exports(
+            BTreeMap::from([(key, previous(prior, BTreeSet::new()))]),
+            &BTreeSet::new(),
+            delta.new_rows,
+            &delta.new_programs,
+            &delta.new_folded,
+            &task.rustc_version,
+            options,
+        )
+        .unwrap();
+        let slice = exports
+            .into_iter()
+            .find(|s| s.target == task.target)
+            .unwrap();
+        assert_eq!(slice.index.rows, [other]);
+        assert_eq!(slice.index.header.row_count, 1);
+        assert_eq!(slice.index.build_scripts.len(), 1);
+        assert!(slice.index.outputs.local_builds.contains_key(&id));
+        assert!(slice.folded.contains(&tag));
+        assert_evidence_reports(&before, &slice.index);
+        check_other_compiler(slice);
+    }
+
+    fn assert_evidence_reports(before: &ArtifactIndex, index: &ArtifactIndex) {
+        let published = full_slice(index).unwrap();
+        let added = delta_slice(before, index).unwrap();
+        let retired = delta_slice(index, before).unwrap();
+        let local = added
+            .added
+            .iter()
+            .find(|row| row.local_build.is_some())
+            .unwrap();
+        assert_eq!(added.added.len(), 1);
+        assert!(published.added.contains(local));
+        assert_eq!(retired.retired, added.added);
+        assert_eq!(retired.added, added.retired);
+        local
+            .verify_evidence(&index.header.target, &index.header.rustc_version, true)
+            .unwrap();
+        let mut wrong = local.clone();
+        wrong.crate_name = CrateName::parse("other").unwrap();
+        assert!(
+            wrong
+                .verify_evidence(&index.header.target, &index.header.rustc_version, true)
+                .is_err()
+        );
+    }
+
+    fn check_other_compiler(mut slice: SliceExport) {
+        let mut other_compiler = prev_index(Vec::new(), 1);
+        other_compiler.header.rustc_full_version =
+            Some("rustc 1.88.0 (aabbccdde 2026-01-02)".into());
+        other_compiler
+            .build_scripts
+            .clone_from(&slice.index.build_scripts);
+        let other_slice = SliceExport {
+            target: slice.target.clone(),
+            rustc_version: slice.rustc_version.clone(),
+            index: other_compiler,
+            folded: Vec::new(),
+            prev: None,
+        };
+        slice.index.build_scripts[0].output_instance = Some("f".repeat(64));
+        let mut pair = [slice, other_slice];
+        eligibility::project(&mut pair).unwrap();
+        assert!(pair[0].index.outputs.local_builds.is_empty());
+    }
+
+    #[test]
     fn signed_slice_must_match_the_requested_coordinates() {
         let mut index = prev_index(Vec::new(), 1);
         let target = index.header.target.clone();
@@ -4247,6 +4486,7 @@ mod tests {
                 .fold(
                     &records_tag(RUSTC, "aaaa1111", build(run)),
                     BuildRecords {
+                        local_build: None,
                         artifacts,
                         ..BuildRecords::default()
                     },
@@ -4376,6 +4616,7 @@ mod tests {
         let key = (index.header.target.clone(), rustc.clone());
         let tag = records_tag(RUSTC, &owner, build(10));
         let records = BuildRecords {
+            local_build: None,
             artifacts: vec![library, script.clone()],
             ..BuildRecords::default()
         };
@@ -4718,6 +4959,7 @@ mod tests {
             let task_id = ids_by_tag.get(&tag).expect("known tag").clone();
             Box::pin(async move {
                 Ok(BuildRecords {
+                    local_build: None,
                     artifacts: vec![record(&task_id)],
                     local_programs: Vec::new(),
                     rustc_full_version: None,
@@ -4823,6 +5065,7 @@ mod tests {
                 let task_id = ids_by_tag.get(&tag.to_owned()).expect("known tag").clone();
                 Box::pin(async move {
                     Ok(BuildRecords {
+                        local_build: None,
                         artifacts: vec![record(&task_id)],
                         local_programs: Vec::new(),
                         rustc_full_version: None,
@@ -4893,6 +5136,7 @@ mod tests {
             let task_id = ids_by_tag.get(&tag.to_owned()).expect("known tag").clone();
             Box::pin(async move {
                 Ok(BuildRecords {
+                    local_build: None,
                     artifacts: vec![record(&task_id)],
                     local_programs: Vec::new(),
                     rustc_full_version: None,
@@ -4957,6 +5201,7 @@ mod tests {
             let second = second.clone();
             Box::pin(async move {
                 Ok(BuildRecords {
+                    local_build: None,
                     artifacts: vec![second],
                     local_programs: Vec::new(),
                     rustc_full_version: None,
@@ -5048,6 +5293,7 @@ mod tests {
                 let mut record = record("aaaa1111");
                 record.bundle_size = build.map_or(0, |build| build.run_id);
                 Ok(BuildRecords {
+                    local_build: None,
                     artifacts: vec![record],
                     local_programs: Vec::new(),
                     rustc_full_version: None,
@@ -5097,6 +5343,7 @@ mod tests {
                 let mut record = record("aaaa1111");
                 record.bundle_size = build.map_or(0, |build| build.run_id);
                 Ok(BuildRecords {
+                    local_build: None,
                     artifacts: vec![record],
                     local_programs: Vec::new(),
                     rustc_full_version: None,
@@ -5147,6 +5394,7 @@ mod tests {
                 .clone();
             Box::pin(async move {
                 Ok(BuildRecords {
+                    local_build: None,
                     artifacts: records,
                     local_programs: Vec::new(),
                     rustc_full_version: None,
@@ -6635,6 +6883,7 @@ mod tests {
                 let records = by_tag[tag].clone();
                 Box::pin(async move {
                     Ok(BuildRecords {
+                        local_build: None,
                         artifacts: records,
                         local_programs: Vec::new(),
                         rustc_full_version: None,
@@ -7095,6 +7344,7 @@ mod tests {
         let pull_records = |_: &str| {
             Box::pin(async move {
                 Ok(BuildRecords {
+                    local_build: None,
                     artifacts: vec![record("aaaa1111")],
                     local_programs: Vec::new(),
                     rustc_full_version: Some(PRERELEASE_A.to_owned()),
@@ -7143,6 +7393,7 @@ mod tests {
             let provisional = tag != live;
             Box::pin(async move {
                 Ok(BuildRecords {
+                    local_build: None,
                     artifacts: vec![record(if is_a { "aaaa1111" } else { "bbbb2222" })],
                     local_programs: Vec::new(),
                     rustc_full_version: Some(
@@ -7444,6 +7695,7 @@ mod tests {
             let is_match = tag == match_id;
             Box::pin(async move {
                 Ok(BuildRecords {
+                    local_build: None,
                     artifacts: vec![record(if is_match { "aaaa1111" } else { "bbbb2222" })],
                     local_programs: Vec::new(),
                     rustc_full_version: Some(if is_match {

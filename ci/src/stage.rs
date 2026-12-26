@@ -49,6 +49,72 @@ pub struct BuildOutput {
     pub rustc_full_version: String,
 }
 
+/// Only transfer a contradictory pair. The publisher selects the same pair
+/// from the plan itself and never accepts a path supplied as a verdict.
+async fn stage_conflict(
+    dir: &Path,
+    scanned: &ScanReport,
+    plan: &[PlannedArtifact],
+) -> stow_types::error::Result<()> {
+    let Some(conflict) = crate::validate::native_conflict(plan)? else {
+        return Ok(());
+    };
+    let Some(files) = conflict.witness() else {
+        return Ok(());
+    };
+    let destination = dir.join("evidence");
+    create_dir_all(&destination).await?;
+    let sources = conflict
+        .captures
+        .into_iter()
+        .zip(files)
+        .map(|(capture, file)| {
+            let out = scanned
+                .artifacts
+                .iter()
+                .find(|row| {
+                    (&row.captured_compile_key, &row.native)
+                        == (&capture.compile_key, &capture.native)
+                })
+                .and_then(|row| row.generated_dir.clone())
+                .ok_or_else(|| {
+                    stow_types::stow_error!(
+                        "missing generated directory for {}",
+                        capture.compile_key
+                    )
+                })?;
+            Ok((out, file.clone()))
+        })
+        .collect::<stow_types::error::Result<Vec<_>>>()?;
+    smol::unblock(move || {
+        for (out, file) in sources {
+            let mut handle = stow_types::native_capture::open_generated(&out, &file)?;
+            crate::handle_copy::copy_from_handle(&mut handle, &destination.join(&file.sha256))?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn verify_conflict(dir: &Path, plan: &[PlannedArtifact]) -> stow_types::error::Result<()> {
+    let Some(files) = crate::validate::native_conflict(plan)?.and_then(|c| c.witness()) else {
+        return Ok(());
+    };
+    let digests = files.map(|file| file.sha256.clone());
+    let evidence = dir.join("evidence");
+    smol::unblock(move || {
+        for sha256 in digests {
+            let blob = stow_types::artifact::OutDirFile {
+                relative_path: sha256.clone(),
+                sha256,
+            };
+            stow_types::native_capture::open_generated(&evidence, &blob)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Write the build job's output directory. Planned output paths are rewritten
 /// to `blobs/<sha256>` relative to `dir`, so the plan is self-contained.
 pub async fn write_build_output(
@@ -63,6 +129,7 @@ pub async fn write_build_output(
         .await
         .wrap_err_with(|| format!("create build output blobs dir {}", blobs_dir.display()))?;
 
+    stage_conflict(dir, scanned, plan).await?;
     let mut relocated = Vec::with_capacity(plan.len());
     for artifact in plan {
         let mut artifact = artifact.clone();
@@ -179,6 +246,7 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
         }
     }
 
+    verify_conflict(dir, &plan).await?;
     let consumed_json = read_to_string(dir.join(CONSUMED_FILE))
         .await
         .wrap_err_with(|| format!("read {CONSUMED_FILE} from {}", dir.display()))?;
@@ -323,6 +391,77 @@ mod tests {
     }
 
     const TEST_RUSTC_FULL: &str = "rustc 1.91.1 (04b871bb4 2026-01-01)";
+
+    #[tokio::test]
+    async fn generated_evidence_requires_both_files_and_the_dispatched_graph() {
+        use stow_types::artifact::{NativeArtifacts, OutDirFile};
+        use stow_types::identity::DependencyIdentity;
+        use stow_types::records::BuildRecords;
+        let mut task = task();
+        task.task_id = task
+            .task_node_identity()
+            .task_id(&DependencyIdentity::leaf().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let evidence = dir.path().join("evidence");
+        std::fs::create_dir(&evidence).unwrap();
+        let mut plan = crate::validate::tests::own_libraries(&task);
+        for (row, bytes) in plan.iter_mut().zip([b"first".as_slice(), b"second"]) {
+            let hash = hex::encode(Sha256::digest(bytes));
+            std::fs::write(evidence.join(&hash), bytes).unwrap();
+            row.compile_key = hex::encode(blake3::hash(bytes).as_bytes());
+            row.native = Some(NativeArtifacts {
+                static_libs: Vec::new(),
+                cargo_directives: Vec::new(),
+                dep_env_vars: std::collections::BTreeMap::new(),
+                out_dir_files: vec![OutDirFile {
+                    relative_path: "gen/mod.rs".into(),
+                    sha256: hash,
+                }],
+                original_out_dir: std::path::PathBuf::new(),
+            });
+        }
+        super::verify_conflict(dir.path(), &plan).await.unwrap();
+        let proof = |rows: &[PlannedArtifact]| {
+            crate::validate::native_conflict(rows)
+                .unwrap()
+                .unwrap()
+                .evidence(&task, TEST_RUSTC_FULL, &[])
+        };
+        let local = proof(&plan).unwrap();
+        plan.reverse();
+        assert_eq!(local, proof(&plan).unwrap());
+        let mut records = BuildRecords {
+            local_build: Some(local.clone()),
+            rustc_full_version: Some(TEST_RUSTC_FULL.into()),
+            ..Default::default()
+        };
+        records.validate_outcome(&task.task_id).unwrap();
+        assert!(records.validate_outcome("another").is_err());
+        records.rustc_full_version = None;
+        assert!(records.validate_outcome(&task.task_id).is_err());
+        records.rustc_full_version = Some(TEST_RUSTC_FULL.into());
+        records.artifacts = crate::validate::tests::records_for(&plan).artifacts;
+        assert!(records.validate_outcome(&task.task_id).is_err());
+        records.local_build = None;
+        let mut index = (*crate::consume::test_support::index_slice(Vec::new()).index).clone();
+        index.header.target = task.target.clone();
+        index.header.rustc_version = task.rustc_version.clone();
+        index.header.rustc_full_version = Some(TEST_RUSTC_FULL.into());
+        let channel = index.header.channel();
+        assert!(crate::marker_supplies_missing_keys(&task, &records, &index, channel).unwrap());
+        index
+            .outputs
+            .local_builds
+            .insert(task.task_id.clone(), local.clone());
+        assert!(!crate::marker_supplies_missing_keys(&task, &records, &index, channel).unwrap());
+        let file = evidence.join(&local.file_sha256[0]);
+        std::fs::write(&file, b"forged").unwrap();
+        assert!(super::verify_conflict(dir.path(), &plan).await.is_err());
+        std::fs::remove_file(file).unwrap();
+        assert!(super::verify_conflict(dir.path(), &plan).await.is_err());
+        plan[0].native.as_mut().unwrap().out_dir_files.clear();
+        assert!(proof(&plan).is_err());
+    }
 
     #[tokio::test]
     async fn round_trips_blobs_content_addressed() {

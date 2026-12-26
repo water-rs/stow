@@ -167,6 +167,9 @@ pub struct RepairInputs {
 /// expose a withdrawn bundle as a download candidate.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOutputs {
+    /// Verified local-only tasks, separate from servable rows and repair gaps.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub local_builds: std::collections::BTreeMap<String, crate::eligibility::GeneratedConflict>,
     /// The host script keys published by each task in this slice.
     pub scripts: TaskBundles,
     /// Withdrawn outputs still awaiting the same key from the same task.
@@ -630,6 +633,8 @@ pub enum IndexError {
 #[derive(Debug)]
 #[cfg(not(target_arch = "wasm32"))]
 pub enum IndexDecodeError {
+    /// A proof is malformed or belongs to a different compiler or slice.
+    Evidence(String),
     /// The payload is not a zstd frame or decompression failed.
     Decompress(std::io::Error),
     /// The decompressed payload is not index JSON.
@@ -655,6 +660,7 @@ pub enum IndexDecodeError {
 impl std::fmt::Display for IndexDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Evidence(error) => write!(f, "invalid build evidence: {error}"),
             Self::Decompress(error) => write!(f, "zstd decompress index: {error}"),
             Self::Deserialize(error) => write!(f, "parse index JSON: {error}"),
             Self::Format { found, expected } => {
@@ -688,7 +694,7 @@ impl std::error::Error for IndexDecodeError {
         match self {
             Self::Decompress(error) => Some(error),
             Self::Deserialize(error) => Some(error),
-            Self::Format { .. } | Self::RowCountMismatch { .. } => None,
+            Self::Evidence(_) | Self::Format { .. } | Self::RowCountMismatch { .. } => None,
         }
     }
 }
@@ -867,6 +873,17 @@ impl ArtifactIndex {
                 found: index.header.format_version,
                 expected: ARTIFACT_INDEX_FORMAT_VERSION,
             });
+        }
+        for (task, proof) in &index.outputs.local_builds {
+            proof
+                .validate(task)
+                .map_err(|e| IndexDecodeError::Evidence(e.to_string()))?;
+            if proof.node.target != index.header.target
+                || proof.node.rustc_version != index.header.rustc_version
+                || index.header.rustc_full_version.as_ref() != Some(&proof.rustc_full_version)
+            {
+                return Err(IndexDecodeError::Evidence(task.clone()));
+            }
         }
         let actual = index.rows.len() as u64;
         if index.header.row_count != actual {

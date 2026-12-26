@@ -696,6 +696,7 @@ mod tests {
                 source_path: output_path,
             }],
             cargo_alias_paths: Vec::new(),
+            generated_dir: None,
             native: None,
             env_deps: Vec::new(),
         }
