@@ -937,6 +937,12 @@ pub(super) async fn slice_reports(
     graph.with(|graph| {
         let mut seen = std::collections::BTreeSet::new();
         slices.iter().try_for_each(|slice| {
+            for (rows, adding) in [(&slice.added, true), (&slice.retired, false)] {
+                for row in rows {
+                    row.verify_evidence(&slice.target, &slice.rustc_version, adding)
+                        .map_err(|error| QueueError::Invariant(error.to_string()))?;
+                }
+            }
             if !slice.rustc_version.is_stable() {
                 return Err(QueueError::Invariant(format!(
                     "slice report rustc version `{}` is not a stable release",
@@ -2535,6 +2541,7 @@ mod eviction_tests {
                 node.explicit_spelling,
             ) {
                 rows.push(PublishedSliceRow {
+                    local_build: None,
                     crate_name: key.crate_name.clone(),
                     version: key.version.clone(),
                     features_json: key.features_json.clone(),
@@ -3617,6 +3624,7 @@ mod inline_dispatch_tests {
         use stow_types::public_cache::{UnitInvocation, UnitKind, UnitShape, UnitSide};
 
         let row = |slice: usize, i: usize| PublishedSliceRow {
+            local_build: None,
             crate_name: format!("report-{slice}-crate-{i}").parse().expect("crate"),
             version: "1.0.0".parse().expect("version"),
             features_json: stow_types::identity::FeaturesJson::default(),
@@ -3759,6 +3767,7 @@ mod inline_dispatch_tests {
         use stow_types::public_cache::{UnitInvocation, UnitKind, UnitShape, UnitSide};
 
         let row = |i: usize| PublishedSliceRow {
+            local_build: None,
             crate_name: format!("delta-crate-{i:05}").parse().expect("crate"),
             version: "1.0.0".parse().expect("version"),
             features_json: stow_types::identity::FeaturesJson::default(),

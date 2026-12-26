@@ -39,10 +39,10 @@ use crate::state_db::now_millis;
 use crate::toolchain::{BuildToolchain, InvocationDriver};
 use crate::{
     AnalysisFacts, BuildContext, Outcome, PostCompile, ResolutionDone, UnitOutcome,
-    WrapperEnvCache, artifact_cache, classify_invocation, classify_or_log,
-    classify_with_invocation_env, decide_rustc_invocation, describes_compile_unit,
-    detect_unit_source_post_compile, finish_rustc_compile, miss_journal, record_local_build_mark,
-    record_unit_outcome, registry_unit_identity, resolve_native_target_cpu, rustc_args,
+    WrapperEnvCache, artifact_cache, classify_for_build, classify_invocation, classify_or_log,
+    decide_rustc_invocation, describes_compile_unit, detect_unit_source_post_compile,
+    finish_rustc_compile, miss_journal, record_local_build_mark, record_unit_outcome,
+    registry_unit_identity, resolve_native_target_cpu, rustc_args,
 };
 use handler::{
     CONNECTION_DRAIN_BUDGET, Decision, DepInfoProbeDecision, Handler, InFlightUnits, Reports,
@@ -719,7 +719,7 @@ impl<O: Origin> Session<O> {
         };
         match source {
             Ok(source) => {
-                let class = classify_with_invocation_env(&parsed, source, &post.env, &target);
+                let class = classify_for_build(&self.ctx, &parsed, source, &post.env, &target);
                 // Only a publicly-missable unit counts: a git source or
                 // extra codegen could never have been served remotely,
                 // so its local compile is not a cache miss (stow#1006).

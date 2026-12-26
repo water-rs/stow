@@ -91,6 +91,9 @@ impl Withdrawals {
 /// directory complete the node without publishing a downloadable binary.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct BuildRecords {
+    /// A standalone proof of conflicting inputs. Never accompanies a bundle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_build: Option<crate::eligibility::GeneratedConflict>,
     /// Relocatable outputs with verified bundle coordinates.
     pub artifacts: Vec<ArtifactRecord>,
     /// Proc macros whose compile reads `CARGO_MANIFEST_DIR` and which
@@ -109,6 +112,31 @@ pub struct BuildRecords {
     /// shipped `rustc_full_version`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provisional: bool,
+}
+
+impl BuildRecords {
+    /// Bind an evidence-only layer to its signed manifest and compiler.
+    ///
+    /// # Errors
+    /// Reject mixed outcomes and evidence naming a different task or compiler.
+    pub fn validate_outcome(&self, task_id: &str) -> crate::error::Result<()> {
+        if let Some(proof) = &self.local_build {
+            proof.validate(task_id)?;
+            let full = self
+                .rustc_full_version
+                .as_deref()
+                .ok_or_else(|| crate::stow_error!("missing evidence toolchain"))?;
+            if !self.artifacts.is_empty()
+                || !self.local_programs.is_empty()
+                || proof.rustc_full_version != full
+            {
+                return Err(crate::stow_error!(
+                    "inconsistent build evidence for {task_id}"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A completed proc-macro unit whose binary cannot leave its source tree.
@@ -656,6 +684,7 @@ mod tests {
         assert!(!live_json.contains("rustc_full_version"), "{live_json}");
 
         let provisional = BuildRecords {
+            local_build: None,
             artifacts: Vec::new(),
             local_programs: Vec::new(),
             rustc_full_version: Some("rustc 1.99.0 (a1b2c3d4e 2026-08-17)".to_owned()),

@@ -35,6 +35,7 @@ pub struct LockedMirror {
 pub fn materialize_workspace(
     source_root: &Path,
     key: &MirrorTaskKey,
+    base_root: &Path,
 ) -> stow_types::error::Result<LockedMirror> {
     let source_root = source_root.canonicalize().wrap_err_with(|| {
         format!(
@@ -43,7 +44,6 @@ pub fn materialize_workspace(
         )
     })?;
     let workspace_hash = compute_workspace_hash(&source_root, key)?;
-    let base_root = stable_workspace_base();
     std::fs::create_dir_all(base_root.join(LOCKS_DIR))
         .wrap_err_with(|| format!("create stable workspace base {}", base_root.display()))?;
     let mirror_root = base_root.join(&workspace_hash);
@@ -66,7 +66,7 @@ pub fn materialize_workspace(
         }
         let staging = tempfile::Builder::new()
             .prefix(&workspace_hash)
-            .tempdir_in(&base_root)
+            .tempdir_in(base_root)
             .wrap_err_with(|| format!("stage stable workspace in {}", base_root.display()))?;
         populate_workspace(&source_root, staging.path())?;
         write_ready_marker(staging.path())?;
@@ -269,7 +269,7 @@ fn open_lock_file(path: &Path) -> stow_types::error::Result<File> {
         .wrap_err_with(|| format!("open stable workspace lock {}", path.display()))
 }
 
-fn stable_workspace_base() -> PathBuf {
+pub fn stable_workspace_base() -> PathBuf {
     if cfg!(target_os = "macos") {
         return PathBuf::from(STABLE_MACOS_BASE);
     }

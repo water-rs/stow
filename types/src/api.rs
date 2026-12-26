@@ -2381,6 +2381,47 @@ pub struct PublishedSliceRow {
     /// The Merkle dependency digest the row was built under (stow#588) —
     /// the dependency context the gate's coverage clause joins on.
     pub dependency_identity: DependencyIdentity,
+    /// A signed local-only outcome contributes no published shapes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_build: Option<Box<crate::eligibility::GeneratedConflict>>,
+}
+
+impl PublishedSliceRow {
+    /// Bind a reported proof to the exact row before the scheduler logs it.
+    /// A retirement may remove evidence from a previous verifier revision.
+    ///
+    /// # Errors
+    /// Reject a cross-task or stale addition.
+    pub fn verify_evidence(
+        &self,
+        target: &TargetTriple,
+        rustc: &WireRustcVersion,
+        adding: bool,
+    ) -> crate::error::Result<()> {
+        let Some(proof) = &self.local_build else {
+            return Ok(());
+        };
+        let owner = TaskNodeIdentity::of_published_row(
+            &self.crate_name,
+            &self.version,
+            &self.features_json,
+            target,
+            rustc,
+            self.unit_shape.side,
+            self.node_profile,
+        );
+        proof.validate(&owner.task_id(&self.dependency_identity))?;
+        if (adding && !proof.is_current())
+            || self.unit_shape.invocation != proof.invocation
+            || self.unit_shape.kind != crate::public_cache::UnitKind::Linked
+        {
+            return Err(stow_error!(
+                "invalid evidence projection for {}",
+                self.crate_name
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The largest serialized part of a full slice report, in bytes.
@@ -5513,6 +5554,7 @@ mod tests {
 
     fn report_row(i: usize) -> PublishedSliceRow {
         PublishedSliceRow {
+            local_build: None,
             crate_name: format!("report-crate-{i}").parse().expect("crate"),
             version: "1.0.0".parse().expect("version"),
             features_json: crate::identity::FeaturesJson::default(),

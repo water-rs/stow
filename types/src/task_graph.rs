@@ -534,6 +534,80 @@ pub struct DigestEntry<'a> {
 pub fn shared_dependency_identities<'a>(
     entries: &'a [DigestEntry<'a>],
 ) -> crate::error::Result<Vec<DependencyIdentity>> {
+    shared_task_graph(entries)?.root_digests()
+}
+
+/// Resolved union of the expanded graph, with one root per input entry.
+/// Root positions are private so they cannot be applied to a different graph.
+#[derive(Debug)]
+pub struct SharedTaskGraph {
+    graph: ResolvedTaskGraph,
+    roots: Vec<usize>,
+}
+
+impl SharedTaskGraph {
+    /// Dependency digests in input order.
+    ///
+    /// # Errors
+    /// A root without a resolved digest violates the graph invariant.
+    pub fn root_digests(&self) -> crate::error::Result<Vec<DependencyIdentity>> {
+        self.roots
+            .iter()
+            .map(|&index| {
+                self.graph
+                    .dependency_identity(index)
+                    .cloned()
+                    .ok_or_else(|| {
+                        stow_error!("resolved task graph yields no digest for node {index}")
+                    })
+            })
+            .collect()
+    }
+
+    /// Input positions whose own task or a transitive dependency is local.
+    /// Match the full resolved task ID before walking back to consumers.
+    #[must_use]
+    pub fn local_roots(&self, local: &BTreeSet<&str>) -> BTreeSet<usize> {
+        if local.is_empty() {
+            return BTreeSet::new();
+        }
+        let mut work = self
+            .graph
+            .task_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| local.contains(id.as_str()).then_some(i))
+            .collect::<Vec<_>>();
+        if work.is_empty() {
+            return BTreeSet::new();
+        }
+        let mut parents = vec![Vec::new(); self.graph.nodes.len()];
+        for (index, node) in self.graph.nodes.iter().enumerate() {
+            for &dep in &node.dependencies {
+                parents[dep].push(index);
+            }
+        }
+        let mut affected = vec![false; parents.len()];
+        while let Some(i) = work.pop() {
+            if !std::mem::replace(&mut affected[i], true) {
+                work.extend_from_slice(&parents[i]);
+            }
+        }
+        self.roots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &root)| affected[root].then_some(i))
+            .collect()
+    }
+}
+
+/// Resolve one shared graph for coverage and evidence propagation.
+///
+/// # Errors
+/// Reject inconsistent or cyclic subgraphs as in [`shared_dependency_identities`].
+pub fn shared_task_graph<'a>(
+    entries: &'a [DigestEntry<'a>],
+) -> crate::error::Result<SharedTaskGraph> {
     let mut index_of = std::collections::HashMap::<UnionKey<'a>, usize>::new();
     let mut nodes = Vec::<ResolvedTaskNode>::new();
     let mut declared = Vec::<Option<Vec<usize>>>::new();
@@ -619,16 +693,10 @@ pub fn shared_dependency_identities<'a>(
     for (index, node) in nodes.iter_mut().enumerate() {
         node.dependencies = declared[index].take().unwrap_or_default();
     }
-    let graph = ResolvedTaskGraph::resolve(nodes)?;
-    root_indexes
-        .iter()
-        .map(|&index| {
-            graph
-                .dependency_identity(index)
-                .cloned()
-                .ok_or_else(|| stow_error!("resolved task graph yields no digest for node {index}"))
-        })
-        .collect()
+    Ok(SharedTaskGraph {
+        graph: ResolvedTaskGraph::resolve(nodes)?,
+        roots: root_indexes,
+    })
 }
 
 /// The resolved node one wire [`crate::api::SubgraphNode`] becomes
@@ -1684,6 +1752,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
+        let union = shared_task_graph(&entries).unwrap();
+        let local = BTreeSet::from([resolved.task_id(1).unwrap()]);
+        assert_eq!(union.local_roots(&local), BTreeSet::from([1, 3, 4, 5]));
+        assert!(union.local_roots(&BTreeSet::from(["foreign"])).is_empty());
         let digests = shared_dependency_identities(&entries).unwrap();
         for (index, entry) in entries.iter().enumerate() {
             let own = entry

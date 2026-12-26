@@ -1226,6 +1226,7 @@ async fn write_records_outputs(
         write(
             path,
             serde_json::to_vec_pretty(&stow_types::records::BuildRecords {
+                local_build: None,
                 artifacts: records.to_vec(),
                 local_programs: Vec::new(),
                 rustc_full_version: None,

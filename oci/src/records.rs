@@ -104,6 +104,9 @@ impl PulledRecords {
         rustc_version: &str,
         policy: &(impl sigstore::bundle::verify::policy::VerificationPolicy + Sync),
     ) -> bool {
+        if self.records.local_build.is_some() {
+            return false;
+        }
         let expected_hash = task_id_hash(&self.task_id);
         self.envelope.materials().iter().any(|material| {
             let Some(bound) = payload_docker_reference(&material.payload_bytes) else {
@@ -210,6 +213,16 @@ where
 {
     let tag = records_tag(rustc_version.as_str(), task_id, build);
     let reference = session.reference(&tag)?;
+    records.validate_outcome(task_id)?;
+    if records
+        .local_build
+        .as_ref()
+        .is_some_and(|p| &p.node.rustc_version != rustc_version)
+    {
+        return Err(stow_types::stow_error!(
+            "cross-compiler evidence for {task_id}"
+        ));
+    }
     let policy = stow_types::records::Withdrawals::default();
     if records
         .artifacts
@@ -266,16 +279,20 @@ where
         .put_manifest(&reference, &outer_bytes)
         .await
         .map_err(|error| stow_types::stow_error!("push records manifest {reference}: {error}"))?;
-    // The `built-<rustc>-<task_id hash>` marker points at the same
-    // manifest (stow#877): a run checking whether the task's signed
-    // records already exist fetches one tag.
-    let marker_reference = session.reference(&published_tag(rustc_version.as_str(), task_id))?;
-    session
-        .put_manifest(&marker_reference, &outer_bytes)
-        .await
-        .map_err(|error| {
-            stow_types::stow_error!("push published marker {marker_reference}: {error}")
-        })?;
+    // Evidence is an independent run record, never a positive marker.
+    if records.local_build.is_none() {
+        // The `built-<rustc>-<task_id hash>` marker points at the same
+        // manifest (stow#877): a run checking whether the task's signed
+        // records already exist fetches one tag.
+        let marker_reference =
+            session.reference(&published_tag(rustc_version.as_str(), task_id))?;
+        session
+            .put_manifest(&marker_reference, &outer_bytes)
+            .await
+            .map_err(|error| {
+                stow_types::stow_error!("push published marker {marker_reference}: {error}")
+            })?;
+    }
     tracing::info!(
         oci_reference = %reference,
         digest = %manifest_digest,
@@ -412,6 +429,7 @@ pub async fn pull_optional_records_by_tag(
     let bytes = pull_blob_verified(session, descriptor).await?;
     let records: BuildRecords = serde_json::from_slice(&bytes)
         .map_err(|error| stow_types::stow_error!("decode records layer of {reference}: {error}"))?;
+    records.validate_outcome(&task_id)?;
     Ok(Some(PulledRecords {
         records,
         oci_reference: reference.to_string(),
@@ -549,6 +567,7 @@ async fn pull_records_by_tag_as(
     let bytes = pull_blob_verified(session, descriptor).await?;
     let records: BuildRecords = serde_json::from_slice(&bytes)
         .map_err(|error| stow_types::stow_error!("decode records layer of {reference}: {error}"))?;
+    records.validate_outcome(&task_id)?;
     Ok(PulledRecords {
         records,
         oci_reference: reference.to_string(),

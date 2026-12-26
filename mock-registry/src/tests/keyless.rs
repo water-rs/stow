@@ -711,6 +711,7 @@ async fn publication_write_cost(session_put: bool, artifact_count: usize) {
         )
         .expect("artifact records");
         let records = stow_types::records::BuildRecords {
+            local_build: None,
             artifacts,
             local_programs: Vec::new(),
             rustc_full_version: None,
@@ -987,6 +988,7 @@ async fn independent_publishers_recover_without_re_signing() {
                     .await?;
             let artifacts = row_of(plan, &outcome)?;
             let records = stow_types::records::BuildRecords {
+                local_build: None,
                 artifacts: artifacts.clone(),
                 local_programs: Vec::new(),
                 rustc_full_version: None,
@@ -1136,6 +1138,90 @@ impl Stack {
             )
             .is_ok()
     }
+}
+
+#[tokio::test]
+async fn signed_evidence_is_bound_to_the_run_and_never_a_positive_marker() {
+    use stow_types::api::{BuildTaskPayload, TaskSubgraph};
+    use stow_types::eligibility::GeneratedConflict;
+    use stow_types::identity::{
+        CrateName, CrateVersion, DependencyIdentity, FeaturesJson, TargetTriple,
+    };
+    use stow_types::public_cache::{ExplicitSpelling, UnitInvocation};
+
+    let stack = Stack::new().await;
+    let session = stack.session(&unbounded());
+    let signer = stack.signer();
+    let sign = |reference: String, digest: String| {
+        let signer = &signer;
+        async move { signer.sign_detached(&reference, &digest).await }
+    };
+    let rustc = WireRustcVersion::parse(super::RUSTC).unwrap();
+    let mut task = BuildTaskPayload {
+        task_id: String::new(),
+        crate_name: CrateName::parse("demo").unwrap(),
+        version: "1.0.0".parse::<CrateVersion>().unwrap(),
+        features_json: FeaturesJson::default(),
+        target: TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap(),
+        rustc_version: rustc.clone(),
+        attempt: 1,
+        preserve_lockfile: false,
+        host_side: false,
+        profile: stow_types::node_profile::NodeProfile::Dev,
+        explicit_spelling: ExplicitSpelling::KeysAsNative,
+        dependency_subgraph: TaskSubgraph::default(),
+    };
+    task.task_id = task
+        .task_node_identity()
+        .task_id(&DependencyIdentity::leaf().unwrap());
+    let full = format!("rustc {rustc} (04b871bb4 2026-01-01)");
+    let proof = GeneratedConflict::observed(
+        &task,
+        &full,
+        UnitInvocation::Native,
+        std::collections::BTreeSet::new(),
+        "a".repeat(64),
+        ["b".repeat(64), "c".repeat(64)],
+        ["d".repeat(64), "e".repeat(64)],
+    )
+    .unwrap();
+    let records = BuildRecords {
+        local_build: Some(proof),
+        rustc_full_version: Some(full),
+        ..BuildRecords::default()
+    };
+    let run = BuildRun {
+        run_id: 11,
+        run_attempt: 1,
+    };
+    let before = stack.writes();
+    assert!(
+        stow_oci::push_records_with(&session, &rustc, "other", run, &records, &sign)
+            .await
+            .is_err()
+    );
+    assert_eq!(before, stack.writes());
+    let pushed = stow_oci::push_records_with(&session, &rustc, &task.task_id, run, &records, &sign)
+        .await
+        .unwrap();
+    let pulled = stow_oci::pull_records_by_tag(&session, &pushed.tag)
+        .await
+        .unwrap();
+    let trust = stow_oci::verify::Trust::GithubCi(stack.sigstore.trust());
+    let reference = session.reference(&pushed.tag).unwrap();
+    pulled
+        .verify(&trust, &reference.to_string(), &reader_identity())
+        .unwrap();
+    assert_eq!(pulled.records.local_build, records.local_build);
+    let repo = format!("{}/{}", reference.registry(), reference.repository());
+    assert!(!pulled.verify_marker(&trust, &repo, rustc.as_str(), &reader_identity()));
+    let marker = stow_types::records::published_tag(rustc.as_str(), &task.task_id);
+    assert!(
+        stow_oci::pull_optional_records_by_tag(&session, &marker)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Duplicate-dispatch retagging reads the `built-*` marker's inline signed

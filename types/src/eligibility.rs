@@ -1,0 +1,220 @@
+//! Evidence from a verified build. A failure status or a package name
+//! cannot represent a decision here.
+
+use crate::identity::{DependencyIdentity, TargetTriple};
+use crate::public_cache::{ExplicitSpelling, UnitInvocation};
+use crate::task_graph::TaskNodeIdentity;
+use crate::{error::Result, stow_error};
+use serde::{Deserialize, Serialize};
+
+/// The exact bytes supplied by a signed dependency, including host inputs.
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct InputInstance {
+    /// Slice supplying this input.
+    pub target: TargetTriple,
+    /// Compiler identity of the input.
+    pub compile_key: String,
+    /// Digest of the output files, independent of registry packaging.
+    pub output_instance: String,
+}
+
+/// Two phases of the same Cargo invocation read different bytes at the
+/// same generated path. The path itself never leaves the build.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedConflict {
+    /// Revision of the proof rules, independent of the release number.
+    verifier: u32,
+    /// Exact compiler build, including the commit of a release candidate.
+    pub rustc_full_version: String,
+    /// Identity and exact graph of the affected unit.
+    pub node: TaskNodeIdentity,
+    /// The sorted preimage of the root dependency digest.
+    pub dependency_task_ids: Vec<String>,
+    /// Both invocations must be covered when Cargo keys them separately.
+    pub spelling: ExplicitSpelling,
+    /// The invocation shared by the contradictory captures.
+    pub invocation: UnitInvocation,
+    /// Content bindings of all verified inputs consumed by the task.
+    pub inputs: Vec<InputInstance>,
+    /// SHA-256 of the relative path under the script's output directory.
+    pub path_sha256: String,
+    /// File digests in check, link order.
+    pub file_sha256: [String; 2],
+    /// Compile keys in the same order.
+    pub compile_keys: [String; 2],
+}
+
+impl GeneratedConflict {
+    // Advance only when the evidence required to establish divergence changes.
+    const VERIFIER: u32 = 1;
+
+    /// Record a comparison after the publisher has checked the files and
+    /// resolved the task against its own index.
+    ///
+    /// # Errors
+    /// Reject an inconsistent graph, invocation or incomplete observation.
+    pub fn observed(
+        task: &crate::api::BuildTaskPayload,
+        rustc_full_version: &str,
+        invocation: UnitInvocation,
+        inputs: std::collections::BTreeSet<InputInstance>,
+        path_sha256: String,
+        file_sha256: [String; 2],
+        compile_keys: [String; 2],
+    ) -> Result<Self> {
+        let graph = task.verified_dependency_graph()?;
+        let evidence = Self {
+            verifier: Self::VERIFIER,
+            rustc_full_version: rustc_full_version.to_owned(),
+            node: task.task_node_identity(),
+            dependency_task_ids: graph
+                .dependency_task_ids(0)
+                .ok_or_else(|| stow_error!("missing root"))?,
+            spelling: task.explicit_spelling,
+            invocation,
+            inputs: inputs.into_iter().collect(),
+            path_sha256,
+            file_sha256,
+            compile_keys,
+        };
+        evidence.validate(&task.task_id)?;
+        Ok(evidence)
+    }
+
+    /// The owner of the proof, recomputed from its signed edges.
+    ///
+    /// # Errors
+    /// Reject invalid dependency identities.
+    pub fn task_id(&self) -> Result<String> {
+        Ok(self.node.task_id(&DependencyIdentity::from_task_ids(
+            self.dependency_task_ids.iter().map(String::as_str),
+        )?))
+    }
+
+    /// Check the signed claim against the task named by the envelope.
+    ///
+    /// # Errors
+    /// Reject inconsistent, duplicated, or out-of-scope evidence.
+    pub fn validate(&self, task_id: &str) -> Result<()> {
+        let host = crate::api::runner_family(self.node.target.as_str())
+            .ok_or_else(|| stow_error!("unknown target in build evidence"))?
+            .host_triple();
+        let native = UnitInvocation::for_task(self.node.target.as_str(), host);
+        let hash = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        };
+        if self.task_id()? != task_id
+            || crate::identity::parse_rustc_full_version(&self.rustc_full_version)?.0
+                != self.node.rustc_version
+            || !self.dependency_task_ids.windows(2).all(|w| w[0] < w[1])
+            || self.node.host_side
+            || !crate::public_cache::required_unit_shapes(false, native, self.spelling)
+                .iter()
+                .any(|s| s.invocation == self.invocation)
+            || self.verifier == 0
+            || self.file_sha256[0] == self.file_sha256[1]
+            || self.compile_keys[0] == self.compile_keys[1]
+            || !hash(&self.path_sha256)
+            || !self
+                .file_sha256
+                .iter()
+                .chain(&self.compile_keys)
+                .all(|s| hash(s))
+            || !self
+                .inputs
+                .windows(2)
+                .all(|w| (&w[0].target, &w[0].compile_key) < (&w[1].target, &w[1].compile_key))
+            || self.inputs.iter().any(|input| {
+                !(input.target == self.node.target || input.target.as_str() == host)
+                    || !hash(&input.compile_key)
+                    || !hash(&input.output_instance)
+                    || self.compile_keys.contains(&input.compile_key)
+            })
+        {
+            return Err(stow_error!(
+                "invalid generated-input evidence for {task_id}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// A changed verifier requires another independent observation.
+    #[must_use]
+    pub const fn is_current(&self) -> bool {
+        self.verifier == Self::VERIFIER
+    }
+
+    /// Only a current proof whose dependencies are still published can
+    /// suppress the exact task. The lookup must come from verified slices.
+    ///
+    /// # Errors
+    /// Reject a malformed signed record before consulting input bindings.
+    pub fn applies(&self, task_id: &str, current: impl Fn(&InputInstance) -> bool) -> Result<bool> {
+        self.validate(task_id)?;
+        Ok(self.is_current() && self.inputs.iter().all(current))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{CrateName, CrateVersion, FeaturesJson, WireRustcVersion};
+    use crate::node_profile::NodeProfile;
+
+    #[test]
+    fn evidence_expires_on_a_changed_instance_graph_or_verifier() {
+        let target = TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let node = TaskNodeIdentity {
+            crate_name: CrateName::parse("demo").unwrap(),
+            version: CrateVersion::new(semver::Version::new(1, 0, 0)),
+            features_json: FeaturesJson::default(),
+            rustc_version: WireRustcVersion::parse("1.91.1").unwrap(),
+            host_side: false,
+            profile: NodeProfile::Dev,
+            target: target.clone(),
+        };
+        let dependency = TaskNodeIdentity {
+            crate_name: CrateName::parse("dep").unwrap(),
+            ..node.clone()
+        }
+        .task_id(&DependencyIdentity::leaf().unwrap());
+        let id = node.task_id(&DependencyIdentity::from_task_ids([dependency.as_str()]).unwrap());
+        let input = InputInstance {
+            target,
+            compile_key: "a".repeat(64),
+            output_instance: "b".repeat(64),
+        };
+        let mut record = GeneratedConflict {
+            verifier: GeneratedConflict::VERIFIER,
+            rustc_full_version: "rustc 1.91.1 (04b871bb4 2026-01-01)".into(),
+            node,
+            dependency_task_ids: vec![dependency],
+            spelling: ExplicitSpelling::KeysAsNative,
+            invocation: UnitInvocation::Native,
+            inputs: vec![input.clone()],
+            path_sha256: "c".repeat(64),
+            file_sha256: ["d".repeat(64), "e".repeat(64)],
+            compile_keys: ["1".repeat(64), "2".repeat(64)],
+        };
+        assert!(record.applies(&id, |i| i == &input).unwrap());
+        let replaced = InputInstance {
+            output_instance: "3".repeat(64),
+            ..input
+        };
+        assert!(!record.applies(&id, |i| i == &replaced).unwrap());
+        record.verifier += 1;
+        assert!(!record.applies(&id, |_| true).unwrap());
+        record.verifier -= 1;
+        record.dependency_task_ids.clear();
+        assert!(record.applies(&id, |_| true).is_err());
+        let leaf = record.node.task_id(&DependencyIdentity::leaf().unwrap());
+        record.file_sha256[1] = record.file_sha256[0].clone();
+        assert!(record.validate(&leaf).is_err());
+    }
+}

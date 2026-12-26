@@ -250,6 +250,7 @@ fn index_report(rustc: &str, counter: u64) -> Result<PublishedRunReport, String>
     let added = required_unit_shapes(false, UnitInvocation::Target, task.explicit_spelling)
         .into_iter()
         .map(|unit_shape| PublishedSliceRow {
+            local_build: None,
             crate_name: task.crate_name.clone(),
             version: task.version.clone(),
             features_json: task.features_json.clone(),
