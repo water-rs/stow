@@ -2231,6 +2231,23 @@ pub(crate) fn classify_with_invocation_env(
     }
 }
 
+/// Lookup, post-compile storage and miss accounting share the same decision.
+pub(crate) fn classify_for_build(
+    ctx: &BuildContext,
+    parsed: &rustc_args::ParsedRustcArgs,
+    source: Result<UnitSource, UncachedReason>,
+    invocation_env: &daemon::wrapper::InvocationEnv,
+    target: &str,
+) -> UnitClass {
+    let class = classify_with_invocation_env(parsed, source, invocation_env, target);
+    if let UnitClass::Keyed { source, .. } = &class
+        && requires_local_compile(ctx, parsed, source, target)
+    {
+        return UnitClass::Uncached(UncachedReason::UnshareableGeneratedInputs);
+    }
+    class
+}
+
 enum PreCompileClassification {
     Classified(UnitClass, Option<Box<dep_info::DiscoveredInputs>>),
     DirectFastMiss {
@@ -2301,7 +2318,7 @@ async fn classify_unit_invocation(
         .target
         .clone()
         .unwrap_or_else(|| env_cache.toolchain.host_target().to_owned());
-    let mut class = classify_with_invocation_env(parsed, source, invocation_env, &target);
+    let mut class = classify_for_build(ctx, parsed, source, invocation_env, &target);
     if matches!(driver, toolchain::InvocationDriver::ClippyDriver(_))
         && let UnitClass::Keyed { local_only, .. } = &mut class
     {
@@ -2767,6 +2784,31 @@ struct WrapperEnvironment<'a> {
     host_glibc: Option<stow_types::glibc::GlibcVersion>,
 }
 
+// Run before any local, prefetched or registry lookup. When Cargo shares
+// a native compile, ambiguity about the side cannot overrule a local result.
+fn requires_local_compile(
+    ctx: &BuildContext,
+    parsed: &rustc_args::ParsedRustcArgs,
+    source: &UnitSource,
+    target: &str,
+) -> bool {
+    let (Some(table), UnitSource::CratesIo { package, version }) = (ctx.unit_nodes(), source)
+    else {
+        return false;
+    };
+    if parsed.is_build_script() {
+        return false;
+    }
+    table.nodes.iter().any(|key| {
+        key.requires_local
+            && key.crate_name.as_str() == package
+            && key.version.to_string() == *version
+            && unit_preference(ctx, parsed, source, target)
+                .side
+                .is_none_or(|side| (side == UnitSide::Host) == key.host_side)
+    })
+}
+
 fn unit_preference(
     ctx: &BuildContext,
     parsed: &rustc_args::ParsedRustcArgs,
@@ -3007,12 +3049,12 @@ pub(crate) struct WrapperEnvCache {
     /// directory, so plain `cargo` sessions and subsequent builds reuse
     /// decoded slices in memory without re-decoding from disk.
     held_slices: index::HeldSlices,
-    /// Per-build memoized toolchain-mismatch result for `(target, rustc)`,
+    /// Per-build verified compiler and evidence projection for `(target, rustc)`,
     /// paired with the `manifest_digest` it was evaluated against so repeated
     /// warm local hits pay zero disk I/O and zero decompression while still
     /// picking up any fresh generation landed into `held_slices` mid-build.
-    slice_toolchain_mismatch:
-        std::sync::Mutex<std::collections::HashMap<index::SliceKey, (String, bool)>>,
+    slice_policy:
+        std::sync::Mutex<std::collections::HashMap<index::SliceKey, std::sync::Arc<SlicePolicy>>>,
     /// The circuit's tripped state, read once for the build and kept in
     /// step by the build's own recordings — plus the open broadcast an
     /// in-flight download abandons on (stow#977).
@@ -3035,6 +3077,34 @@ pub(crate) struct WrapperEnvCache {
     /// Daemon-shared `StatKey`-memoized BLAKE3 file hash cache for `rustc`,
     /// sysroot shared libraries, and `clippy-driver` (`stow#1879`).
     toolchain_file_hashes: toolchain::ToolchainFileHashCache,
+}
+
+/// Reuse the already verified slice. Only the publisher can supply keys.
+/// This is the exact-key check for sessions without an expanded graph.
+#[derive(Debug)]
+struct SlicePolicy {
+    digest: Option<String>,
+    mismatch: bool,
+    local: std::collections::BTreeSet<String>,
+}
+
+impl SlicePolicy {
+    fn from_slice(slice: &index::IndexSlice, compiler: &str) -> Self {
+        let mismatch = !index_slice_matches_toolchain(&slice.index.header, compiler);
+        let local = slice
+            .index
+            .outputs
+            .local_builds
+            .values()
+            .filter(|proof| proof.is_current() && proof.rustc_full_version == compiler)
+            .flat_map(|proof| proof.compile_keys.iter().cloned())
+            .collect();
+        Self {
+            digest: slice.manifest_digest.clone(),
+            mismatch,
+            local,
+        }
+    }
 }
 
 /// The slice memoization key and cell shape: `(target, rustc)` to a
@@ -3162,7 +3232,7 @@ impl WrapperEnvCache {
             base: tokio::sync::OnceCell::new(),
             slices: MemoizedSliceMap::default(),
             held_slices,
-            slice_toolchain_mismatch: std::sync::Mutex::new(std::collections::HashMap::new()),
+            slice_policy: std::sync::Mutex::new(std::collections::HashMap::new()),
             circuit: circuit::BuildCircuit::new(),
             git_commits: std::sync::Mutex::new(std::collections::HashMap::new()),
             parsed_dep_compile_keys: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3355,61 +3425,76 @@ impl WrapperEnvCache {
         target: &str,
         rustc_version: &str,
     ) -> bool {
-        let local_full_version = self.toolchain.full_version();
+        self.verified_policy(config, target, rustc_version)
+            .await
+            .is_some_and(|p| p.mismatch)
+    }
+
+    async fn verified_policy(
+        &self,
+        config: &StowConfig,
+        target: &str,
+        rustc_version: &str,
+    ) -> Option<std::sync::Arc<SlicePolicy>> {
         let key = index::slice_key(config, target, rustc_version);
-        let memoized = self
+        let cached = self
+            .slice_policy
+            .lock()
+            .expect("slice policy mutex")
+            .get(&key)
+            .cloned();
+        let memo = self
             .slices
             .lock()
             .expect("slice cache mutex")
             .get(&key)
             .and_then(|cell| cell.get().cloned());
-        if let Some(memo) = memoized {
-            return memo
-                .read()
-                .0
-                .is_some_and(|slice| !slice.matches_toolchain(local_full_version));
-        }
-        let cached = self
-            .slice_toolchain_mismatch
-            .lock()
-            .expect("slice toolchain mismatch mutex")
-            .get(&key)
-            .cloned();
-        if let Some((cached_digest, cached_mismatch)) = cached {
-            if let Some(held) = self.held_slices.held_slice(config, target, rustc_version) {
-                if held.manifest_digest.as_deref() == Some(cached_digest.as_str()) {
-                    return cached_mismatch;
-                }
-                if let Some(new_digest) = held.manifest_digest {
-                    let mismatch =
-                        !index_slice_matches_toolchain(&held.index.header, local_full_version);
-                    self.slice_toolchain_mismatch
-                        .lock()
-                        .expect("slice toolchain mismatch mutex")
-                        .insert(key, (new_digest, mismatch));
-                    return mismatch;
-                }
-            }
-            return cached_mismatch;
-        }
-        match self
-            .held_slices
-            .cached_slice(config, target, rustc_version)
-            .await
+        let selected = if memo.is_some() || cached.is_some() {
+            self.held_slices
+                .held_slice(config, target, rustc_version)
+                .or_else(|| memo.and_then(|m| m.read().0.map(|s| s.slice.clone())))
+        } else {
+            self.held_slices
+                .cached_slice(config, target, rustc_version)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, %target, "cannot read signed slice policy");
+                    None
+                })
+        };
+        let Some(slice) = selected else { return cached };
+        if cached
+            .as_ref()
+            .is_some_and(|p| p.digest == slice.manifest_digest)
         {
-            Ok(Some(slice)) => {
-                let mismatch =
-                    !index_slice_matches_toolchain(&slice.index.header, local_full_version);
-                if let Some(digest) = slice.manifest_digest {
-                    self.slice_toolchain_mismatch
-                        .lock()
-                        .expect("slice toolchain mismatch mutex")
-                        .insert(key, (digest, mismatch));
-                }
-                mismatch
-            }
-            Ok(None) | Err(_) => false,
+            return cached;
         }
+        let policy = std::sync::Arc::new(SlicePolicy::from_slice(
+            &slice,
+            self.toolchain.full_version(),
+        ));
+        if policy.digest.is_some() {
+            self.slice_policy
+                .lock()
+                .expect("slice policy mutex")
+                .insert(key, policy.clone());
+        }
+        Some(policy)
+    }
+
+    async fn local_by_key(
+        &self,
+        base: &WrapperEnvBase,
+        target: &str,
+        parsed: &rustc_args::ParsedRustcArgs,
+        identity: &stow_types::public_cache::StableUnitIdentity,
+    ) -> bool {
+        !parsed.is_build_script()
+            && matches!(identity.source, UnitSource::CratesIo { .. })
+            && self
+                .verified_policy(&base.config, target, base.rustc_version())
+                .await
+                .is_some_and(|policy| policy.local.contains(&identity.compile_key))
     }
 
     /// The circuit's tripped state for this build, read once — the
@@ -4636,6 +4721,7 @@ async fn prepare_unit_environment<'a>(
         // `clippy-driver` is local-only by construction — it can never be
         // looked up remotely or reported (stow#1006, stow#1879).
         return prepare_local_only(
+            ctx,
             parsed,
             driver,
             source,
@@ -4668,6 +4754,14 @@ async fn prepare_unit_environment<'a>(
             return None;
         }
     };
+    if ctx.unit_nodes().is_none()
+        && let Some((unit, _)) = &stable_exact_identity
+        && env_cache
+            .local_by_key(&env_base, &target, parsed, unit)
+            .await
+    {
+        return None;
+    }
     let reach = stable_exact_identity
         .as_ref()
         .map_or(Reach::Public, |(_, reach)| *reach);
@@ -4786,6 +4880,7 @@ async fn prepare_unit_environment<'a>(
 /// identity, not this build's cache policy.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn prepare_local_only<'a>(
+    ctx: &BuildContext,
     parsed: &rustc_args::ParsedRustcArgs,
     driver: &toolchain::InvocationDriver,
     source: &UnitSource,
@@ -4832,6 +4927,14 @@ async fn prepare_local_only<'a>(
             return None;
         }
     };
+    if ctx.unit_nodes().is_none()
+        && let Some((unit, _)) = &identity
+        && env_cache
+            .local_by_key(&local_base, &target, parsed, unit)
+            .await
+    {
+        return None;
+    }
     let reach = identity
         .as_ref()
         .map_or(Reach::LocalOnly, |(_, reach)| *reach);
@@ -9416,7 +9519,7 @@ async fn detect_and_classify_local_build(
     )
     .await?;
     let is_clippy = matches!(driver, toolchain::InvocationDriver::ClippyDriver(_));
-    let class = classify_with_invocation_env(parsed, source, invocation_env, raw_target);
+    let class = classify_for_build(ctx, parsed, source, invocation_env, raw_target);
     let local_only = class.source_local_only() || is_clippy;
     let UnitClass::Keyed { source, .. } = class else {
         if let UnitClass::Uncached(reason) = &class {
@@ -9592,6 +9695,13 @@ async fn resolve_local_build_artifact(
         &scan_features_json,
         &dependencies.c_metadata_json,
     )?;
+    if unit_nodes.is_none()
+        && env_cache
+            .local_by_key(base, &target, effective_parsed, &identity)
+            .await
+    {
+        return Ok(LocalBuildResolution::NotAnArtifactUnit);
+    }
     let crate_name = identity.crate_name.clone();
     let version = identity.version.clone();
     // The stored row's label is the unit's cargo feature set when the
@@ -14434,6 +14544,7 @@ mod tests {
         let table = crate::unit_node::UnitNodeTable {
             consumer_spelled_target: false,
             nodes: vec![crate::unit_node::UnitNode {
+                requires_local: false,
                 crate_name: stow_types::identity::CrateName::parse("demo").unwrap(),
                 version: semver::Version::parse("0.1.0").unwrap(),
                 host_side: false,
@@ -14919,6 +15030,66 @@ mod tests {
         ParsedRustcArgs::parse(&args(&argv)).expect("parse registry args")
     }
 
+    #[test]
+    fn requires_local_compile_respects_side_version_and_script_identity() {
+        let target = "x86_64-unknown-linux-gnu";
+        let mut ctx = unnamed_profile_test_ctx(target, crate::config::CacheLayers::default());
+        let table = std::sync::Arc::get_mut(&mut ctx.analysis)
+            .unwrap()
+            .get_mut()
+            .unwrap()
+            .unit_nodes
+            .as_mut()
+            .unwrap();
+        table.consumer_spelled_target = true;
+        table.nodes[0].named = true;
+        table.nodes[0].requires_local = true;
+        let classify = |parsed: &ParsedRustcArgs, version: &str| {
+            super::classify_for_build(
+                &ctx,
+                parsed,
+                Ok(super::UnitSource::CratesIo {
+                    package: "demo".into(),
+                    version: version.into(),
+                }),
+                &crate::daemon::wrapper::InvocationEnv::default(),
+                target,
+            )
+        };
+        let mut parsed = demo_registry_parsed(
+            std::path::Path::new("out"),
+            "demo",
+            "0.1.0",
+            "0123456789abcdef",
+            &["--target", target],
+        );
+        assert!(matches!(
+            classify(&parsed, "0.1.0"),
+            super::UnitClass::Uncached(super::UncachedReason::UnshareableGeneratedInputs)
+        ));
+        assert!(matches!(
+            classify(&parsed, "0.1.1"),
+            super::UnitClass::Keyed { .. }
+        ));
+        parsed.target = None;
+        assert!(matches!(
+            classify(&parsed, "0.1.0"),
+            super::UnitClass::Keyed { .. }
+        ));
+        parsed.crate_types = vec!["bin".into()];
+        parsed.crate_name = "build_script_build".into();
+        assert!(parsed.is_build_script());
+        assert!(!super::requires_local_compile(
+            &ctx,
+            &parsed,
+            &super::UnitSource::CratesIo {
+                package: "demo".into(),
+                version: "0.1.0".into()
+            },
+            target
+        ));
+    }
+
     fn demo_bundle_for(parsed: &ParsedRustcArgs, c_metadata: &str) -> crate::fetch::ArtifactBundle {
         let mut bundle = crate::artifact_cache::tests::sample_bundle(
             c_metadata,
@@ -15065,6 +15236,88 @@ mod tests {
             "got {refused:?}"
         );
         assert!(stub.requests().is_empty(), "saw {:?}", stub.requests());
+    }
+
+    #[tokio::test]
+    async fn plain_cargo_evidence_tracks_full_keys_toolchain_and_generation() {
+        use stow_types::api::BuildTaskPayload;
+        use stow_types::eligibility::GeneratedConflict;
+        let dir = tempfile::tempdir().unwrap();
+        let config = env_base_test_config(&dir);
+        let target = "x86_64-unknown-linux-gnu";
+        let version = "1.91.1";
+        let full = "rustc 1.91.1 (ed61e7d7e 2025-11-07)";
+        let mut index = empty_test_index(target, version);
+        index.header.rustc_full_version = Some(full.into());
+        let row = crate::index::index_test_row("0123456789abcdef");
+        let task = BuildTaskPayload {
+            task_id: index.row_task_id(&row).unwrap(),
+            crate_name: row.crate_name,
+            version: row.version,
+            features_json: row.features_json,
+            target: index.header.target.clone(),
+            rustc_version: index.header.rustc_version.clone(),
+            host_side: false,
+            profile: row.node_profile,
+            attempt: 1,
+            preserve_lockfile: false,
+            dependency_subgraph: stow_types::api::TaskSubgraph::default(),
+            explicit_spelling: stow_types::public_cache::ExplicitSpelling::default(),
+        };
+        let keys = ["1".repeat(64), "2".repeat(64)];
+        let proof = GeneratedConflict::observed(
+            &task,
+            full,
+            stow_types::public_cache::UnitInvocation::Native,
+            std::collections::BTreeSet::new(),
+            "a".repeat(64),
+            ["b".repeat(64), "c".repeat(64)],
+            keys.clone(),
+        )
+        .unwrap();
+        index.outputs.local_builds.insert(task.task_id, proof);
+        crate::index::write_cached_test_slice(&config, target, version, &index)
+            .await
+            .unwrap();
+        let held = crate::index::HeldSlices::default();
+        let tc =
+            crate::toolchain::BuildToolchain::for_tests_with_full_version(target, version, full)
+                .await;
+        let cache = super::WrapperEnvCache::for_session(
+            Some(config.clone()),
+            tc,
+            held.clone(),
+            crate::toolchain::ToolchainFileHashCache::default(),
+        );
+        let signal = crate::facade::ServeMapSignal::settled();
+        let old = cache
+            .slice(&config, target, version, &signal)
+            .await
+            .unwrap();
+        let policy = cache
+            .verified_policy(&config, target, version)
+            .await
+            .unwrap();
+        assert_eq!(policy.local, std::collections::BTreeSet::from(keys));
+        let prior = old.read().0.unwrap();
+        let other =
+            super::SlicePolicy::from_slice(&prior.slice, "rustc 1.91.1 (aabbccdde 2025-11-08)");
+        assert!(other.mismatch && other.local.is_empty());
+        index.header.generation += 1;
+        index.outputs.local_builds.clear();
+        crate::index::write_cached_test_slice(&config, target, version, &index)
+            .await
+            .unwrap();
+        held.cached_slice(&config, target, version)
+            .await
+            .unwrap()
+            .unwrap();
+        let current = cache
+            .verified_policy(&config, target, version)
+            .await
+            .unwrap();
+        assert_ne!(policy.digest, current.digest);
+        assert!(current.local.is_empty());
     }
 
     /// `WrapperEnvCache::public_slice_mismatches_toolchain` must memoize per
@@ -15238,6 +15491,7 @@ mod tests {
         let table = crate::unit_node::UnitNodeTable {
             consumer_spelled_target: false,
             nodes: vec![crate::unit_node::UnitNode {
+                requires_local: false,
                 crate_name: stow_types::identity::CrateName::parse("syn").expect("syn"),
                 version: semver::Version::parse("3.0.10").expect("version"),
                 host_side: false,
@@ -15433,6 +15687,7 @@ mod tests {
         let tl_table = crate::unit_node::UnitNodeTable {
             consumer_spelled_target: false,
             nodes: vec![crate::unit_node::UnitNode {
+                requires_local: false,
                 crate_name: stow_types::identity::CrateName::parse("target-lexicon")
                     .expect("target-lexicon"),
                 version: semver::Version::parse("0.12.16").expect("version"),

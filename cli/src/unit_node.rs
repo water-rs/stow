@@ -40,6 +40,8 @@ pub type NodeProfiles = BTreeMap<(CrateName, Version, bool), Profile>;
 /// target-side compile (stow#596).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnitNode {
+    /// Signed evidence covers this node or one of its dependencies.
+    pub requires_local: bool,
     /// The crates.io package name.
     pub crate_name: CrateName,
     /// The resolved version.
@@ -74,6 +76,9 @@ impl UnitNode {
     }
 }
 
+/// Only valid inside the graph whose complete task IDs matched signed evidence.
+pub type LocalUnits = BTreeSet<(crate::resolve::PackageKey, bool)>;
+
 /// The per-side node table of one build's unit graph — what the
 /// wrapper's decision path and the miss graph's minter resolve a
 /// compiled unit against. A build's `AnalysisFacts` cell holds it
@@ -92,6 +97,21 @@ pub struct UnitNodeTable {
 }
 
 impl UnitNodeTable {
+    /// Project once, before serializing the table into the build session.
+    pub fn apply_evidence(&mut self, local: &LocalUnits) {
+        if local.is_empty() {
+            return;
+        }
+        let selected = local
+            .iter()
+            .map(|(package, host)| (&package.crate_name, &package.version, *host))
+            .collect::<BTreeSet<_>>();
+        for node in &mut self.nodes {
+            node.requires_local =
+                node.named && selected.contains(&(&node.crate_name, &node.version, node.host_side));
+        }
+    }
+
     /// The table an expanded dependency graph's per-side entries carry.
     /// `profiles` is the same unit graph's per-node compile profiles —
     /// [`crate::workspace_deps::ExpandedDependencyGraph::node_profiles`].
@@ -121,6 +141,7 @@ impl UnitNodeTable {
         let named = entries
             .iter()
             .map(|entry| UnitNode {
+                requires_local: false,
                 crate_name: entry.crate_name.clone(),
                 version: entry.version.clone(),
                 host_side: entry.host_side,
@@ -149,6 +170,7 @@ impl UnitNodeTable {
             .iter()
             .filter(|(key, _)| !held.contains(*key))
             .map(|(key, profile)| UnitNode {
+                requires_local: false,
                 crate_name: key.0.clone(),
                 version: key.1.clone(),
                 host_side: key.2,
