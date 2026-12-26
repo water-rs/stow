@@ -304,6 +304,13 @@ fn teardown_and_crash_ignore_stale_daemon_pids() {
         assert!(daemon.serving_pids().contains(&std::process::id()));
         if crash {
             daemon.crash();
+            #[cfg(unix)]
+            {
+                let first = daemon.serving_pids()[0];
+                assert!(support::process_exited(
+                    libc::pid_t::try_from(first).expect("daemon pid")
+                ));
+            }
         }
         drop(daemon);
     }
