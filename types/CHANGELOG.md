@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.3](https://github.com/water-rs/stow/compare/types/v0.35.2...types/v0.35.3) - 2026-12-26
+
+### Fixed
+
+- *(types)* match conflicting native captures before dispatch
+
+### Other
+
+- Merge pull request #2353 from water-rs/fix/capture-inputs
+
 ## [0.35.2](https://github.com/water-rs/stow/compare/types/v0.35.1...types/v0.35.2) - 2026-12-25
 
 ### Fixed
