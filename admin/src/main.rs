@@ -616,8 +616,8 @@ impl Edge {
         }
     }
 
-    /// Read once, including when probing for an uninitialized scheduler.
-    pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
+    /// Probe settings once while preserving an uninitialized or unwakeable scheduler.
+    async fn get_json_once<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
     ) -> stow_types::error::Result<T> {
@@ -627,12 +627,11 @@ impl Edge {
     /// Retry an interrupted GET, including a cut after the response headers.
     /// Mint a fresh bearer per attempt. A complete but invalid document is
     /// a schema error and must surface immediately.
-    pub(crate) async fn get_json_retried<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
-        backoff: Backoff,
     ) -> stow_types::error::Result<T> {
-        self.read_json(path, Some(backoff)).await
+        self.read_json(path, Some(Backoff::new())).await
     }
 
     async fn read_json<T: serde::de::DeserializeOwned>(
@@ -1860,6 +1859,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_freeze_reads_retry_but_writes_do_not() {
+        use crate::test_server::{Loopback, Step};
+        let reply = || Step::Respond {
+            status: 200,
+            retry_after: None,
+            body: r#"{"enabled":false}"#,
+        };
+        let server = Loopback::start(vec![
+            interrupted_status(),
+            reply(),
+            interrupted_status(),
+            reply(),
+        ])
+        .await;
+        let edge = super::Edge::for_test(server.url.clone());
+        let freeze = super::read_dispatch_freeze(&edge)
+            .await
+            .expect("second read");
+        assert!(!freeze.enabled);
+        super::write_dispatch_freeze(&edge, &freeze)
+            .await
+            .expect_err("ambiguous write");
+        assert_eq!(server.join().await.len(), 3);
+    }
+
+    #[tokio::test]
     async fn edge_get_retries_interrupted_body() {
         use crate::test_server::{Loopback, Step};
         let server = Loopback::start(vec![
@@ -1872,7 +1897,7 @@ mod tests {
         ])
         .await;
         let status: serde_json::Value = super::Edge::for_test(server.url.clone())
-            .get_json_retried("/api/v1/admin/status", super::Backoff::new())
+            .get_json("/api/v1/admin/status")
             .await
             .expect("complete second body");
         assert_eq!(status["ready"], 2);
@@ -1899,7 +1924,7 @@ mod tests {
         ])
         .await;
         let error = super::Edge::for_test(server.url.clone())
-            .get_json_retried::<serde_json::Value>("/api/v1/admin/status", super::Backoff::new())
+            .get_json::<serde_json::Value>("/api/v1/admin/status")
             .await
             .expect_err("budget exhausted");
         assert!(error.to_string().contains("/api/v1/admin/status"));
@@ -1924,10 +1949,7 @@ mod tests {
             ])
             .await;
             let error = super::Edge::for_test(server.url.clone())
-                .get_json_retried::<serde_json::Value>(
-                    "/api/v1/admin/dispatch-cap",
-                    super::Backoff::new(),
-                )
+                .get_json::<serde_json::Value>("/api/v1/admin/dispatch-cap")
                 .await
                 .expect_err("permanent failure");
             assert!(error.to_string().contains(expected), "{error}");

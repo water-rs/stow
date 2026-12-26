@@ -621,7 +621,7 @@ impl Watch {
         now: OffsetDateTime,
     ) -> stow_types::error::Result<WatchFrame> {
         let (scheduler, refresh) = tokio::join!(
-            edge.get_json_retried::<SchedulerStatus>(SCHEDULER_STATUS_PATH, Backoff::new()),
+            edge.get_json::<SchedulerStatus>(SCHEDULER_STATUS_PATH),
             self.github_refresh(token, base, now),
         );
         let scheduler = scheduler?;
