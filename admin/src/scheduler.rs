@@ -138,17 +138,17 @@ impl PreservedSettings {
         // graph-backed probes; if it succeeds, preserve `memory_line`
         // even when the graph itself cannot wake.
         let Ok(memory) = edge
-            .get_json::<MemoryLines>("/api/v1/admin/memory-line")
+            .get_json_once::<MemoryLines>("/api/v1/admin/memory-line")
             .await
         else {
             return Self::default();
         };
         let (rate, cap, release, min_cli, cost_budget) = futures_util::join!(
-            edge.get_json::<DispatchRate>("/api/v1/admin/dispatch-rate"),
-            edge.get_json::<DispatchCaps>("/api/v1/admin/dispatch-cap"),
-            edge.get_json::<ReleasePriority>("/api/v1/admin/release-priority"),
-            edge.get_json::<MinCliVersion>("/api/v1/admin/min-cli-version"),
-            edge.get_json::<CostBudget>("/api/v1/admin/cost-budget"),
+            edge.get_json_once::<DispatchRate>("/api/v1/admin/dispatch-rate"),
+            edge.get_json_once::<DispatchCaps>("/api/v1/admin/dispatch-cap"),
+            edge.get_json_once::<ReleasePriority>("/api/v1/admin/release-priority"),
+            edge.get_json_once::<MinCliVersion>("/api/v1/admin/min-cli-version"),
+            edge.get_json_once::<CostBudget>("/api/v1/admin/cost-budget"),
         );
         Self {
             memory_line: memory.setting.map(|s| s.lines),

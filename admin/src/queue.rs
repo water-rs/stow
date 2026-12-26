@@ -312,7 +312,9 @@ async fn migrate_scripts(
     // Bound simultaneous graph reads. Ordered buffering retains request order.
     let previews: Vec<ScriptMigrationReport> =
         futures_util::stream::iter(ids.iter().map(|id| async move {
-            edge.post_json(
+            // Only this empty projection is a read. A handoff may already
+            // have committed if the connection closes before its reply.
+            edge.post_json_retried(
                 path,
                 &ScriptMigration {
                     published: None,
@@ -320,6 +322,7 @@ async fn migrate_scripts(
                     split: None,
                     replacement: None,
                 },
+                stow_types::transient::Backoff::new(),
             )
             .await
         }))
@@ -764,6 +767,39 @@ pub fn selector_path(selector: &QueueSelector) -> stow_types::error::Result<Stri
 /// The queue display name of a task id: its leading 12 hex chars.
 fn short_id(task_id: &str) -> String {
     task_id.chars().take(12).collect()
+}
+
+#[tokio::test]
+async fn interrupted_script_preview_retries_without_a_handoff() {
+    use crate::test_server::{Loopback, Step};
+    let server = Loopback::start(vec![
+        Step::Stall {
+            status: 200,
+            body: r#"{"consumers":["#,
+            content_length: 64,
+        },
+        Step::Respond {
+            status: 200,
+            retry_after: None,
+            body: r#"{"consumers":["parent"],"retained":[]}"#,
+        },
+    ])
+    .await;
+    let version = stow_types::identity::WireRustcVersion::parse("1.100.1".to_owned()).unwrap();
+    let rows = migrate_scripts(
+        &Edge::for_test(server.url.clone()),
+        vec!["dependency".to_owned()],
+        &version,
+        false,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].consumers, ["parent"]);
+    assert!(!rows[0].applied);
+    assert_eq!(server.join().await.len(), 2);
 }
 
 #[cfg(test)]
