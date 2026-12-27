@@ -1229,30 +1229,17 @@ fn semantic_candidate_honours_consumer(
     candidate: &SemanticCacheCandidate,
     loaded: &CachedArtifactBundle,
 ) -> stow_types::error::Result<bool> {
-    let candidate_native = if loaded.provenance == ArtifactProvenance::Remote {
-        Some(stow_types::upload_plan::BuildScriptInputs::of(
-            loaded.native.as_deref(),
-        ))
-    } else {
-        None
-    };
-    let build_script = if let Some(own) = request
-        .build_script_of_same_build(&candidate.row.crate_version, &candidate.row.features_json)
-    {
-        if let Some(ref bundle_inputs) = candidate_native
-            && !bundle_inputs.exact_matches(own)
-        {
+    let build_script = match request.semantic_script(
+        &candidate.row.crate_version,
+        &candidate.row.features_json,
+        loaded.provenance,
+        loaded.native.as_deref(),
+    ) {
+        Ok(inputs) => inputs,
+        Err(reason) => {
+            tracing::debug!(%reason, "rejecting cached semantic candidate");
             return Ok(false);
         }
-        std::borrow::Cow::Borrowed(own)
-    } else {
-        let candidate_build_script = candidate_native.unwrap_or_else(|| {
-            stow_types::upload_plan::BuildScriptInputs::of(loaded.native.as_deref())
-        });
-        if !candidate_build_script.superset_honours(&request.build_script) {
-            return Ok(false);
-        }
-        std::borrow::Cow::Owned(candidate_build_script)
     };
     request.candidate_honours_consumer(
         &crate::fetch::SemanticCandidate {

@@ -4409,18 +4409,13 @@ checksum = "33"
             .expect("append archive entry");
     }
 
-    /// A crate with a build script must compile inside the phase sandbox.
-    ///
-    /// One sandboxed `cargo build` over the probe crate rooted at `root` —
-    /// the same shape `run_sandboxed_phase` drives, minus the capture
-    /// drain. `cargo_args` follow `build --offline --quiet`; `extra_env`
-    /// lands on the command after `msvc`'s entries.
-    async fn cargo_build_probe_output(
+    /// Run one offline phase inside the sandbox without the capture drain.
+    async fn cargo_probe_output(
         root: &Path,
         target_dir: &Path,
         msvc: &super::MsvcToolchain,
         target: &str,
-        cargo_args: &[&str],
+        (phase, cargo_args): (CargoSubcommand, &[&str]),
         extra_env: &[(String, String)],
         cargo_home: &Path,
     ) -> std::process::Output {
@@ -4463,7 +4458,7 @@ checksum = "33"
 
         let mut command = sandbox
             .command("cargo")
-            .args(["build", "--offline", "--quiet"])
+            .args([phase.as_str(), "--offline", "--quiet"])
             .args(cargo_args.iter().copied())
             // The phase command pins both, and cargo then ignores what
             // the cargo home configures for them. With no shim to name,
@@ -4497,7 +4492,7 @@ checksum = "33"
         for (key, value) in extra_env {
             command = command.env(key, value);
         }
-        command.output().await.expect("sandboxed cargo build")
+        command.output().await.expect("sandboxed cargo phase")
     }
 
     async fn cargo_build_probe(
@@ -4509,8 +4504,14 @@ checksum = "33"
         extra_env: &[(String, String)],
         cargo_home: &Path,
     ) {
-        let output = cargo_build_probe_output(
-            root, target_dir, msvc, target, cargo_args, extra_env, cargo_home,
+        let output = cargo_probe_output(
+            root,
+            target_dir,
+            msvc,
+            target,
+            (CargoSubcommand::Build, cargo_args),
+            extra_env,
+            cargo_home,
         )
         .await;
         assert!(
@@ -4592,12 +4593,12 @@ checksum = "33"
             let host = host_triple();
             let msvc = super::MsvcToolchain::resolve(&host).expect("MSVC toolchain");
             let cargo_home = cargo_home().expect("cargo home");
-            let output = cargo_build_probe_output(
+            let output = cargo_probe_output(
                 root,
                 target_dir.path(),
                 &msvc,
                 &host,
-                &[],
+                (CargoSubcommand::Build, &[]),
                 &[],
                 &cargo_home,
             )
@@ -4827,6 +4828,99 @@ checksum = "33"
             ),
             ["VisualStudioVersion"]
         );
+    }
+
+    /// The check and metadata replay build the same native dependency in
+    /// independent Cargo directories. Use the builder's locked dependency
+    /// offline, including its generated headers, objects and static archives.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn arm64_replay_preserves_native_dependency_inputs() {
+        use stow_types::upload_plan::BuildScriptInputs;
+        const TARGET: &str = "aarch64-pc-windows-msvc";
+        let cargo_home = cargo_home().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        let lock =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock"))
+                .unwrap();
+        let packages = toml::from_str::<toml::Table>(&lock).unwrap();
+        let versions: Vec<_> = packages["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["name"].as_str() == Some("aws-lc-sys"))
+            .map(|p| p["version"].as_str().unwrap())
+            .collect();
+        let [version] = versions.as_slice() else {
+            panic!("expected one locked aws-lc-sys version")
+        };
+        let manifest = serde_json::json!({
+            "package": {"name": "native-replay", "version": "0.0.0", "edition": "2024"},
+            "dependencies": {"aws-lc-sys": {
+                "version": format!("={version}"), "default-features": false, "features": ["prebuilt-nasm"]
+            }}
+        });
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), toml::to_string(&manifest).unwrap()).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "extern crate aws_lc_sys;").unwrap();
+        let run_dir = TempDir::new().unwrap();
+        let msvc = super::MsvcToolchain::resolve(TARGET).unwrap();
+        let capture = async |parent: &Path| {
+            let dir = phase_target_dir(parent, CargoSubcommand::Check, CargoInvocation::Task);
+            std::fs::create_dir_all(&dir).unwrap();
+            let output = cargo_probe_output(
+                root,
+                &dir,
+                &msvc,
+                TARGET,
+                (
+                    CargoSubcommand::Check,
+                    &["--target", TARGET, "--release", "--message-format=json"],
+                ),
+                &[],
+                &cargo_home,
+            )
+            .await;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let script = cargo_metadata::Message::parse_stream(output.stdout.as_slice())
+                .find_map(|message| match message.unwrap() {
+                    cargo_metadata::Message::BuildScriptExecuted(script)
+                        if script
+                            .package_id
+                            .repr
+                            .ends_with(&format!("#aws-lc-sys@{version}")) =>
+                    {
+                        Some(script)
+                    }
+                    _ => None,
+                })
+                .expect("native build script");
+            let dirs = script
+                .linked_paths
+                .iter()
+                .filter_map(|p| p.as_str().strip_prefix("native=").map(PathBuf::from))
+                .collect::<Vec<_>>();
+            let inputs = stow_types::native_capture::compiler_inputs(
+                "aws_lc_sys",
+                Some(script.out_dir.as_std_path()),
+                &dirs,
+                Some(root),
+            )
+            .unwrap();
+            let inputs = BuildScriptInputs::of(inputs.as_ref());
+            assert!(!inputs.generated.is_empty() && !inputs.archives.is_empty());
+            inputs
+        };
+        smol::block_on(async {
+            let regular = capture(run_dir.path()).await;
+            let replay = capture(&run_dir.path().join("verify")).await;
+            assert_eq!(regular.exact_mismatch(&replay), None);
+        });
     }
 
     /// What a cross `-windows-msvc` task sees inside the phase sandbox.
