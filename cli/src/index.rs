@@ -649,6 +649,47 @@ impl SliceFetches {
         .cloned()
     }
 
+    // Fetches run outside the wrapper loader. A table build or another
+    // driver can win while we await the registry, so select the committed
+    // manifest only after joining the same per-slice install queue.
+    async fn install(
+        &self,
+        config: &StowConfig,
+        key: SliceKey,
+        candidate: IndexSlice,
+    ) -> Result<IndexSlice, SliceFetchError> {
+        let Some(held) = &self.held else {
+            return Ok(candidate);
+        };
+        let loader = held.loader(&key);
+        let _guard = loader.lock().await;
+        let dir = slice_dir(config, &key.1, &key.2)?;
+        let selected = if let Some(pointer) = read_pointer(&dir).await? {
+            if pointer.names(&candidate) {
+                candidate
+            } else if let Some(entry) = held.get(&key)
+                && pointer.names(&entry.slice)
+            {
+                return Ok(entry.slice);
+            } else {
+                load_cached(&dir, IndexChannel::Live, None)
+                    .await?
+                    .ok_or_else(|| {
+                        stow_types::stow_error!(
+                            "replacement index slice {} is unavailable",
+                            dir.display()
+                        )
+                    })?
+            }
+        } else if candidate.manifest_digest.is_none() {
+            candidate
+        } else {
+            empty_slice(&key.1, &key.2, IndexChannel::Live, None)?
+        };
+        held.hold(key, selected.clone());
+        Ok(selected)
+    }
+
     /// [`ensure_slice`], memoized: concurrent callers for one slice share
     /// the one fetch, and fetches of different slices run side by side.
     ///
@@ -705,10 +746,7 @@ impl SliceFetches {
                     && pointer.names(&decoded)
                 {
                     if pointer_is_fresh(pointer, config.index_refresh_interval) {
-                        if let Some(held) = &self.held {
-                            held.hold(key.clone(), decoded.clone());
-                        }
-                        return Ok(decoded);
+                        return self.install(config, key, decoded).await;
                     }
                     if reusable_for_confirm.is_none() && !config.index_refresh_interval.is_zero() {
                         reusable_for_confirm = Some(decoded);
@@ -726,10 +764,7 @@ impl SliceFetches {
                 reusable_for_confirm.as_ref(),
             )
             .await?;
-            if let Some(held) = &self.held {
-                held.hold(key.clone(), slice.clone());
-            }
-            Ok(slice)
+            self.install(config, key, slice).await
         })
         .await
         .cloned()
@@ -3063,6 +3098,85 @@ mod tests {
             .expect("v2 slice");
         assert!(!Arc::ptr_eq(&first, &reloaded));
         assert!(reloaded.exact_rows("2222222222222222").next().is_some());
+    }
+
+    #[tokio::test]
+    async fn late_driver_waits_for_wrapper_and_keeps_replacement_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        let key = slice_key(&config, TARGET, RUSTC);
+        let held = HeldSlices::default();
+        let driver = SliceFetches::backed_by(held.clone());
+        let old = test_index(vec![test_row("1111111111111111")]);
+        write_cached_test_slice(&config, TARGET, RUSTC, &old)
+            .await
+            .unwrap();
+        let stale = cached_slice(&config, TARGET, RUSTC).await.unwrap().unwrap();
+
+        let loader = held.loader(&key);
+        let wrapper = loader.lock().await;
+        let mut late = std::pin::pin!(driver.install(&config, key.clone(), stale));
+        assert!(futures_util::poll!(&mut late).is_pending());
+        let digest = write_cached_test_slice(&config, TARGET, RUSTC, &test_index(vec![]))
+            .await
+            .unwrap();
+        let replacement = cached_slice(&config, TARGET, RUSTC).await.unwrap().unwrap();
+        let table = Arc::new(SliceIndex::new(replacement));
+        held.hold_indexed(key.clone(), table.clone());
+        drop(wrapper);
+
+        let selected = late.await.unwrap();
+        assert_eq!(selected.manifest_digest, Some(digest));
+        assert_eq!(
+            selected.index.rows,
+            [] as [stow_types::index::ArtifactIndexRow; 0]
+        );
+        assert!(Arc::ptr_eq(
+            &table,
+            &held.get(&key).unwrap().indexed.unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn late_driver_follows_disk_replacement_and_retirement() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        let key = slice_key(&config, TARGET, RUSTC);
+        let held = HeldSlices::default();
+        let driver = SliceFetches::backed_by(held.clone());
+        let old = test_index(vec![test_row("1111111111111111")]);
+        write_cached_test_slice(&config, TARGET, RUSTC, &old)
+            .await
+            .unwrap();
+        let stale = held
+            .cached_slice(&config, TARGET, RUSTC)
+            .await
+            .unwrap()
+            .unwrap();
+        let digest = write_cached_test_slice(&config, TARGET, RUSTC, &test_index(vec![]))
+            .await
+            .unwrap();
+        let selected = driver.install(&config, key.clone(), stale).await.unwrap();
+        assert_eq!(selected.manifest_digest.as_ref(), Some(&digest));
+        assert_eq!(
+            selected.index.rows,
+            [] as [stow_types::index::ArtifactIndexRow; 0]
+        );
+        assert!(!held.replaced(&key, Some(&digest)));
+
+        let dir = slice_dir(&config, TARGET, RUSTC).unwrap();
+        assert!(
+            retire_pointer(&dir, read_pointer(&dir).await.unwrap())
+                .await
+                .unwrap()
+        );
+        let retired = driver
+            .install(&config, key.clone(), selected)
+            .await
+            .unwrap();
+        assert!(retired.manifest_digest.is_none());
+        assert!(held.replaced(&key, Some(&digest)));
+        assert!(held.get(&key).unwrap().slice.manifest_digest.is_none());
     }
 
     /// `HeldSlices::cached_slice` decodes once per on-disk `manifest_digest`
