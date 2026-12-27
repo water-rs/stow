@@ -2680,8 +2680,8 @@ fn phase_target_dir(
         CargoInvocation::Explicit => "-target",
         CargoInvocation::ExplicitCompileTime => "-target-compile-time",
     };
-    // Replay in a fresh sibling with the same path width. Adding a directory
-    // changes MSVC archive layout even when every input object is identical.
+    // Replay in a fresh sibling with the same path width. The cc crate
+    // batches MSVC archive members by absolute object path length.
     let pass = if metadata_replay { "replay" } else { "target" };
     run_dir.join(format!("{pass}-{}{suffix}", phase.as_str()))
 }
@@ -4897,33 +4897,42 @@ checksum = "33"
         }
     }
 
-    /// The check and metadata replay build the same native dependency in
-    /// independent Cargo directories. Use the builder's locked dependency
-    /// offline, including its generated headers, objects and static archives.
+    // The incident's cc passes relative object names to lib.exe but still
+    // divides batches by absolute path length. Pin both ends of that build
+    // edge independently of the builder workspace's own dependency graph.
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn arm64_replay_preserves_native_dependency_inputs() {
+        let (original, replay) = native_replay_inputs("0.47.0", "1.13.0");
+        assert_eq!(original.exact_mismatch(&replay), None);
+    }
+
+    // Before cc switched to relative names, even two equal-width roots
+    // changed the archive. Those bytes must still prevent a cache hit.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn arm64_replay_rejects_absolute_archive_member_paths() {
+        let (original, replay) = native_replay_inputs("0.45.0", "1.4.7");
+        assert!(!original.exact_matches(&replay));
+        assert_ne!(original.archives, replay.archives);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn native_replay_inputs(
+        version: &str,
+        cc: &str,
+    ) -> (
+        stow_types::upload_plan::BuildScriptInputs,
+        stow_types::upload_plan::BuildScriptInputs,
+    ) {
         use stow_types::upload_plan::BuildScriptInputs;
         const TARGET: &str = "aarch64-pc-windows-msvc";
         let cargo_home = cargo_home().unwrap();
         let workspace = TempDir::new().unwrap();
         let root = workspace.path();
-        let lock =
-            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock"))
-                .unwrap();
-        let packages = toml::from_str::<toml::Table>(&lock).unwrap();
-        let versions: Vec<_> = packages["package"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|p| p["name"].as_str() == Some("aws-lc-sys"))
-            .map(|p| p["version"].as_str().unwrap())
-            .collect();
-        let [version] = versions.as_slice() else {
-            panic!("expected one locked aws-lc-sys version")
-        };
         let manifest = serde_json::json!({
             "package": {"name": "native-replay", "version": "0.0.0", "edition": "2024"},
+            "build-dependencies": {"cc": format!("={cc}")},
             "dependencies": {"aws-lc-sys": {
                 "version": format!("={version}"), "default-features": false, "features": ["prebuilt-nasm"]
             }}
@@ -4931,6 +4940,23 @@ checksum = "33"
         std::fs::create_dir(root.join("src")).unwrap();
         std::fs::write(root.join("Cargo.toml"), toml::to_string(&manifest).unwrap()).unwrap();
         std::fs::write(root.join("src/lib.rs"), "extern crate aws_lc_sys;").unwrap();
+        let fetched = std::process::Command::new("cargo")
+            .args(["fetch", "--target", TARGET])
+            .current_dir(root)
+            .env("CARGO_HOME", &cargo_home)
+            .status()
+            .expect("fetch the native replay fixture");
+        assert!(fetched.success());
+        let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+        let packages = toml::from_str::<toml::Table>(&lock).unwrap();
+        let archivers: Vec<_> = packages["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["name"].as_str() == Some("cc"))
+            .map(|p| p["version"].as_str().unwrap())
+            .collect();
+        assert_eq!(archivers, [cc]);
         let run_dir = TempDir::new().unwrap();
         let msvc = super::MsvcToolchain::resolve(TARGET).unwrap();
         let capture = async |parent: &Path, repeat| {
@@ -4992,10 +5018,9 @@ checksum = "33"
             let original = capture(run_dir.path(), false).await;
             let replay = capture(run_dir.path(), true).await;
             assert_ne!(original.0, replay.0);
-            assert_eq!(original.1.exact_mismatch(&replay.1), None);
-            let nested = capture(&run_dir.path().join("verify"), false).await;
-            check_archive_control(&original, &nested);
-        });
+            check_archive_control(&original, &replay);
+            (original.1, replay.1)
+        })
     }
 
     /// What a cross `-windows-msvc` task sees inside the phase sandbox.
