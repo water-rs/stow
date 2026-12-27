@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.2](https://github.com/water-rs/stow/compare/v0.33.1...v0.33.2) - 2026-12-27
+
+### Fixed
+
+- *(ci)* replay metadata in an independent sibling of equal path width
+- *(ci)* identify divergent native inputs without exposing build-script values
+
+### Other
+
+- Merge pull request #2383 from water-rs/fix/native-replay
+- *(ci)* exercise the incident archiver and reject absolute member paths
+- *(ci)* locate the first byte range changed by native metadata replay
+- *(admin)* verify each live slice once per script migration
+
 ## [0.33.1](https://github.com/water-rs/stow/compare/v0.33.0...v0.33.1) - 2026-12-27
 
 ### Fixed
