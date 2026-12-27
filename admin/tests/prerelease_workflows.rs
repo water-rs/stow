@@ -358,6 +358,10 @@ fn index_publish_workflow_guards_provisional_promotion_and_respin() {
                 .then(|| (i, at(s, "if").map_or_default(scalar), run))
         })
         .collect();
+    let (refresh, reconcile_runs) = reconcile_runs.split_first().expect("local macro refresh");
+    assert_eq!(refresh.1, "inputs.refresh_local_programs");
+    assert!(refresh.2.contains("--refresh-local-programs"));
+    assert!(!refresh.2.contains("--provisional"));
     assert_eq!(reconcile_runs.len(), 2);
     assert!(reconcile_runs[0].0 < export_i);
     assert!(reconcile_runs[1].0 > publish_i);

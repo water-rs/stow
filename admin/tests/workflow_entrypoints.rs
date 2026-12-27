@@ -2280,6 +2280,28 @@ fn index_publish_reconciles_after_the_publish_under_full() {
                 .is_some_and(|r| r.contains("stow-admin index reconcile"))
         })
         .collect();
+    let (refresh, reconcile_steps) = reconcile_steps.split_first().expect("local macro refresh");
+    assert_eq!(
+        refresh.1.if_cond.as_deref(),
+        Some("inputs.refresh_local_programs")
+    );
+    assert!(
+        refresh
+            .1
+            .run
+            .as_deref()
+            .unwrap()
+            .contains("--refresh-local-programs")
+    );
+    for name in [
+        "Resolve the rustc the export scopes to",
+        "Promote or discard provisional pre-release slices",
+        "Export every index slice in one pass",
+        "Publish and sign each changed slice",
+    ] {
+        let (_, gate) = index_publish_step(&steps, name);
+        assert!(gate.contains("!inputs.refresh_local_programs"), "{name}");
+    }
     assert_eq!(
         reconcile_steps.len(),
         2,
