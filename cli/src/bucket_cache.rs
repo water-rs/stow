@@ -554,6 +554,33 @@ pub struct BucketArtifactManifest {
     pub outputs: Vec<ArtifactBundleFile>,
 }
 
+impl BucketArtifactManifest {
+    // A concurrent writer can win the slot before installation or replace it
+    // between the write and read leases. Check the leased entry itself.
+    fn matches_leased_entry(&self, entry: &CachedArtifactBundle) -> bool {
+        entry.provenance == crate::artifact_cache::ArtifactProvenance::Local
+            && entry.rustc_version == self.rustc_version
+            && entry.rustc_vv == self.rustc_vv
+            && entry.target == self.target
+            && entry.local_fingerprint == self.local_fingerprint
+            && entry.compile_key == self.compile_key
+            && entry.crate_name == self.crate_name
+            && entry.crate_version == self.crate_version
+            && entry.c_metadata == self.c_metadata
+            && entry.features_json == self.features_json
+            && entry.dependency_c_metadata_json == self.dependency_c_metadata_json
+            && entry.dependency_compile_keys_json == self.dependency_compile_keys_json
+            && entry.dependency_instances_json == self.dependency_instances_json
+            && entry.env_deps == self.env_deps
+            && entry.diagnostics == self.diagnostics
+            && entry.profile == self.profile
+            && entry.emit == self.emit
+            && entry.kind == self.kind
+            && entry.crate_types == self.crate_types
+            && entry.outputs == self.outputs
+    }
+}
+
 /// Whether a bucket artifact with required glibc floor `min_glibc` may be
 /// served on this host. On Linux, any declared or measured floor requires a
 /// known host glibc at least as new (`host >= req`); if the host glibc is
@@ -637,7 +664,13 @@ impl StagedBucketRustArtifact {
             outputs: &manifest.outputs,
             size_bytes: self.size_bytes,
         };
-        let installed = install_staged_bucket_entry(config, self.staged, &input).await?;
+        let installed = install_staged_bucket_entry(config, self.staged, &input)
+            .await?
+            .filter(|entry| {
+                entry.min_glibc == input.min_glibc
+                    && entry.reach == input.reach
+                    && manifest.matches_leased_entry(entry)
+            });
         if installed.is_some() {
             tracing::debug!(
                 key = %self.object_key,
@@ -4341,6 +4374,55 @@ mod tests {
         .await
         .expect("check L1 entry")
         .is_some()
+    }
+
+    #[tokio::test]
+    async fn a_bucket_install_only_serves_the_validated_winner() {
+        let storage = InMemoryStorage::new();
+        let dep = "1111aaaa2222bbbb";
+        let consumer = "3333cccc4444dddd";
+        publish_dep_and_consumer_on_machine_a(&storage, dep, consumer).await;
+        let (_dir, config, _lease) =
+            prepared_shared_machine(&storage, BucketCacheConfig::for_bucket("shared")).await;
+        let stage = async |key| {
+            stage_rust_artifact(
+                &config,
+                CacheTier::Local,
+                &git_source(),
+                &FetchRequest {
+                    target: TEST_TARGET,
+                    rustc_version: TEST_RUSTC,
+                    c_metadata: key,
+                },
+                TEST_LOCAL_FP,
+                TEST_RUSTC_VV,
+                None,
+                &InvocationEnv::default(),
+            )
+            .await
+            .unwrap()
+            .expect("stage the shared artifact")
+        };
+        for key in [dep, consumer] {
+            let mut conflict = stage(key).await;
+            let matching = stage(key).await;
+            let winner = stage(key).await.install(&config).await.unwrap().unwrap();
+            let instance = winner.instance();
+            drop(winner);
+            if key == dep {
+                conflict.manifest.outputs[0].sha256 = "0".repeat(64);
+            } else {
+                let mut bindings: Vec<crate::artifact_cache::DependencyInstanceIdentity> =
+                    serde_json::from_str(&conflict.manifest.dependency_instances_json).unwrap();
+                bindings[0].instance = "0".repeat(64);
+                conflict.manifest.dependency_instances_json =
+                    serde_json::to_string(&bindings).unwrap();
+                assert_eq!(conflict.instance(), instance);
+            }
+            assert!(conflict.install(&config).await.unwrap().is_none());
+            let retained = matching.install(&config).await.unwrap().unwrap();
+            assert_eq!(retained.instance(), instance);
+        }
     }
 
     /// Issue #1881 (Part A.4): a remote bucket artifact that fails semantic or
