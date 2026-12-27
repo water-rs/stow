@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0](https://github.com/water-rs/stow/compare/types/v0.35.2...types/v0.36.0) - 2026-12-27
+
+### Added
+
+- *(types)* [**breaking**] bind conflicting Rust metadata to repeated compiler units
+- *(types)* [**breaking**] verify embedded Cargo output paths from published bytes
+- *(stow-types)* [**breaking**] bind conflicting generated inputs to verified task records
+
+### Fixed
+
+- *(ci)* verify conflicting inputs from repeated captures of one compile key
+- *(index)* prevent local proc macros from resurfacing through older bundles
+- *(stow-types)* [**breaking**] capture the native archives selected by the compiler
+- *(stow-types)* [**breaking**] gate consumers of signed local proc macros by task identity
+- *(stow-cli)* [**breaking**] apply signed task evidence before serving or recording a unit
+- *(types)* match conflicting native captures before dispatch
+
+### Other
+
+- *(types)* [**breaking**] replace the final package exclusion with verified expansion evidence
+- *(types)* [**breaking**] use observed generated and native conflicts instead of package lists
+- *(types)* [**breaking**] retire the one-time local root split request
+- *(types)* [**breaking**] remove the compiler-specific package failure catalog
+- Merge pull request #2353 from water-rs/fix/capture-inputs
+
 ## [0.35.2](https://github.com/water-rs/stow/compare/types/v0.35.1...types/v0.35.2) - 2026-12-25
 
 ### Fixed

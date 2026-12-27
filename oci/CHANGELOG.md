@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0](https://github.com/water-rs/stow/compare/oci/v0.35.2...oci/v0.36.0) - 2026-12-27
+
+### Added
+
+- *(stow-types)* [**breaking**] bind conflicting generated inputs to verified task records
+
 ## [0.35.0](https://github.com/water-rs/stow/compare/oci/v0.34.1...oci/v0.35.0) - 2026-12-24
 
 ### Fixed
