@@ -30,6 +30,11 @@ name: Index publish
 on:
   workflow_dispatch:
     inputs:
+      refresh_local_programs:
+        description: "Refresh scheduler coverage from signed live slices containing local macros, without exporting or publishing"
+        required: false
+        default: false
+        type: boolean
       retain_prefix:
         description: "Only retain existing live bundles with this SHA-256 prefix (one-time, requires rustc_version and retain_writes)"
         required: false
@@ -112,7 +117,7 @@ jobs:
           VERSION: ${{ inputs.rustc_version }}
           PREFIX: ${{ inputs.retain_prefix }}
           WRITES: ${{ inputs.retain_writes }}
-          EXPORT: ${{ inputs.full || inputs.report || inputs.migrate_records }}
+          EXPORT: ${{ inputs.full || inputs.report || inputs.migrate_records || inputs.refresh_local_programs }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -156,9 +161,14 @@ jobs:
       - name: Refuse to sign under any identity but a release tag
         env:
           REF: ${{ github.ref }}
+          INVALID_REFRESH: ${{ inputs.refresh_local_programs && (inputs.full || inputs.report || inputs.migrate_records || inputs.rustc_version == '') }}
         run: |
           if [[ ! "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::index-publish signs under a release tag only; dispatched on $REF"
+            exit 1
+          fi
+          if [[ "$INVALID_REFRESH" == true ]]; then
+            echo "::error::refresh_local_programs requires only rustc_version"
             exit 1
           fi
       # A local action resolves from the workspace, so its directory has
@@ -187,6 +197,7 @@ jobs:
       # manual input takes the stable channel, the same resolution
       # preheat-cron.yml does.
       - name: Resolve the rustc the export scopes to
+        if: ${{ !inputs.refresh_local_programs }}
         env:
           INPUT_RUSTC: ${{ inputs.rustc_version }}
         run: |
@@ -216,7 +227,7 @@ jobs:
       # provisional row, clears the scheduler with a full empty report, and
       # dispatches `preheat-admin.yml` against static.rust-lang.org.
       - name: Promote or discard provisional pre-release slices
-        if: env.IS_PROVISIONAL != 'true'
+        if: "!inputs.refresh_local_programs && env.IS_PROVISIONAL != 'true'"
         env:
           REPORT: ${{ inputs.report }}
           STOW_EDGE_URL: ${{ vars.STOW_EDGE_URL }}
@@ -311,6 +322,15 @@ jobs:
         run: |
           set -euo pipefail
           stow-admin index migrate-records --rustc-version "$RUSTC_VERSION"
+      - name: Refresh local program coverage from signed live slices
+        if: inputs.refresh_local_programs
+        env:
+          STOW_EDGE_URL: ${{ vars.STOW_EDGE_URL }}
+          STOW_OIDC_AUDIENCE: ${{ vars.STOW_OIDC_AUDIENCE }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.rustc_version }}
+        run: stow-admin index reconcile --rustc-version "$VERSION" --refresh-local-programs
       # A published generation the scheduler never received — the report
       # of an earlier run failed, or that run died between a slice's
       # index and folded tags — is replayed, one delta per generation the
@@ -354,6 +374,7 @@ jobs:
       # scheduler's dependency gate learns servability from the publish
       # path itself, not from task completions.
       - name: Export every index slice in one pass
+        if: ${{ !inputs.refresh_local_programs }}
         env:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -378,6 +399,7 @@ jobs:
           cp "$out/new-records.json" "$RUNNER_TEMP/new-records.json"
           echo "export_dir=$out" >> "$GITHUB_ENV"
       - name: Publish and sign each changed slice
+        if: ${{ !inputs.refresh_local_programs }}
         env:
           # The dispatch input, not a runtime probe: `report` makes the
           # loop report each slice to the edge's scheduler gate; without

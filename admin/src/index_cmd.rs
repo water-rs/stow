@@ -354,6 +354,10 @@ pub struct IndexReportArgs {
 
 #[derive(Args)]
 pub struct IndexReconcileArgs {
+    /// Re-report live slices with local programs after the change to
+    /// their scheduler representation. Does not publish a new index.
+    #[arg(long, conflicts_with = "provisional")]
+    refresh_local_programs: bool,
     /// The rustc whose published slices are compared against the scheduler's.
     #[arg(long)]
     rustc_version: String,
@@ -3684,11 +3688,42 @@ async fn index_reconcile(edge: &Edge, args: IndexReconcileArgs) -> stow_types::e
     let history = PullContext::connect_in(&rustc_version, channel).await?;
     let held = held_slices(edge).await?;
     let published = published_slices(&history, &rustc_version).await?;
-    let summary = reconcile(edge, &history, published, &held).await?;
+    let summary = if args.refresh_local_programs {
+        refresh_local_programs(edge, &history, published, &held).await?
+    } else {
+        reconcile(edge, &history, published, &held).await?
+    };
     let line = serde_json::to_string(&summary)
         .map_err(|error| stow_error!("serialize index reconcile summary: {error}"))?;
     render::emit_line(&line);
     Ok(())
+}
+
+// A local program used to be reported as a downloadable shape. A delta
+// projects both its inputs under the current rules, so an unchanged
+// declaration never corrects that old shape. Replace the complete masks
+// for just the affected live slices under the publisher's per-rustc lock.
+async fn refresh_local_programs(
+    edge: &Edge,
+    history: &impl SliceHistory,
+    mut live: Vec<SliceManifest>,
+    held: &BTreeMap<(TargetTriple, WireRustcVersion), HeldSlice>,
+) -> stow_types::error::Result<IndexReconcileSummary> {
+    live.retain(|manifest| !manifest.index.local_programs.is_empty());
+    for manifest in &live {
+        let header = &manifest.index.header;
+        let key = (header.target.clone(), header.rustc_version.clone());
+        if !matches!(held.get(&key), Some(slice) if slice.generation == header.generation && slice.staged.is_none())
+        {
+            return Err(stow_error!(
+                "reconcile {} {} before refreshing local programs at generation {}",
+                header.target,
+                header.rustc_version,
+                header.generation
+            ));
+        }
+    }
+    reconcile(edge, history, live, &BTreeMap::new()).await
 }
 
 /// Replay every `live` slice the scheduler does not hold as published
@@ -5024,8 +5059,8 @@ mod tests {
     /// the store, is what a pass re-reads. And a second rustc's tags —
     /// its records, and its own folded/index pair — are never pulled by
     /// R's pass at all.
-    #[test]
-    fn a_local_program_is_folded_and_reported_without_a_bundle() {
+    #[tokio::test]
+    async fn a_local_program_is_folded_and_reported_without_a_bundle() {
         let mut row = record("aaaa1111");
         row.unit_shape.side = stow_types::public_cache::UnitSide::Host;
         row.unit_shape.kind = stow_types::public_cache::UnitKind::Linked;
@@ -5085,7 +5120,68 @@ mod tests {
         assert!(report_rows(&changed).is_err());
         assert_eq!(slice.folded, ["records-test"]);
         check_program_delta(&slice.index);
+        check_program_refresh(&slice.index).await;
         check_local_program_consumers(slice, old);
+    }
+
+    async fn check_program_refresh(index: &ArtifactIndex) {
+        let mut index = index.clone();
+        index.rows.push(record_to_index_row(&record("33333333")));
+        index.header.row_count = 1;
+        let generation = index.header.generation;
+        let key = (
+            index.header.target.clone(),
+            index.header.rustc_version.clone(),
+        );
+        let live = || {
+            vec![SliceManifest {
+                index: index.clone(),
+                previous: None,
+            }]
+        };
+        let history = FakeHistory::chain(Vec::new());
+        let server = crate::test_server::Loopback::start(Vec::new()).await;
+        let edge = Edge::for_test(server.url.clone());
+        let current = HeldSlice {
+            generation,
+            staged: None,
+        };
+        let held = BTreeMap::from([(key.clone(), current)]);
+        let unchanged = reconcile(&edge, &history, live(), &held).await.unwrap();
+        assert_eq!(unchanged.reports, 0);
+        for other in [
+            HeldSlice {
+                generation: generation + 1,
+                staged: None,
+            },
+            HeldSlice {
+                staged: Some(generation),
+                ..current
+            },
+        ] {
+            let stale = BTreeMap::from([(key.clone(), other)]);
+            assert!(
+                refresh_local_programs(&edge, &history, live(), &stale)
+                    .await
+                    .is_err()
+            );
+        }
+        let mut unaffected = live();
+        unaffected[0].index.local_programs.clear();
+        let skipped = refresh_local_programs(&edge, &history, unaffected, &held)
+            .await
+            .unwrap();
+        assert_eq!(skipped.reports, 0);
+        let summary = refresh_local_programs(&edge, &history, live(), &held)
+            .await
+            .unwrap();
+        assert_eq!((summary.full, summary.reports), (1, 1));
+        let requests = server.join().await;
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let expected = full_slice(&index).unwrap();
+        assert_eq!(expected.added.len(), 2);
+        assert_eq!(body["slices"], serde_json::json!([expected]));
     }
 
     fn check_program_delta(index: &ArtifactIndex) {
