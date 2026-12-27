@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.3](https://github.com/water-rs/stow/compare/v0.33.2...v0.33.3) - 2026-12-27
+
+### Fixed
+
+- *(stow-admin)* refresh scheduler coverage for signed local programs
+- *(ci)* retry signing when GHCR cannot see the just-pushed toolchain digest
+
+### Other
+
+- Merge pull request #2397 from water-rs/fix/script-codegen-profile
+- *(stow-build)* isolate each native replay fixture’s Cargo registry
+- *(admin)* check the signed refresh separately from both publish reconciliations
+
 ## [0.33.2](https://github.com/water-rs/stow/compare/v0.33.1...v0.33.2) - 2026-12-27
 
 ### Fixed
