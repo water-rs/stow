@@ -1372,8 +1372,15 @@ pub trait Conversation {
     /// # Errors
     ///
     /// Transport failures, a daemon failure, or a non-final answer variant.
-    fn dep_info_probed(&mut self, probed: DepInfoProbed) -> std::result::Result<Decision, String> {
-        match Conversation::exchange(self, &WrapperRequest::DepInfoProbed(probed))? {
+    fn dep_info_probed(
+        &mut self,
+        mut probe: impl FnMut() -> DepInfoProbed,
+    ) -> std::result::Result<Decision, String> {
+        let mut answer = Conversation::exchange(self, &WrapperRequest::DepInfoProbed(probe()))?;
+        if matches!(answer, Answer::RepeatExpansion) {
+            answer = Conversation::exchange(self, &WrapperRequest::DepInfoProbed(probe()))?;
+        }
+        match answer {
             Answer::Served(output) => Ok(Decision::Served(output)),
             Answer::Compile(command) => Ok(Decision::Compile {
                 executable: command.executable()?,
@@ -2032,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn conversation_handles_dep_info_probe_round_trip_and_rejects_second_probe() {
+    fn conversation_allows_one_expansion_repeat() {
         use std::ffi::{OsStr, OsString};
         use std::io::Write as _;
         use std::path::PathBuf;
@@ -2042,10 +2049,13 @@ mod tests {
         let (client, mut daemon_end) = loopback_pair();
         let server = std::thread::spawn(move || {
             let _hello = super::super::protocol::read_frame(&mut daemon_end).expect("hello");
-            let plan = super::super::protocol::read_frame(&mut daemon_end)
-                .expect("plan")
-                .decode::<super::WrapperRequest>()
-                .expect("decode plan");
+            let read = |stream: &mut _| {
+                super::super::protocol::read_frame(stream)
+                    .unwrap()
+                    .decode::<super::WrapperRequest>()
+                    .unwrap()
+            };
+            let plan = read(&mut daemon_end);
             assert!(matches!(plan, super::WrapperRequest::Plan(_)));
 
             let probe_reply =
@@ -2060,10 +2070,7 @@ mod tests {
                 .expect("encode probe");
             daemon_end.write_all(&probe_reply).expect("write probe");
 
-            let probed = super::super::protocol::read_frame(&mut daemon_end)
-                .expect("probed")
-                .decode::<super::WrapperRequest>()
-                .expect("decode probed");
+            let probed = read(&mut daemon_end);
             assert_eq!(
                 probed,
                 super::WrapperRequest::DepInfoProbed(super::DepInfoProbed {
@@ -2083,11 +2090,13 @@ mod tests {
             daemon_end.write_all(&served).expect("write served");
 
             // A second probe reply to `DepInfoProbed` must be rejected by the client.
-            let _probed2 = super::super::protocol::read_frame(&mut daemon_end)
-                .expect("probed2")
-                .decode::<super::WrapperRequest>()
-                .expect("decode probed2");
-            daemon_end.write_all(&probe_reply).expect("write bad probe");
+            let repeat =
+                super::encode(&super::Response::Answer(super::Answer::RepeatExpansion)).unwrap();
+            for _ in 0..2 {
+                let report = read(&mut daemon_end);
+                assert!(matches!(report, super::WrapperRequest::DepInfoProbed(_)));
+                daemon_end.write_all(&repeat).unwrap();
+            }
         });
 
         let mut stream = super::SyncWrapperStream::new(
@@ -2120,7 +2129,7 @@ mod tests {
         }
 
         let second = stream
-            .dep_info_probed(super::DepInfoProbed {
+            .dep_info_probed(|| super::DepInfoProbed {
                 mir_digest: None,
                 dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
                 error: None,
@@ -2132,7 +2141,7 @@ mod tests {
         }
 
         let rejected = stream
-            .dep_info_probed(super::DepInfoProbed {
+            .dep_info_probed(|| super::DepInfoProbed {
                 mir_digest: None,
                 dep_info: None,
                 error: Some("err".to_owned()),

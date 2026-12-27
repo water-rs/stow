@@ -607,7 +607,11 @@ impl<O: Origin> Session<O> {
     /// no map, every cache layer off and the identity trace — which wants
     /// the full decision's probes — never rule a unit out.
     async fn serve_map_rules_out(&self, parsed: &rustc_args::ParsedRustcArgs) -> bool {
+        // A cold registry unit can still need sandboxed expansion evidence
+        // for local storage. Resolve its actual extern instances before
+        // taking the fast path, including re-exported macros.
         if self.ctx.cache.is_off()
+            || (self.ctx.cache.local_crates_io && !parsed.extern_crates.is_empty())
             || self.env_cache.config().is_some_and(|config| {
                 config.switches.identity_trace.is_some() || config.bucket_syncs_local_crates_io()
             })
@@ -994,6 +998,21 @@ impl<O: Origin> Handler for Session<O> {
         pending.capture_diagnostics
     }
 
+    fn expansion_to_verify(pending: &Self::Pending) -> Option<[u8; 32]> {
+        match pending.discovered.as_ref()?.evidence {
+            crate::dep_info::InputEvidence::Expanded(digest) if pending.capture_diagnostics => {
+                Some(digest)
+            }
+            _ => None,
+        }
+    }
+
+    fn discard_expansion(pending: &mut Self::Pending) {
+        tracing::debug!(crate_name = ?pending.parsed.as_ref().map(|p| &p.crate_name), "macro expansion did not repeat, skipping local cache");
+        pending.capture_diagnostics = false;
+        pending.discovered = None;
+    }
+
     async fn before_compile_receipt(self: &Arc<Self>, pending: &Self::Pending, success: bool) {
         if !success {
             return;
@@ -1050,8 +1069,8 @@ impl<O: Origin> Handler for Session<O> {
         probed: DepInfoProbed,
     ) -> Decision<Self::Pending> {
         let probed_dep_info = match (probed.dep_info, probed.error) {
-            (Some(content), _) => crate::ProbedDepInfo::Content(content, probed.mir_digest),
-            (None, Some(error)) => crate::ProbedDepInfo::Failed(error),
+            (Some(content), None) => crate::ProbedDepInfo::Content(content, probed.mir_digest),
+            (_, Some(error)) => crate::ProbedDepInfo::Failed(error),
             (None, None) => crate::ProbedDepInfo::Failed(
                 "wrapper dep-info probe returned neither content nor error".to_owned(),
             ),

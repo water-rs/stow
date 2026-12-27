@@ -1052,6 +1052,15 @@ async fn finish_rustc_compile(
                         )
                         .await,
                     );
+                    if !parsed.is_proc_macro()
+                        && !env_cache
+                            .macro_free
+                            .requires_expansion(&build.dependencies.externs)
+                    {
+                        env_cache
+                            .macro_free
+                            .record(&build.identity.c_metadata, build.instance());
+                    }
                     artifact = Some(build);
                 }
                 // A dependency whose bookkeeping genuinely never landed —
@@ -1894,8 +1903,8 @@ fn run_decided(
             args,
             temp_dir,
         } => {
-            let probed =
-                match dep_info::run_dep_info_probe_in_wrapper(&executable, &args, &temp_dir) {
+            let probe =
+                || match dep_info::run_dep_info_probe_in_wrapper(&executable, &args, &temp_dir) {
                     Ok((dep_info, mir_digest)) => daemon::wrapper::DepInfoProbed {
                         mir_digest,
                         dep_info: Some(dep_info),
@@ -1908,7 +1917,7 @@ fn run_decided(
                     },
                 };
             connection
-                .dep_info_probed(probed)
+                .dep_info_probed(probe)
                 .map_err(|error| stow_types::stow_error!("{error}"))?
         }
     };
@@ -1961,6 +1970,19 @@ async fn decide_public_unit(
     // local-only unit was diverted before it (stow#788).
     let exact_public_cache_allowed = exact_public_cache_allowed(parsed, ctx).await;
     if must_build_locally(parsed, &env.target, ctx.local_marks.as_deref()) {
+        // A local dependency precludes serving this unit but its compile can
+        // still populate the local tier. Collect the same evidence as a miss.
+        let discovered = if env.requires_expansion && env.env_base.config.cache.local_crates_io {
+            match env
+                .local_fingerprint(parsed, invocation_env, probed_dep_info)
+                .await
+            {
+                Ok(inputs) => inputs.and_then(|(_, inputs)| inputs.cloned()),
+                Err(probe) => return Outcome::NeedDepInfoProbe(probe),
+            }
+        } else {
+            None
+        };
         record_unit_outcome(
             &env.env_base.config,
             parsed,
@@ -1977,7 +1999,7 @@ async fn decide_public_unit(
             Some(env.target.as_str()),
             ctx.local_marks.as_deref(),
             invocation_env,
-            None,
+            discovered,
         );
     }
     serve_or_compile(
@@ -2772,6 +2794,7 @@ struct WrapperEnvironment<'a> {
     /// lookup so exact local/prefetched cache hits avoid hashing `OUT_DIR`
     /// and scanning package sources for non-additive features.
     semantic_request: tokio::sync::OnceCell<Option<Box<fetch::SemanticFetchRequest>>>,
+    requires_expansion: bool,
     /// Decoupled local/bucket fingerprint (plus optional `OUT_DIR` dep-info
     /// discovery for build-script-bearing crates.io units), initialized lazily
     /// only when a `local-crates-io/` or remote-bucket lookup is reached so
@@ -2856,49 +2879,32 @@ impl WrapperEnvironment<'_> {
         invocation_env: &daemon::wrapper::InvocationEnv,
         probed_dep_info: &mut Option<ProbedDepInfo>,
     ) -> Result<Option<(&str, Option<&dep_info::DiscoveredInputs>)>, Box<DepInfoProbeRequest>> {
-        let probed = if parsed.build_script_out_dir.is_some() && parsed.input_path.is_some() {
-            probed_dep_info.take()
-        } else {
-            None
-        };
         let cell = self
             .local_fingerprint
             .get_or_try_init(move || async move {
-                let discovered = if parsed.build_script_out_dir.is_some()
-                    && parsed.input_path.is_some()
-                {
-                    let manifest_dir = invocation_env.manifest_dir().ok().flatten();
-                    let cwd = invocation_env.cwd().ok().flatten();
-                    match discover_local_unit_inputs_direct_or_probe(
-                        &self.env_base.config,
-                        state_db::CacheTier::LocalCratesIo,
-                        &self.rustc_version,
-                        &self.target,
-                        Some(&self.request_c_metadata),
-                        &self.env_base.toolchain,
-                        parsed,
-                        invocation_env,
-                        self.env_cache.toolchain_file_hashes(),
-                        manifest_dir.as_deref(),
-                        cwd.as_deref(),
-                        probed,
-                    )
-                    .await
-                    {
-                        Ok(LocalInputDiscovery::Discovered(discovered)) => Some(discovered),
-                        Ok(LocalInputDiscovery::FastMiss) => return Ok(None),
-                        Ok(LocalInputDiscovery::NeedProbe(probe)) => return Err(probe),
-                        Err(error) => {
-                            tracing::debug!(
-                                error = %error,
-                                crate_name = %parsed.crate_name,
-                                "failed to discover OUT_DIR dep-info inputs; skipping local-crates-io lookup"
-                            );
-                            return Ok(None);
-                        }
+                let discovered = match ensure_local_discovered_inputs(
+                    &self.env_base.config,
+                    state_db::CacheTier::LocalCratesIo,
+                    &self.rustc_version,
+                    &self.target,
+                    Some(&self.request_c_metadata),
+                    parsed,
+                    &self.source,
+                    self.requires_expansion,
+                    None,
+                    &self.env_base.toolchain,
+                    self.env_cache.toolchain_file_hashes(),
+                    invocation_env,
+                    probed_dep_info,
+                ).await {
+                    Ok(Some(LocalInputDiscovery::Discovered(inputs))) => Some(inputs),
+                    Ok(Some(LocalInputDiscovery::FastMiss)) => return Ok(None),
+                    Ok(Some(LocalInputDiscovery::NeedProbe(probe))) => return Err(probe),
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::debug!(%error, crate_name = %parsed.crate_name, "failed to verify local registry inputs");
+                        return Ok(None);
                     }
-                } else {
-                    None
                 };
                 match compute_local_fingerprint(
                     &toolchain::InvocationDriver::Rustc,
@@ -3027,6 +3033,7 @@ impl WrapperEnvBase {
 /// toolchain (stow#608). The session owns one for the whole build.
 #[derive(Debug)]
 pub(crate) struct WrapperEnvCache {
+    macro_free: MacroFreeOutputs,
     /// The build's rustc: the only source of toolchain facts.
     pub(crate) toolchain: std::sync::Arc<toolchain::BuildToolchain>,
     /// The config the base carries: the build's resolved config, the
@@ -3077,6 +3084,35 @@ pub(crate) struct WrapperEnvCache {
     /// Daemon-shared `StatKey`-memoized BLAKE3 file hash cache for `rustc`,
     /// sysroot shared libraries, and `clippy-driver` (`stow#1879`).
     toolchain_file_hashes: toolchain::ToolchainFileHashCache,
+}
+
+/// Only an observed output instance can rule out macro expansion. Cargo
+/// can pass a re-export in an ordinary rlib and can reuse files from a
+/// previous session. Unknown instances therefore still require a probe.
+#[derive(Debug, Default)]
+struct MacroFreeOutputs(std::sync::Mutex<BTreeMap<String, BTreeSet<String>>>);
+
+impl MacroFreeOutputs {
+    fn requires_expansion(&self, deps: &[artifact_cache::MaterializedDependency]) -> bool {
+        if deps.is_empty() {
+            return false;
+        }
+        let known = self.0.lock().expect("macro-free outputs");
+        deps.iter().any(|dep| {
+            !known
+                .get(&dep.c_metadata)
+                .is_some_and(|instances| instances.contains(&dep.instance))
+        })
+    }
+
+    fn record(&self, c_metadata: &str, instance: String) {
+        self.0
+            .lock()
+            .expect("macro-free outputs")
+            .entry(c_metadata.to_owned())
+            .or_default()
+            .insert(instance);
+    }
 }
 
 /// Reuse the already verified slice. Only the publisher can supply keys.
@@ -3243,6 +3279,7 @@ impl WrapperEnvCache {
             base: tokio::sync::OnceCell::new(),
             slices: MemoizedSliceMap::default(),
             held_slices,
+            macro_free: MacroFreeOutputs::default(),
             slice_policy: std::sync::Mutex::new(std::collections::HashMap::new()),
             circuit: circuit::BuildCircuit::new(),
             git_commits: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -4643,6 +4680,7 @@ async fn ensure_local_discovered_inputs(
     c_metadata_filter: Option<&str>,
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
+    requires_expansion: bool,
     existing: Option<dep_info::DiscoveredInputs>,
     toolchain: &toolchain::BuildToolchain,
     file_hashes: &toolchain::ToolchainFileHashCache,
@@ -4652,8 +4690,26 @@ async fn ensure_local_discovered_inputs(
     if let Some(existing) = existing {
         return Ok(Some(LocalInputDiscovery::Discovered(existing)));
     }
-    let needs_probe = parsed.input_path.is_some()
-        && (parsed.build_script_out_dir.is_some() || matches!(source, UnitSource::Git { .. }));
+    if requires_expansion {
+        match probed_dep_info.as_ref() {
+            None => {
+                let mut request = build_dep_info_probe_request(
+                    toolchain,
+                    parsed,
+                    invocation_env.cwd()?.as_deref(),
+                )?;
+                dep_info::request_expansion(&mut request.args, parsed);
+                return Ok(Some(LocalInputDiscovery::NeedProbe(Box::new(request))));
+            }
+            Some(ProbedDepInfo::Content(_, None)) => {
+                return Err("missing macro expansion evidence".into());
+            }
+            Some(_) => {}
+        }
+    }
+    let needs_probe = requires_expansion
+        || (parsed.input_path.is_some()
+            && (parsed.build_script_out_dir.is_some() || matches!(source, UnitSource::Git { .. })));
     if !needs_probe {
         return Ok(None);
     }
@@ -4684,6 +4740,7 @@ async fn ensure_post_compile_discovered_inputs(
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     existing: Option<dep_info::DiscoveredInputs>,
+    requires_expansion: bool,
     rustc_vv: &str,
     file_hashes: &toolchain::ToolchainFileHashCache,
     invocation_env: &daemon::wrapper::InvocationEnv,
@@ -4691,8 +4748,9 @@ async fn ensure_post_compile_discovered_inputs(
     if existing.is_some() {
         return Ok(existing);
     }
-    let needs_dep_info = parsed.input_path.is_some()
-        && (parsed.build_script_out_dir.is_some() || matches!(source, UnitSource::Git { .. }));
+    let needs_dep_info = requires_expansion
+        || (parsed.input_path.is_some()
+            && (parsed.build_script_out_dir.is_some() || matches!(source, UnitSource::Git { .. })));
     if !needs_dep_info {
         return Ok(None);
     }
@@ -4756,8 +4814,12 @@ async fn prepare_unit_environment<'a>(
         .target
         .clone()
         .unwrap_or_else(|| env_base.host_target().to_owned());
-    let stable_exact_identity = match build_stable_exact_identity(
+    let ExactInputs {
+        identity: stable_exact_identity,
+        requires_expansion,
+    } = match build_stable_exact_identity(
         &env_base.config,
+        &env_cache.macro_free,
         parsed,
         source,
         class.source_local_only(),
@@ -4809,6 +4871,7 @@ async fn prepare_unit_environment<'a>(
             c_metadata_filter,
             parsed,
             source,
+            requires_expansion,
             discovered,
             &env_base.toolchain,
             env_cache.toolchain_file_hashes(),
@@ -4884,6 +4947,7 @@ async fn prepare_unit_environment<'a>(
         rustc_version,
         cache_key,
         request_c_metadata,
+        requires_expansion,
         semantic_request: tokio::sync::OnceCell::new(),
         local_fingerprint: tokio::sync::OnceCell::new(),
         host_glibc: env_cache.host_glibc().await,
@@ -4929,8 +4993,12 @@ async fn prepare_local_only<'a>(
     };
     let target = resolved_target.cache_target;
     let custom_target = resolved_target.custom_spec_digest.is_some();
-    let identity = match build_stable_exact_identity(
+    let ExactInputs {
+        identity,
+        requires_expansion,
+    } = match build_stable_exact_identity(
         &local_base.config,
+        &env_cache.macro_free,
         parsed,
         source,
         source_local_only,
@@ -4968,6 +5036,7 @@ async fn prepare_local_only<'a>(
         c_metadata_filter,
         parsed,
         source,
+        requires_expansion,
         discovered,
         &local_base.toolchain,
         env_cache.toolchain_file_hashes(),
@@ -8102,6 +8171,21 @@ async fn prune_materialized_aliases_for_closure_bundle(
             .await?;
     }
 
+    if let Some(cache) = closure.env_cache
+        && !parsed.is_proc_macro()
+        && std::iter::once(&cached_bundle)
+            .chain(installed_deps.values())
+            .all(|entry| {
+                entry.kind != stow_types::artifact::ArtifactKind::ProcMacro
+                    && !entry
+                        .crate_types
+                        .contains(&stow_types::artifact::RustCrateType::ProcMacro)
+            })
+    {
+        cache
+            .macro_free
+            .record(&cached_bundle.c_metadata, cached_bundle.instance());
+    }
     Ok(Some(cached_bundle))
 }
 
@@ -9393,14 +9477,20 @@ async fn cached_non_additive_features(
     found
 }
 
+struct ExactInputs {
+    identity: Option<(stow_types::public_cache::StableUnitIdentity, Reach)>,
+    requires_expansion: bool,
+}
+
 async fn build_stable_exact_identity(
     config: &StowConfig,
+    macro_free: &MacroFreeOutputs,
     parsed: &rustc_args::ParsedRustcArgs,
     source: &UnitSource,
     source_local_only: bool,
     target: &str,
     rustc_version: &str,
-) -> stow_types::error::Result<Option<(stow_types::public_cache::StableUnitIdentity, Reach)>> {
+) -> stow_types::error::Result<ExactInputs> {
     let dependencies = match resolve_dependency_c_metadata_json(config, parsed).await? {
         DependencyCMetadataResolution::Resolved(resolved) => resolved,
         DependencyCMetadataResolution::Unrecorded(..) => {
@@ -9414,7 +9504,10 @@ async fn build_stable_exact_identity(
                 "dependency-identities-unresolved",
             )
             .await;
-            return Ok(None);
+            return Ok(ExactInputs {
+                identity: None,
+                requires_expansion: true,
+            });
         }
     };
     // The source's own reach — a git unit or extra codegen is local-only
@@ -9458,7 +9551,10 @@ async fn build_stable_exact_identity(
         "computed",
     )
     .await;
-    Ok(Some((identity, reach)))
+    Ok(ExactInputs {
+        identity: Some((identity, reach)),
+        requires_expansion: macro_free.requires_expansion(&dependencies.externs),
+    })
 }
 
 /// Identity inputs captured by [`trace_identity_inputs`].
@@ -9591,24 +9687,31 @@ async fn detect_and_classify_local_build(
         }
         return Ok(None);
     };
-    let mut discovered = discovered.or_else(|| reusable.cloned());
-    if matches!(source, UnitSource::Path { .. }) && !parsed.extern_crates.is_empty() {
-        let (Some(pre), Some(post)) = (pre_discovered, discovered.as_mut()) else {
-            return Ok(None);
-        };
-        let dep_info::InputEvidence::Expanded(digest) = pre.evidence else {
-            return Ok(None);
-        };
-        if pre.source_digest != post.source_digest
-            || pre.out_dir_digest != post.out_dir_digest
-            || pre.env_deps != post.env_deps
-        {
-            tracing::debug!(crate_name = %parsed.crate_name, "path inputs changed during compilation");
-            return Ok(None);
-        }
-        post.evidence = dep_info::InputEvidence::Expanded(digest);
+    Ok(Some((
+        source,
+        local_only,
+        discovered.or_else(|| reusable.cloned()),
+    )))
+}
+
+fn bind_expansion(
+    pre: Option<&dep_info::DiscoveredInputs>,
+    post: Option<&mut dep_info::DiscoveredInputs>,
+) -> bool {
+    let (Some(pre), Some(post)) = (pre, post) else {
+        return false;
+    };
+    let dep_info::InputEvidence::Expanded(digest) = pre.evidence else {
+        return false;
+    };
+    if pre.source_digest != post.source_digest
+        || pre.out_dir_digest != post.out_dir_digest
+        || pre.env_deps != post.env_deps
+    {
+        return false;
     }
-    Ok(Some((source, local_only, discovered)))
+    post.evidence = dep_info::InputEvidence::Expanded(digest);
+    true
 }
 
 /// Resolve the stable identity a finished local build would carry as a cache
@@ -9700,10 +9803,16 @@ async fn resolve_local_build_artifact(
     else {
         return Ok(LocalBuildResolution::NotAnArtifactUnit);
     };
-    let discovered = match ensure_post_compile_discovered_inputs(
+    let requires_expansion = (matches!(source, UnitSource::Path { .. })
+        && !effective_parsed.extern_crates.is_empty())
+        || env_cache
+            .macro_free
+            .requires_expansion(&dependencies.externs);
+    let mut discovered = match ensure_post_compile_discovered_inputs(
         effective_parsed,
         &source,
         discovered,
+        requires_expansion,
         base.toolchain.vv(),
         env_cache.toolchain_file_hashes(),
         invocation_env,
@@ -9720,6 +9829,10 @@ async fn resolve_local_build_artifact(
             return Ok(LocalBuildResolution::NotAnArtifactUnit);
         }
     };
+    if requires_expansion && !bind_expansion(pre_discovered, discovered.as_mut()) {
+        tracing::debug!(crate_name = %effective_parsed.crate_name, "unverified macro expansion after compile");
+        return Ok(LocalBuildResolution::NotAnArtifactUnit);
+    }
     let Some(local_fingerprint) = compute_local_fingerprint_or_warn(
         driver,
         &base.toolchain,
@@ -11189,6 +11302,26 @@ mod tests {
     }
 
     #[test]
+    fn expansion_exemption_is_limited_to_an_observed_identity_and_output() {
+        let facts = super::MacroFreeOutputs::default();
+        let mut dep = super::artifact_cache::MaterializedDependency {
+            crate_name: "renamed".into(),
+            c_metadata: "a".repeat(16),
+            instance: "b".repeat(64),
+        };
+        assert!(!facts.requires_expansion(&[]));
+        assert!(facts.requires_expansion(std::slice::from_ref(&dep)));
+        facts.record(&dep.c_metadata, dep.instance.clone());
+        assert!(!facts.requires_expansion(std::slice::from_ref(&dep)));
+        assert!(super::MacroFreeOutputs::default().requires_expansion(std::slice::from_ref(&dep)));
+        let mut other = dep.clone();
+        other.instance = "c".repeat(64);
+        assert!(facts.requires_expansion(&[dep.clone(), other]));
+        dep.c_metadata = "d".repeat(16);
+        assert!(facts.requires_expansion(&[dep]));
+    }
+
+    #[test]
     fn registry_sources_classify_only_crates_io() {
         // The lockfile map is authoritative: a package whose source is a
         // crates.io entry classifies; the same `(name, version)` under
@@ -12402,6 +12535,7 @@ mod tests {
             rustc_version: rustc_version.to_owned(),
             cache_key: format!("{target}/{rustc_version}/{c_metadata}"),
             request_c_metadata: c_metadata.to_owned(),
+            requires_expansion: false,
             semantic_request: tokio::sync::OnceCell::new(),
             local_fingerprint: tokio::sync::OnceCell::new(),
             host_glibc: None,
@@ -12951,6 +13085,7 @@ mod tests {
 
         let (identity, _reach) = super::build_stable_exact_identity(
             &config,
+            &super::MacroFreeOutputs::default(),
             &parsed,
             &stow_types::public_cache::UnitSource::CratesIo {
                 package: "lexicon".to_owned(),
@@ -12962,6 +13097,7 @@ mod tests {
         )
         .await
         .expect("identity resolves")
+        .identity
         .expect("registry unit");
 
         // The builder's key for the same command line: the capture path
