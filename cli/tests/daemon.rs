@@ -455,6 +455,64 @@ fn a_daemon_too_old_to_retire_is_ended_and_replaced() {
     );
 }
 
+#[test]
+fn installed_client_finishes_the_update_and_refreshes_shims() {
+    let fixture = Fixture::new();
+    let version = env!("CARGO_PKG_VERSION");
+    let finish = || fixture.command(&["daemon", "finish-update", version]);
+    let shims = fixture.dir.path().join(".cargo/stow/shims");
+    let mismatch = fixture
+        .command(&["daemon", "finish-update", "0.0.0"])
+        .output()
+        .expect("check installed version");
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("expected the installed stow"));
+    assert!(!shims.exists());
+    assert_eq!(run_status(&mut finish()), "");
+    assert_eq!(
+        fixture.log_lines("stow daemon serving"),
+        [] as [std::string::String; 0]
+    );
+    assert!(
+        std::fs::read_dir(shims)
+            .expect("installed shims")
+            .any(|entry| {
+                entry
+                    .expect("shim directory")
+                    .path()
+                    .join("stow-rustc-wrapper")
+                    .is_file()
+            })
+    );
+
+    run_status(&mut fixture.command(&["daemon", "status"]));
+    assert_eq!(
+        run_status(&mut finish()),
+        format!("restarted the stow daemon: {version} -> {version}\n")
+    );
+    fixture.wait_log_lines("stow daemon serving", 2);
+    assert_eq!(
+        run_status(&mut fixture.command(&["daemon", "status"])),
+        expected_status()
+    );
+}
+
+#[test]
+fn update_reports_a_shim_refresh_failure() {
+    let fixture = Fixture::new();
+    let home = fixture.dir.path().join(".cargo");
+    std::fs::write(home, b"not a directory").expect("obstruct shim directory");
+    let result = fixture
+        .command(&["daemon", "finish-update", env!("CARGO_PKG_VERSION")])
+        .output()
+        .expect("finish update");
+    assert!(!result.status.success());
+    assert_eq!(
+        fixture.log_lines("stow daemon serving"),
+        [] as [std::string::String; 0]
+    );
+}
+
 /// The body of the child process [`support::retire_onto_in_child`] runs.
 #[test]
 fn retire_onto_child() {

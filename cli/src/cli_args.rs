@@ -215,6 +215,9 @@ pub struct DaemonArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum DaemonCommand {
+    /// Complete an installation in the newly installed process.
+    #[command(hide = true)]
+    FinishUpdate { installed: String },
     /// Print the running daemon's stow version and protocol, starting the
     /// daemon first when it is not running.
     Status,
