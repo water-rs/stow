@@ -2970,13 +2970,12 @@ impl Graph {
                 let version = self.intern.at(node.version);
                 if require_cacheable
                     && excluded.is_none()
-                    && let Some(reason) = (stow_types::rustc::LibraryBuild {
-                        rustc_version: &self.rustcs[usize::from(node.rustc)],
-                        target: &self.targets[usize::from(node.target)].name,
-                        profile: node.flags.profile(),
-                        host_side: node.flags.host(),
-                    })
-                    .stored_exclusion(name, version, self.intern.at(node.features))
+                    && let Some(reason) = stow_types::rustc::stored_library_cache_exclusion(
+                        name,
+                        version,
+                        self.intern.at(node.features),
+                        &self.targets[usize::from(node.target)].name,
+                    )
                     .expect("stored registry identities were validated at admission")
                 {
                     excluded = Some(format!(
@@ -7605,7 +7604,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn ios_openssl_refusal_is_specific_to_the_observed_compiler() {
+    fn prior_failures_do_not_refuse_claims_without_evidence() {
         let openssl = |rustc| {
             let mut node = package("openssl-sys", semver::Version::new(0, 9, 118), &[]);
             node.target = TargetTriple::parse("aarch64-apple-ios-sim").unwrap();
@@ -7613,10 +7612,34 @@ pub(super) mod tests {
             node.task_id = minted_id(&node);
             node
         };
-        assert_only_excluded_claim_refused(
-            &openssl("1.100.1"),
-            &openssl("1.100.0"),
-            "requires a target OpenSSL installation",
+        let mut graph = Graph::default();
+        let nodes = vec![openssl("1.100.1"), openssl("1.100.0")];
+        let expected: std::collections::BTreeSet<_> =
+            nodes.iter().map(|n| n.task_id.clone()).collect();
+        graph
+            .merge(
+                &SubmissionTree {
+                    source: SubmissionSource::CacheMiss,
+                    roots: vec![0, 1],
+                    nodes,
+                },
+                0,
+            )
+            .unwrap();
+        let pass = graph
+            .claim_nodes(&claim_settings(45, 16), 10_000, u32::MAX)
+            .unwrap();
+        let minted = graph
+            .claimed(&pass, &mut graph.test_digest_source())
+            .unwrap();
+        assert_eq!(minted.refusals, [] as [stow_types::api::ClosureRefusal; 0]);
+        assert_eq!(
+            minted
+                .claims
+                .into_iter()
+                .map(|claim| claim.task_id)
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
         );
     }
 

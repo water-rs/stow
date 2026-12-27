@@ -372,16 +372,11 @@ impl ArtifactIndexHeader {
         if row.artifact_kind == crate::artifact::ArtifactKind::BuildScript {
             return None;
         }
-        crate::rustc::LibraryBuild {
-            rustc_version: self.rustc_version.as_str(),
-            target: self.target.as_str(),
-            profile: row.node_profile,
-            host_side: row.unit_shape.side == crate::public_cache::UnitSide::Host,
-        }
-        .exclusion(
+        crate::rustc::library_cache_exclusion(
             row.crate_name.as_str(),
             row.version.as_semver(),
             row.features_json.features(),
+            self.target.as_str(),
         )
     }
 }
