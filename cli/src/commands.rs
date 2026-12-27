@@ -1612,7 +1612,7 @@ async fn update_with(mut updater: axoupdater::AxoUpdater) -> stow_types::error::
     refresh_shims()
 }
 
-pub(crate) async fn finish_update(installed: &str) -> stow_types::error::Result<()> {
+pub async fn finish_update(installed: &str) -> stow_types::error::Result<()> {
     let own = env!("CARGO_PKG_VERSION");
     if own != installed {
         return Err(stow_types::stow_error!(

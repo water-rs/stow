@@ -468,8 +468,11 @@ fn installed_client_finishes_the_update_and_refreshes_shims() {
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("expected the installed stow"));
     assert!(!shims.exists());
-    assert!(run_status(&mut finish()).is_empty());
-    assert!(fixture.log_lines("stow daemon serving").is_empty());
+    assert_eq!(run_status(&mut finish()), "");
+    assert_eq!(
+        fixture.log_lines("stow daemon serving"),
+        [] as [std::string::String; 0]
+    );
     assert!(
         std::fs::read_dir(shims)
             .expect("installed shims")
@@ -504,7 +507,10 @@ fn update_reports_a_shim_refresh_failure() {
         .output()
         .expect("finish update");
     assert!(!result.status.success());
-    assert!(fixture.log_lines("stow daemon serving").is_empty());
+    assert_eq!(
+        fixture.log_lines("stow daemon serving"),
+        [] as [std::string::String; 0]
+    );
 }
 
 /// The body of the child process [`support::retire_onto_in_child`] runs.
