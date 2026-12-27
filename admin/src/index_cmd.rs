@@ -2715,13 +2715,17 @@ fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Published
         rows.push(row);
     }
     for proof in index.outputs.local_builds.values() {
-        rows.push(PublishedSliceRow {
+        let row = PublishedSliceRow {
             crate_name: proof.node.crate_name.clone(),
             version: proof.node.version.clone(),
             features_json: proof.node.features_json.clone(),
             node_profile: proof.node.profile,
             unit_shape: UnitShape {
-                side: stow_types::public_cache::UnitSide::Target,
+                side: if proof.node.host_side {
+                    stow_types::public_cache::UnitSide::Host
+                } else {
+                    stow_types::public_cache::UnitSide::Target
+                },
                 invocation: proof.invocation,
                 kind: stow_types::public_cache::UnitKind::Linked,
             },
@@ -2729,7 +2733,9 @@ fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Published
                 proof.dependency_task_ids.iter().map(String::as_str),
             )?,
             local_build: Some(Box::new(LocalEvidence::Conflict(proof.clone()))),
-        });
+        };
+        row.verify_evidence(&index.header.target, &index.header.rustc_version, true)?;
+        rows.push(row);
     }
     Ok(rows)
 }
@@ -4293,17 +4299,12 @@ mod tests {
         parent_id
     }
 
-    #[test]
-    fn evidence_removes_only_the_exact_task_and_its_dependents() {
-        use stow_types::api::BuildTaskPayload;
-        use stow_types::eligibility::{GeneratedConflict, InputInstance};
-        let full = "rustc 1.88.0 (04b871bb4 2026-01-01)";
-        let mut owner = record_to_index_row(&record("11111111"));
-        owner.compile_key = "1".repeat(64);
-        let base = prev_index(Vec::new(), 1);
-        let id = base.row_task_id(&owner).unwrap();
-        let task = BuildTaskPayload {
-            task_id: id.clone(),
+    fn evidence_task(
+        base: &ArtifactIndex,
+        owner: &ArtifactIndexRow,
+    ) -> stow_types::api::BuildTaskPayload {
+        stow_types::api::BuildTaskPayload {
+            task_id: base.row_task_id(owner).unwrap(),
             attempt: 1,
             crate_name: owner.crate_name.clone(),
             version: owner.version.clone(),
@@ -4311,11 +4312,63 @@ mod tests {
             target: base.header.target.clone(),
             rustc_version: base.header.rustc_version.clone(),
             preserve_lockfile: false,
-            host_side: false,
+            host_side: owner.unit_shape.side == stow_types::public_cache::UnitSide::Host,
             profile: owner.node_profile,
             explicit_spelling: stow_types::public_cache::ExplicitSpelling::default(),
             dependency_subgraph: stow_types::api::TaskSubgraph::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn report_rows_preserve_both_sides_of_an_input_conflict() {
+        use stow_types::public_cache::UnitSide;
+        let mut index = prev_index(Vec::new(), 1);
+        let mut owner = record_to_index_row(&record("11111111"));
+        for side in [UnitSide::Host, UnitSide::Target] {
+            owner.unit_shape.side = side;
+            let task = evidence_task(&index, &owner);
+            let proof = stow_types::eligibility::GeneratedConflict::observed(
+                &task,
+                "rustc 1.88.0 (04b871bb4 2026-01-01)",
+                UnitInvocation::Native,
+                BTreeSet::new(),
+                "6".repeat(64),
+                ["7".repeat(64), "8".repeat(64)],
+                ["1".repeat(64), "1".repeat(64)],
+            )
+            .unwrap();
+            index.outputs.local_builds.insert(task.task_id, proof);
+        }
+        let rows = super::report_rows(&index).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(super::row_key(&rows[0]), super::row_key(&rows[1]));
+        for row in rows {
+            let mut decoded: PublishedSliceRow =
+                serde_json::from_slice(&serde_json::to_vec(&row).unwrap()).unwrap();
+            decoded
+                .verify_evidence(&index.header.target, &index.header.rustc_version, true)
+                .unwrap();
+            decoded.unit_shape.side = match row.unit_shape.side {
+                UnitSide::Host => UnitSide::Target,
+                UnitSide::Target => UnitSide::Host,
+            };
+            assert!(
+                decoded
+                    .verify_evidence(&index.header.target, &index.header.rustc_version, true)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn evidence_removes_only_the_exact_task_and_its_dependents() {
+        use stow_types::eligibility::{GeneratedConflict, InputInstance};
+        let full = "rustc 1.88.0 (04b871bb4 2026-01-01)";
+        let mut owner = record_to_index_row(&record("11111111"));
+        owner.compile_key = "1".repeat(64);
+        let base = prev_index(Vec::new(), 1);
+        let id = base.row_task_id(&owner).unwrap();
+        let task = evidence_task(&base, &owner);
         let mut parent = record_to_index_row(&record("22222222"));
         parent.crate_name = CrateName::parse("parent").unwrap();
         parent.dependency_task_ids = vec![id.clone()];
