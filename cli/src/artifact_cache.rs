@@ -4687,18 +4687,16 @@ struct ClosureGraph<'a> {
     pools: &'a [(CacheTier, sqlx::SqlitePool)],
     rustc_version: &'a str,
     rows: BTreeMap<TieredKey, Option<GraphRow>>,
-    dep_keys_of: BTreeMap<TieredKey, Vec<String>>,
     providers: BTreeMap<String, BTreeSet<TieredKey>>,
     dependents_of: BTreeMap<String, BTreeSet<TieredKey>>,
 }
 
 impl<'a> ClosureGraph<'a> {
-    const fn new(pools: &'a [(CacheTier, sqlx::SqlitePool)], rustc_version: &'a str) -> Self {
+    fn new(pools: &'a EvictionPools, rustc_version: &'a str) -> Self {
         Self {
-            pools,
+            pools: &pools.readers,
             rustc_version,
             rows: BTreeMap::new(),
-            dep_keys_of: BTreeMap::new(),
             providers: BTreeMap::new(),
             dependents_of: BTreeMap::new(),
         }
@@ -4738,48 +4736,72 @@ impl<'a> ClosureGraph<'a> {
         Ok(row)
     }
 
-    async fn dep_keys(&mut self, key: &TieredKey) -> stow_types::error::Result<Vec<String>> {
-        if let Some(dep_keys) = self.dep_keys_of.get(key) {
-            return Ok(dep_keys.clone());
-        }
-        let Some(connection) = self.pool(key.0) else {
-            self.dep_keys_of.insert(key.clone(), Vec::new());
-            return Ok(Vec::new());
-        };
-        let dep_keys: Vec<String> = sqlx::query_scalar(
-            "SELECT dependency_compile_key FROM artifact_cache_dependencies \
-             WHERE rustc_version = ? AND cache_key = ?",
-        )
-        .bind(self.rustc_version)
-        .bind(&key.1)
-        .fetch_all(connection)
-        .await?;
-        self.dep_keys_of.insert(key.clone(), dep_keys.clone());
-        Ok(dep_keys)
+    // Traverse one level at a time. Each phase has at most one query
+    // per open tier, independent of the number of entries at that level.
+    async fn dependency_keys(
+        &self,
+        frontier: &[TieredKey],
+    ) -> stow_types::error::Result<BTreeSet<String>> {
+        let queries = self.pools.iter().filter_map(|(tier, connection)| {
+            let keys: Vec<_> = frontier
+                .iter()
+                .filter_map(|(t, k)| (t == tier).then_some(k))
+                .collect();
+            if keys.is_empty() {
+                return None;
+            }
+            Some(async move {
+                let keys = sqlx::query_scalar::<_, String>(
+                    "SELECT dependency_compile_key FROM artifact_cache_dependencies \
+                     WHERE rustc_version = ? AND cache_key IN (SELECT value FROM json_each(?))",
+                )
+                .bind(self.rustc_version)
+                .bind(serde_json::to_string(&keys)?)
+                .fetch_all(connection)
+                .await?;
+                Ok::<_, stow_types::error::Error>(keys)
+            })
+        });
+        Ok(futures_util::future::try_join_all(queries)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
-    async fn providers(
-        &mut self,
-        compile_key: &str,
-    ) -> stow_types::error::Result<BTreeSet<TieredKey>> {
-        if let Some(providers) = self.providers.get(compile_key) {
-            return Ok(providers.clone());
+    async fn load_providers(&mut self, keys: &BTreeSet<String>) -> stow_types::error::Result<()> {
+        let missing: Vec<_> = keys
+            .iter()
+            .filter(|k| !self.providers.contains_key(*k))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
         }
-        let mut providers = BTreeSet::new();
-        for (tier, connection) in self.pools {
-            let keys: Vec<String> = sqlx::query_scalar(
-                "SELECT cache_key FROM artifact_cache_entries \
-                 WHERE rustc_version = ? AND compile_key = ?",
+        let encoded = serde_json::to_string(&missing)?;
+        let queries = self.pools.iter().map(async |(tier, connection)| {
+            let rows = sqlx::query_as::<_, (String, String)>(
+                "SELECT compile_key, cache_key FROM artifact_cache_entries \
+                 WHERE rustc_version = ? AND compile_key IN (SELECT value FROM json_each(?))",
             )
             .bind(self.rustc_version)
-            .bind(compile_key)
+            .bind(&encoded)
             .fetch_all(connection)
             .await?;
-            providers.extend(keys.into_iter().map(|key| (*tier, key)));
+            Ok::<_, sqlx::Error>((*tier, rows))
+        });
+        let levels = futures_util::future::try_join_all(queries).await?;
+        for key in missing {
+            self.providers.insert(key.clone(), BTreeSet::new());
         }
-        self.providers
-            .insert(compile_key.to_owned(), providers.clone());
-        Ok(providers)
+        for (tier, rows) in levels {
+            for (compile_key, cache_key) in rows {
+                self.providers
+                    .entry(compile_key)
+                    .or_default()
+                    .insert((tier, cache_key));
+            }
+        }
+        Ok(())
     }
 
     async fn dependents(
@@ -4789,8 +4811,7 @@ impl<'a> ClosureGraph<'a> {
         if let Some(dependents) = self.dependents_of.get(compile_key) {
             return Ok(dependents.clone());
         }
-        let mut dependents = BTreeSet::new();
-        for (tier, connection) in self.pools {
+        let queries = self.pools.iter().map(async |(tier, connection)| {
             let keys: Vec<String> = sqlx::query_scalar(
                 "SELECT cache_key FROM artifact_cache_dependencies \
                  WHERE rustc_version = ? AND dependency_compile_key = ?",
@@ -4799,8 +4820,13 @@ impl<'a> ClosureGraph<'a> {
             .bind(compile_key)
             .fetch_all(connection)
             .await?;
-            dependents.extend(keys.into_iter().map(|key| (*tier, key)));
-        }
+            Ok::<_, sqlx::Error>(keys.into_iter().map(move |key| (*tier, key)))
+        });
+        let dependents: BTreeSet<_> = futures_util::future::try_join_all(queries)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
         self.dependents_of
             .insert(compile_key.to_owned(), dependents.clone());
         Ok(dependents)
@@ -4812,11 +4838,14 @@ impl<'a> ClosureGraph<'a> {
     ) -> stow_types::error::Result<BTreeSet<TieredKey>> {
         let mut closure = BTreeSet::from([protected_key.clone()]);
         let mut frontier = vec![protected_key];
-        while let Some(node) = frontier.pop() {
-            for dep_key in self.dep_keys(&node).await? {
-                for provider in self.providers(&dep_key).await? {
+        while !frontier.is_empty() {
+            let keys = self.dependency_keys(&frontier).await?;
+            self.load_providers(&keys).await?;
+            frontier.clear();
+            for key in keys {
+                for provider in &self.providers[&key] {
                     if closure.insert(provider.clone()) {
-                        frontier.push(provider);
+                        frontier.push(provider.clone());
                     }
                 }
             }
@@ -4836,9 +4865,11 @@ impl<'a> ClosureGraph<'a> {
             let Some(row) = self.row(&member).await? else {
                 continue;
             };
-            let last_provider = self
-                .providers(&row.compile_key)
-                .await?
+            if !self.providers.contains_key(&row.compile_key) {
+                self.load_providers(&BTreeSet::from([row.compile_key.clone()]))
+                    .await?;
+            }
+            let last_provider = self.providers[&row.compile_key]
                 .iter()
                 .all(|provider| group.contains(provider) || evicted.contains(provider));
             if !last_provider {
@@ -5306,6 +5337,9 @@ impl EvictionBudgetMetric {
 type TierPools = Vec<(CacheTier, sqlx::SqlitePool)>;
 
 struct EvictionPools {
+    // Only these tiers count toward the budget. A dependency can cross
+    // that boundary, so graph reads and removals need every open tier.
+    scope: TierPools,
     readers: TierPools,
     writers: TierPools,
 }
@@ -5314,7 +5348,8 @@ async fn open_tier_pools_for_scope(
     config: &StowConfig,
     scope_tiers: &[CacheTier],
 ) -> stow_types::error::Result<EvictionPools> {
-    let mut readers = Vec::with_capacity(scope_tiers.len());
+    let mut scope = Vec::with_capacity(scope_tiers.len());
+    let mut readers = Vec::with_capacity(CacheTier::ALL.len());
     let mut writers = Vec::with_capacity(CacheTier::ALL.len());
     let available = futures_util::future::try_join_all(CacheTier::ALL.map(async |tier| {
         let db = config
@@ -5327,12 +5362,17 @@ async fn open_tier_pools_for_scope(
     for (tier, db) in available {
         if let Some(db) = db {
             if scope_tiers.contains(&tier) {
-                readers.push((tier, db.read));
+                scope.push((tier, db.read.clone()));
             }
+            readers.push((tier, db.read));
             writers.push((tier, db.write));
         }
     }
-    Ok(EvictionPools { readers, writers })
+    Ok(EvictionPools {
+        scope,
+        readers,
+        writers,
+    })
 }
 
 async fn evict_entries(
@@ -5359,12 +5399,10 @@ async fn evict_entries_in_scope(
     metric: EvictionBudgetMetric,
     protected: &ProtectedEntry<'_>,
 ) -> stow_types::error::Result<()> {
-    let EvictionPools {
-        readers: scope_pools,
-        writers: graph_pools,
-    } = open_tier_pools_for_scope(config, scope_tiers).await?;
+    let pools = open_tier_pools_for_scope(config, scope_tiers).await?;
+    let scope_pools = &pools.scope;
     if scope_pools.is_empty()
-        || resident_bytes_across(&scope_pools, rustc_version)
+        || resident_bytes_across(scope_pools, rustc_version)
             .await?
             .logical
             <= max_bytes
@@ -5372,8 +5410,8 @@ async fn evict_entries_in_scope(
         return Ok(());
     }
     if metric == EvictionBudgetMetric::Reclaimable {
-        refresh_stale_shares_across(config, &scope_pools, &graph_pools, rustc_version).await?;
-        if metric.measure(resident_bytes_across(&scope_pools, rustc_version).await?) <= max_bytes {
+        refresh_stale_shares_across(config, scope_pools, &pools.writers, rustc_version).await?;
+        if metric.measure(resident_bytes_across(scope_pools, rustc_version).await?) <= max_bytes {
             return Ok(());
         }
     }
@@ -5381,9 +5419,9 @@ async fn evict_entries_in_scope(
     let cc_dir = config.cc_cache_dir();
     let mut pass = EvictionPass {
         config,
-        pools: &graph_pools,
+        pools: &pools.writers,
         rustc_version,
-        graph: ClosureGraph::new(&graph_pools, rustc_version),
+        graph: ClosureGraph::new(&pools, rustc_version),
         evicted: BTreeSet::new(),
     };
     let untouchable: BTreeSet<TieredKey> = match protected {
@@ -5396,7 +5434,7 @@ async fn evict_entries_in_scope(
     };
     let mut cursor = EvictionPosition::START;
     loop {
-        let batch = next_eviction_candidates(config, &scope_pools, rustc_version, &cursor).await?;
+        let batch = next_eviction_candidates(config, scope_pools, rustc_version, &cursor).await?;
         let Some(last) = batch.last() else {
             break;
         };
@@ -5409,14 +5447,14 @@ async fn evict_entries_in_scope(
             {
                 continue;
             }
-            let Some((_, tier_pool)) = graph_pools.iter().find(|(t, _)| *t == candidate.tier)
+            let Some((_, tier_pool)) = pools.writers.iter().find(|(t, _)| *t == candidate.tier)
             else {
                 continue;
             };
             if metric == EvictionBudgetMetric::Reclaimable {
                 let shared = candidate.measure(tier_pool, rustc_version).await?;
                 if shared.is_none() || (shared == Some(true) && !candidate.shared) {
-                    if metric.measure(resident_bytes_across(&scope_pools, rustc_version).await?)
+                    if metric.measure(resident_bytes_across(scope_pools, rustc_version).await?)
                         <= max_bytes
                     {
                         return Ok(());
@@ -5434,8 +5472,7 @@ async fn evict_entries_in_scope(
                     evict_cc_object(tier_pool, &cc_dir, &candidate.cache_key).await?;
                 }
             }
-            if metric.measure(resident_bytes_across(&scope_pools, rustc_version).await?)
-                <= max_bytes
+            if metric.measure(resident_bytes_across(scope_pools, rustc_version).await?) <= max_bytes
             {
                 return Ok(());
             }
@@ -5443,7 +5480,7 @@ async fn evict_entries_in_scope(
     }
 
     if let Some(candidate) =
-        protected_candidate(config, &scope_pools, rustc_version, protected).await?
+        protected_candidate(config, scope_pools, rustc_version, protected).await?
     {
         pass.evict_protected_entry(&cc_dir, &candidate).await?;
         return Err(stow_types::stow_error!(
@@ -11403,6 +11440,40 @@ pub mod tests {
         });
     }
 
+    async fn assert_cross_tier_reads_with_busy_writer(
+        config: &StowConfig,
+        dep_key: &str,
+        dependent_key: &str,
+    ) {
+        // Even with the only local writer checked out, a pass scoped
+        // to local-crates-io must find the dependent in local.
+        let pools = super::open_tier_pools_for_scope(config, &[CacheTier::LocalCratesIo])
+            .await
+            .unwrap();
+        let writer = config.tier_db_pool(CacheTier::Local).await.unwrap();
+        let _busy = writer.acquire().await.unwrap();
+        let mut graph = super::ClosureGraph::new(&pools, "1.91.1");
+        let victim = (CacheTier::LocalCratesIo, dep_key.to_owned());
+        let dependent = (CacheTier::Local, dependent_key.to_owned());
+        let protected = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            graph.untouchable_closure(dependent.clone()),
+        )
+        .await
+        .expect("protected graph waited for the writer")
+        .unwrap();
+        assert_eq!(protected, BTreeSet::from([dependent, victim.clone()]));
+        let group = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            graph.victim_group(victim, &BTreeSet::new(), &BTreeSet::new()),
+        )
+        .await
+        .expect("graph reads waited for the writer")
+        .unwrap()
+        .unwrap();
+        assert!(group.contains(&(CacheTier::Local, dependent_key.to_owned())));
+    }
+
     #[test]
     fn evicting_local_crates_io_dependency_evicts_cross_tier_local_dependent() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -11469,6 +11540,8 @@ pub mod tests {
             );
             assert!(store_dependency(&config, &leaf, &leaf_build).await);
             clean_build_dirs(tempdir.path(), &["dep", "dependent", "leaf"]);
+
+            assert_cross_tier_reads_with_busy_writer(&config, &dep_key, &dependent_key).await;
 
             super::evict_tier_to_max_bytes(&config, CacheTier::LocalCratesIo, 0)
                 .await
