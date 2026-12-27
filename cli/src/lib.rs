@@ -7432,6 +7432,20 @@ impl<'a> ClosureMemo<'a> {
         bundle: &ClosureBundle,
         lazy: &mut LazySlice,
     ) -> stow_types::error::Result<bool> {
+        // A private bucket or local copy must not revive a unit that
+        // the signed graph already proved must be built in this project.
+        // A script belongs to a separate host invocation.
+        if bundle.provenance() == artifact_cache::ArtifactProvenance::Local
+            && !bundle.is_script()
+            && let Some(cache) = self.env_cache
+            && let Some(policy) = cache
+                .verified_policy(config, bundle.target(), request.rustc_version)
+                .await
+            && policy.local.contains(bundle.compile_key())
+        {
+            tracing::debug!(crate_name=%bundle.crate_name(), "local closure contains a signed local-only unit");
+            return Ok(false);
+        }
         let ClosureBundle::Installed(entry) = bundle else {
             return Ok(true);
         };
@@ -7561,6 +7575,14 @@ enum ClosureBundle {
 }
 
 impl ClosureBundle {
+    fn is_script(&self) -> bool {
+        let kind = match self {
+            Self::Installed(entry) => &entry.kind,
+            Self::Staged(staged) => &staged.manifest().kind,
+        };
+        *kind == stow_types::artifact::ArtifactKind::BuildScript
+    }
+
     fn excluded_from_cache(&self) -> stow_types::error::Result<bool> {
         let (kind, version, features) = match self {
             Self::Installed(bundle) => (&bundle.kind, &bundle.crate_version, &bundle.features_json),
@@ -15427,13 +15449,29 @@ mod tests {
         }
     }
 
+    async fn installed_local_fixture(
+        config: &crate::config::StowConfig,
+        root: &std::path::Path,
+        request: &crate::fetch::FetchRequest<'_>,
+    ) -> super::ClosureBundle {
+        let parsed = demo_registry_parsed(root, "demo", "1.0.0", request.c_metadata, &[]);
+        let bundle = demo_bundle_for(&parsed, request.c_metadata);
+        let mut cached =
+            crate::verify::store_downloaded_bundle_with_trust_marker(config, request, &bundle)
+                .await
+                .unwrap();
+        cached.provenance = crate::artifact_cache::ArtifactProvenance::Local;
+        super::ClosureBundle::Installed(cached)
+    }
+
     #[tokio::test]
     async fn plain_cargo_evidence_tracks_full_keys_toolchain_and_generation() {
         use stow_types::api::BuildTaskPayload;
         use stow_types::eligibility::GeneratedConflict;
         let dir = tempfile::tempdir().unwrap();
-        let config = env_base_test_config(&dir);
-        let target = "x86_64-unknown-linux-gnu";
+        let mut config = env_base_test_config(&dir);
+        config.artifact_cache_max_bytes = u64::MAX;
+        let target = "aarch64-apple-darwin";
         let version = "1.91.1";
         let full = "rustc 1.91.1 (ed61e7d7e 2025-11-07)";
         let mut index = empty_test_index(target, version);
@@ -15488,6 +15526,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(policy.local, std::collections::BTreeSet::from(keys));
+        let request = crate::fetch::FetchRequest {
+            target,
+            rustc_version: version,
+            c_metadata: "1111111111111111",
+        };
+        let local = installed_local_fixture(&config, dir.path(), &request).await;
+        let closure = super::ClosureMemo::session(&cache, &signal, None).dependencies();
+        assert!(
+            !closure
+                .still_published(&config, &request, &local, &mut super::LazySlice::Unresolved)
+                .await
+                .unwrap()
+        );
         let prior = old.read().0.unwrap();
         let other =
             super::SlicePolicy::from_slice(&prior.slice, "rustc 1.91.1 (aabbccdde 2025-11-08)");
@@ -15507,6 +15558,12 @@ mod tests {
             .unwrap();
         assert_ne!(policy.digest, current.digest);
         assert!(current.local.is_empty());
+        assert!(
+            closure
+                .still_published(&config, &request, &local, &mut super::LazySlice::Unresolved)
+                .await
+                .unwrap()
+        );
     }
 
     /// `WrapperEnvCache::public_slice_mismatches_toolchain` must memoize per
