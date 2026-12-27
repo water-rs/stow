@@ -508,11 +508,7 @@ impl PhaseUnitGraph {
     /// of one of its units records as `target_dir`, which is how the scan
     /// tells which phase and invocation a record belongs to.
     pub(crate) fn target_dir(&self, run_dir: &Path) -> PathBuf {
-        if self.metadata_replay {
-            phase_target_dir(&run_dir.join("verify"), self.phase, self.invocation)
-        } else {
-            phase_target_dir(run_dir, self.phase, self.invocation)
-        }
+        phase_target_dir(run_dir, self.phase, self.invocation, self.metadata_replay)
     }
 
     // Cargo links host units during both check and build. A target library
@@ -1166,7 +1162,7 @@ async fn capture_phases(
             return Ok(Err(failure));
         }
         if graph.metadata_replay {
-            let original = phase_target_dir(run_dir, graph.phase, graph.invocation);
+            let original = phase_target_dir(run_dir, graph.phase, graph.invocation, false);
             verification.push((original, target_dir));
         }
     }
@@ -2672,10 +2668,11 @@ pub const fn cargo_phases(cargo_subcommand: CargoSubcommand) -> &'static [CargoS
 /// run dir, not the workspace root: the sandbox working dir denies
 /// `process-exec` on every backend, so anything compiled under it could
 /// never run.
-pub fn phase_target_dir(
+fn phase_target_dir(
     run_dir: &Path,
     phase: CargoSubcommand,
     invocation: CargoInvocation,
+    metadata_replay: bool,
 ) -> PathBuf {
     let suffix = match invocation {
         CargoInvocation::Task => "",
@@ -2683,7 +2680,10 @@ pub fn phase_target_dir(
         CargoInvocation::Explicit => "-target",
         CargoInvocation::ExplicitCompileTime => "-target-compile-time",
     };
-    run_dir.join(format!("target-{}{suffix}", phase.as_str()))
+    // Replay in a fresh sibling with the same path width. Adding a directory
+    // changes MSVC archive layout even when every input object is identical.
+    let pass = if metadata_replay { "replay" } else { "target" };
+    run_dir.join(format!("{pass}-{}{suffix}", phase.as_str()))
 }
 
 impl CargoSubcommand {
@@ -3870,17 +3870,49 @@ mod tests {
     fn host_side_phase_target_dirs_separate_the_invocations() {
         let run_dir = PathBuf::from("/tmp/run");
         assert_eq!(
-            phase_target_dir(&run_dir, CargoSubcommand::Build, CargoInvocation::Native),
+            phase_target_dir(
+                &run_dir,
+                CargoSubcommand::Build,
+                CargoInvocation::Native,
+                false
+            ),
             run_dir.join("target-build-native")
         );
         assert_eq!(
-            phase_target_dir(&run_dir, CargoSubcommand::Build, CargoInvocation::Explicit),
+            phase_target_dir(
+                &run_dir,
+                CargoSubcommand::Build,
+                CargoInvocation::Explicit,
+                false
+            ),
             run_dir.join("target-build-target")
         );
         assert_eq!(
-            phase_target_dir(&run_dir, CargoSubcommand::Check, CargoInvocation::Task),
+            phase_target_dir(
+                &run_dir,
+                CargoSubcommand::Check,
+                CargoInvocation::Task,
+                false
+            ),
             run_dir.join("target-check")
         );
+    }
+
+    #[test]
+    fn independent_replays_keep_the_original_directory_shape() {
+        let root = Path::new("run");
+        for invocation in [
+            CargoInvocation::Native,
+            CargoInvocation::Explicit,
+            CargoInvocation::Task,
+        ] {
+            let dir = |repeat| phase_target_dir(root, CargoSubcommand::Check, invocation, repeat);
+            let first = dir(false);
+            let second = dir(true);
+            assert_ne!(first, second);
+            assert_eq!(first.parent(), second.parent());
+            assert_eq!(first.as_os_str().len(), second.as_os_str().len());
+        }
     }
 
     #[test]
@@ -4830,50 +4862,39 @@ checksum = "33"
         );
     }
 
+    // This is a diagnostic control only. Production always compares full
+    // archive bytes, including the name and symbol tables.
     #[cfg(all(windows, target_arch = "x86_64"))]
-    fn assert_native_replay(
-        original_dir: &Path,
-        regular: &stow_types::upload_plan::BuildScriptInputs,
-        replay_dir: &Path,
-        replay: &stow_types::upload_plan::BuildScriptInputs,
+    fn check_archive_control(
+        original: &(PathBuf, stow_types::upload_plan::BuildScriptInputs),
+        nested: &(PathBuf, stow_types::upload_plan::BuildScriptInputs),
     ) {
-        if let Some(("generated", index)) = regular.exact_mismatch(replay) {
-            use std::io::Read;
-            let changed = regular
-                .generated
-                .iter()
-                .zip(&replay.generated)
-                .filter(|(left, right)| left != right)
-                .count();
-            let read = |dir: &Path, input: &stow_types::artifact::OutDirFile| {
-                let mut bytes = Vec::new();
-                stow_types::native_capture::open_generated(dir, input)
-                    .unwrap()
-                    .read_to_end(&mut bytes)
-                    .unwrap();
-                bytes
-            };
-            assert_eq!(regular.generated.len(), replay.generated.len());
-            let a = &regular.generated[index];
-            let b = &replay.generated[index];
+        use std::io::Read;
+        let members = |dir: &Path, file: &stow_types::artifact::OutDirFile| {
+            let mut bytes = Vec::new();
+            stow_types::native_capture::open_generated(dir, file)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            let archive = object::read::archive::ArchiveFile::parse(bytes.as_slice()).unwrap();
+            let objects = archive
+                .members()
+                .map(|item| {
+                    let member = item.unwrap();
+                    blake3::hash(member.data(&bytes[..]).unwrap())
+                })
+                .collect::<Vec<_>>();
+            assert!(!objects.is_empty());
+            objects
+        };
+        let (first, second) = (&original.1.generated, &nested.1.generated);
+        assert_eq!(first.len(), second.len());
+        for (a, b) in first.iter().zip(second) {
             assert_eq!(a.relative_path, b.relative_path);
-            let left = read(original_dir, a);
-            let right = read(replay_dir, b);
-            let mut offsets = left
-                .iter()
-                .zip(&right)
-                .enumerate()
-                .filter_map(|(offset, (a, b))| (a != b).then_some(offset));
-            let first = offsets.next();
-            let last = offsets.next_back().or(first);
-            panic!(
-                "{changed} generated inputs differ, first {} ({} vs {} bytes), changed offsets {first:?}..={last:?}",
-                a.relative_path,
-                left.len(),
-                right.len()
-            );
+            if a.sha256 != b.sha256 {
+                assert_eq!(members(&original.0, a), members(&nested.0, b));
+            }
         }
-        assert_eq!(regular.exact_mismatch(replay), None);
     }
 
     /// The check and metadata replay build the same native dependency in
@@ -4912,8 +4933,13 @@ checksum = "33"
         std::fs::write(root.join("src/lib.rs"), "extern crate aws_lc_sys;").unwrap();
         let run_dir = TempDir::new().unwrap();
         let msvc = super::MsvcToolchain::resolve(TARGET).unwrap();
-        let capture = async |parent: &Path| {
-            let dir = phase_target_dir(parent, CargoSubcommand::Check, CargoInvocation::Task);
+        let capture = async |parent: &Path, repeat| {
+            let dir = phase_target_dir(
+                parent,
+                CargoSubcommand::Check,
+                CargoInvocation::Task,
+                repeat,
+            );
             std::fs::create_dir_all(&dir).unwrap();
             let output = cargo_probe_output(
                 root,
@@ -4963,9 +4989,12 @@ checksum = "33"
             (script.out_dir.into_std_path_buf(), inputs)
         };
         smol::block_on(async {
-            let (original_dir, regular) = capture(run_dir.path()).await;
-            let (replay_dir, replay) = capture(&run_dir.path().join("verify")).await;
-            assert_native_replay(&original_dir, &regular, &replay_dir, &replay);
+            let original = capture(run_dir.path(), false).await;
+            let replay = capture(run_dir.path(), true).await;
+            assert_ne!(original.0, replay.0);
+            assert_eq!(original.1.exact_mismatch(&replay.1), None);
+            let nested = capture(&run_dir.path().join("verify"), false).await;
+            check_archive_control(&original, &nested);
         });
     }
 
