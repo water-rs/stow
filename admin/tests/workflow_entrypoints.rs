@@ -3022,3 +3022,14 @@ fn rollback_refuses_invalid_inputs_before_secrets() {
         );
     }
 }
+
+#[test]
+fn toolchain_retries_only_transient_registry_failures() {
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/toolchain-retry.sh");
+    let status = std::process::Command::new("bash")
+        .arg(script)
+        .status()
+        .expect("run the toolchain registry fixture");
+    assert!(status.success(), "toolchain retry fixture failed: {status}");
+}
