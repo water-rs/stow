@@ -22,18 +22,59 @@ pub struct InputConflict<'a> {
     pub captures: [&'a PlannedArtifact; 2],
 }
 
+#[derive(Clone, Copy)]
+pub enum Witness<'a> {
+    Generated(&'a stow_types::artifact::OutDirFile),
+    Archive(&'a stow_types::artifact::NativeLib),
+}
+
+impl<'a> Witness<'a> {
+    pub fn digest(self) -> &'a str {
+        match self {
+            Self::Generated(file) => &file.sha256,
+            Self::Archive(lib) => &lib.bytes_sha256,
+        }
+    }
+
+    fn identity(self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        match self {
+            Self::Generated(file) => hash.update(file.relative_path.as_bytes()),
+            Self::Archive(lib) => {
+                // A generated relative path cannot contain a NUL.
+                hash.update(b"archive\0");
+                hash.update(lib.name.as_bytes());
+            }
+        }
+        hex::encode(hash.finalize())
+    }
+}
+
 impl<'a> InputConflict<'a> {
-    /// A pair of contradictory bytes is independently checkable. A lone
-    /// manifest omitting a path cannot establish that the file was absent.
-    pub fn witness(&self) -> Option<[&'a stow_types::artifact::OutDirFile; 2]> {
+    /// A missing path, search order change or unverifiable name is not
+    /// a pair of independently checkable contradictory bytes.
+    pub fn witness(&self) -> Option<[Witness<'a>; 2]> {
         let [left, right] = self.captures;
-        let right = &right.native.as_ref()?.out_dir_files;
-        left.native.as_ref()?.out_dir_files.iter().find_map(|file| {
-            let i = right
-                .binary_search_by(|r| r.relative_path.cmp(&file.relative_path))
-                .ok()?;
-            (right[i].sha256 != file.sha256).then_some([file, &right[i]])
-        })
+        let right = right.native.as_ref()?;
+        let left = left.native.as_ref()?;
+        left.out_dir_files
+            .iter()
+            .find_map(|file| {
+                let files = &right.out_dir_files;
+                let i = files
+                    .binary_search_by(|r| r.relative_path.cmp(&file.relative_path))
+                    .ok()?;
+                (files[i].sha256 != file.sha256)
+                    .then_some([Witness::Generated(file), Witness::Generated(&files[i])])
+            })
+            .or_else(|| {
+                left.static_libs.iter().find_map(|lib| {
+                    let other = right.static_libs.iter().find(|r| r.name == lib.name)?;
+                    (lib.bytes_sha256 != other.bytes_sha256)
+                        .then_some([Witness::Archive(lib), Witness::Archive(other)])
+                })
+            })
     }
     fn comparison(
         &self,
@@ -82,7 +123,6 @@ impl<'a> InputConflict<'a> {
         rustc_full_version: &str,
         inputs: &[stow_types::bundle::ArtifactBlobConfig],
     ) -> stow_types::error::Result<stow_types::eligibility::GeneratedConflict> {
-        use sha2::{Digest, Sha256};
         use stow_types::eligibility::{GeneratedConflict, InputInstance};
         let invocation = self.comparison(task)?;
         self.captures.sort_by_key(|p| p.unit_shape.kind);
@@ -102,8 +142,8 @@ impl<'a> InputConflict<'a> {
             rustc_full_version,
             invocation,
             bindings,
-            hex::encode(Sha256::digest(files[0].relative_path.as_bytes())),
-            files.map(|f| f.sha256.clone()),
+            files[0].identity(),
+            files.map(|f| f.digest().to_owned()),
             self.captures.map(|row| row.compile_key.clone()),
         )
     }
@@ -139,7 +179,7 @@ pub fn native_conflict(
             let mut names = BTreeSet::new();
             for lib in archives {
                 if lib.name.is_empty()
-                    || lib.name.contains(['/', '\\', ':'])
+                    || lib.name.contains(['/', '\\', ':', '\0'])
                     || !names.insert(&lib.name)
                     || !valid_sha256(&lib.bytes_sha256)
                 {
@@ -193,7 +233,7 @@ fn validate_generated_files(
     for file in files {
         let path = file.relative_path.as_str();
         if previous.is_some_and(|name| name >= path)
-            || path.contains(['\\', ':'])
+            || path.contains(['\\', ':', '\0'])
             || path
                 .split('/')
                 .any(|component| matches!(component, "" | "." | ".."))

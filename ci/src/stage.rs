@@ -69,27 +69,44 @@ async fn stage_conflict(
         .into_iter()
         .zip(files)
         .map(|(capture, file)| {
-            let out = scanned
+            use crate::validate::Witness;
+            let row = scanned
                 .artifacts
                 .iter()
                 .find(|row| {
                     (&row.captured_compile_key, &row.native)
                         == (&capture.compile_key, &capture.native)
                 })
-                .and_then(|row| row.generated_dir.clone())
                 .ok_or_else(|| {
-                    stow_types::stow_error!(
-                        "missing generated directory for {}",
-                        capture.compile_key
-                    )
+                    stow_types::stow_error!("missing capture for {}", capture.compile_key)
                 })?;
-            Ok((out, file.clone()))
+            let missing = || stow_types::stow_error!("missing input for {}", capture.compile_key);
+            let path = match file {
+                Witness::Generated(_) => row.generated_dir.as_ref(),
+                Witness::Archive(lib) => row.native_archives.get(&lib.name),
+            }
+            .ok_or_else(missing)?;
+            let generated = match file {
+                Witness::Generated(file) => Some(file.relative_path.clone()),
+                Witness::Archive(_) => None,
+            };
+            Ok((path.clone(), generated, file.digest().to_owned()))
         })
         .collect::<stow_types::error::Result<Vec<_>>>()?;
     smol::unblock(move || {
-        for (out, file) in sources {
-            let mut handle = stow_types::native_capture::open_generated(&out, &file)?;
-            crate::handle_copy::copy_from_handle(&mut handle, &destination.join(&file.sha256))?;
+        for (path, generated, sha256) in sources {
+            let mut handle = if let Some(relative_path) = generated {
+                stow_types::native_capture::open_generated(
+                    &path,
+                    &stow_types::artifact::OutDirFile {
+                        relative_path,
+                        sha256: sha256.clone(),
+                    },
+                )?
+            } else {
+                stow_types::native_capture::open_verified_nofollow(&path, &sha256)?
+            };
+            crate::handle_copy::copy_from_handle(&mut handle, &destination.join(&sha256))?;
         }
         Ok(())
     })
@@ -100,7 +117,7 @@ async fn verify_conflict(dir: &Path, plan: &[PlannedArtifact]) -> stow_types::er
     let Some(files) = crate::validate::native_conflict(plan)?.and_then(|c| c.witness()) else {
         return Ok(());
     };
-    let digests = files.map(|file| file.sha256.clone());
+    let digests = files.map(|file| file.digest().to_owned());
     let evidence = dir.join("evidence");
     smol::unblock(move || {
         for sha256 in digests {
@@ -460,6 +477,85 @@ mod tests {
         std::fs::remove_file(file).unwrap();
         assert!(super::verify_conflict(dir.path(), &plan).await.is_err());
         plan[0].native.as_mut().unwrap().out_dir_files.clear();
+        assert!(proof(&plan).is_err());
+    }
+
+    #[tokio::test]
+    async fn native_evidence_uses_the_selected_archive_and_rechecks_both_copies() {
+        use stow_types::identity::DependencyIdentity;
+        let mut task = task();
+        task.task_id = task
+            .task_node_identity()
+            .task_id(&DependencyIdentity::leaf().unwrap());
+        let mut plan = crate::validate::tests::own_libraries(&task);
+        let source = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let mut scan = crate::dep_scan::ScanReport {
+            programs: crate::dep_scan::ProgramClaims::default(),
+            restorable_captures: plan.len(),
+            artifacts: Vec::new(),
+            consumed: Vec::new(),
+        };
+        let name = "libinput.a";
+        std::fs::write(source.path().join(name), b"!<arch>\nshadowed").unwrap();
+        for (i, row) in plan.iter_mut().enumerate() {
+            let dir = source.path().join(i.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join(name);
+            let bytes = if i == 0 {
+                b"!<arch>\ncheck"
+            } else {
+                b"!<arch>\nbuild"
+            };
+            std::fs::write(&path, bytes).unwrap();
+            let inputs = stow_types::native_capture::capture_inputs(
+                "demo",
+                None,
+                &[dir, source.path().to_owned()],
+                None,
+            )
+            .unwrap();
+            assert_eq!(inputs.archives[name], path);
+            row.compile_key = hex::encode(blake3::hash(bytes).as_bytes());
+            row.native = inputs.inputs;
+            let mut artifact = crate::plan::tests::scanned_lib_artifact(
+                "demo",
+                "1.0.0",
+                &row.compile_key,
+                row.c_metadata.as_str(),
+                u64::try_from(bytes.len()).unwrap(),
+                path,
+            );
+            artifact.native.clone_from(&row.native);
+            artifact.native_archives = inputs.archives;
+            scan.artifacts.push(artifact);
+        }
+        super::stage_conflict(stage.path(), &scan, &plan)
+            .await
+            .unwrap();
+        super::verify_conflict(stage.path(), &plan).await.unwrap();
+        let proof = |rows: &[PlannedArtifact]| {
+            crate::validate::native_conflict(rows)
+                .unwrap()
+                .unwrap()
+                .evidence(&task, TEST_RUSTC_FULL, &[])
+        };
+        let local = proof(&plan).unwrap();
+        plan.reverse();
+        assert_eq!(local, proof(&plan).unwrap());
+        std::fs::write(&scan.artifacts[0].native_archives[name], b"replaced").unwrap();
+        let changed = tempfile::tempdir().unwrap();
+        assert!(
+            super::stage_conflict(changed.path(), &scan, &plan)
+                .await
+                .is_err()
+        );
+        let file = stage.path().join("evidence").join(&local.file_sha256[0]);
+        std::fs::write(&file, b"forged").unwrap();
+        assert!(super::verify_conflict(stage.path(), &plan).await.is_err());
+        std::fs::remove_file(file).unwrap();
+        assert!(super::verify_conflict(stage.path(), &plan).await.is_err());
+        plan[0].native.as_mut().unwrap().static_libs[0].name = "different.a".into();
         assert!(proof(&plan).is_err());
     }
 

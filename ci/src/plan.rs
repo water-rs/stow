@@ -528,7 +528,7 @@ fn parse_rustc_version(raw: &str) -> stow_types::error::Result<RustcVersion> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::fs;
 
     use sha2::{Digest, Sha256};
@@ -646,7 +646,7 @@ mod tests {
     /// A scanned rlib artifact for `crate_name` carrying the captured
     /// identity (`captured_compile_key`, `c_metadata`) and a single rlib
     /// output at `output_path`.
-    fn scanned_lib_artifact(
+    pub fn scanned_lib_artifact(
         crate_name: &str,
         crate_version: &str,
         captured_compile_key: &str,
@@ -697,6 +697,7 @@ mod tests {
             }],
             cargo_alias_paths: Vec::new(),
             generated_dir: None,
+            native_archives: std::collections::BTreeMap::new(),
             native: None,
             env_deps: Vec::new(),
         }

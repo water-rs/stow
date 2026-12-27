@@ -51,7 +51,7 @@ pub struct GeneratedConflict {
     pub invocation: UnitInvocation,
     /// Content bindings of all verified inputs consumed by the task.
     pub inputs: Vec<InputInstance>,
-    /// SHA-256 of the relative path under the script's output directory.
+    /// SHA-256 of a generated path or domain-separated archive name.
     pub path_sha256: String,
     /// File digests in check, link order.
     pub file_sha256: [String; 2],

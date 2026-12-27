@@ -277,7 +277,7 @@ async fn rustc_output(
 /// capture record.
 async fn record_compiled_capture(
     original_parsed: &ParsedRustcArgs,
-    native: Option<stow_types::artifact::NativeArtifacts>,
+    native: stow_types::native_capture::CompilerInputs,
     effective_parsed: Option<ParsedRustcArgs>,
     stable_identity: Option<&StableUnitIdentity>,
     host: &str,
@@ -342,7 +342,8 @@ async fn record_compiled_capture(
         elapsed_millis(started),
     )
     .await?;
-    record.native = native;
+    record.native = native.inputs;
+    record.native_archives = native.archives;
     send_capture_record(record).await
 }
 
@@ -378,16 +379,16 @@ fn darwin_host_link(
 
 async fn native_inputs(
     parsed: &ParsedRustcArgs,
-) -> stow_types::error::Result<Option<stow_types::artifact::NativeArtifacts>> {
+) -> stow_types::error::Result<stow_types::native_capture::CompilerInputs> {
     if parsed.build_script_out_dir.is_none() && parsed.native_link_search_dirs.is_empty() {
-        return Ok(None);
+        return Ok(stow_types::native_capture::CompilerInputs::default());
     }
     let name = parsed.crate_name.clone();
     let out = parsed.build_script_out_dir.clone();
     let dirs = parsed.native_link_search_dirs.clone();
     smol::unblock(move || {
         let cwd = std::env::current_dir()?;
-        stow_types::native_capture::compiler_inputs(&name, out.as_deref(), &dirs, Some(&cwd))
+        stow_types::native_capture::capture_inputs(&name, out.as_deref(), &dirs, Some(&cwd))
     })
     .await
 }
@@ -627,6 +628,7 @@ async fn consumed_capture_record(
         package: registry_identity.map(|(package, _)| package),
         nonrelocatable_program: false,
         native: None,
+        native_archives: std::collections::BTreeMap::new(),
         env_deps: Vec::new(),
         cargo_bin_name: cargo_bin_name_env(),
     })
@@ -730,6 +732,7 @@ fn observed_capture_record(
         package: None,
         nonrelocatable_program: false,
         native: None,
+        native_archives: std::collections::BTreeMap::new(),
         env_deps: Vec::new(),
         cargo_bin_name: cargo_bin_name_env(),
     })
@@ -1343,6 +1346,7 @@ async fn build_capture_record(
         package: registry_identity.map(|(package, _)| package),
         nonrelocatable_program,
         native: None,
+        native_archives: std::collections::BTreeMap::new(),
         env_deps,
         cargo_bin_name: cargo_bin_name_env(),
     })
@@ -2586,6 +2590,7 @@ mod tests {
             package: None,
             nonrelocatable_program: false,
             native: None,
+            native_archives: std::collections::BTreeMap::new(),
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
@@ -2693,7 +2698,10 @@ mod tests {
             sandbox.keep_working_dir();
             let endpoint = sandbox.ipc_endpoint().expect("ipc endpoint").to_path_buf();
 
-            let record = sample_record("0e63365407e7f07c", PathBuf::from("/tmp/target-build"));
+            let mut record = sample_record("0e63365407e7f07c", PathBuf::from("/tmp/target-build"));
+            record
+                .native_archives
+                .insert("libinput.a".into(), working.path().join("libinput.a"));
             let sent = record.clone();
             smol::unblock(move || {
                 let mut client = heel::IpcClient::connect(&endpoint).expect("connect");

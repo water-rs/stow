@@ -161,6 +161,43 @@ pub fn compiler_inputs(
     dirs: &[std::path::PathBuf],
     cwd: Option<&Path>,
 ) -> crate::error::Result<Option<crate::artifact::NativeArtifacts>> {
+    read_inputs(name, out, dirs, cwd, |_, _| {})
+}
+
+/// Compiler-visible inputs and their source handles' paths. Only the
+/// untrusted build job uses the latter, to stage a verified conflict.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CompilerInputs {
+    /// Content identities suitable for the upload plan.
+    pub inputs: Option<crate::artifact::NativeArtifacts>,
+    /// Selected archive names after search-order shadowing.
+    pub archives: std::collections::BTreeMap<String, PathBuf>,
+}
+
+/// Capture inputs and the exact archive selected for each compiler name.
+///
+/// # Errors
+/// Reject unverifiable native files and build-script directives.
+pub fn capture_inputs(
+    name: &str,
+    out: Option<&Path>,
+    dirs: &[PathBuf],
+    cwd: Option<&Path>,
+) -> crate::error::Result<CompilerInputs> {
+    let mut archives = std::collections::BTreeMap::new();
+    let inputs = read_inputs(name, out, dirs, cwd, |name, path| {
+        archives.insert(name.to_owned(), path);
+    })?;
+    Ok(CompilerInputs { inputs, archives })
+}
+
+fn read_inputs(
+    name: &str,
+    out: Option<&Path>,
+    dirs: &[PathBuf],
+    cwd: Option<&Path>,
+    mut selected: impl FnMut(&str, PathBuf),
+) -> crate::error::Result<Option<crate::artifact::NativeArtifacts>> {
     let (cargo_directives, out_dir_files) = if let Some(dir) = out {
         (
             read_build_script_directives(name, dir)?,
@@ -173,6 +210,7 @@ pub fn compiler_inputs(
     for (name, path) in archive_paths(dirs, cwd)? {
         let bytes_sha256 =
             hash_file(&mut open_regular_nofollow(&path)?).wrap_err("hash native archive")?;
+        selected(&name, path);
         static_libs.push(crate::artifact::NativeLib { name, bytes_sha256 });
     }
     if cargo_directives.is_empty() && out_dir_files.is_empty() && static_libs.is_empty() {

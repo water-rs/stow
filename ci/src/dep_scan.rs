@@ -1361,6 +1361,7 @@ async fn build_scanned_artifact(
         unit_shape: unit_shape(task, artifact)?,
         shared_invocations: artifact.shared_invocations,
         generated_dir: artifact.captured.build_script_out_dir.clone(),
+        native_archives: artifact.captured.native_archives.clone(),
         native: artifact.captured.native.clone(),
         env_deps: artifact.captured.env_deps.clone(),
     })
@@ -2058,6 +2059,8 @@ pub struct ScannedArtifact {
     pub shared_invocations: bool,
     #[serde(skip)]
     pub generated_dir: Option<PathBuf>,
+    #[serde(skip)]
+    pub native_archives: std::collections::BTreeMap<String, PathBuf>,
     pub native: Option<NativeArtifacts>,
     /// All `# env-dep:` environment-variable dependencies recorded in rustc's
     /// `.d` dep-info (excluding ephemeral `OUT_DIR`).
@@ -2321,6 +2324,7 @@ mod tests {
             package: None,
             nonrelocatable_program: false,
             native: None,
+            native_archives: std::collections::BTreeMap::new(),
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
@@ -3671,6 +3675,7 @@ mod tests {
             package: None,
             nonrelocatable_program: false,
             native: None,
+            native_archives: std::collections::BTreeMap::new(),
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
@@ -4007,6 +4012,7 @@ mod tests {
             package: None,
             nonrelocatable_program: false,
             native: None,
+            native_archives: std::collections::BTreeMap::new(),
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
@@ -4056,6 +4062,7 @@ mod tests {
                 package: None,
                 nonrelocatable_program: false,
                 native: None,
+                native_archives: std::collections::BTreeMap::new(),
                 env_deps: Vec::new(),
                 cargo_bin_name: None,
             },
