@@ -902,13 +902,14 @@ mod tests {
                 unit.key.platform = "aarch64-unknown-linux-gnu".into();
                 unit
             };
-            let font = make("font-awesome-as-a-crate", "0.3.1");
+            let mut local = make("mixed", "1.0.0");
+            local.crate_types = vec![crate::artifact::RustCrateType::Staticlib];
             let shared = make("serde", "1.0.228");
-            let html = with_lib_deps(make("mdbook-html", "0.5.4"), &[&font, &shared]);
-            let driver = with_lib_deps(make("mdbook-driver", "0.5.4"), &[&html]);
+            let html = with_lib_deps(make("consumer", "1.0.0"), &[&local, &shared]);
+            let driver = with_lib_deps(make("driver", "1.0.0"), &[&html]);
             let other = with_lib_deps(make("serde_json", "1.0.149"), &[&shared]);
             let baseline = resolved_task_graph(&[shared.clone(), other.clone()], &rustc).unwrap();
-            let units = [font, html, driver, shared, other];
+            let units = [local, html, driver, shared, other];
             let graph = resolved_task_graph(&units, &rustc).unwrap();
             assert_eq!(graph.nodes().len(), 2);
             for i in 0..2 {
@@ -918,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn excluded_build_dependency_leaves_the_pure_windows_variant_eligible() {
+    fn previous_archive_conflicts_cannot_exclude_a_build_dependency_without_evidence() {
         let target = "x86_64-pc-windows-msvc";
         let mut native = crates_io_lib("blake3", "1.8.7", TaskUnitSide::Host, &["default", "std"]);
         native.key.platform = target.into();
@@ -935,9 +936,9 @@ mod tests {
         script.key.kind = TaskUnitKind::BuildScript;
         script.key.side = TaskUnitSide::Host;
         script.crate_types.clear();
-        let eligible = pure.key.clone();
+        let eligible = [owner.key.clone(), native.key.clone(), pure.key.clone()];
         let units = [owner, script, native, pure];
-        assert_eq!(super::minting_libs(&units).unwrap(), [eligible].into());
+        assert_eq!(super::minting_libs(&units).unwrap(), eligible.into());
     }
 
     #[test]

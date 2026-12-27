@@ -352,12 +352,12 @@ async fn migrate_scripts(
             if task.task_id != row.original {
                 return Err(stow_error!("queue projection returned another task"));
             }
-            if !scripts::native_target(task.target.as_str())? {
-                task.verified_dependency_graph()?;
-                row.skipped = Some("no unique shared-script change".into());
-            } else {
+            if scripts::native_target(task.target.as_str())? {
                 fences.push((root.first_requested, root.claim_generation));
                 tasks.push((receipts.len(), task));
+            } else {
+                task.verified_dependency_graph()?;
+                row.skipped = Some("no unique shared-script change".into());
             }
         } else {
             row.skipped = Some(

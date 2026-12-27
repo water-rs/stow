@@ -2338,13 +2338,43 @@ mod eviction_tests {
         node.version = CrateVersion::new(semver::Version::parse("0.1.13+1.68.1").unwrap());
         node.features_json = FeaturesJson::default();
         let tree = SubmissionTree::from_enqueue_requests(fixture.source, &[root]).unwrap();
+        let leaf = tree
+            .nodes
+            .iter()
+            .find(|n| n.crate_name.as_str() == "libnghttp2-sys")
+            .unwrap();
+        let evidence = crate::scheduler::graph::tests::generated_leaf_conflict(leaf);
+        let report = |base_generation, added, retired| SchedulerEvent::SliceReport {
+            target: leaf.target.clone(),
+            rustc_version: leaf.rustc_version.clone(),
+            base_generation,
+            generation: base_generation.unwrap_or(0) + 1,
+            part: 0,
+            parts: 1,
+            added,
+            retired,
+        };
         let selector = QueueSelector {
             task_ids: tree.nodes.iter().map(|n| n.task_id.clone()).collect(),
             ..Default::default()
         };
-        commit_trees(graph, &db, &[tree], Some("ops"), HOST_NOW_MS)
-            .await
-            .unwrap();
+        commit_trees(
+            graph,
+            &db,
+            std::slice::from_ref(&tree),
+            Some("ops"),
+            HOST_NOW_MS,
+        )
+        .await
+        .unwrap();
+        commit(
+            graph,
+            &db,
+            &[report(None, vec![evidence.clone()], Vec::new())],
+            HOST_NOW_MS,
+        )
+        .await
+        .unwrap();
         let now = HOST_NOW_MS + 10_000;
         let claims = claim_pass(graph, &db, &settings(), now, u32::MAX)
             .await
@@ -2357,14 +2387,31 @@ mod eviction_tests {
             assert_eq!(rows.len(), 3);
             let row = |name: &str| rows.iter().find(|r| r.crate_name.as_str() == name).unwrap();
             assert_eq!(row("libc").status, QueueTaskStatus::Dispatched);
-            assert_eq!(row("libnghttp2-sys").status, QueueTaskStatus::Failed);
-            assert!(
-                row("libnghttp2-sys")
-                    .error
-                    .contains("unshareable generated inputs")
-            );
-            assert_eq!(row("cc").status, QueueTaskStatus::Blocked);
+            assert_eq!(row("libnghttp2-sys").status, QueueTaskStatus::Pending);
+            assert_eq!(row("libnghttp2-sys").error, "");
+            assert_eq!(row("cc").status, QueueTaskStatus::Pending);
         }
+        let cell = replay.loaded().unwrap();
+        commit(
+            cell,
+            &db,
+            &[report(Some(1), Vec::new(), vec![evidence])],
+            now,
+        )
+        .await
+        .unwrap();
+        let restored = wake(&db).await;
+        let claims = claim_pass(
+            restored.loaded().unwrap(),
+            &db,
+            &settings(),
+            now + 1,
+            u32::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].task_id, leaf.task_id);
     }
 
     #[tokio::test]

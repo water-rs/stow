@@ -454,34 +454,12 @@ impl ParsedRustcArgs {
             })
     }
 
-    fn registry_library_exclusion(
-        &self,
-        package: &str,
-        version: &str,
-        target: &str,
-    ) -> Option<UncachedReason> {
+    fn registry_library_exclusion(&self, package: &str, version: &str) -> Option<UncachedReason> {
         let Ok(version) = semver::Version::parse(version) else {
             return Some(UncachedReason::InvalidRegistryVersion(version.to_owned()));
         };
         if embeds_build_paths(package, &version) {
             return Some(UncachedReason::EmbeddedBuildPaths);
-        }
-        if divergent_generated_inputs(
-            package,
-            &version,
-            &self.features,
-            self.target.as_deref().unwrap_or(target),
-        ) {
-            return Some(UncachedReason::UnshareableGeneratedInputs);
-        }
-        if package == "blake3"
-            && blake3_windows_archives(
-                &version,
-                &self.features,
-                self.target.as_deref().unwrap_or(target),
-            )
-        {
-            return Some(UncachedReason::NonReproducibleNativeArchives);
         }
         if package == "ahash"
             && ahash_embeds_keys(
@@ -538,7 +516,7 @@ impl ParsedRustcArgs {
         if let Ok(crate::public_cache::UnitSource::CratesIo { package, version }) = &source
             && checks_library_inputs(package)
             && !self.is_build_script()
-            && let Some(reason) = self.registry_library_exclusion(package, version, target)
+            && let Some(reason) = self.registry_library_exclusion(package, version)
         {
             return UnitClass::Uncached(reason);
         }
@@ -1431,8 +1409,6 @@ pub enum UncachedReason {
     CompileTimeRandomness,
     /// The library exposes paths from the producer's temporary directory.
     EmbeddedBuildPaths,
-    /// Repeated native builds produced conflicting archive bytes.
-    NonReproducibleNativeArchives,
     /// The build script generates divergent or non-portable files.
     UnshareableGeneratedInputs,
     /// The registry identity does not identify a package version.
@@ -1485,126 +1461,7 @@ pub enum UncachedReason {
 }
 
 pub(crate) fn checks_library_inputs(package: &str) -> bool {
-    matches!(package, "ahash" | "blake3" | "cranelift-assembler-x64")
-        || !generated_input_rules(package).is_empty()
-}
-
-struct GeneratedInputRule {
-    target: Option<&'static str>,
-    versions: &'static [&'static str],
-    features: &'static [&'static str],
-}
-
-fn divergent_generated_inputs<'a>(
-    package: &str,
-    version: &semver::Version,
-    features: impl IntoIterator<Item = &'a String>,
-    target: &str,
-) -> bool {
-    let rules = generated_input_rules(package);
-    if rules.is_empty() {
-        return false;
-    }
-    let version = version.to_string();
-    let mut actual = features.into_iter().map(String::as_str).collect::<Vec<_>>();
-    actual.sort_unstable();
-    rules.iter().any(|rule| {
-        rule.target.is_none_or(|platform| platform == target)
-            && rule.versions.contains(&version.as_str())
-            && rule.features == actual
-    })
-}
-
-// Exact capture failures (stow#2159, stow#2173). Cargo supplies package
-// names and installed bundles can carry rustc spellings.
-fn generated_input_rules(package: &str) -> &'static [GeneratedInputRule] {
-    const LINUX: Option<&str> = Some("aarch64-unknown-linux-gnu");
-    const MAC: Option<&str> = Some("aarch64-apple-darwin");
-    const JEMALLOC_054: &str = "0.5.4+5.3.0-patched";
-    const JEMALLOC_061: &str = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7";
-    const JEMALLOC_071: &str = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8";
-    match package {
-        // 0.3.1 writes Rust source in HashMap iteration order on every host.
-        "font-awesome-as-a-crate" | "font_awesome_as_a_crate" => &[GeneratedInputRule {
-            target: None,
-            versions: &["0.3.1"],
-            features: &[],
-        }],
-        "opusic-sys" | "opusic_sys" => &[GeneratedInputRule {
-            target: LINUX,
-            versions: &["0.7.7"],
-            features: &["bundled", "default"],
-        }],
-        "minify-html-common" | "minify_html_common" => &[GeneratedInputRule {
-            target: LINUX,
-            versions: &["0.0.3"],
-            features: &[],
-        }],
-        "libssh2-sys" | "libssh2_sys" => &[GeneratedInputRule {
-            target: LINUX,
-            versions: &["0.3.3", "0.3.4"],
-            features: &[],
-        }],
-        "libgit2-sys" | "libgit2_sys" => &[GeneratedInputRule {
-            target: LINUX,
-            versions: &["0.13.5+1.4.5"],
-            features: &["vendored"],
-        }],
-        "curl-sys" | "curl_sys" => &[GeneratedInputRule {
-            target: LINUX,
-            versions: &["0.4.91+curl-8.22.0"],
-            features: &["openssl-sys", "ssl"],
-        }],
-        "libffi-sys" | "libffi_sys" => &[GeneratedInputRule {
-            target: MAC,
-            versions: &["4.2.2"],
-            features: &["std"],
-        }],
-        "libnghttp2-sys" | "libnghttp2_sys" => &[GeneratedInputRule {
-            target: MAC,
-            versions: &["0.1.13+1.68.1"],
-            features: &[],
-        }],
-        "tikv-jemalloc-sys" | "tikv_jemalloc_sys" => &[
-            GeneratedInputRule {
-                target: MAC,
-                versions: &[JEMALLOC_061],
-                features: &["background_threads_runtime_support"],
-            },
-            GeneratedInputRule {
-                target: LINUX,
-                versions: &[JEMALLOC_054, JEMALLOC_061, JEMALLOC_071],
-                features: &["background_threads_runtime_support"],
-            },
-            GeneratedInputRule {
-                target: LINUX,
-                versions: &[JEMALLOC_054],
-                features: &[
-                    "background_threads_runtime_support",
-                    "default",
-                    "unprefixed_malloc_on_supported_platforms",
-                ],
-            },
-            GeneratedInputRule {
-                target: LINUX,
-                versions: &[JEMALLOC_061],
-                features: &["background_threads_runtime_support", "default", "stats"],
-            },
-            GeneratedInputRule {
-                target: LINUX,
-                versions: &[JEMALLOC_071],
-                features: &[
-                    "background_threads",
-                    "background_threads_runtime_support",
-                    "default",
-                    "profiling",
-                    "stats",
-                    "unprefixed_malloc_on_supported_platforms",
-                ],
-            },
-        ],
-        _ => &[],
-    }
+    matches!(package, "ahash" | "cranelift-assembler-x64")
 }
 
 // These releases expose the generated file list in the library. From
@@ -1619,30 +1476,6 @@ fn embeds_build_paths(package: &str, version: &semver::Version) -> bool {
         )
 }
 
-// In these two releases build.rs selects x64 assembly or intrinsics
-// unless pure, and ARM64 NEON unless pure or no_neon. The resulting
-// MSVC archives differed between captures of the same unit.
-fn blake3_windows_archives<'a>(
-    version: &semver::Version,
-    features: impl IntoIterator<Item = &'a String>,
-    target: &str,
-) -> bool {
-    if !matches!((version.major, version.minor, version.patch), (1, 8, 2 | 7))
-        || !version.pre.is_empty()
-        || !version.build.is_empty()
-    {
-        return false;
-    }
-    let arm = match target {
-        "x86_64-pc-windows-msvc" => false,
-        "aarch64-pc-windows-msvc" => true,
-        _ => return false,
-    };
-    !features
-        .into_iter()
-        .any(|feature| feature == "pure" || (arm && feature == "no_neon"))
-}
-
 /// Why the registry library must compile in its consumer's build.
 /// Build-script binaries are separate units.
 #[must_use]
@@ -1654,14 +1487,6 @@ pub fn library_cache_exclusion<'a>(
 ) -> Option<&'static str> {
     if embeds_build_paths(package, version) {
         return Some("embeds temporary build paths");
-    }
-    if !generated_input_rules(package).is_empty() {
-        return divergent_generated_inputs(package, version, features, target)
-            .then_some("produces unshareable generated inputs");
-    }
-    if package == "blake3" {
-        return blake3_windows_archives(version, features, target)
-            .then_some("produces non-reproducible native archives");
     }
     // ahash 0.6 and 0.7 add runtime-rng in build.rs on these OSes.
     // Cargo's graph and published rows omit this cfg. Actual rustc
@@ -3088,234 +2913,6 @@ libfoo.d: src/lib.rs\n\
             parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
             UnitClass::Keyed { .. }
         )
-    }
-
-    #[test]
-    fn unordered_font_generation_is_specific_to_one_release_on_every_platform() {
-        for target in [
-            "aarch64-apple-darwin",
-            "x86_64-pc-windows-msvc",
-            "aarch64-unknown-linux-gnu",
-        ] {
-            check_generated_library(target, "font-awesome-as-a-crate", "0.3.1", "[]");
-            for name in ["font-awesome-as-a-crate", "font_awesome_as_a_crate"] {
-                for version in ["0.3.0", "0.3.1", "0.4.0"] {
-                    assert_eq!(
-                        super::stored_library_cache_exclusion(name, version, "[]", target)
-                            .unwrap()
-                            .is_some(),
-                        version == "0.3.1"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn generated_input_exclusions_match_only_the_observed_library_configurations() {
-        let linux = "aarch64-unknown-linux-gnu";
-        let mac = "aarch64-apple-darwin";
-        for (target, package, version, features) in [
-            (linux, "opusic-sys", "0.7.7", r#"["bundled","default"]"#),
-            (
-                linux,
-                "tikv-jemalloc-sys",
-                "0.5.4+5.3.0-patched",
-                r#"["background_threads_runtime_support","default","unprefixed_malloc_on_supported_platforms"]"#,
-            ),
-            (
-                linux,
-                "tikv-jemalloc-sys",
-                "0.5.4+5.3.0-patched",
-                r#"["background_threads_runtime_support"]"#,
-            ),
-            (
-                linux,
-                "tikv-jemalloc-sys",
-                "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
-                r#"["background_threads_runtime_support","default","stats"]"#,
-            ),
-            (
-                linux,
-                "tikv-jemalloc-sys",
-                "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
-                r#"["background_threads_runtime_support"]"#,
-            ),
-            (
-                linux,
-                "tikv-jemalloc-sys",
-                "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8",
-                r#"["background_threads","background_threads_runtime_support","default","profiling","stats","unprefixed_malloc_on_supported_platforms"]"#,
-            ),
-            (
-                linux,
-                "tikv-jemalloc-sys",
-                "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8",
-                r#"["background_threads_runtime_support"]"#,
-            ),
-            (linux, "minify-html-common", "0.0.3", "[]"),
-            (linux, "libssh2-sys", "0.3.3", "[]"),
-            (linux, "libssh2-sys", "0.3.4", "[]"),
-            (linux, "libgit2-sys", "0.13.5+1.4.5", r#"["vendored"]"#),
-            (
-                linux,
-                "curl-sys",
-                "0.4.91+curl-8.22.0",
-                r#"["ssl","openssl-sys"]"#,
-            ),
-            (mac, "libffi-sys", "4.2.2", r#"["std"]"#),
-            (mac, "libnghttp2-sys", "0.1.13+1.68.1", "[]"),
-            (
-                mac,
-                "tikv-jemalloc-sys",
-                "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
-                r#"["background_threads_runtime_support"]"#,
-            ),
-        ] {
-            check_generated_library(target, package, version, features);
-        }
-    }
-
-    fn check_generated_library(target: &str, package: &str, version: &str, features: &str) {
-        let excluded = |name: &str, v: &str, flags: &str, platform: &str| {
-            super::stored_library_cache_exclusion(name, v, flags, platform)
-                .unwrap()
-                .is_some()
-        };
-        let name = crate::public_cache::canonical_crate_name(package);
-        assert!(excluded(package, version, features, target));
-        assert!(excluded(&name, version, features, target));
-        if package != "font-awesome-as-a-crate" {
-            let mac = "aarch64-apple-darwin";
-            let linux = "aarch64-unknown-linux-gnu";
-            assert!(!excluded(
-                package,
-                version,
-                features,
-                "x86_64-unknown-linux-gnu"
-            ));
-            let shared_platforms = package == "tikv-jemalloc-sys"
-                && version.starts_with("0.6.1+")
-                && features == r#"["background_threads_runtime_support"]"#;
-            assert_eq!(
-                excluded(
-                    package,
-                    version,
-                    features,
-                    if target == mac { linux } else { mac }
-                ),
-                shared_platforms
-            );
-        }
-        let mut changed = semver::Version::parse(version).unwrap();
-        changed.build = semver::BuildMetadata::new("other").unwrap();
-        assert!(!excluded(package, &changed.to_string(), features, target));
-        let mut parsed = ParsedRustcArgs::parse(&args(&[
-            "--crate-name",
-            &name,
-            "--crate-type",
-            "rlib",
-            "-C",
-            "metadata=0102030405060708",
-            "--out-dir",
-            "target/debug/deps",
-            "src/lib.rs",
-        ]))
-        .unwrap();
-        parsed.features = serde_json::from_str(features).unwrap();
-        let class = |unit: &ParsedRustcArgs| {
-            unit.unit_class(
-                Ok(crate::public_cache::UnitSource::CratesIo {
-                    package: package.into(),
-                    version: version.into(),
-                }),
-                false,
-                target,
-            )
-        };
-        assert_eq!(
-            class(&parsed),
-            UnitClass::Uncached(UncachedReason::UnshareableGeneratedInputs)
-        );
-        let mut script = parsed.clone();
-        script.crate_name = "build_script_build".into();
-        script.crate_types = vec!["bin".into()];
-        assert!(matches!(class(&script), UnitClass::Keyed { .. }));
-        parsed.features.insert("extra".to_owned());
-        assert!(matches!(class(&parsed), UnitClass::Keyed { .. }));
-        assert!(!excluded(
-            package,
-            version,
-            &serde_json::to_string(&parsed.features).unwrap(),
-            target
-        ));
-    }
-
-    #[test]
-    fn blake3_windows_archives_follow_target_features_and_exact_releases() {
-        let x64 = "x86_64-pc-windows-msvc";
-        let arm = "aarch64-pc-windows-msvc";
-        let excluded = |version, target, features| {
-            super::stored_library_cache_exclusion("blake3", version, features, target)
-                .unwrap()
-                .is_some()
-        };
-        for version in ["1.8.2", "1.8.7"] {
-            for target in [x64, arm] {
-                assert!(excluded(version, target, "[]"));
-                assert!(!excluded(version, target, r#"["default","pure","std"]"#));
-            }
-            assert!(excluded(version, x64, r#"["no_neon"]"#));
-            assert!(!excluded(version, arm, r#"["no_neon"]"#));
-            assert!(!excluded(version, "x86_64-unknown-linux-gnu", "[]"));
-            assert!(!excluded(version, "aarch64-apple-darwin", "[]"));
-        }
-        for version in [
-            "1.8.1",
-            "1.8.3",
-            "1.8.6",
-            "1.8.8",
-            "1.8.7-rc.1",
-            "1.8.7+custom",
-        ] {
-            assert!(!excluded(version, x64, "[]"));
-        }
-    }
-
-    #[test]
-    fn blake3_windows_archives_use_the_invocation_target_before_the_host() {
-        let host = "x86_64-unknown-linux-gnu";
-        let windows = "x86_64-pc-windows-msvc";
-        let class = |target, host| {
-            let mut parsed = ParsedRustcArgs::parse(&args(&[
-                "--crate-name",
-                "blake3",
-                "--crate-type",
-                "rlib",
-                "-C",
-                "metadata=0102030405060708",
-                "--out-dir",
-                "target/debug/deps",
-                "src/lib.rs",
-            ]))
-            .unwrap();
-            parsed.target = target;
-            parsed.unit_class(
-                Ok(crate::public_cache::UnitSource::CratesIo {
-                    package: "blake3".into(),
-                    version: "1.8.7".into(),
-                }),
-                false,
-                host,
-            )
-        };
-        let refused = UnitClass::Uncached(UncachedReason::NonReproducibleNativeArchives);
-        assert_eq!(class(None, windows), refused);
-        assert_eq!(class(Some(windows.into()), host), refused);
-        assert!(matches!(
-            class(Some(host.into()), windows),
-            UnitClass::Keyed { .. }
-        ));
     }
 
     #[test]

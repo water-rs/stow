@@ -7576,21 +7576,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn divergent_generated_inputs_do_not_block_other_feature_sets() {
-        let libffi = |features: &[&str]| {
-            let mut node = package("libffi-sys", semver::Version::new(4, 2, 2), features);
-            node.target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
-            node.task_id = minted_id(&node);
-            node
-        };
-        assert_only_excluded_claim_refused(
-            &libffi(&["std"]),
-            &libffi(&[]),
-            "unshareable generated inputs",
-        );
-    }
-
-    #[test]
     fn prior_failures_do_not_refuse_claims_without_evidence() {
         let openssl = |rustc| {
             let mut node = package("openssl-sys", semver::Version::new(0, 9, 118), &[]);
@@ -7600,14 +7585,20 @@ pub(super) mod tests {
             node
         };
         let mut graph = Graph::default();
-        let nodes = vec![openssl("1.100.1"), openssl("1.100.0")];
+        let mut native = package("blake3", semver::Version::new(1, 8, 7), &[]);
+        native.target = TargetTriple::parse("x86_64-pc-windows-msvc").unwrap();
+        native.task_id = minted_id(&native);
+        let mut generated = package("libffi-sys", semver::Version::new(4, 2, 2), &["std"]);
+        generated.target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
+        generated.task_id = minted_id(&generated);
+        let nodes = vec![openssl("1.100.1"), openssl("1.100.0"), native, generated];
         let expected: std::collections::BTreeSet<_> =
             nodes.iter().map(|n| n.task_id.clone()).collect();
         graph
             .merge(
                 &SubmissionTree {
                     source: SubmissionSource::CacheMiss,
-                    roots: vec![0, 1],
+                    roots: vec![0, 1, 2, 3],
                     nodes,
                 },
                 0,
@@ -7627,21 +7618,6 @@ pub(super) mod tests {
                 .map(|claim| claim.task_id)
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
-        );
-    }
-
-    #[test]
-    fn blake3_windows_archives_do_not_block_pure_builds() {
-        let windows = |features: &[&str]| {
-            let mut node = package("blake3", semver::Version::new(1, 8, 7), features);
-            node.target = TargetTriple::parse("x86_64-pc-windows-msvc").unwrap();
-            node.task_id = minted_id(&node);
-            node
-        };
-        assert_only_excluded_claim_refused(
-            &windows(&[]),
-            &windows(&["pure"]),
-            "non-reproducible native archives",
         );
     }
 
@@ -8285,15 +8261,12 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn generated_evidence_survives_snapshot_without_covering_or_dropping_work() {
-        let mut tree = solo();
-        let node = &mut tree.nodes[0];
-        node.dependency_identity = DependencyIdentity::leaf().unwrap();
-        node.task_id = minted_id(node);
-        let id = node.task_id.clone();
+    pub(in crate::scheduler) fn generated_leaf_conflict(
+        node: &SubmissionNode,
+    ) -> PublishedSliceRow {
+        assert!(!node.host_side && node.deps.is_empty());
         let task = stow_types::api::BuildTaskPayload {
-            task_id: id.clone(),
+            task_id: node.task_id.clone(),
             attempt: 1,
             crate_name: node.crate_name.clone(),
             version: node.version.clone(),
@@ -8306,12 +8279,15 @@ pub(super) mod tests {
             explicit_spelling: node.explicit_spelling,
             dependency_subgraph: stow_types::api::TaskSubgraph::default(),
         };
-        let mut row = published_row("solo", UnitKind::Linked);
+        let mut row = published_row(node.crate_name.as_str(), UnitKind::Linked);
+        row.version = node.version.clone();
+        row.features_json = node.features_json.clone();
+        row.node_profile = node.profile;
         row.dependency_identity = node.dependency_identity.clone();
         row.local_build = Some(Box::new(stow_types::eligibility::LocalEvidence::Conflict(
             stow_types::eligibility::GeneratedConflict::observed(
                 &task,
-                &format!("rustc {RUSTC} (04b871bb4 2026-01-01)"),
+                &format!("rustc {} (04b871bb4 2026-01-01)", node.rustc_version),
                 UnitInvocation::Native,
                 std::collections::BTreeSet::new(),
                 "a".repeat(64),
@@ -8322,11 +8298,22 @@ pub(super) mod tests {
         )));
         row.verify_evidence(&task.target, &task.rustc_version, true)
             .unwrap();
+        row
+    }
+
+    #[test]
+    fn generated_evidence_survives_snapshot_without_covering_or_dropping_work() {
+        let mut tree = solo();
+        let node = &mut tree.nodes[0];
+        node.dependency_identity = DependencyIdentity::leaf().unwrap();
+        node.task_id = minted_id(node);
+        let id = node.task_id.clone();
+        let row = generated_leaf_conflict(node);
         let mut other = row.clone();
         other.crate_name = CrateName::parse("other").unwrap();
         assert!(
             other
-                .verify_evidence(&task.target, &task.rustc_version, true)
+                .verify_evidence(&node.target, &node.rustc_version, true)
                 .is_err()
         );
         for already_held in [false, true] {
