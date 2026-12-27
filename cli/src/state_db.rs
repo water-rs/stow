@@ -200,9 +200,9 @@ async fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
 }
 
 #[derive(Debug, Clone)]
-struct DbPools {
-    write: SqlitePool,
-    read: SqlitePool,
+pub struct DbPools {
+    pub(crate) write: SqlitePool,
+    pub(crate) read: SqlitePool,
 }
 
 impl DbPools {
@@ -276,7 +276,7 @@ impl StateDb {
         .await
     }
 
-    async fn existing_tier_pools(
+    pub(crate) async fn existing_tier_pools(
         &self,
         cache_dir: &Path,
         tier: CacheTier,

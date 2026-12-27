@@ -4446,7 +4446,7 @@ pub async fn upsert_cc_cache_entry(
         "INSERT INTO cc_cache_entries (cache_key, size_bytes, last_accessed_ms) \
          VALUES (?, ?, ?) \
          ON CONFLICT(cache_key) DO UPDATE SET \
-             size_bytes = excluded.size_bytes, \
+             size_bytes = excluded.size_bytes, shared_bytes = 0, shared_measured_ms = 0, \
              last_accessed_ms = excluded.last_accessed_ms",
     )
     .bind(cache_key)
