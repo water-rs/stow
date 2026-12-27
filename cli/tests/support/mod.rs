@@ -189,8 +189,8 @@ pub fn denied_registry() -> String {
 /// `~/.cargo/config.toml` (when `CARGO_HOME` is unset) can never leak in
 /// from the developer's machine. `RUSTUP_HOME` still names the real
 /// toolchains — a rustup shim under a redirected `HOME` would resolve
-/// none. Compiler-hijack variables a developer might export are
-/// cleared; a test that needs one sets it after this call.
+/// none. Cargo output paths and compiler overrides are cleared;
+/// a test that needs one sets it after this call.
 ///
 /// Every directory a variable names exists before the child runs: on
 /// Windows `dirs` resolves the config and local-data dirs through
@@ -235,6 +235,11 @@ pub fn sealed_home_env(command: &mut Command, home: &Path) {
         // nothing on the host.
         .env("STOW_LAUNCHCTL", "/usr/bin/true")
         .env("STOW_SYSTEMCTL", "/usr/bin/true")
+        // An inherited build directory shares locks and intermediates even
+        // when each fixture selects its own target directory.
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CC")

@@ -169,8 +169,6 @@ fn setup_isolated_cargo(
     setup
         .current_dir(project)
         .env("CARGO_HOME", cargo_home)
-        .env_remove("CARGO_BUILD_BUILD_DIR")
-        .env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTC_WRAPPER");
     let output = setup.output().expect("run stow setup");
     assert!(
