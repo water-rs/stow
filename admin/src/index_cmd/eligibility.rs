@@ -112,7 +112,8 @@ pub(super) fn project(slices: &mut [SliceExport]) -> Result<()> {
     for slice in &mut *slices {
         let index = &mut slice.index;
         for row in std::mem::take(&mut index.rows) {
-            if local.contains(&index.row_task_id(&row)?) {
+            let task = index.row_task_id(&row)?;
+            if local.contains(&task) || programs.contains(&task) {
                 pruned = true;
             } else {
                 index.rows.push(row);

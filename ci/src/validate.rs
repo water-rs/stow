@@ -1338,6 +1338,14 @@ pub mod tests {
         };
         validate_plan(&task, &task, &[], &closure, &[], &[], &programs)
             .expect("completed host macro needs no downloadable bundle");
+        let remote = stow_types::records::BuildRecords::default();
+        let local = stow_types::records::BuildRecords {
+            local_programs: programs.completed.clone(),
+            ..Default::default()
+        };
+        assert!(crate::repack::can_repack([&remote]));
+        assert!(!crate::repack::can_repack([&local, &remote]));
+        assert!(!crate::repack::can_repack([&remote, &local]));
         programs.completed[0].unit_shape.side = UnitSide::Target;
         assert!(
             validate_plan(&task, &task, &[], &closure, &[], &[], &programs)

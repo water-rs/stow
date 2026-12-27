@@ -4951,6 +4951,9 @@ mod tests {
         row.unit_shape.kind = stow_types::public_cache::UnitKind::Linked;
         row.compile_key = "a".repeat(64);
         row.c_metadata = CMetadata::parse("a".repeat(16)).unwrap();
+        row.artifact_kind = ArtifactKind::ProcMacro;
+        row.crate_types = vec![RustCrateType::ProcMacro];
+        let old = record_to_index_row(&row);
         let key = (row.target.clone(), row.rustc_version.clone());
         let program = LocalProcMacro {
             node: stow_types::task_graph::TaskNodeIdentity {
@@ -5001,12 +5004,13 @@ mod tests {
         changed.local_programs[0].compile_key = "b".repeat(64);
         assert!(report_rows(&changed).is_err());
         assert_eq!(slice.folded, ["records-test"]);
-        check_local_program_consumers(slice);
+        check_local_program_consumers(slice, old);
     }
 
-    fn check_local_program_consumers(slice: &SliceExport) {
+    fn check_local_program_consumers(slice: &SliceExport, old: ArtifactIndexRow) {
         let mut index = slice.index.clone();
         let id = index.local_programs[0].verified_task_id().unwrap();
+        assert_eq!(index.row_task_id(&old).unwrap(), id);
         let mut parent = record_to_index_row(&record("11111111"));
         parent.dependency_task_ids = vec![id];
         let mut downstream = record_to_index_row(&record("22222222"));
@@ -5015,8 +5019,8 @@ mod tests {
         let mut script = record_to_index_row(&record("44444444"));
         script.artifact_kind = ArtifactKind::BuildScript;
         index.build_scripts.push(script.clone());
-        index.rows = vec![parent, downstream, unrelated.clone()];
-        index.header.row_count = 3;
+        index.rows = vec![old, parent, downstream, unrelated.clone()];
+        index.header.row_count = 4;
         let mut exports = [SliceExport {
             target: slice.target.clone(),
             rustc_version: slice.rustc_version.clone(),

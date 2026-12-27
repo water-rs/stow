@@ -139,6 +139,20 @@ pub fn tasks_newest_first<'a>(
         .collect()
 }
 
+// A repack combines several runs into one new signature. It cannot
+// establish that a local program became relocatable or resolve a conflict.
+pub fn can_repack<'a>(
+    history: impl IntoIterator<Item = &'a stow_types::records::BuildRecords>,
+) -> bool {
+    history.into_iter().all(|records| {
+        records.local_programs.is_empty()
+            && !records
+                .local_build
+                .as_ref()
+                .is_some_and(stow_types::eligibility::GeneratedConflict::is_current)
+    })
+}
+
 impl Sweeper<'_> {
     /// Repack one task whose records tags are `tags`, newest first.
     /// Returns how many nodes were repacked; zero publishes nothing.
@@ -156,15 +170,7 @@ impl Sweeper<'_> {
         let Some(task_id) = pulled.first().map(|records| records.task_id.clone()) else {
             return Ok(0);
         };
-        // Repacking is not a build. It cannot supersede a conflict by
-        // signing older positive rows under a newer run number.
-        if pulled.iter().any(|record| {
-            record
-                .records
-                .local_build
-                .as_ref()
-                .is_some_and(stow_types::eligibility::GeneratedConflict::is_current)
-        }) {
+        if !can_repack(pulled.iter().map(|record| &record.records)) {
             return Ok(0);
         }
         // The rows the index serves: a newer tag's row replaces an older
@@ -214,7 +220,7 @@ impl Sweeper<'_> {
             &stow_types::records::BuildRecords {
                 local_build: None,
                 artifacts: rows,
-                local_programs: first_records.local_programs.clone(),
+                local_programs: Vec::new(),
                 rustc_full_version: first_records.rustc_full_version.clone(),
                 provisional: first_records.provisional,
             },

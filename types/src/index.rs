@@ -845,10 +845,10 @@ impl ArtifactIndex {
     // Scripts are separate host inputs, not library coverage.
     fn reject_contradictory_coverage(&self) -> Result<(), IndexDecodeError> {
         let proofs = &self.outputs.local_builds;
-        if proofs.is_empty() {
+        if proofs.is_empty() && self.local_programs.is_empty() {
             return Ok(());
         }
-        let names = proofs
+        let mut names = proofs
             .values()
             .map(|proof| &proof.node.crate_name)
             .collect::<std::collections::BTreeSet<_>>();
@@ -859,19 +859,34 @@ impl ArtifactIndex {
             Ok(())
         };
         let invalid = |e: crate::error::Error| IndexDecodeError::Evidence(e.to_string());
-        for row in &self.rows {
-            for dep in &row.dependency_task_ids {
-                check(dep)?;
-            }
-            if names.contains(&row.crate_name) {
-                check(&self.row_task_id(row).map_err(invalid)?)?;
-            }
-        }
+        let mut programs = std::collections::BTreeSet::new();
         for program in &self.local_programs {
+            let id = program.verified_task_id().map_err(invalid)?;
+            if program.node.target != self.header.target
+                || program.node.rustc_version != self.header.rustc_version
+            {
+                return Err(IndexDecodeError::Evidence(id));
+            }
             for dep in &program.dependency_task_ids {
                 check(dep)?;
             }
-            check(&program.task_id().map_err(invalid)?)?;
+            check(&id)?;
+            names.insert(&program.node.crate_name);
+            programs.insert(id);
+        }
+        for row in &self.rows {
+            if !proofs.is_empty() {
+                for dep in &row.dependency_task_ids {
+                    check(dep)?;
+                }
+            }
+            if names.contains(&row.crate_name) {
+                let id = self.row_task_id(row).map_err(invalid)?;
+                check(&id)?;
+                if programs.contains(&id) {
+                    return Err(IndexDecodeError::Evidence(id));
+                }
+            }
         }
         Ok(())
     }
@@ -909,16 +924,6 @@ impl ArtifactIndex {
                 found: index.header.format_version,
                 expected: ARTIFACT_INDEX_FORMAT_VERSION,
             });
-        }
-        for program in &index.local_programs {
-            let id = program
-                .verified_task_id()
-                .map_err(|e| IndexDecodeError::Evidence(e.to_string()))?;
-            if program.node.target != index.header.target
-                || program.node.rustc_version != index.header.rustc_version
-            {
-                return Err(IndexDecodeError::Evidence(id));
-            }
         }
         for (task, proof) in &index.outputs.local_builds {
             proof
@@ -1065,6 +1070,33 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(scripts.len(), 1);
         assert_eq!(scripts[0].bundle_size, 2);
+    }
+
+    #[test]
+    fn local_program_excludes_its_download_but_not_sibling_tasks() {
+        let mut old = row("aaaaaaaaaaaaaaaa");
+        old.artifact_kind = ArtifactKind::ProcMacro;
+        old.crate_types = vec![RustCrateType::ProcMacro];
+        old.unit_shape.side = crate::public_cache::UnitSide::Host;
+        old.compile_key = "a".repeat(64);
+        let mut slice = index(vec![old.clone()]);
+        let program = crate::records::LocalProcMacro {
+            node: slice.row_node(&old),
+            dependency_task_ids: old.dependency_task_ids,
+            dependency_c_metadata_json: old.dependency_c_metadata_json,
+            compile_key: old.compile_key,
+            c_metadata: old.c_metadata,
+            unit_shape: old.unit_shape,
+        };
+        let id = program.verified_task_id().unwrap();
+        slice.local_programs.push(program);
+        let decode =
+            |slice: &ArtifactIndex| ArtifactIndex::decode(&encode_for_test(slice).unwrap());
+        assert!(matches!(decode(&slice),Err(IndexDecodeError::Evidence(task)) if task==id));
+        slice.rows[0].features_json = FeaturesJson::default();
+        slice.rows[0].compile_key = "b".repeat(64);
+        slice.rows[0].c_metadata = CMetadata::parse("b".repeat(16)).unwrap();
+        assert_eq!(decode(&slice).unwrap(), slice);
     }
 
     #[test]
