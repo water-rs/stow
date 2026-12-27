@@ -8299,7 +8299,7 @@ pub(super) mod tests {
         };
         let mut row = published_row("solo", UnitKind::Linked);
         row.dependency_identity = node.dependency_identity.clone();
-        row.local_build = Some(Box::new(
+        row.local_build = Some(Box::new(stow_types::eligibility::LocalEvidence::Conflict(
             stow_types::eligibility::GeneratedConflict::observed(
                 &task,
                 &format!("rustc {RUSTC} (04b871bb4 2026-01-01)"),
@@ -8310,7 +8310,7 @@ pub(super) mod tests {
                 ["d".repeat(64), "e".repeat(64)],
             )
             .unwrap(),
-        ));
+        )));
         row.verify_evidence(&task.target, &task.rustc_version, true)
             .unwrap();
         let mut other = row.clone();

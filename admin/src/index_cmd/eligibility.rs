@@ -69,7 +69,16 @@ pub(super) fn project(slices: &mut [SliceExport]) -> Result<()> {
             }
         }
     }
-    if local.is_empty() {
+    // The declaration itself must survive. A library depending on the
+    // program has no authenticated instance to bind, even when it was
+    // published before output binding was enforced.
+    let mut programs = BTreeSet::new();
+    for slice in &*slices {
+        for program in &slice.index.local_programs {
+            programs.insert(program.verified_task_id()?);
+        }
+    }
+    if local.is_empty() && programs.is_empty() {
         return Ok(());
     }
     let mut consumers = BTreeMap::<&str, Vec<String>>::new();
@@ -89,7 +98,7 @@ pub(super) fn project(slices: &mut [SliceExport]) -> Result<()> {
             }
         }
     }
-    let mut stack: Vec<_> = local.iter().cloned().collect();
+    let mut stack: Vec<_> = local.iter().chain(&programs).cloned().collect();
     while let Some(task) = stack.pop() {
         if let Some(parents) = consumers.remove(task.as_str()) {
             for parent in parents {

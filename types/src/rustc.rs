@@ -1696,14 +1696,6 @@ impl LibraryBuild<'_> {
         if !self.native_capture_variants(package).is_empty() {
             return true;
         }
-        if matches!(package, "wiggle" | "wasmtime") {
-            return self.profile == crate::node_profile::NodeProfile::Dev
-                && !self.host_side
-                && matches!(
-                    (self.rustc_version, self.target, package),
-                    ("1.99.1", Self::WIN_X64, "wiggle") | ("1.100.1", "aarch64-apple-darwin", _)
-                );
-        }
         if self.rustc_version == "1.99.1" {
             return self.profile == crate::node_profile::NodeProfile::Dev
                 && !self.host_side
@@ -2121,19 +2113,6 @@ impl LibraryBuild<'_> {
                 return Some("config.sub rejects the iOS simulator target");
             }
             return Some("produces unshareable generated inputs");
-        }
-        if matches!(
-            (self.rustc_version, package, version, flags),
-            ("1.99.1", "wiggle", "36.0.20", [])
-                | ("1.100.1", "wiggle", "36.0.23", [])
-                | (
-                    "1.100.1",
-                    "wasmtime",
-                    "46.0.3",
-                    ["component-model", "runtime"]
-                )
-        ) {
-            return Some("library requires a locally rebuilt proc macro");
         }
         if self.rustc_version == "1.99.1" {
             return (package == "libgit2-sys" && version == "0.18.8+1.9.7" && flags.is_empty())
@@ -5107,58 +5086,6 @@ libfoo.d: src/lib.rs\n\
             "[]",
             r#"["vendored-openssl"]"#,
         );
-    }
-
-    #[test]
-    fn local_macro_consumers_are_scoped_to_the_signed_coordinates() {
-        use super::LibraryBuild;
-        use crate::node_profile::NodeProfile;
-        for (rustc_version, target, name, version, features) in [
-            (
-                "1.99.1",
-                "x86_64-pc-windows-msvc",
-                "wiggle",
-                "36.0.20",
-                "[]",
-            ),
-            ("1.100.1", "aarch64-apple-darwin", "wiggle", "36.0.23", "[]"),
-            (
-                "1.100.1",
-                "aarch64-apple-darwin",
-                "wasmtime",
-                "46.0.3",
-                r#"["runtime","component-model"]"#,
-            ),
-        ] {
-            let build = LibraryBuild {
-                rustc_version,
-                target,
-                profile: NodeProfile::Dev,
-                host_side: false,
-            };
-            assert!(capture_excluded(build, name, version, features));
-            assert!(!capture_excluded(build, name, version, r#"["default"]"#));
-            for other in [
-                LibraryBuild {
-                    host_side: true,
-                    ..build
-                },
-                LibraryBuild {
-                    profile: NodeProfile::Release,
-                    ..build
-                },
-                LibraryBuild {
-                    rustc_version: "1.101.0",
-                    ..build
-                },
-                LibraryBuild {
-                    target: "x86_64-unknown-linux-gnu",
-                    ..build
-                },
-            ] {
-                assert!(!capture_excluded(other, name, version, features));
-            }
-        }
     }
 
     #[test]

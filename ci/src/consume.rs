@@ -226,7 +226,7 @@ async fn stage_candidates(
     let dependencies = pinned_dependency_ids(task)?;
     let mut local_programs = Vec::new();
     for program in slices.iter().flat_map(|slice| &slice.index.local_programs) {
-        if dependencies.contains(program.task_id()?.as_str()) {
+        if dependencies.contains(program.verified_task_id()?.as_str()) {
             local_programs.push(program.clone());
         }
     }

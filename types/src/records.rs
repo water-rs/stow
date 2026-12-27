@@ -142,7 +142,7 @@ impl BuildRecords {
 /// A completed proc-macro unit whose binary cannot leave its source tree.
 /// It has no bundle coordinates: consumers use its signed identity to
 /// permit a local compile while still serving its dependencies.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct LocalProcMacro {
     /// The semantic node identity at which the program was compiled.
     pub node: crate::task_graph::TaskNodeIdentity,
@@ -159,6 +159,31 @@ pub struct LocalProcMacro {
 }
 
 impl LocalProcMacro {
+    /// Verify the host program's compiler key and exact graph before
+    /// projecting a signed declaration into a local build decision.
+    ///
+    /// # Errors
+    /// Reject target libraries, metadata-only captures and mismatched keys.
+    pub fn verified_task_id(&self) -> crate::error::Result<String> {
+        use crate::public_cache::{UnitKind, UnitSide, stable_c_metadata_for_compile_key};
+        if !self.node.host_side
+            || self.unit_shape.side != UnitSide::Host
+            || self.unit_shape.kind != UnitKind::Linked
+        {
+            return Err(crate::stow_error!(
+                "local program {} must be a linked host proc macro",
+                self.node.crate_name
+            ));
+        }
+        if stable_c_metadata_for_compile_key(&self.compile_key)? != self.c_metadata.as_str() {
+            return Err(crate::stow_error!(
+                "local proc macro {} has inconsistent compile identity",
+                self.node.crate_name
+            ));
+        }
+        self.task_id()
+    }
+
     /// Derive the dependency digest from the carried edges.
     ///
     /// # Errors

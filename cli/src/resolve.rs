@@ -300,12 +300,13 @@ pub fn analyze_dependency_graph_with_non_additive(
         return Ok(GraphAnalysis::default());
     }
 
-    let exact_graph = exact_graph_from_request(
+    let exact_graph = graph_with_evidence(
         entries,
         expanded_entries,
         target,
         rustc_version,
         local_tasks,
+        local_programs,
     )?;
 
     // The analysis entries' feature key is cargo's recorded feature
@@ -466,6 +467,41 @@ struct ExactExpandedGraph {
     /// such a build anyway, so coverage stays vacuous rather than
     /// failing on the family's missing host triple.
     dependency_identity_by_key: BTreeMap<PackageKey, DependencyIdentity>,
+}
+
+fn graph_with_evidence(
+    entries: &[DependencyGraphEntry],
+    expanded_entries: &[ResolvedDependencyGraphEntry],
+    target: &str,
+    rustc_version: &str,
+    local_tasks: &BTreeSet<&str>,
+    local_programs: &[stow_types::records::LocalProcMacro],
+) -> stow_types::error::Result<ExactExpandedGraph> {
+    if local_programs.is_empty() {
+        return exact_graph_from_request(
+            entries,
+            expanded_entries,
+            target,
+            rustc_version,
+            local_tasks,
+        );
+    }
+    let program_ids = local_programs
+        .iter()
+        .map(stow_types::records::LocalProcMacro::verified_task_id)
+        .collect::<stow_types::error::Result<Vec<_>>>()?;
+    let local_tasks = local_tasks
+        .iter()
+        .copied()
+        .chain(program_ids.iter().map(String::as_str))
+        .collect();
+    exact_graph_from_request(
+        entries,
+        expanded_entries,
+        target,
+        rustc_version,
+        &local_tasks,
+    )
 }
 
 fn exact_graph_from_request(
@@ -1155,12 +1191,7 @@ fn build_local_program_tables<'a>(
     let mut rows = Vec::with_capacity(local_programs.len());
     let mut by_c_metadata = HashMap::<String, Vec<usize>>::new();
     for program in local_programs {
-        if stable_c_metadata_for_compile_key(&program.compile_key)? != program.c_metadata.as_str() {
-            return Err(stow_types::stow_error!(
-                "local proc macro {} has inconsistent compile identity",
-                program.node.crate_name
-            ));
-        }
+        program.verified_task_id()?;
         let idx = rows.len();
         by_c_metadata
             .entry(program.c_metadata.as_str().to_owned())
@@ -2436,7 +2467,11 @@ mod tests {
             dependency_c_metadata_json: macro_row.dependency_c_metadata_json.clone(),
             compile_key: macro_row.compile_key.clone(),
             c_metadata: macro_row.c_metadata.clone(),
-            unit_shape: macro_row.unit_shape,
+            unit_shape: stow_types::public_cache::UnitShape {
+                side: stow_types::public_cache::UnitSide::Host,
+                kind: stow_types::public_cache::UnitKind::Linked,
+                ..macro_row.unit_shape
+            },
         };
         let programs = [program];
         let keys = BTreeSet::from([(key("consumer", "1.0.0"), "[]".to_owned())]);

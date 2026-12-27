@@ -541,23 +541,7 @@ fn validate_program_claims(
                 program.node.crate_name
             ));
         }
-        if !program.node.host_side
-            || program.unit_shape.side != stow_types::public_cache::UnitSide::Host
-            || program.unit_shape.kind != stow_types::public_cache::UnitKind::Linked
-        {
-            return Err(stow_types::stow_error!(
-                "local program {} must be a linked host proc macro",
-                program.node.crate_name
-            ));
-        }
-        if stow_types::public_cache::stable_c_metadata_for_compile_key(&program.compile_key)?
-            != program.c_metadata.as_str()
-        {
-            return Err(stow_types::stow_error!(
-                "local program {} has inconsistent compile identity",
-                program.node.crate_name
-            ));
-        }
+        program.verified_task_id()?;
     }
     for program in &programs.completed {
         if program.node != task.task_node_identity()

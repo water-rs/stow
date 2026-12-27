@@ -1902,10 +1902,11 @@ fn merge_exports(
     }
     // A dependency in a host slice can supersede an input on a different
     // target. Re-evaluate against a single view of all final rows.
-    let evidence = new_rows.values().any(|r| !r.local_builds.is_empty())
-        || prev
-            .values()
-            .any(|s| !s.index.outputs.local_builds.is_empty());
+    let evidence = !new_programs.is_empty()
+        || new_rows.values().any(|r| !r.local_builds.is_empty())
+        || prev.values().any(|s| {
+            !s.index.outputs.local_builds.is_empty() || !s.index.local_programs.is_empty()
+        });
     if evidence && !touched.is_empty() {
         touched.extend(prev.keys().cloned());
     }
@@ -2667,17 +2668,6 @@ fn semantic_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Publish
                 dependency_identity: row.dependency_identity()?,
             })
         })
-        .chain(index.local_programs.iter().map(|program| {
-            Ok(PublishedSliceRow {
-                local_build: None,
-                crate_name: program.node.crate_name.clone(),
-                version: program.node.version.clone(),
-                features_json: program.node.features_json.clone(),
-                node_profile: program.node.profile,
-                unit_shape: program.unit_shape,
-                dependency_identity: program.dependency_identity()?,
-            })
-        }))
         .filter(|row| {
             let Ok(row) = row else { return true };
             if !index.outputs.missing.is_empty() {
@@ -2703,7 +2693,27 @@ fn semantic_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Publish
 /// Only reports carry local outcomes. Coverage checks and lookup exports
 /// consume positive rows alone.
 fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<PublishedSliceRow>> {
+    use stow_types::eligibility::LocalEvidence;
     let mut rows = semantic_rows(index)?;
+    // Both spellings share a single task-level gate. Retiring one
+    // spelling must not lift the gate while another still applies.
+    let mut seen = BTreeSet::new();
+    for program in &index.local_programs {
+        if !seen.insert(program.verified_task_id()?) {
+            continue;
+        }
+        let row = PublishedSliceRow {
+            local_build: Some(Box::new(LocalEvidence::Program(program.clone()))),
+            crate_name: program.node.crate_name.clone(),
+            version: program.node.version.clone(),
+            features_json: program.node.features_json.clone(),
+            node_profile: program.node.profile,
+            unit_shape: program.unit_shape,
+            dependency_identity: program.dependency_identity()?,
+        };
+        row.verify_evidence(&index.header.target, &index.header.rustc_version, true)?;
+        rows.push(row);
+    }
     for proof in index.outputs.local_builds.values() {
         rows.push(PublishedSliceRow {
             crate_name: proof.node.crate_name.clone(),
@@ -2718,7 +2728,7 @@ fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Published
             dependency_identity: DependencyIdentity::from_task_ids(
                 proof.dependency_task_ids.iter().map(String::as_str),
             )?,
-            local_build: Some(Box::new(proof.clone())),
+            local_build: Some(Box::new(LocalEvidence::Conflict(proof.clone()))),
         });
     }
     Ok(rows)
@@ -4894,7 +4904,11 @@ mod tests {
     /// R's pass at all.
     #[test]
     fn a_local_program_is_folded_and_reported_without_a_bundle() {
-        let row = record("aaaa1111");
+        let mut row = record("aaaa1111");
+        row.unit_shape.side = stow_types::public_cache::UnitSide::Host;
+        row.unit_shape.kind = stow_types::public_cache::UnitKind::Linked;
+        row.compile_key = "a".repeat(64);
+        row.c_metadata = CMetadata::parse("a".repeat(16)).unwrap();
         let key = (row.target.clone(), row.rustc_version.clone());
         let program = LocalProcMacro {
             node: stow_types::task_graph::TaskNodeIdentity {
@@ -4930,8 +4944,53 @@ mod tests {
             .unwrap();
         assert_eq!(slice.index.rows, []);
         assert_eq!(slice.index.local_programs, [program]);
-        assert_eq!(semantic_rows(&slice.index).unwrap().len(), 1);
+        assert_eq!(
+            semantic_rows(&slice.index).unwrap(),
+            [] as [stow_types::api::PublishedSliceRow; 0]
+        );
+        let mut reported = report_rows(&slice.index).unwrap();
+        assert_eq!(reported.len(), 1);
+        let mut outcome = reported.pop().unwrap();
+        assert!(outcome.local_build.is_some());
+        outcome.verify_evidence(&key.0, &key.1, true).unwrap();
+        outcome.crate_name = CrateName::parse("unrelated").unwrap();
+        assert!(outcome.verify_evidence(&key.0, &key.1, true).is_err());
+        let mut changed = slice.index.clone();
+        changed.local_programs[0].compile_key = "b".repeat(64);
+        assert!(report_rows(&changed).is_err());
         assert_eq!(slice.folded, ["records-test"]);
+        check_local_program_consumers(slice);
+    }
+
+    fn check_local_program_consumers(slice: &SliceExport) {
+        let mut index = slice.index.clone();
+        let id = index.local_programs[0].verified_task_id().unwrap();
+        let mut parent = record_to_index_row(&record("11111111"));
+        parent.dependency_task_ids = vec![id];
+        let mut downstream = record_to_index_row(&record("22222222"));
+        downstream.dependency_task_ids = vec![index.row_task_id(&parent).unwrap()];
+        let unrelated = record_to_index_row(&record("33333333"));
+        let mut script = record_to_index_row(&record("44444444"));
+        script.artifact_kind = ArtifactKind::BuildScript;
+        index.build_scripts.push(script.clone());
+        index.rows = vec![parent, downstream, unrelated.clone()];
+        index.header.row_count = 3;
+        let mut exports = [SliceExport {
+            target: slice.target.clone(),
+            rustc_version: slice.rustc_version.clone(),
+            index,
+            folded: Vec::new(),
+            prev: None,
+        }];
+        for _ in 0..2 {
+            eligibility::project(&mut exports).unwrap();
+            let result = &exports[0].index;
+            assert_eq!(result.rows, std::slice::from_ref(&unrelated));
+            assert_eq!(result.header.row_count, 1);
+            assert_eq!(result.build_scripts, std::slice::from_ref(&script));
+            assert_eq!(result.local_programs, slice.index.local_programs);
+            assert_eq!(report_rows(result).unwrap().len(), 2);
+        }
     }
 
     #[test]

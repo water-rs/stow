@@ -910,6 +910,16 @@ impl ArtifactIndex {
                 expected: ARTIFACT_INDEX_FORMAT_VERSION,
             });
         }
+        for program in &index.local_programs {
+            let id = program
+                .verified_task_id()
+                .map_err(|e| IndexDecodeError::Evidence(e.to_string()))?;
+            if program.node.target != index.header.target
+                || program.node.rustc_version != index.header.rustc_version
+            {
+                return Err(IndexDecodeError::Evidence(id));
+            }
+        }
         for (task, proof) in &index.outputs.local_builds {
             proof
                 .validate(task)

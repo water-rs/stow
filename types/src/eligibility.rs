@@ -7,6 +7,17 @@ use crate::task_graph::TaskNodeIdentity;
 use crate::{error::Result, stow_error};
 use serde::{Deserialize, Serialize};
 
+/// Signed facts which prevent a task from providing a public dependency.
+/// A locally rebuilt program has no published output instance to bind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalEvidence {
+    /// Two independently verified inputs differ.
+    Conflict(GeneratedConflict),
+    /// A nonrelocatable proc macro must run from the consumer's checkout.
+    Program(crate::records::LocalProcMacro),
+}
+
 /// The exact bytes supplied by a signed dependency, including host inputs.
 #[derive(
     Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,

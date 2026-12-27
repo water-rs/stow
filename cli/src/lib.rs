@@ -3098,6 +3098,13 @@ impl SlicePolicy {
             .values()
             .filter(|proof| proof.is_current() && proof.rustc_full_version == compiler)
             .flat_map(|proof| proof.compile_keys.iter().cloned())
+            .chain(
+                slice
+                    .index
+                    .local_programs
+                    .iter()
+                    .map(|program| program.compile_key.clone()),
+            )
             .collect();
         Self {
             digest: slice.manifest_digest.clone(),

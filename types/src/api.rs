@@ -2383,7 +2383,7 @@ pub struct PublishedSliceRow {
     pub dependency_identity: DependencyIdentity,
     /// A signed local-only outcome contributes no published shapes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_build: Option<Box<crate::eligibility::GeneratedConflict>>,
+    pub local_build: Option<Box<crate::eligibility::LocalEvidence>>,
 }
 
 impl PublishedSliceRow {
@@ -2398,6 +2398,7 @@ impl PublishedSliceRow {
         rustc: &WireRustcVersion,
         adding: bool,
     ) -> crate::error::Result<()> {
+        use crate::eligibility::LocalEvidence;
         let Some(proof) = &self.local_build else {
             return Ok(());
         };
@@ -2410,11 +2411,19 @@ impl PublishedSliceRow {
             self.unit_shape.side,
             self.node_profile,
         );
-        proof.validate(&owner.task_id(&self.dependency_identity))?;
-        if (adding && !proof.is_current())
-            || self.unit_shape.invocation != proof.invocation
-            || self.unit_shape.kind != crate::public_cache::UnitKind::Linked
-        {
+        let task = owner.task_id(&self.dependency_identity);
+        let valid = match proof.as_ref() {
+            LocalEvidence::Conflict(proof) => {
+                proof.validate(&task)?;
+                (!adding || proof.is_current())
+                    && self.unit_shape.invocation == proof.invocation
+                    && self.unit_shape.kind == crate::public_cache::UnitKind::Linked
+            }
+            LocalEvidence::Program(program) => {
+                program.verified_task_id()? == task && program.unit_shape == self.unit_shape
+            }
+        };
+        if !valid {
             return Err(stow_error!(
                 "invalid evidence projection for {}",
                 self.crate_name
