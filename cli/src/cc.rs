@@ -814,11 +814,11 @@ impl FileStatStamp {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct FileHashMemo {
     stamp: FileStatStamp,
-    sha256: [u8; 32],
-    has_time_macro: bool,
+    hash: HashedFile,
+    scan: Option<(InputLanguage, Arc<[ScannedInclude]>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -948,7 +948,7 @@ impl CcDaemonCache {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(path)
-            .copied()
+            .cloned()
     }
 
     fn insert_file_hash(&self, path: PathBuf, memo: FileHashMemo) {
@@ -1299,22 +1299,32 @@ fn open_regular_for_hash(path: &Path) -> std::io::Result<std::fs::File> {
 /// directly otherwise. Returns `None` if the file is missing, unreadable, or
 /// not a regular file.
 fn hash_file_checked(path: &Path, cache: &CcDaemonCache) -> Option<HashedFile> {
-    hash_file_checked_before(path, cache, None)
+    Some(file_snapshot(path, cache, None)?.hash)
 }
 
-/// Like [`hash_file_checked`], also returning `None` if the file's `mtime` or
-/// `ctime` (or Windows `created`) is at or after `max_timestamp_ns` to guard
-/// against TOCTOU races during compilation.
-fn hash_file_checked_before(
+/// Resolve search paths separately for each invocation. Only the lexical
+/// directives depend solely on the hashed bytes and the input language.
+fn manifest_input(
     path: &Path,
     cache: &CcDaemonCache,
-    max_timestamp_ns: Option<i64>,
-) -> Option<HashedFile> {
+    start: i64,
+    language: &InputLanguage,
+) -> Option<(HashedFile, Arc<[ScannedInclude]>)> {
+    let memo = file_snapshot(path, cache, Some((start, language)))?;
+    let (_, directives) = memo.scan?;
+    Some((memo.hash, directives))
+}
+
+fn file_snapshot(
+    path: &Path,
+    cache: &CcDaemonCache,
+    recording: Option<(i64, &InputLanguage)>,
+) -> Option<FileHashMemo> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
-    if let Some(threshold) = max_timestamp_ns
+    if let Some((threshold, _)) = recording
         && file_modified_at_or_after(&meta, threshold)
     {
         return None;
@@ -1323,49 +1333,48 @@ fn hash_file_checked_before(
     if is_settled_mtime(&meta)
         && let Some(memo) = cache.get_file_hash(path)
         && memo.stamp == stamp
+        && recording.is_none_or(|(_, language)| {
+            memo.scan
+                .as_ref()
+                .is_some_and(|(cached, _)| cached == language)
+        })
     {
-        return Some(HashedFile {
-            size: memo.stamp.size,
-            sha256: memo.sha256,
-            has_time_macro: memo.has_time_macro,
-        });
+        return Some(memo);
     }
 
     let mut file = open_regular_for_hash(path).ok()?;
     let fd_meta = file.metadata().ok()?;
-    if !fd_meta.is_file() {
-        return None;
-    }
-    if let Some(threshold) = max_timestamp_ns
-        && file_modified_at_or_after(&fd_meta, threshold)
-    {
+    if !fd_meta.is_file() || FileStatStamp::from_metadata(&fd_meta)? != stamp {
         return None;
     }
     let mut bytes = Vec::with_capacity(usize::try_from(fd_meta.len()).unwrap_or(0));
     std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
-    let sha256: [u8; 32] = Sha256::digest(&bytes).into();
-    let has_time_macro = contains_time_macro(&bytes);
-    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-
-    if is_settled_mtime(&fd_meta)
-        && let Some(fd_stamp) = FileStatStamp::from_metadata(&fd_meta)
-        && fd_stamp.size == size
+    if stamp.size != u64::try_from(bytes.len()).ok()?
+        || FileStatStamp::from_metadata(&file.metadata().ok()?)? != stamp
     {
-        cache.insert_file_hash(
-            path.to_path_buf(),
-            FileHashMemo {
-                stamp: fd_stamp,
-                sha256,
-                has_time_macro,
-            },
-        );
+        return None;
     }
-
-    Some(HashedFile {
-        size,
-        sha256,
-        has_time_macro,
-    })
+    let hash = HashedFile {
+        size: stamp.size,
+        sha256: Sha256::digest(&bytes).into(),
+        has_time_macro: contains_time_macro(&bytes),
+    };
+    let scan = if let Some((_, language)) = recording {
+        if hash.has_time_macro {
+            return None;
+        }
+        let ScanFileIncludes::Static(directives) = scan_file_includes(&bytes, language) else {
+            return None;
+        };
+        Some((language.clone(), Arc::from(directives)))
+    } else {
+        None
+    };
+    let memo = FileHashMemo { stamp, hash, scan };
+    if is_settled_mtime(&meta) {
+        cache.insert_file_hash(path.to_path_buf(), memo.clone());
+    }
+    Some(memo)
 }
 
 /// Resolve `path` against `cwd` and strip `.` components without collapsing
@@ -2948,7 +2957,7 @@ fn collect_absent_includes(
     chain: &HeaderSearchChain,
     pending: &PendingDirectManifest,
     source_abs: &Path,
-    included_abs_paths: &[PathBuf],
+    scans: &[(PathBuf, Arc<[ScannedInclude]>)],
     included_index: &IncludedFileIndex,
 ) -> Option<Vec<String>> {
     let mut absent_set = BTreeSet::new();
@@ -2973,17 +2982,9 @@ fn collect_absent_includes(
         }
     }
 
-    for file_abs in
-        std::iter::once(source_abs).chain(included_abs_paths.iter().map(PathBuf::as_path))
-    {
-        let bytes = read_regular_file_bytes(file_abs)?;
-        let ScanFileIncludes::Static(directives) =
-            scan_file_includes(&bytes, &pending.parsed.input_language)
-        else {
-            return None;
-        };
+    for (file_abs, directives) in scans {
         let includer_dirs: Vec<&Path> = file_abs.parent().into_iter().collect();
-        for directive in directives {
+        for directive in directives.iter() {
             if !chain.collect_absent_for_include(
                 &directive.path,
                 directive.kind,
@@ -3005,6 +3006,7 @@ fn build_direct_manifest_entry(
     cc_cache: &CcDaemonCache,
     pending: &PendingDirectManifest,
     source_abs: &Path,
+    source_scan: Arc<[ScannedInclude]>,
 ) -> Option<DirectManifestEntry> {
     let out_dir_str = match pending.out_dir.as_deref() {
         Some(value) => Some(value.to_str()?.to_owned()),
@@ -3038,7 +3040,7 @@ fn build_direct_manifest_entry(
 
     let mut seen_paths = BTreeSet::new();
     let mut includes = Vec::new();
-    let mut included_abs_paths = Vec::new();
+    let mut scans = vec![(source_abs.to_path_buf(), source_scan)];
     let mut included_index = IncludedFileIndex::new();
     included_index.insert(source_abs);
 
@@ -3047,11 +3049,12 @@ fn build_direct_manifest_entry(
         if abs == source_abs || !seen_paths.insert(abs.clone()) {
             continue;
         }
-        let hashed =
-            hash_file_checked_before(&abs, cc_cache, Some(pending.start_of_compilation_ns))?;
-        if hashed.has_time_macro {
-            return None;
-        }
+        let (hashed, directives) = manifest_input(
+            &abs,
+            cc_cache,
+            pending.start_of_compilation_ns,
+            &pending.parsed.input_language,
+        )?;
         let abs_str = abs.to_str()?;
         let normalized = normalize_out_dir_path(abs_str, &pending.out_dir_prefixes);
         includes.push(ManifestInclude {
@@ -3060,16 +3063,11 @@ fn build_direct_manifest_entry(
             sha256: hex::encode(hashed.sha256),
         });
         included_index.insert(&abs);
-        included_abs_paths.push(abs);
+        scans.push((abs, directives));
     }
 
-    let absent_includes = collect_absent_includes(
-        &chain,
-        pending,
-        source_abs,
-        &included_abs_paths,
-        &included_index,
-    )?;
+    let absent_includes =
+        collect_absent_includes(&chain, pending, source_abs, &scans, &included_index)?;
 
     Some(DirectManifestEntry {
         cache_key: pending.cache_key.clone(),
@@ -3096,15 +3094,16 @@ fn record_direct_manifest_blocking(
         return Ok(());
     }
     let source_abs = clean_join(&pending.cwd, &pending.parsed.source_path);
-    let Some(source_hashed) =
-        hash_file_checked_before(&source_abs, cc_cache, Some(pending.start_of_compilation_ns))
-    else {
+    let Some((source_hashed, source_scan)) = manifest_input(
+        &source_abs,
+        cc_cache,
+        pending.start_of_compilation_ns,
+        &pending.parsed.input_language,
+    ) else {
         return Ok(());
     };
-    if source_hashed.has_time_macro {
-        return Ok(());
-    }
-    let Some(new_entry) = build_direct_manifest_entry(cc_cache, pending, &source_abs) else {
+    let Some(new_entry) = build_direct_manifest_entry(cc_cache, pending, &source_abs, source_scan)
+    else {
         return Ok(());
     };
 
@@ -7751,6 +7750,46 @@ mod tests {
             ),
             "creating shadowing header under second OUT_DIR must invalidate direct hit"
         );
+    }
+
+    #[test]
+    fn manifest_hash_and_directives_share_one_snapshot() {
+        use super::{CcDaemonCache, InputLanguage, manifest_input};
+        use sha2::{Digest as _, Sha256};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("input.h");
+        let cache = CcDaemonCache::default();
+        let before = b"#include <first.h>\n.include other\n";
+        std::fs::write(&path, before).unwrap();
+        let scan = |language| manifest_input(&path, &cache, i64::MAX, &language);
+        let (hash, directives) = scan(InputLanguage::C).unwrap();
+        assert_eq!(hash.sha256, <[u8; 32]>::from(Sha256::digest(before)));
+        assert_eq!(directives[0].path, "first.h");
+        assert!(scan(InputLanguage::AssemblerWithCpp).is_none());
+        std::fs::write(&path, b"#include <second.h>\n").unwrap();
+        let (changed, next) = scan(InputLanguage::C).unwrap();
+        assert_ne!(hash.sha256, changed.sha256);
+        assert_eq!(next[0].path, "second.h");
+        assert_eq!(directives[0].path, "first.h");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settled_manifest_scans_share_only_matching_language_and_stamp() {
+        use super::{CcDaemonCache, InputLanguage, manifest_input};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("input.h");
+        let cache = CcDaemonCache::default();
+        std::fs::write(&path, b"#include <first.h>\n.include other\n").unwrap();
+        std::thread::sleep(super::FILE_MEMO_MIN_AGE);
+        let scan = |language| manifest_input(&path, &cache, i64::MAX, &language);
+        let (_, first) = scan(InputLanguage::C).unwrap();
+        let (_, again) = scan(InputLanguage::C).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        assert!(scan(InputLanguage::AssemblerWithCpp).is_none());
+        assert!(manifest_input(&path, &cache, 0, &InputLanguage::C).is_none());
+        std::fs::write(&path, b"#include NAME\n").unwrap();
+        assert!(scan(InputLanguage::C).is_none());
     }
 
     #[test]
