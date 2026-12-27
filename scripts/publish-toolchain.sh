@@ -5,27 +5,8 @@ repository=ghcr.io/water-rs/stow-toolchain
 ref="${repository}:${GITHUB_SHA}-$1"
 layer="$2"
 
-with_ghcr_retry() {
-  local attempt=1 delay=1 err_file
-  err_file="$(mktemp)"
-  while true; do
-    if "$@" 2>"$err_file"; then
-      cat "$err_file" >&2
-      rm -f "$err_file"
-      return 0
-    fi
-    cat "$err_file" >&2
-    # 7 attempts sleep 1+2+4+8+16+32 = 63s (+ jitter), spanning GHCR's
-    # 60-second write window.
-    if [ "$attempt" -ge 7 ] || ! grep -Eiq 'toomanyrequests|429|502|503|504|i/o timeout|connection reset' "$err_file"; then
-      rm -f "$err_file"
-      return 1
-    fi
-    sleep "$((delay + RANDOM % 2))"
-    attempt=$((attempt + 1))
-    delay=$((delay * 2))
-  done
-}
+# shellcheck source=.github/actions/stow-toolchain/retry.sh
+source "$(dirname "$0")/../.github/actions/stow-toolchain/retry.sh"
 
 # Resolve the digest from this push. A tag lookup can lag the write or
 # select another run's manifest. Discard stdout from failed retries.
