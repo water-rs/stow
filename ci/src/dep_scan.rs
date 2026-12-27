@@ -22,6 +22,8 @@ use stow_types::capture::{
 /// record can never masquerade as a complete scan.
 #[derive(Debug, serde::Serialize)]
 pub struct ScanReport {
+    /// A second observation of a planned key, never another publishable artifact.
+    pub repeat: Option<RepeatedInput>,
     /// Completed local programs and signed dependencies compiled locally.
     pub programs: ProgramClaims,
     /// Restorable rustc-unit records the host collector delivered.
@@ -34,6 +36,20 @@ pub struct ScanReport {
     /// publish stage requires the signed index to vouch for every claim
     /// before it counts toward closure coverage.
     pub consumed: Vec<ConsumedArtifact>,
+}
+
+/// The identity and dependencies of the original stay in the unique plan
+/// row. Only the observed inputs differ. Paths are local to the builder.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatedInput {
+    pub compile_key: String,
+    pub invocation: stow_types::public_cache::UnitInvocation,
+    pub native: NativeArtifacts,
+    #[serde(skip)]
+    pub generated_dir: Option<PathBuf>,
+    #[serde(skip)]
+    pub native_archives: BTreeMap<String, PathBuf>,
 }
 
 /// Program identities carried across the build/publish boundary.
@@ -202,6 +218,7 @@ pub async fn scan_artifacts(
     // can be treated as one unit's captures.
     verify_rlib_pairs_agree(&selected.rlib_pairs).await?;
     let plan_eligible_captures = restorable_captures - selected.absorbed_duplicates;
+    let repeat = selected.repeat;
     let selected = selected.artifacts;
     let consumed_captures = collect_consumed_captures(
         &built.staged,
@@ -260,8 +277,8 @@ pub async fn scan_artifacts(
     // One artifact per restorable record is the completeness invariant the
     // whole scan exists to keep: every path that could drop one is an error
     // above, so reaching a different count is a bug in this file, not data.
-    // The one deliberate exclusion is the proven-identical same-unit
-    // captures a unit leaves in several phases.
+    // Repeated observations of one key contribute one plan entry, even
+    // when the second observation prevents publication.
     if artifacts.len()
         + programs
             .completed
@@ -295,6 +312,7 @@ pub async fn scan_artifacts(
         .collect();
 
     Ok(ScanReport {
+        repeat,
         programs,
         restorable_captures,
         artifacts,
@@ -500,6 +518,7 @@ fn select_captured_artifacts(
 ) -> stow_types::error::Result<SelectedCaptures> {
     let mut selected =
         BTreeMap::<(String, String, String, String), SelectedCapturedArtifact>::new();
+    let mut repeat = None;
     let mut absorbed_duplicates = 0usize;
     let mut rlib_pairs = Vec::new();
     for captured in captured_artifacts {
@@ -555,6 +574,10 @@ fn select_captured_artifacts(
         };
         match select_captured_artifact(&mut selected, key, candidate, host_target)? {
             Selection::Selected => {}
+            Selection::Conflict(input) => {
+                repeat.get_or_insert(*input);
+                absorbed_duplicates += 1;
+            }
             Selection::Merged(pairs) => {
                 absorbed_duplicates += 1;
                 rlib_pairs.extend(pairs);
@@ -562,6 +585,7 @@ fn select_captured_artifacts(
         }
     }
     Ok(SelectedCaptures {
+        repeat,
         artifacts: selected.into_values().collect(),
         absorbed_duplicates,
         rlib_pairs,
@@ -574,6 +598,7 @@ fn select_captured_artifacts(
 /// pairs those merges left pending.
 #[derive(Debug)]
 struct SelectedCaptures {
+    repeat: Option<RepeatedInput>,
     artifacts: Vec<SelectedCapturedArtifact>,
     absorbed_duplicates: usize,
     /// Rlib pairs that still require comparison after verifying their digests.
@@ -601,6 +626,8 @@ struct RlibPair {
 /// What [`select_captured_artifact`] decided for one candidate.
 #[derive(Debug)]
 enum Selection {
+    /// The unit cannot publish. Require both inputs at the stage boundary.
+    Conflict(Box<RepeatedInput>),
     /// No record held the key — the candidate was selected as-is.
     Selected,
     /// The candidate is another capture of the unit already selected
@@ -636,8 +663,7 @@ fn select_captured_artifact(
     // anything else is a collision and aborts the scan, with both
     // records in the error so the field that tells them apart is on
     // the page.
-    let rlib_pairs = match same_captured_unit(&existing.captured, &candidate.captured, host_target)
-    {
+    let outcome = match same_captured_unit(&existing.captured, &candidate.captured, host_target) {
         Ok(pairs) => pairs,
         Err(reason) => {
             return Err(stow_types::stow_error!(
@@ -655,9 +681,8 @@ fn select_captured_artifact(
             ));
         }
     };
-    // The first capture survives: both records carry the same stable
-    // identity a client resolves the crate by, and outputs that are the
-    // same modulo directory, subject to the pending rlib comparisons.
+    // Only the first capture enters the plan. A conflict requires a
+    // separate proof and can never supply a published output.
     // The dropped half's output paths stay resolvable as
     // aliases, so a dependent whose `--extern` names the other phase's
     // `deps` dir still finds its owner.
@@ -675,7 +700,7 @@ fn select_captured_artifact(
             .cloned()
             .chain(dropped_output_paths),
     );
-    Ok(Selection::Merged(rlib_pairs))
+    Ok(outcome)
 }
 
 /// Whether two records are captures of the same rustc unit — the same
@@ -699,7 +724,7 @@ fn same_captured_unit(
     left: &CapturedRustcArtifact,
     right: &CapturedRustcArtifact,
     host_target: &str,
-) -> Result<Vec<RlibPair>, &'static str> {
+) -> Result<Selection, &'static str> {
     let same_unit = left.crate_name == right.crate_name
         && left.crate_version == right.crate_version
         && left.package == right.package
@@ -710,7 +735,6 @@ fn same_captured_unit(
         && left.crate_types == right.crate_types
         && left.target.as_deref().unwrap_or(host_target)
             == right.target.as_deref().unwrap_or(host_target)
-        && left.native == right.native
         && left.env_deps == right.env_deps
         && left.compile_key == right.compile_key
         && left.extra_filename == right.extra_filename
@@ -719,7 +743,27 @@ fn same_captured_unit(
     if !same_unit {
         return Err("compiler inputs differ");
     }
-    captured_outputs_match(left, right)
+    if left.native != right.native {
+        let (Some(first), Some(second), Some(invocation)) =
+            (&left.native, &right.native, right.invocation)
+        else {
+            return Err("incomplete repeated inputs");
+        };
+        if left.invocation.is_none()
+            || left.target_dir == right.target_dir
+            || crate::validate::witness(first, second).is_none()
+        {
+            return Err("unverifiable repeated inputs");
+        }
+        return Ok(Selection::Conflict(Box::new(RepeatedInput {
+            compile_key: right.compile_key.clone(),
+            invocation,
+            native: second.clone(),
+            generated_dir: right.build_script_out_dir.clone(),
+            native_archives: right.native_archives.clone(),
+        })));
+    }
+    captured_outputs_match(left, right).map(Selection::Merged)
 }
 
 /// Dependency identities equal modulo the directory each capture's
@@ -2566,6 +2610,37 @@ mod tests {
         let error = select_captured_artifact(&mut selected, key, second, "aarch64-apple-darwin")
             .expect_err("a different compile key under one key must fail");
         assert!(error.to_string().contains("duplicate identity"), "{error}");
+    }
+
+    #[test]
+    fn repeated_unit_requires_distinct_phases_and_contradictory_bytes() {
+        use stow_types::artifact::{NativeArtifacts, OutDirFile};
+        let capture = |phase, digit: &str| {
+            let mut row = psm_capture(phase, "8e5bdc87bc91e8f0");
+            row.native = Some(NativeArtifacts {
+                static_libs: vec![],
+                cargo_directives: vec![],
+                dep_env_vars: BTreeMap::new(),
+                original_out_dir: PathBuf::new(),
+                out_dir_files: vec![OutDirFile {
+                    relative_path: "input.rs".into(),
+                    sha256: digit.repeat(64),
+                }],
+            });
+            row
+        };
+        let first = capture("check", "1");
+        let mut second = capture("build", "2");
+        let select = |other: &CapturedRustcArtifact| {
+            super::same_captured_unit(&first, other, "aarch64-apple-darwin")
+        };
+        assert!(matches!(select(&second), Ok(Selection::Conflict(_))));
+        assert!(select(&capture("check", "2")).is_err());
+        second.native.as_mut().unwrap().out_dir_files[0].relative_path = "different".into();
+        assert!(select(&second).is_err());
+        second = capture("build", "2");
+        second.features.insert("other".into());
+        assert!(select(&second).is_err());
     }
 
     /// stow#692: two captures of one host-side unit — the `psm 0.1.24`

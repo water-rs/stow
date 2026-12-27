@@ -24,7 +24,7 @@ use stow_types::api::BuildTaskPayload;
 use stow_types::error::Context;
 use stow_types::upload_plan::{PlannedArtifact, PlannedArtifactOutput};
 
-use crate::dep_scan::{ConsumedArtifact, ScanReport};
+use crate::dep_scan::{ConsumedArtifact, RepeatedInput, ScanReport};
 use crate::object_arch::{self, ExpectedArch};
 
 const TASK_FILE: &str = "task.json";
@@ -38,6 +38,7 @@ const BLOBS_DIR: &str = "blobs";
 /// blob digest re-derived.
 #[derive(Debug)]
 pub struct BuildOutput {
+    pub repeat: Option<RepeatedInput>,
     pub programs: crate::dep_scan::ProgramClaims,
     pub task: BuildTaskPayload,
     pub plan: Vec<PlannedArtifact>,
@@ -56,7 +57,7 @@ async fn stage_conflict(
     scanned: &ScanReport,
     plan: &[PlannedArtifact],
 ) -> stow_types::error::Result<()> {
-    let Some(conflict) = crate::validate::native_conflict(plan)? else {
+    let Some(conflict) = crate::validate::observed_conflict(plan, scanned.repeat.as_ref())? else {
         return Ok(());
     };
     let Some(files) = conflict.witness() else {
@@ -68,22 +69,28 @@ async fn stage_conflict(
         .captures
         .into_iter()
         .zip(files)
-        .map(|(capture, file)| {
+        .enumerate()
+        .map(|(index, (capture, file))| {
             use crate::validate::Witness;
-            let row = scanned
-                .artifacts
-                .iter()
-                .find(|row| {
-                    (&row.captured_compile_key, &row.native)
-                        == (&capture.compile_key, &capture.native)
-                })
-                .ok_or_else(|| {
-                    stow_types::stow_error!("missing capture for {}", capture.compile_key)
-                })?;
+            let (generated_dir, archives) = if let (1, Some(repeat)) = (index, &scanned.repeat) {
+                (&repeat.generated_dir, &repeat.native_archives)
+            } else {
+                let row = scanned
+                    .artifacts
+                    .iter()
+                    .find(|row| {
+                        (&row.captured_compile_key, &row.native)
+                            == (&capture.compile_key, &capture.native)
+                    })
+                    .ok_or_else(|| {
+                        stow_types::stow_error!("missing capture for {}", capture.compile_key)
+                    })?;
+                (&row.generated_dir, &row.native_archives)
+            };
             let missing = || stow_types::stow_error!("missing input for {}", capture.compile_key);
             let path = match file {
-                Witness::Generated(_) => row.generated_dir.as_ref(),
-                Witness::Archive(lib) => row.native_archives.get(&lib.name),
+                Witness::Generated(_) => generated_dir.as_ref(),
+                Witness::Archive(lib) => archives.get(&lib.name),
             }
             .ok_or_else(missing)?;
             let generated = match file {
@@ -113,8 +120,13 @@ async fn stage_conflict(
     .await
 }
 
-async fn verify_conflict(dir: &Path, plan: &[PlannedArtifact]) -> stow_types::error::Result<()> {
-    let Some(files) = crate::validate::native_conflict(plan)?.and_then(|c| c.witness()) else {
+async fn verify_conflict(
+    dir: &Path,
+    plan: &[PlannedArtifact],
+    repeat: Option<&RepeatedInput>,
+) -> stow_types::error::Result<()> {
+    let Some(files) = crate::validate::observed_conflict(plan, repeat)?.and_then(|c| c.witness())
+    else {
         return Ok(());
     };
     let digests = files.map(|file| file.digest().to_owned());
@@ -147,6 +159,11 @@ pub async fn write_build_output(
         .wrap_err_with(|| format!("create build output blobs dir {}", blobs_dir.display()))?;
 
     stage_conflict(dir, scanned, plan).await?;
+    write(
+        dir.join("repeated-input.json"),
+        serde_json::to_vec(&scanned.repeat)?,
+    )
+    .await?;
     let mut relocated = Vec::with_capacity(plan.len());
     for artifact in plan {
         let mut artifact = artifact.clone();
@@ -263,7 +280,9 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
         }
     }
 
-    verify_conflict(dir, &plan).await?;
+    let repeat: Option<RepeatedInput> =
+        serde_json::from_slice(&read(dir.join("repeated-input.json")).await?)?;
+    verify_conflict(dir, &plan, repeat.as_ref()).await?;
     let consumed_json = read_to_string(dir.join(CONSUMED_FILE))
         .await
         .wrap_err_with(|| format!("read {CONSUMED_FILE} from {}", dir.display()))?;
@@ -282,6 +301,7 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
     }
 
     Ok(BuildOutput {
+        repeat,
         programs: serde_json::from_slice(&read(dir.join("programs.json")).await?)?,
         task,
         plan,
@@ -330,6 +350,7 @@ mod tests {
     use crate::dep_scan::ScanReport;
 
     const EMPTY_SCAN: ScanReport = ScanReport {
+        repeat: None,
         programs: crate::dep_scan::ProgramClaims {
             completed: Vec::new(),
             compiled: Vec::new(),
@@ -437,7 +458,9 @@ mod tests {
                 original_out_dir: std::path::PathBuf::new(),
             });
         }
-        super::verify_conflict(dir.path(), &plan).await.unwrap();
+        super::verify_conflict(dir.path(), &plan, None)
+            .await
+            .unwrap();
         let proof = |rows: &[PlannedArtifact]| {
             crate::validate::native_conflict(rows)
                 .unwrap()
@@ -473,11 +496,143 @@ mod tests {
         assert!(!crate::marker_supplies_missing_keys(&task, &records, &index, channel).unwrap());
         let file = evidence.join(&local.file_sha256[0]);
         std::fs::write(&file, b"forged").unwrap();
-        assert!(super::verify_conflict(dir.path(), &plan).await.is_err());
+        assert!(
+            super::verify_conflict(dir.path(), &plan, None)
+                .await
+                .is_err()
+        );
         std::fs::remove_file(file).unwrap();
-        assert!(super::verify_conflict(dir.path(), &plan).await.is_err());
+        assert!(
+            super::verify_conflict(dir.path(), &plan, None)
+                .await
+                .is_err()
+        );
         plan[0].native.as_mut().unwrap().out_dir_files.clear();
         assert!(proof(&plan).is_err());
+    }
+
+    #[tokio::test]
+    async fn signature_names_the_archive_verified_before_sorting_the_plan() {
+        use stow_types::artifact::{NativeArtifacts, NativeLib};
+        use stow_types::identity::DependencyIdentity;
+        let mut task = task();
+        task.task_id = task
+            .task_node_identity()
+            .task_id(&DependencyIdentity::leaf().unwrap());
+        let mut plan = crate::validate::tests::own_libraries(&task);
+        let dir = tempfile::tempdir().unwrap();
+        let evidence = dir.path().join("evidence");
+        std::fs::create_dir(&evidence).unwrap();
+        for (phase, row) in plan.iter_mut().enumerate() {
+            row.compile_key = hex::encode(blake3::hash(&phase.to_le_bytes()).as_bytes());
+            let mut libs = ["liba.a", "libb.a"].map(|name| {
+                let bytes = format!("!<arch>\n{name}-{phase}");
+                let digest = hex::encode(Sha256::digest(bytes.as_bytes()));
+                std::fs::write(evidence.join(&digest), bytes).unwrap();
+                NativeLib {
+                    name: name.into(),
+                    bytes_sha256: digest,
+                }
+            });
+            if phase == 1 {
+                libs.reverse();
+            }
+            row.native = Some(NativeArtifacts {
+                static_libs: libs.into(),
+                cargo_directives: Vec::new(),
+                dep_env_vars: std::collections::BTreeMap::new(),
+                original_out_dir: std::path::PathBuf::new(),
+                out_dir_files: Vec::new(),
+            });
+        }
+        for _ in 0..2 {
+            plan.reverse();
+            let conflict = crate::validate::native_conflict(&plan).unwrap().unwrap();
+            let checked = conflict
+                .witness()
+                .unwrap()
+                .map(|file| file.digest().to_owned());
+            super::verify_conflict(dir.path(), &plan, None)
+                .await
+                .unwrap();
+            let signed = conflict.evidence(&task, TEST_RUSTC_FULL, &[]).unwrap();
+            assert_eq!(checked, signed.file_sha256);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_host_input_cannot_contribute_a_second_upload() {
+        use stow_types::identity::DependencyIdentity;
+        let mut task = task();
+        task.host_side = true;
+        task.task_id = task
+            .task_node_identity()
+            .task_id(&DependencyIdentity::leaf().unwrap());
+        let mut plan = crate::validate::tests::own_libraries(&task);
+        let source = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let mut scan = EMPTY_SCAN;
+        let capture = |phase: &str| {
+            let dir = source.path().join(phase);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("libinput.a"), format!("!<arch>\n{phase}")).unwrap();
+            stow_types::native_capture::capture_inputs("demo", None, &[dir], None).unwrap()
+        };
+        let first = capture("check");
+        let second = capture("build");
+        let row = &mut plan[0];
+        row.compile_key = "a".repeat(64);
+        row.native = first.inputs;
+        let mut artifact = crate::plan::tests::scanned_lib_artifact(
+            "demo",
+            "1.0.0",
+            &row.compile_key,
+            row.c_metadata.as_str(),
+            first.archives["libinput.a"].metadata().unwrap().len(),
+            first.archives["libinput.a"].clone(),
+        );
+        artifact.native.clone_from(&row.native);
+        artifact.native_archives = first.archives;
+        scan.artifacts.push(artifact);
+        scan.repeat = Some(super::RepeatedInput {
+            compile_key: row.compile_key.clone(),
+            invocation: row.unit_shape.invocation,
+            native: second.inputs.unwrap(),
+            generated_dir: None,
+            native_archives: second.archives,
+        });
+        super::stage_conflict(stage.path(), &scan, &plan)
+            .await
+            .unwrap();
+        let mut repeated: super::RepeatedInput =
+            serde_json::from_slice(&serde_json::to_vec(scan.repeat.as_ref().unwrap()).unwrap())
+                .unwrap();
+        assert!(repeated.native_archives.is_empty());
+        super::verify_conflict(stage.path(), &plan, Some(&repeated))
+            .await
+            .unwrap();
+        let proof = |repeat: &super::RepeatedInput| {
+            crate::validate::observed_conflict(&plan, Some(repeat))?
+                .unwrap()
+                .evidence(&task, TEST_RUSTC_FULL, &[])
+        };
+        let local = proof(&repeated).unwrap();
+        assert_eq!(local.compile_keys, ["a".repeat(64), "a".repeat(64)]);
+        assert!(local.file_sha256[0] < local.file_sha256[1]);
+        let mut duplicate = plan.clone();
+        duplicate.push(plan[0].clone());
+        assert!(crate::validate::observed_conflict(&duplicate, Some(&repeated)).is_err());
+        std::fs::remove_file(stage.path().join("evidence").join(&local.file_sha256[1])).unwrap();
+        assert!(
+            super::verify_conflict(stage.path(), &plan, Some(&repeated))
+                .await
+                .is_err()
+        );
+        repeated.compile_key = "f".repeat(64);
+        assert!(proof(&repeated).is_err());
+        repeated.compile_key.clone_from(&plan[0].compile_key);
+        repeated.native.clone_from(plan[0].native.as_ref().unwrap());
+        assert!(proof(&repeated).is_err());
     }
 
     #[tokio::test]
@@ -491,6 +646,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let stage = tempfile::tempdir().unwrap();
         let mut scan = crate::dep_scan::ScanReport {
+            repeat: None,
             programs: crate::dep_scan::ProgramClaims::default(),
             restorable_captures: plan.len(),
             artifacts: Vec::new(),
@@ -533,7 +689,9 @@ mod tests {
         super::stage_conflict(stage.path(), &scan, &plan)
             .await
             .unwrap();
-        super::verify_conflict(stage.path(), &plan).await.unwrap();
+        super::verify_conflict(stage.path(), &plan, None)
+            .await
+            .unwrap();
         let proof = |rows: &[PlannedArtifact]| {
             crate::validate::native_conflict(rows)
                 .unwrap()
@@ -552,9 +710,17 @@ mod tests {
         );
         let file = stage.path().join("evidence").join(&local.file_sha256[0]);
         std::fs::write(&file, b"forged").unwrap();
-        assert!(super::verify_conflict(stage.path(), &plan).await.is_err());
+        assert!(
+            super::verify_conflict(stage.path(), &plan, None)
+                .await
+                .is_err()
+        );
         std::fs::remove_file(file).unwrap();
-        assert!(super::verify_conflict(stage.path(), &plan).await.is_err());
+        assert!(
+            super::verify_conflict(stage.path(), &plan, None)
+                .await
+                .is_err()
+        );
         plan[0].native.as_mut().unwrap().static_libs[0].name = "different.a".into();
         assert!(proof(&plan).is_err());
     }
@@ -593,6 +759,7 @@ mod tests {
         // artifacts the scan planned.
         let output_dir = tempfile::tempdir().unwrap();
         let report = ScanReport {
+            repeat: None,
             programs: crate::dep_scan::ProgramClaims {
                 completed: Vec::new(),
                 compiled: Vec::new(),

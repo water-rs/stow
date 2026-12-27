@@ -53,7 +53,7 @@ pub struct GeneratedConflict {
     pub inputs: Vec<InputInstance>,
     /// SHA-256 of a generated path or domain-separated archive name.
     pub path_sha256: String,
-    /// File digests in check, link order.
+    /// File digests in check, link order or sorted for a repeated key.
     pub file_sha256: [String; 2],
     /// Compile keys in the same order.
     pub compile_keys: [String; 2],
@@ -124,13 +124,18 @@ impl GeneratedConflict {
             || crate::identity::parse_rustc_full_version(&self.rustc_full_version)?.0
                 != self.node.rustc_version
             || !self.dependency_task_ids.windows(2).all(|w| w[0] < w[1])
-            || self.node.host_side
-            || !crate::public_cache::required_unit_shapes(false, native, self.spelling)
-                .iter()
-                .any(|s| s.invocation == self.invocation)
+            || (self.node.host_side && self.compile_keys[0] != self.compile_keys[1])
+            || !crate::public_cache::required_unit_shapes(
+                self.node.host_side,
+                native,
+                self.spelling,
+            )
+            .iter()
+            .any(|s| s.invocation == self.invocation)
             || self.verifier == 0
             || self.file_sha256[0] == self.file_sha256[1]
-            || self.compile_keys[0] == self.compile_keys[1]
+            || (self.compile_keys[0] == self.compile_keys[1]
+                && self.file_sha256[0] > self.file_sha256[1])
             || !hash(&self.path_sha256)
             || !self
                 .file_sha256

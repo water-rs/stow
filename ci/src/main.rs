@@ -870,7 +870,7 @@ async fn validated_build_output<
         (Vec::new(), Vec::new())
     };
     validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
-    if let Some(conflict) = validate::native_conflict(&output.plan)? {
+    if let Some(conflict) = validate::observed_conflict(&output.plan, output.repeat.as_ref())? {
         let proof = conflict.evidence(task, &verified.full_version, &inputs)?;
         return Ok(Publication::Local(stow_types::records::BuildRecords {
             local_build: Some(proof),
