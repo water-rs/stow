@@ -4927,7 +4927,9 @@ checksum = "33"
     ) {
         use stow_types::upload_plan::BuildScriptInputs;
         const TARGET: &str = "aarch64-pc-windows-msvc";
-        let cargo_home = cargo_home().unwrap();
+        // Fetch before granting the registry read-only to each sandbox.
+        // Concurrent tests must not unpack into a registry already in use.
+        let cargo_home = TempDir::new().unwrap();
         let workspace = TempDir::new().unwrap();
         let root = workspace.path();
         let manifest = serde_json::json!({
@@ -4943,7 +4945,7 @@ checksum = "33"
         let fetched = std::process::Command::new("cargo")
             .args(["fetch", "--target", TARGET])
             .current_dir(root)
-            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_HOME", cargo_home.path())
             .status()
             .expect("fetch the native replay fixture");
         assert!(fetched.success());
@@ -4977,7 +4979,7 @@ checksum = "33"
                     &["--target", TARGET, "--release", "--message-format=json"],
                 ),
                 &[],
-                &cargo_home,
+                cargo_home.path(),
             )
             .await;
             assert!(
