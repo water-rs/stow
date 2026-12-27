@@ -1498,6 +1498,7 @@ fn sandbox_env_names(names: impl Iterator<Item = String>) -> Vec<String> {
         "INCLUDE",
         "VCINSTALLDIR",
         "VSINSTALLDIR",
+        "VisualStudioVersion",
         "VSCMD_ARG_TGT_ARCH",
         "VCToolsInstallDir",
         "WindowsSdkDir",
@@ -1732,6 +1733,14 @@ pub async fn fetch_dependencies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_passes_an_explicit_visual_studio_version() {
+        assert_eq!(
+            sandbox_env_names(["VisualStudioVersion".to_owned()].into_iter()),
+            ["VisualStudioVersion"]
+        );
+    }
 
     #[test]
     fn the_sandbox_env_admits_the_search_path_under_host_rules() {

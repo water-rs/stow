@@ -23,20 +23,21 @@ use stow_types::env_name;
 /// Spells the host's MSVC lookup as the variables a developer prompt sets:
 /// the host architecture's `PATH`, `LIB` and `INCLUDE`, the install roots
 /// (`VSINSTALLDIR`, `VCINSTALLDIR`, `VCToolsInstallDir`), the host
-/// architecture as `VSCMD_ARG_TGT_ARCH`, and — when the host has a Windows
+/// architecture as `VSCMD_ARG_TGT_ARCH`, the generator version in
+/// `VisualStudioVersion`, and — when the host has a Windows
 /// 10 SDK — `WindowsSdkDir` and `WindowsSDKVersion`, which let
 /// `find_msvc_tools` locate the SDK of another architecture without a
 /// second registry read and directory scan. A host that is already in a
-/// developer prompt passes through, and so yields no entries; a host with
+/// developer prompt retains its explicit settings. A host with
 /// no MSVC installation yields none either, with a warning.
 ///
 /// # Errors
 ///
-/// The host linker is outside the Visual Studio 2017+ layout, so its
-/// install roots cannot be spelled.
+/// The host linker is outside the Visual Studio 2017+ layout or the
+/// host cannot identify the Visual Studio generator.
 pub fn developer_environment() -> stow_types::error::Result<Vec<(OsString, OsString)>> {
     if std::env::var_os("VCINSTALLDIR").is_some() {
-        return Ok(Vec::new());
+        return Ok(generator_version()?.into_iter().collect());
     }
     let Some(tool) = find_msvc_tools::find_tool(std::env::consts::ARCH, "link.exe") else {
         tracing::warn!(
@@ -48,7 +49,36 @@ pub fn developer_environment() -> stow_types::error::Result<Vec<(OsString, OsStr
     let mut envs = tool.env().into_iter().cloned().collect::<Vec<_>>();
     envs.extend(developer_prompt_vars(tool.path())?);
     envs.extend(windows_sdk_vars());
+    envs.extend(generator_version()?);
     Ok(envs)
+}
+
+/// Mirror the developer prompt spelling consumed by
+/// `find_msvc_tools::find_vs_version`. Generator lookup uses the registry
+/// independently of the compiler search through VSINSTALLDIR.
+fn generator_version() -> stow_types::error::Result<Option<(OsString, OsString)>> {
+    use find_msvc_tools::VsVers;
+
+    const NAME: &str = "VisualStudioVersion";
+    if std::env::var_os(NAME).is_some() {
+        return Ok(None);
+    }
+    let version = find_msvc_tools::find_vs_version().map_err(|error| {
+        stow_types::stow_error!("identify the host Visual Studio generator: {error}")
+    })?;
+    let spelling = match version {
+        VsVers::Vs14 => "14.0",
+        VsVers::Vs15 => "15.0",
+        VsVers::Vs16 => "16.0",
+        VsVers::Vs17 => "17.0",
+        VsVers::Vs18 => "18.0",
+        other => {
+            return Err(stow_types::stow_error!(
+                "unknown Visual Studio developer prompt version {other:?}"
+            ));
+        }
+    };
+    Ok(Some((NAME.into(), spelling.into())))
 }
 
 /// The MSVC toolchain and Windows SDK a `*-msvc` build's `cl.exe` and
