@@ -676,9 +676,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
             .arg("build")
             .current_dir(dir.path())
             .env("CARGO_HOME", cargo_home.path())
-            .env_remove("CARGO_PROFILE_DEV_DEBUG")
-            .env_remove("CARGO_BUILD_BUILD_DIR")
-            .env_remove("CARGO_TARGET_DIR");
+            .env_remove("CARGO_PROFILE_DEV_DEBUG");
         hermetic_stow_env(&mut first_check, &stack.url, cache.path(), &home);
         let first_out = first_check
             .env("STOW_VERIFY_MODE", "mock-key")
@@ -983,9 +981,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
             .arg("check")
             .current_dir(subset_dir.path())
             .env("CARGO_HOME", cargo_home.path())
-            .env_remove("CARGO_PROFILE_DEV_DEBUG")
-            .env_remove("CARGO_BUILD_BUILD_DIR")
-            .env_remove("CARGO_TARGET_DIR");
+            .env_remove("CARGO_PROFILE_DEV_DEBUG");
         hermetic_stow_env(&mut s_check, &s_stack.url, cache.path(), &home);
         let s_check_out = s_check
             .env("STOW_VERIFY_MODE", "mock-key")

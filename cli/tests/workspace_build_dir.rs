@@ -63,8 +63,6 @@ impl Machine {
             .env("CARGO_HOME", &self.cargo_home)
             // Layout tests inspect intermediates after the session ends.
             .env("STOW_BUILD_DIR_MIN_FREE_BYTES", "0")
-            .env_remove("CARGO_BUILD_BUILD_DIR")
-            .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTC_WRAPPER");
     }
 
@@ -462,8 +460,6 @@ fn setup_only_touches_active_cargo_home_when_home_and_cargo_home_are_overridden(
     setup
         .current_dir(&project)
         .env("CARGO_HOME", &isolated_cargo_home)
-        .env_remove("CARGO_BUILD_BUILD_DIR")
-        .env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTC_WRAPPER");
 
     let output = setup.output().expect("run stow-cli setup");

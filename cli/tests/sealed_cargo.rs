@@ -8,7 +8,27 @@
 //! is not registered). `support::cargo_command` seals; this test fails on any
 //! test source that starts cargo another way.
 
+mod support;
+
 use std::path::Path;
+
+#[test]
+fn nested_cargo_does_not_share_the_test_runners_output_directories() {
+    let home = support::tempdir().expect("fixture home");
+    let command = support::cargo_command(home.path());
+    for key in [
+        "CARGO_BUILD_BUILD_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_TARGET_DIR",
+    ] {
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == key && value.is_none()),
+            "nested cargo inherits {key}"
+        );
+    }
+}
 
 /// The spellings that start a cargo without the seal.
 const UNSEALED_SPELLINGS: [&str; 2] = ["Command::new(\"cargo\")", "env!(\"CARGO\")"];
