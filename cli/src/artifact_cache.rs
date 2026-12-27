@@ -4693,9 +4693,9 @@ struct ClosureGraph<'a> {
 }
 
 impl<'a> ClosureGraph<'a> {
-    const fn new(pools: &'a [(CacheTier, sqlx::SqlitePool)], rustc_version: &'a str) -> Self {
+    fn new(pools: &'a EvictionPools, rustc_version: &'a str) -> Self {
         Self {
-            pools,
+            pools: &pools.readers,
             rustc_version,
             rows: BTreeMap::new(),
             dep_keys_of: BTreeMap::new(),
@@ -5306,6 +5306,9 @@ impl EvictionBudgetMetric {
 type TierPools = Vec<(CacheTier, sqlx::SqlitePool)>;
 
 struct EvictionPools {
+    // Only these tiers count toward the budget. A dependency can cross
+    // that boundary, so graph reads and removals need every open tier.
+    scope: TierPools,
     readers: TierPools,
     writers: TierPools,
 }
@@ -5314,7 +5317,8 @@ async fn open_tier_pools_for_scope(
     config: &StowConfig,
     scope_tiers: &[CacheTier],
 ) -> stow_types::error::Result<EvictionPools> {
-    let mut readers = Vec::with_capacity(scope_tiers.len());
+    let mut scope = Vec::with_capacity(scope_tiers.len());
+    let mut readers = Vec::with_capacity(CacheTier::ALL.len());
     let mut writers = Vec::with_capacity(CacheTier::ALL.len());
     let available = futures_util::future::try_join_all(CacheTier::ALL.map(async |tier| {
         let db = config
@@ -5327,12 +5331,17 @@ async fn open_tier_pools_for_scope(
     for (tier, db) in available {
         if let Some(db) = db {
             if scope_tiers.contains(&tier) {
-                readers.push((tier, db.read));
+                scope.push((tier, db.read.clone()));
             }
+            readers.push((tier, db.read));
             writers.push((tier, db.write));
         }
     }
-    Ok(EvictionPools { readers, writers })
+    Ok(EvictionPools {
+        scope,
+        readers,
+        writers,
+    })
 }
 
 async fn evict_entries(
@@ -5359,12 +5368,10 @@ async fn evict_entries_in_scope(
     metric: EvictionBudgetMetric,
     protected: &ProtectedEntry<'_>,
 ) -> stow_types::error::Result<()> {
-    let EvictionPools {
-        readers: scope_pools,
-        writers: graph_pools,
-    } = open_tier_pools_for_scope(config, scope_tiers).await?;
+    let pools = open_tier_pools_for_scope(config, scope_tiers).await?;
+    let scope_pools = &pools.scope;
     if scope_pools.is_empty()
-        || resident_bytes_across(&scope_pools, rustc_version)
+        || resident_bytes_across(scope_pools, rustc_version)
             .await?
             .logical
             <= max_bytes
@@ -5372,8 +5379,8 @@ async fn evict_entries_in_scope(
         return Ok(());
     }
     if metric == EvictionBudgetMetric::Reclaimable {
-        refresh_stale_shares_across(config, &scope_pools, &graph_pools, rustc_version).await?;
-        if metric.measure(resident_bytes_across(&scope_pools, rustc_version).await?) <= max_bytes {
+        refresh_stale_shares_across(config, scope_pools, &pools.writers, rustc_version).await?;
+        if metric.measure(resident_bytes_across(scope_pools, rustc_version).await?) <= max_bytes {
             return Ok(());
         }
     }
@@ -5381,9 +5388,9 @@ async fn evict_entries_in_scope(
     let cc_dir = config.cc_cache_dir();
     let mut pass = EvictionPass {
         config,
-        pools: &graph_pools,
+        pools: &pools.writers,
         rustc_version,
-        graph: ClosureGraph::new(&graph_pools, rustc_version),
+        graph: ClosureGraph::new(&pools, rustc_version),
         evicted: BTreeSet::new(),
     };
     let untouchable: BTreeSet<TieredKey> = match protected {
@@ -5396,7 +5403,7 @@ async fn evict_entries_in_scope(
     };
     let mut cursor = EvictionPosition::START;
     loop {
-        let batch = next_eviction_candidates(config, &scope_pools, rustc_version, &cursor).await?;
+        let batch = next_eviction_candidates(config, scope_pools, rustc_version, &cursor).await?;
         let Some(last) = batch.last() else {
             break;
         };
@@ -5409,14 +5416,14 @@ async fn evict_entries_in_scope(
             {
                 continue;
             }
-            let Some((_, tier_pool)) = graph_pools.iter().find(|(t, _)| *t == candidate.tier)
+            let Some((_, tier_pool)) = pools.writers.iter().find(|(t, _)| *t == candidate.tier)
             else {
                 continue;
             };
             if metric == EvictionBudgetMetric::Reclaimable {
                 let shared = candidate.measure(tier_pool, rustc_version).await?;
                 if shared.is_none() || (shared == Some(true) && !candidate.shared) {
-                    if metric.measure(resident_bytes_across(&scope_pools, rustc_version).await?)
+                    if metric.measure(resident_bytes_across(scope_pools, rustc_version).await?)
                         <= max_bytes
                     {
                         return Ok(());
@@ -5434,8 +5441,7 @@ async fn evict_entries_in_scope(
                     evict_cc_object(tier_pool, &cc_dir, &candidate.cache_key).await?;
                 }
             }
-            if metric.measure(resident_bytes_across(&scope_pools, rustc_version).await?)
-                <= max_bytes
+            if metric.measure(resident_bytes_across(scope_pools, rustc_version).await?) <= max_bytes
             {
                 return Ok(());
             }
@@ -5443,7 +5449,7 @@ async fn evict_entries_in_scope(
     }
 
     if let Some(candidate) =
-        protected_candidate(config, &scope_pools, rustc_version, protected).await?
+        protected_candidate(config, scope_pools, rustc_version, protected).await?
     {
         pass.evict_protected_entry(&cc_dir, &candidate).await?;
         return Err(stow_types::stow_error!(
@@ -11469,6 +11475,27 @@ pub mod tests {
             );
             assert!(store_dependency(&config, &leaf, &leaf_build).await);
             clean_build_dirs(tempdir.path(), &["dep", "dependent", "leaf"]);
+
+            // Even with the only local writer checked out, a pass scoped
+            // to local-crates-io must find the dependent in local.
+            {
+                let pools = super::open_tier_pools_for_scope(&config, &[CacheTier::LocalCratesIo])
+                    .await
+                    .unwrap();
+                let writer = config.tier_db_pool(CacheTier::Local).await.unwrap();
+                let _busy = writer.acquire().await.unwrap();
+                let mut graph = super::ClosureGraph::new(&pools, "1.91.1");
+                let victim = (CacheTier::LocalCratesIo, dep_key.clone());
+                let group = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    graph.victim_group(victim, &BTreeSet::new(), &BTreeSet::new()),
+                )
+                .await
+                .expect("graph reads waited for the writer")
+                .unwrap()
+                .unwrap();
+                assert!(group.contains(&(CacheTier::Local, dependent_key.clone())));
+            }
 
             super::evict_tier_to_max_bytes(&config, CacheTier::LocalCratesIo, 0)
                 .await
