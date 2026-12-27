@@ -161,10 +161,6 @@ pub struct SliceIndex {
     /// eliminating full-slice scans on semantic lookup and glibc refusal
     /// checks (stow#650).
     by_crate_version: HashMap<(String, semver::Version), Vec<usize>>,
-    /// `compile_key` → row position inside `slice.index.rows`, eliminating
-    /// full-slice scans and disk re-decodes during closure resolution
-    /// (stow#650).
-    by_compile_key: HashMap<String, usize>,
 }
 
 /// A host and target unit can publish distinct outputs at one rustc key.
@@ -189,7 +185,6 @@ impl SliceIndex {
         let total = rows_len + slice.index.build_scripts.len();
         let mut exact = HashMap::<String, Vec<usize>>::with_capacity(total);
         let mut by_crate_version = HashMap::<(String, semver::Version), Vec<usize>>::new();
-        let mut by_compile_key = HashMap::with_capacity(rows_len);
         for (position, row) in slice.index.rows.iter().enumerate() {
             exact
                 .entry(row.c_metadata.to_string())
@@ -202,12 +197,6 @@ impl SliceIndex {
                 ))
                 .or_default()
                 .push(position);
-            let selected = by_compile_key
-                .entry(row.compile_key.clone())
-                .or_insert(position);
-            if row.output_preference() > slice.index.rows[*selected].output_preference() {
-                *selected = position;
-            }
         }
         for (offset, row) in slice.index.build_scripts.iter().enumerate() {
             exact
@@ -219,7 +208,6 @@ impl SliceIndex {
             slice,
             exact,
             by_crate_version,
-            by_compile_key,
         }
     }
 
@@ -269,12 +257,22 @@ impl SliceIndex {
             .map(|&position| &self.slice.index.rows[position])
     }
 
-    /// The row in `slice.index.rows` carrying `compile_key`, if present
-    /// (stow#650).
-    pub(crate) fn row_by_compile_key(&self, compile_key: &str) -> Option<&ArtifactIndexRow> {
-        self.by_compile_key
-            .get(compile_key)
-            .map(|&position| &self.slice.index.rows[position])
+    /// A parent binds a specific output. Another side or a later publication
+    /// can share the key without supplying the required bytes.
+    pub(crate) fn dependency_row(
+        &self,
+        compile_key: &str,
+        instance: &str,
+    ) -> stow_types::error::Result<Option<&ArtifactIndexRow>> {
+        let metadata = stow_types::public_cache::stable_c_metadata_for_compile_key(compile_key)?;
+        Ok(self
+            .exact_rows(&metadata)
+            .filter(|row| {
+                row.artifact_kind != stow_types::artifact::ArtifactKind::BuildScript
+                    && row.compile_key == compile_key
+                    && row.output_instance.as_deref() == Some(instance)
+            })
+            .max_by_key(|row| &row.bundle_digest))
     }
 
     /// Whether this verified public index slice's `rustc_full_version` (when

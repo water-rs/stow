@@ -7875,28 +7875,10 @@ async fn resolve_closure_dependency_bundles(
             let mut other = LazySlice::Unresolved;
             let (dep_closure, dep_slice) =
                 closure.for_dependency(target, request.target, &mut walk.lazy_slice, &mut other);
-            if cached_bundle.provenance() == artifact_cache::ArtifactProvenance::Local
-                && (!config.cache.reaches_network()
-                    || !remote_slice_has_compile_key(
-                        config,
-                        target,
-                        request.rustc_version,
-                        &dependency.compile_key,
-                        dep_closure,
-                        dep_slice,
-                    )
-                    .await)
-            {
-                discard_incomplete_local_closure_bundle(
-                    config,
-                    &parsed.crate_name,
-                    dependency,
-                    cached_bundle,
-                )
-                .await;
-                return Ok(None);
-            }
-            ClosureBundle::Installed(
+            let local = cached_bundle.provenance() == artifact_cache::ArtifactProvenance::Local;
+            let downloaded = if local && !config.cache.reaches_network() {
+                None
+            } else {
                 Box::pin(download_closure_dependency_bundle(
                     config,
                     target,
@@ -7906,8 +7888,21 @@ async fn resolve_closure_dependency_bundles(
                     dep_closure,
                     dep_slice,
                 ))
-                .await?,
-            )
+                .await?
+            };
+            let Some(bundle) = downloaded else {
+                if local {
+                    discard_incomplete_local_closure_bundle(
+                        config,
+                        &parsed.crate_name,
+                        dependency,
+                        cached_bundle,
+                    )
+                    .await;
+                }
+                return Ok(None);
+            };
+            ClosureBundle::Installed(bundle)
         };
         if !walk
             .enqueue(closure.dependencies(), config, request, &dependency_bundle)
@@ -8423,26 +8418,6 @@ fn served_binding_matches_externs(
     Ok(matches)
 }
 
-async fn remote_slice_has_compile_key(
-    config: &StowConfig,
-    target: &str,
-    rustc_version: &str,
-    compile_key: &str,
-    closure: ClosureMemo<'_>,
-    lazy_slice: &mut LazySlice,
-) -> bool {
-    if let Some(slice) = closure.slice {
-        return slice.row_by_compile_key(compile_key).is_some();
-    }
-    let Ok(Some(slice)) = closure
-        .resolve_slice(config, target, rustc_version, lazy_slice)
-        .await
-    else {
-        return false;
-    };
-    slice.row_by_compile_key(compile_key).is_some()
-}
-
 async fn download_closure_dependency_bundle(
     config: &StowConfig,
     target: &str,
@@ -8451,59 +8426,41 @@ async fn download_closure_dependency_bundle(
     instance: &str,
     closure: ClosureMemo<'_>,
     lazy_slice: &mut LazySlice,
-) -> stow_types::error::Result<artifact_cache::CachedArtifactBundle> {
+) -> stow_types::error::Result<Option<artifact_cache::CachedArtifactBundle>> {
     let owned_slice;
-    let slice: &SliceIndex = if let Some(slice) = closure.slice {
+    let slice = if let Some(slice) = closure.slice {
         slice
     } else {
         owned_slice = closure
             .resolve_slice(config, target, rustc_version, lazy_slice)
-            .await?
-            .ok_or_else(|| {
-                stow_types::stow_error!(
-                    "no cached index slice for {target} {rustc_version} to resolve closure dependency {}",
-                    dependency.compile_key
-                )
-            })?;
-        &owned_slice
+            .await?;
+        let Some(slice) = owned_slice.as_deref() else {
+            return Ok(None);
+        };
+        slice
     };
-    let metadata =
-        stow_types::public_cache::stable_c_metadata_for_compile_key(&dependency.compile_key)?;
-    let mut rows = slice
-        .exact_rows(&metadata)
-        .filter(|row| {
-            row.compile_key == dependency.compile_key
-                && row.output_instance.as_deref() == Some(instance)
-        })
-        .collect::<Vec<_>>();
-    rows.sort_unstable_by(|left, right| right.bundle_digest.cmp(&left.bundle_digest));
-    rows.dedup_by_key(|row| &row.bundle_digest);
-    for row in rows {
-        let bundle_ref = fetch::BundleRef::from_index_row(target, rustc_version, row);
-        let bundle = fetch::download_bundle(config, &bundle_ref)
-            .await
-            .map_err(|error| {
-                stow_types::stow_error!(
-                    "download closure dependency {} failed: {error}",
-                    dependency.compile_key
-                )
-            })?;
-        let identity = &bundle.manifest.config;
-        if identity.compile_key != dependency.compile_key {
-            return Err(stow_types::stow_error!(
-                "closure dependency key mismatch for {}",
-                dependency.crate_name
-            ));
-        }
-        if identity.output_instance() == instance {
-            return cache_verified_downloaded_bundle(config, &bundle_ref.fetch_request(), &bundle)
-                .await;
-        }
+    let Some(row) = slice.dependency_row(&dependency.compile_key, instance)? else {
+        return Ok(None);
+    };
+    let bundle_ref = fetch::BundleRef::from_index_row(target, rustc_version, row);
+    let bundle = fetch::download_bundle(config, &bundle_ref)
+        .await
+        .map_err(|error| {
+            stow_types::stow_error!(
+                "download closure dependency {} failed: {error}",
+                dependency.compile_key
+            )
+        })?;
+    let identity = &bundle.manifest.config;
+    if identity.compile_key != dependency.compile_key || identity.output_instance() != instance {
+        return Err(stow_types::stow_error!(
+            "closure dependency disagrees with signed output for {}",
+            dependency.crate_name
+        ));
     }
-    Err(stow_types::stow_error!(
-        "no published output for dependency {} at instance {instance}",
-        dependency.compile_key
-    ))
+    cache_verified_downloaded_bundle(config, &bundle_ref.fetch_request(), &bundle)
+        .await
+        .map(Some)
 }
 
 async fn cache_verified_downloaded_bundle(
@@ -14518,6 +14475,13 @@ mod tests {
             let host = &slice.index.rows[1];
             assert_eq!(rows.preferred_row(meta, native), Some(target));
             assert_eq!(rows.preferred_row(meta, cross), Some(host));
+            for row in [target, host] {
+                let instance = row.output_instance.as_deref().unwrap();
+                assert_eq!(
+                    rows.dependency_row(&row.compile_key, instance).unwrap(),
+                    Some(row)
+                );
+            }
             assert!(!rows.preferred_instance(target, cross));
             assert!(!rows.preferred_instance(host, native));
             std::sync::Arc::make_mut(&mut slice.index).rows[1].bundle_digest =
@@ -14535,6 +14499,88 @@ mod tests {
             rows.preferred_row(meta, explicit_target),
             rows.preferred_row(meta, native)
         );
+    }
+
+    #[tokio::test]
+    async fn missing_closure_instance_is_a_miss_without_a_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = crate::test_edge::serve(Vec::new());
+        let mut config = env_base_test_config(&dir);
+        stub.configure(&mut config);
+        let target = "x86_64-unknown-linux-gnu";
+        let rustc = "1.100.1";
+        let meta = "493381dfdae4fe41";
+        let slice = single_row_slice(
+            target,
+            rustc,
+            "unicode-ident",
+            semver::Version::new(1, 0, 27),
+            meta,
+            0,
+        );
+        let current = &slice.slice.index.rows[0];
+        let dependency = stow_types::identity::DependencyCompileKeyIdentity {
+            crate_name: current.crate_name.clone(),
+            compile_key: current.compile_key.clone(),
+        };
+        let other = "a".repeat(64);
+        assert_ne!(current.output_instance.as_deref(), Some(other.as_str()));
+        let memo = super::ClosureMemo {
+            slice: Some(&slice),
+            ..Default::default()
+        };
+        config.artifact_cache_max_bytes = u64::MAX;
+        let request = crate::fetch::FetchRequest {
+            target,
+            rustc_version: rustc,
+            c_metadata: "0123456789abcdef",
+        };
+        let parsed = demo_registry_parsed(dir.path(), "demo", "1.0.0", request.c_metadata, &[]);
+        let mut parent = installed_local_fixture(&config, dir.path(), &request).await;
+        let super::ClosureBundle::Installed(entry) = &mut parent else {
+            unreachable!()
+        };
+        entry.dependency_compile_keys_json =
+            serde_json::to_string(std::slice::from_ref(&dependency)).unwrap();
+        entry.dependency_instances_json =
+            serde_json::to_string(&[super::DependencyInstanceIdentity {
+                target: target.to_owned(),
+                crate_name: dependency.crate_name.to_string(),
+                compile_key: dependency.compile_key.clone(),
+                instance: other,
+                bucket_ref: None,
+            }])
+            .unwrap();
+        let load = || crate::artifact_cache::load_cached_bundle(&config, &request);
+        assert!(load().await.unwrap().is_some());
+        let resolved = super::resolve_closure_dependency_bundles(
+            &config,
+            &parsed,
+            &request,
+            parent,
+            memo,
+            &mut super::ParsedDepsMemo::new(None),
+        )
+        .await
+        .unwrap();
+        assert!(resolved.is_none());
+        assert!(load().await.unwrap().is_none());
+        assert_eq!(stub.requests(), [] as [std::string::String; 0]);
+        let result = super::download_closure_dependency_bundle(
+            &config,
+            target,
+            rustc,
+            &dependency,
+            current.output_instance.as_deref().unwrap(),
+            memo,
+            &mut super::LazySlice::Unresolved,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a failed request for a matching instance must surface"
+        );
+        assert_ne!(stub.requests(), [] as [std::string::String; 0]);
     }
 
     /// Upgrade 1a: when a background prefetch already owns `(target, rustc,
