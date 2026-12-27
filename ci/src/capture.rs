@@ -2350,7 +2350,7 @@ mod tests {
                     ]
                 );
             } else {
-                assert!(args.is_empty());
+                assert_eq!(args, [] as [std::ffi::OsString; 0]);
             }
         }
     }
