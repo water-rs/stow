@@ -688,78 +688,97 @@ enum Presence {
     Listed,
 }
 
-/// Prove every shape of every node against the live signed slices.
-/// The scheduler checks the same generations again at retirement.
-pub async fn verify_published_graph(
-    graph: &stow_types::task_graph::ResolvedTaskGraph,
-) -> stow_types::error::Result<BTreeMap<String, i64>> {
-    let rustc = &graph.nodes()[0].identity.rustc_version;
-    let context = PullContext::connect(rustc).await?;
-    let targets: BTreeSet<_> = graph
-        .nodes()
-        .iter()
-        .map(|node| &node.identity.target)
-        .collect();
-    // Pull at most two signed slices at a time, including the host slice.
-    futures_util::stream::iter(targets)
-        .map(|target| {
-            let context = &context;
-            async move {
-                let slice = context
-                    .live(target, rustc)
-                    .await?
-                    .ok_or_else(|| stow_error!("no live signed slice for {target}"))?;
-                require_published_graph(graph, &slice.index)?;
-                Ok((target.to_string(), slice.index.header.generation))
-            }
-        })
-        .buffer_unordered(2)
-        .try_collect()
-        .await
+/// Each migration verifies the union of required shapes once per live slice.
+/// No index or proof crosses a command boundary. The scheduler still checks
+/// every generation against the specific replacement at retirement.
+pub struct ScriptRequirements<'a> {
+    rustc: &'a WireRustcVersion,
+    required: BTreeMap<TargetTriple, BTreeSet<ReportKey>>,
 }
 
-fn require_published_graph(
-    graph: &stow_types::task_graph::ResolvedTaskGraph,
-    index: &ArtifactIndex,
-) -> stow_types::error::Result<()> {
-    use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
-    let header = &index.header;
-    let target = header.target.as_str();
-    let family = runner_family(target).ok_or_else(|| stow_error!("unknown runner for {target}"))?;
-    let invocation = UnitInvocation::for_task(target, family.host_triple());
-    let mut required = BTreeSet::new();
-    for (at, node) in graph.nodes().iter().enumerate() {
-        let key = &node.identity;
-        if key.target != header.target {
-            continue;
-        }
-        if key.rustc_version != header.rustc_version || header.provisional {
-            return Err(stow_error!("unexpected signed slice for {target}"));
-        }
-        for unit_shape in required_unit_shapes(key.host_side, invocation, node.explicit_spelling) {
-            required.insert(row_key(&PublishedSliceRow {
-                local_build: None,
-                crate_name: key.crate_name.clone(),
-                version: key.version.clone(),
-                features_json: key.features_json.clone(),
-                node_profile: key.profile,
-                dependency_identity: graph
-                    .dependency_identity(at)
-                    .expect("resolved node")
-                    .clone(),
-                unit_shape,
-            }));
+impl<'a> ScriptRequirements<'a> {
+    pub(super) const fn new(rustc: &'a WireRustcVersion) -> Self {
+        Self {
+            rustc,
+            required: BTreeMap::new(),
         }
     }
-    for row in semantic_rows(index)? {
-        required.remove(&row_key(&row));
+
+    pub(super) fn add(
+        &mut self,
+        graph: &stow_types::task_graph::ResolvedTaskGraph,
+    ) -> stow_types::error::Result<BTreeSet<TargetTriple>> {
+        use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
+        let mut targets = BTreeSet::new();
+        for (at, node) in graph.nodes().iter().enumerate() {
+            let key = &node.identity;
+            if key.rustc_version != *self.rustc {
+                return Err(stow_error!("unexpected rustc for {}", key.target));
+            }
+            let target = key.target.as_str();
+            let family =
+                runner_family(target).ok_or_else(|| stow_error!("unknown runner for {target}"))?;
+            let invocation = UnitInvocation::for_task(target, family.host_triple());
+            targets.insert(key.target.clone());
+            let required = self.required.entry(key.target.clone()).or_default();
+            for unit_shape in
+                required_unit_shapes(key.host_side, invocation, node.explicit_spelling)
+            {
+                required.insert(row_key(&PublishedSliceRow {
+                    local_build: None,
+                    crate_name: key.crate_name.clone(),
+                    version: key.version.clone(),
+                    features_json: key.features_json.clone(),
+                    node_profile: key.profile,
+                    dependency_identity: graph
+                        .dependency_identity(at)
+                        .expect("resolved node")
+                        .clone(),
+                    unit_shape,
+                }));
+            }
+        }
+        Ok(targets)
     }
-    if let Some((name, version, ..)) = required.first() {
-        return Err(stow_error!(
-            "incomplete signed replacement for {name} {version} on {target}"
-        ));
+
+    pub(super) async fn verify(self) -> stow_types::error::Result<BTreeMap<TargetTriple, i64>> {
+        if self.required.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let context = PullContext::connect(self.rustc).await?;
+        self.verify_with(&context).await
     }
-    Ok(())
+
+    async fn verify_with(
+        self,
+        context: &impl SliceHistory,
+    ) -> stow_types::error::Result<BTreeMap<TargetTriple, i64>> {
+        let rustc = self.rustc;
+        // Keep at most two decoded slices resident during a migration.
+        futures_util::stream::iter(self.required)
+            .map(|(target, mut required)| async move {
+                let slice = context
+                    .live(&target, rustc)
+                    .await?
+                    .ok_or_else(|| stow_error!("no live signed slice for {target}"))?;
+                let header = &slice.index.header;
+                if header.target != target || header.rustc_version != *rustc || header.provisional {
+                    return Err(stow_error!("unexpected signed slice for {target}"));
+                }
+                for row in semantic_rows(&slice.index)? {
+                    required.remove(&row_key(&row));
+                }
+                if let Some((name, version, ..)) = required.first() {
+                    return Err(stow_error!(
+                        "incomplete signed replacement for {name} {version} on {target}"
+                    ));
+                }
+                Ok((target, header.generation))
+            })
+            .buffer_unordered(2)
+            .try_collect()
+            .await
+    }
 }
 
 pub async fn verify_missing_output(
@@ -6010,26 +6029,53 @@ mod tests {
         assert!(rows.values().any(|row| row == &second));
     }
 
-    #[test]
-    fn published_script_requires_the_complete_signed_identity() {
+    #[tokio::test]
+    async fn published_script_requires_the_complete_signed_identity() {
         use stow_types::public_cache::{ExplicitSpelling, UnitKind};
         use stow_types::task_graph::{ResolvedTaskGraph, ResolvedTaskNode};
         let linked = record_to_index_row(&record("1234"));
         let mut unlinked = linked.clone();
         unlinked.unit_shape.kind = UnitKind::Unlinked;
-        let mut index = prev_index(vec![linked.clone(), unlinked], 3);
-        let graph = ResolvedTaskGraph::resolve(vec![ResolvedTaskNode {
-            identity: index.row_node(&linked),
-            explicit_spelling: ExplicitSpelling::KeysAsNative,
-            dependencies: Vec::new(),
-        }])
-        .unwrap();
-        let verify = |slice: &ArtifactIndex| require_published_graph(&graph, slice);
-        verify(&index).unwrap();
+        let mut release = linked.clone();
+        let mut release_unlinked = unlinked.clone();
+        release.node_profile = stow_types::node_profile::NodeProfile::Release;
+        release_unlinked.node_profile = release.node_profile;
+        let mut index = prev_index(vec![linked, unlinked, release, release_unlinked], 3);
+        let graph = |row| {
+            ResolvedTaskGraph::resolve(vec![ResolvedTaskNode {
+                identity: index.row_node(row),
+                explicit_spelling: ExplicitSpelling::KeysAsNative,
+                dependencies: Vec::new(),
+            }])
+            .unwrap()
+        };
+        let dev = graph(&index.rows[0]);
+        let release = graph(&index.rows[2]);
+        let version = index.header.rustc_version.clone();
+        let target = index.header.target.clone();
+        let verify = async |slice: &ArtifactIndex| {
+            let mut batch = ScriptRequirements::new(&version);
+            for graph in [&dev, &release, &dev] {
+                assert_eq!(batch.add(graph).unwrap(), BTreeSet::from([target.clone()]));
+            }
+            assert_eq!(batch.required.len(), 1);
+            let source = FakeHistory::chain(vec![slice.clone()]);
+            batch.verify_with(&source).await
+        };
+        assert_eq!(
+            verify(&index).await.unwrap(),
+            BTreeMap::from([(target.clone(), index.header.generation)])
+        );
+        index.header.target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
+        assert!(verify(&index).await.is_err());
+        index.header.target = target.clone();
+        index.header.rustc_version = WireRustcVersion::parse("1.89.0").unwrap();
+        assert!(verify(&index).await.is_err());
+        index.header.rustc_version = version.clone();
         index.header.provisional = true;
-        assert!(verify(&index).is_err());
+        assert!(verify(&index).await.is_err());
         index.header.provisional = false;
-        let owner = graph.task_id(0).unwrap();
+        let owner = dev.task_id(0).unwrap();
         index
             .outputs
             .missing
@@ -6042,12 +6088,14 @@ mod tests {
                     invocation: index.rows[0].unit_shape.invocation,
                 },
             );
-        assert!(verify(&index).is_err());
+        assert!(verify(&index).await.is_err());
         index.outputs.missing.clear();
         index.rows[0].dependency_task_ids.push("different".into());
-        assert!(verify(&index).is_err());
-        index.rows.remove(0);
-        assert!(verify(&index).is_err());
+        assert!(verify(&index).await.is_err());
+        index.rows[0].dependency_task_ids.clear();
+        assert!(verify(&index).await.is_ok());
+        index.rows.pop();
+        assert!(verify(&index).await.is_err());
     }
 
     #[test]
