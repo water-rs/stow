@@ -484,7 +484,6 @@ pub(super) fn script_pair() -> Result<(SubmissionTree, stow_types::api::ScriptMi
         ScriptMigration {
             published: None,
             task_id,
-            split: None,
             replacement: Some(next),
         },
     ))

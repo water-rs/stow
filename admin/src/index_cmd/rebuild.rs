@@ -598,17 +598,6 @@ fn runner_units(
     Ok(output.units)
 }
 
-/// Prove the pinned graph lost its root to the recorded local inputs.
-/// The diagnostic projection never leaves this function as a submission.
-pub fn split_evidence(
-    resolver: &stow_resolver::Resolver,
-    runtime: &tokio::runtime::Handle,
-    task: &BuildTaskPayload,
-) -> Result<BTreeSet<String>> {
-    let units = runner_units(resolver, runtime, task)?;
-    stow_resolver::enqueue::verify_split(&units, task)
-}
-
 fn project_runner(
     units: &[stow_resolver::StowUnit],
     task: &BuildTaskPayload,
@@ -779,55 +768,6 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::index_cmd::tests::{prev_index, record};
-
-    #[test]
-    fn split_verifies_the_exact_manifest_even_without_new_script_pins() {
-        use stow_resolver::enqueue::verify_split;
-        use stow_types::artifact::RustCrateType;
-        let mut task = BuildTaskPayload {
-            task_id: String::new(),
-            attempt: 1,
-            crate_name: "dprint-plugin-typescript".parse().unwrap(),
-            version: "0.96.1".parse().unwrap(),
-            features_json: stow_types::identity::FeaturesJson::default(),
-            target: TargetTriple::parse("aarch64-apple-darwin").unwrap(),
-            rustc_version: WireRustcVersion::parse("1.100.1").unwrap(),
-            host_side: false,
-            preserve_lockfile: false,
-            profile: stow_types::node_profile::NodeProfile::Dev,
-            explicit_spelling: ExplicitSpelling::KeysAsNative,
-            dependency_subgraph: TaskSubgraph::default(),
-        };
-        task.task_id = task
-            .dependency_subgraph
-            .resolve(&task.task_node_identity(), task.explicit_spelling)
-            .unwrap()
-            .task_id(0)
-            .unwrap()
-            .to_owned();
-        let manifest = serde_json::json!({
-            "pkg": "dprint-plugin-typescript@0.96.1",
-            "platform": task.target,
-            "side": "target",
-            "kind": "lib",
-            "name": task.crate_name,
-            "version": task.version,
-            "unit_kind": "lib",
-            "crate_types": ["lib"],
-            "features": [],
-            "is_crates_io": true,
-            "deps": []
-        });
-        let mut unit: stow_resolver::StowUnit = serde_json::from_value(manifest).unwrap();
-        assert!(verify_split(std::slice::from_ref(&unit), &task).is_err());
-        unit.crate_types.push(RustCrateType::Cdylib);
-        assert_eq!(
-            verify_split(std::slice::from_ref(&unit), &task).unwrap(),
-            BTreeSet::from([task.task_id.clone()])
-        );
-        unit.features.push("default".into());
-        assert!(verify_split(&[unit], &task).is_err());
-    }
 
     #[test]
     fn only_consumers_of_a_former_runner_are_resolved_again() {

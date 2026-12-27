@@ -2954,8 +2954,7 @@ impl Graph {
     /// parsed once per visit for its range. Interned crate, version and
     /// feature ids compare exactly: the interner holds one id per
     /// string, and a feature set's string is its canonical list.
-    /// A split needs a coherent graph even when an input is local-only.
-    fn closure_disagreement(&self, ix: u32, require_cacheable: bool) -> Option<String> {
+    fn closure_disagreement(&self, ix: u32) -> Option<String> {
         use stow_types::feature_sets::{ClosureConflict, ClosureHeld, ClosureKey};
         let version_of = |id: u32| {
             semver::Version::parse(self.intern.at(id))
@@ -2968,8 +2967,7 @@ impl Graph {
                 let node = &self.nodes[at];
                 let name = self.intern.at(node.crate_name);
                 let version = self.intern.at(node.version);
-                if require_cacheable
-                    && excluded.is_none()
+                if excluded.is_none()
                     && let Some(reason) = stow_types::rustc::stored_library_cache_exclusion(
                         name,
                         version,
@@ -3046,7 +3044,7 @@ impl Graph {
     /// (stow#1566).
     fn closure_refusal(&self, ix: u32) -> Option<String> {
         self.non_stable_rustc(ix)
-            .or_else(|| self.closure_disagreement(ix, true))
+            .or_else(|| self.closure_disagreement(ix))
             .or_else(|| self.foreign_dependency(ix))
             .or_else(|| self.context_incoherence(ix))
     }
@@ -4115,12 +4113,7 @@ impl Graph {
             return Ok(report);
         };
         if self.node(ix).refs == 0 {
-            // Previews are read-only. A split separately proves the local
-            // inputs and the retained slots before retiring the root.
-            if self
-                .closure_disagreement(ix, request.replacement.is_some())
-                .is_some()
-            {
+            if self.closure_disagreement(ix).is_some() {
                 return Ok(report);
             }
             let task = self.task_payload(ix, id)?;
@@ -4129,15 +4122,9 @@ impl Graph {
                 .map_err(|e| QueueError::Invariant(e.to_string()))?;
             for index in 1..closure.nodes().len() {
                 let child = closure.task_id(index).expect("verified node");
-                let dep = self.node_ix(child).ok_or_else(|| {
+                self.node_ix(child).ok_or_else(|| {
                     QueueError::Invariant(format!("missing retained dependency {child}"))
                 })?;
-                if request.split.is_some() && self.node(dep).status.in_flight() {
-                    return Ok(stow_types::api::ScriptMigrationReport::default());
-                }
-                if self.node(dep).status.has_state() {
-                    report.retained.push(child.to_owned());
-                }
             }
             report.root = Some(stow_types::api::QueuedScriptRoot {
                 claim_generation: self.generation_of(ix),
@@ -7820,7 +7807,6 @@ pub(super) mod tests {
             published: None,
             task_id: id("aes-gcm"),
             replacement: None,
-            split: None,
         };
         let report = graph
             .script_projection(&request, &mut graph.test_digest_source())

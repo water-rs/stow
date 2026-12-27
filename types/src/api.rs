@@ -7896,16 +7896,6 @@ pub struct DispatchBinding {
     pub run_id: String,
 }
 
-/// Evidence from the pinned Cargo resolution of a local-only root.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ScriptSplit {
-    /// Every proved local input in the old closure.
-    pub inputs: BTreeSet<String>,
-    /// All stateful descendants read back before committing.
-    pub retained: Vec<String>,
-}
-
 /// The exact owner and signed slices checked before a published handoff.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -7928,8 +7918,6 @@ pub struct ScriptMigration {
     pub task_id: String,
     /// Cargo's projection with the recorded versions and features.
     pub replacement: Option<EnqueueRequest>,
-    /// Retire the local-only owner in place of a one-to-one replacement.
-    pub split: Option<ScriptSplit>,
 }
 
 /// A queued root in arrival order, including the within-submit tie break.
@@ -7952,9 +7940,7 @@ pub struct ScriptMigrationReport {
     pub root: Option<QueuedScriptRoot>,
     /// Consumers which must be migrated first.
     pub consumers: Vec<String>,
-    /// Queued descendants, in dependency traversal order.
-    pub retained: Vec<String>,
-    /// The local-only owner removed after checking its descendants.
+    /// The previous owner retired against a published replacement.
     pub retired: Option<String>,
     /// The replacement after admission and retirement of the old root.
     pub accepted: Option<String>,
