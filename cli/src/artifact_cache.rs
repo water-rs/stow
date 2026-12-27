@@ -1795,23 +1795,33 @@ pub async fn retire_superseded_local_crates_io_entry(
     };
     let served_emit: std::collections::BTreeSet<&str> =
         served.emit.iter().map(String::as_str).collect();
-    let matching_keys: Vec<String> = rows
-        .into_iter()
-        .filter_map(|(cache_key, emit_json)| {
-            let local_emit: Vec<String> = serde_json::from_str(&emit_json).ok()?;
-            local_emit
-                .iter()
-                .all(|emit| served_emit.contains(emit.as_str()))
-                .then_some(cache_key)
-        })
-        .collect();
-    if matching_keys.is_empty() {
-        return;
-    }
+    let covered = |emit_json: &str| {
+        serde_json::from_str::<Vec<String>>(emit_json)
+            .is_ok_and(|local| local.iter().all(|emit| served_emit.contains(emit.as_str())))
+    };
     let version_dir = config.tier_version_dir(CacheTier::LocalCratesIo, rustc_version);
-    for cache_key in matching_keys {
-        if let Err(error) =
-            remove_cached_bundle_locked(&pool, &version_dir, rustc_version, &cache_key).await
+    for (cache_key, emit) in rows {
+        if !covered(&emit) {
+            continue;
+        }
+        // A local writer may have replaced the selected variant since the query.
+        if let Err(error) = remove_cached_bundle_locked(
+            &pool,
+            &version_dir,
+            rustc_version,
+            &cache_key,
+            None,
+            |row| {
+                row.target == target
+                    && row.c_metadata == c_metadata
+                    && row.profile_json == profile_json
+                    && row.kind_json == kind_json
+                    && row.crate_types_json == crate_types_json
+                    && row.env_deps_json == env_deps_json
+                    && covered(&row.emit_json)
+            },
+        )
+        .await
         {
             tracing::debug!(
                 %error,
@@ -3555,7 +3565,8 @@ where
     Ok(())
 }
 
-pub async fn remove_cached_bundle(
+#[cfg(test)]
+async fn remove_cached_bundle(
     config: &StowConfig,
     request: &FetchRequest<'_>,
 ) -> stow_types::error::Result<()> {
@@ -3566,7 +3577,15 @@ pub async fn remove_cached_bundle(
             continue;
         };
         let version_dir = config.tier_version_dir(tier, &rustc_version);
-        remove_cached_bundle_locked(&connection, &version_dir, &rustc_version, &cache_key).await?;
+        remove_cached_bundle_locked(
+            &connection,
+            &version_dir,
+            &rustc_version,
+            &cache_key,
+            None,
+            |_| true,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -3578,15 +3597,33 @@ pub async fn remove_loaded_bundle_entry(
     config: &StowConfig,
     bundle: CachedArtifactBundle,
 ) -> stow_types::error::Result<()> {
-    let tier = bundle.tier;
-    let rustc_version = bundle.rustc_version.clone();
-    let cache_key = bundle.cache_key.clone();
-    drop(bundle);
+    // Every installation renames a fresh directory into the slot. Pin its
+    // identity across the lease change, even if the new outputs are identical.
+    let CachedArtifactBundle {
+        tier,
+        rustc_version,
+        cache_key,
+        entry_dir,
+        _lease_lock: lease,
+        ..
+    } = bundle;
+    let rejected = tokio::task::spawn_blocking(move || same_file::Handle::from_path(entry_dir))
+        .await
+        .wrap_err("join rejected directory lookup")??;
+    drop(lease);
     let Some(connection) = config.existing_tier_db_pool(tier).await? else {
         return Ok(());
     };
     let version_dir = config.tier_version_dir(tier, &rustc_version);
-    remove_cached_bundle_locked(&connection, &version_dir, &rustc_version, &cache_key).await
+    remove_cached_bundle_locked(
+        &connection,
+        &version_dir,
+        &rustc_version,
+        &cache_key,
+        Some(rejected),
+        |_| true,
+    )
+    .await
 }
 
 /// One process's staging directory inside a cache version's staging root:
@@ -4449,15 +4486,13 @@ async fn remove_cached_bundle_locked(
     version_dir: &Path,
     rustc_version: &str,
     cache_key: &str,
+    rejected: Option<same_file::Handle>,
+    matches: impl FnOnce(&ArtifactCacheEntryRow) -> bool,
 ) -> stow_types::error::Result<()> {
-    let Some(entry) = load_artifact_cache_entry(connection, rustc_version, cache_key).await? else {
-        return Ok(());
-    };
     // Acquire the exclusive lock BEFORE deleting the row: if another process
     // holds a lease we bail with the entry fully intact, instead of having to
     // reconstruct the row (a reconstruction that historically drifted from
     // the canonical insert and silently dropped dependency metadata columns).
-    let entry_dir = version_dir.join(&entry.relative_dir);
     let Some(eviction_lock) = tokio::task::spawn_blocking({
         let version_dir = version_dir.to_path_buf();
         let cache_key = cache_key.to_owned();
@@ -4470,6 +4505,24 @@ async fn remove_cached_bundle_locked(
             "artifact cache entry {cache_key} is in use by another stow process"
         ));
     };
+    let Some(entry) = load_artifact_cache_entry(connection, rustc_version, cache_key).await? else {
+        return Ok(());
+    };
+    if !matches(&entry) {
+        return Ok(());
+    }
+    let entry_dir = version_dir.join(&entry.relative_dir);
+    if let Some(rejected) = rejected {
+        let path = entry_dir.clone();
+        let unchanged = tokio::task::spawn_blocking(move || {
+            same_file::Handle::from_path(path).map(|current| current == rejected)
+        })
+        .await
+        .wrap_err("join entry identity comparison")??;
+        if !unchanged {
+            return Ok(());
+        }
+    }
     delete_artifact_cache_entry(connection, rustc_version, cache_key).await?;
     if entry_dir.exists() {
         tokio::task::spawn_blocking({
@@ -8216,6 +8269,41 @@ pub mod tests {
                 .expect_err("local entries must never receive trust markers");
             assert!(error.to_string().contains("local"));
         });
+    }
+
+    #[tokio::test]
+    async fn rejected_installation_cannot_remove_a_same_key_replacement() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let config = test_config(tempdir.path());
+        let request = fetch_request("replaced");
+        let bundle = sample_bundle("ee44ff55aa66bb77", "libdemo-ee44ff55aa66bb77.rmeta");
+        prepare_local_cache(&config, "1.91.1").await.unwrap();
+        let cached = super::store_downloaded_bundle(&config, &request, &bundle)
+            .await
+            .unwrap();
+        let rejected = same_file::Handle::from_path(&cached.entry_dir).unwrap();
+        super::remove_loaded_bundle_entry(&config, cached)
+            .await
+            .unwrap();
+        let winner = super::store_downloaded_bundle(&config, &request, &bundle)
+            .await
+            .unwrap();
+        let dir = winner.entry_dir.clone();
+        let key = winner.cache_key.clone();
+        let pool = config.tier_db_pool(winner.tier).await.unwrap();
+        let version = config.tier_version_dir(winner.tier, "1.91.1");
+        drop(winner);
+        super::remove_cached_bundle_locked(&pool, &version, "1.91.1", &key, Some(rejected), |_| {
+            true
+        })
+        .await
+        .unwrap();
+        assert!(dir.exists());
+        assert!(
+            list_all_tier_entries(&config, "1.91.1")
+                .await
+                .contains_key(&key)
+        );
     }
 
     #[test]
