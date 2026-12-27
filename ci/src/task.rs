@@ -4830,6 +4830,52 @@ checksum = "33"
         );
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn assert_native_replay(
+        original_dir: &Path,
+        regular: &stow_types::upload_plan::BuildScriptInputs,
+        replay_dir: &Path,
+        replay: &stow_types::upload_plan::BuildScriptInputs,
+    ) {
+        if let Some(("generated", index)) = regular.exact_mismatch(replay) {
+            use std::io::Read;
+            let changed = regular
+                .generated
+                .iter()
+                .zip(&replay.generated)
+                .filter(|(left, right)| left != right)
+                .count();
+            let read = |dir: &Path, input: &stow_types::artifact::OutDirFile| {
+                let mut bytes = Vec::new();
+                stow_types::native_capture::open_generated(dir, input)
+                    .unwrap()
+                    .read_to_end(&mut bytes)
+                    .unwrap();
+                bytes
+            };
+            assert_eq!(regular.generated.len(), replay.generated.len());
+            let a = &regular.generated[index];
+            let b = &replay.generated[index];
+            assert_eq!(a.relative_path, b.relative_path);
+            let left = read(original_dir, a);
+            let right = read(replay_dir, b);
+            let mut offsets = left
+                .iter()
+                .zip(&right)
+                .enumerate()
+                .filter_map(|(offset, (a, b))| (a != b).then_some(offset));
+            let first = offsets.next();
+            let last = offsets.next_back().or(first);
+            panic!(
+                "{changed} generated inputs differ, first {} ({} vs {} bytes), changed offsets {first:?}..={last:?}",
+                a.relative_path,
+                left.len(),
+                right.len()
+            );
+        }
+        assert_eq!(regular.exact_mismatch(replay), None);
+    }
+
     /// The check and metadata replay build the same native dependency in
     /// independent Cargo directories. Use the builder's locked dependency
     /// offline, including its generated headers, objects and static archives.
@@ -4914,12 +4960,12 @@ checksum = "33"
             .unwrap();
             let inputs = BuildScriptInputs::of(inputs.as_ref());
             assert!(!inputs.generated.is_empty() && !inputs.archives.is_empty());
-            inputs
+            (script.out_dir.into_std_path_buf(), inputs)
         };
         smol::block_on(async {
-            let regular = capture(run_dir.path()).await;
-            let replay = capture(&run_dir.path().join("verify")).await;
-            assert_eq!(regular.exact_mismatch(&replay), None);
+            let (original_dir, regular) = capture(run_dir.path()).await;
+            let (replay_dir, replay) = capture(&run_dir.path().join("verify")).await;
+            assert_native_replay(&original_dir, &regular, &replay_dir, &replay);
         });
     }
 
