@@ -133,19 +133,17 @@ pub async fn run_rustc_capture_wrapper(
         std::process::exit(status.code().unwrap_or(1));
     };
 
-    let (mut effective_args, effective_parsed, stable_identity, effective_target) =
+    let (mut effective_args, mut effective_parsed, stable_identity, effective_target) =
         prepare_stable_rustc_invocation(&toolchain, &args, &original_parsed, &capture_dir).await?;
 
-    if let (Some(stable_identity), Some(rewritten_parsed)) =
-        (stable_identity.as_ref(), effective_parsed.as_ref())
-        && let Some(record) = serve_consumed_artifact(
-            &original_parsed,
-            rewritten_parsed,
-            stable_identity,
-            &effective_target,
-            &capture_dir,
-        )
-        .await?
+    if let Some(record) = serve_consumed_artifact(
+        &original_parsed,
+        &effective_parsed,
+        &stable_identity,
+        &effective_target,
+        &capture_dir,
+    )
+    .await?
     {
         send_capture_record(record).await?;
         // This process is the rustc cargo spawned: a served unit owes it
@@ -157,19 +155,23 @@ pub async fn run_rustc_capture_wrapper(
         std::process::exit(0);
     }
 
-    prepare_output_args(&mut effective_args, &original_parsed, &effective_target);
     let before = native_inputs(&original_parsed).await?;
-    if let Some(parsed) = &effective_parsed
-        && effective_target.ends_with("-apple-darwin")
-        && (parsed.is_proc_macro() || parsed.is_build_script())
+    if effective_target.ends_with("-apple-darwin")
+        && (effective_parsed.is_proc_macro() || effective_parsed.is_build_script())
     {
+        let root = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| stow_types::stow_error!("missing macOS phase target directory"))?;
         darwin_host_link(
             &mut effective_args,
-            parsed,
+            &mut effective_parsed,
             &effective_target,
-            std::env::var_os("CARGO_TARGET_DIR"),
-        )?;
+            &root,
+            &stable_identity.compile_key,
+        )
+        .await?;
     }
+    prepare_output_args(&mut effective_args, &effective_parsed, &effective_target);
     let started = Instant::now();
     let output = rustc_output(rustc, &effective_args).await?;
     if !output.status.success() {
@@ -180,8 +182,8 @@ pub async fn run_rustc_capture_wrapper(
     record_compiled_capture(
         &original_parsed,
         before,
-        effective_parsed,
-        stable_identity.as_ref(),
+        &effective_parsed,
+        &stable_identity,
         &effective_target,
         &capture_dir,
         started,
@@ -278,65 +280,34 @@ async fn rustc_output(
 async fn record_compiled_capture(
     original_parsed: &ParsedRustcArgs,
     native: stow_types::native_capture::CompilerInputs,
-    effective_parsed: Option<ParsedRustcArgs>,
-    stable_identity: Option<&StableUnitIdentity>,
+    parsed: &ParsedRustcArgs,
+    identity: &StableUnitIdentity,
     host: &str,
     capture_dir: &std::path::Path,
     started: Instant,
 ) -> stow_types::error::Result<()> {
-    // `prepare_stable_rustc_invocation` currently never yields `None` here;
-    // if that changes, exiting silently would lose a restorable unit with no
-    // record at all — fail instead so cargo surfaces the pipeline bug.
-    let Some(parsed) = effective_parsed else {
-        return Err(stow_types::stow_error!(
-            "restorable rustc invocation for `{}` produced no parsed arguments to record",
-            original_parsed.crate_name
-        ));
-    };
     if native != native_inputs(original_parsed).await? {
         return Err(stow_types::stow_error!(
             "unshareable node {}: native inputs changed during compilation",
             original_parsed.crate_name
         ));
     }
-    if let Some(identity) = stable_identity {
-        materialize_original_output_aliases(original_parsed, &parsed, identity, host, capture_dir)
-            .await?;
-    }
-    let original_alias_source = stable_identity
-        .map(|_| original_parsed)
-        .filter(|original| *original != &parsed);
-    let output_identity = stable_identity
-        .map(|identity| (identity.compile_key.as_str(), identity.c_metadata.as_str()))
-        .or_else(|| {
-            parsed
-                .c_metadata
-                .as_deref()
-                .map(|c_metadata| (c_metadata, c_metadata))
-        });
-    if let Some((compile_key, c_metadata)) = output_identity {
-        record_capture_output_identities(
-            &parsed,
-            original_alias_source,
-            compile_key,
-            c_metadata,
-            host,
-            capture_dir,
-        )
+    materialize_original_output_aliases(original_parsed, parsed, identity, host, capture_dir)
         .await?;
-    }
-    let record_compile_key = output_identity
-        .map(|(compile_key, _)| compile_key.to_owned())
-        .ok_or_else(|| {
-            stow_types::stow_error!(
-                "restorable rustc invocation for `{}` has no compile key identity",
-                parsed.crate_name
-            )
-        })?;
-    let mut record = build_capture_record(
-        &parsed,
+    let original_alias_source = (original_parsed != parsed).then_some(original_parsed);
+    record_capture_output_identities(
+        parsed,
         original_alias_source,
-        record_compile_key,
+        &identity.compile_key,
+        &identity.c_metadata,
+        host,
+        capture_dir,
+    )
+    .await?;
+    let mut record = build_capture_record(
+        parsed,
+        original_alias_source,
+        identity.compile_key.clone(),
         host,
         capture_dir,
         elapsed_millis(started),
@@ -347,17 +318,51 @@ async fn record_compiled_capture(
     send_capture_record(record).await
 }
 
+// ld strips the phase root from both the script objects and dependency
+// archives. Cargo's script directory below that root still contains a
+// per-invocation hash. Give rustc its own directory under the same root.
+// materialize_original_output_aliases restores Cargo's executable and dep-info.
+async fn darwin_script_output(
+    args: &mut [std::ffi::OsString],
+    parsed: &mut ParsedRustcArgs,
+    root: &std::path::Path,
+    compile_key: &str,
+) -> stow_types::error::Result<()> {
+    let dir = root.join(format!("stow-script-{compile_key}"));
+    let mut iter = args.iter_mut();
+    while let Some(arg) = iter.next() {
+        if arg == "--out-dir" {
+            let value = iter
+                .next()
+                .ok_or_else(|| stow_types::stow_error!("missing --out-dir value"))?;
+            dir.as_os_str().clone_into(value);
+        } else if arg.as_encoded_bytes().starts_with(b"--out-dir=") {
+            *arg = "--out-dir=".into();
+            arg.push(&dir);
+        } else {
+            continue;
+        }
+        async_fs::create_dir(&dir).await?;
+        parsed.out_dir = Some(dir);
+        return Ok(());
+    }
+    Err(stow_types::stow_error!(
+        "missing macOS build script --out-dir"
+    ))
+}
+
 // Rust's path remaps do not reach ld's install name or its debug map.
 // Pass the prefix separately to preserve spaces and commas in phase paths.
-fn darwin_host_link(
+async fn darwin_host_link(
     args: &mut Vec<std::ffi::OsString>,
-    parsed: &ParsedRustcArgs,
+    parsed: &mut ParsedRustcArgs,
     target: &str,
-    root: Option<std::ffi::OsString>,
+    root: &std::path::Path,
+    compile_key: &str,
 ) -> stow_types::error::Result<()> {
-    let root = root
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| stow_types::stow_error!("missing macOS phase target directory"))?;
+    if parsed.is_build_script() {
+        darwin_script_output(args, parsed, root, compile_key).await?;
+    }
     if let Some(dylib) = parsed
         .output_dynamic_library_path(target)
         .map_err(stow_types::error::Error::msg)?
@@ -800,8 +805,8 @@ async fn prepare_stable_rustc_invocation(
     capture_dir: &std::path::Path,
 ) -> stow_types::error::Result<(
     Vec<std::ffi::OsString>,
-    Option<ParsedRustcArgs>,
-    Option<StableUnitIdentity>,
+    ParsedRustcArgs,
+    StableUnitIdentity,
     String,
 )> {
     // The triple this unit is keyed on. A host unit — a build script, a
@@ -835,11 +840,8 @@ async fn prepare_stable_rustc_invocation(
     };
     let features_json =
         serde_json::to_string(&original_parsed.features.iter().cloned().collect::<Vec<_>>())?;
-    // A restorable unit with no stable identity must not compile at all:
-    // `run_rustc_capture_wrapper` would otherwise fall back to cargo's
-    // ephemeral `-C metadata` as the record's compile key and register a row
-    // no CLI lookup can ever hit — the silent-registry-poison failure this
-    // pipeline exists to prevent.
+    // A restorable unit always needs a stable identity. Cargo's ephemeral
+    // metadata cannot identify a public-cache entry.
     let Some((package_name, package_version)) =
         stow_types::public_cache::detect_registry_crate_version(original_parsed)?
     else {
@@ -870,8 +872,8 @@ async fn prepare_stable_rustc_invocation(
     {
         return Ok((
             original_args.to_vec(),
-            Some(original_parsed.clone()),
-            Some(identity),
+            original_parsed.clone(),
+            identity,
             effective_target,
         ));
     }
@@ -890,12 +892,7 @@ async fn prepare_stable_rustc_invocation(
         .build_script_out_dir
         .clone_from(&original_parsed.build_script_out_dir);
     rewritten_parsed.cargo_bin_name = original_parsed.cargo_bin_name;
-    Ok((
-        rewritten_args,
-        Some(rewritten_parsed),
-        Some(identity),
-        effective_target,
-    ))
+    Ok((rewritten_args, rewritten_parsed, identity, effective_target))
 }
 
 async fn resolve_dependency_c_metadata_json(
@@ -2455,6 +2452,59 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn compile_darwin_fixture(input: &std::path::Path, kind: &str, flags: &[std::ffi::OsString]) {
+        let result = std::process::Command::new("rustc")
+            .arg(input)
+            .args([
+                "--crate-type",
+                kind,
+                "-Cdebuginfo=1",
+                "-Csplit-debuginfo=unpacked",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_script_aliases(
+        build: &ParsedRustcArgs,
+        original: &ParsedRustcArgs,
+        target: &str,
+        key: &str,
+        dir: &std::path::Path,
+    ) {
+        for (source, alias) in [
+            (
+                build.output_build_script_path(target).unwrap().unwrap(),
+                original.output_build_script_path(target).unwrap().unwrap(),
+            ),
+            (
+                build.output_dep_info_path().unwrap(),
+                original.output_dep_info_path().unwrap(),
+            ),
+        ] {
+            smol::block_on(super::materialize_optional_alias(
+                Some(source.clone()),
+                Some(alias.clone()),
+                key,
+                "1234",
+                dir,
+            ))
+            .unwrap();
+            assert_eq!(
+                std::fs::read(source).unwrap(),
+                std::fs::read(alias).unwrap()
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn darwin_link_does_not_record_the_phase_root() {
         let temp = tempdir().unwrap();
@@ -2467,54 +2517,81 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&source, "extern crate dep; extern crate proc_macro; #[proc_macro] pub fn id(x: proc_macro::TokenStream) -> proc_macro::TokenStream { assert!(dep::count(x.clone().into_iter().count()) > 0); x }").unwrap();
-        let link = |phase: &str| {
+        let script = root.join("build_script_build.rs");
+        std::fs::write(
+            &script,
+            "extern crate dep; fn main() { assert_eq!(dep::count(1), 2); }",
+        )
+        .unwrap();
+        let link = |phase: &str, hash: &str, joined: bool| {
             let dir = root.join(phase);
             std::fs::create_dir(&dir).unwrap();
             let mut unit = parsed_proc_macro("plugin", dir.clone(), "-1234");
             unit.target = None;
             let target = "aarch64-apple-darwin";
-            let compile = |input: &PathBuf, kind: &str, flags: &[std::ffi::OsString]| {
-                let result = std::process::Command::new("rustc")
-                    .arg(input)
-                    .args([
-                        "--crate-type",
-                        kind,
-                        "-Cdebuginfo=1",
-                        "-Csplit-debuginfo=unpacked",
-                        "--out-dir",
-                    ])
-                    .arg(&dir)
-                    .arg(stow_types::rustc::compiler_output_remap(&dir))
-                    .args(flags)
-                    .output()
-                    .unwrap();
-                assert!(
-                    result.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&result.stderr)
-                );
+            let output = |path: &std::path::Path| {
+                vec![
+                    std::ffi::OsString::from("--out-dir"),
+                    path.as_os_str().to_owned(),
+                ]
             };
-            compile(&dep, "rlib", &[]);
+            let mut dep_args = output(&dir);
+            dep_args.push(stow_types::rustc::compiler_output_remap(&dir));
+            compile_darwin_fixture(&dep, "rlib", &dep_args);
             let mut flags = vec![
                 "-Cextra-filename=-1234".into(),
                 "--extern".into(),
                 format!("dep={}", dir.join("libdep.rlib").display()).into(),
             ];
-            super::darwin_host_link(
-                &mut flags,
-                &unit,
-                target,
-                Some(dir.clone().into_os_string()),
-            )
+            let mut script_args = flags.clone();
+            flags.extend(output(&dir));
+            let macro_key = stow_types::registry::sha256_digest(b"macro");
+            smol::block_on(super::darwin_host_link(
+                &mut flags, &mut unit, target, &dir, &macro_key,
+            ))
             .unwrap();
-            compile(&source, "proc-macro", &flags);
-            let file = unit.output_dynamic_library_path(target).unwrap().unwrap();
-            let bytes = std::fs::read(file).unwrap();
-            let prefix = dir.as_os_str().as_encoded_bytes();
-            assert!(!bytes.windows(prefix.len()).any(|w| w == prefix));
-            stow_types::registry::sha256_digest(&bytes)
+            super::prepare_output_args(&mut flags, &unit, target);
+            compile_darwin_fixture(&source, "proc-macro", &flags);
+            let cargo_dir = dir.join("debug/build/unit").join(hash).join("out");
+            std::fs::create_dir_all(&cargo_dir).unwrap();
+            let mut build = parsed_lib("build_script_build", cargo_dir.clone(), "-1234");
+            build.crate_types = vec!["bin".into()];
+            build.target = None;
+            build.emit.remove("metadata");
+            let original = build.clone();
+            if joined {
+                script_args.push(format!("--out-dir={}", cargo_dir.display()).into());
+            } else {
+                script_args.extend(output(&cargo_dir));
+            }
+            let key = stow_types::registry::sha256_digest(b"build script");
+            smol::block_on(super::darwin_host_link(
+                &mut script_args,
+                &mut build,
+                target,
+                &dir,
+                &key,
+            ))
+            .unwrap();
+            script_args.push("--emit=dep-info,link".into());
+            super::prepare_output_args(&mut script_args, &build, target);
+            compile_darwin_fixture(&script, "bin", &script_args);
+            let image = |parsed: &ParsedRustcArgs| {
+                parsed.output_linked_image_path(target).unwrap().unwrap()
+            };
+            check_script_aliases(&build, &original, target, &key, &dir);
+            [image(&unit), image(&original)].map(|file| {
+                let bytes = std::fs::read(file).unwrap();
+                for prefix in [dir.as_os_str().as_encoded_bytes(), hash.as_bytes()] {
+                    assert!(!bytes.windows(prefix.len()).any(|w| w == prefix));
+                }
+                stow_types::registry::sha256_digest(&bytes)
+            })
         };
-        assert_eq!(link("first, native"), link("second explicit"));
+        assert_eq!(
+            link("first, native", "native-cargo-hash", false),
+            link("second explicit", "target-cargo-hash", true)
+        );
     }
 
     /// A proc-macro host unit spells no `--target`: under mock-compile the
