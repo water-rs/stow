@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.1](https://github.com/water-rs/stow/compare/types/v0.36.0...types/v0.36.1) - 2026-12-27
+
+### Fixed
+
+- *(ci)* identify divergent native inputs without exposing build-script values
+
 ## [0.36.0](https://github.com/water-rs/stow/compare/types/v0.35.2...types/v0.36.0) - 2026-12-27
 
 ### Added
