@@ -487,6 +487,16 @@ impl HeldSlices {
         }
     }
 
+    /// A concurrent build may have accepted a replacement since the
+    /// caller built its lookup table. Compare manifests without disk I/O.
+    pub(crate) fn replaced(&self, key: &SliceKey, digest: Option<&str>) -> bool {
+        self.slices
+            .lock()
+            .expect("held slices mutex")
+            .get(key)
+            .is_some_and(|entry| entry.slice.manifest_digest.as_deref() != digest)
+    }
+
     /// Return the currently held [`IndexSlice`] for `key` from memory without
     /// touching disk.
     pub(crate) fn held_slice(
