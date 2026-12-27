@@ -108,10 +108,13 @@ pub(super) fn project(slices: &mut [SliceExport]) -> Result<()> {
             }
         }
     }
-    for slice in slices {
+    let mut pruned = false;
+    for slice in &mut *slices {
         let index = &mut slice.index;
         for row in std::mem::take(&mut index.rows) {
-            if !local.contains(&index.row_task_id(&row)?) {
+            if local.contains(&index.row_task_id(&row)?) {
+                pruned = true;
+            } else {
                 index.rows.push(row);
             }
         }
@@ -121,6 +124,21 @@ pub(super) fn project(slices: &mut [SliceExport]) -> Result<()> {
             }
         }
         index.header.row_count = u64::try_from(index.rows.len())?;
+    }
+    // A proof can reference a library removed above, including one on a
+    // different target. Keep its consumer local through the graph, but
+    // never carry the obsolete observation into the next generation.
+    if pruned && !by_compiler.is_empty() {
+        let remaining = current_bindings(slices);
+        for slice in slices {
+            slice.index.outputs.local_builds.retain(|_, proof| {
+                let bindings = remaining.get(&proof.rustc_full_version);
+                proof
+                    .inputs
+                    .iter()
+                    .all(|input| bindings.is_some_and(|set| set.contains(input)))
+            });
+        }
     }
     Ok(())
 }

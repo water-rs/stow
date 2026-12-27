@@ -4251,6 +4251,45 @@ mod tests {
         }
     }
 
+    fn fold_parent_observation(
+        delta: &mut FoldedDelta,
+        base: &ArtifactIndex,
+        owner: &ArtifactIndexRow,
+        parent: &ArtifactIndexRow,
+        proof: &stow_types::eligibility::GeneratedConflict,
+        options: ExportOptions<'_>,
+    ) -> String {
+        use stow_types::eligibility::InputInstance;
+        let mut parent_proof = proof.clone();
+        parent_proof.node = base.row_node(parent);
+        parent_proof
+            .dependency_task_ids
+            .clone_from(&parent.dependency_task_ids);
+        parent_proof.compile_keys = ["2".repeat(64), "3".repeat(64)];
+        parent_proof.inputs = vec![InputInstance {
+            target: base.header.target.clone(),
+            compile_key: owner.compile_key.clone(),
+            output_instance: owner.output_instance.clone().unwrap(),
+        }];
+        let parent_id = base.row_task_id(parent).unwrap();
+        parent_proof.validate(&parent_id).unwrap();
+        // Both observations arrive in one batch. Only the owner's
+        // observation still has all its inputs after projection.
+        delta
+            .fold(
+                &records_tag(RUSTC, &parent_id, BUILD),
+                BuildRecords {
+                    local_build: Some(parent_proof),
+                    rustc_full_version: Some(proof.rustc_full_version.clone()),
+                    ..Default::default()
+                },
+                false,
+                options,
+            )
+            .unwrap();
+        parent_id
+    }
+
     #[test]
     fn evidence_removes_only_the_exact_task_and_its_dependents() {
         use stow_types::api::BuildTaskPayload;
@@ -4299,16 +4338,18 @@ mod tests {
             ["1".repeat(64), "9".repeat(64)],
         )
         .unwrap();
-        let records = BuildRecords {
-            local_build: Some(proof),
-            rustc_full_version: Some(full.into()),
-            ..Default::default()
-        };
         let options = ExportOptions {
             rustc_full_version: Some(full),
             ..Default::default()
         };
         let mut delta = FoldedDelta::default();
+        let parent_id =
+            fold_parent_observation(&mut delta, &base, &owner, &parent, &proof, options);
+        let records = BuildRecords {
+            local_build: Some(proof),
+            rustc_full_version: Some(full.into()),
+            ..Default::default()
+        };
         assert!(
             delta
                 .fold(
@@ -4344,6 +4385,7 @@ mod tests {
         assert_eq!(slice.index.header.row_count, 1);
         assert_eq!(slice.index.build_scripts.len(), 1);
         assert!(slice.index.outputs.local_builds.contains_key(&id));
+        assert!(!slice.index.outputs.local_builds.contains_key(&parent_id));
         assert!(slice.folded.contains(&tag));
         assert_evidence_reports(&before, &slice.index);
         check_other_compiler(slice);
