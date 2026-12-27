@@ -422,6 +422,9 @@ fn inherited_descriptors(args: &[OsString]) -> Vec<std::os::fd::RawFd> {
 pub async fn run(args: DaemonArgs) -> Result<()> {
     match args.command {
         Some(DaemonCommand::Status) => status().await,
+        Some(DaemonCommand::FinishUpdate { installed }) => {
+            crate::commands::finish_update(&installed).await
+        }
         Some(DaemonCommand::Stop(stop_args)) => stop(stop_args).await,
         None => {
             #[cfg(unix)]

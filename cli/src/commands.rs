@@ -1590,23 +1590,45 @@ async fn update_with(mut updater: axoupdater::AxoUpdater) -> stow_types::error::
         .run()
         .await
         .map_err(|error| stow_types::stow_error!("update stow-cli: {error}"))?;
-    match &result {
-        Some(update) => write_stdout(&format!(
+    if let Some(update) = result {
+        write_stdout(&format!(
             "updated stow-cli to {} ({})\n",
             update.new_version, update.new_version_tag
-        ))?,
-        None => write_stdout("stow-cli is already up to date\n")?,
+        ))?;
+        // The old client may be unable to read a status response from
+        // the successor. Run both sides of the handoff from the new install.
+        let status = smol::process::Command::new(&exe)
+            .args(["daemon", "finish-update"])
+            .arg(update.new_version.to_string())
+            .status()
+            .await
+            .wrap_err_with(|| format!("run the installed stow at {}", exe.display()))?;
+        if !status.success() {
+            return Err(stow_types::stow_error!("finish stow update: {status}"));
+        }
+        return Ok(());
     }
-    let installed = result.as_ref().map(|update| update.new_version.to_string());
-    if let Some(report) = restart_daemon_after(
-        installed.as_deref(),
-        &exe,
-        crate::daemon::client::retire_onto,
-    )
-    .await?
+    write_stdout("stow-cli is already up to date\n")?;
+    refresh_shims()
+}
+
+pub(crate) async fn finish_update(installed: &str) -> stow_types::error::Result<()> {
+    let own = env!("CARGO_PKG_VERSION");
+    if own != installed {
+        return Err(stow_types::stow_error!(
+            "expected the installed stow {installed}, started stow {own}"
+        ));
+    }
+    let exe = std::env::current_exe().wrap_err("resolve the installed executable")?;
+    if let Some(report) =
+        restart_daemon_after(installed, &exe, crate::daemon::client::retire_onto).await?
     {
         write_stdout(&format!("{report}\n"))?;
     }
+    refresh_shims()
+}
+
+fn refresh_shims() -> stow_types::error::Result<()> {
     let wrappers = detect_wrapper_commands()?;
     tracing::info!(
         rustc_wrapper = %wrappers.rustc,
@@ -1616,12 +1638,8 @@ async fn update_with(mut updater: axoupdater::AxoUpdater) -> stow_types::error::
     Ok(())
 }
 
-/// Put the running daemon onto the stow an update installed. The process
-/// that ran the update is the old binary, at the version the daemon runs,
-/// so the daemon is asked to retire onto `exe`, where the new one now is.
-/// Nothing is asked when the update installed nothing (`installed` is
-/// `None`), and a daemon that is not running is not started.
-///
+/// Ask the running daemon to give way to the installed executable.
+/// Leave an absent daemon stopped.
 /// Returns what to tell the person, if anything.
 ///
 /// # Errors
@@ -1629,13 +1647,10 @@ async fn update_with(mut updater: axoupdater::AxoUpdater) -> stow_types::error::
 /// The daemon cannot be restarted, or comes back as a stow other than the
 /// installed one.
 async fn restart_daemon_after(
-    installed: Option<&str>,
+    installed: &str,
     exe: &Path,
     retire: impl AsyncFnOnce(&Path) -> stow_types::error::Result<Option<Restarted>>,
 ) -> stow_types::error::Result<Option<String>> {
-    let Some(installed) = installed else {
-        return Ok(None);
-    };
     let Some(restarted) = retire(exe).await? else {
         return Ok(None);
     };
@@ -3465,9 +3480,9 @@ mod tests {
     }
 
     /// The daemon is asked to retire onto the executable that was
-    /// updated, only when the update installed something.
+    /// updated, and reports both versions.
     #[tokio::test]
-    async fn the_daemon_is_restarted_only_when_an_update_installed_something() {
+    async fn the_daemon_is_restarted_onto_the_installed_executable() {
         let exe = std::path::Path::new("/install/bin/stow");
         let asked = std::cell::RefCell::new(Vec::new());
         let retire = async |onto: &std::path::Path| {
@@ -3478,15 +3493,7 @@ mod tests {
             }))
         };
 
-        assert_eq!(
-            super::restart_daemon_after(None, exe, retire)
-                .await
-                .expect("up to date"),
-            None
-        );
-        assert!(asked.borrow().is_empty(), "nothing was installed");
-
-        let report = super::restart_daemon_after(Some("0.17.0"), exe, retire)
+        let report = super::restart_daemon_after("0.17.0", exe, retire)
             .await
             .expect("restarted");
         assert_eq!(
@@ -3499,7 +3506,7 @@ mod tests {
     #[tokio::test]
     async fn a_daemon_that_is_not_running_is_not_started_by_an_update() {
         let report = super::restart_daemon_after(
-            Some("0.17.0"),
+            "0.17.0",
             std::path::Path::new("/install/bin/stow"),
             async |_: &std::path::Path| Ok(None),
         )
@@ -3511,7 +3518,7 @@ mod tests {
     #[tokio::test]
     async fn a_daemon_that_comes_back_older_than_the_install_is_named() {
         let error = super::restart_daemon_after(
-            Some("0.17.0"),
+            "0.17.0",
             std::path::Path::new("/install/bin/stow"),
             async |_: &std::path::Path| {
                 Ok(Some(Restarted {
