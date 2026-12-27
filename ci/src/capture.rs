@@ -171,7 +171,7 @@ pub async fn run_rustc_capture_wrapper(
         )
         .await?;
     }
-    prepare_output_args(&mut effective_args, &effective_parsed, &effective_target);
+    prepare_output_args(&mut effective_args, &effective_parsed, &effective_target)?;
     let started = Instant::now();
     let output = rustc_output(rustc, &effective_args).await?;
     if !output.status.success() {
@@ -420,7 +420,21 @@ fn remap_phase_paths(
     Ok(())
 }
 
-fn prepare_output_args(args: &mut Vec<std::ffi::OsString>, parsed: &ParsedRustcArgs, target: &str) {
+fn prepare_output_args(
+    args: &mut Vec<std::ffi::OsString>,
+    parsed: &ParsedRustcArgs,
+    target: &str,
+) -> stow_types::error::Result<()> {
+    // Cargo gives native scripts the build override and explicit-target
+    // scripts the target's debug settings. Both publish under one key.
+    // Give rustc the same final options that the key and capture report.
+    if parsed.is_build_script() {
+        let profile = stow_types::public_cache::normalized_cache_profile(parsed)?;
+        args.push(format!("-Cdebuginfo={}", profile.debuginfo).into());
+        args.push(format!("-Cstrip={}", profile.strip).into());
+        let split = stow_types::rustc::cargo_default_split_debuginfo(target);
+        args.push(format!("-Csplit-debuginfo={split}").into());
+    }
     if let Some(dir) = parsed.out_dir.as_deref() {
         args.push(stow_types::rustc::compiler_output_remap(dir));
     }
@@ -430,6 +444,7 @@ fn prepare_output_args(args: &mut Vec<std::ffi::OsString>, parsed: &ParsedRustcA
     if target.ends_with("-windows-msvc") && (parsed.is_proc_macro() || parsed.is_build_script()) {
         args.push("-Clink-arg=/Brepro".into());
     }
+    Ok(())
 }
 
 /// A single argv element preserves spaces in runner paths. Apply the
@@ -2309,12 +2324,44 @@ mod tests {
     }
 
     #[test]
+    fn only_script_compilation_uses_the_shared_script_profile() {
+        let target = "aarch64-apple-darwin";
+        let mut script = parsed_lib("build_script_build", "out".into(), "-1234");
+        script.crate_types = vec!["bin".into()];
+        script.target = None;
+        script.emit.remove("metadata");
+        script.debuginfo = Some("2".into());
+        script.strip = Some("symbols".into());
+        for unit in [
+            script,
+            parsed_lib("library", "out".into(), "-1234"),
+            parsed_proc_macro("derive", "out".into(), "-1234"),
+        ] {
+            let mut args = Vec::new();
+            super::prepare_output_args(&mut args, &unit, target).unwrap();
+            args.retain(|arg| arg.as_encoded_bytes().starts_with(b"-C"));
+            if unit.is_build_script() {
+                assert_eq!(
+                    args,
+                    [
+                        "-Cdebuginfo=1",
+                        "-Cstrip=none",
+                        "-Csplit-debuginfo=unpacked"
+                    ]
+                );
+            } else {
+                assert_eq!(args, [] as [std::ffi::OsString; 0]);
+            }
+        }
+    }
+
+    #[test]
     fn reproducible_link_is_scoped_to_msvc_host_programs() {
         let mut unit = parsed_proc_macro("derive", PathBuf::from("deps"), "-1234");
         unit.target = None;
         let requests_repro = |parsed: &ParsedRustcArgs, target| {
             let mut args = Vec::new();
-            super::prepare_output_args(&mut args, parsed, target);
+            super::prepare_output_args(&mut args, parsed, target).unwrap();
             args.iter().any(|arg| arg == "-Clink-arg=/Brepro")
         };
         assert!(requests_repro(&unit, "x86_64-pc-windows-msvc"));
@@ -2337,7 +2384,7 @@ mod tests {
             std::fs::create_dir(&out).unwrap();
             let unit = parsed_proc_macro("derive", out.clone(), "");
             let mut args = Vec::new();
-            super::prepare_output_args(&mut args, &unit, "x86_64-pc-windows-msvc");
+            super::prepare_output_args(&mut args, &unit, "x86_64-pc-windows-msvc").unwrap();
             let status = std::process::Command::new("rustc")
                 .args(["--crate-type=proc-macro", "-Cdebuginfo=1", "--out-dir"])
                 .arg(&out)
@@ -2453,17 +2500,12 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn compile_darwin_fixture(input: &std::path::Path, kind: &str, flags: &[std::ffi::OsString]) {
-        let result = std::process::Command::new("rustc")
-            .arg(input)
-            .args([
-                "--crate-type",
-                kind,
-                "-Cdebuginfo=1",
-                "-Csplit-debuginfo=unpacked",
-            ])
-            .args(flags)
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new("rustc");
+        command.arg(input).args(["--crate-type", kind]);
+        if kind != "bin" {
+            command.args(["-Cdebuginfo=1", "-Csplit-debuginfo=unpacked"]);
+        }
+        let result = command.args(flags).output().unwrap();
         assert!(
             result.status.success(),
             "{}",
@@ -2550,7 +2592,7 @@ mod tests {
                 &mut flags, &mut unit, target, &dir, &macro_key,
             ))
             .unwrap();
-            super::prepare_output_args(&mut flags, &unit, target);
+            super::prepare_output_args(&mut flags, &unit, target).unwrap();
             compile_darwin_fixture(&source, "proc-macro", &flags);
             let cargo_dir = dir.join("debug/build/unit").join(hash).join("out");
             std::fs::create_dir_all(&cargo_dir).unwrap();
@@ -2558,8 +2600,14 @@ mod tests {
             build.crate_types = vec!["bin".into()];
             build.target = None;
             build.emit.remove("metadata");
+            build.debuginfo = joined.then(|| "2".to_owned());
             let original = build.clone();
             if joined {
+                script_args.extend([
+                    "-C".into(),
+                    "debuginfo=2".into(),
+                    "-Csplit-debuginfo=unpacked".into(),
+                ]);
                 script_args.push(format!("--out-dir={}", cargo_dir.display()).into());
             } else {
                 script_args.extend(output(&cargo_dir));
@@ -2574,7 +2622,7 @@ mod tests {
             ))
             .unwrap();
             script_args.push("--emit=dep-info,link".into());
-            super::prepare_output_args(&mut script_args, &build, target);
+            super::prepare_output_args(&mut script_args, &build, target).unwrap();
             compile_darwin_fixture(&script, "bin", &script_args);
             let image = |parsed: &ParsedRustcArgs| {
                 parsed.output_linked_image_path(target).unwrap().unwrap()
