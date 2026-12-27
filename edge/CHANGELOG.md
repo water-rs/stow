@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.1](https://github.com/water-rs/stow/compare/v0.33.0...v0.33.1) - 2026-12-27
+
+### Fixed
+
+- *(ci)* keep Cargo invocation hashes out of macOS build script debug maps
+
+### Other
+
+- Merge pull request #2381 from water-rs/fix/darwin-debugmap
+
 ## [0.33.0](https://github.com/water-rs/stow/compare/v0.32.4...v0.33.0) - 2026-12-27
 
 ### Added
