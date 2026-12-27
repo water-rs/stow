@@ -4687,7 +4687,6 @@ struct ClosureGraph<'a> {
     pools: &'a [(CacheTier, sqlx::SqlitePool)],
     rustc_version: &'a str,
     rows: BTreeMap<TieredKey, Option<GraphRow>>,
-    dep_keys_of: BTreeMap<TieredKey, Vec<String>>,
     providers: BTreeMap<String, BTreeSet<TieredKey>>,
     dependents_of: BTreeMap<String, BTreeSet<TieredKey>>,
 }
@@ -4698,7 +4697,6 @@ impl<'a> ClosureGraph<'a> {
             pools: &pools.readers,
             rustc_version,
             rows: BTreeMap::new(),
-            dep_keys_of: BTreeMap::new(),
             providers: BTreeMap::new(),
             dependents_of: BTreeMap::new(),
         }
@@ -4738,48 +4736,72 @@ impl<'a> ClosureGraph<'a> {
         Ok(row)
     }
 
-    async fn dep_keys(&mut self, key: &TieredKey) -> stow_types::error::Result<Vec<String>> {
-        if let Some(dep_keys) = self.dep_keys_of.get(key) {
-            return Ok(dep_keys.clone());
-        }
-        let Some(connection) = self.pool(key.0) else {
-            self.dep_keys_of.insert(key.clone(), Vec::new());
-            return Ok(Vec::new());
-        };
-        let dep_keys: Vec<String> = sqlx::query_scalar(
-            "SELECT dependency_compile_key FROM artifact_cache_dependencies \
-             WHERE rustc_version = ? AND cache_key = ?",
-        )
-        .bind(self.rustc_version)
-        .bind(&key.1)
-        .fetch_all(connection)
-        .await?;
-        self.dep_keys_of.insert(key.clone(), dep_keys.clone());
-        Ok(dep_keys)
+    // Traverse one level at a time. Each phase has at most one query
+    // per open tier, independent of the number of entries at that level.
+    async fn dependency_keys(
+        &self,
+        frontier: &[TieredKey],
+    ) -> stow_types::error::Result<BTreeSet<String>> {
+        let queries = self.pools.iter().filter_map(|(tier, connection)| {
+            let keys: Vec<_> = frontier
+                .iter()
+                .filter_map(|(t, k)| (t == tier).then_some(k))
+                .collect();
+            if keys.is_empty() {
+                return None;
+            }
+            Some(async move {
+                let keys = sqlx::query_scalar::<_, String>(
+                    "SELECT dependency_compile_key FROM artifact_cache_dependencies \
+                     WHERE rustc_version = ? AND cache_key IN (SELECT value FROM json_each(?))",
+                )
+                .bind(self.rustc_version)
+                .bind(serde_json::to_string(&keys)?)
+                .fetch_all(connection)
+                .await?;
+                Ok::<_, stow_types::error::Error>(keys)
+            })
+        });
+        Ok(futures_util::future::try_join_all(queries)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
-    async fn providers(
-        &mut self,
-        compile_key: &str,
-    ) -> stow_types::error::Result<BTreeSet<TieredKey>> {
-        if let Some(providers) = self.providers.get(compile_key) {
-            return Ok(providers.clone());
+    async fn load_providers(&mut self, keys: &BTreeSet<String>) -> stow_types::error::Result<()> {
+        let missing: Vec<_> = keys
+            .iter()
+            .filter(|k| !self.providers.contains_key(*k))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
         }
-        let mut providers = BTreeSet::new();
-        for (tier, connection) in self.pools {
-            let keys: Vec<String> = sqlx::query_scalar(
-                "SELECT cache_key FROM artifact_cache_entries \
-                 WHERE rustc_version = ? AND compile_key = ?",
+        let encoded = serde_json::to_string(&missing)?;
+        let queries = self.pools.iter().map(async |(tier, connection)| {
+            let rows = sqlx::query_as::<_, (String, String)>(
+                "SELECT compile_key, cache_key FROM artifact_cache_entries \
+                 WHERE rustc_version = ? AND compile_key IN (SELECT value FROM json_each(?))",
             )
             .bind(self.rustc_version)
-            .bind(compile_key)
+            .bind(&encoded)
             .fetch_all(connection)
             .await?;
-            providers.extend(keys.into_iter().map(|key| (*tier, key)));
+            Ok::<_, sqlx::Error>((*tier, rows))
+        });
+        let levels = futures_util::future::try_join_all(queries).await?;
+        for key in missing {
+            self.providers.insert(key.clone(), BTreeSet::new());
         }
-        self.providers
-            .insert(compile_key.to_owned(), providers.clone());
-        Ok(providers)
+        for (tier, rows) in levels {
+            for (compile_key, cache_key) in rows {
+                self.providers
+                    .entry(compile_key)
+                    .or_default()
+                    .insert((tier, cache_key));
+            }
+        }
+        Ok(())
     }
 
     async fn dependents(
@@ -4789,8 +4811,7 @@ impl<'a> ClosureGraph<'a> {
         if let Some(dependents) = self.dependents_of.get(compile_key) {
             return Ok(dependents.clone());
         }
-        let mut dependents = BTreeSet::new();
-        for (tier, connection) in self.pools {
+        let queries = self.pools.iter().map(async |(tier, connection)| {
             let keys: Vec<String> = sqlx::query_scalar(
                 "SELECT cache_key FROM artifact_cache_dependencies \
                  WHERE rustc_version = ? AND dependency_compile_key = ?",
@@ -4799,8 +4820,13 @@ impl<'a> ClosureGraph<'a> {
             .bind(compile_key)
             .fetch_all(connection)
             .await?;
-            dependents.extend(keys.into_iter().map(|key| (*tier, key)));
-        }
+            Ok::<_, sqlx::Error>(keys.into_iter().map(move |key| (*tier, key)))
+        });
+        let dependents: BTreeSet<_> = futures_util::future::try_join_all(queries)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
         self.dependents_of
             .insert(compile_key.to_owned(), dependents.clone());
         Ok(dependents)
@@ -4812,11 +4838,14 @@ impl<'a> ClosureGraph<'a> {
     ) -> stow_types::error::Result<BTreeSet<TieredKey>> {
         let mut closure = BTreeSet::from([protected_key.clone()]);
         let mut frontier = vec![protected_key];
-        while let Some(node) = frontier.pop() {
-            for dep_key in self.dep_keys(&node).await? {
-                for provider in self.providers(&dep_key).await? {
+        while !frontier.is_empty() {
+            let keys = self.dependency_keys(&frontier).await?;
+            self.load_providers(&keys).await?;
+            frontier.clear();
+            for key in keys {
+                for provider in &self.providers[&key] {
                     if closure.insert(provider.clone()) {
-                        frontier.push(provider);
+                        frontier.push(provider.clone());
                     }
                 }
             }
@@ -4836,9 +4865,11 @@ impl<'a> ClosureGraph<'a> {
             let Some(row) = self.row(&member).await? else {
                 continue;
             };
-            let last_provider = self
-                .providers(&row.compile_key)
-                .await?
+            if !self.providers.contains_key(&row.compile_key) {
+                self.load_providers(&BTreeSet::from([row.compile_key.clone()]))
+                    .await?;
+            }
+            let last_provider = self.providers[&row.compile_key]
                 .iter()
                 .all(|provider| group.contains(provider) || evicted.contains(provider));
             if !last_provider {
@@ -11409,6 +11440,40 @@ pub mod tests {
         });
     }
 
+    async fn assert_cross_tier_reads_with_busy_writer(
+        config: &StowConfig,
+        dep_key: &str,
+        dependent_key: &str,
+    ) {
+        // Even with the only local writer checked out, a pass scoped
+        // to local-crates-io must find the dependent in local.
+        let pools = super::open_tier_pools_for_scope(config, &[CacheTier::LocalCratesIo])
+            .await
+            .unwrap();
+        let writer = config.tier_db_pool(CacheTier::Local).await.unwrap();
+        let _busy = writer.acquire().await.unwrap();
+        let mut graph = super::ClosureGraph::new(&pools, "1.91.1");
+        let victim = (CacheTier::LocalCratesIo, dep_key.to_owned());
+        let dependent = (CacheTier::Local, dependent_key.to_owned());
+        let protected = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            graph.untouchable_closure(dependent.clone()),
+        )
+        .await
+        .expect("protected graph waited for the writer")
+        .unwrap();
+        assert_eq!(protected, BTreeSet::from([dependent, victim.clone()]));
+        let group = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            graph.victim_group(victim, &BTreeSet::new(), &BTreeSet::new()),
+        )
+        .await
+        .expect("graph reads waited for the writer")
+        .unwrap()
+        .unwrap();
+        assert!(group.contains(&(CacheTier::Local, dependent_key.to_owned())));
+    }
+
     #[test]
     fn evicting_local_crates_io_dependency_evicts_cross_tier_local_dependent() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -11476,26 +11541,7 @@ pub mod tests {
             assert!(store_dependency(&config, &leaf, &leaf_build).await);
             clean_build_dirs(tempdir.path(), &["dep", "dependent", "leaf"]);
 
-            // Even with the only local writer checked out, a pass scoped
-            // to local-crates-io must find the dependent in local.
-            {
-                let pools = super::open_tier_pools_for_scope(&config, &[CacheTier::LocalCratesIo])
-                    .await
-                    .unwrap();
-                let writer = config.tier_db_pool(CacheTier::Local).await.unwrap();
-                let _busy = writer.acquire().await.unwrap();
-                let mut graph = super::ClosureGraph::new(&pools, "1.91.1");
-                let victim = (CacheTier::LocalCratesIo, dep_key.clone());
-                let group = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    graph.victim_group(victim, &BTreeSet::new(), &BTreeSet::new()),
-                )
-                .await
-                .expect("graph reads waited for the writer")
-                .unwrap()
-                .unwrap();
-                assert!(group.contains(&(CacheTier::Local, dependent_key.clone())));
-            }
+            assert_cross_tier_reads_with_busy_writer(&config, &dep_key, &dependent_key).await;
 
             super::evict_tier_to_max_bytes(&config, CacheTier::LocalCratesIo, 0)
                 .await
