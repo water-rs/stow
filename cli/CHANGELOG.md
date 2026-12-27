@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0](https://github.com/water-rs/stow/compare/stow-cli/v0.28.4...stow-cli/v0.29.0) - 2026-12-27
+
+### Added
+
+- *(types)* [**breaking**] verify embedded Cargo output paths from published bytes
+
+### Fixed
+
+- *(stow-cli)* [**breaking**] verify sandboxed macro expansions before local reuse
+- *(cli)* scope local program and task evidence to the matching compiler
+- *(cli)* enforce signed local-build decisions on installed and staged dependencies
+- *(cli)* reject unbound dependencies before fetching sibling outputs
+- *(cli)* serialize driver and wrapper installs of verified slices
+- *(cli)* scan direct includes from the hashed source and header bytes
+- *(cli)* coalesce automatic build directory sweeps per cache directory
+- *(cli)* keep connection timings out of cached compiler diagnostics
+
+### Other
+
+- *(stow-cli)* drive dependency probes through the in-flight ordering fixtures
+- *(types)* [**breaking**] replace the final package exclusion with verified expansion evidence
+- *(types)* [**breaking**] remove the compiler-specific package failure catalog
+- Merge verified slice installation and C++ input snapshots into automatic eligibility
+- Merge pull request #2372 from water-rs/fix/cc-manifest-snapshot
+- *(cli)* wait for the private daemon to exit before resuming Cargo
+
 ## [0.28.4](https://github.com/water-rs/stow/compare/stow-cli/v0.28.3...stow-cli/v0.28.4) - 2026-12-25
 
 ### Other

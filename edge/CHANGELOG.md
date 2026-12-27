@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/water-rs/stow/compare/v0.32.4...v0.33.0) - 2026-12-27
+
+### Added
+
+- *(types)* [**breaking**] verify embedded Cargo output paths from published bytes
+- *(stow-types)* [**breaking**] bind conflicting generated inputs to verified task records
+- *(types)* [**breaking**] bind conflicting Rust metadata to repeated compiler units
+
+### Fixed
+
+- *(stow-types)* [**breaking**] gate consumers of signed local proc macros by task identity
+- *(ci)* repeat metadata checks for target libraries that can expand procedural macros
+- *(ci)* verify conflicting inputs from repeated captures of one compile key
+- *(index)* prevent local proc macros from resurfacing through older bundles
+- *(build)* refuse conflicting linked outputs under a shared compiler identity
+- *(stow-types)* [**breaking**] capture the native archives selected by the compiler
+- *(admin)* preserve host identity when reporting conflicting inputs
+- *(admin)* keep local build decisions stable across invocation changes
+- *(admin)* retire evidence that loses an input in the same index export
+- *(ci)* retry connection resets fetching the withdrawal list
+- *(admin)* retry interrupted edge reads and script previews
+
+### Other
+
+- *(types)* [**breaking**] replace the final package exclusion with verified expansion evidence
+- *(types)* [**breaking**] use observed generated and native conflicts instead of package lists
+- *(types)* [**breaking**] retire the one-time local root split request
+- *(types)* [**breaking**] remove the compiler-specific package failure catalog
+- Merge pull request #2350 from water-rs/release-plz-2026-12-25T18-21-37Z
+
 ## [0.32.4](https://github.com/water-rs/stow/compare/v0.32.3...v0.32.4) - 2026-12-25
 
 ### Fixed
