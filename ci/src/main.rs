@@ -873,7 +873,7 @@ async fn validated_build_output<
     validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
     let observation = match validate::observed_conflict(&output.plan, output.repeat.as_ref())? {
         Some(conflict) => Some(conflict.evidence(task, &verified.full_version, &inputs)?),
-        None => output.embedded_evidence(task, &verified.full_version, &inputs)?,
+        None => output.output_evidence(task, &verified.full_version, &inputs)?,
     };
     if let Some(proof) = observation {
         return Ok(Publication::Local(stow_types::records::BuildRecords {

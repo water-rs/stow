@@ -43,6 +43,13 @@ pub enum Observation {
         /// Compile keys in the same order.
         compile_keys: [String; 2],
     },
+    /// A repeated invocation produced different Rust metadata.
+    Metadata {
+        /// Digests of both files in ascending order.
+        file_sha256: [String; 2],
+        /// The single invocation shared by both captures.
+        compile_key: String,
+    },
     /// A compiled output contains its own Cargo build directory.
     Embedded {
         /// Digest of the output containing the directory.
@@ -143,7 +150,8 @@ impl GeneratedConflict {
     pub const fn compile_keys(&self) -> &[String] {
         match &self.observation {
             Observation::Divergent { compile_keys, .. } => compile_keys,
-            Observation::Embedded { compile_key, .. } => std::slice::from_ref(compile_key),
+            Observation::Embedded { compile_key, .. }
+            | Observation::Metadata { compile_key, .. } => std::slice::from_ref(compile_key),
         }
     }
 
@@ -151,7 +159,8 @@ impl GeneratedConflict {
     #[must_use]
     pub const fn file_sha256(&self) -> &[String] {
         match &self.observation {
-            Observation::Divergent { file_sha256, .. } => file_sha256,
+            Observation::Divergent { file_sha256, .. }
+            | Observation::Metadata { file_sha256, .. } => file_sha256,
             Observation::Embedded { output_sha256, .. } => std::slice::from_ref(output_sha256),
         }
     }
@@ -180,6 +189,11 @@ impl GeneratedConflict {
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
         };
+        if let Observation::Metadata { file_sha256, .. } = &self.observation
+            && file_sha256[0] >= file_sha256[1]
+        {
+            return Err(stow_error!("invalid metadata evidence for {task_id}"));
+        }
         if let Observation::Divergent {
             file_sha256,
             compile_keys,

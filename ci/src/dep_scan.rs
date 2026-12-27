@@ -24,6 +24,8 @@ use stow_types::capture::{
 pub struct ScanReport {
     /// A second observation of a planned key, never another publishable artifact.
     pub repeat: Option<RepeatedInput>,
+    /// A second phase produced different metadata for the same unit.
+    pub metadata_repeat: Option<MetadataRepeat>,
     /// Completed local programs and signed dependencies compiled locally.
     pub programs: ProgramClaims,
     /// Restorable rustc-unit records the host collector delivered.
@@ -50,6 +52,19 @@ pub struct RepeatedInput {
     pub generated_dir: Option<PathBuf>,
     #[serde(skip)]
     pub native_archives: BTreeMap<String, PathBuf>,
+}
+
+/// Both captures have the same stable metadata file name. Only the
+/// second file needs to travel separately from the planned output.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataRepeat {
+    pub compile_key: String,
+    pub invocation: stow_types::public_cache::UnitInvocation,
+    pub original: String,
+    pub repeated: String,
+    #[serde(skip)]
+    pub source: PathBuf,
 }
 
 /// Program identities carried across the build/publish boundary.
@@ -219,6 +234,7 @@ pub async fn scan_artifacts(
     verify_rlib_pairs_agree(&selected.rlib_pairs).await?;
     let plan_eligible_captures = restorable_captures - selected.absorbed_duplicates;
     let repeat = selected.repeat;
+    let metadata_repeat = selected.metadata_repeat;
     let selected = selected.artifacts;
     let consumed_captures = collect_consumed_captures(
         &built.staged,
@@ -294,7 +310,24 @@ pub async fn scan_artifacts(
             artifacts.len()
         ));
     }
-    for artifact in &mut artifacts {
+    sort_artifacts(&mut artifacts);
+    let consumed = consumed_captures
+        .into_iter()
+        .map(|capture| capture.artifact)
+        .collect();
+
+    Ok(ScanReport {
+        repeat,
+        metadata_repeat,
+        programs,
+        restorable_captures,
+        artifacts,
+        consumed,
+    })
+}
+
+fn sort_artifacts(artifacts: &mut [ScannedArtifact]) {
+    for artifact in artifacts.iter_mut() {
         artifact
             .outputs
             .sort_by(|left, right| left.path.cmp(&right.path));
@@ -305,19 +338,6 @@ pub async fn scan_artifacts(
             .then(left.c_metadata.cmp(&right.c_metadata))
             .then(left.kind.as_str().cmp(right.kind.as_str()))
     });
-
-    let consumed = consumed_captures
-        .into_iter()
-        .map(|capture| capture.artifact)
-        .collect();
-
-    Ok(ScanReport {
-        repeat,
-        programs,
-        restorable_captures,
-        artifacts,
-        consumed,
-    })
 }
 
 async fn plan_selected(
@@ -525,6 +545,7 @@ fn select_captured_artifacts(
     let mut selected =
         BTreeMap::<(String, String, String, String), SelectedCapturedArtifact>::new();
     let mut repeat = None;
+    let mut metadata_repeat = None;
     let mut absorbed_duplicates = 0usize;
     let mut rlib_pairs = Vec::new();
     for captured in captured_artifacts {
@@ -580,6 +601,10 @@ fn select_captured_artifacts(
         };
         match select_captured_artifact(&mut selected, key, candidate, host_target)? {
             Selection::Selected => {}
+            Selection::Metadata(peer) => {
+                metadata_repeat.get_or_insert(*peer);
+                absorbed_duplicates += 1;
+            }
             Selection::Conflict(input) => {
                 repeat.get_or_insert(*input);
                 absorbed_duplicates += 1;
@@ -592,6 +617,7 @@ fn select_captured_artifacts(
     }
     Ok(SelectedCaptures {
         repeat,
+        metadata_repeat,
         artifacts: selected.into_values().collect(),
         absorbed_duplicates,
         rlib_pairs,
@@ -604,6 +630,7 @@ fn select_captured_artifacts(
 /// pairs those merges left pending.
 #[derive(Debug)]
 struct SelectedCaptures {
+    metadata_repeat: Option<MetadataRepeat>,
     repeat: Option<RepeatedInput>,
     artifacts: Vec<SelectedCapturedArtifact>,
     absorbed_duplicates: usize,
@@ -634,6 +661,7 @@ struct RlibPair {
 enum Selection {
     /// The unit cannot publish. Require both inputs at the stage boundary.
     Conflict(Box<RepeatedInput>),
+    Metadata(Box<MetadataRepeat>),
     /// No record held the key — the candidate was selected as-is.
     Selected,
     /// The candidate is another capture of the unit already selected
@@ -769,7 +797,57 @@ fn same_captured_unit(
             native_archives: right.native_archives.clone(),
         })));
     }
+    if let Some(peer) = metadata_conflict(left, right) {
+        return Ok(Selection::Metadata(Box::new(peer)));
+    }
     captured_outputs_match(left, right).map(Selection::Merged)
+}
+
+fn stable_metadata(record: &CapturedRustcArtifact) -> Option<&CapturedRustcOutput> {
+    let mut metadata = record
+        .outputs
+        .iter()
+        .filter(|out| out.kind == CapturedRustcOutputKind::Rmeta);
+    let mut stable = metadata
+        .clone()
+        .filter(|out| stable_output_name(record, out).is_some());
+    let first = stable.next()?;
+    // A disagreement between a file and its Cargo alias in one capture
+    // cannot demonstrate a difference between two compiles.
+    (stable.next().is_none() && metadata.all(|out| out.sha256 == first.sha256)).then_some(first)
+}
+
+// Called only after comparing the complete compiler and native inputs.
+// A duplicate report in the same phase must still fail as a collision.
+fn metadata_conflict(
+    left: &CapturedRustcArtifact,
+    right: &CapturedRustcArtifact,
+) -> Option<MetadataRepeat> {
+    let invocation = right.invocation?;
+    if left.invocation != Some(invocation)
+        || left.target_dir == right.target_dir
+        || left.emit != right.emit
+        || !left.emit.iter().any(|e| e == "metadata")
+        || left.is_build_script()
+        || left.nonrelocatable_program
+        || left.consumed
+        || right.consumed
+    {
+        return None;
+    }
+    let first = stable_metadata(left)?;
+    let peer = stable_metadata(right)?;
+    if first.sha256 == peer.sha256 || first.path.file_name() != peer.path.file_name() {
+        return None;
+    }
+    paired_outputs(left, right).ok()?;
+    Some(MetadataRepeat {
+        compile_key: left.compile_key.clone(),
+        invocation,
+        original: first.sha256.clone(),
+        repeated: peer.sha256.clone(),
+        source: peer.snapshot_path.as_ref().unwrap_or(&peer.path).clone(),
+    })
 }
 
 /// Dependency identities equal modulo the directory each capture's
@@ -796,6 +874,38 @@ fn same_dependency_identities(
     identities(left) == identities(right)
 }
 
+fn paired_outputs<'a>(
+    left: &'a CapturedRustcArtifact,
+    right: &'a CapturedRustcArtifact,
+) -> Result<Vec<(&'a CapturedRustcOutput, &'a CapturedRustcOutput)>, &'static str> {
+    fn by_kind_and_stable_name(record: &CapturedRustcArtifact) -> Vec<&CapturedRustcOutput> {
+        let mut outputs = record.outputs.iter().collect::<Vec<_>>();
+        outputs.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then(stable_output_name(record, a).cmp(&stable_output_name(record, b)))
+        });
+        outputs
+    }
+    let left_outputs = by_kind_and_stable_name(left);
+    let right_outputs = by_kind_and_stable_name(right);
+    if left_outputs.len() != right_outputs.len() {
+        return Err("output sets differ");
+    }
+    let pairs = left_outputs
+        .into_iter()
+        .zip(right_outputs)
+        .collect::<Vec<_>>();
+    for (output, peer) in &pairs {
+        if output.kind != peer.kind
+            || stable_output_name(left, output) != stable_output_name(right, peer)
+        {
+            return Err("output sets differ");
+        }
+    }
+    Ok(pairs)
+}
+
 /// Whether two records describe the same outputs written to different
 /// directories: the same kind per output, and the same file name for the
 /// stable-named outputs — the alias cargo originally asked for is
@@ -813,27 +923,8 @@ fn captured_outputs_match(
     left: &CapturedRustcArtifact,
     right: &CapturedRustcArtifact,
 ) -> Result<Vec<RlibPair>, &'static str> {
-    fn by_kind_and_stable_name(record: &CapturedRustcArtifact) -> Vec<&CapturedRustcOutput> {
-        let mut outputs = record.outputs.iter().collect::<Vec<_>>();
-        outputs.sort_by(|a, b| {
-            a.kind
-                .cmp(&b.kind)
-                .then(stable_output_name(record, a).cmp(&stable_output_name(record, b)))
-        });
-        outputs
-    }
-    let left_outputs = by_kind_and_stable_name(left);
-    let right_outputs = by_kind_and_stable_name(right);
-    if left_outputs.len() != right_outputs.len() {
-        return Err("output sets differ");
-    }
     let mut rlib_pairs = Vec::new();
-    for (output, peer) in left_outputs.iter().zip(&right_outputs) {
-        if output.kind != peer.kind
-            || stable_output_name(left, output) != stable_output_name(right, peer)
-        {
-            return Err("output sets differ");
-        }
+    for (output, peer) in paired_outputs(left, right)? {
         match output.kind {
             // Archive packaging may differ while every member agrees.
             CapturedRustcOutputKind::Rlib if output.sha256 != peer.sha256 => {
@@ -2386,6 +2477,41 @@ mod tests {
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
+    }
+
+    #[test]
+    fn separate_phases_can_witness_divergent_metadata_only_for_the_same_unit() {
+        let mut first = captured("demo", "0123456789abcdef", "first/debug/deps");
+        first.target_dir = "first".into();
+        first.compile_key = "a".repeat(64);
+        first.emit.push("metadata".into());
+        let mut second = first.clone();
+        second.target_dir = "second".into();
+        second.outputs[0].path = PathBuf::from("second/debug/deps/libdemo-0123456789abcdef.rmeta");
+        second.outputs[0].snapshot_path = Some("snapshot".into());
+        second.outputs[0].sha256 = "b".repeat(64);
+        let compare = |row| super::same_captured_unit(&first, row, "aarch64-apple-darwin");
+        let Selection::Metadata(peer) = compare(&second).unwrap() else {
+            panic!("missing evidence")
+        };
+        assert_eq!(peer.source, PathBuf::from("snapshot"));
+        assert_eq!(peer.original, first.outputs[0].sha256);
+        assert_eq!(peer.repeated, second.outputs[0].sha256);
+        let mut alias = second.clone();
+        alias.outputs.push(first.outputs[0].clone());
+        assert!(compare(&alias).is_err());
+        let mut missing = second.clone();
+        let mut sibling = first.outputs[0].clone();
+        sibling.kind = CapturedRustcOutputKind::Rlib;
+        sibling.path.set_extension("rlib");
+        missing.outputs.push(sibling);
+        assert!(compare(&missing).is_err());
+        let mut other = second.clone();
+        other.compile_key = "c".repeat(64);
+        assert!(compare(&other).is_err());
+        let mut same_phase = second.clone();
+        same_phase.target_dir.clone_from(&first.target_dir);
+        assert!(compare(&same_phase).is_err());
     }
 
     #[test]
