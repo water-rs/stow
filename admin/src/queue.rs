@@ -417,6 +417,8 @@ async fn resolve_scripts(
             |ix, _, result| resolved.push((ix, result)),
         )?;
         resolved.sort_unstable_by_key(|(ix, _)| *ix);
+        let mut requirements = crate::index_cmd::ScriptRequirements::new(&first.rustc_version);
+        let mut candidates = Vec::new();
         for (ix, resolution) in resolved {
             let (at, old) = &tasks[ix];
             let row = &mut receipts[*at];
@@ -433,16 +435,26 @@ async fn resolve_scripts(
                 continue;
             }
             let proof = if let Some(fences) = published {
-                let (first_requested, claim_generation) = fences[ix];
-                let slices = crate::index_cmd::verify_published_graph(&graph).await?;
-                Some(stow_types::api::PublishedScript {
-                    first_requested,
-                    claim_generation,
-                    slices,
-                })
+                Some((fences[ix], requirements.add(&graph)?))
             } else {
                 None
             };
+            candidates.push((ix, next, proof));
+        }
+        let generations = requirements.verify().await?;
+        for (ix, next, proof) in candidates {
+            let (at, old) = &tasks[ix];
+            let row = &mut receipts[*at];
+            let proof = proof.map(|((first_requested, claim_generation), targets)| {
+                stow_types::api::PublishedScript {
+                    first_requested,
+                    claim_generation,
+                    slices: targets
+                        .into_iter()
+                        .map(|target| (target.to_string(), generations[&target]))
+                        .collect(),
+                }
+            });
             let id = next.task_id()?;
             row.replacement = Some(id.clone());
             if yes {
