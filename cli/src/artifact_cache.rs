@@ -4551,6 +4551,7 @@ struct EvictionCandidate {
     tier: CacheTier,
     cache_key: String,
     shared: bool,
+    shared_measured_ms: i64,
     last_accessed_ms: u64,
     location: EvictionLocation,
     path: PathBuf,
@@ -4558,12 +4559,12 @@ struct EvictionCandidate {
 
 impl EvictionCandidate {
     /// Re-measure the candidate's shared bytes and record them on its row.
-    /// Returns whether any byte is shared now.
+    /// Returns whether any byte is shared, or None if the row changed.
     async fn measure(
         &self,
         connection: &sqlx::SqlitePool,
         rustc_version: &str,
-    ) -> stow_types::error::Result<bool> {
+    ) -> stow_types::error::Result<Option<bool>> {
         let path = self.path.clone();
         let shared_bytes = tokio::task::spawn_blocking(move || {
             crate::reclaimable::shared_bytes(&path)
@@ -4571,18 +4572,17 @@ impl EvictionCandidate {
         })
         .await
         .wrap_err("join eviction candidate measure task")??;
-        let mut transaction = connection.begin().await?;
-        record_shared_bytes(
-            &mut transaction,
+        let updated = record_shared_bytes(
+            &mut *connection.acquire().await?,
             rustc_version,
             &self.cache_key,
             self.location,
+            (self.last_accessed_ms, self.shared_measured_ms),
             shared_bytes,
             now_millis(),
         )
         .await?;
-        transaction.commit().await?;
-        Ok(shared_bytes > 0)
+        Ok(updated.then_some(shared_bytes > 0))
     }
 }
 
@@ -4593,38 +4593,42 @@ async fn record_shared_bytes(
     rustc_version: &str,
     cache_key: &str,
     location: EvictionLocation,
+    (accessed, previous): (u64, i64),
     shared_bytes: u64,
     measured_ms: u64,
-) -> stow_types::error::Result<()> {
+) -> stow_types::error::Result<bool> {
+    let accessed = db_int::<_, i64>(accessed, "cache entry last access")?;
     let shared_bytes = db_int::<_, i64>(shared_bytes, "cache entry shared_bytes")?;
     let measured_ms = db_int::<_, i64>(measured_ms, "cache entry shared_measured_ms")?;
-    match location {
+    let update = match location {
         EvictionLocation::Rustc => {
             sqlx::query(
                 "UPDATE artifact_cache_entries \
                  SET shared_bytes = ?, shared_measured_ms = ? \
-                 WHERE rustc_version = ? AND cache_key = ?",
+                 WHERE rustc_version = ? AND cache_key = ? AND last_accessed_ms = ? AND shared_measured_ms = ?",
             )
             .bind(shared_bytes)
             .bind(measured_ms)
             .bind(rustc_version)
             .bind(cache_key)
+            .bind(accessed).bind(previous)
             .execute(&mut *connection)
-            .await?;
+            .await?
         }
         EvictionLocation::Cc => {
             sqlx::query(
                 "UPDATE cc_cache_entries SET shared_bytes = ?, shared_measured_ms = ? \
-                 WHERE cache_key = ?",
+                 WHERE cache_key = ? AND last_accessed_ms = ? AND shared_measured_ms = ?",
             )
             .bind(shared_bytes)
             .bind(measured_ms)
             .bind(cache_key)
+            .bind(accessed).bind(previous)
             .execute(&mut *connection)
-            .await?;
+            .await?
         }
-    }
-    Ok(())
+    };
+    Ok(update.rows_affected() == 1)
 }
 
 /// Post-store eviction for a C/C++ object store under `local/cc/`.
@@ -4926,6 +4930,7 @@ async fn resident_bytes_across(
 async fn refresh_stale_shares_across(
     config: &StowConfig,
     pools: &[(CacheTier, sqlx::SqlitePool)],
+    writers: &[(CacheTier, sqlx::SqlitePool)],
     rustc_version: &str,
 ) -> stow_types::error::Result<()> {
     let now = now_millis();
@@ -4936,71 +4941,114 @@ async fn refresh_stale_shares_across(
     let cc_dir = config.cc_cache_dir();
     for (tier, connection) in pools {
         let version_dir = config.tier_version_dir(*tier, rustc_version);
-        let rustc_rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT cache_key, relative_dir FROM artifact_cache_entries \
+        let rustc_rows = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT cache_key, relative_dir, shared_measured_ms FROM artifact_cache_entries \
              WHERE rustc_version = ? AND shared_bytes > 0 AND shared_measured_ms < ? \
              ORDER BY shared_measured_ms LIMIT ?",
         )
         .bind(rustc_version)
         .bind(stale_before)
         .bind(EVICTION_BATCH)
-        .fetch_all(connection)
-        .await?;
-        let cc_rows: Vec<String> = if *tier == CacheTier::Local {
-            sqlx::query_scalar(
-                "SELECT cache_key FROM cc_cache_entries \
+        .fetch_all(connection);
+        let cc_rows = async {
+            if *tier == CacheTier::Local {
+                sqlx::query_as::<_, (String, i64)>(
+                    "SELECT cache_key, shared_measured_ms FROM cc_cache_entries \
                  WHERE shared_bytes > 0 AND shared_measured_ms < ? \
                  ORDER BY shared_measured_ms LIMIT ?",
-            )
-            .bind(stale_before)
-            .bind(EVICTION_BATCH)
-            .fetch_all(connection)
-            .await?
-        } else {
-            Vec::new()
+                )
+                .bind(stale_before)
+                .bind(EVICTION_BATCH)
+                .fetch_all(connection)
+                .await
+            } else {
+                Ok(Vec::new())
+            }
         };
+        let (rustc_rows, cc_rows) = tokio::try_join!(rustc_rows, cc_rows)?;
         if rustc_rows.is_empty() && cc_rows.is_empty() {
             continue;
         }
         let cc_dir_for_tier = cc_dir.clone();
-        let stale: Vec<(String, EvictionLocation, PathBuf)> = rustc_rows
-            .into_iter()
-            .map(|(cache_key, relative_dir)| {
-                let path = version_dir.join(relative_dir);
-                (cache_key, EvictionLocation::Rustc, path)
-            })
-            .chain(cc_rows.into_iter().map(|cache_key| {
-                let path = crate::cc::cc_object_path(&cc_dir_for_tier, &cache_key);
-                (cache_key, EvictionLocation::Cc, path)
-            }))
-            .collect();
         let measured = tokio::task::spawn_blocking(move || {
-            stale
-                .into_iter()
-                .map(|(cache_key, location, path)| {
-                    let shared_bytes = crate::reclaimable::shared_bytes(&path)
-                        .wrap_err_with(|| format!("measure shared bytes of {}", path.display()))?;
-                    Ok((cache_key, location, shared_bytes))
-                })
-                .collect::<stow_types::error::Result<Vec<_>>>()
+            let mut measured = ShareRefresh::default();
+            for (key, dir, stamp) in rustc_rows {
+                measured
+                    .rustc
+                    .insert(key, (stamp, measure_share(&version_dir.join(dir))?));
+            }
+            for (key, stamp) in cc_rows {
+                let path = crate::cc::cc_object_path(&cc_dir_for_tier, &key);
+                measured.cc.insert(key, (stamp, measure_share(&path)?));
+            }
+            Ok::<_, stow_types::error::Error>(measured)
         })
         .await
         .wrap_err("join share refresh task")??;
-        let mut transaction = connection.begin().await?;
-        for (cache_key, location, shared_bytes) in measured {
-            record_shared_bytes(
-                &mut transaction,
-                rustc_version,
-                &cache_key,
-                location,
-                shared_bytes,
-                now,
-            )
-            .await?;
-        }
-        transaction.commit().await?;
+        let (_, writer) = writers
+            .iter()
+            .find(|(t, _)| t == tier)
+            .expect("each catalog has both pools");
+        measured.commit(writer, rustc_version, now).await?;
     }
     Ok(())
+}
+
+fn measure_share(path: &Path) -> stow_types::error::Result<i64> {
+    let shared = crate::reclaimable::shared_bytes(path)
+        .wrap_err_with(|| format!("measure shared bytes of {}", path.display()))?;
+    db_int(shared, "cache entry shared_bytes")
+}
+
+/// Each value is the observed measurement time and the new byte count.
+/// A concurrent refresh advances the stamp. Replacing an entry resets its
+/// share to zero. Neither row may take the earlier filesystem observation.
+#[derive(Default)]
+struct ShareRefresh {
+    rustc: BTreeMap<String, (i64, i64)>,
+    cc: BTreeMap<String, (i64, i64)>,
+}
+
+impl ShareRefresh {
+    async fn commit(
+        &self,
+        writer: &sqlx::SqlitePool,
+        rustc_version: &str,
+        now: u64,
+    ) -> stow_types::error::Result<()> {
+        let now = db_int::<_, i64>(now, "share refresh timestamp")?;
+        let rustc = (!self.rustc.is_empty())
+            .then(|| serde_json::to_string(&self.rustc))
+            .transpose()?;
+        let cc = (!self.cc.is_empty())
+            .then(|| serde_json::to_string(&self.cc))
+            .transpose()?;
+        let mut tx = writer.begin().await?;
+        if let Some(rows) = rustc {
+            // Bind both parts of the primary key through the small batch.
+            // A separate version predicate can scan every row for that rustc.
+            sqlx::query(
+                "WITH m AS MATERIALIZED (SELECT key, value, ? AS version FROM json_each(?)) \
+                 UPDATE artifact_cache_entries SET shared_bytes = json_extract(m.value, '$[1]'), shared_measured_ms = ? \
+                 FROM m WHERE rustc_version = m.version AND cache_key = m.key \
+                 AND shared_bytes > 0 AND shared_measured_ms = json_extract(m.value, '$[0]')"
+            )
+            .bind(rustc_version)
+            .bind(rows)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(rows) = cc {
+            sqlx::query(
+                "UPDATE cc_cache_entries SET shared_bytes = json_extract(m.value, '$[1]'), shared_measured_ms = ? \
+                 FROM json_each(?) AS m WHERE cache_key = m.key \
+                 AND shared_bytes > 0 AND shared_measured_ms = json_extract(m.value, '$[0]')"
+            ).bind(now).bind(rows).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 /// Cursor in the global eviction order:
@@ -5043,10 +5091,10 @@ async fn query_tier_rustc_candidates(
     rustc_version: &str,
     after: &EvictionPosition,
 ) -> stow_types::error::Result<Vec<EvictionCandidate>> {
-    let rustc_rows: Vec<(String, String, bool, i64)> = match tier.cmp(&after.tier) {
+    let rustc_rows: Vec<(String, String, bool, i64, i64)> = match tier.cmp(&after.tier) {
         std::cmp::Ordering::Less => {
             sqlx::query_as(
-                "SELECT cache_key, relative_dir, shared, last_accessed_ms \
+                "SELECT cache_key, relative_dir, shared, last_accessed_ms, shared_measured_ms \
                  FROM artifact_cache_entries \
                  WHERE rustc_version = ? AND shared > ? \
                  ORDER BY shared, last_accessed_ms, cache_key LIMIT ?",
@@ -5059,7 +5107,7 @@ async fn query_tier_rustc_candidates(
         }
         std::cmp::Ordering::Equal => {
             sqlx::query_as(
-                "SELECT cache_key, relative_dir, shared, last_accessed_ms \
+                "SELECT cache_key, relative_dir, shared, last_accessed_ms, shared_measured_ms \
                  FROM artifact_cache_entries \
                  WHERE rustc_version = ? \
                    AND (shared, last_accessed_ms, cache_key) > (?, ?, ?) \
@@ -5075,7 +5123,7 @@ async fn query_tier_rustc_candidates(
         }
         std::cmp::Ordering::Greater => {
             sqlx::query_as(
-                "SELECT cache_key, relative_dir, shared, last_accessed_ms \
+                "SELECT cache_key, relative_dir, shared, last_accessed_ms, shared_measured_ms \
                  FROM artifact_cache_entries \
                  WHERE rustc_version = ? AND shared >= ? \
                  ORDER BY shared, last_accessed_ms, cache_key LIMIT ?",
@@ -5089,16 +5137,22 @@ async fn query_tier_rustc_candidates(
     };
     rustc_rows
         .into_iter()
-        .map(|(cache_key, relative_dir, shared, last_accessed_ms)| {
-            Ok(EvictionCandidate {
-                tier,
-                cache_key,
-                shared,
-                last_accessed_ms: db_int(last_accessed_ms, "eviction candidate last_accessed_ms")?,
-                location: EvictionLocation::Rustc,
-                path: version_dir.join(relative_dir),
-            })
-        })
+        .map(
+            |(cache_key, relative_dir, shared, last_accessed_ms, shared_measured_ms)| {
+                Ok(EvictionCandidate {
+                    tier,
+                    cache_key,
+                    shared,
+                    shared_measured_ms,
+                    last_accessed_ms: db_int(
+                        last_accessed_ms,
+                        "eviction candidate last_accessed_ms",
+                    )?,
+                    location: EvictionLocation::Rustc,
+                    path: version_dir.join(relative_dir),
+                })
+            },
+        )
         .collect()
 }
 
@@ -5119,9 +5173,9 @@ async fn next_eviction_candidates(
                 .await?,
         );
         if *tier == CacheTier::Local {
-            let cc_rows: Vec<(String, bool, i64)> = if after.tier < CacheTier::Local {
+            let cc_rows: Vec<(String, bool, i64, i64)> = if after.tier < CacheTier::Local {
                 sqlx::query_as(
-                    "SELECT cache_key, shared, last_accessed_ms FROM cc_cache_entries \
+                    "SELECT cache_key, shared, last_accessed_ms, shared_measured_ms FROM cc_cache_entries \
                      WHERE shared >= ? \
                      ORDER BY shared, last_accessed_ms, cache_key LIMIT ?",
                 )
@@ -5135,7 +5189,7 @@ async fn next_eviction_candidates(
                     EvictionLocation::Cc => ">",
                 };
                 sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                    "SELECT cache_key, shared, last_accessed_ms FROM cc_cache_entries \
+                    "SELECT cache_key, shared, last_accessed_ms, shared_measured_ms FROM cc_cache_entries \
                      WHERE (shared, last_accessed_ms, cache_key) {comparison} (?, ?, ?) \
                      ORDER BY shared, last_accessed_ms, cache_key LIMIT ?"
                 )))
@@ -5146,12 +5200,13 @@ async fn next_eviction_candidates(
                 .fetch_all(connection)
                 .await?
             };
-            for (cache_key, shared, last_accessed_ms) in cc_rows {
+            for (cache_key, shared, last_accessed_ms, shared_measured_ms) in cc_rows {
                 candidates.push(EvictionCandidate {
                     tier: CacheTier::Local,
                     path: crate::cc::cc_object_path(&cc_dir, &cache_key),
                     cache_key,
                     shared,
+                    shared_measured_ms,
                     last_accessed_ms: db_int(
                         last_accessed_ms,
                         "eviction candidate last_accessed_ms",
@@ -5190,41 +5245,47 @@ async fn protected_candidate(
                 return Ok(None);
             };
             let version_dir = config.tier_version_dir(*tier, rustc_version);
-            sqlx::query_as::<_, (String, bool, i64)>(
-                "SELECT relative_dir, shared, last_accessed_ms \
+            sqlx::query_as::<_, (String, bool, i64, i64)>(
+                "SELECT relative_dir, shared, last_accessed_ms, shared_measured_ms \
                  FROM artifact_cache_entries WHERE rustc_version = ? AND cache_key = ?",
             )
             .bind(rustc_version)
             .bind(*cache_key)
             .fetch_optional(connection)
             .await?
-            .map(|(relative_dir, shared, last_accessed_ms)| {
-                Ok::<_, stow_types::error::Error>(EvictionCandidate {
-                    tier: *tier,
-                    cache_key: (*cache_key).to_owned(),
-                    shared,
-                    last_accessed_ms: db_int(last_accessed_ms, "protected entry last_accessed_ms")?,
-                    location: EvictionLocation::Rustc,
-                    path: version_dir.join(relative_dir),
-                })
-            })
+            .map(
+                |(relative_dir, shared, last_accessed_ms, shared_measured_ms)| {
+                    Ok::<_, stow_types::error::Error>(EvictionCandidate {
+                        tier: *tier,
+                        cache_key: (*cache_key).to_owned(),
+                        shared,
+                        shared_measured_ms,
+                        last_accessed_ms: db_int(
+                            last_accessed_ms,
+                            "protected entry last_accessed_ms",
+                        )?,
+                        location: EvictionLocation::Rustc,
+                        path: version_dir.join(relative_dir),
+                    })
+                },
+            )
         }
         ProtectedEntry::Cc(cache_key) => {
             let Some(connection) = find_pool(CacheTier::Local) else {
                 return Ok(None);
             };
             let cc_dir = config.cc_cache_dir();
-            sqlx::query_as::<_, (bool, i64)>(
-                "SELECT shared, last_accessed_ms FROM cc_cache_entries WHERE cache_key = ?",
+            sqlx::query_as::<_, (bool, i64, i64)>(
+                "SELECT shared, last_accessed_ms, shared_measured_ms FROM cc_cache_entries WHERE cache_key = ?",
             )
             .bind(*cache_key)
             .fetch_optional(connection)
             .await?
-            .map(|(shared, last_accessed_ms)| {
+            .map(|(shared, last_accessed_ms, shared_measured_ms)| {
                 Ok(EvictionCandidate {
                     tier: CacheTier::Local,
                     cache_key: (*cache_key).to_owned(),
-                    shared,
+                    shared, shared_measured_ms,
                     last_accessed_ms: db_int(last_accessed_ms, "protected entry last_accessed_ms")?,
                     location: EvictionLocation::Cc,
                     path: crate::cc::cc_object_path(&cc_dir, cache_key),
@@ -5255,31 +5316,36 @@ impl EvictionBudgetMetric {
     }
 }
 
+type TierPools = Vec<(CacheTier, sqlx::SqlitePool)>;
+
+struct EvictionPools {
+    readers: TierPools,
+    writers: TierPools,
+}
+
 async fn open_tier_pools_for_scope(
     config: &StowConfig,
     scope_tiers: &[CacheTier],
-) -> stow_types::error::Result<(
-    Vec<(CacheTier, sqlx::SqlitePool)>,
-    Vec<(CacheTier, sqlx::SqlitePool)>,
-)> {
-    let mut scope_pools = Vec::with_capacity(scope_tiers.len());
-    for &tier in scope_tiers {
-        if let Some(pool) = config.existing_tier_db_pool(tier).await? {
-            scope_pools.push((tier, pool));
+) -> stow_types::error::Result<EvictionPools> {
+    let mut readers = Vec::with_capacity(scope_tiers.len());
+    let mut writers = Vec::with_capacity(CacheTier::ALL.len());
+    let available = futures_util::future::try_join_all(CacheTier::ALL.map(async |tier| {
+        let db = config
+            .state_db
+            .existing_tier_pools(&config.cache_dir, tier)
+            .await?;
+        Ok::<_, stow_types::error::Error>((tier, db))
+    }))
+    .await?;
+    for (tier, db) in available {
+        if let Some(db) = db {
+            if scope_tiers.contains(&tier) {
+                readers.push((tier, db.read));
+            }
+            writers.push((tier, db.write));
         }
     }
-    if scope_pools.is_empty() {
-        return Ok((scope_pools, Vec::new()));
-    }
-    let mut graph_pools = Vec::with_capacity(CacheTier::ALL.len());
-    for tier in CacheTier::ALL {
-        if let Some((_, pool)) = scope_pools.iter().find(|(t, _)| *t == tier) {
-            graph_pools.push((tier, pool.clone()));
-        } else if let Some(pool) = config.existing_tier_db_pool(tier).await? {
-            graph_pools.push((tier, pool));
-        }
-    }
-    Ok((scope_pools, graph_pools))
+    Ok(EvictionPools { readers, writers })
 }
 
 async fn evict_entries(
@@ -5306,7 +5372,10 @@ async fn evict_entries_in_scope(
     metric: EvictionBudgetMetric,
     protected: &ProtectedEntry<'_>,
 ) -> stow_types::error::Result<()> {
-    let (scope_pools, graph_pools) = open_tier_pools_for_scope(config, scope_tiers).await?;
+    let EvictionPools {
+        readers: scope_pools,
+        writers: graph_pools,
+    } = open_tier_pools_for_scope(config, scope_tiers).await?;
     if scope_pools.is_empty()
         || resident_bytes_across(&scope_pools, rustc_version)
             .await?
@@ -5316,7 +5385,7 @@ async fn evict_entries_in_scope(
         return Ok(());
     }
     if metric == EvictionBudgetMetric::Reclaimable {
-        refresh_stale_shares_across(config, &scope_pools, rustc_version).await?;
+        refresh_stale_shares_across(config, &scope_pools, &graph_pools, rustc_version).await?;
         if metric.measure(resident_bytes_across(&scope_pools, rustc_version).await?) <= max_bytes {
             return Ok(());
         }
@@ -5353,13 +5422,13 @@ async fn evict_entries_in_scope(
             {
                 continue;
             }
-            let Some((_, tier_pool)) = scope_pools.iter().find(|(t, _)| *t == candidate.tier)
+            let Some((_, tier_pool)) = graph_pools.iter().find(|(t, _)| *t == candidate.tier)
             else {
                 continue;
             };
             if metric == EvictionBudgetMetric::Reclaimable {
                 let shared = candidate.measure(tier_pool, rustc_version).await?;
-                if shared && !candidate.shared {
+                if shared.is_none() || (shared == Some(true) && !candidate.shared) {
                     if metric.measure(resident_bytes_across(&scope_pools, rustc_version).await?)
                         <= max_bytes
                     {
@@ -10461,14 +10530,22 @@ pub mod tests {
             // stow#1539: a recorded share moves the shared totals with it,
             // and a deleted row takes its share out.
             let mut transaction = pool.begin().await.expect("begin");
-            for (key, location, shared) in [
-                ("key-1", super::EvictionLocation::Rustc, 3),
-                ("key-4", super::EvictionLocation::Rustc, 1),
-                ("a", super::EvictionLocation::Cc, 20),
+            for (key, location, shared, accessed) in [
+                ("key-1", super::EvictionLocation::Rustc, 3, 1),
+                ("key-4", super::EvictionLocation::Rustc, 1, 4),
+                ("a", super::EvictionLocation::Cc, 20, 2),
             ] {
-                super::record_shared_bytes(&mut transaction, "1.91.1", key, location, shared, 9)
-                    .await
-                    .expect("record share");
+                super::record_shared_bytes(
+                    &mut transaction,
+                    "1.91.1",
+                    key,
+                    location,
+                    (accessed, 0),
+                    shared,
+                    9,
+                )
+                .await
+                .expect("record share");
             }
             transaction.commit().await.expect("commit shares");
             assert_eq!(shared_totals(&pool).await, summed_shares(&pool).await);
@@ -10482,6 +10559,138 @@ pub mod tests {
                 .expect("resident after shares");
             assert_eq!(resident.shared, 3 + 20);
             assert_eq!(resident.reclaimable(), resident.logical - 23);
+        });
+    }
+
+    #[test]
+    fn share_refresh_work_depends_only_on_the_selected_keys() {
+        let mut costs = Vec::new();
+        for entries in [500, 5_000] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let config = test_config(tempdir.path());
+            run_async(async {
+                let pool = config.tier_db_pool(CacheTier::Local).await.unwrap();
+                seed_entries(&pool, entries).await;
+                sqlx::query(
+                    "UPDATE artifact_cache_entries SET shared_bytes = 1, shared_measured_ms = 1",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                let batch = super::ShareRefresh {
+                    rustc: [("key-1".to_owned(), (1, 0))].into(),
+                    ..Default::default()
+                };
+                let (cost, result) = vm_instructions(&pool, batch.commit(&pool, "1.91.1", 2)).await;
+                result.unwrap();
+                assert_eq!(shared_totals(&pool).await, (entries - 1, 0));
+                costs.push(cost);
+            });
+        }
+        assert_eq!(costs[0], costs[1]);
+    }
+
+    #[test]
+    fn a_changed_candidate_cannot_be_evicted_on_an_old_measurement() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let config = test_config(tempdir.path());
+        run_async(async {
+            let pool = config.tier_db_pool(CacheTier::Local).await.unwrap();
+            seed_entries(&pool, 1).await;
+            crate::cc::upsert_cc_cache_entry(&pool, "object", 64, 1)
+                .await
+                .unwrap();
+            let candidates = super::next_eviction_candidates(
+                &config,
+                &[(CacheTier::Local, pool.clone())],
+                "1.91.1",
+                &super::EvictionPosition::START,
+            )
+            .await
+            .unwrap();
+            assert_eq!(candidates.len(), 2);
+            sqlx::query("UPDATE artifact_cache_entries SET shared_bytes=1, shared_measured_ms=2")
+                .execute(&pool)
+                .await
+                .unwrap();
+            crate::cc::upsert_cc_cache_entry(&pool, "object", 64, 2)
+                .await
+                .unwrap();
+            for candidate in candidates {
+                assert_eq!(candidate.measure(&pool, "1.91.1").await.unwrap(), None);
+            }
+            assert_eq!(shared_totals(&pool).await, (1, 0));
+        });
+    }
+
+    #[test]
+    fn stale_share_refresh_skips_newer_measurements_and_replacements() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let config = test_config(tempdir.path());
+        run_async(async {
+            let pool = config.tier_db_pool(CacheTier::Local).await.unwrap();
+            seed_entries(&pool, 3).await;
+            let mut tx = pool.begin().await.unwrap();
+            for (key, accessed) in [("key-1", 1), ("key-2", 2), ("key-3", 3)] {
+                super::record_shared_bytes(
+                    &mut tx,
+                    "1.91.1",
+                    key,
+                    super::EvictionLocation::Rustc,
+                    (accessed, 0),
+                    1,
+                    9,
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+            for key in ["a", "b"] {
+                crate::cc::upsert_cc_cache_entry(&pool, key, 50, 9)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("UPDATE cc_cache_entries SET shared_bytes=20, shared_measured_ms=9")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let stale = super::ShareRefresh {
+                rustc: ["key-1", "key-2", "key-3"]
+                    .into_iter()
+                    .map(|key| (key.to_owned(), (9, 0)))
+                    .collect(),
+                cc: [("a".to_owned(), (9, 30)), ("b".to_owned(), (9, 30))].into(),
+            };
+            let fresh = super::ShareRefresh {
+                rustc: [("key-1".to_owned(), (9, 1))].into(),
+                cc: [("a".to_owned(), (9, 10))].into(),
+            };
+            fresh.commit(&pool, "1.91.1", 11).await.unwrap();
+            crate::cc::upsert_cc_cache_entry(&pool, "b", 50, 12)
+                .await
+                .unwrap();
+            let bundle = sample_bundle("11223344aabbccdd", "libdemo-11223344aabbccdd.rmeta");
+            super::replace_artifact_cache_metadata(
+                &pool,
+                "1.91.1",
+                "key-2",
+                "dir-2",
+                1,
+                12,
+                &super::CacheEntryMetadata::remote(&bundle),
+            )
+            .await
+            .unwrap();
+            stale.commit(&pool, "1.91.1", 10).await.unwrap();
+            let stamps: Vec<i64> = sqlx::query_scalar(
+                "SELECT shared_measured_ms FROM artifact_cache_entries ORDER BY cache_key",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(stamps, [11, 0, 10]);
+            assert_eq!(shared_totals(&pool).await, (1, 10));
+            assert_eq!(shared_totals(&pool).await, summed_shares(&pool).await);
         });
     }
 
