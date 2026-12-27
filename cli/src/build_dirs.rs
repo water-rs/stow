@@ -249,14 +249,17 @@ pub async fn collect_after_session(
     cache_dir: &Path,
     policy: Policy,
 ) -> Result<Option<Collected>> {
-    let cache_dir_for_fuse = cache_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || recover_stale_build_dir_mount(&cache_dir_for_fuse))
-        .await
-        .wrap_err("join stale FUSE mount recovery")??;
+    let dir = cache_dir.to_path_buf();
+    let low_disk = tokio::task::spawn_blocking(move || {
+        recover_stale_build_dir_mount(&dir)?;
+        Ok::<_, stow_types::error::Error>(
+            policy.min_free_bytes > 0
+                && available_disk_bytes(&dir.join(BUILD_DIR_PARENT))? < policy.min_free_bytes,
+        )
+    })
+    .await
+    .wrap_err("join build directory space check")??;
     let now = now_millis();
-    let root = cache_dir.join(BUILD_DIR_PARENT);
-    let low_disk = policy.min_free_bytes > 0
-        && available_disk_bytes(&root).is_ok_and(|avail| avail < policy.min_free_bytes);
     if low_disk {
         return collect_with_policy(pool, cache_dir, policy, now)
             .await
