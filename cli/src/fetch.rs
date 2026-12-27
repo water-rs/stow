@@ -147,6 +147,39 @@ impl SemanticFetchRequest {
             .then_some(&self.build_script)
     }
 
+    /// A remote bundle must prove its inputs even for a same-build hit.
+    /// A local same-build entry is already bound by the local fingerprint.
+    pub(crate) fn semantic_script(
+        &self,
+        version: &str,
+        features: &str,
+        provenance: crate::artifact_cache::ArtifactProvenance,
+        native: Option<&stow_types::artifact::NativeArtifacts>,
+    ) -> stow_types::error::Result<std::borrow::Cow<'_, stow_types::upload_plan::BuildScriptInputs>>
+    {
+        use crate::artifact_cache::ArtifactProvenance;
+        use std::borrow::Cow;
+        use stow_types::upload_plan::BuildScriptInputs;
+
+        if let Some(own) = self.build_script_of_same_build(version, features) {
+            if provenance == ArtifactProvenance::Remote
+                && let Some((field, index)) = BuildScriptInputs::of(native).exact_mismatch(own)
+            {
+                return Err(stow_types::stow_error!(
+                    "semantic bundle build-script inputs differ from the request at {field}[{index}]"
+                ));
+            }
+            return Ok(Cow::Borrowed(own));
+        }
+        let inputs = BuildScriptInputs::of(native);
+        if !inputs.superset_honours(&self.build_script) {
+            return Err(stow_types::stow_error!(
+                "semantic bundle build-script inputs differ from the request"
+            ));
+        }
+        Ok(Cow::Owned(inputs))
+    }
+
     /// Whether `candidate` was compiled with exactly the inputs the
     /// request carries that no typed match compares (stow#1047): the key
     /// it would have carried under the consumer's cfgs, codegen and link
@@ -557,24 +590,12 @@ pub fn validate_semantic_bundle_identity(
     let features_json = config.features_json.raw();
     let crate_version = config.crate_version.to_string();
     let dependency_c_metadata_json = config.dependency_c_metadata_json.raw();
-    let bundle_build_script =
-        stow_types::upload_plan::BuildScriptInputs::of(config.native.as_ref());
-    let build_script =
-        if let Some(own) = request.build_script_of_same_build(&crate_version, &features_json) {
-            if !bundle_build_script.exact_matches(own) {
-                return Err(stow_types::stow_error!(
-                    "downloaded semantic bundle build-script inputs differ from the request"
-                ));
-            }
-            std::borrow::Cow::Borrowed(own)
-        } else {
-            if !bundle_build_script.superset_honours(&request.build_script) {
-                return Err(stow_types::stow_error!(
-                    "downloaded semantic bundle build-script inputs differ from the request"
-                ));
-            }
-            std::borrow::Cow::Owned(bundle_build_script)
-        };
+    let build_script = request.semantic_script(
+        &crate_version,
+        &features_json,
+        crate::artifact_cache::ArtifactProvenance::Remote,
+        config.native.as_ref(),
+    )?;
     if !request.candidate_honours_consumer(
         &SemanticCandidate {
             crate_name: config.crate_name.as_str(),

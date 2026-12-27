@@ -362,9 +362,9 @@ pub async fn serve_bundle_outputs(
     .await?;
     let actual = stow_types::upload_plan::BuildScriptInputs::of(native.as_ref());
     let expected = stow_types::upload_plan::BuildScriptInputs::of(bundle.inner.native.as_deref());
-    if !expected.exact_matches(&actual) {
+    if let Some((field, index)) = expected.exact_mismatch(&actual) {
         return Err(stow_types::stow_error!(
-            "unshareable dependency {}: generated files or build-script directives differ",
+            "unshareable dependency {}: build-script input {field}[{index}] differs",
             parsed.crate_name
         ));
     }

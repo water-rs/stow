@@ -391,11 +391,31 @@ impl BuildScriptInputs {
     /// match identically (`stow#1878`).
     #[must_use]
     pub fn exact_matches(&self, request: &Self) -> bool {
-        self.link_args == request.link_args
-            && self.link_libs == request.link_libs
-            && self.rustc_envs == request.rustc_envs
-            && self.generated == request.generated
-            && self.archives == request.archives
+        self.exact_mismatch(request).is_none()
+    }
+
+    /// The first unequal input in exact serve order, by field and zero-based
+    /// position. A missing element differs at the end of the shorter list.
+    /// Never expose directive values, paths or environment contents to logs.
+    #[must_use]
+    pub fn exact_mismatch(&self, request: &Self) -> Option<(&'static str, usize)> {
+        fn first<T: Eq>(
+            field: &'static str,
+            left: &[T],
+            right: &[T],
+        ) -> Option<(&'static str, usize)> {
+            left.iter()
+                .zip(right)
+                .position(|(a, b)| a != b)
+                .or_else(|| (left.len() != right.len()).then_some(left.len().min(right.len())))
+                .map(|index| (field, index))
+        }
+
+        first("link_args", &self.link_args, &request.link_args)
+            .or_else(|| first("link_libs", &self.link_libs, &request.link_libs))
+            .or_else(|| first("rustc_envs", &self.rustc_envs, &request.rustc_envs))
+            .or_else(|| first("generated", &self.generated, &request.generated))
+            .or_else(|| first("archives", &self.archives, &request.archives))
     }
 
     /// Whether a feature-superset candidate's build-script outputs (`self`)
@@ -639,6 +659,42 @@ fn update_str(hasher: &mut Hasher, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::BuildScriptInputs;
+
+    #[test]
+    fn exact_mismatch_reports_only_the_first_field_and_position() {
+        use crate::artifact::{NativeLib, OutDirFile};
+
+        let expected = BuildScriptInputs {
+            link_args: vec!["-first".into(), "-second".into()],
+            link_libs: vec!["static=crypto".into()],
+            rustc_envs: vec!["MODE=dev".into(), "TOKEN=private".into()],
+            generated: vec![OutDirFile {
+                relative_path: "generated.rs".into(),
+                sha256: "a".repeat(64),
+            }],
+            archives: vec![NativeLib {
+                name: "crypto.lib".into(),
+                bytes_sha256: "b".repeat(64),
+            }],
+            ..Default::default()
+        };
+        let mut actual = expected.clone();
+        actual.cfgs.push("extra".into());
+        assert!(expected.exact_matches(&actual));
+        assert!(!expected.superset_honours(&actual));
+        actual.archives[0].bytes_sha256 = "c".repeat(64);
+        assert_eq!(expected.exact_mismatch(&actual), Some(("archives", 0)));
+        actual.generated[0].sha256 = "d".repeat(64);
+        assert_eq!(expected.exact_mismatch(&actual), Some(("generated", 0)));
+        actual.rustc_envs[1] = "TOKEN=changed".into();
+        assert_eq!(expected.exact_mismatch(&actual), Some(("rustc_envs", 1)));
+        actual.link_libs.push("static=other".into());
+        assert_eq!(expected.exact_mismatch(&actual), Some(("link_libs", 1)));
+        assert_eq!(actual.exact_mismatch(&expected), Some(("link_libs", 1)));
+        actual.link_args.reverse();
+        assert_eq!(expected.exact_mismatch(&actual), Some(("link_args", 0)));
+        assert!(!expected.exact_matches(&actual));
+    }
 
     #[test]
     fn build_script_inputs_parses_and_checks_rustc_env_directives() {

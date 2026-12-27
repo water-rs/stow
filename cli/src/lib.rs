@@ -8627,17 +8627,13 @@ async fn exact_public_native_matches(
         }
     };
     let bundle_inputs = stow_types::upload_plan::BuildScriptInputs::of(bundle_native);
-    if bundle_inputs.exact_matches(&local_inputs) {
+    let Some((field, index)) = bundle_inputs.exact_mismatch(&local_inputs) else {
         return true;
-    }
+    };
     tracing::debug!(
         crate_name = %parsed.crate_name,
-        bundle_link_args = ?bundle_inputs.link_args,
-        local_link_args = ?local_inputs.link_args,
-        bundle_link_libs = ?bundle_inputs.link_libs,
-        local_link_libs = ?local_inputs.link_libs,
-        bundle_rustc_envs = ?bundle_inputs.rustc_envs,
-        local_rustc_envs = ?local_inputs.rustc_envs,
+        field,
+        index,
         "refusing public bundle serve whose build-script inputs differ from local OUT_DIR"
     );
     false
