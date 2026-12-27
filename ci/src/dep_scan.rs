@@ -750,18 +750,11 @@ fn same_dependency_identities(
 /// directories: the same kind per output, and the same file name for the
 /// stable-named outputs — the alias cargo originally asked for is
 /// compared by kind and digest alone, since its name is cargo's
-/// per-invocation unit hash rather than the unit's (stow#692). An rmeta's
-/// recorded digest must match outright — metadata carries nothing
-/// path-dependent — while a dynamic library is exempt entirely, because
-/// the linker writes the path it was produced at into the file (the
-/// Mach-O install name, and on MSVC the sibling .pdb path in the PE
-/// debug directory), so the same module legitimately hashes differently
-/// per output directory. An rlib sits between those poles: the archive
-/// bundles the build script's native objects, and those record where
-/// and when their own compiler ran (stow#719), so a differing rlib
-/// digest is deferred, not ruled on — the pair is returned for the
-/// member-level check to settle. Snapshot paths are excluded — they are
-/// per-capture temp names.
+/// per-invocation unit hash rather than the unit's (stow#692).
+/// Linked programs and libraries must match by digest. Output directories
+/// can differ without making different bytes interchangeable. Only rlibs
+/// get a second comparison, by archive member. Snapshot paths are per
+/// capture and do not identify an output.
 ///
 /// Returns the reason when records are different units by what they
 /// carry, else one [`RlibPair`] per rlib output pair whose recorded
@@ -792,11 +785,6 @@ fn captured_outputs_match(
             return Err("output sets differ");
         }
         match output.kind {
-            // The linker wrote the output path into the file; digest
-            // equality is not the rule.
-            CapturedRustcOutputKind::DynamicLibrary
-            | CapturedRustcOutputKind::Cdylib
-            | CapturedRustcOutputKind::Executable => {}
             // Archive packaging may differ while every member agrees.
             CapturedRustcOutputKind::Rlib if output.sha256 != peer.sha256 => {
                 rlib_pairs.push(RlibPair {
@@ -2232,10 +2220,30 @@ mod tests {
         );
     }
 
-    /// Two captures of one proc-macro unit, one per phase `CARGO_TARGET_DIR`:
-    /// the only output is a dylib, whose bytes legitimately differ because
-    /// the linker writes the output path (and on MSVC the .pdb path) into
-    /// it — so the digests differ and the records still merge.
+    #[test]
+    fn linked_outputs_with_different_digests_cannot_share_an_identity() {
+        for kind in [
+            CapturedRustcOutputKind::DynamicLibrary,
+            CapturedRustcOutputKind::Cdylib,
+            CapturedRustcOutputKind::Executable,
+        ] {
+            let mut left = dylib_capture("check/probe", "check", &"ab".repeat(32));
+            left.outputs[0].kind = kind;
+            let mut right = left.clone();
+            right.outputs[0].path = PathBuf::from("build/probe");
+            assert!(
+                super::captured_outputs_match(&left, &right)
+                    .unwrap()
+                    .is_empty()
+            );
+            right.outputs[0].sha256 = "cd".repeat(32);
+            assert!(matches!(
+                super::captured_outputs_match(&left, &right),
+                Err("output digests differ")
+            ));
+        }
+    }
+
     #[test]
     fn same_unit_dylib_captures_from_different_phase_dirs_merge() {
         let key = (
@@ -2269,7 +2277,7 @@ mod tests {
             captured: dylib_capture(
                 "/tmp/workspace/target-build/debug/deps/libequator_macro-0c5856ca18b3a9e0.dylib",
                 "/tmp/workspace/target-build/debug/deps",
-                &"ef".repeat(32),
+                &"cd".repeat(32),
             ),
             dependency_aliases: Vec::new(),
             shared_invocations: false,
@@ -2933,10 +2941,8 @@ mod tests {
         assert_eq!(names(&build_unit), names(&shared));
     }
 
-    /// One build script compiled under the native and the `--target`
-    /// spelling is one host-keyed artifact: the spelling is no part of
-    /// its identity, and its executable's digest — the linker writes
-    /// paths into it — never separates the two.
+    /// Native and explicit invocations may share a host script only when
+    /// they produced the same executable.
     #[test]
     fn a_build_script_compiled_under_both_spellings_is_one_artifact() {
         let mut index = super::PackageIndex::new();
@@ -2956,13 +2962,20 @@ mod tests {
             "/tmp/w/target-target",
             UnitInvocation::Target,
         );
-        // The linker wrote the output path into each image.
-        targeted.outputs[0].sha256 = "22".repeat(32);
-        targeted.outputs[1].sha256 = "22".repeat(32);
         native.outputs[0].path =
             PathBuf::from("/tmp/w/target-native/stable/build_script_build-aaaaaaaaaaaaaaaa");
         targeted.outputs[0].path =
             PathBuf::from("/tmp/w/target-target/stable/build_script_build-aaaaaaaaaaaaaaaa");
+
+        let mut different = targeted.clone();
+        for output in &mut different.outputs {
+            output.sha256 = "22".repeat(32);
+        }
+        let conflict =
+            select_captured_artifacts(&index, &[native.clone(), different], "aarch64-apple-darwin");
+        assert!(
+            matches!(conflict, Err(error) if error.to_string().contains("output digests differ"))
+        );
 
         let selected =
             select_captured_artifacts(&index, &[native, targeted], "aarch64-apple-darwin")
