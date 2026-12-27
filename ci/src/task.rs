@@ -493,12 +493,14 @@ async fn stage_consumption_store(
 /// One cargo `--unit-graph` answer for one phase×invocation spelling,
 /// kept whole: the consumable set reads `entries` and the
 /// dependency-context check reads `raw_unit_graph` (stow#588).
+#[derive(Clone)]
 pub struct PhaseUnitGraph {
+    metadata_replay: bool,
     phase: CargoSubcommand,
     invocation: CargoInvocation,
     /// The spelled `--target`, `None` for the native spelling.
     target: Option<String>,
-    graph: stow_cli::ExpandedDependencyGraph,
+    graph: std::sync::Arc<stow_cli::ExpandedDependencyGraph>,
 }
 
 impl PhaseUnitGraph {
@@ -506,7 +508,27 @@ impl PhaseUnitGraph {
     /// of one of its units records as `target_dir`, which is how the scan
     /// tells which phase and invocation a record belongs to.
     pub(crate) fn target_dir(&self, run_dir: &Path) -> PathBuf {
-        phase_target_dir(run_dir, self.phase, self.invocation)
+        if self.metadata_replay {
+            phase_target_dir(&run_dir.join("verify"), self.phase, self.invocation)
+        } else {
+            phase_target_dir(run_dir, self.phase, self.invocation)
+        }
+    }
+
+    // Cargo links host units during both check and build. A target library
+    // with a reachable macro only emits check metadata once. The spelling
+    // comes from the verified graph, not the submitted task.
+    fn metadata_replay(
+        &self,
+        spelling: stow_types::public_cache::ExplicitSpelling,
+    ) -> Option<Self> {
+        (self.phase == CargoSubcommand::Check
+            && spelling == stow_types::public_cache::ExplicitSpelling::KeysApart
+            && !matches!(self.invocation, CargoInvocation::ExplicitCompileTime))
+        .then(|| Self {
+            metadata_replay: true,
+            ..self.clone()
+        })
     }
 
     /// Phase and invocation spelling, for diagnostics.
@@ -657,10 +679,11 @@ pub async fn phase_unit_graphs(
             )
             .await?;
             let planned = PhaseUnitGraph {
+                metadata_replay: false,
                 phase,
                 invocation,
                 target: passes_target.then(|| task.target.as_str().to_owned()),
-                graph,
+                graph: graph.into(),
             };
             // Library-key equivalence does not imply build-script-key
             // equivalence. Cargo's compile-time-only mode produces the
@@ -727,7 +750,8 @@ fn consumption_scripts(
 pub fn verify_dependency_context(
     task: &BuildTaskPayload,
     unit_graphs: &[PhaseUnitGraph],
-) -> stow_types::error::Result<()> {
+) -> stow_types::error::Result<Vec<PhaseUnitGraph>> {
+    let mut replays = Vec::new();
     let expected = task.verified_dependency_graph()?;
     let host_triple = runner_host_triple(task)?;
     for unit_graph in unit_graphs {
@@ -822,10 +846,11 @@ pub fn verify_dependency_context(
                 task.host_side,
             ));
         }
-        if found
+        if let Some((_, node)) = found
             .iter()
-            .any(|(index, _)| actual.task_id(*index) == Some(task.task_id.as_str()))
+            .find(|(index, _)| actual.task_id(*index) == Some(task.task_id.as_str()))
         {
+            replays.extend(unit_graph.metadata_replay(node.explicit_spelling));
             continue;
         }
         let difference = first_context_difference(&expected, &actual);
@@ -838,7 +863,7 @@ pub fn verify_dependency_context(
             unit_graph.invocation.spelling(),
         ));
     }
-    Ok(())
+    Ok(replays)
 }
 
 /// stow#723: cargo's own sharing verdict on every same-feature
@@ -1109,6 +1134,50 @@ pub async fn verify_source_failure(
         })
 }
 
+async fn capture_phases(
+    task: &BuildTaskPayload,
+    mode: &impl CompilationMode,
+    run: &PhaseRun<'_>,
+    run_dir: &Path,
+    unit_graphs: &[PhaseUnitGraph],
+    mut collector: CaptureCollector,
+) -> stow_types::error::Result<Result<Vec<CapturedRustcArtifact>, crate::failure::FailureCandidate>>
+{
+    let mut verification = Vec::new();
+    for graph in unit_graphs {
+        let target_dir = graph.target_dir(run_dir);
+        if let Some(failure) = run_phase(
+            run,
+            task,
+            graph.phase,
+            graph.invocation,
+            &target_dir,
+            &mut collector,
+            mode,
+        )
+        .await?
+        {
+            if graph.metadata_replay {
+                return Err(stow_types::stow_error!(
+                    "metadata replay failed for {}",
+                    task.task_id
+                ));
+            }
+            return Ok(Err(failure));
+        }
+        if graph.metadata_replay {
+            let original = phase_target_dir(run_dir, graph.phase, graph.invocation);
+            verification.push((original, target_dir));
+        }
+    }
+    let captures = collector.into_records()?;
+    for (original, repeat) in verification {
+        dep_scan::require_metadata_repeat(task, &captures, &original, &repeat)?;
+    }
+
+    Ok(Ok(captures))
+}
+
 async fn compile_task(
     task: &BuildTaskPayload,
     mode: &impl CompilationMode,
@@ -1126,8 +1195,9 @@ async fn compile_task(
     // and spelling will compile (stow#588), and consumption reads the
     // same answers — a graph that cannot be produced fails the build,
     // not just the cache path.
-    let unit_graphs = phase_unit_graphs(&cargo_home, task, &workspace, cargo_subcommand).await?;
-    verify_dependency_context(task, &unit_graphs)?;
+    let mut unit_graphs =
+        phase_unit_graphs(&cargo_home, task, &workspace, cargo_subcommand).await?;
+    let replays = verify_dependency_context(task, &unit_graphs)?;
     let consume::Consumption {
         store_dir,
         local_programs,
@@ -1161,7 +1231,7 @@ async fn compile_task(
     let run_dir = TempDir::new_in(async_fs::canonicalize(std::env::temp_dir()).await?)?;
     #[cfg(not(target_os = "macos"))]
     let run_dir = TempDir::new()?;
-    let (mut collector, capture_command) = CaptureCollector::channel();
+    let (collector, capture_command) = CaptureCollector::channel();
 
     let setup = PhaseSetup {
         workspace: &workspace,
@@ -1193,22 +1263,16 @@ async fn compile_task(
         ipc_endpoint: &ipc_endpoint,
         msvc: &msvc,
     };
-    for graph in &unit_graphs {
-        let target_dir = graph.target_dir(run_dir.path());
-        if let Some(failure) = run_phase(
-            &run,
-            task,
-            graph.phase,
-            graph.invocation,
-            &target_dir,
-            &mut collector,
-            mode,
-        )
-        .await?
-        {
-            return Ok(Err(failure));
-        }
+    // Reuse the same read-only dependency store. Repeats run last so that
+    // source failures never pay for them or change their clean verification.
+    if mode.wrapper(&setup).is_some() {
+        unit_graphs.extend(replays);
     }
+    let captures =
+        match capture_phases(task, mode, &run, run_dir.path(), &unit_graphs, collector).await? {
+            Ok(captures) => captures,
+            Err(failure) => return Ok(Err(failure)),
+        };
 
     tracing::info!(
         task_id = %task.task_id,
@@ -1224,7 +1288,7 @@ async fn compile_task(
         local_programs,
         workspace,
         run_dir,
-        captures: collector.into_records()?,
+        captures,
         unit_graphs,
     }))
 }

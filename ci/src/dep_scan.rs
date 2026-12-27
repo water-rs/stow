@@ -803,6 +803,44 @@ fn same_captured_unit(
     captured_outputs_match(left, right).map(Selection::Merged)
 }
 
+/// The scan merges repeats only after comparing inputs and outputs.
+/// First require that each requested phase supplied the same library key.
+/// A missing second capture cannot count as evidence of stability.
+pub fn require_metadata_repeat(
+    task: &BuildTaskPayload,
+    captures: &[CapturedRustcArtifact],
+    original: &Path,
+    repeat: &Path,
+) -> stow_types::error::Result<()> {
+    let version = task.version.to_string();
+    let key = |dir: &Path| {
+        let mut records = captures.iter().filter(|record| {
+            record.target_dir == dir
+                && record.restorable
+                && !record.consumed
+                && record.package.as_deref() == Some(task.crate_name.as_str())
+                && record.crate_version.as_deref() == Some(version.as_str())
+                && !record.is_build_script()
+                && record.emit.iter().any(|e| e == "metadata")
+                && !record.emit.iter().any(|e| e == "link")
+        });
+        let first = records.next()?;
+        stable_metadata(first)?;
+        records
+            .next()
+            .is_none()
+            .then_some((&first.compile_key, &first.emit, first.invocation?))
+    };
+    let expected = key(original);
+    if expected.is_none() || expected != key(repeat) {
+        return Err(stow_types::stow_error!(
+            "missing or mismatched Rust metadata replay for {}",
+            task.task_id
+        ));
+    }
+    Ok(())
+}
+
 fn stable_metadata(record: &CapturedRustcArtifact) -> Option<&CapturedRustcOutput> {
     let mut metadata = record
         .outputs
