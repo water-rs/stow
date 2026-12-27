@@ -7680,51 +7680,76 @@ impl ClosureBundle {
 struct PendingClosureDep {
     key: DependencyCompileKeyIdentity,
     target: String,
-    expected_instance: Option<String>,
+    expected_instance: String,
     bucket_ref: Option<artifact_cache::DependencyBucketRef>,
 }
 
-fn enqueue_closure_deps(
-    bundle: &ClosureBundle,
-    deps_memo: &mut ParsedDepsMemo<'_>,
-    pending: &mut Vec<PendingClosureDep>,
-) -> stow_types::error::Result<()> {
-    if bundle.provenance() == artifact_cache::ArtifactProvenance::Remote {
-        for edge in serde_json::from_str::<Vec<stow_types::bundle::PublishedDependency>>(
-            bundle.dependency_compile_keys_json(),
-        )? {
-            pending.push(PendingClosureDep {
-                key: edge.key,
-                target: edge.target.to_string(),
-                expected_instance: edge.instance,
-                bucket_ref: None,
-            });
+struct ClosureWalk<'a, 'cache> {
+    pending: Vec<PendingClosureDep>,
+    lazy_slice: LazySlice,
+    deps_memo: &'a mut ParsedDepsMemo<'cache>,
+}
+
+impl ClosureWalk<'_, '_> {
+    async fn enqueue(
+        &mut self,
+        closure: ClosureMemo<'_>,
+        config: &StowConfig,
+        request: &FetchRequest<'_>,
+        bundle: &ClosureBundle,
+    ) -> stow_types::error::Result<bool> {
+        if !closure
+            .still_published(config, request, bundle, &mut self.lazy_slice)
+            .await?
+        {
+            tracing::debug!(crate_name = %bundle.crate_name(), "public cache entry is absent from its signed slice");
+            return Ok(false);
         }
-    } else {
-        let bound: Vec<DependencyInstanceIdentity> =
-            serde_json::from_str(bundle.dependency_instances_json())?;
-        let mut by_key = bound
-            .into_iter()
-            .map(|edge| ((edge.compile_key.clone(), edge.crate_name.clone()), edge))
-            .collect::<BTreeMap<_, _>>();
-        let deps = deps_memo.get(bundle.compile_key(), bundle.dependency_compile_keys_json())?;
-        for key in deps.iter() {
-            let Some(edge) = by_key.remove(&(key.compile_key.clone(), key.crate_name.to_string()))
-            else {
-                return Err(stow_types::stow_error!(
-                    "missing binding for {}",
-                    key.compile_key
-                ));
-            };
-            pending.push(PendingClosureDep {
-                key: key.clone(),
-                target: edge.target,
-                expected_instance: Some(edge.instance),
-                bucket_ref: edge.bucket_ref,
-            });
+        if bundle.provenance() == artifact_cache::ArtifactProvenance::Remote {
+            for edge in serde_json::from_str::<Vec<stow_types::bundle::PublishedDependency>>(
+                bundle.dependency_compile_keys_json(),
+            )? {
+                // A declared local program has no downloadable output. Reject
+                // the entire candidate before looking up any of its children.
+                let Some(instance) = edge.instance else {
+                    return Ok(false);
+                };
+                self.pending.push(PendingClosureDep {
+                    key: edge.key,
+                    target: edge.target.to_string(),
+                    expected_instance: instance,
+                    bucket_ref: None,
+                });
+            }
+        } else {
+            let bound: Vec<DependencyInstanceIdentity> =
+                serde_json::from_str(bundle.dependency_instances_json())?;
+            let mut by_key = bound
+                .into_iter()
+                .map(|edge| ((edge.compile_key.clone(), edge.crate_name.clone()), edge))
+                .collect::<BTreeMap<_, _>>();
+            let deps = self
+                .deps_memo
+                .get(bundle.compile_key(), bundle.dependency_compile_keys_json())?;
+            for key in deps.iter() {
+                let Some(edge) =
+                    by_key.remove(&(key.compile_key.clone(), key.crate_name.to_string()))
+                else {
+                    return Err(stow_types::stow_error!(
+                        "missing binding for {}",
+                        key.compile_key
+                    ));
+                };
+                self.pending.push(PendingClosureDep {
+                    key: key.clone(),
+                    target: edge.target,
+                    expected_instance: edge.instance,
+                    bucket_ref: edge.bucket_ref,
+                });
+            }
         }
+        Ok(true)
     }
-    Ok(())
 }
 
 async fn resolve_closure_dependency_bundles(
@@ -7736,28 +7761,26 @@ async fn resolve_closure_dependency_bundles(
     deps_memo: &mut ParsedDepsMemo<'_>,
 ) -> stow_types::error::Result<Option<(ClosureBundle, BTreeMap<String, ClosureBundle>)>> {
     let mut bundles_by_compile_key: BTreeMap<String, ClosureBundle> = BTreeMap::new();
-    let mut pending: Vec<PendingClosureDep> = Vec::new();
-    enqueue_closure_deps(&cached_bundle, deps_memo, &mut pending)?;
+    let mut walk = ClosureWalk {
+        pending: Vec::new(),
+        lazy_slice: LazySlice::Unresolved,
+        deps_memo,
+    };
     let mut visited = BTreeSet::new();
-    let mut lazy_slice = LazySlice::Unresolved;
-    if !closure
-        .still_published(config, request, &cached_bundle, &mut lazy_slice)
+    if !walk
+        .enqueue(closure, config, request, &cached_bundle)
         .await?
     {
-        tracing::debug!(crate_name=%parsed.crate_name,"public cache entry is absent from its signed slice");
         return Ok(None);
     }
     let expected_rustc_vv = closure
         .rustc_vv(cached_bundle.rustc_vv())
         .map(str::to_owned);
     let mut cached_host_glibc = HostGlibcOverride::Unset;
-    while let Some(edge) = pending.pop() {
+    while let Some(edge) = walk.pending.pop() {
         let dependency = &edge.key;
         let target = edge.target.as_str();
-        // A nonrelocatable program has no downloadable instance.
-        let Some(expected) = edge.expected_instance.as_deref() else {
-            return Ok(None);
-        };
+        let expected = edge.expected_instance.as_str();
         if !visited.insert(dependency.compile_key.clone()) {
             continue;
         }
@@ -7787,7 +7810,7 @@ async fn resolve_closure_dependency_bundles(
         } else {
             let mut other = LazySlice::Unresolved;
             let (dep_closure, dep_slice) =
-                closure.for_dependency(target, request.target, &mut lazy_slice, &mut other);
+                closure.for_dependency(target, request.target, &mut walk.lazy_slice, &mut other);
             if cached_bundle.provenance() == artifact_cache::ArtifactProvenance::Local
                 && (!config.cache.reaches_network()
                     || !remote_slice_has_compile_key(
@@ -7822,15 +7845,12 @@ async fn resolve_closure_dependency_bundles(
                 .await?,
             )
         };
-        if !closure
-            .dependencies()
-            .still_published(config, request, &dependency_bundle, &mut lazy_slice)
+        if !walk
+            .enqueue(closure.dependencies(), config, request, &dependency_bundle)
             .await?
         {
-            tracing::debug!(dependency=%dependency.crate_name,"dependency absent from its signed slice");
             return Ok(None);
         }
-        enqueue_closure_deps(&dependency_bundle, deps_memo, &mut pending)?;
         bundles_by_compile_key.insert(edge.key.compile_key, dependency_bundle);
     }
     Ok(Some((cached_bundle, bundles_by_compile_key)))
@@ -15357,6 +15377,54 @@ mod tests {
             "got {removed:?}"
         );
         assert!(stub.requests().is_empty(), "saw {:?}", stub.requests());
+    }
+
+    #[tokio::test]
+    async fn unbound_closure_rejects_before_resolving_siblings_in_either_order() {
+        use stow_types::bundle::PublishedDependency;
+        use stow_types::identity::{CrateName, DependencyCompileKeyIdentity, TargetTriple};
+        let dir = tempfile::tempdir().unwrap();
+        let stub = crate::test_edge::serve(Vec::new());
+        let mut config = env_base_test_config(&dir);
+        stub.configure(&mut config);
+        config.artifact_cache_max_bytes = u64::MAX;
+        let request = crate::fetch::FetchRequest {
+            target: "aarch64-apple-darwin",
+            rustc_version: "1.91.1",
+            c_metadata: "0123456789abcdef",
+        };
+        let parsed = demo_registry_parsed(dir.path(), "demo", "1.0.0", request.c_metadata, &[]);
+        let bundle = demo_bundle_for(&parsed, request.c_metadata);
+        for missing in [0, 1] {
+            let mut cached = crate::verify::store_downloaded_bundle_with_trust_marker(
+                &config, &request, &bundle,
+            )
+            .await
+            .unwrap();
+            let mut edges =
+                [("alpha", "a"), ("beta", "b")].map(|(name, digit)| PublishedDependency {
+                    key: DependencyCompileKeyIdentity {
+                        crate_name: CrateName::parse(name).unwrap(),
+                        compile_key: digit.repeat(64),
+                    },
+                    target: TargetTriple::parse(request.target).unwrap(),
+                    instance: Some("c".repeat(64)),
+                });
+            edges[missing].instance = None;
+            cached.dependency_compile_keys_json = serde_json::to_string(&edges).unwrap();
+            let resolved = super::resolve_closure_dependency_bundles(
+                &config,
+                &parsed,
+                &request,
+                super::ClosureBundle::Installed(cached),
+                super::ClosureMemo::default(),
+                &mut super::ParsedDepsMemo::new(None),
+            )
+            .await
+            .unwrap();
+            assert!(resolved.is_none());
+            assert_eq!(stub.requests(), [] as [std::string::String; 0]);
+        }
     }
 
     #[tokio::test]
