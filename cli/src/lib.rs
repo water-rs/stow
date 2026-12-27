@@ -3090,25 +3090,30 @@ struct SlicePolicy {
 
 impl SlicePolicy {
     fn from_slice(slice: &index::IndexSlice, compiler: &str) -> Self {
-        let mismatch = !index_slice_matches_toolchain(&slice.index.header, compiler);
-        let local = slice
-            .index
+        let digest = slice.manifest_digest.clone();
+        let Some(index) = slice.compatible_index(compiler) else {
+            return Self {
+                digest,
+                mismatch: true,
+                local: std::collections::BTreeSet::new(),
+            };
+        };
+        let local = index
             .outputs
             .local_builds
             .values()
             .filter(|proof| proof.is_current() && proof.rustc_full_version == compiler)
             .flat_map(|proof| proof.compile_keys().iter().cloned())
             .chain(
-                slice
-                    .index
+                index
                     .local_programs
                     .iter()
                     .map(|program| program.compile_key.clone()),
             )
             .collect();
         Self {
-            digest: slice.manifest_digest.clone(),
-            mismatch,
+            digest,
+            mismatch: false,
             local,
         }
     }
@@ -15464,6 +15469,37 @@ mod tests {
         super::ClosureBundle::Installed(cached)
     }
 
+    fn check_compiler_scoped_evidence(slice: &crate::index::IndexSlice, full: &str) {
+        let mut original = slice.clone();
+        let index = std::sync::Arc::make_mut(&mut original.index);
+        let mut row = crate::index::index_test_row("aaaaaaaaaaaaaaaa");
+        row.unit_shape.side = stow_types::public_cache::UnitSide::Host;
+        let program = stow_types::records::LocalProcMacro {
+            node: index.row_node(&row),
+            dependency_task_ids: row.dependency_task_ids,
+            dependency_c_metadata_json: row.dependency_c_metadata_json,
+            compile_key: "a".repeat(64),
+            c_metadata: row.c_metadata,
+            unit_shape: row.unit_shape,
+        };
+        program.verified_task_id().unwrap();
+        index.local_programs.push(program);
+        let different = "rustc 1.91.1 (aabbccdde 2025-11-08)";
+        let other = super::SlicePolicy::from_slice(&original, different);
+        assert!(other.mismatch && other.local.is_empty());
+        let view = original.clone().consumer_view(different);
+        assert!(view.index.outputs.local_builds.is_empty());
+        assert_eq!(
+            view.index.local_programs,
+            [] as [stow_types::records::LocalProcMacro; 0]
+        );
+        assert_eq!(view.manifest_digest, original.manifest_digest);
+        let same = super::SlicePolicy::from_slice(&original, full);
+        assert!(!same.mismatch);
+        assert!(same.local.contains(&"a".repeat(64)));
+        assert_eq!(same.local.len(), 3);
+    }
+
     #[tokio::test]
     async fn plain_cargo_evidence_tracks_full_keys_toolchain_and_generation() {
         use stow_types::api::BuildTaskPayload;
@@ -15540,9 +15576,7 @@ mod tests {
                 .unwrap()
         );
         let prior = old.read().0.unwrap();
-        let other =
-            super::SlicePolicy::from_slice(&prior.slice, "rustc 1.91.1 (aabbccdde 2025-11-08)");
-        assert!(other.mismatch && other.local.is_empty());
+        check_compiler_scoped_evidence(&prior.slice, full);
         index.header.generation += 1;
         index.outputs.local_builds.clear();
         crate::index::write_cached_test_slice(&config, target, version, &index)

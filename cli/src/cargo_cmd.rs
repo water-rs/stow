@@ -2843,16 +2843,7 @@ async fn ensure_consumer_slices(
             None
         }
     };
-    let mut slice = slice?;
-    if !crate::index_slice_matches_toolchain(&slice.index.header, &project.rustc_full_version) {
-        slice.index = std::sync::Arc::new(stow_types::index::ArtifactIndex {
-            outputs: slice.index.outputs.clone(),
-            header: slice.index.header.clone(),
-            rows: Vec::new(),
-            build_scripts: Vec::new(),
-            local_programs: Vec::new(),
-        });
-    }
+    let slice = slice?.consumer_view(&project.rustc_full_version);
     Ok((slice, host_slice))
 }
 

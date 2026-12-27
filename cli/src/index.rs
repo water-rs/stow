@@ -122,6 +122,30 @@ pub struct IndexSlice {
     pub index: Arc<ArtifactIndex>,
 }
 
+impl IndexSlice {
+    pub(crate) fn compatible_index(&self, compiler: &str) -> Option<&ArtifactIndex> {
+        crate::index_slice_matches_toolchain(&self.index.header, compiler).then_some(&self.index)
+    }
+
+    /// A mismatched compiler can report which manifest it saw but cannot
+    /// use either positive coverage or negative evidence from that manifest.
+    pub(crate) fn consumer_view(mut self, compiler: &str) -> Self {
+        if self.compatible_index(compiler).is_none() {
+            self.index = Arc::new(ArtifactIndex {
+                header: stow_types::index::ArtifactIndexHeader {
+                    row_count: 0,
+                    ..self.index.header.clone()
+                },
+                outputs: stow_types::index::TaskOutputs::default(),
+                rows: Vec::new(),
+                build_scripts: Vec::new(),
+                local_programs: Vec::new(),
+            });
+        }
+        self
+    }
+}
+
 /// One decoded index slice plus the lookup tables the per-invocation exact,
 /// semantic, and closure lookups need — built once per verified generation
 /// and shared across sessions through [`HeldSlices`].
