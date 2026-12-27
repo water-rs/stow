@@ -2369,6 +2369,7 @@ fn toolchain_env_names(target: &str, names: impl Iterator<Item = String>) -> Vec
         "INCLUDE",
         "VCINSTALLDIR",
         "VSINSTALLDIR",
+        "VisualStudioVersion",
         "VSCMD_ARG_TGT_ARCH",
         "VCToolsInstallDir",
         "WindowsSdkDir",
@@ -4817,6 +4818,17 @@ checksum = "33"
         });
     }
 
+    #[test]
+    fn sandbox_passes_an_explicit_visual_studio_version() {
+        assert_eq!(
+            toolchain_env_names(
+                "x86_64-pc-windows-msvc",
+                ["VisualStudioVersion".to_owned()].into_iter()
+            ),
+            ["VisualStudioVersion"]
+        );
+    }
+
     /// What a cross `-windows-msvc` task sees inside the phase sandbox.
     /// It runs on an x64 host for `aarch64-pc-windows-msvc`, one
     /// sandbox for all of it because a sandbox of its own grants the
@@ -4873,6 +4885,8 @@ checksum = "33"
                 root.join("build.rs"),
                 r#"fn main() {
     let target = std::env::var("TARGET").expect("TARGET is not set");
+    let generator = find_msvc_tools::find_vs_version().expect("detect the sandbox Visual Studio generator");
+    assert_eq!(format!("{generator:?}"), std::env::var("STOW_PROBE_GENERATOR").expect("host generator"));
     let mut compiler = find_msvc_tools::find_tool(&target, "cl.exe")
         .unwrap_or_else(|| panic!("no cl.exe found for {target}"))
         .to_command();
@@ -4907,10 +4921,20 @@ checksum = "33"
                 &msvc,
                 TARGET,
                 &["--target", TARGET],
-                &[(
-                    "STOW_PROBE_OBJECT".to_owned(),
-                    super::path_arg(&probe_object).expect("utf8 probe path"),
-                )],
+                &[
+                    (
+                        "STOW_PROBE_GENERATOR".to_owned(),
+                        format!(
+                            "{:?}",
+                            find_msvc_tools::find_vs_version()
+                                .expect("host Visual Studio generator")
+                        ),
+                    ),
+                    (
+                        "STOW_PROBE_OBJECT".to_owned(),
+                        super::path_arg(&probe_object).expect("utf8 probe path"),
+                    ),
+                ],
                 &cargo_home,
             )
             .await;
