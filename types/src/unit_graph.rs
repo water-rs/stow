@@ -126,32 +126,6 @@ pub struct TaskNode {
     pub profile: NodeProfile,
 }
 
-impl TaskUnit {
-    /// Check the registry library with the same coordinates used for task identity.
-    ///
-    /// # Errors
-    /// A registry library has a malformed package version or feature set.
-    pub fn library_exclusion(&self, rustc: &WireRustcVersion) -> Result<Option<&'static str>> {
-        if self.key.kind != TaskUnitKind::Lib || !self.is_crates_io {
-            return Ok(None);
-        }
-        let build = crate::rustc::LibraryBuild {
-            rustc_version: rustc.as_str(),
-            target: &self.key.platform,
-            profile: self.profile,
-            host_side: self.key.side == TaskUnitSide::Host,
-        };
-        if !build.affected(&self.name) && !crate::rustc::checks_library_inputs(&self.name) {
-            return Ok(None);
-        }
-        Ok(build.exclusion(
-            &self.name,
-            &semver::Version::parse(&self.version)?,
-            &self.features,
-        ))
-    }
-}
-
 /// The lib-unit graph the wave machinery works on: every task node and
 /// its task-level dependency edges.
 pub type TaskGraph = (BTreeSet<TaskNode>, BTreeMap<TaskNode, BTreeSet<TaskNode>>);
@@ -173,8 +147,8 @@ pub fn serialize_feature_set(features: &BTreeSet<String>) -> Result<String> {
 /// # Errors
 /// A unit whose feature set cannot serialize, or a dep ref that names
 /// no unit in this resolve.
-pub fn task_graph(units: &[TaskUnit], rustc: &WireRustcVersion) -> Result<TaskGraph> {
-    let index = UnitIndex::new(units, rustc)?;
+pub fn task_graph(units: &[TaskUnit]) -> Result<TaskGraph> {
+    let index = UnitIndex::new(units)?;
     indexed_graph(units, &index)
 }
 
@@ -230,8 +204,8 @@ fn indexed_graph<'u>(units: &'u [TaskUnit], index: &UnitIndex<'u>) -> Result<Tas
 /// # Errors
 /// A lib dep ref that names no unit in this resolve, or a lib
 /// dependency cycle — both unit-source inconsistencies.
-pub fn minting_libs(units: &[TaskUnit], rustc: &WireRustcVersion) -> Result<BTreeSet<TaskUnitKey>> {
-    let index = UnitIndex::new(units, rustc)?;
+pub fn minting_libs(units: &[TaskUnit]) -> Result<BTreeSet<TaskUnitKey>> {
+    let index = UnitIndex::new(units)?;
     Ok(index.mints.into_iter().cloned().collect())
 }
 
@@ -249,9 +223,9 @@ struct UnitIndex<'u> {
 }
 
 impl<'u> UnitIndex<'u> {
-    fn new(units: &'u [TaskUnit], rustc: &WireRustcVersion) -> Result<Self> {
+    fn new(units: &'u [TaskUnit]) -> Result<Self> {
         let mut index = Self::indexed(units);
-        index.mints = index.minting(rustc)?;
+        index.mints = index.minting()?;
         Ok(index)
     }
 
@@ -290,7 +264,7 @@ impl<'u> UnitIndex<'u> {
     /// The minting lib units, bottom-up over the lib-dep DAG: an
     /// iterative post-order whose `visiting` set doubles as the cycle
     /// check.
-    fn minting(&self, rustc: &WireRustcVersion) -> Result<BTreeSet<&'u TaskUnitKey>> {
+    fn minting(&self) -> Result<BTreeSet<&'u TaskUnitKey>> {
         let mut verdicts = BTreeMap::<&'u TaskUnitKey, bool>::new();
         let mut visiting = BTreeSet::<&'u TaskUnitKey>::new();
         for &lib in self.libs.values() {
@@ -311,7 +285,6 @@ impl<'u> UnitIndex<'u> {
                             &current.key.platform,
                             true,
                         )
-                        && current.library_exclusion(rustc)?.is_none()
                         && deps.iter().all(|dep| verdicts.get(&dep.key) == Some(&true));
                     verdicts.insert(&current.key, mints);
                     continue;
@@ -648,7 +621,7 @@ pub fn resolved_task_graph(
     units: &[TaskUnit],
     rustc_version: &WireRustcVersion,
 ) -> Result<ResolvedTaskGraph> {
-    resolve_edges(units, rustc_version, task_graph(units, rustc_version)?)
+    resolve_edges(units, rustc_version, task_graph(units)?)
 }
 
 fn resolve_edges(
@@ -711,75 +684,6 @@ fn resolve_edges(
         });
     }
     ResolvedTaskGraph::resolve(resolved)
-}
-
-/// Verify a frozen queue split against the actual Cargo resolve. Only the
-/// local input IDs can leave this check. The diagnostic graph cannot be submitted.
-///
-/// # Errors
-/// The root still mints, the confirmed inputs differ or the pinned closure changed.
-pub fn verify_split(
-    units: &[TaskUnit],
-    task: &crate::api::BuildTaskPayload,
-) -> Result<BTreeSet<String>> {
-    let before = task.verified_dependency_graph()?;
-    let expected = before.split_inputs();
-    if expected.is_empty() {
-        return Err(stow_error!("no approved local input in the recorded graph"));
-    }
-    let root = task.task_node_identity();
-    let mut index = UnitIndex::new(units, &task.rustc_version)?;
-    let mut matched = BTreeSet::new();
-    for unit in index.libs.values().filter(|lib| lib.is_crates_io) {
-        let key = task_identity(&task_node(unit)?, &task.rustc_version)?;
-        if key == root && index.mints(unit) {
-            return Err(stow_error!("root is still cacheable"));
-        }
-        let local = key.split_native(&root)
-            || (key.split_cdylib()
-                && unit
-                    .crate_types
-                    .contains(&crate::artifact::RustCrateType::Cdylib));
-        if local && !matched.insert(key) {
-            return Err(stow_error!("ambiguous local input in split"));
-        }
-    }
-    for (at, node) in before.nodes().iter().enumerate() {
-        let id = before
-            .task_id(at)
-            .ok_or_else(|| stow_error!("missing verified task ID at {at}"))?;
-        if expected.contains(id) && !matched.remove(&node.identity) {
-            return Err(stow_error!(
-                "missing local input for {}",
-                node.identity.crate_name
-            ));
-        }
-    }
-    if !matched.is_empty() {
-        return Err(stow_error!("unexpected local input in split"));
-    }
-    // Reconstruct pre-exclusion edges only inside this comparison. This
-    // includes build dependencies, host twins and shadow dependencies.
-    index.mints = index
-        .libs
-        .values()
-        .filter(|unit| unit.is_crates_io)
-        .map(|unit| &unit.key)
-        .collect();
-    let full = resolve_edges(units, &task.rustc_version, indexed_graph(units, &index)?)?;
-    let at = full
-        .nodes()
-        .iter()
-        .position(|node| node.identity == root)
-        .ok_or_else(|| stow_error!("missing root in pinned Cargo graph"))?;
-    let diagnostic = crate::api::TaskSubgraph::from_resolved(&full, at)?
-        .resolve(&root, full.nodes()[at].explicit_spelling)?;
-    if diagnostic.task_id(0) != Some(task.task_id.as_str())
-        && !diagnostic.adds_script_pins_to(&before)
-    {
-        return Err(stow_error!("closure changed beyond shared-script pins"));
-    }
-    Ok(expected)
 }
 
 /// Mirror the consumer's shared-dep dedup inside the task's own
@@ -944,85 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn native_exclusions_follow_the_compiler_profile_and_side() {
-        let rustc = WireRustcVersion::parse("1.100.1").unwrap();
-        let previous = WireRustcVersion::parse("1.100.0").unwrap();
-        let make = |name, version, side, platform: &str, features: &[&str]| {
-            let mut unit = crates_io_lib(name, version, side, features);
-            unit.key.platform = platform.into();
-            unit
-        };
-        let mac = "aarch64-apple-darwin";
-        let windows = "aarch64-pc-windows-msvc";
-        for mut unit in [
-            make(
-                "openssl-sys",
-                "0.9.118",
-                TaskUnitSide::Target,
-                "aarch64-apple-ios-sim",
-                &[],
-            ),
-            make(
-                "libgit2-sys",
-                "0.18.8+1.9.7",
-                TaskUnitSide::Host,
-                mac,
-                &["openssl-sys", "https"],
-            ),
-            make(
-                "libz-sys",
-                "1.1.33",
-                TaskUnitSide::Host,
-                mac,
-                &["libc", "cmake", "zlib-ng"],
-            ),
-            make(
-                "arborium-rust",
-                "2.18.2",
-                TaskUnitSide::Target,
-                windows,
-                &[],
-            ),
-        ] {
-            assert!(unit.library_exclusion(&rustc).unwrap().is_some());
-            assert!(unit.library_exclusion(&previous).unwrap().is_none());
-            unit.profile = crate::node_profile::NodeProfile::Release;
-            assert!(unit.library_exclusion(&rustc).unwrap().is_none());
-            unit.profile = crate::node_profile::NodeProfile::Dev;
-            unit.key.side = if unit.key.side == TaskUnitSide::Host {
-                TaskUnitSide::Target
-            } else {
-                TaskUnitSide::Host
-            };
-            assert_eq!(
-                unit.library_exclusion(&rustc).unwrap().is_some(),
-                unit.name == "libz-sys"
-            );
-        }
-        for unit in [
-            make(
-                "arborium-rust",
-                "2.18.2",
-                TaskUnitSide::Target,
-                windows,
-                &["default"],
-            ),
-            make(
-                "arborium-rust",
-                "2.18.1",
-                TaskUnitSide::Target,
-                windows,
-                &[],
-            ),
-            make("arborium-rust", "2.18.2", TaskUnitSide::Target, mac, &[]),
-            make("openssl-sys", "0.9.118", TaskUnitSide::Target, mac, &[]),
-        ] {
-            assert!(unit.library_exclusion(&rustc).unwrap().is_none());
-        }
-    }
-
-    #[test]
-    fn ios_openssl_keeps_eligible_dependencies_and_siblings() {
+    fn a_past_build_failure_cannot_remove_a_registry_dependency() {
         let make = |name, version| {
             let mut unit = crates_io_lib(name, version, TaskUnitSide::Target, &[]);
             unit.key.platform = "aarch64-apple-ios-sim".into();
@@ -1032,25 +858,16 @@ mod tests {
         let sys = with_lib_deps(make("openssl-sys", "0.9.118"), &[&libc]);
         let ssl = with_lib_deps(make("openssl", "0.10.75"), &[&sys, &libc]);
         let sibling = with_lib_deps(make("getrandom", "0.2.17"), &[&libc]);
-        let units = [libc.clone(), sys, ssl, sibling.clone()];
-        let rustc = WireRustcVersion::parse("1.100.1").unwrap();
+        let units = [libc, sys, ssl, sibling];
         assert_eq!(
-            super::minting_libs(&units, &rustc).unwrap(),
-            [libc.key.clone(), sibling.key.clone()].into()
+            super::minting_libs(&units).unwrap(),
+            units.iter().map(|unit| unit.key.clone()).collect()
         );
-        let graph = resolved_task_graph(&units, &rustc).unwrap();
-        let baseline = resolved_task_graph(&[libc, sibling], &rustc).unwrap();
-        assert_eq!(graph.nodes().len(), 2);
-        for i in 0..2 {
-            assert_eq!(graph.task_id(i), baseline.task_id(i));
+        for version in ["1.100.0", "1.100.1"] {
+            let graph =
+                resolved_task_graph(&units, &WireRustcVersion::parse(version).unwrap()).unwrap();
+            assert_eq!(graph.nodes().len(), units.len());
         }
-        assert_eq!(
-            resolved_task_graph(&units, &WireRustcVersion::parse("1.100.0").unwrap())
-                .unwrap()
-                .nodes()
-                .len(),
-            4
-        );
     }
 
     #[test]
@@ -1063,13 +880,14 @@ mod tests {
                 unit.key.platform = "aarch64-unknown-linux-gnu".into();
                 unit
             };
-            let font = make("font-awesome-as-a-crate", "0.3.1");
+            let mut local = make("mixed", "1.0.0");
+            local.crate_types = vec![crate::artifact::RustCrateType::Staticlib];
             let shared = make("serde", "1.0.228");
-            let html = with_lib_deps(make("mdbook-html", "0.5.4"), &[&font, &shared]);
-            let driver = with_lib_deps(make("mdbook-driver", "0.5.4"), &[&html]);
+            let html = with_lib_deps(make("consumer", "1.0.0"), &[&local, &shared]);
+            let driver = with_lib_deps(make("driver", "1.0.0"), &[&html]);
             let other = with_lib_deps(make("serde_json", "1.0.149"), &[&shared]);
             let baseline = resolved_task_graph(&[shared.clone(), other.clone()], &rustc).unwrap();
-            let units = [font, html, driver, shared, other];
+            let units = [local, html, driver, shared, other];
             let graph = resolved_task_graph(&units, &rustc).unwrap();
             assert_eq!(graph.nodes().len(), 2);
             for i in 0..2 {
@@ -1079,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn excluded_build_dependency_leaves_the_pure_windows_variant_eligible() {
+    fn previous_archive_conflicts_cannot_exclude_a_build_dependency_without_evidence() {
         let target = "x86_64-pc-windows-msvc";
         let mut native = crates_io_lib("blake3", "1.8.7", TaskUnitSide::Host, &["default", "std"]);
         native.key.platform = target.into();
@@ -1096,12 +914,9 @@ mod tests {
         script.key.kind = TaskUnitKind::BuildScript;
         script.key.side = TaskUnitSide::Host;
         script.crate_types.clear();
-        let eligible = pure.key.clone();
+        let eligible = [owner.key.clone(), native.key.clone(), pure.key.clone()];
         let units = [owner, script, native, pure];
-        assert_eq!(
-            super::minting_libs(&units, &WireRustcVersion::parse("1.100.1").unwrap()).unwrap(),
-            [eligible].into()
-        );
+        assert_eq!(super::minting_libs(&units).unwrap(), eligible.into());
     }
 
     #[test]
@@ -1135,8 +950,7 @@ mod tests {
                 &[&owner],
             );
             let units = [lib, script, owner, parent];
-            let minted =
-                super::minting_libs(&units, &WireRustcVersion::parse("1.100.1").unwrap()).unwrap();
+            let minted = super::minting_libs(&units).unwrap();
             assert_eq!(minted.len(), if eligible { 3 } else { 0 }, "{units:?}");
         }
     }
@@ -1155,67 +969,6 @@ mod tests {
     /// `[]` target twin, and pins nothing when the only target unit
     /// carries `["std"]` (stow#722).
     #[test]
-    fn native_split_rejects_changed_edges_between_identical_packages() {
-        use super::{ResolvedTaskNode, task_identity, verify_split};
-        use crate::api::{BuildTaskPayload, TaskSubgraph};
-        use crate::public_cache::ExplicitSpelling;
-        let rustc = WireRustcVersion::parse("1.99.1").unwrap();
-        let library = |name, version, features: &[&str]| {
-            let mut unit = crates_io_lib(name, version, TaskUnitSide::Target, features);
-            unit.key.platform = "aarch64-unknown-linux-gnu".into();
-            unit
-        };
-        let libc = library("libc", "0.2.191", &[]);
-        let sys = with_lib_deps(
-            library(
-                "tikv-jemalloc-sys",
-                "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8",
-                &["background_threads_runtime_support"],
-            ),
-            &[&libc],
-        );
-        let root = with_lib_deps(
-            library(
-                "tikv-jemallocator",
-                "0.7.0",
-                &["background_threads_runtime_support", "default"],
-            ),
-            &[&sys, &libc],
-        );
-        let node = |unit, dependencies| ResolvedTaskNode {
-            identity: task_identity(&task_node(unit).unwrap(), &rustc).unwrap(),
-            explicit_spelling: ExplicitSpelling::KeysAsNative,
-            dependencies,
-        };
-        let graph = ResolvedTaskGraph::resolve(vec![
-            node(&root, vec![1, 2]),
-            node(&sys, vec![2]),
-            node(&libc, vec![]),
-        ])
-        .unwrap();
-        let id = &graph.nodes()[0].identity;
-        let task = BuildTaskPayload {
-            task_id: graph.task_id(0).unwrap().to_owned(),
-            attempt: 1,
-            crate_name: id.crate_name.clone(),
-            version: id.version.clone(),
-            features_json: id.features_json.clone(),
-            target: id.target.clone(),
-            rustc_version: rustc,
-            host_side: false,
-            preserve_lockfile: false,
-            profile: id.profile,
-            explicit_spelling: ExplicitSpelling::KeysAsNative,
-            dependency_subgraph: TaskSubgraph::from_resolved(&graph, 0).unwrap(),
-        };
-        let mut units = [root, sys, libc];
-        assert_eq!(verify_split(&units, &task).unwrap(), graph.split_inputs());
-        units[1].deps.clear();
-        let error = verify_split(&units, &task).unwrap_err();
-        assert!(error.to_string().contains("closure changed"));
-    }
-
-    #[test]
     fn a_shadow_edge_names_only_a_same_feature_twin() {
         let host_dep = crates_io_lib("dep", "1.0.0", TaskUnitSide::Host, &[]);
         let mut owner = crates_io_lib("owner", "1.0.0", TaskUnitSide::Target, &[]);
@@ -1227,11 +980,7 @@ mod tests {
         // shares — the node gains the edge.
         let twin = crates_io_lib("dep", "1.0.0", TaskUnitSide::Target, &[]);
         let twin_node = task_node(&twin).expect("twin node");
-        let (_, edges) = task_graph(
-            &[owner.clone(), host_dep.clone(), twin],
-            &WireRustcVersion::parse("1.100.1").unwrap(),
-        )
-        .expect("task graph");
+        let (_, edges) = task_graph(&[owner.clone(), host_dep.clone(), twin]).expect("task graph");
         let deps = &edges[&owner_node];
         assert!(deps.contains(&host_dep_node));
         assert!(deps.contains(&twin_node));
@@ -1240,11 +989,7 @@ mod tests {
         // node gains no edge to it.
         let other = crates_io_lib("dep", "1.0.0", TaskUnitSide::Target, &["std"]);
         let other_node = task_node(&other).expect("other node");
-        let (_, edges) = task_graph(
-            &[owner, host_dep, other],
-            &WireRustcVersion::parse("1.100.1").unwrap(),
-        )
-        .expect("task graph");
+        let (_, edges) = task_graph(&[owner, host_dep, other]).expect("task graph");
         let deps = &edges[&owner_node];
         assert!(deps.contains(&host_dep_node));
         assert!(!deps.contains(&other_node));
@@ -1261,16 +1006,8 @@ mod tests {
             unit.profile = crate::node_profile::NodeProfile::Release;
         }
         owner.deps.push(dep_on(&host));
-        let baseline = task_graph(
-            &[host.clone(), owner.clone()],
-            &WireRustcVersion::parse("1.100.1").unwrap(),
-        )
-        .unwrap();
-        let with_twin = task_graph(
-            &[host.clone(), owner.clone(), target],
-            &WireRustcVersion::parse("1.100.1").unwrap(),
-        )
-        .unwrap();
+        let baseline = task_graph(&[host.clone(), owner.clone()]).unwrap();
+        let with_twin = task_graph(&[host.clone(), owner.clone(), target]).unwrap();
         for unit in [host, owner] {
             let node = task_node(&unit).unwrap();
             assert_eq!(baseline.1[&node], with_twin.1[&node]);
@@ -1345,8 +1082,7 @@ mod tests {
     #[test]
     fn a_shareable_twin_pair_adds_no_self_edge() {
         let units = twin_scenario(&[], &[]);
-        let (_, edges) =
-            task_graph(&units, &WireRustcVersion::parse("1.100.1").unwrap()).expect("task graph");
+        let (_, edges) = task_graph(&units).expect("task graph");
         let x_h = task_node(&units[0]).expect("host node");
         let x_t = task_node(&units[1]).expect("target node");
         assert!(
@@ -1361,8 +1097,7 @@ mod tests {
     #[test]
     fn an_unshareable_twin_pair_adds_the_self_edge() {
         let units = twin_scenario(&[], &["std"]);
-        let (_, edges) =
-            task_graph(&units, &WireRustcVersion::parse("1.100.1").unwrap()).expect("task graph");
+        let (_, edges) = task_graph(&units).expect("task graph");
         let x_h = task_node(&units[0]).expect("host node");
         let x_t = task_node(&units[1]).expect("target node");
         assert!(
@@ -1416,9 +1151,7 @@ mod tests {
         };
         let split_units = build(&["std"]);
         let shared_units = build(&[]);
-        let (_, split_edges) =
-            task_graph(&split_units, &WireRustcVersion::parse("1.100.1").unwrap())
-                .expect("split graph");
+        let (_, split_edges) = task_graph(&split_units).expect("split graph");
         let x_h = task_node(&split_units[1]).expect("host node");
         let x_t = task_node(&split_units[2]).expect("target node");
         assert!(
@@ -1428,9 +1161,7 @@ mod tests {
         // The differing leaf's different-feature twin is not a
         // candidate: the pair never shares (stow#722) and `z` splits on
         // it before feature lookup.
-        let (_, shared_edges) =
-            task_graph(&shared_units, &WireRustcVersion::parse("1.100.1").unwrap())
-                .expect("shared graph");
+        let (_, shared_edges) = task_graph(&shared_units).expect("shared graph");
         let s_x_h = task_node(&shared_units[1]).expect("host node");
         assert!(
             !shared_edges[&s_x_h].contains(&task_node(&shared_units[2]).expect("target node")),
@@ -1491,8 +1222,7 @@ mod tests {
         let mut x_t = crates_io_lib("x", "1.0.0", TaskUnitSide::Target, &[]);
         x_t.deps.push(pm_dep);
         let units = vec![x_h, x_t, pm, bd, script];
-        let (_, edges) =
-            task_graph(&units, &WireRustcVersion::parse("1.100.1").unwrap()).expect("task graph");
+        let (_, edges) = task_graph(&units).expect("task graph");
         let host_node = task_node(&units[0]).expect("host node");
         let twin_node = task_node(&units[1]).expect("target node");
         assert!(
@@ -1507,11 +1237,7 @@ mod tests {
     fn a_different_feature_twin_adds_no_self_edge() {
         let x_h = crates_io_lib("x", "1.0.0", TaskUnitSide::Host, &[]);
         let x_t = crates_io_lib("x", "1.0.0", TaskUnitSide::Target, &["std"]);
-        let (_, edges) = task_graph(
-            &[x_h.clone(), x_t.clone()],
-            &WireRustcVersion::parse("1.100.1").unwrap(),
-        )
-        .expect("task graph");
+        let (_, edges) = task_graph(&[x_h.clone(), x_t.clone()]).expect("task graph");
         let host_node = task_node(&x_h).expect("host node");
         let twin_node = task_node(&x_t).expect("target node");
         assert!(

@@ -1736,7 +1736,7 @@ fn push_unique_nonempty(list: &mut Vec<String>, value: String) {
 /// All byte-level encodings of `out_dir` scanned inside `OUT_DIR` files and
 /// symlinks: raw, canonicalized, verbatim-stripped, forward-slash,
 /// double-backslash escaped, and UTF-16LE (`stow#1881`).
-fn out_dir_needles(out_dir: &Path) -> Vec<Vec<u8>> {
+pub fn out_dir_needles(out_dir: &Path) -> Vec<Vec<u8>> {
     let raw = out_dir.to_string_lossy().into_owned();
     let canonical = resolve_lenient(out_dir).to_string_lossy().into_owned();
     out_dir_needles_for_strings(&[raw, canonical])
@@ -3870,7 +3870,7 @@ pub fn file_contains_any_bytes(
     }
 }
 
-fn contains_any_bytes(haystack: &[u8], needles: &[Vec<u8>]) -> bool {
+pub fn contains_any_bytes(haystack: &[u8], needles: &[Vec<u8>]) -> bool {
     needles
         .iter()
         .any(|needle| !needle.is_empty() && contains_bytes(haystack, needle))

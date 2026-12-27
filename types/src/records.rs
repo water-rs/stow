@@ -91,6 +91,9 @@ impl Withdrawals {
 /// directory complete the node without publishing a downloadable binary.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct BuildRecords {
+    /// A standalone proof of conflicting inputs. Never accompanies a bundle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_build: Option<crate::eligibility::GeneratedConflict>,
     /// Relocatable outputs with verified bundle coordinates.
     pub artifacts: Vec<ArtifactRecord>,
     /// Proc macros whose compile reads `CARGO_MANIFEST_DIR` and which
@@ -111,10 +114,35 @@ pub struct BuildRecords {
     pub provisional: bool,
 }
 
+impl BuildRecords {
+    /// Bind an evidence-only layer to its signed manifest and compiler.
+    ///
+    /// # Errors
+    /// Reject mixed outcomes and evidence naming a different task or compiler.
+    pub fn validate_outcome(&self, task_id: &str) -> crate::error::Result<()> {
+        if let Some(proof) = &self.local_build {
+            proof.validate(task_id)?;
+            let full = self
+                .rustc_full_version
+                .as_deref()
+                .ok_or_else(|| crate::stow_error!("missing evidence toolchain"))?;
+            if !self.artifacts.is_empty()
+                || !self.local_programs.is_empty()
+                || proof.rustc_full_version != full
+            {
+                return Err(crate::stow_error!(
+                    "inconsistent build evidence for {task_id}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A completed proc-macro unit whose binary cannot leave its source tree.
 /// It has no bundle coordinates: consumers use its signed identity to
 /// permit a local compile while still serving its dependencies.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct LocalProcMacro {
     /// The semantic node identity at which the program was compiled.
     pub node: crate::task_graph::TaskNodeIdentity,
@@ -131,6 +159,31 @@ pub struct LocalProcMacro {
 }
 
 impl LocalProcMacro {
+    /// Verify the host program's compiler key and exact graph before
+    /// projecting a signed declaration into a local build decision.
+    ///
+    /// # Errors
+    /// Reject target libraries, metadata-only captures and mismatched keys.
+    pub fn verified_task_id(&self) -> crate::error::Result<String> {
+        use crate::public_cache::{UnitKind, UnitSide, stable_c_metadata_for_compile_key};
+        if !self.node.host_side
+            || self.unit_shape.side != UnitSide::Host
+            || self.unit_shape.kind != UnitKind::Linked
+        {
+            return Err(crate::stow_error!(
+                "local program {} must be a linked host proc macro",
+                self.node.crate_name
+            ));
+        }
+        if stable_c_metadata_for_compile_key(&self.compile_key)? != self.c_metadata.as_str() {
+            return Err(crate::stow_error!(
+                "local proc macro {} has inconsistent compile identity",
+                self.node.crate_name
+            ));
+        }
+        self.task_id()
+    }
+
     /// Derive the dependency digest from the carried edges.
     ///
     /// # Errors
@@ -656,6 +709,7 @@ mod tests {
         assert!(!live_json.contains("rustc_full_version"), "{live_json}");
 
         let provisional = BuildRecords {
+            local_build: None,
             artifacts: Vec::new(),
             local_programs: Vec::new(),
             rustc_full_version: Some("rustc 1.99.0 (a1b2c3d4e 2026-08-17)".to_owned()),

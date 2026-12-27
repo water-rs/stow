@@ -555,42 +555,16 @@ pub(super) async fn migrate_script(
     let Some(old) = &preview.root else {
         return Ok(preview);
     };
-    if request.published.is_some() && (request.split.is_some() || request.replacement.is_none()) {
+    if request.published.is_some() && request.replacement.is_none() {
         return Err(QueueError::Invariant(
             "published handoff requires only a replacement".into(),
         ));
     }
-    if request.split.is_none() && request.replacement.is_none() {
-        return Ok(preview);
-    }
     let invalid = |e: stow_types::error::Error| QueueError::Invariant(e.to_string());
-    let before = old.task.verified_dependency_graph().map_err(invalid)?;
-    if let Some(split) = request.split {
-        if request.replacement.is_some()
-            || split.inputs.is_empty()
-            || before.split_inputs() != split.inputs
-        {
-            return Err(QueueError::Invariant(
-                "invalid local-only split evidence".into(),
-            ));
-        }
-        if !graph.with(|g| g.freeze().is_some()) || preview.retained != split.retained {
-            return Ok(preview);
-        }
-        let event = SchedulerEvent::ScriptInputsRetired {
-            original: original.clone(),
-            inputs: split.inputs,
-        };
-        commit_as(graph, db, Some(actor), &[event], now).await?;
-        return Ok(ScriptMigrationReport {
-            retired: Some(original),
-            retained: preview.retained,
-            ..Default::default()
-        });
-    }
     let Some(next) = request.replacement else {
         return Ok(preview);
     };
+    let before = old.task.verified_dependency_graph().map_err(invalid)?;
     let after = next.resolved_dependency_graph().map_err(invalid)?;
     if next.preserve_lockfile || next.downloads != 0 || !after.adds_script_pins_to(&before) {
         return Err(QueueError::Invariant(
@@ -937,6 +911,12 @@ pub(super) async fn slice_reports(
     graph.with(|graph| {
         let mut seen = std::collections::BTreeSet::new();
         slices.iter().try_for_each(|slice| {
+            for (rows, adding) in [(&slice.added, true), (&slice.retired, false)] {
+                for row in rows {
+                    row.verify_evidence(&slice.target, &slice.rustc_version, adding)
+                        .map_err(|error| QueueError::Invariant(error.to_string()))?;
+                }
+            }
             if !slice.rustc_version.is_stable() {
                 return Err(QueueError::Invariant(format!(
                     "slice report rustc version `{}` is not a stable release",
@@ -2358,13 +2338,43 @@ mod eviction_tests {
         node.version = CrateVersion::new(semver::Version::parse("0.1.13+1.68.1").unwrap());
         node.features_json = FeaturesJson::default();
         let tree = SubmissionTree::from_enqueue_requests(fixture.source, &[root]).unwrap();
+        let leaf = tree
+            .nodes
+            .iter()
+            .find(|n| n.crate_name.as_str() == "libnghttp2-sys")
+            .unwrap();
+        let evidence = crate::scheduler::graph::tests::generated_leaf_conflict(leaf);
+        let report = |base_generation, added, retired| SchedulerEvent::SliceReport {
+            target: leaf.target.clone(),
+            rustc_version: leaf.rustc_version.clone(),
+            base_generation,
+            generation: base_generation.unwrap_or(0) + 1,
+            part: 0,
+            parts: 1,
+            added,
+            retired,
+        };
         let selector = QueueSelector {
             task_ids: tree.nodes.iter().map(|n| n.task_id.clone()).collect(),
             ..Default::default()
         };
-        commit_trees(graph, &db, &[tree], Some("ops"), HOST_NOW_MS)
-            .await
-            .unwrap();
+        commit_trees(
+            graph,
+            &db,
+            std::slice::from_ref(&tree),
+            Some("ops"),
+            HOST_NOW_MS,
+        )
+        .await
+        .unwrap();
+        commit(
+            graph,
+            &db,
+            &[report(None, vec![evidence.clone()], Vec::new())],
+            HOST_NOW_MS,
+        )
+        .await
+        .unwrap();
         let now = HOST_NOW_MS + 10_000;
         let claims = claim_pass(graph, &db, &settings(), now, u32::MAX)
             .await
@@ -2377,28 +2387,44 @@ mod eviction_tests {
             assert_eq!(rows.len(), 3);
             let row = |name: &str| rows.iter().find(|r| r.crate_name.as_str() == name).unwrap();
             assert_eq!(row("libc").status, QueueTaskStatus::Dispatched);
-            assert_eq!(row("libnghttp2-sys").status, QueueTaskStatus::Failed);
-            assert!(
-                row("libnghttp2-sys")
-                    .error
-                    .contains("unshareable generated inputs")
-            );
-            assert_eq!(row("cc").status, QueueTaskStatus::Blocked);
+            assert_eq!(row("libnghttp2-sys").status, QueueTaskStatus::Pending);
+            assert_eq!(row("libnghttp2-sys").error, "");
+            assert_eq!(row("cc").status, QueueTaskStatus::Pending);
         }
+        let cell = replay.loaded().unwrap();
+        commit(
+            cell,
+            &db,
+            &[report(Some(1), Vec::new(), vec![evidence])],
+            now,
+        )
+        .await
+        .unwrap();
+        let restored = wake(&db).await;
+        let claims = claim_pass(
+            restored.loaded().unwrap(),
+            &db,
+            &settings(),
+            now + 1,
+            u32::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].task_id, leaf.task_id);
     }
 
     #[tokio::test]
-    async fn script_migration_splits_only_unowned_roots_and_replays_children_unchanged() {
+    async fn recorded_script_split_replays_children_unchanged() {
         check_script_split(false).await;
     }
 
     #[tokio::test]
-    async fn split_retains_a_local_native_dependency_without_allowing_a_handoff() {
+    async fn recorded_input_retirement_replays_children_unchanged() {
         check_script_split(true).await;
     }
 
     async fn check_script_split(with_excluded_input: bool) {
-        use stow_types::api::{ScriptMigration, ScriptSplit};
         let (db, owner) = seeded().await;
         let graph = owner.loaded().unwrap();
         let (tree, original, cdylib) = local_only_tree(with_excluded_input);
@@ -2413,76 +2439,28 @@ mod eviction_tests {
             .await
             .unwrap();
         assert_eq!(initial.len(), 3);
-        let config = settings();
-        let migrate = |id: &str, split| {
-            migrate_script(
-                graph,
-                &db,
-                &config,
-                ScriptMigration {
-                    published: None,
-                    task_id: id.to_owned(),
-                    replacement: None,
-                    split,
-                },
-                "ops",
-                HOST_NOW_MS,
-            )
+        let request = serde_json::json!({
+            "task_id": original,
+            "split": {"inputs": [cdylib], "retained": []}
+        });
+        assert!(serde_json::from_value::<stow_types::api::ScriptMigration>(request).is_err());
+
+        // Only replay can encounter these events now. Exercise both log
+        // shapes with a real graph and verify the surviving digest rows.
+        let event = if with_excluded_input {
+            SchedulerEvent::ScriptInputsRetired {
+                original: original.clone(),
+                inputs: std::collections::BTreeSet::from([cdylib]),
+            }
+        } else {
+            SchedulerEvent::ScriptSplit {
+                original: original.clone(),
+                cdylib,
+            }
         };
-        let preview = migrate(&original, None).await.unwrap();
-        if with_excluded_input {
-            let (_, mut request) = crate::scheduler::drives::script_pair().unwrap();
-            request.task_id = original.clone();
-            let refused = migrate_script(graph, &db, &config, request, "ops", HOST_NOW_MS)
-                .await
-                .unwrap();
-            assert!(refused.root.is_none() && refused.accepted.is_none());
-        }
-        let retained = preview.retained;
-        assert_eq!(retained.len(), 2);
-        let proof = || {
-            Some(ScriptSplit {
-                inputs: std::collections::BTreeSet::from([cdylib.clone()]),
-                retained: retained.clone(),
-            })
-        };
-        assert!(migrate(&original, proof()).await.unwrap().retired.is_none());
-        super::attribution_tests::manual(&db, graph, crate::freeze::FreezeAction::Freeze, "ops")
-            .await;
-        let shared = migrate(&cdylib, proof()).await.unwrap();
-        assert_eq!(shared.consumers, std::slice::from_ref(&original));
-        assert!(shared.retired.is_none());
-        assert!(
-            migrate(
-                &original,
-                Some(ScriptSplit {
-                    inputs: std::collections::BTreeSet::from([original.clone()]),
-                    retained: retained.clone()
-                })
-            )
+        commit_as(graph, &db, Some("ops"), &[event], HOST_NOW_MS)
             .await
-            .is_err()
-        );
-        let stale = migrate(
-            &original,
-            Some(ScriptSplit {
-                inputs: std::collections::BTreeSet::from([cdylib.clone()]),
-                retained: vec![cdylib.clone()],
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(stale.retired.is_none());
-        assert_eq!(
-            list_tasks(graph, &db, &selector, HOST_NOW_MS)
-                .await
-                .unwrap(),
-            initial
-        );
-        let result = migrate(&original, proof()).await.unwrap();
-        assert_eq!(result.retired.as_ref(), Some(&original));
-        assert_eq!(result.retained, retained);
-        assert!(migrate(&original, proof()).await.unwrap().retired.is_none());
+            .unwrap();
         let expected: Vec<_> = initial
             .into_iter()
             .filter(|row| row.task_id != original)
@@ -2535,6 +2513,7 @@ mod eviction_tests {
                 node.explicit_spelling,
             ) {
                 rows.push(PublishedSliceRow {
+                    local_build: None,
                     crate_name: key.crate_name.clone(),
                     version: key.version.clone(),
                     features_json: key.features_json.clone(),
@@ -2619,7 +2598,6 @@ mod eviction_tests {
         let read = ScriptMigration {
             published: None,
             task_id: original.clone(),
-            split: None,
             replacement: None,
         };
         let preview = migrate_script(graph, &db, &settings(), read, "ops", later)
@@ -2682,7 +2660,6 @@ mod eviction_tests {
             ScriptMigration {
                 published: None,
                 task_id: child,
-                split: None,
                 replacement: None,
             },
             &full,
@@ -3617,6 +3594,7 @@ mod inline_dispatch_tests {
         use stow_types::public_cache::{UnitInvocation, UnitKind, UnitShape, UnitSide};
 
         let row = |slice: usize, i: usize| PublishedSliceRow {
+            local_build: None,
             crate_name: format!("report-{slice}-crate-{i}").parse().expect("crate"),
             version: "1.0.0".parse().expect("version"),
             features_json: stow_types::identity::FeaturesJson::default(),
@@ -3759,6 +3737,7 @@ mod inline_dispatch_tests {
         use stow_types::public_cache::{UnitInvocation, UnitKind, UnitShape, UnitSide};
 
         let row = |i: usize| PublishedSliceRow {
+            local_build: None,
             crate_name: format!("delta-crate-{i:05}").parse().expect("crate"),
             version: "1.0.0".parse().expect("version"),
             features_json: stow_types::identity::FeaturesJson::default(),

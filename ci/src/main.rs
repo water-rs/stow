@@ -26,6 +26,7 @@ mod consume;
 #[cfg(test)]
 mod context_tests;
 mod dep_scan;
+mod embedded;
 mod failure;
 mod handle_copy;
 mod local_release;
@@ -574,6 +575,17 @@ fn marker_supplies_missing_keys(
             task.task_id
         ));
     }
+    // A marker only describes the successful run which produced it.
+    // A later verified conflict invalidates its coverage even without a
+    // withdrawn script or library key.
+    if index
+        .outputs
+        .local_builds
+        .get(&task.task_id)
+        .is_some_and(stow_types::eligibility::GeneratedConflict::is_current)
+    {
+        return Ok(false);
+    }
     let scripts = index.outputs.scripts.get(&task.task_id);
     Ok(index.outputs.missing.get(&task.task_id).is_none_or(|keys| {
         keys.iter().all(|(key, withdrawn)| {
@@ -673,7 +685,7 @@ async fn publish(
         );
         return Ok(0);
     }
-    let (output, repairs, mut artifact_records) = validated_build_output(
+    let publication = validated_build_output(
         task,
         input_dir,
         &task::cargo_home()?,
@@ -687,6 +699,21 @@ async fn publish(
         },
     )
     .await?;
+    let (output, repairs, mut artifact_records) = match publication {
+        Publication::Outputs(output, repairs, retained) => (output, repairs, retained),
+        Publication::Local(records) => {
+            stow_oci::push_records(
+                publisher,
+                &task.rustc_version,
+                &task.task_id,
+                build_run_from_env()?,
+                &records,
+            )
+            .await?;
+            tracing::info!(task_id=%task.task_id, "signed verified evidence for local compilation");
+            return Ok(0);
+        }
+    };
     let upload_outcome =
         stow_oci::push_artifacts(&output.plan, &task.rustc_version, publisher).await?;
     artifact_records.extend(stow_types::upload_plan::build_artifact_records(
@@ -707,6 +734,7 @@ async fn publish(
         &task.task_id,
         build_run_from_env()?,
         &stow_types::records::BuildRecords {
+            local_build: None,
             artifacts: artifact_records.clone(),
             local_programs: output.programs.completed.clone(),
             rustc_full_version: Some(verified.full_version.clone()),
@@ -729,6 +757,15 @@ async fn publish(
     Ok(upload_outcome.newly_pushed)
 }
 
+enum Publication {
+    Outputs(
+        stage::BuildOutput,
+        validate::ScriptRepairs,
+        Vec<stow_types::api::ArtifactRecord>,
+    ),
+    Local(stow_types::records::BuildRecords),
+}
+
 /// Every check the trusted stage makes before anything is pushed: the
 /// build output re-read with its digests re-derived, the plan bound to
 /// the dispatched task and to a dependency closure resolved here, and
@@ -748,11 +785,7 @@ async fn validated_build_output<
     cargo_home: &std::path::Path,
     previous: Option<&stow_types::records::BuildRecords>,
     marker: impl Fn(String) -> F,
-) -> stow_types::error::Result<(
-    stage::BuildOutput,
-    validate::ScriptRepairs,
-    Vec<stow_types::api::ArtifactRecord>,
-)> {
+) -> stow_types::error::Result<Publication> {
     let verified = task::probe_run_toolchain(task).await?;
     let provisional = task::provisional_build_from_env()?;
     let mut output = stage::read_build_output(input_dir).await?;
@@ -828,19 +861,30 @@ async fn validated_build_output<
         &evidence,
         &output.programs,
     )?;
-    let retained = if let Some(config) = config {
-        let candidates = repair::candidates(task, &output.plan, previous, &index_slices)?;
-        let (inputs, siblings) = futures_util::try_join!(
+    let candidates = repair::candidates(task, &output.plan, previous, &index_slices)?;
+    let (inputs, siblings) = if let Some(config) = config {
+        futures_util::try_join!(
             consume::verified_rows(&config, task, rows),
             consume::verified_rows(&config, task, candidates.iter().map(|c| c.row).collect())
-        )?;
-        validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
-        repair::retain(&mut output.plan, &inputs, candidates, siblings)?
+        )?
     } else {
-        validate::bind_outputs(&mut output.plan, &[], &output.programs)?;
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
-    Ok((output, repairs, retained))
+    validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
+    let observation = match validate::observed_conflict(&output.plan, output.repeat.as_ref())? {
+        Some(conflict) => Some(conflict.evidence(task, &verified.full_version, &inputs)?),
+        None => output.output_evidence(task, &verified.full_version, &inputs)?,
+    };
+    if let Some(proof) = observation {
+        return Ok(Publication::Local(stow_types::records::BuildRecords {
+            local_build: Some(proof),
+            rustc_full_version: Some(verified.full_version),
+            provisional,
+            ..Default::default()
+        }));
+    }
+    let retained = repair::retain(&mut output.plan, &inputs, candidates, siblings)?;
+    Ok(Publication::Outputs(output, repairs, retained))
 }
 
 /// Measure every planned artifact's glibc floor from its output bytes —
@@ -1193,6 +1237,7 @@ mod tests {
     #[test]
     fn marker_rejects_mismatched_compiler_commit_or_provisional_state() {
         let prerelease_a = stow_types::records::BuildRecords {
+            local_build: None,
             artifacts: Vec::new(),
             local_programs: Vec::new(),
             rustc_full_version: Some("rustc 1.99.0 (aaaaaaaaa 2026-08-17)".to_owned()),

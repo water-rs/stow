@@ -2032,7 +2032,7 @@ fn prediction_cache_key(
     project: &ProjectFacts,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"stow-prediction-cache-v2:");
+    hasher.update(b"stow-prediction-cache-v3:");
     hasher.update(expanded_cache_key.as_bytes());
     hasher.update(&[0]);
     hasher.update(&graph_inserted_at.to_le_bytes());
@@ -2265,6 +2265,18 @@ fn inexact_report_entries(
     Ok(roots)
 }
 
+fn signed_local_tasks<'a>(
+    slice: Option<&'a index::IndexSlice>,
+    host_slice: Option<&'a index::IndexSlice>,
+) -> BTreeSet<&'a str> {
+    [slice, host_slice]
+        .into_iter()
+        .flatten()
+        .flat_map(|slice| &slice.index.outputs.local_builds)
+        .filter_map(|(id, proof)| proof.is_current().then_some(id.as_str()))
+        .collect()
+}
+
 /// [`analyze_workspace_prediction_from`]'s synchronous half: the lockfile
 /// read, the serve map's set algebra, the dependency-graph resolve and
 /// the bookkeeping over its answer.
@@ -2304,7 +2316,7 @@ fn predict_from_inputs(
         .flatten()
         .flat_map(|slice| slice.index.local_programs.iter().cloned())
         .collect::<Vec<_>>();
-    let unit_nodes = expanded
+    let mut unit_nodes = expanded
         .as_ref()
         .map(|expanded| {
             expanded.unit_node_table(project.target_given.then_some(project.target.as_str()))
@@ -2352,7 +2364,11 @@ fn predict_from_inputs(
         resolve::host_glibc(),
         &local_programs,
         &non_additive,
+        &signed_local_tasks(slice.as_ref(), host_slice.as_ref()),
     )?;
+    if let Some(table) = &mut unit_nodes {
+        table.apply_evidence(&analysis.local_units);
+    }
     // stow#882: the inexact report carries the exact chain — each
     // node the analysis marked superset-served plus every direct-dep
     // entry above it (the edge re-derives the enqueue set; the
@@ -2607,12 +2623,8 @@ fn build_serve_map(
     let host_target = stow_types::api::runner_family(&project.target)
         .map(|family| family.host_triple().to_owned());
     let host_shares_consumer = host_target.as_deref() == Some(project.target.as_str());
-    let (consumer_index_pairs, consumer_index_names_owned) = scan_known_index_rows(
-        consumer_rows,
-        &project.target,
-        &consumer_known_names,
-        host_glibc,
-    );
+    let (consumer_index_pairs, consumer_index_names_owned) =
+        scan_known_index_rows(consumer_rows, &consumer_known_names, host_glibc);
     let (host_index_pairs, host_index_names_owned) = if host_shares_consumer {
         if host_known_names == consumer_known_names {
             (
@@ -2620,20 +2632,10 @@ fn build_serve_map(
                 consumer_index_names_owned.clone(),
             )
         } else {
-            scan_known_index_rows(
-                consumer_rows,
-                &project.target,
-                &host_known_names,
-                host_glibc,
-            )
+            scan_known_index_rows(consumer_rows, &host_known_names, host_glibc)
         }
     } else if let Some(host_slice) = host {
-        scan_known_index_rows(
-            &host_slice.index.rows,
-            host_slice.index.header.target.as_str(),
-            &host_known_names,
-            host_glibc,
-        )
+        scan_known_index_rows(&host_slice.index.rows, &host_known_names, host_glibc)
     } else {
         (BTreeSet::new(), BTreeSet::new())
     };
@@ -2684,7 +2686,6 @@ fn build_serve_map(
 
 fn scan_known_index_rows(
     rows: &[stow_types::index::ArtifactIndexRow],
-    target: &str,
     known_names: &std::collections::HashSet<&str>,
     host_glibc: Option<stow_types::glibc::GlibcVersion>,
 ) -> (BTreeSet<(String, String)>, BTreeSet<String>) {
@@ -2694,7 +2695,7 @@ fn scan_known_index_rows(
         return (pairs, names);
     }
     for row in rows {
-        if !resolve::row_servable_on_host(row, target, host_glibc) {
+        if !resolve::row_servable_on_host(row, host_glibc) {
             continue;
         }
         let canonical = crate::canonical_crate_name(row.crate_name.as_str());
@@ -2827,16 +2828,7 @@ async fn ensure_consumer_slices(
             None
         }
     };
-    let mut slice = slice?;
-    if !crate::index_slice_matches_toolchain(&slice.index.header, &project.rustc_full_version) {
-        slice.index = std::sync::Arc::new(stow_types::index::ArtifactIndex {
-            outputs: slice.index.outputs.clone(),
-            header: slice.index.header.clone(),
-            rows: Vec::new(),
-            build_scripts: Vec::new(),
-            local_programs: Vec::new(),
-        });
-    }
+    let slice = slice?.consumer_view(&project.rustc_full_version);
     Ok((slice, host_slice))
 }
 
@@ -8405,6 +8397,7 @@ mod tests {
             consumer_spelled_target: true,
             nodes: (0..nodes)
                 .map(|index| crate::unit_node::UnitNode {
+                    requires_local: false,
                     crate_name: stow_types::identity::CrateName::parse(format!("crate-{index}"))
                         .expect("crate name"),
                     version: semver::Version::new(1, (index / 100) as u64, (index % 100) as u64),
@@ -9017,6 +9010,7 @@ mod tests {
             consumer_spelled_target: false,
             nodes: vec![
                 crate::unit_node::UnitNode {
+                    requires_local: false,
                     crate_name: stow_types::identity::CrateName::parse("proc-macro2").unwrap(),
                     version: semver::Version::parse("1.0.95").unwrap(),
                     host_side: true,
@@ -9025,6 +9019,7 @@ mod tests {
                     named: true,
                 },
                 crate::unit_node::UnitNode {
+                    requires_local: false,
                     crate_name: stow_types::identity::CrateName::parse("ratatui").unwrap(),
                     version: semver::Version::parse("0.29.0").unwrap(),
                     host_side: false,

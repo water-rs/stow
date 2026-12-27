@@ -27,19 +27,16 @@ pub enum QueueCommand {
         #[arg(long="task-id", required_unless_present_any=["resident_from","waiting_after"],conflicts_with_all=["resident_from","waiting_after"])]
         task_ids: Vec<String>,
         /// Inspect resident roots starting at this arena slot.
-        #[arg(long,conflicts_with_all=["waiting_after","split_local"])]
+        #[arg(long, conflicts_with = "waiting_after")]
         resident_from: Option<u32>,
         /// Inspect whole waiting submissions after this part sequence.
-        #[arg(long, conflicts_with = "split_local")]
+        #[arg(long)]
         waiting_after: Option<u64>,
         /// Maximum number of scan pages to process.
         #[arg(long, default_value = "1", conflicts_with = "task_ids")]
         pages: std::num::NonZeroUsize,
-        /// Only split proven local-only roots, retaining queued dependencies in place.
-        #[arg(long)]
-        split_local: bool,
         /// Only retire a root against an already published, signed replacement graph.
-        #[arg(long,conflicts_with_all=["resident_from","waiting_after","split_local"])]
+        #[arg(long,conflicts_with_all=["resident_from","waiting_after"])]
         published: bool,
         /// Apply each proven replacement and read back the queue.
         #[arg(long)]
@@ -181,7 +178,6 @@ pub async fn run(edge: &Edge, args: QueueArgs, output: Output) -> stow_types::er
             resident_from,
             waiting_after,
             pages,
-            split_local,
             published,
             yes,
         } => {
@@ -195,8 +191,7 @@ pub async fn run(edge: &Edge, args: QueueArgs, output: Output) -> stow_types::er
                     i64::try_from(cursor).map_err(|_| stow_error!("waiting cursor too large"))?;
                 return scripts::waiting(edge, &version, after, pages.get(), yes, output).await;
             }
-            let receipts =
-                migrate_scripts(edge, task_ids, &version, split_local, published, yes).await?;
+            let receipts = migrate_scripts(edge, task_ids, &version, published, yes).await?;
             render::emit(output, &receipts, |rows| script_table(rows))
         }
         QueueCommand::RetryMissing {
@@ -242,10 +237,16 @@ async fn retry_missing(
     yes: bool,
     output: Output,
 ) -> stow_types::error::Result<()> {
-    let ids = [task_id];
-    let rows = read_retained(edge, &ids).await?;
-    let task = &rows[0];
-    if task.status != QueueTaskStatus::Completed
+    let mut selector = QueueSelector {
+        task_ids: vec![task_id],
+        ..Default::default()
+    };
+    let rows: Vec<QueueTask> = edge.get_json(&selector_path(&selector)?).await?;
+    let [task] = rows.as_slice() else {
+        return Err(stow_error!("expected one completed task for run {run_id}"));
+    };
+    if task.task_id != selector.task_ids[0]
+        || task.status != QueueTaskStatus::Completed
         || task.github_run_id.as_deref() != Some(run_id.to_string().as_str())
     {
         return Err(stow_error!(
@@ -258,11 +259,7 @@ async fn retry_missing(
         run_attempt: run_attempt.get(),
     };
     crate::index_cmd::verify_missing_output(task, build, compile_key).await?;
-    let selector = QueueSelector {
-        task_ids: ids.into(),
-        completed_run: Some(run_id),
-        ..QueueSelector::default()
-    };
+    selector.completed_run = Some(run_id);
     render::mutation(
         output,
         MissingOutputPlan { selector, run_attempt, compile_key },
@@ -292,8 +289,6 @@ struct ScriptReceipt {
     original: String,
     consumers: Vec<String>,
     replacement: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    split: Option<stow_types::api::ScriptSplit>,
     applied: bool,
     skipped: Option<String>,
 }
@@ -302,7 +297,6 @@ async fn migrate_scripts(
     edge: &Edge,
     ids: Vec<String>,
     version: &stow_types::identity::WireRustcVersion,
-    split_local: bool,
     published: bool,
     yes: bool,
 ) -> stow_types::error::Result<Vec<ScriptReceipt>> {
@@ -319,7 +313,6 @@ async fn migrate_scripts(
                 &ScriptMigration {
                     published: None,
                     task_id: id.clone(),
-                    split: None,
                     replacement: None,
                 },
                 stow_types::transient::Backoff::new(),
@@ -331,7 +324,6 @@ async fn migrate_scripts(
         .await?;
     let mut receipts = Vec::new();
     let mut tasks = Vec::new();
-    let mut retained = Vec::new();
     let mut fences = Vec::new();
     let mut ordered: Vec<_> = ids.into_iter().zip(previews).collect();
     ordered.sort_by_key(|(_, preview)| {
@@ -345,7 +337,6 @@ async fn migrate_scripts(
             original,
             consumers: preview.consumers,
             replacement: None,
-            split: None,
             applied: false,
             skipped: None,
         };
@@ -361,15 +352,12 @@ async fn migrate_scripts(
             if task.task_id != row.original {
                 return Err(stow_error!("queue projection returned another task"));
             }
-            if !split_local && !scripts::native_target(task.target.as_str())? {
+            if scripts::native_target(task.target.as_str())? {
+                fences.push((root.first_requested, root.claim_generation));
+                tasks.push((receipts.len(), task));
+            } else {
                 task.verified_dependency_graph()?;
                 row.skipped = Some("no unique shared-script change".into());
-            } else {
-                fences.push((root.first_requested, root.claim_generation));
-                if split_local {
-                    retained.push(preview.retained);
-                }
-                tasks.push((receipts.len(), task));
             }
         } else {
             row.skipped = Some(
@@ -383,19 +371,15 @@ async fn migrate_scripts(
         }
         receipts.push(row);
     }
-    if split_local {
-        split_scripts(edge, path, &tasks, &mut receipts, retained, yes).await?;
-    } else {
-        resolve_scripts(
-            edge,
-            path,
-            &tasks,
-            &mut receipts,
-            published.then_some(&fences),
-            yes,
-        )
-        .await?;
-    }
+    resolve_scripts(
+        edge,
+        path,
+        &tasks,
+        &mut receipts,
+        published.then_some(&fences),
+        yes,
+    )
+    .await?;
     Ok(receipts)
 }
 
@@ -410,99 +394,6 @@ fn script_table(rows: &[ScriptReceipt]) -> String {
         ]);
     }
     table.render()
-}
-
-async fn split_scripts(
-    edge: &Edge,
-    path: &str,
-    tasks: &[(usize, stow_types::api::BuildTaskPayload)],
-    receipts: &mut [ScriptReceipt],
-    retained: Vec<Vec<String>>,
-    yes: bool,
-) -> stow_types::error::Result<()> {
-    use stow_types::api::{ScriptMigration, ScriptMigrationReport, ScriptSplit};
-    let Some((_, first)) = tasks.first() else {
-        return Ok(());
-    };
-    let mut pool = crate::resolve::ResolvePool::new(&first.rustc_version)?;
-    let mut resolved = Vec::new();
-    pool.run(
-        tasks,
-        |resolver, runtime, (_, task)| {
-            crate::index_cmd::rebuild::split_evidence(resolver, runtime, task)
-                .map_err(|e| e.to_string())
-        },
-        |ix, _, result| resolved.push((ix, result)),
-    )?;
-    resolved.sort_unstable_by_key(|(ix, _)| *ix);
-    for ((ix, result), retained) in resolved.into_iter().zip(retained) {
-        let (at, old) = &tasks[ix];
-        let row = &mut receipts[*at];
-        let split = ScriptSplit {
-            inputs: result.map_err(|e| stow_error!("cannot split {}: {e}", old.task_id))?,
-            retained,
-        };
-        let before = read_retained(edge, &split.retained).await?;
-        if yes {
-            let applied: ScriptMigrationReport = edge
-                .post_json(
-                    path,
-                    &ScriptMigration {
-                        published: None,
-                        task_id: old.task_id.clone(),
-                        replacement: None,
-                        split: Some(ScriptSplit {
-                            inputs: split.inputs.clone(),
-                            retained: split.retained.clone(),
-                        }),
-                    },
-                )
-                .await?;
-            if applied.retired.as_ref() != Some(&old.task_id) || applied.retained != split.retained
-            {
-                return Err(stow_error!("queue changed before split of {}", old.task_id));
-            }
-            let selector = QueueSelector {
-                task_ids: vec![old.task_id.clone()],
-                ..Default::default()
-            };
-            let url = selector_path(&selector)?;
-            let (owner, after) = tokio::try_join!(
-                edge.get_json::<Vec<QueueTask>>(&url),
-                read_retained(edge, &split.retained)
-            )?;
-            if !owner.is_empty() || after != before {
-                return Err(stow_error!("split readback failed for {}", old.task_id));
-            }
-            row.applied = true;
-        }
-        row.split = Some(split);
-    }
-    Ok(())
-}
-
-async fn read_retained(edge: &Edge, ids: &[String]) -> stow_types::error::Result<Vec<QueueTask>> {
-    use futures_util::{StreamExt as _, TryStreamExt as _};
-    // Keep selector URLs below the edge request limit and at most three reads in flight.
-    let pages: Vec<Vec<QueueTask>> =
-        futures_util::stream::iter(ids.chunks(20).map(|chunk| async move {
-            let selector = QueueSelector {
-                task_ids: chunk.to_vec(),
-                ..Default::default()
-            };
-            edge.get_json(&selector_path(&selector)?).await
-        }))
-        .buffered(3)
-        .try_collect()
-        .await?;
-    let mut rows: Vec<_> = pages.into_iter().flatten().collect();
-    rows.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-    let mut expected = ids.to_vec();
-    expected.sort();
-    if rows.iter().map(|row| &row.task_id).ne(expected.iter()) {
-        return Err(stow_error!("retained queue dependencies changed"));
-    }
-    Ok(rows)
 }
 
 async fn resolve_scripts(
@@ -561,7 +452,6 @@ async fn resolve_scripts(
                         &ScriptMigration {
                             published: proof,
                             task_id: old.task_id.clone(),
-                            split: None,
                             replacement: Some(next),
                         },
                     )
@@ -781,7 +671,7 @@ async fn interrupted_script_preview_retries_without_a_handoff() {
         Step::Respond {
             status: 200,
             retry_after: None,
-            body: r#"{"consumers":["parent"],"retained":[]}"#,
+            body: r#"{"consumers":["parent"]}"#,
         },
     ])
     .await;
@@ -790,7 +680,6 @@ async fn interrupted_script_preview_retries_without_a_handoff() {
         &Edge::for_test(server.url.clone()),
         vec!["dependency".to_owned()],
         &version,
-        false,
         false,
         true,
     )

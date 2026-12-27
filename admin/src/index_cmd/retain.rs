@@ -405,6 +405,7 @@ mod tests {
             },
         );
         let records = BuildRecords {
+            local_build: None,
             artifacts: vec![lib, script.clone()],
             ..Default::default()
         };

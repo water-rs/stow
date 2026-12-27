@@ -484,7 +484,6 @@ pub(super) fn script_pair() -> Result<(SubmissionTree, stow_types::api::ScriptMi
         ScriptMigration {
             published: None,
             task_id,
-            split: None,
             replacement: Some(next),
         },
     ))
@@ -1631,6 +1630,7 @@ fn refusal_slice(nodes: &RefusalNodes, retire: bool) -> Result<PublishedSlice, S
             fixture::node_shapes(node.host_side, target)
                 .into_iter()
                 .map(|unit_shape| stow_types::api::PublishedSliceRow {
+                    local_build: None,
                     dependency_identity: node.dependency_identity.clone(),
                     crate_name: node.crate_name.clone(),
                     version: node.version.clone(),

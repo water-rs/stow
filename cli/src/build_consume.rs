@@ -397,6 +397,24 @@ pub async fn serve_bundle_outputs(
     .await
 }
 
+/// The path spellings a generated input can leave in a compiled artifact.
+#[derive(Debug)]
+pub struct OutputDirectory(Vec<Vec<u8>>);
+
+impl OutputDirectory {
+    /// Collect both Cargo's spelling and the resolved directory.
+    #[must_use]
+    pub fn new(path: &Path) -> Self {
+        Self(crate::build_script_cache::out_dir_needles(path))
+    }
+
+    /// Test the already verified output, including Windows wide strings.
+    #[must_use]
+    pub fn embedded_in(&self, bytes: &[u8]) -> bool {
+        self.0.is_empty() || crate::build_script_cache::contains_any_bytes(bytes, &self.0)
+    }
+}
+
 /// Only erase an output path that rustc used exclusively to locate input
 /// files.
 ///

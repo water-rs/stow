@@ -18,68 +18,269 @@ use crate::closure::DependencyClosure;
 use crate::dep_scan::ConsumedArtifact;
 use crate::plan::planned_artifact_key;
 
+pub struct InputConflict<'a> {
+    pub captures: [&'a PlannedArtifact; 2],
+    repeat: Option<&'a crate::dep_scan::RepeatedInput>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Witness<'a> {
+    Generated(&'a stow_types::artifact::OutDirFile),
+    Archive(&'a stow_types::artifact::NativeLib),
+}
+
+impl<'a> Witness<'a> {
+    pub fn digest(self) -> &'a str {
+        match self {
+            Self::Generated(file) => &file.sha256,
+            Self::Archive(lib) => &lib.bytes_sha256,
+        }
+    }
+
+    fn identity(self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        match self {
+            Self::Generated(file) => hash.update(file.relative_path.as_bytes()),
+            Self::Archive(lib) => {
+                // A generated relative path cannot contain a NUL.
+                hash.update(b"archive\0");
+                hash.update(lib.name.as_bytes());
+            }
+        }
+        hex::encode(hash.finalize())
+    }
+}
+
+pub fn witness<'a>(
+    left: &'a stow_types::artifact::NativeArtifacts,
+    right: &'a stow_types::artifact::NativeArtifacts,
+) -> Option<[Witness<'a>; 2]> {
+    left.out_dir_files
+        .iter()
+        .find_map(|file| {
+            let files = &right.out_dir_files;
+            let i = files
+                .binary_search_by(|r| r.relative_path.cmp(&file.relative_path))
+                .ok()?;
+            (files[i].sha256 != file.sha256)
+                .then_some([Witness::Generated(file), Witness::Generated(&files[i])])
+        })
+        .or_else(|| {
+            left.static_libs.iter().find_map(|lib| {
+                let other = right.static_libs.iter().find(|r| r.name == lib.name)?;
+                (lib.bytes_sha256 != other.bytes_sha256)
+                    .then_some([Witness::Archive(lib), Witness::Archive(other)])
+            })
+        })
+}
+impl<'a> InputConflict<'a> {
+    /// A missing path, search order change or unverifiable name is not
+    /// a pair of independently checkable contradictory bytes.
+    pub fn witness(&self) -> Option<[Witness<'a>; 2]> {
+        let [left, right] = self.captures;
+        let right = match self.repeat {
+            Some(repeat) => &repeat.native,
+            None => right.native.as_ref()?,
+        };
+        let left = left.native.as_ref()?;
+        witness(left, right)
+    }
+
+    fn comparison(
+        &self,
+        task: &BuildTaskPayload,
+    ) -> stow_types::error::Result<stow_types::public_cache::UnitInvocation> {
+        let reject = || {
+            stow_types::stow_error!(
+                "unshareable node {}: generated inputs differ between captures without a matching witness",
+                task.task_id
+            )
+        };
+        let [a, b] = self.captures;
+        if self.witness().is_none()
+            || (self.repeat.is_none()
+                && (task.host_side
+                    || a.unit_shape.kind == b.unit_shape.kind
+                    || a.compile_key == b.compile_key))
+            || self.captures.iter().any(|p| mismatched_library(p, task))
+        {
+            return Err(reject());
+        }
+        a.unit_shape
+            .invocation_shapes(a.shared_invocations)
+            .find(|shape| {
+                if let Some(repeat) = self.repeat {
+                    return shape.invocation == repeat.invocation;
+                }
+                b.unit_shape
+                    .invocation_shapes(b.shared_invocations)
+                    .any(|other| other.invocation == shape.invocation)
+            })
+            .map(|s| s.invocation)
+            .ok_or_else(reject)
+    }
+
+    /// Only called after the stage verified both files, the publisher resolved
+    /// the graph and every consumed bundle was authenticated and bound.
+    pub fn evidence(
+        self,
+        task: &BuildTaskPayload,
+        rustc_full_version: &str,
+        inputs: &[stow_types::bundle::ArtifactBlobConfig],
+    ) -> stow_types::error::Result<stow_types::eligibility::GeneratedConflict> {
+        use stow_types::eligibility::GeneratedConflict;
+        let invocation = self.comparison(task)?;
+        let mut files = self
+            .witness()
+            .ok_or_else(|| stow_types::stow_error!("missing generated files"))?;
+        if self.repeat.is_some() {
+            files.sort_by_key(|file| file.digest());
+        }
+        GeneratedConflict::observed(
+            task,
+            rustc_full_version,
+            invocation,
+            bindings(inputs),
+            files[0].identity(),
+            files.map(|f| f.digest().to_owned()),
+            self.captures.map(|row| row.compile_key.clone()),
+        )
+    }
+}
+
+pub fn bindings(
+    inputs: &[stow_types::bundle::ArtifactBlobConfig],
+) -> std::collections::BTreeSet<stow_types::eligibility::InputInstance> {
+    use stow_types::eligibility::InputInstance;
+    inputs
+        .iter()
+        .map(|input| InputInstance {
+            target: input.target.clone(),
+            compile_key: input.compile_key.clone(),
+            output_instance: input.output_instance(),
+        })
+        .collect()
+}
+
+pub fn mismatched_library(p: &PlannedArtifact, task: &BuildTaskPayload) -> bool {
+    use stow_types::public_cache::{UnitKind, UnitSide};
+    p.kind == stow_types::artifact::ArtifactKind::BuildScript
+        || (&p.crate_name, &p.crate_version) != (&task.crate_name, &task.version)
+        || (p.unit_shape.side == UnitSide::Host) != task.host_side
+        || p.target != task.target
+        || p.features_json != task.features_json
+        || p.node_profile != task.profile
+        || p.rustc_version != task.rustc_version
+        || (p.unit_shape.kind == UnitKind::Linked) != p.emit.iter().any(|s| s == "link")
+}
+
 fn validate_native_inputs(
     task: &BuildTaskPayload,
     plan: &[PlannedArtifact],
 ) -> stow_types::error::Result<()> {
+    if let Some(conflict) = native_conflict(plan)? {
+        conflict.comparison(task)?;
+    }
+    Ok(())
+}
+
+fn validated_inputs(
+    native: Option<&stow_types::artifact::NativeArtifacts>,
+) -> stow_types::error::Result<(
+    &[stow_types::artifact::OutDirFile],
+    &[stow_types::artifact::NativeLib],
+)> {
+    let files = native.map_or(&[][..], |n| n.out_dir_files.as_slice());
+    validate_generated_files(files)?;
+    let archives = native.map_or(&[][..], |n| n.static_libs.as_slice());
+    let mut names = BTreeSet::new();
+    for lib in archives {
+        if lib.name.is_empty()
+            || lib.name.contains(['/', '\\', ':', '\0'])
+            || !names.insert(&lib.name)
+            || !valid_sha256(&lib.bytes_sha256)
+        {
+            return Err(stow_types::stow_error!(
+                "invalid or duplicate native archive {:?}",
+                lib.name
+            ));
+        }
+    }
+    Ok((files, archives))
+}
+
+/// A second observation never contributes coverage or an upload reference.
+pub fn observed_conflict<'a>(
+    plan: &'a [PlannedArtifact],
+    repeat: Option<&'a crate::dep_scan::RepeatedInput>,
+) -> stow_types::error::Result<Option<InputConflict<'a>>> {
+    let Some(repeat) = repeat else {
+        return native_conflict(plan);
+    };
+    let mut matching = plan.iter().filter(|row| {
+        row.compile_key == repeat.compile_key
+            && row.kind != stow_types::artifact::ArtifactKind::BuildScript
+    });
+    let row = matching
+        .next()
+        .ok_or_else(|| stow_types::stow_error!("missing repeated library"))?;
+    validated_inputs(row.native.as_ref())?;
+    validated_inputs(Some(&repeat.native))?;
+    let conflict = InputConflict {
+        captures: [row, row],
+        repeat: Some(repeat),
+    };
+    if matching.next().is_some() || conflict.witness().is_none() {
+        return Err(stow_types::stow_error!(
+            "ambiguous or unproven repeated input"
+        ));
+    }
+    Ok(Some(conflict))
+}
+
+pub fn native_conflict(
+    plan: &[PlannedArtifact],
+) -> stow_types::error::Result<Option<InputConflict<'_>>> {
+    let mut conflict = None;
     let mut generated = BTreeMap::new();
     let mut by_key = BTreeMap::new();
     for artifact in plan {
         if artifact.kind != stow_types::artifact::ArtifactKind::BuildScript {
-            let files = artifact
-                .native
-                .as_ref()
-                .map_or(&[][..], |n| n.out_dir_files.as_slice());
-            validate_generated_files(files)?;
-            let archives = artifact
-                .native
-                .as_ref()
-                .map_or(&[][..], |n| n.static_libs.as_slice());
-            let mut names = BTreeSet::new();
-            for lib in archives {
-                if lib.name.is_empty()
-                    || lib.name.contains(['/', '\\', ':'])
-                    || !names.insert(&lib.name)
-                    || !valid_sha256(&lib.bytes_sha256)
-                {
-                    return Err(stow_types::stow_error!(
-                        "invalid or duplicate native archive {:?}",
-                        lib.name
-                    ));
-                }
-            }
+            let (files, archives) = validated_inputs(artifact.native.as_ref())?;
             // Native and explicit target builds can run the script under
             // different profiles. Check and build must agree within each
             // invocation, and a shared artifact participates in both.
-            let inputs = (files, archives);
-            let same_key_conflict = by_key
-                .insert(&artifact.compile_key, inputs)
-                .is_some_and(|prior| prior != inputs);
-            if same_key_conflict
-                || artifact
-                    .unit_shape
-                    .invocation_shapes(artifact.shared_invocations)
-                    .any(|shape| {
-                        let unit = (
-                            &artifact.crate_name,
-                            &artifact.crate_version,
-                            &artifact.target,
-                            shape.side,
-                            shape.invocation,
-                        );
-                        generated
-                            .insert(unit, inputs)
-                            .is_some_and(|prior| prior != inputs)
-                    })
-            {
-                return Err(stow_types::stow_error!(
-                    "unshareable node {}: generated inputs differ between captures",
-                    task.task_id
-                ));
+            let current = ((files, archives), artifact);
+            let same_key = by_key.insert(&artifact.compile_key, current);
+            let shapes = artifact
+                .unit_shape
+                .invocation_shapes(artifact.shared_invocations);
+            let repeats = shapes.filter_map(|shape| {
+                let unit = (
+                    &artifact.crate_name,
+                    &artifact.crate_version,
+                    &artifact.target,
+                    shape.side,
+                    shape.invocation,
+                );
+                generated.insert(unit, current)
+            });
+            for (inputs, prior) in same_key.into_iter().chain(repeats) {
+                if inputs != current.0 && conflict.is_none() {
+                    // Select the same archive before staging, verifying and
+                    // signing, even if each phase listed its libraries differently.
+                    let mut captures = [prior, artifact];
+                    captures.sort_by_key(|p| p.unit_shape.kind);
+                    conflict = Some(InputConflict {
+                        captures,
+                        repeat: None,
+                    });
+                }
             }
         }
     }
-    Ok(())
+    Ok(conflict)
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -96,7 +297,7 @@ fn validate_generated_files(
     for file in files {
         let path = file.relative_path.as_str();
         if previous.is_some_and(|name| name >= path)
-            || path.contains(['\\', ':'])
+            || path.contains(['\\', ':', '\0'])
             || path
                 .split('/')
                 .any(|component| matches!(component, "" | "." | ".."))
@@ -444,23 +645,7 @@ fn validate_program_claims(
                 program.node.crate_name
             ));
         }
-        if !program.node.host_side
-            || program.unit_shape.side != stow_types::public_cache::UnitSide::Host
-            || program.unit_shape.kind != stow_types::public_cache::UnitKind::Linked
-        {
-            return Err(stow_types::stow_error!(
-                "local program {} must be a linked host proc macro",
-                program.node.crate_name
-            ));
-        }
-        if stow_types::public_cache::stable_c_metadata_for_compile_key(&program.compile_key)?
-            != program.c_metadata.as_str()
-        {
-            return Err(stow_types::stow_error!(
-                "local program {} has inconsistent compile identity",
-                program.node.crate_name
-            ));
-        }
+        program.verified_task_id()?;
     }
     for program in &programs.completed {
         if program.node != task.task_node_identity()
@@ -1217,6 +1402,14 @@ pub mod tests {
         };
         validate_plan(&task, &task, &[], &closure, &[], &[], &programs)
             .expect("completed host macro needs no downloadable bundle");
+        let remote = stow_types::records::BuildRecords::default();
+        let local = stow_types::records::BuildRecords {
+            local_programs: programs.completed.clone(),
+            ..Default::default()
+        };
+        assert!(crate::repack::can_repack([&remote]));
+        assert!(!crate::repack::can_repack([&local, &remote]));
+        assert!(!crate::repack::can_repack([&remote, &local]));
         programs.completed[0].unit_shape.side = UnitSide::Target;
         assert!(
             validate_plan(&task, &task, &[], &closure, &[], &[], &programs)
@@ -2031,6 +2224,7 @@ pub mod tests {
             .map(|artifact| (artifact.oci_reference.clone(), None))
             .collect();
         stow_types::records::BuildRecords {
+            local_build: None,
             artifacts: stow_types::upload_plan::build_artifact_records(plan, &coordinates, &floors)
                 .expect("records"),
             local_programs: Vec::new(),

@@ -22,6 +22,10 @@ use stow_types::capture::{
 /// record can never masquerade as a complete scan.
 #[derive(Debug, serde::Serialize)]
 pub struct ScanReport {
+    /// A second observation of a planned key, never another publishable artifact.
+    pub repeat: Option<RepeatedInput>,
+    /// A second phase produced different metadata for the same unit.
+    pub metadata_repeat: Option<MetadataRepeat>,
     /// Completed local programs and signed dependencies compiled locally.
     pub programs: ProgramClaims,
     /// Restorable rustc-unit records the host collector delivered.
@@ -34,6 +38,33 @@ pub struct ScanReport {
     /// publish stage requires the signed index to vouch for every claim
     /// before it counts toward closure coverage.
     pub consumed: Vec<ConsumedArtifact>,
+}
+
+/// The identity and dependencies of the original stay in the unique plan
+/// row. Only the observed inputs differ. Paths are local to the builder.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatedInput {
+    pub compile_key: String,
+    pub invocation: stow_types::public_cache::UnitInvocation,
+    pub native: NativeArtifacts,
+    #[serde(skip)]
+    pub generated_dir: Option<PathBuf>,
+    #[serde(skip)]
+    pub native_archives: BTreeMap<String, PathBuf>,
+}
+
+/// Both captures have the same stable metadata file name. Only the
+/// second file needs to travel separately from the planned output.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataRepeat {
+    pub compile_key: String,
+    pub invocation: stow_types::public_cache::UnitInvocation,
+    pub original: String,
+    pub repeated: String,
+    #[serde(skip)]
+    pub source: PathBuf,
 }
 
 /// Program identities carried across the build/publish boundary.
@@ -202,6 +233,8 @@ pub async fn scan_artifacts(
     // can be treated as one unit's captures.
     verify_rlib_pairs_agree(&selected.rlib_pairs).await?;
     let plan_eligible_captures = restorable_captures - selected.absorbed_duplicates;
+    let repeat = selected.repeat;
+    let metadata_repeat = selected.metadata_repeat;
     let selected = selected.artifacts;
     let consumed_captures = collect_consumed_captures(
         &built.staged,
@@ -260,8 +293,8 @@ pub async fn scan_artifacts(
     // One artifact per restorable record is the completeness invariant the
     // whole scan exists to keep: every path that could drop one is an error
     // above, so reaching a different count is a bug in this file, not data.
-    // The one deliberate exclusion is the proven-identical same-unit
-    // captures a unit leaves in several phases.
+    // Repeated observations of one key contribute one plan entry, even
+    // when the second observation prevents publication.
     if artifacts.len()
         + programs
             .completed
@@ -277,7 +310,24 @@ pub async fn scan_artifacts(
             artifacts.len()
         ));
     }
-    for artifact in &mut artifacts {
+    sort_artifacts(&mut artifacts);
+    let consumed = consumed_captures
+        .into_iter()
+        .map(|capture| capture.artifact)
+        .collect();
+
+    Ok(ScanReport {
+        repeat,
+        metadata_repeat,
+        programs,
+        restorable_captures,
+        artifacts,
+        consumed,
+    })
+}
+
+fn sort_artifacts(artifacts: &mut [ScannedArtifact]) {
+    for artifact in artifacts.iter_mut() {
         artifact
             .outputs
             .sort_by(|left, right| left.path.cmp(&right.path));
@@ -288,18 +338,6 @@ pub async fn scan_artifacts(
             .then(left.c_metadata.cmp(&right.c_metadata))
             .then(left.kind.as_str().cmp(right.kind.as_str()))
     });
-
-    let consumed = consumed_captures
-        .into_iter()
-        .map(|capture| capture.artifact)
-        .collect();
-
-    Ok(ScanReport {
-        programs,
-        restorable_captures,
-        artifacts,
-        consumed,
-    })
 }
 
 async fn plan_selected(
@@ -375,9 +413,34 @@ async fn verify_output_digests<'a>(
     records: impl Iterator<Item = &'a CapturedRustcArtifact>,
 ) -> stow_types::error::Result<()> {
     for artifact in records {
+        let directory = if let Some(out) = &artifact.build_script_out_dir
+            && !artifact.nonrelocatable_program
+            && !artifact.consumed
+        {
+            let path = out.clone();
+            Some(smol::unblock(move || stow_cli::build_consume::OutputDirectory::new(&path)).await)
+        } else {
+            None
+        };
         for output in &artifact.outputs {
             let source_path = output.snapshot_path.as_ref().unwrap_or(&output.path);
-            read_verified_output(source_path, &output.sha256, &artifact.crate_name).await?;
+            let bytes =
+                read_verified_output(source_path, &output.sha256, &artifact.crate_name).await?;
+            if directory
+                .as_ref()
+                .is_some_and(|dir| dir.embedded_in(&bytes))
+                && (artifact.is_build_script()
+                    || artifact
+                        .package
+                        .as_deref()
+                        .and_then(|package| crate::embedded::directory_digest(package, &bytes))
+                        .is_none())
+            {
+                return Err(stow_types::stow_error!(
+                    "unshareable output for {} contains its build-script OUT_DIR",
+                    artifact.crate_name
+                ));
+            }
         }
     }
     Ok(())
@@ -435,12 +498,7 @@ const RLIB_PAIR_CONCURRENCY: usize = 8;
 /// digests differed between two captures merged as one unit. Each file
 /// must still match its recorded digest — a rewritten file fails with
 /// the same error [`verify_output_digests`] produces — and the archives
-/// must agree on what rustc wrote (`lib.rmeta` and every `*.rcgu.o`, in
-/// order) and on how many members the build script's native objects
-/// contributed, whose names and bytes are free to differ because they
-/// record where and when their own compiler ran (stow#719). A pair
-/// that disagrees was never one unit: the merge fails as the duplicate
-/// identity it is.
+/// must agree on every member, including bundled native objects.
 async fn verify_rlib_pairs_agree(pairs: &[RlibPair]) -> stow_types::error::Result<()> {
     let mut checks = futures_util::stream::iter(pairs)
         .map(verify_rlib_pair)
@@ -459,7 +517,7 @@ async fn verify_rlib_pair(pair: &RlibPair) -> stow_types::error::Result<()> {
         read_verified_output(&pair.right_path, &pair.right_sha256, &pair.crate_name),
     )
     .await?;
-    crate::rlib_members::same_rustc_members(&left, &right).map_err(|disagreement| {
+    crate::rlib_members::same_members(&left, &right).map_err(|disagreement| {
         stow_types::stow_error!(
             "dep_scan captured two different restorable artifacts for {} — rlib {} and rlib {} disagree: {} — a duplicate identity means a forged or colliding record",
             pair.crate_name,
@@ -486,6 +544,8 @@ fn select_captured_artifacts(
 ) -> stow_types::error::Result<SelectedCaptures> {
     let mut selected =
         BTreeMap::<(String, String, String, String), SelectedCapturedArtifact>::new();
+    let mut repeat = None;
+    let mut metadata_repeat = None;
     let mut absorbed_duplicates = 0usize;
     let mut rlib_pairs = Vec::new();
     for captured in captured_artifacts {
@@ -541,6 +601,14 @@ fn select_captured_artifacts(
         };
         match select_captured_artifact(&mut selected, key, candidate, host_target)? {
             Selection::Selected => {}
+            Selection::Metadata(peer) => {
+                metadata_repeat.get_or_insert(*peer);
+                absorbed_duplicates += 1;
+            }
+            Selection::Conflict(input) => {
+                repeat.get_or_insert(*input);
+                absorbed_duplicates += 1;
+            }
             Selection::Merged(pairs) => {
                 absorbed_duplicates += 1;
                 rlib_pairs.extend(pairs);
@@ -548,6 +616,8 @@ fn select_captured_artifacts(
         }
     }
     Ok(SelectedCaptures {
+        repeat,
+        metadata_repeat,
         artifacts: selected.into_values().collect(),
         absorbed_duplicates,
         rlib_pairs,
@@ -560,20 +630,17 @@ fn select_captured_artifacts(
 /// pairs those merges left pending.
 #[derive(Debug)]
 struct SelectedCaptures {
+    metadata_repeat: Option<MetadataRepeat>,
+    repeat: Option<RepeatedInput>,
     artifacts: Vec<SelectedCapturedArtifact>,
     absorbed_duplicates: usize,
-    /// rlib output pairs whose recorded digests differed between two
-    /// captures merged as one unit — a build script's native objects
-    /// record where and when their compiler ran, so the digest cannot
-    /// rule (stow#719); [`verify_rlib_pairs_agree`] compares what rustc
-    /// itself wrote into the archives.
+    /// Rlib pairs that still require comparison after verifying their digests.
     rlib_pairs: Vec<RlibPair>,
 }
 
 /// One pair of rlib outputs — one file per capture — whose recorded
 /// digests differed between two records merged as the same unit.
-/// [`verify_rlib_pairs_agree`] settles the pair on what rustc itself
-/// wrote into the archives.
+/// [`verify_rlib_pairs_agree`] checks all archive members.
 #[derive(Debug)]
 struct RlibPair {
     /// The crate both records claim, for errors.
@@ -592,6 +659,9 @@ struct RlibPair {
 /// What [`select_captured_artifact`] decided for one candidate.
 #[derive(Debug)]
 enum Selection {
+    /// The unit cannot publish. Require both inputs at the stage boundary.
+    Conflict(Box<RepeatedInput>),
+    Metadata(Box<MetadataRepeat>),
     /// No record held the key — the candidate was selected as-is.
     Selected,
     /// The candidate is another capture of the unit already selected
@@ -627,8 +697,7 @@ fn select_captured_artifact(
     // anything else is a collision and aborts the scan, with both
     // records in the error so the field that tells them apart is on
     // the page.
-    let rlib_pairs = match same_captured_unit(&existing.captured, &candidate.captured, host_target)
-    {
+    let outcome = match same_captured_unit(&existing.captured, &candidate.captured, host_target) {
         Ok(pairs) => pairs,
         Err(reason) => {
             return Err(stow_types::stow_error!(
@@ -646,11 +715,9 @@ fn select_captured_artifact(
             ));
         }
     };
-    // The first capture survives: both records carry the same stable
-    // identity a client resolves the crate by, and outputs that are the
-    // same modulo directory — modulo, for rlib pairs the check still
-    // owes, the native members a build script's compile wrote
-    // per-phase. The dropped half's output paths stay resolvable as
+    // Only the first capture enters the plan. A conflict requires a
+    // separate proof and can never supply a published output.
+    // The dropped half's output paths stay resolvable as
     // aliases, so a dependent whose `--extern` names the other phase's
     // `deps` dir still finds its owner.
     existing.shared_invocations |= candidate.shared_invocations
@@ -667,7 +734,7 @@ fn select_captured_artifact(
             .cloned()
             .chain(dropped_output_paths),
     );
-    Ok(Selection::Merged(rlib_pairs))
+    Ok(outcome)
 }
 
 /// Whether two records are captures of the same rustc unit — the same
@@ -685,21 +752,13 @@ fn select_captured_artifact(
 /// same files modulo the directory they were written to and, for the
 /// alias, modulo the name cargo asked for. Anything else is a collision.
 ///
-/// All of that is record-level; the one thing a record cannot vouch for
-/// is an rlib's bytes. The archive bundles the build script's native
-/// objects, and those record where and when their own compiler ran
-/// (stow#719), so the same unit honestly produces different rlib
-/// digests per phase — a digest mismatch defers rather than rules. What
-/// proves the unit is the archives' agreement on what rustc itself
-/// wrote, so the function hands back the pairs whose digests differed
-/// for [`verify_rlib_pairs_agree`] to settle, while
-/// `verify_output_digests` still re-hashes the surviving record's
-/// outputs before anything is planned.
+/// An rlib digest difference defers the decision to [`verify_rlib_pairs_agree`].
+/// Both files must still match their capture digests.
 fn same_captured_unit(
     left: &CapturedRustcArtifact,
     right: &CapturedRustcArtifact,
     host_target: &str,
-) -> Result<Vec<RlibPair>, &'static str> {
+) -> Result<Selection, &'static str> {
     let same_unit = left.crate_name == right.crate_name
         && left.crate_version == right.crate_version
         && left.package == right.package
@@ -710,7 +769,6 @@ fn same_captured_unit(
         && left.crate_types == right.crate_types
         && left.target.as_deref().unwrap_or(host_target)
             == right.target.as_deref().unwrap_or(host_target)
-        && left.native == right.native
         && left.env_deps == right.env_deps
         && left.compile_key == right.compile_key
         && left.extra_filename == right.extra_filename
@@ -719,7 +777,115 @@ fn same_captured_unit(
     if !same_unit {
         return Err("compiler inputs differ");
     }
-    captured_outputs_match(left, right)
+    if left.native != right.native {
+        let (Some(first), Some(second), Some(invocation)) =
+            (&left.native, &right.native, right.invocation)
+        else {
+            return Err("incomplete repeated inputs");
+        };
+        if left.invocation.is_none()
+            || left.target_dir == right.target_dir
+            || crate::validate::witness(first, second).is_none()
+        {
+            return Err("unverifiable repeated inputs");
+        }
+        return Ok(Selection::Conflict(Box::new(RepeatedInput {
+            compile_key: right.compile_key.clone(),
+            invocation,
+            native: second.clone(),
+            generated_dir: right.build_script_out_dir.clone(),
+            native_archives: right.native_archives.clone(),
+        })));
+    }
+    if let Some(peer) = metadata_conflict(left, right) {
+        return Ok(Selection::Metadata(Box::new(peer)));
+    }
+    captured_outputs_match(left, right).map(Selection::Merged)
+}
+
+/// The scan merges repeats only after comparing inputs and outputs.
+/// First require that each requested phase supplied the same library key.
+/// A missing second capture cannot count as evidence of stability.
+pub fn require_metadata_repeat(
+    task: &BuildTaskPayload,
+    captures: &[CapturedRustcArtifact],
+    original: &Path,
+    repeat: &Path,
+) -> stow_types::error::Result<()> {
+    let version = task.version.to_string();
+    let key = |dir: &Path| {
+        let mut records = captures.iter().filter(|record| {
+            record.target_dir == dir
+                && record.restorable
+                && !record.consumed
+                && record.package.as_deref() == Some(task.crate_name.as_str())
+                && record.crate_version.as_deref() == Some(version.as_str())
+                && !record.is_build_script()
+                && record.emit.iter().any(|e| e == "metadata")
+                && !record.emit.iter().any(|e| e == "link")
+        });
+        let first = records.next()?;
+        stable_metadata(first)?;
+        records
+            .next()
+            .is_none()
+            .then_some((&first.compile_key, &first.emit, first.invocation?))
+    };
+    let expected = key(original);
+    if expected.is_none() || expected != key(repeat) {
+        return Err(stow_types::stow_error!(
+            "missing or mismatched Rust metadata replay for {}",
+            task.task_id
+        ));
+    }
+    Ok(())
+}
+
+fn stable_metadata(record: &CapturedRustcArtifact) -> Option<&CapturedRustcOutput> {
+    let mut metadata = record
+        .outputs
+        .iter()
+        .filter(|out| out.kind == CapturedRustcOutputKind::Rmeta);
+    let mut stable = metadata
+        .clone()
+        .filter(|out| stable_output_name(record, out).is_some());
+    let first = stable.next()?;
+    // A disagreement between a file and its Cargo alias in one capture
+    // cannot demonstrate a difference between two compiles.
+    (stable.next().is_none() && metadata.all(|out| out.sha256 == first.sha256)).then_some(first)
+}
+
+// Called only after comparing the complete compiler and native inputs.
+// A duplicate report in the same phase must still fail as a collision.
+fn metadata_conflict(
+    left: &CapturedRustcArtifact,
+    right: &CapturedRustcArtifact,
+) -> Option<MetadataRepeat> {
+    let invocation = right.invocation?;
+    if left.invocation != Some(invocation)
+        || left.target_dir == right.target_dir
+        || left.emit != right.emit
+        || !left.emit.iter().any(|e| e == "metadata")
+        || left.is_build_script()
+        || left.nonrelocatable_program
+        || left.consumed
+        || right.consumed
+    {
+        return None;
+    }
+    let first = stable_metadata(left)?;
+    let peer = stable_metadata(right)?;
+    if first.sha256 == peer.sha256 || first.path.file_name() != peer.path.file_name() {
+        return None;
+    }
+    paired_outputs(left, right).ok()?;
+    Some(MetadataRepeat {
+        compile_key: left.compile_key.clone(),
+        invocation,
+        original: first.sha256.clone(),
+        repeated: peer.sha256.clone(),
+        source: peer.snapshot_path.as_ref().unwrap_or(&peer.path).clone(),
+    })
 }
 
 /// Dependency identities equal modulo the directory each capture's
@@ -746,30 +912,10 @@ fn same_dependency_identities(
     identities(left) == identities(right)
 }
 
-/// Whether two records describe the same outputs written to different
-/// directories: the same kind per output, and the same file name for the
-/// stable-named outputs — the alias cargo originally asked for is
-/// compared by kind and digest alone, since its name is cargo's
-/// per-invocation unit hash rather than the unit's (stow#692). An rmeta's
-/// recorded digest must match outright — metadata carries nothing
-/// path-dependent — while a dynamic library is exempt entirely, because
-/// the linker writes the path it was produced at into the file (the
-/// Mach-O install name, and on MSVC the sibling .pdb path in the PE
-/// debug directory), so the same module legitimately hashes differently
-/// per output directory. An rlib sits between those poles: the archive
-/// bundles the build script's native objects, and those record where
-/// and when their own compiler ran (stow#719), so a differing rlib
-/// digest is deferred, not ruled on — the pair is returned for the
-/// member-level check to settle. Snapshot paths are excluded — they are
-/// per-capture temp names.
-///
-/// Returns the reason when records are different units by what they
-/// carry, else one [`RlibPair`] per rlib output pair whose recorded
-/// digests differ — empty when every digest matched.
-fn captured_outputs_match(
-    left: &CapturedRustcArtifact,
-    right: &CapturedRustcArtifact,
-) -> Result<Vec<RlibPair>, &'static str> {
+fn paired_outputs<'a>(
+    left: &'a CapturedRustcArtifact,
+    right: &'a CapturedRustcArtifact,
+) -> Result<Vec<(&'a CapturedRustcOutput, &'a CapturedRustcOutput)>, &'static str> {
     fn by_kind_and_stable_name(record: &CapturedRustcArtifact) -> Vec<&CapturedRustcOutput> {
         let mut outputs = record.outputs.iter().collect::<Vec<_>>();
         outputs.sort_by(|a, b| {
@@ -784,21 +930,41 @@ fn captured_outputs_match(
     if left_outputs.len() != right_outputs.len() {
         return Err("output sets differ");
     }
-    let mut rlib_pairs = Vec::new();
-    for (output, peer) in left_outputs.iter().zip(&right_outputs) {
+    let pairs = left_outputs
+        .into_iter()
+        .zip(right_outputs)
+        .collect::<Vec<_>>();
+    for (output, peer) in &pairs {
         if output.kind != peer.kind
             || stable_output_name(left, output) != stable_output_name(right, peer)
         {
             return Err("output sets differ");
         }
+    }
+    Ok(pairs)
+}
+
+/// Whether two records describe the same outputs written to different
+/// directories: the same kind per output, and the same file name for the
+/// stable-named outputs — the alias cargo originally asked for is
+/// compared by kind and digest alone, since its name is cargo's
+/// per-invocation unit hash rather than the unit's (stow#692).
+/// Linked programs and libraries must match by digest. Output directories
+/// can differ without making different bytes interchangeable. Only rlibs
+/// get a second comparison, by archive member. Snapshot paths are per
+/// capture and do not identify an output.
+///
+/// Returns the reason when records are different units by what they
+/// carry, else one [`RlibPair`] per rlib output pair whose recorded
+/// digests differ — empty when every digest matched.
+fn captured_outputs_match(
+    left: &CapturedRustcArtifact,
+    right: &CapturedRustcArtifact,
+) -> Result<Vec<RlibPair>, &'static str> {
+    let mut rlib_pairs = Vec::new();
+    for (output, peer) in paired_outputs(left, right)? {
         match output.kind {
-            // The linker wrote the output path into the file; digest
-            // equality is not the rule.
-            CapturedRustcOutputKind::DynamicLibrary
-            | CapturedRustcOutputKind::Cdylib
-            | CapturedRustcOutputKind::Executable => {}
-            // The digest can only differ through the native members a
-            // build script archived — the member-level check decides.
+            // Archive packaging may differ while every member agrees.
             CapturedRustcOutputKind::Rlib if output.sha256 != peer.sha256 => {
                 rlib_pairs.push(RlibPair {
                     crate_name: left.crate_name.clone(),
@@ -1361,6 +1527,8 @@ async fn build_scanned_artifact(
         // the emit set's link membership.
         unit_shape: unit_shape(task, artifact)?,
         shared_invocations: artifact.shared_invocations,
+        generated_dir: artifact.captured.build_script_out_dir.clone(),
+        native_archives: artifact.captured.native_archives.clone(),
         native: artifact.captured.native.clone(),
         env_deps: artifact.captured.env_deps.clone(),
     })
@@ -2056,6 +2224,10 @@ pub struct ScannedArtifact {
     pub unit_shape: stow_types::public_cache::UnitShape,
     /// Verified captures covered both outer Cargo invocations.
     pub shared_invocations: bool,
+    #[serde(skip)]
+    pub generated_dir: Option<PathBuf>,
+    #[serde(skip)]
+    pub native_archives: std::collections::BTreeMap<String, PathBuf>,
     pub native: Option<NativeArtifacts>,
     /// All `# env-dep:` environment-variable dependencies recorded in rustc's
     /// `.d` dep-info (excluding ephemeral `OUT_DIR`).
@@ -2227,10 +2399,30 @@ mod tests {
         );
     }
 
-    /// Two captures of one proc-macro unit, one per phase `CARGO_TARGET_DIR`:
-    /// the only output is a dylib, whose bytes legitimately differ because
-    /// the linker writes the output path (and on MSVC the .pdb path) into
-    /// it — so the digests differ and the records still merge.
+    #[test]
+    fn linked_outputs_with_different_digests_cannot_share_an_identity() {
+        for kind in [
+            CapturedRustcOutputKind::DynamicLibrary,
+            CapturedRustcOutputKind::Cdylib,
+            CapturedRustcOutputKind::Executable,
+        ] {
+            let mut left = dylib_capture("check/probe", "check", &"ab".repeat(32));
+            left.outputs[0].kind = kind;
+            let mut right = left.clone();
+            right.outputs[0].path = PathBuf::from("build/probe");
+            assert!(
+                super::captured_outputs_match(&left, &right)
+                    .unwrap()
+                    .is_empty()
+            );
+            right.outputs[0].sha256 = "cd".repeat(32);
+            assert!(matches!(
+                super::captured_outputs_match(&left, &right),
+                Err("output digests differ")
+            ));
+        }
+    }
+
     #[test]
     fn same_unit_dylib_captures_from_different_phase_dirs_merge() {
         let key = (
@@ -2264,7 +2456,7 @@ mod tests {
             captured: dylib_capture(
                 "/tmp/workspace/target-build/debug/deps/libequator_macro-0c5856ca18b3a9e0.dylib",
                 "/tmp/workspace/target-build/debug/deps",
-                &"ef".repeat(32),
+                &"cd".repeat(32),
             ),
             dependency_aliases: Vec::new(),
             shared_invocations: false,
@@ -2319,9 +2511,45 @@ mod tests {
             package: None,
             nonrelocatable_program: false,
             native: None,
+            native_archives: std::collections::BTreeMap::new(),
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
+    }
+
+    #[test]
+    fn separate_phases_can_witness_divergent_metadata_only_for_the_same_unit() {
+        let mut first = captured("demo", "0123456789abcdef", "first/debug/deps");
+        first.target_dir = "first".into();
+        first.compile_key = "a".repeat(64);
+        first.emit.push("metadata".into());
+        let mut second = first.clone();
+        second.target_dir = "second".into();
+        second.outputs[0].path = PathBuf::from("second/debug/deps/libdemo-0123456789abcdef.rmeta");
+        second.outputs[0].snapshot_path = Some("snapshot".into());
+        second.outputs[0].sha256 = "b".repeat(64);
+        let compare = |row| super::same_captured_unit(&first, row, "aarch64-apple-darwin");
+        let Selection::Metadata(peer) = compare(&second).unwrap() else {
+            panic!("missing evidence")
+        };
+        assert_eq!(peer.source, PathBuf::from("snapshot"));
+        assert_eq!(peer.original, first.outputs[0].sha256);
+        assert_eq!(peer.repeated, second.outputs[0].sha256);
+        let mut alias = second.clone();
+        alias.outputs.push(first.outputs[0].clone());
+        assert!(compare(&alias).is_err());
+        let mut missing = second.clone();
+        let mut sibling = first.outputs[0].clone();
+        sibling.kind = CapturedRustcOutputKind::Rlib;
+        sibling.path.set_extension("rlib");
+        missing.outputs.push(sibling);
+        assert!(compare(&missing).is_err());
+        let mut other = second.clone();
+        other.compile_key = "c".repeat(64);
+        assert!(compare(&other).is_err());
+        let mut same_phase = second.clone();
+        same_phase.target_dir.clone_from(&first.target_dir);
+        assert!(compare(&same_phase).is_err());
     }
 
     #[test]
@@ -2552,6 +2780,37 @@ mod tests {
         let error = select_captured_artifact(&mut selected, key, second, "aarch64-apple-darwin")
             .expect_err("a different compile key under one key must fail");
         assert!(error.to_string().contains("duplicate identity"), "{error}");
+    }
+
+    #[test]
+    fn repeated_unit_requires_distinct_phases_and_contradictory_bytes() {
+        use stow_types::artifact::{NativeArtifacts, OutDirFile};
+        let capture = |phase, digit: &str| {
+            let mut row = psm_capture(phase, "8e5bdc87bc91e8f0");
+            row.native = Some(NativeArtifacts {
+                static_libs: vec![],
+                cargo_directives: vec![],
+                dep_env_vars: BTreeMap::new(),
+                original_out_dir: PathBuf::new(),
+                out_dir_files: vec![OutDirFile {
+                    relative_path: "input.rs".into(),
+                    sha256: digit.repeat(64),
+                }],
+            });
+            row
+        };
+        let first = capture("check", "1");
+        let mut second = capture("build", "2");
+        let select = |other: &CapturedRustcArtifact| {
+            super::same_captured_unit(&first, other, "aarch64-apple-darwin")
+        };
+        assert!(matches!(select(&second), Ok(Selection::Conflict(_))));
+        assert!(select(&capture("check", "2")).is_err());
+        second.native.as_mut().unwrap().out_dir_files[0].relative_path = "different".into();
+        assert!(select(&second).is_err());
+        second = capture("build", "2");
+        second.features.insert("other".into());
+        assert!(select(&second).is_err());
     }
 
     /// stow#692: two captures of one host-side unit — the `psm 0.1.24`
@@ -2927,10 +3186,8 @@ mod tests {
         assert_eq!(names(&build_unit), names(&shared));
     }
 
-    /// One build script compiled under the native and the `--target`
-    /// spelling is one host-keyed artifact: the spelling is no part of
-    /// its identity, and its executable's digest — the linker writes
-    /// paths into it — never separates the two.
+    /// Native and explicit invocations may share a host script only when
+    /// they produced the same executable.
     #[test]
     fn a_build_script_compiled_under_both_spellings_is_one_artifact() {
         let mut index = super::PackageIndex::new();
@@ -2950,13 +3207,20 @@ mod tests {
             "/tmp/w/target-target",
             UnitInvocation::Target,
         );
-        // The linker wrote the output path into each image.
-        targeted.outputs[0].sha256 = "22".repeat(32);
-        targeted.outputs[1].sha256 = "22".repeat(32);
         native.outputs[0].path =
             PathBuf::from("/tmp/w/target-native/stable/build_script_build-aaaaaaaaaaaaaaaa");
         targeted.outputs[0].path =
             PathBuf::from("/tmp/w/target-target/stable/build_script_build-aaaaaaaaaaaaaaaa");
+
+        let mut different = targeted.clone();
+        for output in &mut different.outputs {
+            output.sha256 = "22".repeat(32);
+        }
+        let conflict =
+            select_captured_artifacts(&index, &[native.clone(), different], "aarch64-apple-darwin");
+        assert!(
+            matches!(conflict, Err(error) if error.to_string().contains("output digests differ"))
+        );
 
         let selected =
             select_captured_artifacts(&index, &[native, targeted], "aarch64-apple-darwin")
@@ -3669,6 +3933,7 @@ mod tests {
             package: None,
             nonrelocatable_program: false,
             native: None,
+            native_archives: std::collections::BTreeMap::new(),
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
@@ -4005,6 +4270,7 @@ mod tests {
             package: None,
             nonrelocatable_program: false,
             native: None,
+            native_archives: std::collections::BTreeMap::new(),
             env_deps: Vec::new(),
             cargo_bin_name: None,
         }
@@ -4054,11 +4320,41 @@ mod tests {
                 package: None,
                 nonrelocatable_program: false,
                 native: None,
+                native_archives: std::collections::BTreeMap::new(),
                 env_deps: Vec::new(),
                 cargo_bin_name: None,
             },
             dependency_aliases: Vec::new(),
             shared_invocations: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_verification_refuses_untracked_output_directory_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("build/script/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let output = root.path().join("libdemo.rlib");
+        let text = out.to_str().unwrap();
+        for bytes in [
+            text.as_bytes().to_vec(),
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        ] {
+            std::fs::write(&output, &bytes).unwrap();
+            let mut selected = selected_with_output(
+                output.clone(),
+                None,
+                hex::encode(sha2::Sha256::digest(&bytes)),
+            );
+            selected.captured.build_script_out_dir = Some(out.clone());
+            assert_eq!(
+                selected.captured.env_deps,
+                [] as [stow_types::rustc::EnvDep; 0]
+            );
+            let err = super::verify_output_digests(std::iter::once(&selected.captured))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("OUT_DIR"));
         }
     }
 
@@ -4159,12 +4455,8 @@ mod tests {
         }
     }
 
-    /// stow#719: two captures of one unit's rlib whose archives differ
-    /// only in the native member a build script bundled — different
-    /// bytes and a different name, as a second phase's `OUT_DIR`
-    /// produces — verify as the same unit.
     #[test]
-    fn rlib_pairs_differing_only_in_native_members_verify() {
+    fn rlib_pairs_differing_only_in_native_members_fail() {
         smol::block_on(async {
             let tempdir = tempfile::tempdir().expect("tempdir");
             let left = tempdir.path().join("libpsm-check.rlib");
@@ -4177,7 +4469,7 @@ mod tests {
             let right_bytes = crate::object_arch::gnu_archive(&[
                 ("lib.rmeta", b"metadata"),
                 ("psm-cc065d16221ef4be.psm.0.rcgu.o", b"codegen object"),
-                ("/tmp/two/out/psm.o", b"native object two"),
+                ("/tmp/one/out/psm.o", b"native object two"),
             ]);
             std::fs::write(&left, &left_bytes).expect("write left rlib");
             std::fs::write(&right, &right_bytes).expect("write right rlib");
@@ -4190,7 +4482,7 @@ mod tests {
                 &right_bytes,
             )])
             .await
-            .expect("archives differing only in a native member agree");
+            .expect_err("a changed native member is a different output");
         });
     }
 

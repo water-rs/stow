@@ -26,7 +26,7 @@ use stow_types::identity::{
 };
 use stow_types::index::ArtifactIndexRow;
 use stow_types::public_cache::{UnitSide, stable_c_metadata_for_compile_key};
-use stow_types::task_graph::{DigestEntry, TaskNodeIdentity, shared_dependency_identities};
+use stow_types::task_graph::{DigestEntry, TaskNodeIdentity, shared_task_graph};
 use stow_types::versioning::is_semver_compatible_upgrade;
 
 use crate::fetch::SemanticFetchRequest;
@@ -112,8 +112,9 @@ pub struct PrefetchArtifactRow {
 /// the verified index slice. Misses are not turned into enqueue requests
 /// here — the caller posts the graph to `/api/v1/admissions` and the edge
 /// re-derives the enqueue set against its own catalog.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct GraphAnalysis {
+    pub(crate) local_units: crate::unit_node::LocalUnits,
     /// Per-entry analysis rows, one per requested [`DependencyGraphEntry`].
     pub entries: Vec<AnalysisEntry>,
     /// Packages in the transitive expansion that have full cache coverage.
@@ -130,29 +131,14 @@ pub struct GraphAnalysis {
 
 /// A library must be reusable even on hosts with no glibc requirement.
 #[must_use]
-pub fn row_servable_on_host(
-    row: &ArtifactIndexRow,
-    target: &str,
-    host_glibc: Option<GlibcVersion>,
-) -> bool {
-    row_refusal(row, target, host_glibc).is_none()
+pub fn row_servable_on_host(row: &ArtifactIndexRow, host_glibc: Option<GlibcVersion>) -> bool {
+    row_refusal(row, host_glibc).is_none()
 }
 
 pub fn row_refusal(
     row: &ArtifactIndexRow,
-    target: &str,
     host_glibc: Option<GlibcVersion>,
 ) -> Option<&'static str> {
-    if row.artifact_kind != stow_types::artifact::ArtifactKind::BuildScript
-        && let Some(reason) = stow_types::rustc::library_cache_exclusion(
-            row.crate_name.as_str(),
-            row.version.as_semver(),
-            row.features_json.features(),
-            target,
-        )
-    {
-        return Some(reason);
-    }
     match (row.min_glibc, host_glibc) {
         (Some(required), Some(host)) if required > host => {
             Some("artifact needs a newer glibc than this host")
@@ -277,6 +263,7 @@ pub fn analyze_dependency_graph(
         host_glibc,
         local_programs,
         &BTreeMap::new(),
+        &BTreeSet::new(),
     )
 }
 
@@ -292,18 +279,20 @@ pub fn analyze_dependency_graph_with_non_additive(
     host_glibc: Option<GlibcVersion>,
     local_programs: &[stow_types::records::LocalProcMacro],
     non_additive: &BTreeMap<(CrateName, Version), BTreeSet<String>>,
+    local_tasks: &BTreeSet<&str>,
 ) -> stow_types::error::Result<GraphAnalysis> {
-    if entries.is_empty() {
-        return Ok(GraphAnalysis {
-            entries: Vec::new(),
-            expanded_cached: 0,
-            expanded_total: 0,
-            prefetch_artifacts: Vec::new(),
-            inexact_keys: BTreeSet::new(),
-        });
+    if entries.is_empty() && expanded_entries.is_empty() {
+        return Ok(GraphAnalysis::default());
     }
 
-    let exact_graph = exact_graph_from_request(entries, expanded_entries, target, rustc_version)?;
+    let exact_graph = graph_with_evidence(
+        entries,
+        expanded_entries,
+        target,
+        rustc_version,
+        local_tasks,
+        local_programs,
+    )?;
 
     // The analysis entries' feature key is cargo's recorded feature
     // set — the same identity the expanded entries carry — while
@@ -388,12 +377,13 @@ pub fn analyze_dependency_graph_with_non_additive(
         rows,
         &rows_by_crate,
         &mut canonical_cache,
-        |row| row_servable_on_host(row, target, host_glibc),
+        |row| row_servable_on_host(row, host_glibc),
         local_programs,
         &non_additive_by_key,
     )?;
 
     Ok(GraphAnalysis {
+        local_units: exact_graph.local_units,
         entries: response_entries,
         expanded_cached: plan.expanded_cached,
         expanded_total: plan.expanded_total,
@@ -420,9 +410,7 @@ fn expanded_scheduler_plan<'a>(
         rows,
         rows_by_crate,
         canonical_cache,
-        &exact_graph.feature_json_by_key,
-        &exact_graph.dependency_identity_by_key,
-        &exact_graph.root_keys,
+        exact_graph,
         servable,
         local_programs,
         non_additive,
@@ -454,6 +442,7 @@ struct ExpandedSchedulerPlan {
 }
 
 struct ExactExpandedGraph {
+    local_units: crate::unit_node::LocalUnits,
     feature_json_by_key: BTreeMap<PackageKey, String>,
     root_keys: BTreeSet<PackageKey>,
     /// Each node's own Merkle dependency digest, resolved out of the
@@ -465,11 +454,47 @@ struct ExactExpandedGraph {
     dependency_identity_by_key: BTreeMap<PackageKey, DependencyIdentity>,
 }
 
+fn graph_with_evidence(
+    entries: &[DependencyGraphEntry],
+    expanded_entries: &[ResolvedDependencyGraphEntry],
+    target: &str,
+    rustc_version: &str,
+    local_tasks: &BTreeSet<&str>,
+    local_programs: &[stow_types::records::LocalProcMacro],
+) -> stow_types::error::Result<ExactExpandedGraph> {
+    if local_programs.is_empty() {
+        return exact_graph_from_request(
+            entries,
+            expanded_entries,
+            target,
+            rustc_version,
+            local_tasks,
+        );
+    }
+    let program_ids = local_programs
+        .iter()
+        .map(stow_types::records::LocalProcMacro::verified_task_id)
+        .collect::<stow_types::error::Result<Vec<_>>>()?;
+    let local_tasks = local_tasks
+        .iter()
+        .copied()
+        .chain(program_ids.iter().map(String::as_str))
+        .collect();
+    exact_graph_from_request(
+        entries,
+        expanded_entries,
+        target,
+        rustc_version,
+        &local_tasks,
+    )
+}
+
 fn exact_graph_from_request(
     roots: &[DependencyGraphEntry],
     expanded_entries: &[ResolvedDependencyGraphEntry],
     target: &str,
     rustc_version: &str,
+    local_tasks: &BTreeSet<&str>,
 ) -> stow_types::error::Result<ExactExpandedGraph> {
     if expanded_entries.is_empty() {
         return Err(stow_types::stow_error!(
@@ -532,11 +557,14 @@ fn exact_graph_from_request(
     // non-CI target has no slice that could serve the build, so
     // coverage stays vacuous rather than failing on the family's
     // missing host triple.
+    let mut local_units = BTreeSet::new();
     let dependency_identity_by_key = expanded_dependency_identities(
         expanded_entries,
         target,
         host_triple,
         &rustc_version_typed,
+        local_tasks,
+        &mut local_units,
     )?;
 
     for (package_key, dependency_keys) in &dependency_keys_by_key {
@@ -573,6 +601,7 @@ fn exact_graph_from_request(
     }
 
     Ok(ExactExpandedGraph {
+        local_units,
         feature_json_by_key,
         root_keys,
         dependency_identity_by_key,
@@ -595,6 +624,8 @@ fn expanded_dependency_identities(
     target: &str,
     host_triple: Option<&str>,
     rustc_version_typed: &WireRustcVersion,
+    local_tasks: &BTreeSet<&str>,
+    local_units: &mut crate::unit_node::LocalUnits,
 ) -> stow_types::error::Result<BTreeMap<PackageKey, DependencyIdentity>> {
     let mut dependency_identity_by_key = BTreeMap::<PackageKey, DependencyIdentity>::new();
     let Some(host_triple) = host_triple else {
@@ -627,9 +658,19 @@ fn expanded_dependency_identities(
             subgraph: &entry.dependency_subgraph,
         })
         .collect::<Vec<_>>();
-    let digests = shared_dependency_identities(&digest_entries)
+    let graph = shared_task_graph(&digest_entries)
         .map_err(|error| stow_types::stow_error!("dependency subgraphs do not resolve: {error}"))?;
-    for (entry, digest) in expanded_entries.iter().zip(digests) {
+    for i in graph.local_roots(local_tasks) {
+        let entry = &expanded_entries[i];
+        local_units.insert((
+            PackageKey {
+                crate_name: entry.crate_name.clone(),
+                version: entry.version.clone(),
+            },
+            entry.host_side,
+        ));
+    }
+    for (entry, digest) in expanded_entries.iter().zip(graph.root_digests()?) {
         let key = PackageKey {
             crate_name: entry.crate_name.clone(),
             version: entry.version.clone(),
@@ -658,15 +699,24 @@ fn cached_artifacts<'a>(
     rows: &'a [ArtifactIndexRow],
     rows_by_crate: &HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
-    feature_json_by_key: &BTreeMap<PackageKey, String>,
-    dependency_identity_by_key: &BTreeMap<PackageKey, DependencyIdentity>,
-    root_keys: &BTreeSet<PackageKey>,
+    graph: &ExactExpandedGraph,
     servable: impl Fn(&ArtifactIndexRow) -> bool,
     local_programs: &[stow_types::records::LocalProcMacro],
     non_additive: &BTreeMap<PackageKey, BTreeSet<String>>,
 ) -> stow_types::error::Result<CachedArtifacts> {
+    let ExactExpandedGraph {
+        feature_json_by_key,
+        dependency_identity_by_key,
+        root_keys,
+        local_units,
+    } = graph;
+    let local_targets = local_units
+        .iter()
+        .filter_map(|(key, host)| (!host).then_some(key))
+        .collect::<BTreeSet<_>>();
     let key_pairs = feature_json_by_key
         .iter()
+        .filter(|(key, _)| !local_targets.contains(*key))
         .map(|(key, features_json)| (key.clone(), features_json.clone()))
         .collect::<BTreeSet<_>>();
     if key_pairs.is_empty() {
@@ -1126,12 +1176,7 @@ fn build_local_program_tables<'a>(
     let mut rows = Vec::with_capacity(local_programs.len());
     let mut by_c_metadata = HashMap::<String, Vec<usize>>::new();
     for program in local_programs {
-        if stable_c_metadata_for_compile_key(&program.compile_key)? != program.c_metadata.as_str() {
-            return Err(stow_types::stow_error!(
-                "local proc macro {} has inconsistent compile identity",
-                program.node.crate_name
-            ));
-        }
+        program.verified_task_id()?;
         let idx = rows.len();
         by_c_metadata
             .entry(program.c_metadata.as_str().to_owned())
@@ -2006,7 +2051,7 @@ pub fn find_semantic_artifact<'a>(
                 &requested_version,
                 requested_features.as_deref(),
                 allowed_superset_c_metadatas,
-            ) && row_servable_on_host(row, &request.target, host_glibc)
+            ) && row_servable_on_host(row, host_glibc)
                 && emit_covers_request(&row.emit, &request.emit)
         })
         .collect::<Vec<_>>();
@@ -2222,6 +2267,7 @@ mod tests {
             ],
             TARGET,
             RUSTC,
+            &BTreeSet::new(),
         )
         .unwrap();
 
@@ -2406,7 +2452,11 @@ mod tests {
             dependency_c_metadata_json: macro_row.dependency_c_metadata_json.clone(),
             compile_key: macro_row.compile_key.clone(),
             c_metadata: macro_row.c_metadata.clone(),
-            unit_shape: macro_row.unit_shape,
+            unit_shape: stow_types::public_cache::UnitShape {
+                side: stow_types::public_cache::UnitSide::Host,
+                kind: stow_types::public_cache::UnitKind::Linked,
+                ..macro_row.unit_shape
+            },
         };
         let programs = [program];
         let keys = BTreeSet::from([(key("consumer", "1.0.0"), "[]".to_owned())]);
@@ -2932,7 +2982,7 @@ mod tests {
     }
 
     #[test]
-    fn assembler_paths_exclude_the_library_but_not_its_script() {
+    fn a_version_alone_cannot_prove_that_a_library_contains_paths() {
         let mut old = row(
             "cranelift-assembler-x64",
             "0.117.0",
@@ -2940,9 +2990,9 @@ mod tests {
             &[],
             &[],
         );
-        assert!(!row_servable_on_host(&old, TARGET, None));
+        assert!(row_servable_on_host(&old, None));
         old.artifact_kind = stow_types::artifact::ArtifactKind::BuildScript;
-        assert!(row_servable_on_host(&old, TARGET, None));
+        assert!(row_servable_on_host(&old, None));
         let current = row(
             "cranelift-assembler-x64",
             "0.120.0",
@@ -2950,29 +3000,7 @@ mod tests {
             &[],
             &[],
         );
-        assert!(row_servable_on_host(&current, TARGET, None));
-    }
-
-    #[test]
-    fn compile_time_randomness_excludes_old_rows_on_every_host() {
-        let mut random = row(
-            "ahash",
-            "0.8.15",
-            "aaaaaaaaaaaaaaaa",
-            &["compile-time-rng"],
-            &[],
-        );
-        assert!(!row_servable_on_host(&random, TARGET, None));
-        random.artifact_kind = stow_types::artifact::ArtifactKind::BuildScript;
-        assert!(row_servable_on_host(&random, TARGET, None));
-        let runtime = row(
-            "ahash",
-            "0.8.15",
-            "bbbbbbbbbbbbbbbb",
-            &["compile-time-rng", "runtime-rng"],
-            &[],
-        );
-        assert!(row_servable_on_host(&runtime, TARGET, None));
+        assert!(row_servable_on_host(&current, None));
     }
 
     /// A row whose floor the host glibc cannot reach is not servable:
@@ -3001,19 +3029,19 @@ mod tests {
             patch: 0,
         });
 
-        assert!(!row_servable_on_host(&rows[0], TARGET, host));
-        assert!(row_servable_on_host(&rows[1], TARGET, host));
+        assert!(!row_servable_on_host(&rows[0], host));
+        assert!(row_servable_on_host(&rows[1], host));
         // `None` on either side is always servable: no floor, or a host
         // the field does not apply to.
-        assert!(row_servable_on_host(&rows[0], TARGET, None));
+        assert!(row_servable_on_host(&rows[0], None));
         let mut floorless = row("serde", "1.4.3", "cccccccccccccccc", &["default"], &[]);
         floorless.min_glibc = None;
-        assert!(row_servable_on_host(&floorless, TARGET, host));
+        assert!(row_servable_on_host(&floorless, host));
 
         // The exact lookup is a raw index view — the caller applies
         // `row_servable_on_host`, the function itself does not gate.
         let exact = find_exact_artifact(&rows, "aaaaaaaaaaaaaaaa").expect("row");
-        assert!(!row_servable_on_host(exact, TARGET, host));
+        assert!(!row_servable_on_host(exact, host));
 
         // The semantic lookup ranks among servable candidates only: the
         // newest 1.4.9 is refused on this host, so 1.4.3 wins.
@@ -3051,8 +3079,7 @@ mod tests {
                 .is_none()
         );
         assert!(rows.iter().any(|row| {
-            semantic_identity_match(row, &request, None)
-                && !row_servable_on_host(row, TARGET, strict_host)
+            semantic_identity_match(row, &request, None) && !row_servable_on_host(row, strict_host)
         }));
     }
 

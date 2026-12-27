@@ -1526,6 +1526,147 @@ fn a_flagged_target_side_task_verifies_under_both_invocations() {
     });
 }
 
+fn publish_metadata_fixtures(reg: &Path) {
+    for (name, deps, build_deps, source) in [
+        (
+            "generate",
+            vec![],
+            vec![],
+            include_str!("../tests/fixtures/metadata-replay/lib.rs"),
+        ),
+        (
+            "facade",
+            vec!["generate"],
+            vec![],
+            "pub use generate::process_id;",
+        ),
+        (
+            "consumer_lib",
+            vec!["facade"],
+            vec![],
+            "pub const VALUE: u32 = facade::process_id!();",
+        ),
+        (
+            "script_only",
+            vec![],
+            vec!["generate"],
+            "pub const VALUE: u32 = 1;",
+        ),
+    ] {
+        let dep = |name| (name, "1", &[] as &[&str]);
+        let fixture = Fixture {
+            name,
+            version: "1.0.0",
+            deps: deps.into_iter().map(dep).collect(),
+            build_deps: build_deps.into_iter().map(dep).collect(),
+            features: &[],
+            proc_macro: name == "generate",
+        };
+        publish_manifest_source(reg, &fixture, &fixture_manifest(&fixture, &[]), source);
+    }
+}
+
+#[test]
+fn metadata_replay_follows_reexports_and_ignores_build_script_dependencies() {
+    let (cargo_home, reg) = registry_home();
+    let scratch = tempfile::tempdir().unwrap();
+    publish_metadata_fixtures(&reg);
+    let manifest = consumer_project(
+        &scratch.path().join("consumer"),
+        &json!({"consumer_lib":"1","script_only":"1"}),
+        &json!({}),
+    );
+    let requests = resolve_requests(cargo_home.path(), &manifest);
+    let (runtime, capture) = build_binaries();
+    smol::block_on(async {
+        for (name, expected) in [("consumer_lib", 2), ("script_only", 0)] {
+            let owner = payload_for(&request_for(&requests, name));
+            let (_root, workspace) = wrapper_workspace(&reg, &owner).await;
+            task::fetch_workspace_dependencies(cargo_home.path(), &owner, &workspace)
+                .await
+                .unwrap();
+            let mut graphs = task::phase_unit_graphs(
+                cargo_home.path(),
+                &owner,
+                &workspace,
+                CargoSubcommand::Build,
+            )
+            .await
+            .unwrap();
+            let replays = task::verify_dependency_context(&owner, &graphs).unwrap();
+            let count = graphs.len();
+            graphs.extend(replays);
+            assert_eq!(graphs.len(), count + expected);
+            let dirs = graphs
+                .iter()
+                .map(|g| g.target_dir(scratch.path()))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(dirs.len(), graphs.len());
+        }
+        let owner = payload_for(&request_for(&requests, "consumer_lib"));
+        let records = capture_task_invocations(
+            cargo_home.path(),
+            &reg,
+            &owner,
+            &runtime,
+            &capture,
+            &[task::CargoInvocation::Native; 2],
+        )
+        .await;
+        let rows = records
+            .iter()
+            .map(|phase| {
+                phase
+                    .iter()
+                    .find(|r| r.crate_name == "consumer_lib")
+                    .unwrap()
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        let [first, second] = rows.as_slice() else {
+            panic!("two checks")
+        };
+        crate::dep_scan::require_metadata_repeat(
+            &owner,
+            &rows,
+            &first.target_dir,
+            &second.target_dir,
+        )
+        .unwrap();
+        assert!(
+            crate::dep_scan::require_metadata_repeat(
+                &owner,
+                &rows[..1],
+                &first.target_dir,
+                &second.target_dir
+            )
+            .is_err()
+        );
+        let mut unstamped = rows.clone();
+        for record in &mut unstamped {
+            record.invocation = None;
+        }
+        assert!(
+            crate::dep_scan::require_metadata_repeat(
+                &owner,
+                &unstamped,
+                &first.target_dir,
+                &second.target_dir,
+            )
+            .is_err()
+        );
+        let meta = |r: &stow_types::capture::CapturedRustcArtifact| {
+            r.outputs
+                .iter()
+                .find(|o| o.kind == stow_types::capture::CapturedRustcOutputKind::Rmeta)
+                .unwrap()
+                .sha256
+                .clone()
+        };
+        assert_ne!(meta(first), meta(second));
+    });
+}
+
 /// An altered payload — one feature added on a grandchild node — fails
 /// the build-stage check naming that node, and publish rejects a plan
 /// claiming a different dependency identity than the closure verified.
@@ -2521,8 +2662,10 @@ fn shared_script_pins_the_target_in_every_cargo_phase() {
             )
             .await
             .unwrap();
-            task::verify_dependency_context(other, &graphs)
-                .expect_err("reject missing and extra target pins");
+            assert!(
+                task::verify_dependency_context(other, &graphs).is_err(),
+                "reject missing and extra target pins"
+            );
         }
     });
 }

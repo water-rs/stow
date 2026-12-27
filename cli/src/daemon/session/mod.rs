@@ -40,10 +40,10 @@ use crate::state_db::now_millis;
 use crate::toolchain::{BuildToolchain, InvocationDriver};
 use crate::{
     AnalysisFacts, BuildContext, Outcome, PostCompile, ResolutionDone, UnitOutcome,
-    WrapperEnvCache, artifact_cache, classify_invocation, classify_or_log,
-    classify_with_invocation_env, decide_rustc_invocation, describes_compile_unit,
-    detect_unit_source_post_compile, finish_rustc_compile, miss_journal, record_local_build_mark,
-    record_unit_outcome, registry_unit_identity, resolve_native_target_cpu, rustc_args,
+    WrapperEnvCache, artifact_cache, classify_for_build, classify_invocation, classify_or_log,
+    decide_rustc_invocation, describes_compile_unit, detect_unit_source_post_compile,
+    finish_rustc_compile, miss_journal, record_local_build_mark, record_unit_outcome,
+    registry_unit_identity, resolve_native_target_cpu, rustc_args,
 };
 use handler::{
     CONNECTION_DRAIN_BUDGET, Decision, DepInfoProbeDecision, Handler, InFlightUnits, Reports,
@@ -607,7 +607,11 @@ impl<O: Origin> Session<O> {
     /// no map, every cache layer off and the identity trace — which wants
     /// the full decision's probes — never rule a unit out.
     async fn serve_map_rules_out(&self, parsed: &rustc_args::ParsedRustcArgs) -> bool {
+        // A cold registry unit can still need sandboxed expansion evidence
+        // for local storage. Resolve its actual extern instances before
+        // taking the fast path, including re-exported macros.
         if self.ctx.cache.is_off()
+            || (self.ctx.cache.local_crates_io && !parsed.extern_crates.is_empty())
             || self.env_cache.config().is_some_and(|config| {
                 config.switches.identity_trace.is_some() || config.bucket_syncs_local_crates_io()
             })
@@ -702,7 +706,7 @@ impl<O: Origin> Session<O> {
         };
         match source {
             Ok(source) => {
-                let class = classify_with_invocation_env(&parsed, source, &post.env, &target);
+                let class = classify_for_build(&self.ctx, &parsed, source, &post.env, &target);
                 // Only a publicly-missable unit counts: a git source or
                 // extra codegen could never have been served remotely,
                 // so its local compile is not a cache miss (stow#1006).
@@ -994,6 +998,21 @@ impl<O: Origin> Handler for Session<O> {
         pending.capture_diagnostics
     }
 
+    fn expansion_to_verify(pending: &Self::Pending) -> Option<[u8; 32]> {
+        match pending.discovered.as_ref()?.evidence {
+            crate::dep_info::InputEvidence::Expanded(digest) if pending.capture_diagnostics => {
+                Some(digest)
+            }
+            _ => None,
+        }
+    }
+
+    fn discard_expansion(pending: &mut Self::Pending) {
+        tracing::debug!(crate_name = ?pending.parsed.as_ref().map(|p| &p.crate_name), "macro expansion did not repeat, skipping local cache");
+        pending.capture_diagnostics = false;
+        pending.discovered = None;
+    }
+
     async fn before_compile_receipt(self: &Arc<Self>, pending: &Self::Pending, success: bool) {
         if !success {
             return;
@@ -1050,8 +1069,8 @@ impl<O: Origin> Handler for Session<O> {
         probed: DepInfoProbed,
     ) -> Decision<Self::Pending> {
         let probed_dep_info = match (probed.dep_info, probed.error) {
-            (Some(content), _) => crate::ProbedDepInfo::Content(content, probed.mir_digest),
-            (None, Some(error)) => crate::ProbedDepInfo::Failed(error),
+            (Some(content), None) => crate::ProbedDepInfo::Content(content, probed.mir_digest),
+            (_, Some(error)) => crate::ProbedDepInfo::Failed(error),
             (None, None) => crate::ProbedDepInfo::Failed(
                 "wrapper dep-info probe returned neither content nor error".to_owned(),
             ),

@@ -945,6 +945,8 @@ pub enum Answer {
         /// temporary `.d` file is created, OS-encoded.
         temp_dir: Vec<u8>,
     },
+    /// Run the same sandboxed probe once more before a local cache write.
+    RepeatExpansion,
     /// The report arrived and the unit's rustc is recorded as exited; the
     /// session's bookkeeping runs after this answer and the facade
     /// exits with the compile's own status without waiting for it

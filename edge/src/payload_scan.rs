@@ -938,6 +938,7 @@ mod tests {
 
     fn sample_published_row(crate_name: &str, hex_char: char) -> PublishedSliceRow {
         PublishedSliceRow {
+            local_build: None,
             crate_name: CrateName::parse(crate_name).expect("valid crate name"),
             version: CrateVersion::new(semver::Version::new(1, 0, 219)),
             features_json: FeaturesJson::from_sorted(vec!["default".to_owned()])

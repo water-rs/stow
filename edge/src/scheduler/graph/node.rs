@@ -223,6 +223,8 @@ pub(super) struct Node {
     pub(super) edges_len: u16,
     /// Some edge in the dependency closure lacks its required shapes.
     pub(super) incomplete: bool,
+    /// The signed slice holds evidence for this exact identity.
+    pub(super) local_build: bool,
     pub(super) target: u8,
     pub(super) rustc: u8,
     pub(super) status: Status,

@@ -1463,6 +1463,7 @@ mod tests {
 
     fn published_row(name: &str, kind: UnitKind) -> PublishedSliceRow {
         PublishedSliceRow {
+            local_build: None,
             crate_name: CrateName::parse(name).expect("crate"),
             version: CrateVersion::new(semver::Version::new(1, 0, 0)),
             features_json: FeaturesJson::from_sorted(Vec::new()).expect("features"),
@@ -2017,6 +2018,7 @@ mod tests {
             .iter()
             .flat_map(|set| {
                 [UnitKind::Linked, UnitKind::Unlinked].map(|kind| PublishedSliceRow {
+                    local_build: None,
                     crate_name: CrateName::parse("libc").expect("crate"),
                     version: libc_version.clone(),
                     features_json: features(set),

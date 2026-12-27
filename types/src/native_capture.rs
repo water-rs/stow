@@ -161,6 +161,43 @@ pub fn compiler_inputs(
     dirs: &[std::path::PathBuf],
     cwd: Option<&Path>,
 ) -> crate::error::Result<Option<crate::artifact::NativeArtifacts>> {
+    read_inputs(name, out, dirs, cwd, |_, _| {})
+}
+
+/// Compiler-visible inputs and their source handles' paths. Only the
+/// untrusted build job uses the latter, to stage a verified conflict.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CompilerInputs {
+    /// Content identities suitable for the upload plan.
+    pub inputs: Option<crate::artifact::NativeArtifacts>,
+    /// Selected archive names after search-order shadowing.
+    pub archives: std::collections::BTreeMap<String, PathBuf>,
+}
+
+/// Capture inputs and the exact archive selected for each compiler name.
+///
+/// # Errors
+/// Reject unverifiable native files and build-script directives.
+pub fn capture_inputs(
+    name: &str,
+    out: Option<&Path>,
+    dirs: &[PathBuf],
+    cwd: Option<&Path>,
+) -> crate::error::Result<CompilerInputs> {
+    let mut archives = std::collections::BTreeMap::new();
+    let inputs = read_inputs(name, out, dirs, cwd, |name, path| {
+        archives.insert(name.to_owned(), path);
+    })?;
+    Ok(CompilerInputs { inputs, archives })
+}
+
+fn read_inputs(
+    name: &str,
+    out: Option<&Path>,
+    dirs: &[PathBuf],
+    cwd: Option<&Path>,
+    mut selected: impl FnMut(&str, PathBuf),
+) -> crate::error::Result<Option<crate::artifact::NativeArtifacts>> {
     let (cargo_directives, out_dir_files) = if let Some(dir) = out {
         (
             read_build_script_directives(name, dir)?,
@@ -173,6 +210,7 @@ pub fn compiler_inputs(
     for (name, path) in archive_paths(dirs, cwd)? {
         let bytes_sha256 =
             hash_file(&mut open_regular_nofollow(&path)?).wrap_err("hash native archive")?;
+        selected(&name, path);
         static_libs.push(crate::artifact::NativeLib { name, bytes_sha256 });
     }
     if cargo_directives.is_empty() && out_dir_files.is_empty() && static_libs.is_empty() {
@@ -458,6 +496,29 @@ pub fn open_regular_nofollow(path: &Path) -> crate::error::Result<std::fs::File>
     Ok(file.into_std())
 }
 
+/// Open a generated input below the captured directory, without following
+/// links in the directory or the relative path. Return the verified handle.
+///
+/// # Errors
+/// Rejects paths outside the capture, special files and changed bytes.
+pub fn open_generated(out: &Path, file: &OutDirFile) -> crate::error::Result<std::fs::File> {
+    let (parent, name) = parent_handle(out)?;
+    let mut dir = parent.open_dir_nofollow(name)?;
+    let path = file.relative_path.as_str();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if matches!(part, "" | "." | "..") || part.contains([':', '\\']) {
+            return Err(crate::stow_error!("invalid generated input {path:?}"));
+        }
+        if parts.peek().is_none() {
+            let handle = open_regular(&dir, OsStr::new(part))?;
+            return verify_digest(handle.into_std(), path, &file.sha256);
+        }
+        dir = dir.open_dir_nofollow(part)?;
+    }
+    Err(crate::stow_error!("empty generated path"))
+}
+
 /// [`open_regular_nofollow`], additionally requiring the bytes to hash to
 /// `expected_sha256`; the handle is returned rewound, so a copy of it carries
 /// exactly the verified bytes.
@@ -634,6 +695,38 @@ mod tests {
         symlink("../outside", &next).unwrap();
         assert!(inputs().is_err());
         assert!(super::reject_thin_archive(&alias).is_err());
+    }
+
+    #[test]
+    fn conflicting_files_must_still_match_the_capture() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        let child = out.join("nested");
+        std::fs::create_dir_all(&child).unwrap();
+        let input = child.join("code.rs");
+        std::fs::write(&input, b"first").unwrap();
+        let mut file = super::generated_files(&out).unwrap().pop().unwrap();
+        let open = |file: &crate::artifact::OutDirFile| super::open_generated(&out, file);
+        open(&file).unwrap();
+        std::fs::write(&input, b"second").unwrap();
+        assert!(open(&file).is_err());
+        std::fs::write(&input, b"first").unwrap();
+        #[cfg(unix)]
+        {
+            let other = root.path().join("other");
+            std::fs::rename(&child, &other).unwrap();
+            std::os::unix::fs::symlink(&other, &child).unwrap();
+            assert!(open(&file).is_err());
+        }
+        for path in [
+            "../other/code.rs",
+            "nested/./code.rs",
+            "/code.rs",
+            "C:/code.rs",
+        ] {
+            file.relative_path = path.to_owned();
+            assert!(open(&file).is_err());
+        }
     }
 
     #[test]

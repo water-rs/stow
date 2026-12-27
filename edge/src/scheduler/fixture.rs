@@ -297,6 +297,7 @@ pub fn named_node(name: &str, seed: u64, target: &str, deps: Vec<u32>) -> Submis
 fn slice_row(n: u32, unit_shape: UnitShape) -> PublishedSliceRow {
     let (crate_name, version) = crate_identity(n);
     PublishedSliceRow {
+        local_build: None,
         dependency_identity: digest_of(u64::from(n)),
         crate_name: CrateName::parse(crate_name).expect("fixture crate name"),
         version: CrateVersion::new(semver::Version::parse(&version).expect("fixture version")),
@@ -1318,6 +1319,7 @@ pub fn full_slice_report() -> Vec<PublishedSliceRow> {
             node_shapes(false, target)
                 .into_iter()
                 .map(move |shape| PublishedSliceRow {
+                    local_build: None,
                     dependency_identity: format!("{i:064x}").parse().expect("digest"),
                     crate_name: format!("stow-gate-full-{i}").parse().expect("full crate"),
                     version: "1.0.0".parse().expect("full version"),
@@ -1353,6 +1355,7 @@ pub fn delta_slice_report(shape: FixtureShape) -> (Vec<PublishedSliceRow>, Vec<P
             node_shapes(false, target)
                 .into_iter()
                 .map(|shape| PublishedSliceRow {
+                    local_build: None,
                     dependency_identity: format!("{i:064x}").parse().expect("digest"),
                     crate_name: format!("stow-gate-delta-{i}").parse().expect("delta crate"),
                     version: "9.9.9".parse().expect("delta version"),

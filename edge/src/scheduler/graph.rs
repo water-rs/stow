@@ -83,6 +83,18 @@ pub use snapshot::{
     SnapshotPlan, SpanEncoder,
 };
 
+// Four bits represent the two Cargo invocation spellings and two emit
+// modes. A proof is disjoint from all four and never satisfies an edge.
+const LOCAL_BUILD_MASK: u8 = 1 << 4;
+
+const fn servable(mask: u8) -> u8 {
+    if mask & LOCAL_BUILD_MASK != 0 {
+        0
+    } else {
+        mask
+    }
+}
+
 /// One published slice row's contribution to a dep key's shape mask.
 const fn shape_bit(shape: UnitShape) -> u8 {
     1 << (shape.invocation.to_int() * 2 + shape.kind.to_int())
@@ -912,6 +924,7 @@ struct NewNode<'a> {
     rustc: &'a str,
     keys: IdKeys,
     flags: Flags,
+    local_build: bool,
     /// `None` inserts the node already published.
     state: Option<State>,
 }
@@ -1522,6 +1535,7 @@ impl Graph {
             refs: 0,
             edges_len: 0,
             incomplete: false,
+            local_build: new.local_build,
             target,
             rustc,
             status,
@@ -1921,7 +1935,7 @@ impl Graph {
         } else {
             self.own_mask(ix)
         };
-        Ok(mask & own != own)
+        Ok(servable(mask) & own != own)
     }
 
     /// The slice the index files `target` and `rustc` under, when the
@@ -2151,9 +2165,10 @@ impl Graph {
         let target = self.target_id(sub.target.as_str())?;
         let own = self.targets[usize::from(target)].own_masks[usize::from(sub.host_side)]
             [usize::from(explicit)];
-        let state = (published & own != own)
+        let state = (servable(published) & own != own)
             .then(|| State::new(now, now, self.priorities.intern(priority), sub.downloads));
         self.insert_node(&NewNode {
+            local_build: published & LOCAL_BUILD_MASK != 0,
             crate_name: sub.crate_name.as_str(),
             version: &sub.version.to_string(),
             features: &sub.features_json.raw(),
@@ -2245,7 +2260,7 @@ impl Graph {
             let mask =
                 self.published_mask(&child.key, base, || Some((child.target, child.rustc)))?;
             self.edges.set_requirement(edge, required);
-            if self.edges.met(edge) && mask & required != required {
+            if self.edges.met(edge) && servable(mask) & required != required {
                 self.edges.set_met(edge, false);
                 changed = true;
             }
@@ -2278,7 +2293,7 @@ impl Graph {
             let published = self.published_mask(&ids[dep_at as usize].key, base, || {
                 self.slice_lookup(dep_sub.target.as_str(), dep_sub.rustc_version.as_str())
             })?;
-            let met = published & required == required;
+            let met = servable(published) & required == required;
             let edge = self.edges.push(owner, dep_ix, required, met)?;
             self.touch_edge(edge);
             self.node_mut(dep_ix).refs += 1;
@@ -2329,8 +2344,10 @@ impl Graph {
     }
 
     fn missing_input(&self, ix: u32) -> bool {
-        self.edge_range(ix)
-            .any(|edge| !self.edges.met(edge) || self.node(self.edges.dep(edge)).incomplete)
+        self.node(ix).local_build
+            || self
+                .edge_range(ix)
+                .any(|edge| !self.edges.met(edge) || self.node(self.edges.dep(edge)).incomplete)
     }
 
     /// Rebuild the reverse edges over the live arena.
@@ -2698,7 +2715,14 @@ impl Graph {
             host_side: row.unit_shape.side == stow_types::public_cache::UnitSide::Host,
             profile: row.node_profile,
         });
-        (IdKeys::of(&task_id), shape_bit(row.unit_shape))
+        (
+            IdKeys::of(&task_id),
+            if row.local_build.is_some() {
+                LOCAL_BUILD_MASK
+            } else {
+                shape_bit(row.unit_shape)
+            },
+        )
     }
 
     fn apply_slice_row(
@@ -2738,17 +2762,17 @@ impl Graph {
     fn set_published(&mut self, slice: SliceId, key: IdKey, old: u8, mask: u8) -> u32 {
         if mask != old {
             self.published.set(slice, key, mask);
-            if old == 0 {
-                self.published_ids += 1;
-            } else if mask == 0 {
-                self.published_ids -= 1;
+            match (servable(old) != 0, servable(mask) != 0) {
+                (false, true) => self.published_ids += 1,
+                (true, false) => self.published_ids -= 1,
+                _ => {}
             }
         }
         let held = self.find_key(key);
         // A new shape for an absent or retained published node can save
         // one rebuild slot. Keep a lower bound until the next exact read.
         // A queued node already has a slot, so settling it costs no read.
-        if mask & !old != 0
+        if servable(mask) & !servable(old) != 0
             && held.is_none_or(|ix| self.node(ix).status == Status::Published)
             && let Some(blocked) = &mut self.backlog_blocked
         {
@@ -2757,6 +2781,13 @@ impl Graph {
         let Some(ix) = held else {
             return 0;
         };
+        let local_build = mask & LOCAL_BUILD_MASK != 0;
+        if self.node(ix).local_build != local_build {
+            self.node_mut(ix).local_build = local_build;
+            self.refresh_closure(ix);
+            self.refresh_ready(ix);
+        }
+        let mask = servable(mask);
         let mut flips = 0;
         let was_failed = self.node(ix).status == Status::Failed;
         let owners = self.dependents_of(ix);
@@ -2804,7 +2835,7 @@ impl Graph {
             }
             let mask =
                 self.published_mask(&IdKeys::of(id).key, base, || self.slice_of_task_id(id))?;
-            if mask != 0 {
+            if servable(mask) != 0 {
                 published.insert(id.clone());
             }
         }
@@ -2923,35 +2954,16 @@ impl Graph {
     /// parsed once per visit for its range. Interned crate, version and
     /// feature ids compare exactly: the interner holds one id per
     /// string, and a feature set's string is its canonical list.
-    /// A split needs a coherent graph even when an input is local-only.
-    fn closure_disagreement(&self, ix: u32, require_cacheable: bool) -> Option<String> {
+    fn closure_disagreement(&self, ix: u32) -> Option<String> {
         use stow_types::feature_sets::{ClosureConflict, ClosureHeld, ClosureKey};
         let version_of = |id: u32| {
             semver::Version::parse(self.intern.at(id))
                 .expect("a stored version was a parsed version at merge")
         };
-        let mut excluded = None;
         let conflict = stow_types::feature_sets::closure_disagreement(
             ix as usize,
             |at| {
                 let node = &self.nodes[at];
-                let name = self.intern.at(node.crate_name);
-                let version = self.intern.at(node.version);
-                if require_cacheable
-                    && excluded.is_none()
-                    && let Some(reason) = (stow_types::rustc::LibraryBuild {
-                        rustc_version: &self.rustcs[usize::from(node.rustc)],
-                        target: &self.targets[usize::from(node.target)].name,
-                        profile: node.flags.profile(),
-                        host_side: node.flags.host(),
-                    })
-                    .stored_exclusion(name, version, self.intern.at(node.features))
-                    .expect("stored registry identities were validated at admission")
-                {
-                    excluded = Some(format!(
-                        "uncacheable dependency closure: {name} {version} {reason}"
-                    ));
-                }
                 stow_types::feature_sets::closure_members(
                     &node.crate_name,
                     &version_of(node.version),
@@ -2966,9 +2978,7 @@ impl Graph {
                 stack.extend(self.deps_of(at).map(|dep| dep as usize));
             },
         );
-        let Some((key, held, other)) = conflict else {
-            return excluded;
-        };
+        let (key, held, other) = conflict?;
         let (crate_name, conflict_versions, package) = match (key, held, other) {
             (
                 ClosureKey::Range { crate_name, .. },
@@ -3016,7 +3026,7 @@ impl Graph {
     /// (stow#1566).
     fn closure_refusal(&self, ix: u32) -> Option<String> {
         self.non_stable_rustc(ix)
-            .or_else(|| self.closure_disagreement(ix, true))
+            .or_else(|| self.closure_disagreement(ix))
             .or_else(|| self.foreign_dependency(ix))
             .or_else(|| self.context_incoherence(ix))
     }
@@ -4085,12 +4095,7 @@ impl Graph {
             return Ok(report);
         };
         if self.node(ix).refs == 0 {
-            // Previews are read-only. A split separately proves the local
-            // inputs and the retained slots before retiring the root.
-            if self
-                .closure_disagreement(ix, request.replacement.is_some())
-                .is_some()
-            {
+            if self.closure_disagreement(ix).is_some() {
                 return Ok(report);
             }
             let task = self.task_payload(ix, id)?;
@@ -4099,15 +4104,9 @@ impl Graph {
                 .map_err(|e| QueueError::Invariant(e.to_string()))?;
             for index in 1..closure.nodes().len() {
                 let child = closure.task_id(index).expect("verified node");
-                let dep = self.node_ix(child).ok_or_else(|| {
+                self.node_ix(child).ok_or_else(|| {
                     QueueError::Invariant(format!("missing retained dependency {child}"))
                 })?;
-                if request.split.is_some() && self.node(dep).status.in_flight() {
-                    return Ok(stow_types::api::ScriptMigrationReport::default());
-                }
-                if self.node(dep).status.has_state() {
-                    report.retained.push(child.to_owned());
-                }
             }
             report.root = Some(stow_types::api::QueuedScriptRoot {
                 claim_generation: self.generation_of(ix),
@@ -6524,7 +6523,7 @@ impl Graph {
             let mask = base.mask(&key, || slice)?;
             let dep = self.find_key(key).expect("live snapshot dependency");
             for owner in self.dependents_of(dep) {
-                if self.update_coverage(owner, dep, mask) != 0
+                if self.update_coverage(owner, dep, servable(mask)) != 0
                     && self.node(dep).status == Status::Failed
                 {
                     self.refresh_blocked(owner);
@@ -7551,30 +7550,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn compile_time_randomness_refuses_only_the_affected_claim() {
-        let version = semver::Version::new(0, 8, 15);
-        let random = package("ahash", version.clone(), &["compile-time-rng"]);
-        let runtime = package("ahash", version, &["compile-time-rng", "runtime-rng"]);
-        assert_only_excluded_claim_refused(&random, &runtime, "compile-time randomness");
-    }
-
-    #[test]
-    fn divergent_generated_inputs_do_not_block_other_feature_sets() {
-        let libffi = |features: &[&str]| {
-            let mut node = package("libffi-sys", semver::Version::new(4, 2, 2), features);
-            node.target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
-            node.task_id = minted_id(&node);
-            node
-        };
-        assert_only_excluded_claim_refused(
-            &libffi(&["std"]),
-            &libffi(&[]),
-            "unshareable generated inputs",
-        );
-    }
-
-    #[test]
-    fn ios_openssl_refusal_is_specific_to_the_observed_compiler() {
+    fn prior_failures_do_not_refuse_claims_without_evidence() {
         let openssl = |rustc| {
             let mut node = package("openssl-sys", semver::Version::new(0, 9, 118), &[]);
             node.target = TargetTriple::parse("aarch64-apple-ios-sim").unwrap();
@@ -7582,45 +7558,58 @@ pub(super) mod tests {
             node.task_id = minted_id(&node);
             node
         };
-        assert_only_excluded_claim_refused(
-            &openssl("1.100.1"),
-            &openssl("1.100.0"),
-            "requires a target OpenSSL installation",
+        let mut graph = Graph::default();
+        let mut native = package("blake3", semver::Version::new(1, 8, 7), &[]);
+        native.target = TargetTriple::parse("x86_64-pc-windows-msvc").unwrap();
+        native.task_id = minted_id(&native);
+        let mut generated = package("libffi-sys", semver::Version::new(4, 2, 2), &["std"]);
+        generated.target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
+        generated.task_id = minted_id(&generated);
+        let nodes = vec![openssl("1.100.1"), openssl("1.100.0"), native, generated];
+        let expected: std::collections::BTreeSet<_> =
+            nodes.iter().map(|n| n.task_id.clone()).collect();
+        graph
+            .merge(
+                &SubmissionTree {
+                    source: SubmissionSource::CacheMiss,
+                    roots: vec![0, 1, 2, 3],
+                    nodes,
+                },
+                0,
+            )
+            .unwrap();
+        let pass = graph
+            .claim_nodes(&claim_settings(45, 16), 10_000, u32::MAX)
+            .unwrap();
+        let minted = graph
+            .claimed(&pass, &mut graph.test_digest_source())
+            .unwrap();
+        assert_eq!(minted.refusals, [] as [stow_types::api::ClosureRefusal; 0]);
+        assert_eq!(
+            minted
+                .claims
+                .into_iter()
+                .map(|claim| claim.task_id)
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
         );
     }
 
     #[test]
-    fn blake3_windows_archives_do_not_block_pure_builds() {
-        let windows = |features: &[&str]| {
-            let mut node = package("blake3", semver::Version::new(1, 8, 7), features);
-            node.target = TargetTriple::parse("x86_64-pc-windows-msvc").unwrap();
-            node.task_id = minted_id(&node);
-            node
-        };
-        assert_only_excluded_claim_refused(
-            &windows(&[]),
-            &windows(&["pure"]),
-            "non-reproducible native archives",
-        );
-    }
-
-    fn assert_only_excluded_claim_refused(
-        excluded: &SubmissionNode,
-        eligible: &SubmissionNode,
-        reason: &str,
-    ) {
+    fn verified_local_build_blocks_consumers_but_not_an_unrelated_root() {
+        let mut tree = chain();
+        let leaf = &mut tree.nodes[0];
+        leaf.dependency_identity = DependencyIdentity::leaf().unwrap();
+        leaf.task_id = minted_id(leaf);
+        let evidence = generated_leaf_conflict(leaf);
+        let unrelated = solo();
         let mut graph = Graph::default();
-        for node in [excluded, eligible] {
-            graph
-                .merge(
-                    &SubmissionTree {
-                        source: SubmissionSource::CacheMiss,
-                        roots: vec![0],
-                        nodes: vec![node.clone()],
-                    },
-                    0,
-                )
-                .unwrap();
+        graph.merge(&tree, 1).unwrap();
+        graph.merge(&unrelated, 1).unwrap();
+        graph.apply_slice_report(TARGET, RUSTC, None, 1, &[evidence], &[]);
+        let mut graph = round_trip(&graph);
+        for node in &tree.nodes {
+            assert!(graph.node(graph.node_ix(&node.task_id).unwrap()).incomplete);
         }
         let pass = graph
             .claim_nodes(&claim_settings(45, 16), 10_000, u32::MAX)
@@ -7628,55 +7617,9 @@ pub(super) mod tests {
         let minted = graph
             .claimed(&pass, &mut graph.test_digest_source())
             .unwrap();
+        assert_eq!(minted.refusals, [] as [stow_types::api::ClosureRefusal; 0]);
         assert_eq!(minted.claims.len(), 1);
-        assert_eq!(minted.claims[0].task_id, eligible.task_id);
-        assert_eq!(minted.refusals.len(), 1);
-        assert_eq!(minted.refusals[0].task_id, excluded.task_id);
-        assert!(minted.refusals[0].error.contains(reason));
-    }
-
-    #[test]
-    fn assembler_paths_in_a_published_grandchild_refuse_consumers() {
-        let dep = package(
-            "cranelift-assembler-x64",
-            semver::Version::new(0, 119, 1),
-            &[],
-        );
-        let mut graph = graph_with_a_disagreeing_aes(dep, sub("libc"));
-        let pass = graph
-            .claim_nodes(&claim_settings(45, 16), 10000, u32::MAX)
-            .unwrap();
-        let minted = graph
-            .claimed(&pass, &mut graph.test_digest_source())
-            .unwrap();
-        assert!(minted.claims.is_empty());
-        assert_eq!(minted.refusals.len(), 2);
-        assert!(minted.refusals.iter().all(|r| {
-            r.error
-                .contains("cranelift-assembler-x64 0.119.1 embeds temporary build paths")
-        }));
-    }
-
-    #[test]
-    fn compile_time_randomness_in_a_published_grandchild_refuses_consumers() {
-        let dep = package(
-            "ahash",
-            semver::Version::new(0, 8, 15),
-            &["compile-time-rng"],
-        );
-        let mut graph = graph_with_a_disagreeing_aes(dep, sub("libc"));
-        let pass = graph
-            .claim_nodes(&claim_settings(45, 16), 10_000, u32::MAX)
-            .unwrap();
-        let minted = graph
-            .claimed(&pass, &mut graph.test_digest_source())
-            .unwrap();
-        assert!(minted.claims.is_empty());
-        assert_eq!(minted.refusals.len(), 2);
-        assert!(minted.refusals.iter().all(|r| {
-            r.error
-                .contains("ahash 0.8.15 embeds compile-time randomness")
-        }));
+        assert_eq!(minted.claims[0].task_id, unrelated.nodes[0].task_id);
     }
 
     /// The libc 0.2.191 pair of stow#1470: one package version at two
@@ -7697,6 +7640,7 @@ pub(super) mod tests {
     fn graph_with_a_disagreeing_aes(extra: SubmissionNode, plain: SubmissionNode) -> Graph {
         let rows = |node: &SubmissionNode| {
             [UnitKind::Linked, UnitKind::Unlinked].map(|kind| PublishedSliceRow {
+                local_build: None,
                 crate_name: node.crate_name.clone(),
                 version: node.version.clone(),
                 features_json: node.features_json.clone(),
@@ -7765,7 +7709,6 @@ pub(super) mod tests {
             published: None,
             task_id: id("aes-gcm"),
             replacement: None,
-            split: None,
         };
         let report = graph
             .script_projection(&request, &mut graph.test_digest_source())
@@ -7962,6 +7905,7 @@ pub(super) mod tests {
         let segmentation_host = segmentation_host();
         let rows = |node: &SubmissionNode, shapes: [(UnitSide, UnitInvocation, UnitKind); 2]| {
             shapes.map(|(side, invocation, kind)| PublishedSliceRow {
+                local_build: None,
                 crate_name: node.crate_name.clone(),
                 version: node.version.clone(),
                 features_json: node.features_json.clone(),
@@ -8114,6 +8058,7 @@ pub(super) mod tests {
                     .map(|kind| (UnitSide::Target, UnitInvocation::Native, kind))
             };
             shapes.map(|(side, invocation, kind)| PublishedSliceRow {
+                local_build: None,
                 crate_name: node.crate_name.clone(),
                 version: node.version.clone(),
                 features_json: node.features_json.clone(),
@@ -8228,6 +8173,7 @@ pub(super) mod tests {
 
     fn published_row(name: &str, kind: UnitKind) -> PublishedSliceRow {
         PublishedSliceRow {
+            local_build: None,
             crate_name: CrateName::parse(name).expect("crate"),
             version: CrateVersion::new(semver::Version::new(1, 0, 0)),
             features_json: FeaturesJson::from_sorted(Vec::new()).expect("features"),
@@ -8238,6 +8184,90 @@ pub(super) mod tests {
             },
             dependency_identity: DependencyIdentity::from_task_ids([name]).expect("dep identity"),
             node_profile: stow_types::node_profile::NodeProfile::Dev,
+        }
+    }
+
+    pub(in crate::scheduler) fn generated_leaf_conflict(
+        node: &SubmissionNode,
+    ) -> PublishedSliceRow {
+        assert!(!node.host_side && node.deps.is_empty());
+        let task = stow_types::api::BuildTaskPayload {
+            task_id: node.task_id.clone(),
+            attempt: 1,
+            crate_name: node.crate_name.clone(),
+            version: node.version.clone(),
+            features_json: node.features_json.clone(),
+            target: node.target.clone(),
+            rustc_version: node.rustc_version.clone(),
+            preserve_lockfile: false,
+            host_side: false,
+            profile: node.profile,
+            explicit_spelling: node.explicit_spelling,
+            dependency_subgraph: stow_types::api::TaskSubgraph::default(),
+        };
+        let mut row = published_row(node.crate_name.as_str(), UnitKind::Linked);
+        row.version = node.version.clone();
+        row.features_json = node.features_json.clone();
+        row.node_profile = node.profile;
+        row.dependency_identity = node.dependency_identity.clone();
+        row.local_build = Some(Box::new(stow_types::eligibility::LocalEvidence::Conflict(
+            stow_types::eligibility::GeneratedConflict::observed(
+                &task,
+                &format!("rustc {} (04b871bb4 2026-01-01)", node.rustc_version),
+                UnitInvocation::Native,
+                std::collections::BTreeSet::new(),
+                "a".repeat(64),
+                ["b".repeat(64), "c".repeat(64)],
+                ["d".repeat(64), "e".repeat(64)],
+            )
+            .unwrap(),
+        )));
+        row.verify_evidence(&task.target, &task.rustc_version, true)
+            .unwrap();
+        row
+    }
+
+    #[test]
+    fn generated_evidence_survives_snapshot_without_covering_or_dropping_work() {
+        let mut tree = solo();
+        let node = &mut tree.nodes[0];
+        node.dependency_identity = DependencyIdentity::leaf().unwrap();
+        node.task_id = minted_id(node);
+        let id = node.task_id.clone();
+        let row = generated_leaf_conflict(node);
+        let mut other = row.clone();
+        other.crate_name = CrateName::parse("other").unwrap();
+        assert!(
+            other
+                .verify_evidence(&node.target, &node.rustc_version, true)
+                .is_err()
+        );
+        for already_held in [false, true] {
+            let mut graph = Graph::default();
+            if already_held {
+                graph.merge(&tree, 1).unwrap();
+                assert_eq!(ready_count(&graph), 1);
+            }
+            graph.apply_slice_report(TARGET, RUSTC, None, 1, std::slice::from_ref(&row), &[]);
+            assert_eq!(graph.published_ids, 0);
+            graph.merge(&tree, 2).unwrap();
+            assert_eq!(ready_count(&graph), 0);
+            let mut graph = round_trip(&graph);
+            let ix = graph.node_ix(&id).unwrap();
+            assert_eq!(graph.node(ix).status, Status::Pending);
+            assert_eq!(
+                graph.state(ix).first_requested,
+                if already_held { 1 } else { 2 }
+            );
+            assert!(
+                graph
+                    .claim(&claim_settings(45, 16), 3, u32::MAX)
+                    .unwrap()
+                    .is_empty()
+            );
+            graph.apply_slice_report(TARGET, RUSTC, Some(1), 2, &[], std::slice::from_ref(&row));
+            assert_eq!(ready_count(&graph), 1);
+            assert!(!graph.node(ix).local_build);
         }
     }
 

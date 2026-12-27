@@ -485,6 +485,10 @@ fn encode_error(error: impl std::fmt::Display) -> QueueError {
     QueueError::Invariant(format!("snapshot encode: {error}"))
 }
 
+// The status occupies three bits. Preserve the eligibility gate in the
+// high bit independently of transitions between pending and in-flight.
+const LOCAL_BUILD: u8 = 1 << 7;
+
 /// One node's snapshot record: the fixed fields, its inline state when
 /// it carries one, then the extra's presence byte and — when present —
 /// a `u32` length and the `MessagePack` blob.
@@ -502,7 +506,7 @@ fn write_node(
     buf.extend_from_slice(&node.edges_len.to_le_bytes());
     buf.push(node.target);
     buf.push(node.rustc);
-    buf.push(node.status as u8);
+    buf.push(node.status as u8 | if node.local_build { LOCAL_BUILD } else { 0 });
     buf.push(node.flags.0);
     if let Some((state, priority)) = state {
         // The slot is part of the record: the `node_digests` rows are
@@ -1204,7 +1208,9 @@ impl SnapshotLoader {
         let edges_len = bytes.u16()?;
         let target = bytes.u8()?;
         let rustc = bytes.u8()?;
-        let status = Status::from_byte(bytes.u8()?)?;
+        let status_byte = bytes.u8()?;
+        let local_build = status_byte & LOCAL_BUILD != 0;
+        let status = Status::from_byte(status_byte & !LOCAL_BUILD)?;
         let flags = Flags(bytes.u8()?);
         let (state, demand) = if status.has_state() {
             let slot = bytes.u32()?;
@@ -1241,6 +1247,7 @@ impl SnapshotLoader {
             refs: 0,
             edges_len,
             incomplete: false,
+            local_build,
             target,
             rustc,
             status,

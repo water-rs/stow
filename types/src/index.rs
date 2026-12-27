@@ -167,6 +167,9 @@ pub struct RepairInputs {
 /// expose a withdrawn bundle as a download candidate.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOutputs {
+    /// Verified local-only tasks, separate from servable rows and repair gaps.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub local_builds: std::collections::BTreeMap<String, crate::eligibility::GeneratedConflict>,
     /// The host script keys published by each task in this slice.
     pub scripts: TaskBundles,
     /// Withdrawn outputs still awaiting the same key from the same task.
@@ -357,28 +360,6 @@ impl ArtifactIndexRow {
     pub fn dependency_identity(&self) -> crate::error::Result<crate::identity::DependencyIdentity> {
         crate::identity::DependencyIdentity::from_task_ids(
             self.dependency_task_ids.iter().map(String::as_str),
-        )
-    }
-}
-
-impl ArtifactIndexHeader {
-    /// Check a library row against the build coordinates of this signed slice.
-    /// A separately compiled build script is eligible independently of its owner.
-    #[must_use]
-    pub fn library_exclusion(&self, row: &ArtifactIndexRow) -> Option<&'static str> {
-        if row.artifact_kind == crate::artifact::ArtifactKind::BuildScript {
-            return None;
-        }
-        crate::rustc::LibraryBuild {
-            rustc_version: self.rustc_version.as_str(),
-            target: self.target.as_str(),
-            profile: row.node_profile,
-            host_side: row.unit_shape.side == crate::public_cache::UnitSide::Host,
-        }
-        .exclusion(
-            row.crate_name.as_str(),
-            row.version.as_semver(),
-            row.features_json.features(),
         )
     }
 }
@@ -630,6 +611,8 @@ pub enum IndexError {
 #[derive(Debug)]
 #[cfg(not(target_arch = "wasm32"))]
 pub enum IndexDecodeError {
+    /// A proof is malformed or belongs to a different compiler or slice.
+    Evidence(String),
     /// The payload is not a zstd frame or decompression failed.
     Decompress(std::io::Error),
     /// The decompressed payload is not index JSON.
@@ -655,6 +638,7 @@ pub enum IndexDecodeError {
 impl std::fmt::Display for IndexDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Evidence(error) => write!(f, "invalid build evidence: {error}"),
             Self::Decompress(error) => write!(f, "zstd decompress index: {error}"),
             Self::Deserialize(error) => write!(f, "parse index JSON: {error}"),
             Self::Format { found, expected } => {
@@ -688,7 +672,7 @@ impl std::error::Error for IndexDecodeError {
         match self {
             Self::Decompress(error) => Some(error),
             Self::Deserialize(error) => Some(error),
-            Self::Format { .. } | Self::RowCountMismatch { .. } => None,
+            Self::Evidence(_) | Self::Format { .. } | Self::RowCountMismatch { .. } => None,
         }
     }
 }
@@ -834,6 +818,57 @@ impl ArtifactIndex {
         Self::decode_bounded(bytes, MAX_INDEX_JSON_LEN)
     }
 
+    // A proof and positive coverage must never coexist, even if a caller
+    // consults the exact-key table without constructing the full graph.
+    // Scripts are separate host inputs, not library coverage.
+    fn reject_contradictory_coverage(&self) -> Result<(), IndexDecodeError> {
+        let proofs = &self.outputs.local_builds;
+        if proofs.is_empty() && self.local_programs.is_empty() {
+            return Ok(());
+        }
+        let mut names = proofs
+            .values()
+            .map(|proof| &proof.node.crate_name)
+            .collect::<std::collections::BTreeSet<_>>();
+        let check = |id: &str| {
+            if proofs.contains_key(id) {
+                return Err(IndexDecodeError::Evidence(id.to_owned()));
+            }
+            Ok(())
+        };
+        let invalid = |e: crate::error::Error| IndexDecodeError::Evidence(e.to_string());
+        let mut programs = std::collections::BTreeSet::new();
+        for program in &self.local_programs {
+            let id = program.verified_task_id().map_err(invalid)?;
+            if program.node.target != self.header.target
+                || program.node.rustc_version != self.header.rustc_version
+            {
+                return Err(IndexDecodeError::Evidence(id));
+            }
+            for dep in &program.dependency_task_ids {
+                check(dep)?;
+            }
+            check(&id)?;
+            names.insert(&program.node.crate_name);
+            programs.insert(id);
+        }
+        for row in &self.rows {
+            if !proofs.is_empty() {
+                for dep in &row.dependency_task_ids {
+                    check(dep)?;
+                }
+            }
+            if names.contains(&row.crate_name) {
+                let id = self.row_task_id(row).map_err(invalid)?;
+                check(&id)?;
+                if programs.contains(&id) {
+                    return Err(IndexDecodeError::Evidence(id));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn decode_bounded(bytes: &[u8], max_json_len: u64) -> Result<Self, IndexDecodeError> {
         use std::io::Read as _;
 
@@ -868,6 +903,18 @@ impl ArtifactIndex {
                 expected: ARTIFACT_INDEX_FORMAT_VERSION,
             });
         }
+        for (task, proof) in &index.outputs.local_builds {
+            proof
+                .validate(task)
+                .map_err(|e| IndexDecodeError::Evidence(e.to_string()))?;
+            if proof.node.target != index.header.target
+                || proof.node.rustc_version != index.header.rustc_version
+                || index.header.rustc_full_version.as_ref() != Some(&proof.rustc_full_version)
+            {
+                return Err(IndexDecodeError::Evidence(task.clone()));
+            }
+        }
+        index.reject_contradictory_coverage()?;
         let actual = index.rows.len() as u64;
         if index.header.row_count != actual {
             return Err(IndexDecodeError::RowCountMismatch {
@@ -1001,6 +1048,79 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(scripts.len(), 1);
         assert_eq!(scripts[0].bundle_size, 2);
+    }
+
+    #[test]
+    fn local_program_excludes_its_download_but_not_sibling_tasks() {
+        let mut old = row("aaaaaaaaaaaaaaaa");
+        old.artifact_kind = ArtifactKind::ProcMacro;
+        old.crate_types = vec![RustCrateType::ProcMacro];
+        old.unit_shape.side = crate::public_cache::UnitSide::Host;
+        old.compile_key = "a".repeat(64);
+        let mut slice = index(vec![old.clone()]);
+        let program = crate::records::LocalProcMacro {
+            node: slice.row_node(&old),
+            dependency_task_ids: old.dependency_task_ids,
+            dependency_c_metadata_json: old.dependency_c_metadata_json,
+            compile_key: old.compile_key,
+            c_metadata: old.c_metadata,
+            unit_shape: old.unit_shape,
+        };
+        let id = program.verified_task_id().unwrap();
+        slice.local_programs.push(program);
+        let decode =
+            |slice: &ArtifactIndex| ArtifactIndex::decode(&encode_for_test(slice).unwrap());
+        assert!(matches!(decode(&slice),Err(IndexDecodeError::Evidence(task)) if task==id));
+        slice.rows[0].features_json = FeaturesJson::default();
+        slice.rows[0].compile_key = "b".repeat(64);
+        slice.rows[0].c_metadata = CMetadata::parse("b".repeat(16)).unwrap();
+        assert_eq!(decode(&slice).unwrap(), slice);
+    }
+
+    #[test]
+    fn decode_rejects_a_local_task_and_direct_consumers_but_keeps_scripts_and_siblings() {
+        let mut slice = index(vec![row("aaaa")]);
+        let full = "rustc 1.91.1 (04b871bb4 2026-01-01)";
+        slice.header.rustc_full_version = Some(full.into());
+        let owner = &slice.rows[0];
+        let id = slice.row_task_id(owner).unwrap();
+        let task = crate::api::BuildTaskPayload {
+            task_id: id.clone(),
+            attempt: 1,
+            crate_name: owner.crate_name.clone(),
+            version: owner.version.clone(),
+            features_json: owner.features_json.clone(),
+            target: slice.header.target.clone(),
+            rustc_version: slice.header.rustc_version.clone(),
+            preserve_lockfile: false,
+            host_side: false,
+            profile: owner.node_profile,
+            explicit_spelling: crate::public_cache::ExplicitSpelling::default(),
+            dependency_subgraph: crate::api::TaskSubgraph::default(),
+        };
+        let proof = crate::eligibility::GeneratedConflict::observed(
+            &task,
+            full,
+            crate::public_cache::UnitInvocation::Native,
+            std::collections::BTreeSet::new(),
+            "a".repeat(64),
+            ["b".repeat(64), "c".repeat(64)],
+            ["1".repeat(64), "2".repeat(64)],
+        )
+        .unwrap();
+        slice.outputs.local_builds.insert(id.clone(), proof);
+        let decode =
+            |slice: &ArtifactIndex| ArtifactIndex::decode(&encode_for_test(slice).unwrap());
+        assert!(matches!(decode(&slice),Err(IndexDecodeError::Evidence(task)) if task==id));
+        let mut script = row("bbbb");
+        script.artifact_kind = ArtifactKind::BuildScript;
+        script.crate_types = vec![RustCrateType::Bin];
+        slice.build_scripts.push(script);
+        slice.rows[0].features_json = FeaturesJson::default();
+        assert_eq!(decode(&slice).unwrap(), slice);
+        slice.rows[0].crate_name = CrateName::parse("consumer").unwrap();
+        slice.rows[0].dependency_task_ids.push(id.clone());
+        assert!(matches!(decode(&slice),Err(IndexDecodeError::Evidence(task)) if task==id));
     }
 
     #[test]

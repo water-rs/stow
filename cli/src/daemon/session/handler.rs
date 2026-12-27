@@ -69,6 +69,16 @@ pub trait Handler: Send + Sync + 'static {
         false
     }
 
+    /// The expansion used by a pending local cache write.
+    fn expansion_to_verify(_pending: &Self::Pending) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Keep the real compile but discard its cache write.
+    fn discard_expansion(pending: &mut Self::Pending) {
+        *pending = Self::Pending::default();
+    }
+
     /// The toolchain this build compiles with, resolved by the driver
     /// before cargo started: the only source of every rustc fact the
     /// session uses, and what a request's executable is checked against.
@@ -482,7 +492,15 @@ struct PendingRustcProbe {
     recordable_paths: Option<Vec<String>>,
 }
 
+struct PendingExpansion<P> {
+    pending: P,
+    expected: [u8; 32],
+    command: CompileCommand,
+    recordable_paths: Option<Vec<String>>,
+}
+
 enum FlightKind<P> {
+    VerifyExpansion(Box<PendingExpansion<P>>),
     /// An in-flight rustc compile awaiting [`Request::Compiled`].
     Rustc {
         pending: P,
@@ -1198,10 +1216,35 @@ async fn answer_dep_info_probed<H: Handler>(
     flight: &mut Option<Flight<H::Pending>>,
     probed: DepInfoProbed,
 ) -> Answer {
-    let Some(Flight(FlightKind::RustcProbe(pending))) = flight.take() else {
-        return Answer::Failed {
-            message: "the connection has no rustc plan awaiting a dep-info probe".to_owned(),
-        };
+    let pending = match flight.take() {
+        Some(Flight(FlightKind::RustcProbe(pending))) => pending,
+        Some(Flight(FlightKind::VerifyExpansion(check))) => {
+            let PendingExpansion {
+                mut pending,
+                expected,
+                command,
+                recordable_paths,
+            } = *check;
+            if probed.error.is_some()
+                || probed.dep_info.is_none()
+                || probed.mir_digest != Some(expected)
+            {
+                H::discard_expansion(&mut pending);
+            }
+            return settle_compile_decision(
+                handler,
+                in_flight,
+                flight,
+                pending,
+                command,
+                recordable_paths,
+            );
+        }
+        _ => {
+            return Answer::Failed {
+                message: "the connection has no rustc plan awaiting a dep-info probe".to_owned(),
+            };
+        }
     };
     let PendingRustcProbe {
         invocation,
@@ -1214,14 +1257,27 @@ async fn answer_dep_info_probed<H: Handler>(
         .await
     {
         Decision::Served(output) => Answer::Served(output),
-        Decision::Compile(pending) => settle_compile_decision(
-            handler,
-            in_flight,
-            flight,
-            pending,
-            command,
-            recordable_paths,
-        ),
+        Decision::Compile(pending) => {
+            if let Some(expected) = H::expansion_to_verify(&pending) {
+                *flight = Some(Flight(FlightKind::VerifyExpansion(Box::new(
+                    PendingExpansion {
+                        pending,
+                        expected,
+                        command,
+                        recordable_paths,
+                    },
+                ))));
+                return Answer::RepeatExpansion;
+            }
+            settle_compile_decision(
+                handler,
+                in_flight,
+                flight,
+                pending,
+                command,
+                recordable_paths,
+            )
+        }
         Decision::NeedDepInfoProbe(_) => Answer::Failed {
             message: "the session requested a second dep-info probe for the same invocation"
                 .to_owned(),

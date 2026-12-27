@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use build_fixture::{
     StoredEntry, cargo_fetch, commit_git_repo, copy_registry_package, journal_files,
-    recording_edge, stored_entries, stow_build_in_with_env, stow_cli_in, stow_setup_in,
-    tripwire_url, write_fixture, write_fixture_config,
+    recording_edge, stored_entries, stored_entries_in_tiers, stow_build_in_with_env, stow_cli_in,
+    stow_setup_in, tripwire_url, write_fixture, write_fixture_config,
 };
 
 /// Registry crates small enough to keep the fixture quick: two leaf crates
@@ -309,7 +309,7 @@ fn remote_off_does_not_serve_downloaded_entries(config: &str, flags: &[&str]) {
         before,
         "a downloaded entry counted as a hit"
     );
-    let local_after = stored_entries_in_tier(project.cache.path(), "local-crates-io");
+    let local_after = stored_entries_in_tiers(project.cache.path(), &["local-crates-io"]);
     assert_eq!(packages(&local_after), packages(&filled));
     assert!(
         local_after.iter().all(|entry| entry.provenance == "local"),
@@ -350,34 +350,6 @@ fn move_local_crates_io_to_remote(cache_dir: &Path) {
                 .expect("rewrite the provenance column");
             pool.close().await;
         });
-}
-
-fn stored_entries_in_tier(cache_dir: &Path, tier: &str) -> Vec<StoredEntry> {
-    let db = cache_dir.join(tier).join("catalog-v1.sqlite3");
-    if !db.exists() {
-        return Vec::new();
-    }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime")
-        .block_on(async {
-            let options = sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(&db)
-                .read_only(true);
-            let pool = sqlx::SqlitePool::connect_with(options)
-                .await
-                .expect("open the tier catalog read-only");
-            let rows = sqlx::query_as::<_, StoredEntry>(sqlx::AssertSqlSafe(
-                "SELECT crate_name, compile_key, c_metadata, reach, provenance FROM artifact_cache_entries"
-                    .to_owned(),
-            ))
-            .fetch_all(&pool)
-            .await
-            .expect("list stored entries");
-            pool.close().await;
-            rows
-        })
 }
 
 /// With every layer off a build reads and writes no cache and makes no
@@ -739,11 +711,11 @@ fn partial_tier_restore_and_daemon_stop_keep_tiers_self_contained() {
     );
 
     assert_ne!(
-        stored_entries_in_tier(full_cache.path(), "local"),
+        stored_entries_in_tiers(full_cache.path(), &["local"]),
         Vec::new()
     );
     assert_ne!(
-        stored_entries_in_tier(full_cache.path(), "local-crates-io"),
+        stored_entries_in_tiers(full_cache.path(), &["local-crates-io"]),
         Vec::new()
     );
 
@@ -812,11 +784,11 @@ fn partial_tier_restore_and_daemon_stop_keep_tiers_self_contained() {
         stderr_of(&cap_out)
     );
     assert!(
-        stored_entries_in_tier(restored.path(), "local-crates-io").is_empty(),
+        stored_entries_in_tiers(restored.path(), &["local-crates-io"]).is_empty(),
         "local-crates-io/ must be evicted to 0"
     );
     assert!(
-        !stored_entries_in_tier(restored.path(), "local").is_empty(),
+        !stored_entries_in_tiers(restored.path(), &["local"]).is_empty(),
         "local/ must never be evicted by local-crates-io cap"
     );
 }
