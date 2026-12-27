@@ -142,7 +142,7 @@ use crate::artifact_cache::{
     DependencyCMetadataResolution, DependencyInstanceIdentity,
     load_cached_bundle_by_compile_key_for_instance, prepare_local_cache,
     record_materialized_bundle_outputs, record_materialized_local_build_outputs,
-    remove_cached_bundle, remove_loaded_bundle_entry, resolve_dependency_c_metadata_json,
+    remove_loaded_bundle_entry, resolve_dependency_c_metadata_json,
 };
 use crate::cli_args::{Cli, Command as CliCommand, WrapperCommandArgs};
 use crate::config::StowConfig;
@@ -5998,15 +5998,17 @@ async fn record_profile_divergence(config: &StowConfig, mismatch: &BundleMismatc
 async fn evict_cached_bundle(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
-    request: &FetchRequest<'_>,
+    bundle: artifact_cache::CachedArtifactBundle,
     context: &'static str,
 ) {
-    if let Err(error) = remove_cached_bundle(config, request).await {
+    let target = bundle.target.clone();
+    let rustc_version = bundle.rustc_version.clone();
+    if let Err(error) = remove_loaded_bundle_entry(config, bundle).await {
         tracing::debug!(
             error = %error,
             crate_name = %parsed.crate_name,
-            target = %request.target,
-            rustc_version = %request.rustc_version,
+            target = %target,
+            rustc_version = %rustc_version,
             "{context}"
         );
     }
@@ -7166,8 +7168,7 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
         &cached_bundle.crate_types,
         &cached_bundle.crate_version,
     ) {
-        drop(cached_bundle);
-        handle_local_bundle_mismatch(config, parsed, request, origin, &mismatch, tally).await;
+        handle_local_bundle_mismatch(config, parsed, cached_bundle, origin, &mismatch, tally).await;
         return None;
     }
 
@@ -7180,11 +7181,10 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
             "local stow artifact cache entry failed verification, evicting and falling back to rustc"
         );
         tally.fail(ServeSource::LocalEntry, ServeStage::Verify, &error);
-        drop(cached_bundle);
         evict_cached_bundle(
             config,
             parsed,
-            request,
+            cached_bundle,
             "failed to evict untrusted local stow artifact cache entry",
         )
         .await;
@@ -7223,7 +7223,7 @@ async fn try_serve_loaded_local_cached_bundle_with_memo(
 async fn handle_local_bundle_mismatch(
     config: &StowConfig,
     parsed: &rustc_args::ParsedRustcArgs,
-    request: &FetchRequest<'_>,
+    cached_bundle: artifact_cache::CachedArtifactBundle,
     origin: EntryOrigin,
     mismatch: &BundleMismatch,
     tally: &mut LookupTally,
@@ -7234,8 +7234,8 @@ async fn handle_local_bundle_mismatch(
             tracing::debug!(
                 error = %mismatch,
                 crate_name = %parsed.crate_name,
-                target = %request.target,
-                rustc_version = %request.rustc_version,
+                target = %cached_bundle.target,
+                rustc_version = %cached_bundle.rustc_version,
                 "prefetched candidate describes a different compile, trying the next one"
             );
             return;
@@ -7245,15 +7245,15 @@ async fn handle_local_bundle_mismatch(
     tracing::warn!(
         error = %mismatch,
         crate_name = %parsed.crate_name,
-        target = %request.target,
-        rustc_version = %request.rustc_version,
+        target = %cached_bundle.target,
+        rustc_version = %cached_bundle.rustc_version,
         "local stow artifact cache entry semantic mismatch, evicting and falling back to rustc"
     );
     tally.fail(ServeSource::LocalEntry, ServeStage::Identity, mismatch);
     evict_cached_bundle(
         config,
         parsed,
-        request,
+        cached_bundle,
         "failed to evict local stow artifact cache entry with semantic mismatch",
     )
     .await;
@@ -7294,11 +7294,10 @@ async fn materialize_local_cached_bundle(
             if let Some(dep_info_path) = parsed.output_dep_info_path() {
                 let _ = async_fs::remove_file(&dep_info_path).await;
             }
-            drop(cached_bundle);
             evict_cached_bundle(
                 config,
                 parsed,
-                request,
+                cached_bundle,
                 "failed to evict broken local stow artifact cache entry",
             )
             .await;
@@ -7346,11 +7345,10 @@ async fn finish_local_serve(
                 "failed to compute rustc artifact notifications for local stow artifact cache entry"
             );
             tally.fail(ServeSource::LocalEntry, ServeStage::Notifications, &error);
-            drop(cached_bundle);
             evict_cached_bundle(
                 config,
                 parsed,
-                request,
+                cached_bundle,
                 "failed to evict local stow artifact cache entry missing rustc artifact notifications",
             )
             .await;
@@ -9095,13 +9093,6 @@ async fn try_serve_verified_downloaded_bundle(
                 rustc_version = %request.rustc_version,
                 "failed to materialize dependency closure aliases for downloaded stow bundle"
             );
-            evict_cached_bundle(
-                config,
-                parsed,
-                request,
-                "failed to evict downloaded stow bundle with incomplete dependency closure aliases",
-            )
-            .await;
             // A local materialization failure — the transport worked,
             // so the circuit counts nothing for it (stow#1044).
             tally.fail(
@@ -9151,11 +9142,10 @@ async fn materialize_downloaded_bundle(
                 ServeStage::Materialize,
                 &error,
             );
-            drop(cached_bundle);
             evict_cached_bundle(
                 config,
                 parsed,
-                request,
+                cached_bundle,
                 "failed to evict verified-but-unusable stow cache entry",
             )
             .await;
@@ -9194,11 +9184,10 @@ async fn finish_downloaded_serve(
             ServeStage::RecordOutputs,
             &error,
         );
-        drop(cached_bundle);
         evict_cached_bundle(
             config,
             parsed,
-            request,
+            cached_bundle,
             "failed to evict downloaded stow bundle missing materialized output metadata",
         )
         .await;
@@ -9222,11 +9211,10 @@ async fn finish_downloaded_serve(
                     ServeStage::Notifications,
                     &error,
                 );
-                drop(cached_bundle);
                 evict_cached_bundle(
                     config,
                     parsed,
-                    request,
+                    cached_bundle,
                     "failed to evict downloaded stow bundle missing rustc artifact notifications",
                 )
                 .await;
