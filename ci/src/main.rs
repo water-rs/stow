@@ -26,6 +26,7 @@ mod consume;
 #[cfg(test)]
 mod context_tests;
 mod dep_scan;
+mod embedded;
 mod failure;
 mod handle_copy;
 mod local_release;
@@ -709,7 +710,7 @@ async fn publish(
                 &records,
             )
             .await?;
-            tracing::info!(task_id=%task.task_id, "signed conflicting generated inputs");
+            tracing::info!(task_id=%task.task_id, "signed verified evidence for local compilation");
             return Ok(0);
         }
     };
@@ -870,8 +871,11 @@ async fn validated_build_output<
         (Vec::new(), Vec::new())
     };
     validate::bind_outputs(&mut output.plan, &inputs, &output.programs)?;
-    if let Some(conflict) = validate::observed_conflict(&output.plan, output.repeat.as_ref())? {
-        let proof = conflict.evidence(task, &verified.full_version, &inputs)?;
+    let observation = match validate::observed_conflict(&output.plan, output.repeat.as_ref())? {
+        Some(conflict) => Some(conflict.evidence(task, &verified.full_version, &inputs)?),
+        None => output.embedded_evidence(task, &verified.full_version, &inputs)?,
+    };
+    if let Some(proof) = observation {
         return Ok(Publication::Local(stow_types::records::BuildRecords {
             local_build: Some(proof),
             rustc_full_version: Some(verified.full_version),

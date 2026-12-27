@@ -32,8 +32,28 @@ pub struct InputInstance {
     pub output_instance: String,
 }
 
-/// Two phases of the same Cargo invocation read different bytes at the
-/// same generated path. The path itself never leaves the build.
+/// What the publisher verified in the files it received.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Observation {
+    /// The same generated input changed across captures.
+    Divergent {
+        /// File digests in check, link order or sorted for a repeated key.
+        file_sha256: [String; 2],
+        /// Compile keys in the same order.
+        compile_keys: [String; 2],
+    },
+    /// A compiled output contains its own Cargo build directory.
+    Embedded {
+        /// Digest of the output containing the directory.
+        output_sha256: String,
+        /// The invocation that wrote the output.
+        compile_key: String,
+    },
+}
+
+/// A verified conflict between the requested reuse and a generated file
+/// or compiled output. No producer path is published.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GeneratedConflict {
@@ -53,10 +73,8 @@ pub struct GeneratedConflict {
     pub inputs: Vec<InputInstance>,
     /// SHA-256 of a generated path or domain-separated archive name.
     pub path_sha256: String,
-    /// File digests in check, link order or sorted for a repeated key.
-    pub file_sha256: [String; 2],
-    /// Compile keys in the same order.
-    pub compile_keys: [String; 2],
+    /// The files that establish the conflict.
+    pub observation: Observation,
 }
 
 impl GeneratedConflict {
@@ -77,6 +95,31 @@ impl GeneratedConflict {
         file_sha256: [String; 2],
         compile_keys: [String; 2],
     ) -> Result<Self> {
+        Self::from_observation(
+            task,
+            rustc_full_version,
+            invocation,
+            inputs,
+            path_sha256,
+            Observation::Divergent {
+                file_sha256,
+                compile_keys,
+            },
+        )
+    }
+
+    /// Bind a publisher-verified observation to the dispatched graph.
+    ///
+    /// # Errors
+    /// Reject a malformed graph, digest or invocation.
+    pub fn from_observation(
+        task: &crate::api::BuildTaskPayload,
+        rustc_full_version: &str,
+        invocation: UnitInvocation,
+        inputs: std::collections::BTreeSet<InputInstance>,
+        path_sha256: String,
+        observation: Observation,
+    ) -> Result<Self> {
         let graph = task.verified_dependency_graph()?;
         let evidence = Self {
             verifier: Self::VERIFIER,
@@ -89,11 +132,28 @@ impl GeneratedConflict {
             invocation,
             inputs: inputs.into_iter().collect(),
             path_sha256,
-            file_sha256,
-            compile_keys,
+            observation,
         };
         evidence.validate(&task.task_id)?;
         Ok(evidence)
+    }
+
+    /// All compiler keys observed for this task.
+    #[must_use]
+    pub const fn compile_keys(&self) -> &[String] {
+        match &self.observation {
+            Observation::Divergent { compile_keys, .. } => compile_keys,
+            Observation::Embedded { compile_key, .. } => std::slice::from_ref(compile_key),
+        }
+    }
+
+    /// Digests of the witnessed files, in observation order.
+    #[must_use]
+    pub const fn file_sha256(&self) -> &[String] {
+        match &self.observation {
+            Observation::Divergent { file_sha256, .. } => file_sha256,
+            Observation::Embedded { output_sha256, .. } => std::slice::from_ref(output_sha256),
+        }
     }
 
     /// The owner of the proof, recomputed from its signed edges.
@@ -120,11 +180,22 @@ impl GeneratedConflict {
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
         };
+        if let Observation::Divergent {
+            file_sha256,
+            compile_keys,
+        } = &self.observation
+            && ((self.node.host_side && compile_keys[0] != compile_keys[1])
+                || file_sha256[0] == file_sha256[1]
+                || (compile_keys[0] == compile_keys[1] && file_sha256[0] > file_sha256[1]))
+        {
+            return Err(stow_error!(
+                "invalid generated-input evidence for {task_id}"
+            ));
+        }
         if self.task_id()? != task_id
             || crate::identity::parse_rustc_full_version(&self.rustc_full_version)?.0
                 != self.node.rustc_version
             || !self.dependency_task_ids.windows(2).all(|w| w[0] < w[1])
-            || (self.node.host_side && self.compile_keys[0] != self.compile_keys[1])
             || !crate::public_cache::required_unit_shapes(
                 self.node.host_side,
                 native,
@@ -133,14 +204,11 @@ impl GeneratedConflict {
             .iter()
             .any(|s| s.invocation == self.invocation)
             || self.verifier == 0
-            || self.file_sha256[0] == self.file_sha256[1]
-            || (self.compile_keys[0] == self.compile_keys[1]
-                && self.file_sha256[0] > self.file_sha256[1])
             || !hash(&self.path_sha256)
             || !self
-                .file_sha256
+                .file_sha256()
                 .iter()
-                .chain(&self.compile_keys)
+                .chain(self.compile_keys())
                 .all(|s| hash(s))
             || !self
                 .inputs
@@ -150,7 +218,7 @@ impl GeneratedConflict {
                 !(input.target == self.node.target || input.target.as_str() == host)
                     || !hash(&input.compile_key)
                     || !hash(&input.output_instance)
-                    || self.compile_keys.contains(&input.compile_key)
+                    || self.compile_keys().contains(&input.compile_key)
             })
         {
             return Err(stow_error!(
@@ -215,8 +283,10 @@ mod tests {
             invocation: UnitInvocation::Native,
             inputs: vec![input.clone()],
             path_sha256: "c".repeat(64),
-            file_sha256: ["d".repeat(64), "e".repeat(64)],
-            compile_keys: ["1".repeat(64), "2".repeat(64)],
+            observation: Observation::Divergent {
+                file_sha256: ["d".repeat(64), "e".repeat(64)],
+                compile_keys: ["1".repeat(64), "2".repeat(64)],
+            },
         };
         assert!(record.applies(&id, |i| i == &input).unwrap());
         let replaced = InputInstance {
@@ -230,7 +300,10 @@ mod tests {
         record.dependency_task_ids.clear();
         assert!(record.applies(&id, |_| true).is_err());
         let leaf = record.node.task_id(&DependencyIdentity::leaf().unwrap());
-        record.file_sha256[1] = record.file_sha256[0].clone();
+        let Observation::Divergent { file_sha256, .. } = &mut record.observation else {
+            unreachable!()
+        };
+        file_sha256[1] = file_sha256[0].clone();
         assert!(record.validate(&leaf).is_err());
     }
 }

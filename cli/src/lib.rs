@@ -3097,7 +3097,7 @@ impl SlicePolicy {
             .local_builds
             .values()
             .filter(|proof| proof.is_current() && proof.rustc_full_version == compiler)
-            .flat_map(|proof| proof.compile_keys.iter().cloned())
+            .flat_map(|proof| proof.compile_keys().iter().cloned())
             .chain(
                 slice
                     .index

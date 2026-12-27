@@ -4274,7 +4274,12 @@ mod tests {
         parent_proof
             .dependency_task_ids
             .clone_from(&parent.dependency_task_ids);
-        parent_proof.compile_keys = ["2".repeat(64), "3".repeat(64)];
+        let stow_types::eligibility::Observation::Divergent { compile_keys, .. } =
+            &mut parent_proof.observation
+        else {
+            unreachable!()
+        };
+        *compile_keys = ["2".repeat(64), "3".repeat(64)];
         parent_proof.inputs = vec![InputInstance {
             target: base.header.target.clone(),
             compile_key: owner.compile_key.clone(),

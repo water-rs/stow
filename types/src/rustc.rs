@@ -458,9 +458,6 @@ impl ParsedRustcArgs {
         let Ok(version) = semver::Version::parse(version) else {
             return Some(UncachedReason::InvalidRegistryVersion(version.to_owned()));
         };
-        if embeds_build_paths(package, &version) {
-            return Some(UncachedReason::EmbeddedBuildPaths);
-        }
         if package == "ahash"
             && ahash_embeds_keys(
                 &version,
@@ -1407,8 +1404,6 @@ impl UnitClass {
 pub enum UncachedReason {
     /// Fresh random constants are part of this compilation's output.
     CompileTimeRandomness,
-    /// The library exposes paths from the producer's temporary directory.
-    EmbeddedBuildPaths,
     /// The build script generates divergent or non-portable files.
     UnshareableGeneratedInputs,
     /// The registry identity does not identify a package version.
@@ -1461,19 +1456,7 @@ pub enum UncachedReason {
 }
 
 pub(crate) fn checks_library_inputs(package: &str) -> bool {
-    matches!(package, "ahash" | "cranelift-assembler-x64")
-}
-
-// These releases expose the generated file list in the library. From
-// 0.120.0 only the executable reads it.
-fn embeds_build_paths(package: &str, version: &semver::Version) -> bool {
-    package == "cranelift-assembler-x64"
-        && version.pre.is_empty()
-        && version.build.is_empty()
-        && matches!(
-            (version.major, version.minor, version.patch),
-            (0, 117, 0..=2) | (0, 118, 0) | (0, 119, 0..=1)
-        )
+    package == "ahash"
 }
 
 /// Why the registry library must compile in its consumer's build.
@@ -1485,9 +1468,6 @@ pub fn library_cache_exclusion<'a>(
     features: impl IntoIterator<Item = &'a String>,
     target: &str,
 ) -> Option<&'static str> {
-    if embeds_build_paths(package, version) {
-        return Some("embeds temporary build paths");
-    }
     // ahash 0.6 and 0.7 add runtime-rng in build.rs on these OSes.
     // Cargo's graph and published rows omit this cfg. Actual rustc
     // arguments already carry it and need no inference.
@@ -2913,67 +2893,6 @@ libfoo.d: src/lib.rs\n\
             parsed.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
             UnitClass::Keyed { .. }
         )
-    }
-
-    #[test]
-    fn assembler_paths_are_confined_to_the_six_library_releases() {
-        let target = "x86_64-unknown-linux-gnu";
-        let package = "cranelift-assembler-x64";
-        let parsed = ParsedRustcArgs::parse(&args(&[
-            "--crate-name",
-            "cranelift_assembler_x64",
-            "--crate-type",
-            "rlib",
-            "-C",
-            "metadata=0102030405060708",
-            "--out-dir",
-            "target/debug/deps",
-            "src/lib.rs",
-        ]))
-        .unwrap();
-        for version in [
-            "0.117.0", "0.117.1", "0.117.2", "0.118.0", "0.119.0", "0.119.1",
-        ] {
-            assert_eq!(
-                super::stored_library_cache_exclusion(package, version, "[]", target).unwrap(),
-                Some("embeds temporary build paths")
-            );
-            assert_eq!(
-                parsed.unit_class(
-                    Ok(crate::public_cache::UnitSource::CratesIo {
-                        package: package.to_owned(),
-                        version: version.to_owned()
-                    }),
-                    false,
-                    target
-                ),
-                UnitClass::Uncached(UncachedReason::EmbeddedBuildPaths)
-            );
-            assert!(
-                super::stored_library_cache_exclusion(
-                    "cranelift-assembler-x64-meta",
-                    version,
-                    "[]",
-                    target
-                )
-                .unwrap()
-                .is_none()
-            );
-        }
-        for version in [
-            "0.116.0",
-            "0.117.0-rc.1",
-            "0.117.3",
-            "0.118.1",
-            "0.119.2",
-            "0.120.0",
-        ] {
-            assert!(
-                super::stored_library_cache_exclusion(package, version, "[]", target)
-                    .unwrap()
-                    .is_none()
-            );
-        }
     }
 
     #[test]

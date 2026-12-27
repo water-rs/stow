@@ -38,6 +38,8 @@ const BLOBS_DIR: &str = "blobs";
 /// blob digest re-derived.
 #[derive(Debug)]
 pub struct BuildOutput {
+    // Constructed only from bytes read by the publisher.
+    embedded: Option<Box<EmbeddedDirectory>>,
     pub repeat: Option<RepeatedInput>,
     pub programs: crate::dep_scan::ProgramClaims,
     pub task: BuildTaskPayload,
@@ -48,6 +50,55 @@ pub struct BuildOutput {
     /// Exact `rustc --version` line the untrusted build stage compiled with
     /// (stow#282); the publish stage checks it against its own toolchain.
     pub rustc_full_version: String,
+}
+
+#[derive(Debug)]
+struct EmbeddedDirectory {
+    compile_key: String,
+    output_sha256: String,
+    path_sha256: String,
+}
+
+impl BuildOutput {
+    /// Called after validating the plan and authenticating every consumed input.
+    pub fn embedded_evidence(
+        &self,
+        task: &BuildTaskPayload,
+        compiler: &str,
+        inputs: &[stow_types::bundle::ArtifactBlobConfig],
+    ) -> stow_types::error::Result<Option<stow_types::eligibility::GeneratedConflict>> {
+        use stow_types::eligibility::{GeneratedConflict, Observation};
+        let Some(found) = &self.embedded else {
+            return Ok(None);
+        };
+        let owner = self
+            .plan
+            .iter()
+            .find(|p| {
+                p.compile_key == found.compile_key
+                    && !crate::validate::mismatched_library(p, task)
+                    && p.outputs
+                        .iter()
+                        .any(|o| o.bundle_file.sha256 == found.output_sha256)
+            })
+            .ok_or_else(|| {
+                stow_types::stow_error!(
+                    "embedded OUT_DIR does not belong to the dispatched library"
+                )
+            })?;
+        GeneratedConflict::from_observation(
+            task,
+            compiler,
+            owner.unit_shape.invocation,
+            crate::validate::bindings(inputs),
+            found.path_sha256.clone(),
+            Observation::Embedded {
+                output_sha256: found.output_sha256.clone(),
+                compile_key: found.compile_key.clone(),
+            },
+        )
+        .map(Some)
+    }
 }
 
 /// Only transfer a contradictory pair. The publisher selects the same pair
@@ -239,6 +290,7 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
     let mut plan: Vec<PlannedArtifact> =
         serde_json::from_str(&plan_json).wrap_err_with(|| format!("parse {PLAN_FILE}"))?;
 
+    let mut embedded = None;
     for artifact in &mut plan {
         let expected_arch = if artifact.outputs.is_empty() {
             None
@@ -276,6 +328,17 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
                 object_arch::check(&bytes, &output.bundle_file.file_name, expected)
                     .wrap_err_with(|| format!("artifact {}", artifact.oci_reference))?;
             }
+            if embedded.is_none()
+                && artifact.kind != stow_types::artifact::ArtifactKind::BuildScript
+                && let Some(path_sha256) =
+                    crate::embedded::directory_digest(artifact.crate_name.as_str(), &bytes)
+            {
+                embedded = Some(Box::new(EmbeddedDirectory {
+                    compile_key: artifact.compile_key.clone(),
+                    output_sha256: actual,
+                    path_sha256,
+                }));
+            }
             output.path = absolute;
         }
     }
@@ -301,6 +364,7 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
     }
 
     Ok(BuildOutput {
+        embedded,
         repeat,
         programs: serde_json::from_slice(&read(dir.join("programs.json")).await?)?,
         task,
@@ -494,7 +558,7 @@ mod tests {
             .local_builds
             .insert(task.task_id.clone(), local.clone());
         assert!(!crate::marker_supplies_missing_keys(&task, &records, &index, channel).unwrap());
-        let file = evidence.join(&local.file_sha256[0]);
+        let file = evidence.join(&local.file_sha256()[0]);
         std::fs::write(&file, b"forged").unwrap();
         assert!(
             super::verify_conflict(dir.path(), &plan, None)
@@ -556,7 +620,7 @@ mod tests {
                 .await
                 .unwrap();
             let signed = conflict.evidence(&task, TEST_RUSTC_FULL, &[]).unwrap();
-            assert_eq!(checked, signed.file_sha256);
+            assert_eq!(checked, signed.file_sha256());
         }
     }
 
@@ -617,12 +681,12 @@ mod tests {
                 .evidence(&task, TEST_RUSTC_FULL, &[])
         };
         let local = proof(&repeated).unwrap();
-        assert_eq!(local.compile_keys, ["a".repeat(64), "a".repeat(64)]);
-        assert!(local.file_sha256[0] < local.file_sha256[1]);
+        assert_eq!(local.compile_keys(), ["a".repeat(64), "a".repeat(64)]);
+        assert!(local.file_sha256()[0] < local.file_sha256()[1]);
         let mut duplicate = plan.clone();
         duplicate.push(plan[0].clone());
         assert!(crate::validate::observed_conflict(&duplicate, Some(&repeated)).is_err());
-        std::fs::remove_file(stage.path().join("evidence").join(&local.file_sha256[1])).unwrap();
+        std::fs::remove_file(stage.path().join("evidence").join(&local.file_sha256()[1])).unwrap();
         assert!(
             super::verify_conflict(stage.path(), &plan, Some(&repeated))
                 .await
@@ -708,7 +772,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let file = stage.path().join("evidence").join(&local.file_sha256[0]);
+        let file = stage.path().join("evidence").join(&local.file_sha256()[0]);
         std::fs::write(&file, b"forged").unwrap();
         assert!(
             super::verify_conflict(stage.path(), &plan, None)
@@ -723,6 +787,40 @@ mod tests {
         );
         plan[0].native.as_mut().unwrap().static_libs[0].name = "different.a".into();
         assert!(proof(&plan).is_err());
+    }
+
+    #[tokio::test]
+    async fn publisher_checks_embedded_directory_against_bytes_and_owner() {
+        let mut task = task();
+        task.task_id = task
+            .task_node_identity()
+            .task_id(&stow_types::identity::DependencyIdentity::leaf().unwrap());
+        let source = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = source.path().join("libdemo.rlib");
+        let bytes = b"/tmp/debug/build/demo-0123456789abcdef/out/source.rs";
+        std::fs::write(&path, bytes).unwrap();
+        let plan = vec![planned(path, bytes)];
+        write_build_output(dir.path(), &task, &EMPTY_SCAN, &plan, TEST_RUSTC_FULL)
+            .await
+            .unwrap();
+        let output = read_build_output(dir.path()).await.unwrap();
+        let proof = output
+            .embedded_evidence(&task, TEST_RUSTC_FULL, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(proof.compile_keys(), &[plan[0].compile_key.clone()]);
+        assert_eq!(proof.file_sha256(), &[hex::encode(Sha256::digest(bytes))]);
+        assert!(!serde_json::to_string(&proof).unwrap().contains("/tmp/"));
+        assert!(proof.applies(&task.task_id, |_| true).unwrap());
+        task.host_side = true;
+        assert!(
+            output
+                .embedded_evidence(&task, TEST_RUSTC_FULL, &[])
+                .is_err()
+        );
+        std::fs::write(&output.plan[0].outputs[0].path, b"changed").unwrap();
+        assert!(read_build_output(dir.path()).await.is_err());
     }
 
     #[tokio::test]

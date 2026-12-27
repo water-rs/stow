@@ -1949,22 +1949,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filtered_slices_reuse_the_verified_manifest_across_builds() {
+    async fn signed_observations_reuse_the_verified_manifest_across_builds() {
+        use stow_types::eligibility::{GeneratedConflict, Observation};
         let temp = tempfile::tempdir().unwrap();
         let config = test_config(temp.path());
         let kept = test_row("1111111111111111");
+        let mut full = test_index(vec![kept.clone()]);
+        let compiler = "rustc 1.91.1 (ed61e7d7e 2025-11-07)";
+        full.header.rustc_full_version = Some(compiler.into());
         let mut excluded = test_row("2222222222222222");
-        excluded.crate_name =
-            stow_types::identity::CrateName::parse("cranelift-assembler-x64").unwrap();
-        excluded.version = stow_types::identity::CrateVersion::new(semver::Version::new(0, 117, 2));
-        let full = test_index(vec![kept.clone(), excluded]);
+        excluded.crate_name = stow_types::identity::CrateName::parse("local").unwrap();
+        let id = full.row_task_id(&excluded).unwrap();
+        let task = stow_types::api::BuildTaskPayload {
+            task_id: id.clone(),
+            attempt: 1,
+            crate_name: excluded.crate_name,
+            version: excluded.version,
+            features_json: excluded.features_json,
+            target: full.header.target.clone(),
+            rustc_version: full.header.rustc_version.clone(),
+            preserve_lockfile: false,
+            host_side: false,
+            explicit_spelling: stow_types::public_cache::ExplicitSpelling::KeysAsNative,
+            dependency_subgraph: stow_types::api::TaskSubgraph::default(),
+            profile: excluded.node_profile,
+        };
+        let proof = GeneratedConflict::from_observation(
+            &task,
+            compiler,
+            stow_types::public_cache::UnitInvocation::Native,
+            std::collections::BTreeSet::new(),
+            "d".repeat(64),
+            Observation::Embedded {
+                output_sha256: "e".repeat(64),
+                compile_key: "2".repeat(64),
+            },
+        )
+        .unwrap();
+        full.outputs.local_builds.insert(id.clone(), proof.clone());
         write_cached_test_slice(&config, TARGET, RUSTC, &full)
             .await
             .unwrap();
         let dir = slice_dir(&config, TARGET, RUSTC).unwrap();
         assert_eq!(
             super::read_pointer(&dir).await.unwrap().unwrap().row_count,
-            2
+            1
         );
 
         let held = HeldSlices::default();
@@ -1987,6 +2016,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cached.index.rows, vec![kept]);
+        assert_eq!(cached.index.outputs.local_builds[&id], proof);
+        let policy = crate::SlicePolicy::from_slice(&cached, compiler);
+        assert_eq!(
+            policy.local,
+            std::collections::BTreeSet::from(["2".repeat(64)])
+        );
         assert!(Arc::ptr_eq(&first.slice.index, &cached.index));
         let next = SliceFetches::backed_by(held)
             .ensure(&config, TARGET, RUSTC)
@@ -2002,6 +2037,7 @@ mod tests {
             .unwrap();
         let ensured = fetches.ensure(&config, TARGET, RUSTC).await.unwrap();
         assert!(Arc::ptr_eq(&decoded.index, &ensured.index));
+        assert_eq!(decoded.index.outputs.local_builds[&id], proof);
     }
 
     #[tokio::test]

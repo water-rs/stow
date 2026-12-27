@@ -91,7 +91,6 @@ impl<'a> InputConflict<'a> {
         &self,
         task: &BuildTaskPayload,
     ) -> stow_types::error::Result<stow_types::public_cache::UnitInvocation> {
-        use stow_types::public_cache::{UnitKind, UnitSide};
         let reject = || {
             stow_types::stow_error!(
                 "unshareable node {}: generated inputs differ between captures without a matching witness",
@@ -104,15 +103,7 @@ impl<'a> InputConflict<'a> {
                 && (task.host_side
                     || a.unit_shape.kind == b.unit_shape.kind
                     || a.compile_key == b.compile_key))
-            || self.captures.iter().any(|p| {
-                (&p.crate_name, &p.crate_version) != (&task.crate_name, &task.version)
-                    || (p.unit_shape.side == UnitSide::Host) != task.host_side
-                    || p.target != task.target
-                    || p.features_json != task.features_json
-                    || p.node_profile != task.profile
-                    || p.rustc_version != task.rustc_version
-                    || (p.unit_shape.kind == UnitKind::Linked) != p.emit.iter().any(|s| s == "link")
-            })
+            || self.captures.iter().any(|p| mismatched_library(p, task))
         {
             return Err(reject());
         }
@@ -138,7 +129,7 @@ impl<'a> InputConflict<'a> {
         rustc_full_version: &str,
         inputs: &[stow_types::bundle::ArtifactBlobConfig],
     ) -> stow_types::error::Result<stow_types::eligibility::GeneratedConflict> {
-        use stow_types::eligibility::{GeneratedConflict, InputInstance};
+        use stow_types::eligibility::GeneratedConflict;
         let invocation = self.comparison(task)?;
         let mut files = self
             .witness()
@@ -146,24 +137,42 @@ impl<'a> InputConflict<'a> {
         if self.repeat.is_some() {
             files.sort_by_key(|file| file.digest());
         }
-        let bindings = inputs
-            .iter()
-            .map(|input| InputInstance {
-                target: input.target.clone(),
-                compile_key: input.compile_key.clone(),
-                output_instance: input.output_instance(),
-            })
-            .collect();
         GeneratedConflict::observed(
             task,
             rustc_full_version,
             invocation,
-            bindings,
+            bindings(inputs),
             files[0].identity(),
             files.map(|f| f.digest().to_owned()),
             self.captures.map(|row| row.compile_key.clone()),
         )
     }
+}
+
+pub fn bindings(
+    inputs: &[stow_types::bundle::ArtifactBlobConfig],
+) -> std::collections::BTreeSet<stow_types::eligibility::InputInstance> {
+    use stow_types::eligibility::InputInstance;
+    inputs
+        .iter()
+        .map(|input| InputInstance {
+            target: input.target.clone(),
+            compile_key: input.compile_key.clone(),
+            output_instance: input.output_instance(),
+        })
+        .collect()
+}
+
+pub fn mismatched_library(p: &PlannedArtifact, task: &BuildTaskPayload) -> bool {
+    use stow_types::public_cache::{UnitKind, UnitSide};
+    p.kind == stow_types::artifact::ArtifactKind::BuildScript
+        || (&p.crate_name, &p.crate_version) != (&task.crate_name, &task.version)
+        || (p.unit_shape.side == UnitSide::Host) != task.host_side
+        || p.target != task.target
+        || p.features_json != task.features_json
+        || p.node_profile != task.profile
+        || p.rustc_version != task.rustc_version
+        || (p.unit_shape.kind == UnitKind::Linked) != p.emit.iter().any(|s| s == "link")
 }
 
 fn validate_native_inputs(

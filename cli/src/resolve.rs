@@ -2997,7 +2997,7 @@ mod tests {
     }
 
     #[test]
-    fn assembler_paths_exclude_the_library_but_not_its_script() {
+    fn a_version_alone_cannot_prove_that_a_library_contains_paths() {
         let mut old = row(
             "cranelift-assembler-x64",
             "0.117.0",
@@ -3005,7 +3005,7 @@ mod tests {
             &[],
             &[],
         );
-        assert!(!row_servable_on_host(&old, TARGET, None));
+        assert!(row_servable_on_host(&old, TARGET, None));
         old.artifact_kind = stow_types::artifact::ArtifactKind::BuildScript;
         assert!(row_servable_on_host(&old, TARGET, None));
         let current = row(

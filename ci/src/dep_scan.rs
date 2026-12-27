@@ -409,6 +409,12 @@ async fn verify_output_digests<'a>(
             if directory
                 .as_ref()
                 .is_some_and(|dir| dir.embedded_in(&bytes))
+                && (artifact.is_build_script()
+                    || artifact
+                        .package
+                        .as_deref()
+                        .and_then(|package| crate::embedded::directory_digest(package, &bytes))
+                        .is_none())
             {
                 return Err(stow_types::stow_error!(
                     "unshareable output for {} contains its build-script OUT_DIR",
