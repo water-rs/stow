@@ -13101,7 +13101,7 @@ mod tests {
 
         use crate::daemon::session::Session;
         use crate::daemon::session::handler::{self as server, Handler as _};
-        use crate::daemon::wrapper::{Compiled, Plan, Request};
+        use crate::daemon::wrapper::{Answer, Compiled, DepInfoProbed, Plan, Request};
         use crate::{AnalysisFacts, BuildContext};
 
         /// A `tracing` writer whose buffer the test can inspect — the
@@ -13256,8 +13256,20 @@ mod tests {
             argv
         }
 
+        fn fixture_source(args: &[OsString]) -> &Path {
+            args.iter()
+                .map(Path::new)
+                .find(|path| path.extension().is_some_and(|ext| ext == "rs"))
+                .expect("fixture source")
+        }
+
+        fn fixture_dep_info(args: &[OsString]) -> String {
+            let escaped = crate::dep_info::escape_dep_info_path(fixture_source(args)).unwrap();
+            format!("unit: {escaped}\n")
+        }
+
         /// The output files a successful rustc would have left behind.
-        fn write_outputs(out_dir: &Path, package: &str, metadata: &str) {
+        fn write_outputs(out_dir: &Path, package: &str, metadata: &str, args: &[OsString]) {
             let stem = package.replace('-', "_");
             std::fs::write(
                 out_dir.join(format!("lib{stem}-{metadata}.rlib")),
@@ -13271,7 +13283,7 @@ mod tests {
             .expect("write rmeta");
             std::fs::write(
                 out_dir.join(format!("{stem}-{metadata}.d")),
-                format!("lib{stem}-{metadata}.rlib:\n"),
+                fixture_dep_info(args),
             )
             .expect("write dep-info");
         }
@@ -13424,15 +13436,38 @@ mod tests {
             /// maps make a compile: the unit is in flight from here,
             /// until the connection reports it or ends.
             async fn plan(&mut self, args: &[OsString]) {
+                let source = fixture_source(args);
+                std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+                std::fs::write(source, "fn main() {}").unwrap();
                 let plan = Plan::new(
                     OsStr::new("rustc"),
                     args,
                     crate::daemon::wrapper::InvocationEnv::for_tests(),
                 );
-                let answer = self.ask(Request::Plan(plan)).await;
+                let mut answer = self.ask(Request::Plan(plan)).await;
+                if let Answer::DepInfoProbe {
+                    args: ref probe_args,
+                    ..
+                } = answer
+                {
+                    // An in-flight dependency cannot yet certify a macro-free closure.
+                    let emit = crate::daemon::session::os_bytes::encode(OsStr::new("--emit=mir=-"));
+                    let mir_digest = probe_args.contains(&emit).then_some([1; 32]);
+                    let probe = || {
+                        Request::DepInfoProbed(DepInfoProbed {
+                            dep_info: Some(fixture_dep_info(args)),
+                            mir_digest,
+                            error: None,
+                        })
+                    };
+                    answer = self.ask(probe()).await;
+                    if matches!(answer, Answer::RepeatExpansion) {
+                        answer = self.ask(probe()).await;
+                    }
+                }
                 assert!(
-                    matches!(answer, crate::daemon::wrapper::Answer::Compile(_)),
-                    "a unit the serve map rules out is told to compile: {answer:?}"
+                    matches!(answer, Answer::Compile(_)),
+                    "a fixture miss is told to compile: {answer:?}"
                 );
             }
 
@@ -13669,7 +13704,7 @@ mod tests {
             let (config, in_flight, handler) = fixture(tempdir.path()).await;
 
             let dep_args = unit_args(&registry_src, &out_dir, "dep", "1.0.0", "depmeta", &[]);
-            write_outputs(&out_dir, "dep", "depmeta");
+            write_outputs(&out_dir, "dep", "depmeta", &dep_args);
             let consumer_args = unit_args(
                 &registry_src,
                 &out_dir,
@@ -13678,7 +13713,7 @@ mod tests {
                 "consmeta",
                 &[("dep", &out_dir.join("libdep-depmeta.rlib"))],
             );
-            write_outputs(&out_dir, "consumer", "consmeta");
+            write_outputs(&out_dir, "consumer", "consmeta", &consumer_args);
 
             // The dependency's plan is answered first: the unit is in
             // flight before the dependent's frames are written.
@@ -13722,7 +13757,7 @@ mod tests {
             let (config, _in_flight, handler) = fixture(tempdir.path()).await;
 
             let args = unit_args(&registry_src, &out_dir, "solo", "1.0.0", "solometa", &[]);
-            write_outputs(&out_dir, "solo", "solometa");
+            write_outputs(&out_dir, "solo", "solometa", &args);
             let mut conn = Conn::open(&handler);
             conn.plan(&args).await;
             conn.compiled(true).await;
@@ -13812,7 +13847,7 @@ mod tests {
             let (config, _in_flight, handler) = fixture(tempdir.path()).await;
 
             let dep_args = unit_args(&registry_src, &out_dir, "dep2", "1.0.0", "dep2meta", &[]);
-            write_outputs(&out_dir, "dep2", "dep2meta");
+            write_outputs(&out_dir, "dep2", "dep2meta", &dep_args);
             let consumer_args = unit_args(
                 &registry_src,
                 &out_dir,
@@ -13821,7 +13856,7 @@ mod tests {
                 "cons2meta",
                 &[("dep2", &out_dir.join("libdep2-dep2meta.rlib"))],
             );
-            write_outputs(&out_dir, "consumer2", "cons2meta");
+            write_outputs(&out_dir, "consumer2", "cons2meta", &consumer_args);
 
             // The dependency's plan is answered — the unit is in flight —
             // then the facade's connection dies with no report ever
@@ -13881,7 +13916,7 @@ mod tests {
                 "midmeta",
                 &[("base", &base_rlib)],
             );
-            write_outputs(&out_dir, "mid", "midmeta");
+            write_outputs(&out_dir, "mid", "midmeta", &mid_args);
             let mid_rlib = out_dir.join("libmid-midmeta.rlib");
             let top_args = unit_args(
                 &registry_src,
@@ -13892,16 +13927,9 @@ mod tests {
                 &[("mid", &mid_rlib)],
             );
             let plan_top = |handler: &Arc<Session>| {
-                let handler = Arc::clone(handler);
+                let mut conn = Conn::open(handler);
                 let args = top_args.clone();
-                tokio::spawn(async move {
-                    handler
-                        .plan(
-                            super::verified_rustc(&handler, args).await,
-                            crate::daemon::wrapper::InvocationEnv::for_tests(),
-                        )
-                        .await
-                })
+                tokio::spawn(async move { conn.plan(&args).await })
             };
 
             // `base` is compiling for the whole test until its connection
@@ -13912,11 +13940,10 @@ mod tests {
             mid_conn.plan(&mid_args).await;
 
             // `mid` is still compiling: a plan against it is not held.
-            let decision = tokio::time::timeout(Duration::from_secs(10), plan_top(&handler))
+            tokio::time::timeout(Duration::from_secs(10), plan_top(&handler))
                 .await
                 .expect("a plan against a unit still compiling is not held")
                 .expect("join the plan");
-            assert!(matches!(decision, server::Decision::Compile(_)));
 
             // `mid`'s rustc exits. Its bookkeeping parks on `base`'s
             // flight, so its rows are pending while its facade is gone.
@@ -13937,11 +13964,10 @@ mod tests {
             // `base`'s flight ends: `mid`'s bookkeeping runs to its end,
             // and the plan is released.
             drop(base_conn);
-            let decision = tokio::time::timeout(Duration::from_secs(10), planning)
+            tokio::time::timeout(Duration::from_secs(10), planning)
                 .await
                 .expect("the plan is released once the rows' leg ends")
                 .expect("join the plan");
-            assert!(matches!(decision, server::Decision::Compile(_)));
         }
 
         /// A build script is an output of its crate's node, so its
@@ -13964,7 +13990,7 @@ mod tests {
             // in flight for the whole test: its plan is answered — the
             // registration — and its report never comes.
             let dep_args = unit_args(&registry_src, &out_dir, "dep3", "1.0.0", "dep3meta", &[]);
-            write_outputs(&out_dir, "dep3", "dep3meta");
+            write_outputs(&out_dir, "dep3", "dep3meta", &dep_args);
             let mut dep_conn = Conn::open(&handler);
             dep_conn.plan(&dep_args).await;
 
