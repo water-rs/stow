@@ -12,6 +12,7 @@
 //! state is written only by the session's tasks.
 
 mod cargo;
+mod collection;
 mod facts;
 pub mod handler;
 mod id;
@@ -341,7 +342,13 @@ impl<O: Origin> Session<O> {
             registry_sources: build.registry_sources.clone(),
             cargo_home: env.cargo_home().map(Path::to_path_buf),
         };
-        spawn_build_dir_bookkeeping(&span, config.as_ref(), &build.roots, origin.manifests());
+        spawn_build_dir_bookkeeping(
+            &span,
+            &handles.collection,
+            config.as_ref(),
+            &build.roots,
+            origin.manifests(),
+        );
         let env_cache = WrapperEnvCache::for_session(
             config.clone(),
             toolchain,
@@ -534,34 +541,10 @@ impl<O: Origin> Session<O> {
         let Some(config) = self.env_cache.config() else {
             return;
         };
-        let cache_dir = config.cache_dir.clone();
-        let policy = build_dir_policy(config);
-        let state_db = config.state_db.clone();
-        let span = self.span.clone();
-        tokio::spawn(
-            async move {
-                let result = async {
-                    let pool = state_db.pool(&cache_dir).await?;
-                    crate::build_dirs::collect_after_session(&pool, &cache_dir, policy).await
-                }
-                .await;
-                match result {
-                    Ok(Some(collected)) if !collected.removed.is_empty() => {
-                        tracing::info!(
-                            removed = collected.removed.len(),
-                            reclaimed_bytes = collected.reclaimed_bytes,
-                            locked = collected.locked.len(),
-                            "collected build directories after session"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(error = %error, "post-session build directory collection failed");
-                    }
-                }
-            }
-            .instrument(span),
-        );
+        self.handles
+            .collection
+            .for_cache(config)
+            .released(build_dir_policy(config));
     }
 
     /// The build's compile observations are its miss list (stow#317) — a
@@ -1303,12 +1286,6 @@ pub(super) fn stow_build_dir(config: &StowConfig, roots: &OutputRoots) -> Option
         .cloned()
 }
 
-/// Record the build directory of this build with the member manifests
-/// known at the session's open, and sweep the build directories when a
-/// sweep is due (stow#1540). One transaction and one conditional write
-/// per session, never per compile; the sweep itself is paced inside
-/// [`crate::build_dirs::collect_if_due`]. The session's end records the
-/// manifests the build went on to compile ([`Session::record_manifests`]).
 const fn build_dir_policy(config: &StowConfig) -> crate::build_dirs::Policy {
     crate::build_dirs::Policy {
         idle: config.build_dir_idle,
@@ -1317,8 +1294,11 @@ const fn build_dir_policy(config: &StowConfig) -> crate::build_dirs::Policy {
     }
 }
 
+/// Record every session's attribution before requesting the periodic sweep.
+/// Only the sweep requests can be combined.
 fn spawn_build_dir_bookkeeping(
     span: &tracing::Span,
+    collection: &collection::Collection,
     config: Option<&StowConfig>,
     roots: &OutputRoots,
     manifests: Vec<PathBuf>,
@@ -1326,33 +1306,24 @@ fn spawn_build_dir_bookkeeping(
     let Some(config) = config else {
         return;
     };
-    let cache_dir = config.cache_dir.clone();
+    let sweeps = collection.for_cache(config);
     let policy = build_dir_policy(config);
+    let Some(build_dir) = stow_build_dir(config, roots) else {
+        sweeps.opened(policy);
+        return;
+    };
+    let cache_dir = config.cache_dir.clone();
     let state_db = config.state_db.clone();
-    let build_dir = stow_build_dir(config, roots);
     tokio::spawn(
         async move {
-            let swept = async {
+            let recorded = async {
                 let pool = state_db.pool(&cache_dir).await?;
-                if let Some(build_dir) = build_dir {
-                    crate::build_dirs::record(&pool, &build_dir, &manifests, now_millis()).await?;
-                }
-                crate::build_dirs::collect_if_due(&pool, &cache_dir, policy).await
+                crate::build_dirs::record(&pool, &build_dir, &manifests, now_millis()).await
             }
             .await;
-            match swept {
-                Ok(Some(collected)) if !collected.removed.is_empty() => {
-                    tracing::info!(
-                        removed = collected.removed.len(),
-                        reclaimed_bytes = collected.reclaimed_bytes,
-                        locked = collected.locked.len(),
-                        "collected build directories"
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(error = %error, "build directory bookkeeping failed");
-                }
+            match recorded {
+                Ok(()) => sweeps.opened(policy),
+                Err(error) => tracing::warn!(%error, "build directory bookkeeping failed"),
             }
         }
         .instrument(span.clone()),

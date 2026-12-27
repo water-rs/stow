@@ -3125,12 +3125,9 @@ type MemoizedSliceMap = std::sync::Mutex<
 
 /// One build's memoized answer for an index slice: the freshest decoded
 /// slice the cache has handed it plus whether the build's own fetch
-/// could still replace it — `slice_fetch_pending` decided once, when
-/// the memo is filled, so no invocation pays a pointer read (stow#797).
-/// A lookup that misses on a pending slice waits out `serve_map_ready`,
-/// [`SliceMemo::refresh`] swaps in what the fetch landed — every later
-/// invocation sees it — and the serves retry once; a hit never waits,
-/// and a miss on a settled slice never does either.
+/// could still replace it. A pending miss waits for `serve_map_ready`.
+/// Hits do not wait for the network. Both paths pick up replacements
+/// already verified by the daemon before reusing a row.
 #[derive(Debug)]
 struct SliceMemo {
     inner: std::sync::Mutex<SliceMemoState>,
@@ -3181,38 +3178,40 @@ impl SliceMemo {
         (state.slice.clone(), state.fetch_pending)
     }
 
-    /// A pending miss's second answer: the fetch `serve_map_ready`
-    /// gated has settled, so read the cache once more and make its
-    /// answer the build's — every later lookup sees this slice. Concurrent
-    /// misses coalesce behind `refresh_lock`, and an unchanged on-disk digest
-    /// reuses the already-built [`SliceIndex`] through `held_slices`.
+    /// A miss waits for the build's fetch. Hits also need the replacement
+    /// once it has landed, including a refresh by a different session.
     async fn refresh(
         &self,
         config: &StowConfig,
-        target: &str,
-        rustc_version: &str,
-        held_slices: &index::HeldSlices,
+        key: &index::SliceKey,
+        held: &index::HeldSlices,
+        settled: bool,
     ) -> stow_types::error::Result<Option<std::sync::Arc<SliceIndex>>> {
-        {
+        let current = || {
             let state = self.inner.lock().expect("slice memo mutex");
-            if !state.fetch_pending {
-                return Ok(state.slice.clone());
+            let digest = state
+                .slice
+                .as_ref()
+                .and_then(|s| s.slice.manifest_digest.as_deref());
+            if (state.fetch_pending && settled) || held.replaced(key, digest) {
+                None
+            } else {
+                Some(state.slice.clone())
             }
+        };
+        if let Some(slice) = current() {
+            return Ok(slice);
         }
         let _refresh_guard = self.refresh_lock.lock().await;
-        {
-            let state = self.inner.lock().expect("slice memo mutex");
-            if !state.fetch_pending {
-                return Ok(state.slice.clone());
-            }
+        if let Some(slice) = current() {
+            return Ok(slice);
         }
-        let slice = held_slices
-            .cached_slice_index(config, target, rustc_version)
-            .await?;
+        let slice = held.cached_slice_index(config, &key.1, &key.2).await?;
         let (old, current) = {
             let mut state = self.inner.lock().expect("slice memo mutex");
             let old = std::mem::replace(&mut state.slice, slice);
-            state.fetch_pending = false;
+            // Another session can refresh before our own fetch settles.
+            state.fetch_pending &= !settled;
             (old, state.slice.clone())
         };
         if let Some(old) = old {
@@ -3375,10 +3374,10 @@ impl WrapperEnvCache {
             .slices
             .lock()
             .expect("slice cache mutex")
-            .entry(key)
+            .entry(key.clone())
             .or_default()
             .clone();
-        cell.get_or_try_init(|| async {
+        let load = || async {
             // Pending is decided once, here, and read *before* the
             // slice: a fetch landing between the two answers then flags
             // a fresh memo pending — one redundant retry a miss pays —
@@ -3417,9 +3416,16 @@ impl WrapperEnvCache {
                 .cached_slice_index(config, target, rustc_version)
                 .await?;
             Ok::<_, stow_types::error::Error>(std::sync::Arc::new(SliceMemo::new(index, false)))
-        })
-        .await
-        .cloned()
+        };
+        let memo = cell.get_or_try_init(load).await?;
+        memo.refresh(
+            config,
+            &key,
+            &self.held_slices,
+            serve_map_ready.has_completed(),
+        )
+        .await?;
+        Ok(std::sync::Arc::clone(memo))
     }
 
     /// Whether a cached public index slice for `(target, rustc_version)` is
@@ -5091,9 +5097,9 @@ async fn try_remote_serves(
     match memo
         .refresh(
             &env.env_base.config,
-            &env.target,
-            &env.rustc_version,
+            &index::slice_key(&env.env_base.config, &env.target, &env.rustc_version),
             &env.env_cache.held_slices,
+            true,
         )
         .await
     {
@@ -12239,6 +12245,81 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_cached_hit_tracks_replacements_during_and_after_a_fetch() {
+        let target = "x86_64-unknown-linux-gnu";
+        let rustc = "1.91.1";
+        let metadata = "0123456789abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = env_base_test_config(&dir);
+        config.index_refresh_interval = std::time::Duration::ZERO;
+        let mut index = empty_test_index(target, rustc);
+        index.rows.push(crate::index::index_test_row(metadata));
+        index.header.row_count = 1;
+        crate::index::write_cached_test_slice(&config, target, rustc, &index)
+            .await
+            .unwrap();
+        let cache = test_cache().await;
+        let signal = crate::facade::ServeMapSignal::pending();
+        let lookup = || cache.slice(&config, target, rustc, &signal);
+        let memo = lookup().await.unwrap();
+        let (old, pending) = memo.read();
+        let old = old.unwrap();
+        assert!(pending && old.exact_rows(metadata).next().is_some());
+
+        // A different session has already verified another instance.
+        index.header.generation += 1;
+        index.rows[0].output_instance = Some("b".repeat(64));
+        crate::index::write_cached_test_slice(&config, target, rustc, &index)
+            .await
+            .unwrap();
+        cache
+            .held_slices
+            .cached_slice(&config, target, rustc)
+            .await
+            .unwrap()
+            .unwrap();
+        let (other, pending) = lookup().await.unwrap().read();
+        let other = other.unwrap();
+        assert!(pending);
+        assert_eq!(
+            other.exact_rows(metadata).next().unwrap().output_instance,
+            index.rows[0].output_instance
+        );
+
+        // Our fetch removes the row. There has been no intervening miss.
+        index.header.generation += 1;
+        index.rows.clear();
+        index.header.row_count = 0;
+        crate::index::write_cached_test_slice(&config, target, rustc, &index)
+            .await
+            .unwrap();
+        signal.complete();
+        let (latest, pending) = lookup().await.unwrap().read();
+        let latest = latest.unwrap();
+        assert!(!pending && latest.exact_rows(metadata).next().is_none());
+        assert!(std::sync::Arc::ptr_eq(
+            &latest,
+            &lookup().await.unwrap().read().0.unwrap()
+        ));
+
+        // A later build can also republish after this session settled.
+        index.header.generation += 1;
+        index.rows.push(crate::index::index_test_row(metadata));
+        index.header.row_count = 1;
+        crate::index::write_cached_test_slice(&config, target, rustc, &index)
+            .await
+            .unwrap();
+        let republished = cache
+            .held_slices
+            .cached_slice_index(&config, target, rustc)
+            .await
+            .unwrap()
+            .unwrap();
+        let (current, pending) = lookup().await.unwrap().read();
+        assert!(!pending && std::sync::Arc::ptr_eq(&republished, &current.unwrap()));
+    }
+
     /// The wrapper environment a remote-serve test needs: a real env
     /// base over `config`, the build's `env_cache`, and an exact-only
     /// request keyed by `c_metadata` — the dead test registry stands in
@@ -12736,7 +12817,15 @@ mod tests {
             let memo = std::sync::Arc::clone(&memo);
             let config = config.clone();
             let held = held.clone();
-            async move { memo.refresh(&config, TARGET, RUSTC, &held).await }
+            async move {
+                memo.refresh(
+                    &config,
+                    &crate::index::slice_key(&config, TARGET, RUSTC),
+                    &held,
+                    true,
+                )
+                .await
+            }
         }))
         .await
         .expect("all concurrent refreshes succeed");
@@ -15121,7 +15210,7 @@ mod tests {
 
     #[allow(clippy::too_many_lines)]
     #[tokio::test]
-    async fn rustc_full_version_mismatch_refuses_public_ghcr_serving() {
+    async fn installed_public_hit_respects_toolchain_and_withdrawals() {
         let dir = tempfile::tempdir().expect("tempdir");
         let out_dir = dir.path().join("deps");
         std::fs::create_dir_all(&out_dir).expect("create deps");
@@ -15132,7 +15221,9 @@ mod tests {
 
         let (target, rustc_version, c_metadata) =
             ("aarch64-apple-darwin", "1.91.1", "0123456789abcdef");
-        let official_full = "rustc 1.91.1 (ed61e7d7e 2025-11-07)";
+        let matching_tc =
+            crate::toolchain::BuildToolchain::for_tests_with_facts(target, rustc_version).await;
+        let official_full = matching_tc.full_version();
         let distro_full = "rustc 1.91.1 (distro-patched 2025-11-08)";
 
         let mut row = crate::index::index_test_row(c_metadata);
@@ -15179,12 +15270,6 @@ mod tests {
             version: "1.0.0".to_owned(),
         };
 
-        let matching_tc = crate::toolchain::BuildToolchain::for_tests_with_full_version(
-            target,
-            rustc_version,
-            official_full,
-        )
-        .await;
         let matching_cache = super::WrapperEnvCache::for_session(
             Some(config.clone()),
             matching_tc,
@@ -15241,6 +15326,35 @@ mod tests {
         assert!(
             matches!(refused, super::RemoteServe::Bypass),
             "got {refused:?}"
+        );
+        // A later session verifies a withdrawal. This session has a
+        // successful public hit in its local tier and a settled memo.
+        let mut withdrawn = index;
+        withdrawn.header.generation += 1;
+        withdrawn.header.row_count = 0;
+        withdrawn.rows.clear();
+        crate::index::write_cached_test_slice(&config, target, rustc_version, &withdrawn)
+            .await
+            .unwrap();
+        matching_cache
+            .held_slices
+            .cached_slice(&config, target, rustc_version)
+            .await
+            .unwrap()
+            .unwrap();
+        let removed = super::lookup_chain(
+            &parsed,
+            &matching_env,
+            &ctx,
+            true,
+            &inv_env,
+            &mut probed,
+            &mut tally,
+        )
+        .await;
+        assert!(
+            matches!(removed, super::RemoteServe::Miss),
+            "got {removed:?}"
         );
         assert!(stub.requests().is_empty(), "saw {:?}", stub.requests());
     }

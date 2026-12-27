@@ -28,6 +28,7 @@ use crate::stats::StatsDelta;
 #[derive(Debug, Clone)]
 pub struct CacheDirHandles {
     state_db: StateDb,
+    pub(super) collection: super::collection::Collection,
     trust_material: Arc<OnceCell<Arc<crate::verify::TrustMaterial>>>,
     registry_http: Arc<crate::config::RegistryClients>,
     artifact_cache_staging: TierStaging,
@@ -54,6 +55,7 @@ impl CacheDirHandles {
     fn new(runtime: Arc<BuildScriptRuntime>) -> Self {
         Self {
             state_db: StateDb::default(),
+            collection: super::collection::Collection::default(),
             trust_material: Arc::default(),
             registry_http: Arc::default(),
             artifact_cache_staging: default_tier_staging(),
@@ -197,11 +199,9 @@ impl Resources {
     /// checkpoint, truncate WALs, and close every opened state/tier database.
     pub async fn checkpoint_and_close_all(&mut self) {
         let handles: Vec<(PathBuf, CacheDirHandles)> = self.by_cache_dir.drain().collect();
-        futures_util::future::join_all(
-            handles
-                .iter()
-                .map(|(_, handle)| handle.bucket_handles.drain()),
-        )
+        futures_util::future::join_all(handles.iter().map(|(_, handle)| async move {
+            tokio::join!(handle.bucket_handles.drain(), handle.collection.drain());
+        }))
         .await;
         futures_util::future::join_all(handles.iter().map(|(cache_dir, handle)| async move {
             if let Err(error) = handle.flush_stats(cache_dir).await {
