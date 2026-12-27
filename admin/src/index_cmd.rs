@@ -2734,27 +2734,30 @@ fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Published
     Ok(rows)
 }
 
-/// The identity a publish delta diffs on — the slice's semantic row
-/// key, matching `published_slice_rows`' primary key.
-fn row_key(
-    row: &PublishedSliceRow,
-) -> (
+/// Match the scheduler's bits. Downloads cover individual shapes. Local
+/// evidence gates the task, so changing its representative invocation
+/// must never retire that gate, even between parts of a delta.
+type ReportKey = (
     String,
     String,
     String,
     stow_types::node_profile::NodeProfile,
     stow_types::identity::DependencyIdentity,
-    stow_types::public_cache::UnitShape,
-    bool,
-) {
+    stow_types::public_cache::UnitSide,
+    Option<(UnitInvocation, stow_types::public_cache::UnitKind)>,
+);
+
+fn row_key(row: &PublishedSliceRow) -> ReportKey {
     (
         row.crate_name.as_str().to_owned(),
         row.version.to_string(),
         row.features_json.raw(),
         row.node_profile,
         row.dependency_identity.clone(),
-        row.unit_shape,
-        row.local_build.is_some(),
+        row.unit_shape.side,
+        row.local_build
+            .is_none()
+            .then_some((row.unit_shape.invocation, row.unit_shape.kind)),
     )
 }
 
@@ -5004,7 +5007,21 @@ mod tests {
         changed.local_programs[0].compile_key = "b".repeat(64);
         assert!(report_rows(&changed).is_err());
         assert_eq!(slice.folded, ["records-test"]);
+        check_program_delta(&slice.index);
         check_local_program_consumers(slice, old);
+    }
+
+    fn check_program_delta(index: &ArtifactIndex) {
+        let mut next = index.clone();
+        next.header.generation += 1;
+        next.local_programs[0].unit_shape.invocation = UnitInvocation::Target;
+        assert_ne!(index.local_programs, next.local_programs);
+        let delta = delta_slice(index, &next).unwrap();
+        assert!(delta.added.is_empty() && delta.retired.is_empty());
+        next.local_programs.clear();
+        let removed = delta_slice(index, &next).unwrap();
+        assert_eq!(removed.added, [] as [stow_types::api::PublishedSliceRow; 0]);
+        assert_eq!(removed.retired, report_rows(index).unwrap());
     }
 
     fn check_local_program_consumers(slice: &SliceExport, old: ArtifactIndexRow) {
