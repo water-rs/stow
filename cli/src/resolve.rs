@@ -131,29 +131,14 @@ pub struct GraphAnalysis {
 
 /// A library must be reusable even on hosts with no glibc requirement.
 #[must_use]
-pub fn row_servable_on_host(
-    row: &ArtifactIndexRow,
-    target: &str,
-    host_glibc: Option<GlibcVersion>,
-) -> bool {
-    row_refusal(row, target, host_glibc).is_none()
+pub fn row_servable_on_host(row: &ArtifactIndexRow, host_glibc: Option<GlibcVersion>) -> bool {
+    row_refusal(row, host_glibc).is_none()
 }
 
 pub fn row_refusal(
     row: &ArtifactIndexRow,
-    target: &str,
     host_glibc: Option<GlibcVersion>,
 ) -> Option<&'static str> {
-    if row.artifact_kind != stow_types::artifact::ArtifactKind::BuildScript
-        && let Some(reason) = stow_types::rustc::library_cache_exclusion(
-            row.crate_name.as_str(),
-            row.version.as_semver(),
-            row.features_json.features(),
-            target,
-        )
-    {
-        return Some(reason);
-    }
     match (row.min_glibc, host_glibc) {
         (Some(required), Some(host)) if required > host => {
             Some("artifact needs a newer glibc than this host")
@@ -392,7 +377,7 @@ pub fn analyze_dependency_graph_with_non_additive(
         rows,
         &rows_by_crate,
         &mut canonical_cache,
-        |row| row_servable_on_host(row, target, host_glibc),
+        |row| row_servable_on_host(row, host_glibc),
         local_programs,
         &non_additive_by_key,
     )?;
@@ -2066,7 +2051,7 @@ pub fn find_semantic_artifact<'a>(
                 &requested_version,
                 requested_features.as_deref(),
                 allowed_superset_c_metadatas,
-            ) && row_servable_on_host(row, &request.target, host_glibc)
+            ) && row_servable_on_host(row, host_glibc)
                 && emit_covers_request(&row.emit, &request.emit)
         })
         .collect::<Vec<_>>();
@@ -3005,9 +2990,9 @@ mod tests {
             &[],
             &[],
         );
-        assert!(row_servable_on_host(&old, TARGET, None));
+        assert!(row_servable_on_host(&old, None));
         old.artifact_kind = stow_types::artifact::ArtifactKind::BuildScript;
-        assert!(row_servable_on_host(&old, TARGET, None));
+        assert!(row_servable_on_host(&old, None));
         let current = row(
             "cranelift-assembler-x64",
             "0.120.0",
@@ -3015,29 +3000,7 @@ mod tests {
             &[],
             &[],
         );
-        assert!(row_servable_on_host(&current, TARGET, None));
-    }
-
-    #[test]
-    fn compile_time_randomness_excludes_old_rows_on_every_host() {
-        let mut random = row(
-            "ahash",
-            "0.8.15",
-            "aaaaaaaaaaaaaaaa",
-            &["compile-time-rng"],
-            &[],
-        );
-        assert!(!row_servable_on_host(&random, TARGET, None));
-        random.artifact_kind = stow_types::artifact::ArtifactKind::BuildScript;
-        assert!(row_servable_on_host(&random, TARGET, None));
-        let runtime = row(
-            "ahash",
-            "0.8.15",
-            "bbbbbbbbbbbbbbbb",
-            &["compile-time-rng", "runtime-rng"],
-            &[],
-        );
-        assert!(row_servable_on_host(&runtime, TARGET, None));
+        assert!(row_servable_on_host(&current, None));
     }
 
     /// A row whose floor the host glibc cannot reach is not servable:
@@ -3066,19 +3029,19 @@ mod tests {
             patch: 0,
         });
 
-        assert!(!row_servable_on_host(&rows[0], TARGET, host));
-        assert!(row_servable_on_host(&rows[1], TARGET, host));
+        assert!(!row_servable_on_host(&rows[0], host));
+        assert!(row_servable_on_host(&rows[1], host));
         // `None` on either side is always servable: no floor, or a host
         // the field does not apply to.
-        assert!(row_servable_on_host(&rows[0], TARGET, None));
+        assert!(row_servable_on_host(&rows[0], None));
         let mut floorless = row("serde", "1.4.3", "cccccccccccccccc", &["default"], &[]);
         floorless.min_glibc = None;
-        assert!(row_servable_on_host(&floorless, TARGET, host));
+        assert!(row_servable_on_host(&floorless, host));
 
         // The exact lookup is a raw index view — the caller applies
         // `row_servable_on_host`, the function itself does not gate.
         let exact = find_exact_artifact(&rows, "aaaaaaaaaaaaaaaa").expect("row");
-        assert!(!row_servable_on_host(exact, TARGET, host));
+        assert!(!row_servable_on_host(exact, host));
 
         // The semantic lookup ranks among servable candidates only: the
         // newest 1.4.9 is refused on this host, so 1.4.3 wins.
@@ -3116,8 +3079,7 @@ mod tests {
                 .is_none()
         );
         assert!(rows.iter().any(|row| {
-            semantic_identity_match(row, &request, None)
-                && !row_servable_on_host(row, TARGET, strict_host)
+            semantic_identity_match(row, &request, None) && !row_servable_on_host(row, strict_host)
         }));
     }
 

@@ -126,27 +126,6 @@ pub struct TaskNode {
     pub profile: NodeProfile,
 }
 
-impl TaskUnit {
-    /// Check the registry library with the same coordinates used for task identity.
-    ///
-    /// # Errors
-    /// A registry library has a malformed package version or feature set.
-    pub fn library_exclusion(&self) -> Result<Option<&'static str>> {
-        if self.key.kind != TaskUnitKind::Lib || !self.is_crates_io {
-            return Ok(None);
-        }
-        if !crate::rustc::checks_library_inputs(&self.name) {
-            return Ok(None);
-        }
-        Ok(crate::rustc::library_cache_exclusion(
-            &self.name,
-            &semver::Version::parse(&self.version)?,
-            &self.features,
-            &self.key.platform,
-        ))
-    }
-}
-
 /// The lib-unit graph the wave machinery works on: every task node and
 /// its task-level dependency edges.
 pub type TaskGraph = (BTreeSet<TaskNode>, BTreeMap<TaskNode, BTreeSet<TaskNode>>);
@@ -306,7 +285,6 @@ impl<'u> UnitIndex<'u> {
                             &current.key.platform,
                             true,
                         )
-                        && current.library_exclusion()?.is_none()
                         && deps.iter().all(|dep| verdicts.get(&dep.key) == Some(&true));
                     verdicts.insert(&current.key, mints);
                     continue;

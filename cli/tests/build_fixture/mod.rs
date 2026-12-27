@@ -339,6 +339,7 @@ pub fn cargo_fetch(dir: &Path, cargo_home: &Path) {
 #[allow(dead_code)] // only the local-only fixtures read the store
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct StoredEntry {
+    pub kind_json: String,
     pub crate_name: String,
     pub compile_key: String,
     pub c_metadata: String,
@@ -350,13 +351,17 @@ pub struct StoredEntry {
 /// build stored nothing and so never created the catalogs.
 #[allow(dead_code)] // only the local-only fixtures read the store
 pub fn stored_entries(cache_dir: &Path) -> Vec<StoredEntry> {
+    stored_entries_in_tiers(cache_dir, &["crates-io", "local-crates-io", "local"])
+}
+
+pub fn stored_entries_in_tiers(cache_dir: &Path, tiers: &[&str]) -> Vec<StoredEntry> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime")
         .block_on(async {
             let mut all = Vec::new();
-            for tier in ["crates-io", "local-crates-io", "local"] {
+            for tier in tiers {
                 let db = cache_dir.join(tier).join("catalog-v1.sqlite3");
                 if !db.exists() {
                     continue;
@@ -368,7 +373,7 @@ pub fn stored_entries(cache_dir: &Path) -> Vec<StoredEntry> {
                     .await
                     .expect("open the tier catalog read-only");
                 let rows = sqlx::query_as::<_, StoredEntry>(sqlx::AssertSqlSafe(
-                    "SELECT crate_name, compile_key, c_metadata, reach, provenance FROM artifact_cache_entries"
+                    "SELECT kind_json, crate_name, compile_key, c_metadata, reach, provenance FROM artifact_cache_entries"
                         .to_owned(),
                 ))
                 .fetch_all(&pool)

@@ -2960,26 +2960,10 @@ impl Graph {
             semver::Version::parse(self.intern.at(id))
                 .expect("a stored version was a parsed version at merge")
         };
-        let mut excluded = None;
         let conflict = stow_types::feature_sets::closure_disagreement(
             ix as usize,
             |at| {
                 let node = &self.nodes[at];
-                let name = self.intern.at(node.crate_name);
-                let version = self.intern.at(node.version);
-                if excluded.is_none()
-                    && let Some(reason) = stow_types::rustc::stored_library_cache_exclusion(
-                        name,
-                        version,
-                        self.intern.at(node.features),
-                        &self.targets[usize::from(node.target)].name,
-                    )
-                    .expect("stored registry identities were validated at admission")
-                {
-                    excluded = Some(format!(
-                        "uncacheable dependency closure: {name} {version} {reason}"
-                    ));
-                }
                 stow_types::feature_sets::closure_members(
                     &node.crate_name,
                     &version_of(node.version),
@@ -2994,9 +2978,7 @@ impl Graph {
                 stack.extend(self.deps_of(at).map(|dep| dep as usize));
             },
         );
-        let Some((key, held, other)) = conflict else {
-            return excluded;
-        };
+        let (key, held, other) = conflict?;
         let (crate_name, conflict_versions, package) = match (key, held, other) {
             (
                 ClosureKey::Range { crate_name, .. },
@@ -7568,14 +7550,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn compile_time_randomness_refuses_only_the_affected_claim() {
-        let version = semver::Version::new(0, 8, 15);
-        let random = package("ahash", version.clone(), &["compile-time-rng"]);
-        let runtime = package("ahash", version, &["compile-time-rng", "runtime-rng"]);
-        assert_only_excluded_claim_refused(&random, &runtime, "compile-time randomness");
-    }
-
-    #[test]
     fn prior_failures_do_not_refuse_claims_without_evidence() {
         let openssl = |rustc| {
             let mut node = package("openssl-sys", semver::Version::new(0, 9, 118), &[]);
@@ -7621,23 +7595,21 @@ pub(super) mod tests {
         );
     }
 
-    fn assert_only_excluded_claim_refused(
-        excluded: &SubmissionNode,
-        eligible: &SubmissionNode,
-        reason: &str,
-    ) {
+    #[test]
+    fn verified_local_build_blocks_consumers_but_not_an_unrelated_root() {
+        let mut tree = chain();
+        let leaf = &mut tree.nodes[0];
+        leaf.dependency_identity = DependencyIdentity::leaf().unwrap();
+        leaf.task_id = minted_id(leaf);
+        let evidence = generated_leaf_conflict(leaf);
+        let unrelated = solo();
         let mut graph = Graph::default();
-        for node in [excluded, eligible] {
-            graph
-                .merge(
-                    &SubmissionTree {
-                        source: SubmissionSource::CacheMiss,
-                        roots: vec![0],
-                        nodes: vec![node.clone()],
-                    },
-                    0,
-                )
-                .unwrap();
+        graph.merge(&tree, 1).unwrap();
+        graph.merge(&unrelated, 1).unwrap();
+        graph.apply_slice_report(TARGET, RUSTC, None, 1, &[evidence], &[]);
+        let mut graph = round_trip(&graph);
+        for node in &tree.nodes {
+            assert!(graph.node(graph.node_ix(&node.task_id).unwrap()).incomplete);
         }
         let pass = graph
             .claim_nodes(&claim_settings(45, 16), 10_000, u32::MAX)
@@ -7645,33 +7617,9 @@ pub(super) mod tests {
         let minted = graph
             .claimed(&pass, &mut graph.test_digest_source())
             .unwrap();
+        assert_eq!(minted.refusals, [] as [stow_types::api::ClosureRefusal; 0]);
         assert_eq!(minted.claims.len(), 1);
-        assert_eq!(minted.claims[0].task_id, eligible.task_id);
-        assert_eq!(minted.refusals.len(), 1);
-        assert_eq!(minted.refusals[0].task_id, excluded.task_id);
-        assert!(minted.refusals[0].error.contains(reason));
-    }
-
-    #[test]
-    fn compile_time_randomness_in_a_published_grandchild_refuses_consumers() {
-        let dep = package(
-            "ahash",
-            semver::Version::new(0, 8, 15),
-            &["compile-time-rng"],
-        );
-        let mut graph = graph_with_a_disagreeing_aes(dep, sub("libc"));
-        let pass = graph
-            .claim_nodes(&claim_settings(45, 16), 10_000, u32::MAX)
-            .unwrap();
-        let minted = graph
-            .claimed(&pass, &mut graph.test_digest_source())
-            .unwrap();
-        assert!(minted.claims.is_empty());
-        assert_eq!(minted.refusals.len(), 2);
-        assert!(minted.refusals.iter().all(|r| {
-            r.error
-                .contains("ahash 0.8.15 embeds compile-time randomness")
-        }));
+        assert_eq!(minted.claims[0].task_id, unrelated.nodes[0].task_id);
     }
 
     /// The libc 0.2.191 pair of stow#1470: one package version at two

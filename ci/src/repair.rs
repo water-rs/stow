@@ -85,7 +85,6 @@ fn select<'a>(
         for record in &records {
             let expected = record_to_index_row(record);
             if let Some(row) = index.rows.iter().find(|row| **row == expected)
-                && index.header.library_exclusion(row).is_none()
                 && index.row_task_id(row)? == task.task_id
             {
                 live.push(row);

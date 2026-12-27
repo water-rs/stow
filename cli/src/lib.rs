@@ -5551,11 +5551,7 @@ async fn try_remote_exact_serve(
         }
         return RemoteServe::Miss;
     };
-    if let Some(reason) = resolve::row_refusal(
-        row,
-        slice.slice.index.header.target.as_str(),
-        env.host_glibc,
-    ) {
+    if let Some(reason) = resolve::row_refusal(row, env.host_glibc) {
         tracing::info!(
             crate_name = %parsed.crate_name,
             c_metadata = %row.c_metadata,
@@ -5734,13 +5730,7 @@ async fn try_remote_semantic_serve(
             .filter(|row| {
                 resolve::semantic_identity_match(row, semantic_request, allowed_supersets)
             })
-            .find_map(|row| {
-                resolve::row_refusal(
-                    row,
-                    slice.slice.index.header.target.as_str(),
-                    env.host_glibc,
-                )
-            });
+            .find_map(|row| resolve::row_refusal(row, env.host_glibc));
         return refused.map_or(RemoteServe::Miss, |reason| {
             tracing::info!(
                 crate_name = %parsed.crate_name,
@@ -7657,28 +7647,6 @@ impl ClosureBundle {
         *kind == stow_types::artifact::ArtifactKind::BuildScript
     }
 
-    fn excluded_from_cache(&self) -> stow_types::error::Result<bool> {
-        let (kind, version, features) = match self {
-            Self::Installed(bundle) => (&bundle.kind, &bundle.crate_version, &bundle.features_json),
-            Self::Staged(staged) => {
-                let manifest = staged.manifest();
-                (
-                    &manifest.kind,
-                    &manifest.crate_version,
-                    &manifest.features_json,
-                )
-            }
-        };
-        Ok(*kind != stow_types::artifact::ArtifactKind::BuildScript
-            && stow_types::rustc::stored_library_cache_exclusion(
-                self.crate_name(),
-                version,
-                features,
-                self.target(),
-            )?
-            .is_some())
-    }
-
     const fn is_installed(&self) -> bool {
         matches!(self, Self::Installed(_))
     }
@@ -8284,12 +8252,6 @@ fn check_served_closure_binding(
     let mut stale = Vec::new();
     let mut unbound = false;
     for entry in std::iter::once(cached_bundle).chain(bundles_by_compile_key.values()) {
-        if entry.excluded_from_cache()? {
-            return Ok(ClosureBinding {
-                stale,
-                unbound: true,
-            });
-        }
         let deps = deps_memo.get(entry.compile_key(), entry.dependency_compile_keys_json())?;
         match entry.provenance() {
             artifact_cache::ArtifactProvenance::Local => {

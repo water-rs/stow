@@ -1190,13 +1190,7 @@ async fn confirm_cached(
     Ok(None)
 }
 
-// Apply the same projection on a fresh download and a verified disk hit.
-// The signed blob and the pointer's row count always describe the full slice.
-fn verified_slice(manifest_digest: String, mut index: ArtifactIndex) -> IndexSlice {
-    index
-        .rows
-        .retain(|r| index.header.library_exclusion(r).is_none());
-    index.header.row_count = index.rows.len() as u64;
+fn verified_slice(manifest_digest: String, index: ArtifactIndex) -> IndexSlice {
     IndexSlice {
         manifest_digest: Some(manifest_digest),
         index: Arc::new(index),

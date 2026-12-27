@@ -890,7 +890,6 @@ fn candidates<'a>(
                         })
             } else {
                 published_by_pinned_node(pinned, slice, row)?
-                    && slice.index.header.library_exclusion(row).is_none()
             };
             if serves {
                 selected.push((slice, row));

@@ -364,23 +364,6 @@ impl ArtifactIndexRow {
     }
 }
 
-impl ArtifactIndexHeader {
-    /// Check a library row against the build coordinates of this signed slice.
-    /// A separately compiled build script is eligible independently of its owner.
-    #[must_use]
-    pub fn library_exclusion(&self, row: &ArtifactIndexRow) -> Option<&'static str> {
-        if row.artifact_kind == crate::artifact::ArtifactKind::BuildScript {
-            return None;
-        }
-        crate::rustc::library_cache_exclusion(
-            row.crate_name.as_str(),
-            row.version.as_semver(),
-            row.features_json.features(),
-            self.target.as_str(),
-        )
-    }
-}
-
 impl ArtifactIndex {
     /// Project whole-task coverage for scheduling. Keep valid siblings
     /// available to exact artifact lookups in the original signed slice.

@@ -2383,6 +2383,52 @@ fn git_dependency_out_dir_codegen_changes_invalidate_local_cache() {
 }
 
 #[test]
+fn local_expansion_evidence_separates_runtime_and_compile_time_randomness() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("randomness");
+    write_project(
+        &project,
+        scenario.cargo_home.path(),
+        "randomness",
+        r#"ahash = { version = "=0.8.15", default-features = false, features = ["compile-time-rng", "std"] }"#,
+        r#"[features]
+runtime = ["ahash/runtime-rng"]"#,
+    );
+    let build = |args: &[&str]| {
+        let (output, _) = scenario.build(&project, args, &[("CARGO_INCREMENTAL", "0")]);
+        stderr_of(&output)
+    };
+    let kinds = || {
+        let entries = stored_entries(scenario.cache.path());
+        entries_for(&entries, "ahash")
+            .into_iter()
+            .map(|entry| {
+                serde_json::from_str::<stow_types::artifact::ArtifactKind>(&entry.kind_json)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    for warm in [false, true] {
+        let log = build(&["build", "--offline"]);
+        assert!(!logged(&log, SERVED_LOCALLY, "ahash"), "{log}");
+        assert_eq!(
+            kinds(),
+            [stow_types::artifact::ArtifactKind::BuildScript],
+            "{log}"
+        );
+        assert!(log.contains("macro expansion did not repeat"), "{log}");
+        if warm {
+            assert!(logged(&log, SERVED_LOCALLY, "cfg_if"), "{log}");
+        }
+    }
+    let runtime = &["build", "--offline", "--features", "runtime"];
+    build(runtime);
+    let log = build(runtime);
+    assert!(logged(&log, SERVED_LOCALLY, "ahash"), "{log}");
+    assert!(kinds().contains(&stow_types::artifact::ArtifactKind::Rlib));
+}
+
+#[test]
 fn reexported_macro_rediscovers_directory_members() {
     let scenario = Scenario::new();
     let project = scenario.project_dir("embedded");
