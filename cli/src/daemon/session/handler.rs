@@ -1358,10 +1358,11 @@ async fn answer_build_script_plan<H: Handler>(
     .await;
 
     match decision {
-        crate::build_script_cache::BuildScriptPlanDecision::Hit { stdout, stderr } => {
+        Err(error) => Reply::failed(error.to_string()),
+        Ok(crate::build_script_cache::BuildScriptPlanDecision::Hit { stdout, stderr }) => {
             Reply::answer(Answer::BuildScriptHit { stdout, stderr })
         }
-        crate::build_script_cache::BuildScriptPlanDecision::Passthrough => {
+        Ok(crate::build_script_cache::BuildScriptPlanDecision::Passthrough) => {
             Reply::answer(Answer::BuildScriptPassthrough)
         }
     }

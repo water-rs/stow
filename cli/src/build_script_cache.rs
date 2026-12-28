@@ -623,7 +623,7 @@ pub async fn handle_build_script_plan(
     args: Vec<OsString>,
     invocation_env: Vec<(OsString, OsString)>,
     cwd: PathBuf,
-) -> BuildScriptPlanDecision {
+) -> stow_types::error::Result<BuildScriptPlanDecision> {
     let config_for_lookup = config.clone();
     let bs_for_lookup = bs_cache.clone();
     let cc_for_lookup = cc_cache.clone();
@@ -648,15 +648,16 @@ pub async fn handle_build_script_plan(
     })
     .await;
 
-    let prepared = match lookup {
+    let prepared = match lookup? {
         LookupOutcome::Hit { stdout, stderr } => {
-            return BuildScriptPlanDecision::Hit { stdout, stderr };
+            return Ok(BuildScriptPlanDecision::Hit { stdout, stderr });
         }
-        LookupOutcome::Passthrough => return BuildScriptPlanDecision::Passthrough,
+        LookupOutcome::Passthrough => return Ok(BuildScriptPlanDecision::Passthrough),
         LookupOutcome::Miss(prepared) => *prepared,
     };
 
-    match run_confined_build_script(&prepared, &toolchain, &output_roots, &bs_cache.runtime).await {
+    match run_confined_build_script(&prepared, &toolchain, &output_roots, &bs_cache.runtime).await?
+    {
         ConfinedRunResult::Executed {
             status,
             stdout,
@@ -680,7 +681,7 @@ pub async fn handle_build_script_plan(
                 });
             })
             .await;
-            BuildScriptPlanDecision::Hit { stdout, stderr }
+            Ok(BuildScriptPlanDecision::Hit { stdout, stderr })
         }
         ConfinedRunResult::Executed {
             status,
@@ -699,7 +700,7 @@ pub async fn handle_build_script_plan(
                 truncated,
                 "confined crates.io build-script execution fell back to uncached passthrough"
             );
-            BuildScriptPlanDecision::Passthrough
+            Ok(BuildScriptPlanDecision::Passthrough)
         }
         ConfinedRunResult::Unavailable { reason } => {
             tracing::debug!(
@@ -708,7 +709,7 @@ pub async fn handle_build_script_plan(
                 reason = %reason,
                 "build-script confinement unavailable; falling back to uncached passthrough"
             );
-            BuildScriptPlanDecision::Passthrough
+            Ok(BuildScriptPlanDecision::Passthrough)
         }
     }
 }
@@ -718,9 +719,9 @@ fn try_serve_cached_build_script(
     locks_dir: &Path,
     bs_cache: &BuildScriptDaemonCache,
     prepared: &PreparedBuildScript,
-) -> Option<LookupOutcome> {
+) -> stow_types::error::Result<Option<LookupOutcome>> {
     if !key_dir.exists() {
-        return None;
+        return Ok(None);
     }
     let out_dir_str = prepared.out_dir.to_string_lossy().into_owned();
     let pinned_slot = pinned_slot_name(&out_dir_str);
@@ -730,7 +731,7 @@ fn try_serve_cached_build_script(
     ];
 
     for (slot_name, slot_dir) in candidate_slots {
-        match try_materialize_hit(
+        match read_candidate(
             locks_dir,
             &prepared.cache_key,
             slot_name,
@@ -742,14 +743,24 @@ fn try_serve_cached_build_script(
             &out_dir_str,
             &prepared.invocation_env,
         ) {
-            Ok(Some((stdout, stderr))) => {
+            Ok(Some(manifest)) => {
+                if !materialize_out_dir(
+                    &slot_dir.join(OUT_SUBDIR_NAME),
+                    &prepared.out_dir,
+                    &manifest.entries,
+                    bs_cache.exec_write_gate(),
+                )? {
+                    continue;
+                }
+                let stdout = manifest.stdout;
+                let stderr = manifest.stderr;
                 tracing::debug!(
                     pkg_name = %prepared.pkg_name,
                     pkg_version = %prepared.pkg_version,
                     cache_key = %prepared.cache_key,
                     "served cached crates.io build-script execution"
                 );
-                return Some(LookupOutcome::Hit { stdout, stderr });
+                return Ok(Some(LookupOutcome::Hit { stdout, stderr }));
             }
             Ok(None) => {}
             Err(error) => {
@@ -763,7 +774,7 @@ fn try_serve_cached_build_script(
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Probes toolchains under `invocation_env`, hashes `DEP_*` inputs, and
@@ -880,7 +891,7 @@ fn lookup_build_script_blocking(
     args: &[OsString],
     invocation_env: Vec<(OsString, OsString)>,
     cwd: &Path,
-) -> LookupOutcome {
+) -> stow_types::error::Result<LookupOutcome> {
     let Some(eligible) = resolve_eligible_inputs(
         config,
         registry_sources,
@@ -890,7 +901,7 @@ fn lookup_build_script_blocking(
         &invocation_env,
         cwd,
     ) else {
-        return LookupOutcome::Passthrough;
+        return Ok(LookupOutcome::Passthrough);
     };
 
     let Some(prepared) = prepare_build_script(
@@ -902,19 +913,19 @@ fn lookup_build_script_blocking(
         invocation_env,
         cwd,
     ) else {
-        return LookupOutcome::Passthrough;
+        return Ok(LookupOutcome::Passthrough);
     };
 
     let root = build_scripts_cache_dir(config);
     let key_dir = root.join(&prepared.cache_key);
     let locks_dir = root.join(LOCKS_SUBDIR_NAME);
 
-    if let Some(outcome) = try_serve_cached_build_script(&key_dir, &locks_dir, bs_cache, &prepared)
+    if let Some(outcome) = try_serve_cached_build_script(&key_dir, &locks_dir, bs_cache, &prepared)?
     {
-        return outcome;
+        return Ok(outcome);
     }
 
-    LookupOutcome::Miss(Box::new(prepared))
+    Ok(LookupOutcome::Miss(Box::new(prepared)))
 }
 
 /// Record a sandbox-proven build-script execution into
@@ -1020,8 +1031,7 @@ fn try_record_build_script(
     };
     let target_dir = key_dir.join(&slot_name);
     let _write_lock = acquire_slot_exclusive_lock(&locks_dir, &prepared.cache_key, &slot_name)?;
-    let staged_path = staging.keep();
-    install_staged_entry_dir(&staged_path, &target_dir, &staging_root)
+    install_staged_entry_dir(staging.path(), &target_dir, &staging_root)
 }
 
 fn slot_lock_path(locks_dir: &Path, cache_key: &str, slot_name: &str) -> PathBuf {
@@ -1071,36 +1081,37 @@ fn install_staged_entry_dir(
     target_dir: &Path,
     staging_root: &Path,
 ) -> stow_types::error::Result<()> {
-    if target_dir.exists() {
-        let trash_holder = tempfile::Builder::new()
+    let previous = if target_dir
+        .try_exists()
+        .wrap_err("locate build-script slot")?
+    {
+        let holder = tempfile::Builder::new()
             .prefix("old-")
             .tempdir_in(staging_root)
             .wrap_err("create temp holder for replaced build-script slot")?;
-        let trash_dir = trash_holder.path().join("old");
-        if fs::rename(target_dir, &trash_dir).is_err() {
-            let _ = stow_types::fs::remove_dir_all(target_dir);
-        }
-        if let Err(error) = fs::rename(staged_path, target_dir) {
-            if trash_dir.exists() {
-                let _ = fs::rename(&trash_dir, target_dir);
-            }
-            let _ = stow_types::fs::remove_dir_all(staged_path);
-            return Err(error).wrap_err_with(|| {
+        let old = holder.path().join("old");
+        fs::rename(target_dir, &old)
+            .wrap_err_with(|| format!("back up build-script slot {}", target_dir.display()))?;
+        Some((holder, old))
+    } else {
+        None
+    };
+    if let Err(error) = fs::rename(staged_path, target_dir) {
+        if let Some((holder, old)) = previous
+            && let Err(rollback) = fs::rename(&old, target_dir)
+        {
+            let retained = holder.keep();
+            return Err(rollback).wrap_err_with(|| {
                 format!(
-                    "replace build-script entry {} with {}",
+                    "restore build-script slot {} from {} after installation failed: {error}",
                     target_dir.display(),
-                    staged_path.display()
+                    retained.join("old").display()
                 )
             });
         }
-        drop(trash_holder);
-        return Ok(());
-    }
-    if let Err(error) = fs::rename(staged_path, target_dir) {
-        let _ = stow_types::fs::remove_dir_all(staged_path);
         return Err(error).wrap_err_with(|| {
             format!(
-                "move staged build-script entry {} into {}",
+                "install staged build-script entry {} into {}",
                 staged_path.display(),
                 target_dir.display()
             )
@@ -1112,10 +1123,21 @@ fn install_staged_entry_dir(
 /// Remove every entry inside `dir` without removing `dir` itself, creating
 /// `dir` if it does not yet exist.
 fn clear_dir_contents(dir: &Path) -> stow_types::error::Result<()> {
-    if !dir.exists() {
-        fs::create_dir_all(dir)
-            .wrap_err_with(|| format!("create build-script OUT_DIR {}", dir.display()))?;
-        return Ok(());
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(stow_types::stow_error!(
+                "OUT_DIR {} was replaced",
+                dir.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return fs::create_dir_all(dir)
+                .wrap_err_with(|| format!("create build-script OUT_DIR {}", dir.display()));
+        }
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("inspect OUT_DIR {}", dir.display()));
+        }
     }
     for entry in fs::read_dir(dir)
         .wrap_err_with(|| format!("read build-script OUT_DIR {}", dir.display()))?
@@ -1154,18 +1176,12 @@ impl OutDirBackup {
     /// atomic `fs::rename`. If any move fails, already-moved entries are moved
     /// back before returning the error.
     fn prepare(out_dir: &Path) -> stow_types::error::Result<Self> {
-        if !out_dir.exists() {
-            fs::create_dir_all(out_dir)
-                .wrap_err_with(|| format!("create build-script OUT_DIR {}", out_dir.display()))?;
-            return Ok(Self {
-                out_dir: out_dir.to_path_buf(),
-                backup_dir: None,
-                active: true,
-            });
-        }
-
+        fs::create_dir_all(out_dir)
+            .wrap_err_with(|| format!("create build-script OUT_DIR {}", out_dir.display()))?;
+        let backing_dir = fs::canonicalize(out_dir)
+            .wrap_err_with(|| format!("resolve OUT_DIR {}", out_dir.display()))?;
         let mut existing_names: Vec<OsString> = Vec::new();
-        for entry in fs::read_dir(out_dir)
+        for entry in fs::read_dir(&backing_dir)
             .wrap_err_with(|| format!("read build-script OUT_DIR {}", out_dir.display()))?
         {
             let entry = entry.wrap_err_with(|| {
@@ -1175,13 +1191,12 @@ impl OutDirBackup {
         }
         if existing_names.is_empty() {
             return Ok(Self {
-                out_dir: out_dir.to_path_buf(),
+                out_dir: backing_dir,
                 backup_dir: None,
                 active: true,
             });
         }
 
-        let backing_dir = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
         let Some(parent) = backing_dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return Err(stow_types::stow_error!(
                 "build-script OUT_DIR {} has no parent directory for backup",
@@ -1194,15 +1209,18 @@ impl OutDirBackup {
             .wrap_err_with(|| format!("create sibling OUT_DIR backup in {}", parent.display()))?
             .keep();
 
-        let mut moved_names: Vec<OsString> = Vec::with_capacity(existing_names.len());
         for name in existing_names {
             let src = backing_dir.join(&name);
             let dst = backup_dir.join(&name);
             if let Err(error) = fs::rename(&src, &dst) {
-                for moved in moved_names.into_iter().rev() {
-                    let _ = fs::rename(backup_dir.join(&moved), backing_dir.join(&moved));
-                }
-                let _ = stow_types::fs::remove_dir_all(&backup_dir);
+                // Only the entries already moved belong to us. Never clear
+                // the source or discard an original that failed to move back.
+                Self::restore_entries(&backup_dir, &backing_dir).wrap_err_with(|| {
+                    format!(
+                        "roll back OUT_DIR after moving {} failed: {error}",
+                        src.display()
+                    )
+                })?;
                 return Err(error).wrap_err_with(|| {
                     format!(
                         "move pre-existing OUT_DIR entry {} into backup {}",
@@ -1211,7 +1229,6 @@ impl OutDirBackup {
                     )
                 });
             }
-            moved_names.push(name);
         }
 
         Ok(Self {
@@ -1239,7 +1256,6 @@ impl OutDirBackup {
 
     /// Clear any partial outputs created in `OUT_DIR`, restore any backed-up
     /// entries into `OUT_DIR`, and remove the sibling backup directory.
-    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     fn restore(mut self) -> stow_types::error::Result<()> {
         self.restore_in_place()
     }
@@ -1249,18 +1265,28 @@ impl OutDirBackup {
             return Ok(());
         }
         self.active = false;
-        clear_dir_contents(&self.out_dir)?;
-        let Some(backup_dir) = self.backup_dir.take() else {
+        clear_dir_contents(&self.out_dir).wrap_err_with(|| {
+            format!(
+                "restore OUT_DIR {} from {:?}",
+                self.out_dir.display(),
+                self.backup_dir
+            )
+        })?;
+        let Some(backup_dir) = self.backup_dir.as_deref() else {
             return Ok(());
         };
-        let entries = fs::read_dir(&backup_dir)
+        Self::restore_entries(backup_dir, &self.out_dir)
+    }
+
+    fn restore_entries(backup_dir: &Path, out_dir: &Path) -> stow_types::error::Result<()> {
+        let entries = fs::read_dir(backup_dir)
             .wrap_err_with(|| format!("read OUT_DIR backup dir {}", backup_dir.display()))?;
         let mut first_error: Option<stow_types::error::Error> = None;
         for entry in entries {
             match entry {
                 Ok(entry) => {
                     let src = entry.path();
-                    let dst = self.out_dir.join(entry.file_name());
+                    let dst = out_dir.join(entry.file_name());
                     if let Err(error) = fs::rename(&src, &dst)
                         && first_error.is_none()
                     {
@@ -1284,21 +1310,28 @@ impl OutDirBackup {
         if let Some(error) = first_error {
             return Err(error);
         }
-        stow_types::fs::remove_dir_all(&backup_dir)
+        fs::remove_dir(backup_dir)
             .wrap_err_with(|| format!("remove restored OUT_DIR backup {}", backup_dir.display()))
     }
 }
 
 impl Drop for OutDirBackup {
     fn drop(&mut self) {
-        if self.active {
-            let _ = self.restore_in_place();
+        if let Err(error) = self.restore_in_place() {
+            tracing::error!(%error, out_dir = %self.out_dir.display(), backup = ?self.backup_dir, "failed to restore cancelled build-script outputs");
         }
     }
 }
 
+struct Candidate {
+    _slot: FileLock,
+    entries: Vec<RecordedOutDirEntry>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn try_materialize_hit(
+fn read_candidate(
     locks_dir: &Path,
     cache_key: &str,
     slot_name: &str,
@@ -1309,10 +1342,10 @@ fn try_materialize_hit(
     current_out_dir: &Path,
     current_out_dir_str: &str,
     invocation_env: &[(OsString, OsString)],
-) -> stow_types::error::Result<Option<(Vec<u8>, Vec<u8>)>> {
+) -> stow_types::error::Result<Option<Candidate>> {
     // Acquire the per-slot shared lock BEFORE checking `slot_dir` so a reader
     // never observes the transient gap while a concurrent writer swaps slots.
-    let _read_lock = acquire_slot_shared_lock(locks_dir, cache_key, slot_name)?;
+    let read_lock = acquire_slot_shared_lock(locks_dir, cache_key, slot_name)?;
     let manifest_path = slot_dir.join(MANIFEST_FILE_NAME);
     let manifest_bytes = match fs::read(&manifest_path) {
         Ok(bytes) => bytes,
@@ -1370,15 +1403,13 @@ fn try_materialize_hit(
         }
     }
 
-    let cached_out = slot_dir.join(OUT_SUBDIR_NAME);
-    materialize_out_dir(
-        &cached_out,
-        current_out_dir,
-        &manifest.entries,
-        bs_cache.exec_write_gate(),
-    )?;
-    let stderr = manifest.stderr_template.render(current_out_dir_str);
-    Ok(Some((stdout, stderr)))
+    // Keep the slot pinned until the caller finishes copying its files.
+    Ok(Some(Candidate {
+        _slot: read_lock,
+        entries: manifest.entries,
+        stdout,
+        stderr: manifest.stderr_template.render(current_out_dir_str),
+    }))
 }
 
 fn materialize_out_dir(
@@ -1386,7 +1417,7 @@ fn materialize_out_dir(
     current_out_dir: &Path,
     entries: &[RecordedOutDirEntry],
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
-) -> stow_types::error::Result<()> {
+) -> stow_types::error::Result<bool> {
     for entry in entries {
         if !is_safe_relative_path(&entry.relative_path) {
             return Err(stow_types::stow_error!(
@@ -1396,6 +1427,23 @@ fn materialize_out_dir(
         }
     }
     let backup = OutDirBackup::prepare(current_out_dir)?;
+    if let Err(error) = copy_outputs(cached_out, current_out_dir, entries, exec_write_gate) {
+        backup
+            .restore()
+            .wrap_err_with(|| format!("restore OUT_DIR after cache copy failed: {error}"))?;
+        tracing::debug!(%error, "restored previous outputs after cache copy failed");
+        return Ok(false);
+    }
+    backup.commit()?;
+    Ok(true)
+}
+
+fn copy_outputs(
+    cached_out: &Path,
+    current_out_dir: &Path,
+    entries: &[RecordedOutDirEntry],
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
+) -> stow_types::error::Result<()> {
     let mut files: Vec<(&Path, bool)> = Vec::new();
     let mut symlinks: Vec<(&Path, &Path)> = Vec::new();
     for entry in entries {
@@ -1430,7 +1478,6 @@ fn materialize_out_dir(
     for (rel, target) in symlinks {
         materialize_symlink(target, &current_out_dir.join(rel))?;
     }
-    backup.commit()?;
     Ok(())
 }
 
@@ -3263,11 +3310,11 @@ async fn run_confined_build_script(
     toolchain: &BuildToolchain,
     output_roots: &OutputRoots,
     runtime: &BuildScriptRuntime,
-) -> ConfinedRunResult {
+) -> stow_types::error::Result<ConfinedRunResult> {
     let Some(real_exe_str) = prepared.real_exe.to_str().map(str::to_owned) else {
-        return ConfinedRunResult::Unavailable {
+        return Ok(ConfinedRunResult::Unavailable {
             reason: "build-script path is not valid UTF-8".to_owned(),
-        };
+        });
     };
 
     // Only misses queue. Leave OUT_DIR untouched until admitted, and
@@ -3278,15 +3325,7 @@ async fn run_confined_build_script(
         .await
         .expect("the daemon never closes sandbox admission");
     let out_dir_for_prepare = prepared.out_dir.clone();
-    let out_dir_backup =
-        match smol::unblock(move || OutDirBackup::prepare(&out_dir_for_prepare)).await {
-            Ok(backup) => backup,
-            Err(error) => {
-                return ConfinedRunResult::Unavailable {
-                    reason: format!("prepare OUT_DIR: {error}"),
-                };
-            }
-        };
+    let out_dir_backup = smol::unblock(move || OutDirBackup::prepare(&out_dir_for_prepare)).await?;
 
     let mut sandbox = None;
     let result = run_confined_in_prepared_out_dir(
@@ -3311,7 +3350,7 @@ async fn run_confined_build_script(
     // Teardown can scan the process table and wait for children. Transfer
     // the backup and admission with the sandbox so even a disconnect while
     // reaping cannot restore OUT_DIR under a live process.
-    let cleanup = crate::daemon::blocking(move || {
+    crate::daemon::blocking(move || {
         #[cfg(target_os = "linux")]
         let _permit = permit;
         drop(sandbox);
@@ -3321,17 +3360,8 @@ async fn run_confined_build_script(
             out_dir_backup.restore()
         }
     })
-    .await;
-    if let Err(error) = cleanup {
-        tracing::debug!(
-            pkg_name = %prepared.pkg_name,
-            pkg_version = %prepared.pkg_version,
-            succeeded_cleanly,
-            error = %error,
-            "failed to finalize confined build-script OUT_DIR"
-        );
-    }
-    result
+    .await?;
+    Ok(result)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3532,10 +3562,10 @@ async fn run_confined_build_script(
     _toolchain: &BuildToolchain,
     _output_roots: &OutputRoots,
     _runtime: &BuildScriptRuntime,
-) -> ConfinedRunResult {
-    ConfinedRunResult::Unavailable {
+) -> stow_types::error::Result<ConfinedRunResult> {
+    Ok(ConfinedRunResult::Unavailable {
         reason: "sandbox denial recording is unsupported on this platform".to_owned(),
-    }
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4117,7 +4147,8 @@ mod tests {
             &[],
             base_env(&manifest_dir, &out1),
             tmp.path(),
-        ) else {
+        )
+        .expect("lookup") else {
             panic!("first run must miss");
         };
         let gen_file = out1.join("generated.rs");
@@ -4158,7 +4189,8 @@ mod tests {
             &[],
             base_env(&manifest_dir, &out2),
             tmp.path(),
-        ) else {
+        )
+        .expect("lookup") else {
             panic!("second run with portable output must hit across OUT_DIR");
         };
         assert_eq!(
@@ -4225,7 +4257,8 @@ mod tests {
             &[],
             base_env(&manifest_dir, &out1),
             tmp.path(),
-        ) else {
+        )
+        .expect("lookup") else {
             panic!("first run must miss");
         };
         // Output embeds OUT_DIR as UTF-16LE bytes only (no UTF-8 match).
@@ -4250,7 +4283,8 @@ mod tests {
                 &[],
                 base_env(&manifest_dir, &out2),
                 tmp.path(),
-            ),
+            )
+            .expect("lookup"),
             LookupOutcome::Miss(_)
         ));
 
@@ -4267,7 +4301,8 @@ mod tests {
                 &[],
                 base_env(&manifest_dir, &out1),
                 tmp.path(),
-            ),
+            )
+            .expect("lookup"),
             LookupOutcome::Hit { .. }
         ));
     }
@@ -4307,7 +4342,8 @@ mod tests {
             &[],
             base_env(&manifest_dir, &out1),
             tmp.path(),
-        ) else {
+        )
+        .expect("lookup") else {
             panic!("first run must miss");
         };
         std::os::unix::fs::symlink(Path::new("../../outside.txt"), out1.join("escape.link"))
@@ -4327,7 +4363,8 @@ mod tests {
                     &[],
                     base_env(&manifest_dir, &out2),
                     tmp.path(),
-                ),
+                )
+                .expect("lookup"),
                 LookupOutcome::Miss(_)
             ),
             "escaping relative symlink must pin entry and miss a different OUT_DIR"
@@ -4376,7 +4413,8 @@ mod tests {
             &[],
             env1.clone(),
             tmp.path(),
-        ) else {
+        )
+        .expect("lookup") else {
             panic!("first run must miss");
         };
         record_build_script_blocking(&config, &bs_cache, &prepared1, b"cargo:rustc-cfg=v1\n", b"");
@@ -4393,7 +4431,8 @@ mod tests {
                 &[],
                 env1.clone(),
                 tmp.path(),
-            ),
+            )
+            .expect("lookup"),
             LookupOutcome::Hit { .. }
         ));
 
@@ -4413,7 +4452,8 @@ mod tests {
                 &[],
                 env_make,
                 tmp.path(),
-            ),
+            )
+            .expect("lookup"),
             LookupOutcome::Miss(_)
         ));
 
@@ -4431,7 +4471,8 @@ mod tests {
                 &[],
                 env1,
                 tmp.path(),
-            ),
+            )
+            .expect("lookup"),
             LookupOutcome::Miss(_)
         ));
     }
@@ -4546,6 +4587,7 @@ mod tests {
                 env,
                 tmp.path(),
             )
+            .expect("lookup")
         };
 
         let mut env1 = base_env(&manifest_dir, &out_dir);
@@ -4607,7 +4649,8 @@ mod tests {
                 &[],
                 base_env(&manifest_dir, &out_dir),
                 tmp.path(),
-            ),
+            )
+            .expect("lookup"),
             LookupOutcome::Passthrough
         ));
 
@@ -4625,7 +4668,8 @@ mod tests {
                 &[],
                 base_env(&ws_manifest, &out_dir),
                 tmp.path(),
-            ),
+            )
+            .expect("lookup"),
             LookupOutcome::Passthrough
         ));
     }
@@ -4844,6 +4888,7 @@ mod tests {
                 env.clone(),
                 tmp.path(),
             )
+            .expect("lookup")
         };
 
         let LookupOutcome::Miss(prepared1) = lookup() else {
@@ -4933,6 +4978,7 @@ mod tests {
                 env.clone(),
                 tmp.path(),
             )
+            .expect("lookup")
         };
 
         let LookupOutcome::Miss(prepared1) = lookup() else {
@@ -5003,6 +5049,7 @@ mod tests {
                 env.clone(),
                 tmp.path(),
             )
+            .expect("lookup")
         };
 
         let LookupOutcome::Miss(prepared1) = lookup() else {
@@ -5059,7 +5106,8 @@ mod tests {
             &[],
             env.clone(),
             tmp.path(),
-        ) else {
+        )
+        .expect("lookup") else {
             panic!("first run must miss");
         };
         record_build_script_blocking(&config, &bs_cache, &prepared, b"cargo:rustc-cfg=ok\n", b"");
@@ -5091,7 +5139,8 @@ mod tests {
                     &[],
                     env,
                     tmp.path(),
-                ),
+                )
+                .expect("lookup"),
                 LookupOutcome::Miss(_)
             ),
             "format_version=2 manifest must be rejected with no fallback"
@@ -5131,7 +5180,8 @@ mod tests {
             &[],
             base_env(&manifest_dir, &out_seed),
             tmp.path(),
-        ) else {
+        )
+        .expect("lookup") else {
             panic!("seed miss");
         };
         record_build_script_blocking(&config, &bs_cache, &prepared, b"cargo:rustc-cfg=ok\n", b"");
@@ -5171,7 +5221,8 @@ mod tests {
                                 &[],
                                 base_env(&manifest_dir, &out_worker),
                                 cwd,
-                            );
+                            )
+                            .expect("lookup");
                             assert!(
                                 matches!(res, LookupOutcome::Hit { .. }),
                                 "concurrent reader must never observe half-replaced slot"
@@ -5222,7 +5273,9 @@ mod tests {
             &[],
             diag_env,
             manifest_dir,
-        ) {
+        )
+        .expect("lookup")
+        {
             LookupOutcome::Miss(prepared) => {
                 match super::run_confined_build_script(
                     &prepared,
@@ -5231,6 +5284,7 @@ mod tests {
                     &bs_cache.runtime,
                 )
                 .await
+                .expect("sandbox outputs")
                 {
                     super::ConfinedRunResult::Executed {
                         status,
@@ -5425,7 +5479,9 @@ mod tests {
                 manifest.clone(),
             );
             async move {
-                let BuildScriptPlanDecision::Hit { stdout, stderr } = plan.await else {
+                let BuildScriptPlanDecision::Hit { stdout, stderr } =
+                    plan.await.expect("script plan")
+                else {
                     panic!("script {job} did not complete in confinement")
                 };
                 assert_eq!(stdout, format!("{job}\n").as_bytes());
@@ -5510,7 +5566,7 @@ mod tests {
             )
         };
 
-        match run_plan(&pure_exe, &out_pure_1).await {
+        match run_plan(&pure_exe, &out_pure_1).await.expect("script plan") {
             BuildScriptPlanDecision::Hit { stdout, stderr } => {
                 assert_eq!(stdout, b"cargo:rustc-cfg=pure\n");
                 assert_eq!(stderr, b"pure-stderr-marker\n");
@@ -5519,7 +5575,7 @@ mod tests {
                     b"manifest-data\n"
                 );
                 let BuildScriptPlanDecision::Hit { stdout, stderr } =
-                    run_plan(&pure_exe, &out_pure_2).await
+                    run_plan(&pure_exe, &out_pure_2).await.expect("script plan")
                 else {
                     panic!("second pure build-script invocation must hit cache");
                 };
@@ -5551,7 +5607,7 @@ mod tests {
 
         assert!(
             matches!(
-                run_plan(&dirty_exe, &out_dirty).await,
+                run_plan(&dirty_exe, &out_dirty).await.expect("script plan"),
                 BuildScriptPlanDecision::Passthrough
             ),
             "untracked external file read must fall back to uncached Passthrough"
@@ -5619,7 +5675,8 @@ mod tests {
             env.clone(),
             manifest_dir.clone(),
         )
-        .await;
+        .await
+        .expect("script plan");
 
         assert!(
             matches!(decision, BuildScriptPlanDecision::Passthrough),
@@ -5647,7 +5704,8 @@ mod tests {
             env,
             manifest_dir,
         )
-        .await;
+        .await
+        .expect("script plan");
         assert!(
             matches!(second, BuildScriptPlanDecision::Passthrough),
             "cargo::error= confined run must not populate the build-script cache"
@@ -5714,7 +5772,7 @@ mod tests {
         };
 
         assert!(matches!(
-            run_plan(&pure_exe, &out_pure).await,
+            run_plan(&pure_exe, &out_pure).await.expect("script plan"),
             BuildScriptPlanDecision::Hit { .. }
         ));
         assert!(!out_pure.join("stale_before_pure.txt").exists());
@@ -5725,7 +5783,7 @@ mod tests {
         assert!(!has_out_dir_backup_sibling(&out_pure));
 
         assert!(matches!(
-            run_plan(&dirty_exe, &out_dirty).await,
+            run_plan(&dirty_exe, &out_dirty).await.expect("script plan"),
             BuildScriptPlanDecision::Passthrough
         ));
         assert!(!out_dirty.join("partial.txt").exists());
@@ -6012,6 +6070,115 @@ mod tests {
     }
 
     #[test]
+    fn failed_slot_install_preserves_the_previous_entry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let slot = tmp.path().join("slot");
+        std::fs::create_dir(&slot).expect("slot");
+        std::fs::write(slot.join("prior"), b"original").expect("prior");
+        let missing = tmp.path().join("missing");
+        super::install_staged_entry_dir(&missing, &slot, tmp.path()).expect_err("missing staging");
+        assert_eq!(
+            std::fs::read(slot.join("prior")).expect("restored"),
+            b"original"
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).expect("entries").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_script_never_clears_a_substituted_symlink() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("out");
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).expect("other directory");
+        std::fs::write(other.join("keep"), b"other").expect("unrelated file");
+        let backup = super::OutDirBackup::prepare(&out).expect("prepare");
+        std::fs::remove_dir(&out).expect("remove output directory");
+        std::os::unix::fs::symlink(&other, &out).expect("redirect output");
+        drop(backup);
+        assert_eq!(
+            std::fs::read(other.join("keep")).expect("preserved"),
+            b"other"
+        );
+    }
+
+    #[test]
+    fn partial_preparation_keeps_every_unrestored_original() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("out");
+        let backup = tmp.path().join("backup");
+        std::fs::create_dir_all(out.join("blocked")).expect("directory conflict");
+        std::fs::create_dir(&backup).expect("backup");
+        std::fs::write(out.join("untouched"), b"still here").expect("untouched");
+        for name in ["blocked", "other"] {
+            std::fs::write(backup.join(name), name).expect("original");
+        }
+        let error = super::OutDirBackup::restore_entries(&backup, &out).expect_err("conflict");
+        assert!(error.to_string().contains("blocked"));
+        assert_eq!(
+            std::fs::read(backup.join("blocked")).expect("retained"),
+            b"blocked"
+        );
+        assert_eq!(
+            std::fs::read(out.join("other")).expect("restored"),
+            b"other"
+        );
+        assert_eq!(
+            std::fs::read(out.join("untouched")).expect("untouched"),
+            b"still here"
+        );
+        std::fs::remove_dir(out.join("blocked")).expect("resolve conflict");
+        super::OutDirBackup::restore_entries(&backup, &out).expect("finish rollback");
+        assert!(!backup.exists());
+        assert_eq!(
+            std::fs::read(out.join("blocked")).expect("recovered"),
+            b"blocked"
+        );
+    }
+
+    #[test]
+    fn cache_copy_misses_only_after_restoring_the_prior_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).expect("directory");
+        std::fs::write(out.join("prior"), b"original").expect("prior");
+        let entries = [super::RecordedOutDirEntry {
+            relative_path: "partial/missing".into(),
+            kind: super::RecordedOutDirKind::File { executable: false },
+        }];
+        let gate = crate::wrapper_shim::ExecWriteGate::default();
+        let copy = |dest: &Path| {
+            super::materialize_out_dir(&tmp.path().join("cache"), dest, &entries, &gate)
+        };
+        assert!(!copy(&out).expect("safe miss"));
+        assert!(!out.join("partial").exists());
+        assert!(!has_out_dir_backup_sibling(&out));
+        assert!(copy(&out.join("prior")).is_err());
+        assert_eq!(
+            std::fs::read(out.join("prior")).expect("restored"),
+            b"original"
+        );
+    }
+
+    #[test]
+    fn failed_script_restore_retains_the_backup_and_reports_its_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).expect("directory");
+        std::fs::write(out.join("prior"), b"original").expect("prior");
+        let backup = super::OutDirBackup::prepare(&out).expect("prepare");
+        let path = backup.backup_dir().expect("backup").to_owned();
+        std::fs::remove_dir(&out).expect("remove output directory");
+        std::fs::write(&out, b"conflict").expect("conflicting file");
+        let error = backup.restore().expect_err("restore must fail");
+        assert!(error.to_string().contains(".stow-out-dir-backup-"));
+        assert_eq!(
+            std::fs::read(path.join("prior")).expect("retained"),
+            b"original"
+        );
+    }
+
+    #[test]
     fn out_dir_backup_commit_removes_backup_dir_and_keeps_fresh_outputs() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let out_dir = tmp.path().join("build/pkg/out");
@@ -6092,7 +6259,8 @@ mod tests {
             env,
             manifest_dir,
         )
-        .await;
+        .await
+        .expect("script plan");
         assert!(
             matches!(decision, BuildScriptPlanDecision::Passthrough),
             "unavailable confinement must fall back to Passthrough"
