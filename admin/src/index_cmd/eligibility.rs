@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use stow_types::eligibility::InputInstance;
 use stow_types::error::Result;
 
-fn current_bindings(slices: &[SliceExport]) -> BTreeMap<String, BTreeSet<InputInstance>> {
+fn current_bindings(slices: &[SliceExport<()>]) -> BTreeMap<String, BTreeSet<InputInstance>> {
     let mut wanted = BTreeMap::new();
     for slice in slices {
         for proof in slice.index.outputs.local_builds.values() {
@@ -50,7 +50,7 @@ fn current_bindings(slices: &[SliceExport]) -> BTreeMap<String, BTreeSet<InputIn
     by_compiler
 }
 
-pub(super) fn project(slices: &mut [SliceExport]) -> Result<()> {
+pub(super) fn project(slices: &mut [SliceExport<()>]) -> Result<()> {
     let by_compiler = current_bindings(slices);
     let mut local = BTreeSet::new();
     for slice in &mut *slices {

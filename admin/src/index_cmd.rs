@@ -960,7 +960,9 @@ struct DeltaBase {
 }
 
 /// One slice's export output.
-struct SliceExport {
+struct SliceExport<Digest = String> {
+    /// Only the final, projected contents have a digest.
+    content_sha256: Digest,
     target: TargetTriple,
     rustc_version: WireRustcVersion,
     index: ArtifactIndex,
@@ -1811,7 +1813,7 @@ fn finalize_merged_slice(
     input: MergedSliceInput,
     now: &str,
     options: ExportOptions<'_>,
-) -> stow_types::error::Result<SliceExport> {
+) -> stow_types::error::Result<SliceExport<()>> {
     let mut candidates = input.rows;
     if let Some(policy) = options.withdrawals {
         // The host lookup deduplicates scripts across owners. A withdrawn
@@ -1858,6 +1860,7 @@ fn finalize_merged_slice(
     let empty = stow_types::records::Withdrawals::default();
     apply_withdrawals(&mut index, options.withdrawals.unwrap_or(&empty))?;
     Ok(SliceExport {
+        content_sha256: (),
         index,
         folded: input.folded,
         prev: input.prev_slice,
@@ -2015,19 +2018,37 @@ fn finalize_exports(
     let now = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|error| stow_error!("format generated_at: {error}"))?;
-    let mut exports = slices
+    let exports = slices
         .into_iter()
         .map(|input| finalize_merged_slice(input, &now, options))
         .collect::<stow_types::error::Result<Vec<_>>>()?;
+    project_exports(exports)
+}
+
+fn project_exports(
+    mut exports: Vec<SliceExport<()>>,
+) -> stow_types::error::Result<Vec<SliceExport>> {
     eligibility::project(&mut exports)?;
-    for export in &mut exports {
-        if let Some(previous) = &export.prev
-            && content_sha256(&export.index)? == previous.content_sha256
+    exports.into_iter().map(SliceExport::finish).collect()
+}
+
+impl SliceExport<()> {
+    fn finish(mut self) -> stow_types::error::Result<SliceExport> {
+        let content_sha256 = content_sha256(&self.index)?;
+        if let Some(previous) = &self.prev
+            && content_sha256 == previous.content_sha256
         {
-            export.index.header = previous.header.clone();
+            self.index.header = previous.header.clone();
         }
+        Ok(SliceExport {
+            content_sha256,
+            target: self.target,
+            rustc_version: self.rustc_version,
+            index: self.index,
+            folded: self.folded,
+            prev: self.prev,
+        })
     }
-    Ok(exports)
 }
 
 fn merge_local_programs(
@@ -2131,7 +2152,7 @@ async fn index_export(args: IndexExportArgs) -> stow_types::error::Result<()> {
 
     write_export_dir(
         &args.out_dir,
-        &pass.slices,
+        pass.slices,
         &pass.shared_tags,
         Some(&pass.new_records),
     )
@@ -2142,7 +2163,7 @@ async fn index_export(args: IndexExportArgs) -> stow_types::error::Result<()> {
 /// exact layout `stow-admin index publish --dir` consumes.
 async fn write_export_dir(
     out_dir: &std::path::Path,
-    slices: &[SliceExport],
+    slices: Vec<SliceExport>,
     shared_tags: &BTreeMap<String, Vec<String>>,
     new_records: Option<&BuildRecords>,
 ) -> stow_types::error::Result<()> {
@@ -2151,7 +2172,7 @@ async fn write_export_dir(
         .map_err(|error| stow_error!("create {}: {error}", out_dir.display()))?;
     let mut summaries = Vec::new();
     for slice in slices {
-        let summary = write_exported_slice(out_dir, slice).await?;
+        let summary = write_exported_slice(out_dir, &slice).await?;
         let line = serde_json::to_string(&summary)
             .map_err(|error| stow_error!("serialize index summary: {error}"))?;
         render::emit_line(&line);
@@ -2226,7 +2247,7 @@ fn empty_promote_pass(
 // map. A cross build publishes its host first, so only the owning target
 // can acknowledge it. A host marker alone could hide a failed target
 // forever, even if the provisional target folded set was never written.
-fn promoted_marks(slice: &PrevSlice) -> stow_types::error::Result<Vec<String>> {
+fn promoted_marks(slice: &SliceExport) -> stow_types::error::Result<Vec<String>> {
     use stow_types::records::task_id_hash;
 
     let index = &slice.index;
@@ -2262,40 +2283,16 @@ fn build_promoted_slice(
     shipped_rustc_full_version: &str,
     now: &str,
     prev: Option<PrevSlice>,
-    all_match: bool,
-) -> stow_types::error::Result<(SliceExport, u64, u64)> {
-    let mut folded = Vec::new();
-    let mut promoted_rows = 0u64;
-    let mut discarded_rows = 0u64;
-    let (rows, build_scripts, local_programs, outputs) = if all_match {
-        if let Some(slice) = prev {
-            folded = promoted_marks(&slice)?;
-            promoted_rows = slice.index.header.row_count;
-            (
-                slice.index.rows,
-                slice.index.build_scripts,
-                slice.index.local_programs,
-                slice.index.outputs,
-            )
-        } else {
-            (
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                stow_types::index::TaskOutputs::default(),
-            )
-        }
-    } else {
-        if let Some(slice) = prev {
-            discarded_rows = slice.index.header.row_count;
-        }
+) -> stow_types::error::Result<SliceExport<()>> {
+    let (rows, build_scripts, local_programs, outputs, folded) = prev.map_or_default(|slice| {
         (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            stow_types::index::TaskOutputs::default(),
+            slice.index.rows,
+            slice.index.build_scripts,
+            slice.index.local_programs,
+            slice.index.outputs,
+            slice.folded.into_iter().collect(),
         )
-    };
+    });
     let row_count = u64::try_from(rows.len())
         .map_err(|_| stow_error!("row count {} exceeds u64", rows.len()))?;
     let index = ArtifactIndex {
@@ -2314,17 +2311,14 @@ fn build_promoted_slice(
         build_scripts,
         local_programs,
     };
-    Ok((
-        SliceExport {
-            target,
-            rustc_version: rustc.clone(),
-            index,
-            folded,
-            prev: None,
-        },
-        promoted_rows,
-        discarded_rows,
-    ))
+    Ok(SliceExport {
+        content_sha256: (),
+        target,
+        rustc_version: rustc.clone(),
+        index,
+        folded,
+        prev: None,
+    })
 }
 
 fn promote_pass(
@@ -2380,28 +2374,30 @@ fn promote_pass(
         .map_err(|error| stow_error!("format generated_at: {error}"))?;
 
     let withdrawals = stow_types::records::Withdrawals::load()?;
-    let mut promoted_rows = 0u64;
-    let mut discarded_rows = 0u64;
+    let candidate_rows: u64 = by_target.values().map(|s| s.index.header.row_count).sum();
     let mut slices = Vec::with_capacity(ordered_targets.len());
     for target in ordered_targets {
-        let mut prev = by_target.remove(&target);
-        if all_match && let Some(slice) = &mut prev {
-            let before = slice.index.header.row_count;
+        let mut prev = by_target.remove(&target).filter(|_| all_match);
+        if let Some(slice) = &mut prev {
             apply_withdrawals(&mut slice.index, &withdrawals)?;
-            discarded_rows += before - slice.index.header.row_count;
         }
-        let (slice, promoted, discarded) = build_promoted_slice(
+        slices.push(build_promoted_slice(
             target,
             rustc,
             shipped_rustc_full_version,
             &now,
             prev,
-            all_match,
-        )?;
-        promoted_rows += promoted;
-        discarded_rows += discarded;
-        slices.push(slice);
+        )?);
     }
+    // A host withdrawal can invalidate evidence on another target. Derive
+    // acknowledgements only from owners that survive the complete projection.
+    let mut slices = project_exports(slices)?;
+    let mut promoted_rows = 0;
+    for slice in &mut slices {
+        slice.folded = promoted_marks(slice)?;
+        promoted_rows += slice.index.header.row_count;
+    }
+    let discarded_rows = candidate_rows - promoted_rows;
 
     let (outcome, needs_preheat) = if all_match {
         (PromotionOutcome::Promoted, false)
@@ -2551,7 +2547,7 @@ async fn index_promote(args: IndexPromoteArgs) -> stow_types::error::Result<()> 
         "evaluated provisional pre-release slices"
     );
 
-    write_export_dir(&args.out_dir, &pass.slices, &BTreeMap::new(), None).await?;
+    write_export_dir(&args.out_dir, pass.slices, &BTreeMap::new(), None).await?;
     let summary_bytes = serde_json::to_vec(&pass.summary)?;
     tokio::fs::write(args.out_dir.join("promotion.json"), &summary_bytes)
         .await
@@ -2611,8 +2607,7 @@ async fn write_exported_slice(
         rows: slice.index.header.row_count,
         bytes: bytes.len(),
         sha256: sha256_digest(bytes),
-        content_sha256: content_sha256(&slice.index)
-            .map_err(|error| stow_error!("digest index content: {error}"))?,
+        content_sha256: slice.content_sha256.clone(),
         provisional: channel.is_provisional(),
     })
 }
@@ -4503,6 +4498,7 @@ mod tests {
         assert!(!slice.index.outputs.local_builds.contains_key(&parent_id));
         assert!(slice.folded.contains(&tag));
         assert_evidence_reports(&before, &slice.index);
+        assert_eq!(slice.content_sha256, content_sha256(&slice.index).unwrap());
         check_other_compiler(slice);
     }
 
@@ -4539,6 +4535,7 @@ mod tests {
             .build_scripts
             .clone_from(&slice.index.build_scripts);
         let other_slice = SliceExport {
+            content_sha256: (),
             target: slice.target.clone(),
             rustc_version: slice.rustc_version.clone(),
             index: other_compiler,
@@ -4546,7 +4543,17 @@ mod tests {
             prev: None,
         };
         slice.index.build_scripts[0].output_instance = Some("f".repeat(64));
-        let mut pair = [slice, other_slice];
+        let mut pair = [
+            SliceExport {
+                content_sha256: (),
+                target: slice.target,
+                rustc_version: slice.rustc_version,
+                index: slice.index,
+                folded: slice.folded,
+                prev: slice.prev,
+            },
+            other_slice,
+        ];
         eligibility::project(&mut pair).unwrap();
         assert!(pair[0].index.outputs.local_builds.is_empty());
     }
@@ -4619,6 +4626,10 @@ mod tests {
             .unwrap();
             let slice = slices.iter().find(|s| s.target.as_str() == TARGET).unwrap();
             let summary = write_exported_slice(dir.path(), slice).await.unwrap();
+            assert_eq!(
+                summary.content_sha256,
+                content_sha256(&slice.index).unwrap()
+            );
             let path = dir.path().join(summary.index_file);
             assert_eq!(tokio::fs::read(prev_path(&path)).await.unwrap(), encoded);
             let bytes = tokio::fs::read(&path).await.unwrap();
@@ -5212,6 +5223,7 @@ mod tests {
         index.rows = vec![old, parent, downstream, unrelated.clone()];
         index.header.row_count = 4;
         let mut exports = [SliceExport {
+            content_sha256: (),
             target: slice.target.clone(),
             rustc_version: slice.rustc_version.clone(),
             index,
@@ -7903,6 +7915,80 @@ mod tests {
     }
 
     #[test]
+    fn promotion_requires_the_observed_host_instance_before_acknowledging_a_conflict() {
+        use stow_types::eligibility::{GeneratedConflict, InputInstance};
+        let mut host = prev_index(Vec::new(), 4);
+        host.header.provisional = true;
+        host.header.rustc_full_version = Some(PRERELEASE_A.to_owned());
+        let mut cross = host.clone();
+        cross.header.target = TargetTriple::parse("wasm32-unknown-unknown").unwrap();
+        let task = evidence_task(&cross, &record_to_index_row(&record("11111111")));
+        let mut script = record_to_index_row(&record("55555555"));
+        script.artifact_kind = ArtifactKind::BuildScript;
+        script.compile_key = "5".repeat(64);
+        let input = InputInstance {
+            target: host.header.target.clone(),
+            compile_key: script.compile_key.clone(),
+            output_instance: script.output_instance.clone().unwrap(),
+        };
+        let proof = GeneratedConflict::observed(
+            &task,
+            PRERELEASE_A,
+            UnitInvocation::for_task(task.target.as_str(), host.header.target.as_str()),
+            BTreeSet::from([input]),
+            "6".repeat(64),
+            ["7".repeat(64), "8".repeat(64)],
+            ["1".repeat(64), "9".repeat(64)],
+        )
+        .unwrap();
+        cross
+            .outputs
+            .local_builds
+            .insert(task.task_id.clone(), proof);
+        let tag = records_tag(RUSTC, &task.task_id, BUILD);
+        let mut replaced = script.clone();
+        replaced.output_instance = Some("f".repeat(64));
+        for (scripts, expected) in [
+            (vec![script], true),
+            (vec![replaced], false),
+            (vec![], false),
+        ] {
+            host.build_scripts = scripts;
+            let pass = promote_pass(
+                &task.rustc_version,
+                PRERELEASE_A,
+                false,
+                vec![
+                    (
+                        host.header.target.clone(),
+                        previous(host.clone(), BTreeSet::new()),
+                    ),
+                    (
+                        task.target.clone(),
+                        previous(cross.clone(), BTreeSet::from([tag.clone()])),
+                    ),
+                ],
+            )
+            .unwrap();
+            let live = pass
+                .slices
+                .iter()
+                .find(|s| s.target == task.target)
+                .unwrap();
+            assert_eq!(
+                live.index.outputs.local_builds.contains_key(&task.task_id),
+                expected
+            );
+            assert_eq!(live.folded.contains(&tag), expected);
+            assert_eq!(live.content_sha256, content_sha256(&live.index).unwrap());
+            assert_eq!(
+                report_rows(&live.index).unwrap().len(),
+                usize::from(expected)
+            );
+        }
+    }
+
+    #[test]
     fn promote_pass_matching_commit_hash_promotes_provisional_slices_to_live() {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
         let target = TargetTriple::parse(TARGET).expect("target");
@@ -7929,6 +8015,7 @@ mod tests {
             .find(|s| s.target.as_str() == TARGET)
             .expect("promoted target slice");
         assert!(!live.index.header.provisional);
+        assert_eq!(live.content_sha256, content_sha256(&live.index).unwrap());
         check_live_root(&live.index);
         assert_eq!(
             live.index.header.rustc_full_version.as_deref(),
