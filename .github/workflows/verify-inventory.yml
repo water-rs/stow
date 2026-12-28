@@ -56,10 +56,10 @@ jobs:
   verify:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.minutes }}
+    timeout-minutes: ${{ fromJSON(github.event.inputs.minutes) }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.parallel }}
+      max-parallel: ${{ fromJSON(github.event.inputs.parallel) }}
       matrix:
         position: ${{ fromJSON(needs.build.outputs.positions) }}
     steps:
