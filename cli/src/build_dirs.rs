@@ -1041,6 +1041,23 @@ fn clean_shard(shard: &Path) -> Result<usize> {
     Ok(skipped)
 }
 
+/// Cargo expands the workspace hash in the absolute template written by
+/// setup into a two-digit shard and the remaining fourteen hex digits.
+pub fn is_placed_workspace(dir: &Path) -> bool {
+    let Some(shard) = dir.parent() else {
+        return false;
+    };
+    shard.parent().and_then(Path::file_name) == Some(OsStr::new(BUILD_DIR_PARENT))
+        && shard
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(is_hash_shard_name)
+        && dir.file_name().is_some_and(|leaf| {
+            let bytes = leaf.as_encoded_bytes();
+            bytes.len() == 14 && bytes.iter().all(u8::is_ascii_hexdigit)
+        })
+}
+
 fn is_hash_shard_name(name: &str) -> bool {
     name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }

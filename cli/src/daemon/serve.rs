@@ -1919,10 +1919,10 @@ async fn open_cargo_session<P: Processes>(
     // Armed before the session exists: a cargo that is already gone fails
     // the open rather than leaving a session nothing ends.
     let exited = daemon.processes.watch(owner)?;
-    let nextest = if let Some(dir) = build
+    let nextest = if let Some((dir, _)) = build
         .config
         .as_ref()
-        .and_then(|c| super::session::stow_build_dir(c, &build.roots))
+        .and_then(|c| super::session::leased_build_dir(c, &build.roots))
     {
         nextest_lease(daemon.processes.clone(), owner, dir).await?
     } else {

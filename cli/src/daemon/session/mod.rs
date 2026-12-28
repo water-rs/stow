@@ -309,11 +309,13 @@ impl<O: Origin> Session<O> {
             .wrap_err("reopen the build's toolchain")?;
         let config = session_config(&build, handles, id);
         let build_dir_lease = if let Some(config) = config.as_ref()
-            && let Some(dir) = stow_build_dir(config, &build.roots)
+            && let Some((dir, owned)) = leased_build_dir(config, &build.roots)
         {
-            handles
-                .ensure_fuse_mounted(&config.cache_dir, config.fuse)
-                .await;
+            if owned {
+                handles
+                    .ensure_fuse_mounted(&config.cache_dir, config.fuse)
+                    .await;
+            }
             Some(smol::unblock(move || crate::build_dirs::lease(&dir)).await?)
         } else {
             None
@@ -1293,6 +1295,24 @@ fn session_config(
     Some(config)
 }
 
+/// Cargo can still be using the absolute template installed by setup
+/// after the artifact cache changes. Protect that workspace against its
+/// own collector without recording or mounting it in the selected cache.
+pub(super) fn leased_build_dir(
+    config: &StowConfig,
+    roots: &OutputRoots,
+) -> Option<(PathBuf, bool)> {
+    stow_build_dir(config, roots)
+        .map(|dir| (dir, true))
+        .or_else(|| {
+            roots
+                .dirs()
+                .iter()
+                .find(|dir| crate::build_dirs::is_placed_workspace(dir))
+                .map(|dir| (dir.clone(), false))
+        })
+}
+
 /// The build directory of a build, when stow placed it: the root under
 /// `<cache>/build-dir/`. A build directory elsewhere is not stow's to
 /// collect and is not recorded.
@@ -1880,6 +1900,54 @@ mod tests {
             }
             assert!(!crate::build_dirs::has_active_build_lock(&root).expect("released"));
         }
+    }
+
+    #[tokio::test]
+    async fn another_artifact_cache_still_protects_the_placed_workspace() {
+        let sessions = tempfile::tempdir().unwrap();
+        let owner = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let handles = CacheDirHandles::default();
+        let root = owner.path().join(crate::build_dirs::BUILD_DIR_PARENT);
+        let dir = root.join("a0/11111111111111");
+        let mut config = config_in(cache.path());
+        config.fuse = true;
+        let target = owner.path().join("target");
+        for ordinary in [root.join("a0/project"), target.join("a0/11111111111111")] {
+            let roots = OutputRoots::new(target.clone(), Some(ordinary));
+            assert!(super::leased_build_dir(&config, &roots).is_none());
+        }
+        for abort in [false, true] {
+            let mut build = facts(&target, Some(config.clone())).await;
+            build.build.roots = OutputRoots::new(target.clone(), Some(dir.clone()));
+            assert!(super::stow_build_dir(&config, &build.build.roots).is_none());
+            let session = Session::open(SessionId::mint(), build, &handles, sessions.path())
+                .await
+                .unwrap();
+            let executable = dir.join("test-program");
+            std::fs::write(&executable, b"test").unwrap();
+            assert_eq!(crate::build_dirs::clean_all(&root).unwrap(), 1);
+            assert!(executable.is_file());
+            if abort {
+                session.abort().await.unwrap();
+            } else {
+                session.end().await.unwrap();
+            }
+            assert_eq!(crate::build_dirs::clean_all(&root).unwrap(), 0);
+            assert!(!dir.exists());
+        }
+        assert!(
+            !cache
+                .path()
+                .join(crate::build_dirs::BUILD_DIR_PARENT)
+                .exists()
+        );
+        assert!(
+            !cache
+                .path()
+                .join(crate::fuse_cow::BUILD_DIR_BACKING)
+                .exists()
+        );
     }
 
     #[tokio::test]
