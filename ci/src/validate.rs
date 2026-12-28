@@ -783,6 +783,27 @@ pub fn bound_instance<'a>(
     })
 }
 
+fn verified_dependency<'a>(
+    parent: &stow_types::identity::CrateName,
+    key: &stow_types::identity::DependencyCompileKeyIdentity,
+    known: &'a BTreeMap<String, VerifiedOutput>,
+) -> stow_types::error::Result<&'a VerifiedOutput> {
+    let output = known.get(&key.compile_key).ok_or_else(|| {
+        stow_types::stow_error!("unverified edge from {parent} to {}", key.compile_key)
+    })?;
+    let (metadata, _, instance) = output;
+    if stow_types::public_cache::stable_c_metadata_for_compile_key(&key.compile_key)?
+        != metadata.as_str()
+    {
+        return Err(stow_types::stow_error!(
+            "invalid dependency metadata for {}",
+            key.crate_name
+        ));
+    }
+    bound_instance(&key.compile_key, instance.as_deref())?;
+    Ok(output)
+}
+
 fn bind_plan(
     plan: &mut PlannedArtifact,
     known: &BTreeMap<String, VerifiedOutput>,
@@ -793,22 +814,7 @@ fn bind_plan(
         serde_json::from_str(&plan.dependency_compile_keys_json)?;
     let mut bindings = Vec::with_capacity(keys.len());
     for key in keys {
-        let (metadata, target, instance) = known.get(&key.compile_key).ok_or_else(|| {
-            stow_types::stow_error!(
-                "unverified edge from {} to {}",
-                plan.crate_name,
-                key.compile_key
-            )
-        })?;
-        if stow_types::public_cache::stable_c_metadata_for_compile_key(&key.compile_key)?
-            != metadata.as_str()
-        {
-            return Err(stow_types::stow_error!(
-                "invalid dependency metadata for {}",
-                key.crate_name
-            ));
-        }
-        bound_instance(&key.compile_key, instance.as_deref())?;
+        let (_, target, instance) = verified_dependency(&plan.crate_name, &key, known)?;
         bindings.push(PublishedDependency {
             key,
             target: target.clone(),
@@ -906,9 +912,10 @@ pub fn bind_outputs(
                     dep.key.compile_key
                 ));
             }
-            if let Some((_, target, instance)) = known.get(&dep.key.compile_key)
-                && (target != &dep.target || instance != &dep.instance)
-            {
+            // A consumed unit must account for its own inputs, even when
+            // another shape of the same package covered the link claim.
+            let (_, target, instance) = verified_dependency(&input.crate_name, &dep.key, &known)?;
+            if target != &dep.target || instance != &dep.instance {
                 return Err(stow_types::stow_error!(
                     "consumed {} is bound to a different instance of {}",
                     input.crate_name,
@@ -2544,8 +2551,7 @@ pub mod tests {
         );
     }
 
-    #[test]
-    fn binds_only_verified_edges_to_the_actual_outputs() {
+    fn parent_and_child() -> (PlannedArtifact, PlannedArtifact) {
         use stow_types::identity::{DependencyCMetadataIdentity, DependencyCompileKeyIdentity};
         let mut parent = planned("demo", "1.0.0");
         let mut dep = planned("dep", "1.0.0");
@@ -2557,14 +2563,22 @@ pub mod tests {
                 compile_key: dep.compile_key.clone(),
             }])
             .unwrap();
-        let programs = crate::dep_scan::ProgramClaims::default();
-        assert!(super::bind_outputs(&mut [parent.clone(), dep.clone()], &[], &programs).is_err());
         parent.dependency_c_metadata_json =
             DependencyCMetadataJson::canonicalize(vec![DependencyCMetadataIdentity {
                 crate_name: dep.crate_name.clone(),
                 c_metadata: dep.c_metadata.clone(),
             }])
             .unwrap();
+        (parent, dep)
+    }
+
+    #[test]
+    fn binds_only_verified_edges_to_the_actual_outputs() {
+        let (parent, mut dep) = parent_and_child();
+        let programs = crate::dep_scan::ProgramClaims::default();
+        let mut missing = parent.clone();
+        missing.dependency_c_metadata_json = DependencyCMetadataJson::default();
+        assert!(super::bind_outputs(&mut [missing, dep.clone()], &[], &programs).is_err());
         assert!(super::bind_outputs(&mut [parent.clone()], &[], &programs).is_err());
         let local = std::collections::BTreeMap::from([(
             dep.compile_key.clone(),
@@ -2589,6 +2603,35 @@ pub mod tests {
         let after = bind(dep);
         assert_eq!(before[0].key, after[0].key);
         assert_ne!(before[0].instance, after[0].instance);
+    }
+
+    #[test]
+    fn consumed_inputs_require_the_exact_transitive_output() {
+        let (mut parent, child) = parent_and_child();
+        let programs = crate::dep_scan::ProgramClaims::default();
+        let child = config(&child);
+        super::bind_outputs(
+            std::slice::from_mut(&mut parent),
+            std::slice::from_ref(&child),
+            &programs,
+        )
+        .unwrap();
+        let parent = config(&parent);
+        let verify =
+            |inputs: &[ArtifactBlobConfig]| super::bind_outputs(&mut [], inputs, &programs);
+        verify(&[parent.clone(), child.clone()]).unwrap();
+        let error = verify(std::slice::from_ref(&parent)).unwrap_err();
+        assert!(error.to_string().contains("unverified edge from demo"));
+        let mut other = child.clone();
+        other.compile_key = "2".repeat(64);
+        other.c_metadata = CMetadata::parse("2".repeat(16)).unwrap();
+        assert!(verify(&[parent.clone(), other]).is_err());
+        let mut replaced = child.clone();
+        replaced.outputs[0].sha256 = "3".repeat(64);
+        assert!(verify(&[parent.clone(), replaced]).is_err());
+        let mut foreign = child;
+        foreign.target = TargetTriple::parse("aarch64-unknown-linux-gnu").unwrap();
+        assert!(verify(&[parent, foreign]).is_err());
     }
 
     #[test]
