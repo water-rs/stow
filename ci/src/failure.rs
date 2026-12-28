@@ -76,14 +76,14 @@ pub fn source_diagnostics(
                 let diagnostic = message.message;
                 let mut attributed = false;
                 for span in diagnostic.spans.into_iter().filter(|span| span.is_primary) {
-                    let relative = Path::new(&span.file_name).strip_prefix(&source_root).ok();
-                    let source = relative.and_then(|path| {
-                        let mut components = path.components();
-                        components.next()?;
-                        components.next()?;
-                        let source = components.as_path();
-                        (!source.as_os_str().is_empty()).then_some(source)
-                    });
+                    let source =
+                        message
+                            .package_id
+                            .repr
+                            .rsplit_once('#')
+                            .and_then(|(_, package)| {
+                                registry_source(&source_root, package, Path::new(&span.file_name))
+                            });
                     let Some(source) = source else {
                         evidence.complete = false;
                         continue;
@@ -91,7 +91,7 @@ pub fn source_diagnostics(
                     attributed = true;
                     evidence.source.insert(SourceDiagnostic {
                         package: message.package_id.to_string(),
-                        source: source.to_string_lossy().replace('\\', "/"),
+                        source,
                         line: span.line_start as u64,
                         code: diagnostic.code.as_ref().map(|code| code.code.clone()),
                         message: diagnostic.message.clone(),
@@ -104,6 +104,45 @@ pub fn source_diagnostics(
         }
     }
     Ok(evidence)
+}
+
+/// Strip the registry prefix before resolving parent components. An
+/// include can walk from src to include, but never out of its package.
+fn registry_source(root: &Path, package: &str, file: &Path) -> Option<String> {
+    let (name, version) = package.rsplit_once('@')?;
+    let mut parts = file.strip_prefix(root).ok()?.components();
+    let std::path::Component::Normal(_) = parts.next()? else {
+        return None;
+    };
+    let std::path::Component::Normal(dir) = parts.next()? else {
+        return None;
+    };
+    if dir.to_str()? != format!("{name}-{version}") {
+        return None;
+    }
+    source_location(parts, true)
+}
+
+fn source_location(parts: std::path::Components<'_>, anchored: bool) -> Option<String> {
+    use std::path::Component;
+    let mut path = Vec::new();
+    for part in parts {
+        match part {
+            Component::Normal(s) => {
+                let s = s.to_str()?;
+                if s.contains(':') {
+                    return None;
+                }
+                path.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir if anchored => {
+                path.pop()?;
+            }
+            _ => return None,
+        }
+    }
+    (!path.is_empty()).then(|| path.join("/"))
 }
 
 /// A compiler diagnostic cannot hide a second failing tool. Cargo's
@@ -133,7 +172,8 @@ fn failed_script(line: &str) -> Option<String> {
 /// Cargo may relay compiler diagnostics as package warnings or in the
 /// indented output of a failed build script. Keep the latter attribution
 /// only inside that package's output block.
-pub fn native_diagnostics(stderr: &[u8]) -> BTreeSet<SourceDiagnostic> {
+pub fn native_diagnostics(stderr: &[u8], cargo_home: &Path) -> BTreeSet<SourceDiagnostic> {
+    let source_root = cargo_home.join("registry/src");
     let text = String::from_utf8_lossy(stderr);
     let mut script = None;
     let mut diagnostics = BTreeSet::new();
@@ -146,7 +186,7 @@ pub fn native_diagnostics(stderr: &[u8]) -> BTreeSet<SourceDiagnostic> {
             .and_then(|s| s.split_once(": "));
         let attributed = warning.or_else(|| Some((script.as_deref()?, line.strip_prefix("  ")?)));
         if let Some((package, diagnostic)) = attributed
-            && let Some(evidence) = native_error(package, diagnostic)
+            && let Some(evidence) = native_error(package, diagnostic, &source_root)
         {
             diagnostics.insert(evidence);
         }
@@ -154,7 +194,11 @@ pub fn native_diagnostics(stderr: &[u8]) -> BTreeSet<SourceDiagnostic> {
     diagnostics
 }
 
-fn native_error(package: &str, diagnostic: &str) -> Option<SourceDiagnostic> {
+fn native_error(package: &str, diagnostic: &str, source_root: &Path) -> Option<SourceDiagnostic> {
+    let diagnostic = diagnostic
+        .strip_prefix("cargo:warning=")
+        .or_else(|| diagnostic.strip_prefix("cargo::warning="))
+        .unwrap_or(diagnostic);
     let (_, version) = package.rsplit_once('@')?;
     semver::Version::parse(version).ok()?;
     let (source, line, code, message) = if let Some((location, message)) = diagnostic
@@ -181,18 +225,15 @@ fn native_error(package: &str, diagnostic: &str) -> Option<SourceDiagnostic> {
         (file, line, Some(code.to_owned()), message)
     };
     let source = source.replace('\\', "/");
-    let source = source.trim_start_matches("./");
-    if source.contains(':')
-        || source.is_empty()
-        || Path::new(source)
-            .components()
-            .any(|part| !matches!(part, std::path::Component::Normal(_)))
-    {
-        return None;
-    }
+    let path = Path::new(&source);
+    let source = if path.has_root() {
+        registry_source(source_root, package, path)?
+    } else {
+        source_location(path.components(), false)?
+    };
     Some(SourceDiagnostic {
         package: package.to_owned(),
-        source: source.to_owned(),
+        source,
         line: line.parse().ok()?,
         code,
         message: message.to_owned(),
@@ -246,10 +287,54 @@ mod tests {
         ));
     }
 
+    fn native_diagnostics(
+        output: &[u8],
+    ) -> std::collections::BTreeSet<stow_types::build_failure::SourceDiagnostic> {
+        super::native_diagnostics(output, Path::new("/cargo"))
+    }
+
+    #[test]
+    fn cargo_registry_include_replays_across_homes_and_warning_formats() {
+        let output = b"warning: cxx@1.0.205: /cargo/registry/src/index/cxx-1.0.205/src/../include/cxx.h:28:10: fatal error: ranges: No such file or directory\nerror: failed to run custom build command for `cxx v1.0.205`\n\nCaused by:\n  --- stdout\n  cargo:warning=/cargo/registry/src/index/cxx-1.0.205/src/../include/cxx.h:28:10: fatal error: ranges: No such file or directory";
+        let evidence = native_diagnostics(output);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence.first().unwrap().source, "include/cxx.h");
+        assert!(!super::has_tool_failure(output, &evidence));
+        let replay = b"warning: cxx@1.0.205: /replay/registry/src/index/cxx-1.0.205/include/cxx.h:28:10: fatal error: ranges: No such file or directory";
+        assert_eq!(
+            evidence,
+            super::native_diagnostics(replay, Path::new("/replay"))
+        );
+        let msvc = b"error: failed to run custom build command for `cxx v1.0.205`\n  cargo::warning=\\cargo\\registry\\src\\index\\cxx-1.0.205\\include\\cxx.h(28): fatal error C1083: ranges";
+        assert_eq!(
+            native_diagnostics(msvc).first().unwrap().source,
+            "include/cxx.h"
+        );
+    }
+
+    #[test]
+    fn registry_evidence_cannot_cross_package_boundaries() {
+        for file in [
+            "/cargo/registry/src/index/uuid-1.28.0/src/lib.rs",
+            "/cargo/registry/src/index/other-1.29.0/src/lib.rs",
+            "/cargo/registry/src/index/uuid-1.29.0/../other-1.29.0/lib.rs",
+            "/cargo/registry/src/index/uuid-1.29.0/src/../../uuid-1.29.0/lib.rs",
+            "/cargo/registry/src/../uuid-1.29.0/file.c",
+            "/cargo/registry/src/index/uuid-1.29.0/src/..",
+            "/other/registry/src/index/uuid-1.29.0/src/lib.rs",
+        ] {
+            let output = format!("warning: uuid@1.29.0: {file}:1:1: error: rejected");
+            assert!(native_diagnostics(output.as_bytes()).is_empty(), "{file}");
+            let compiler =
+                source_diagnostics(&message(file, "error", true), Path::new("/cargo")).unwrap();
+            assert!(!compiler.complete && compiler.source.is_empty(), "{file}");
+        }
+    }
+
     #[test]
     fn msvc_errors_need_a_package_and_a_relative_source_location() {
         let output = b"error: failed to run custom build command for `bolero-afl v0.13.2`\n\nCaused by:\n  --- stdout\n  afl\\afl-fuzz.c(48): fatal error C1083: Cannot open include file: 'unistd.h'\n  C:\\SDK\\include\\stdio.h(3): error C1189: header\n  ..\\outside.c(1): error C1234: outside\n  LINK : fatal error LNK1181: missing\nerror: other\n  extra.c(9): error C1000: other";
-        let errors = super::native_diagnostics(output);
+        let errors = native_diagnostics(output);
         assert_eq!(errors.len(), 1);
         let error = errors.first().unwrap();
         assert_eq!(error.package, "bolero-afl@0.13.2");
@@ -271,10 +356,10 @@ mod tests {
 
     #[test]
     fn native_source_errors_require_package_and_source_location() {
-        let evidence = super::native_diagnostics(b"warning: onig_sys@69.9.3: oniguruma/src/regint.h:123:10: fatal error: 'stdlib.h' file not found");
+        let evidence = native_diagnostics(b"warning: onig_sys@69.9.3: oniguruma/src/regint.h:123:10: fatal error: 'stdlib.h' file not found");
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence.first().expect("C diagnostic").line, 123);
-        assert_eq!(evidence,super::native_diagnostics(b"warning: onig_sys@69.9.3: ./oniguruma/src/regint.h:123:10: fatal error: 'stdlib.h' file not found"));
+        assert_eq!(evidence,native_diagnostics(b"warning: onig_sys@69.9.3: ./oniguruma/src/regint.h:123:10: fatal error: 'stdlib.h' file not found"));
         for output in [
             "error: failed to run custom build command for `onig_sys v69.9.3`",
             "warning: cc@1.0.0: file.c(1): fatal error C1001: Internal compiler error",
@@ -282,8 +367,11 @@ mod tests {
             "warning: cc@1.0.0: /tmp/tool.c:1:1: error: tool failed",
             "warning: cc@1.0.0: ../tool.c:1:1: error: tool failed",
             "warning: cc@1.0.0: ./../tool.c:1:1: error: tool failed",
+            "warning: cc@1.0.0: cargo::warning=/elsewhere/registry/src/index/cc-1.0.0/tool.c:1:1: error: failed",
+            "warning: cc@1.0.0: cargo:warning=src/../tool.c:1:1: error: failed",
+            "  cargo:warning=/cargo/registry/src/index/cc-1.0.0/tool.c:1:1: error: failed",
         ] {
-            assert!(super::native_diagnostics(output.as_bytes()).is_empty());
+            assert!(native_diagnostics(output.as_bytes()).is_empty());
         }
     }
 

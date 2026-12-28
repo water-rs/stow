@@ -1698,7 +1698,10 @@ async fn run_phase(
     if !output.status.success() {
         let compiler = crate::failure::source_diagnostics(&output.stdout, setup.cargo_home)?;
         let mut diagnostics = compiler.source;
-        diagnostics.extend(crate::failure::native_diagnostics(&output.stderr));
+        diagnostics.extend(crate::failure::native_diagnostics(
+            &output.stderr,
+            setup.cargo_home,
+        ));
         if output.status.code() == Some(101)
             && compiler.complete
             && !diagnostics.is_empty()
