@@ -1,6 +1,6 @@
 [package]
 name = "stow-build"
-version = "0.29.5"
+version = "0.29.6"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
