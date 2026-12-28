@@ -1,0 +1,83 @@
+name: Verify signed inventory
+
+on:
+  workflow_dispatch:
+    inputs:
+      slices:
+        description: JSON array of pinned index selections (target, rustc, manifest, bitmap, selected)
+        type: string
+        required: true
+      parallel:
+        description: Number of concurrent slice readers
+        required: true
+        type: number
+      minutes:
+        description: Deadline per slice in minutes
+        required: true
+        type: number
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      positions: ${{ steps.plan.outputs.positions }}
+    steps:
+      - id: plan
+        env:
+          SLICES: ${{ inputs.slices }}
+        run: |
+          positions=$(jq -ce 'select(type == "array" and length > 0) | keys' <<<"$SLICES")
+          echo "positions=$positions" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/link-with-mold
+      - name: Build the CLI verification tests
+        run: |
+          set -eo pipefail
+          cargo test --locked -p stow-cli --lib --no-run --config profile.test.debug=0 --message-format=json-render-diagnostics |
+            jq -r 'select(.executable and .profile.test) | .executable' > binaries
+          test "$(wc -l < binaries)" -eq 1
+          cp "$(cat binaries)" verifier
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: verifier
+          path: verifier
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.minutes }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.parallel }}
+      matrix:
+        position: ${{ fromJSON(needs.build.outputs.positions) }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: verifier
+      - name: Check signed index, bundle identities, signatures and file digests
+        env:
+          SLICES: ${{ inputs.slices }}
+          POSITION: ${{ matrix.position }}
+        run: |
+          set -eo pipefail
+          chmod +x verifier
+          jq -ce --argjson pos "$POSITION" '.[$pos]' <<<"$SLICES" |
+            ./verifier --ignored --exact verify::inventory::audit
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: receipts-${{ matrix.position }}
+          path: receipts.json.zst
+          if-no-files-found: error
+          compression-level: 0
