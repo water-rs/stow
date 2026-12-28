@@ -850,6 +850,12 @@ impl Incomplete {
     }
 }
 
+struct Coverage<Row> {
+    gap: Incomplete,
+    parent: Option<usize>,
+    rows: BTreeMap<u64, Row>,
+}
+
 enum RangeOutcome<Row> {
     Rows(BTreeMap<u64, Row>),
     Split(CreatedRange, CreatedRange),
@@ -951,9 +957,9 @@ where
 /// The captured `until` bounds the created-time horizon so runs created
 /// mid-read never join the answer — it does not freeze mutable row
 /// state: GitHub is not a snapshot, and rows changing status between
-/// pages can leave holes. Re-read an incomplete window once as disjoint
-/// halves, requiring the new listing to cover every observed ID and
-/// the largest declared count. Persistent gaps fail the entire read.
+/// pages can leave holes. Read disjoint halves of an incomplete
+/// window while the declared population shrinks. Every reconstructed
+/// window must cover its own observed IDs and largest declared count.
 pub async fn runs_in_range<Row, F, Fut>(
     workflow: &str,
     filters: &str,
@@ -975,7 +981,7 @@ where
     let mut runs = BTreeMap::new();
     // Each failed window gets its own ID set. Rows outside it must
     // never make up a shortfall. All reads share the same fan-out.
-    let mut checks: Vec<(Incomplete, BTreeMap<u64, Row>)> = Vec::new();
+    let mut checks: Vec<Coverage<Row>> = Vec::new();
     while !pending.is_empty() {
         let outcomes = futures_util::stream::iter(
             pending
@@ -992,26 +998,39 @@ where
             match outcome? {
                 RangeOutcome::Rows(rows) => {
                     check
-                        .map_or(&mut runs, |index| &mut checks[index].1)
+                        .map_or(&mut runs, |index| &mut checks[index].rows)
                         .extend(rows);
                 }
                 RangeOutcome::Split(a, b) => pending.extend([(a, check), (b, check)]),
                 RangeOutcome::Incomplete(gap) => {
-                    let Some((a, b)) = gap.range.halves().filter(|_| check.is_none()) else {
+                    if let Some(parent) = check
+                        && gap.declared >= checks[parent].gap.declared
+                    {
+                        return Err(gap.error());
+                    }
+                    let Some((a, b)) = gap.range.halves() else {
                         return Err(gap.error());
                     };
                     let index = checks.len();
-                    checks.push((gap, BTreeMap::new()));
+                    checks.push(Coverage {
+                        gap,
+                        parent: check,
+                        rows: BTreeMap::new(),
+                    });
                     pending.extend([(a, Some(index)), (b, Some(index))]);
                 }
             }
         }
     }
-    for (gap, rows) in checks {
+    // Parents precede their children in the arena. Merge a child's
+    // answer only after checking it independently of every sibling.
+    while let Some(Coverage { gap, parent, rows }) = checks.pop() {
         if rows.len() < gap.declared || gap.observed.iter().any(|id| !rows.contains_key(id)) {
             return Err(gap.error());
         }
-        runs.extend(rows);
+        parent
+            .map_or(&mut runs, |index| &mut checks[index].rows)
+            .extend(rows);
     }
     Ok(runs.into_values().collect())
 }
@@ -1263,6 +1282,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nested_gaps_require_coverage_before_merging_siblings() {
+        for missing in [None, Some(0), Some(346)] {
+            let original: Vec<_> = (0..694_i64).map(|i| (i, i.cast_unsigned())).collect();
+            let mut updated = original.clone();
+            updated.push((693, 694));
+            if let Some(id) = missing {
+                updated.remove(id);
+                if id == 0 {
+                    updated.push((0, 695));
+                }
+            }
+            let api = FakeRuns::new(original);
+            let fresh = FakeRuns::new(updated);
+            let whole = CreatedRange::new(at(0), at(693)).query();
+            let left = CreatedRange::new(at(0), at(346)).query();
+            let rows = runs_in_range(
+                "build-crate.yml",
+                "status=completed",
+                at(0),
+                at(693),
+                |path| {
+                    let page = if path.contains(&whole) || path.contains(&left) {
+                        let mut page = api.page(&path);
+                        if page
+                            .workflow_runs
+                            .last()
+                            .is_some_and(|row| matches!(row.id, 346 | 693))
+                        {
+                            page.workflow_runs.pop();
+                        }
+                        page
+                    } else {
+                        fresh.page(&path)
+                    };
+                    std::future::ready(Ok(page))
+                },
+            )
+            .await;
+            if missing.is_some() {
+                let error = rows.unwrap_err().to_string();
+                assert!(
+                    error.contains("declared 347") && error.contains(&left),
+                    "{error}"
+                );
+            } else {
+                assert!(rows.unwrap().into_iter().map(|row| row.id).eq(0..695));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_growing_filter_cannot_finish_at_the_first_page_count() {
         let api = FakeRuns::new((0..201_i64).map(|i| (i, i.cast_unsigned())).collect());
         let rows = runs_in_range(
@@ -1306,6 +1376,8 @@ mod tests {
             .await
             .expect_err("repeated ids must fail");
         assert!(error.to_string().contains("repeated"));
+        // The two halves report the same gap as their parent.
+        assert_eq!(api.queries().len(), 6);
     }
 
     /// A body without `total_count` is not a runs page — required fields
