@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.5](https://github.com/water-rs/stow/compare/stow-cli/v0.29.4...stow-cli/v0.29.5) - 2026-12-28
+
+### Fixed
+
+- bind public cache reuse and index export to the exact compiler build
+
 ## [0.29.4](https://github.com/water-rs/stow/compare/stow-cli/v0.29.3...stow-cli/v0.29.4) - 2026-12-28
 
 ### Fixed

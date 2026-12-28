@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.7](https://github.com/water-rs/stow/compare/v0.33.6...v0.33.7) - 2026-12-28
+
+### Fixed
+
+- *(scheduler)* reclaim unreferenced identity strings during graph compaction
+- bind public cache reuse and index export to the exact compiler build
+- verify nested gaps in paginated Actions run listings
+
+### Other
+
+- Merge pull request #2435 from water-rs/fix/2434-nested-listing
+
 ## [0.33.6](https://github.com/water-rs/stow/compare/v0.33.5...v0.33.6) - 2026-12-28
 
 ### Fixed
