@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.4](https://github.com/water-rs/stow/compare/v0.33.3...v0.33.4) - 2026-12-28
+
+### Fixed
+
+- *(edge)* trace script consumers through retained published nodes
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.33.3](https://github.com/water-rs/stow/compare/v0.33.2...v0.33.3) - 2026-12-27
 
 ### Fixed
