@@ -1696,17 +1696,12 @@ async fn run_phase(
     collector.drain(phase.as_str(), unit_invocation)?;
 
     if !output.status.success() {
-        let compiler = crate::failure::source_diagnostics(&output.stdout, setup.cargo_home)?;
-        let mut diagnostics = compiler.source;
-        diagnostics.extend(crate::failure::native_diagnostics(
+        if let Some(diagnostics) = crate::failure::replay_diagnostics(
+            output.status.code(),
+            &output.stdout,
             &output.stderr,
             setup.cargo_home,
-        ));
-        if output.status.code() == Some(101)
-            && compiler.complete
-            && !diagnostics.is_empty()
-            && !crate::failure::has_tool_failure(&output.stderr, &diagnostics)
-        {
+        )? {
             return Ok(Some(crate::failure::FailureCandidate {
                 observation: stow_types::build_failure::CompilationFailure {
                     inputs,

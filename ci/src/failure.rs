@@ -50,19 +50,32 @@ pub struct VerifiedFailureReport {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct CompilerDiagnostics {
-    pub source: BTreeSet<SourceDiagnostic>,
+struct CompilerDiagnostics {
+    source: BTreeSet<SourceDiagnostic>,
     /// False when any compiler error or non-JSON output is unclassified.
-    pub complete: bool,
+    complete: bool,
+}
+
+/// Only a Cargo compilation failure with attributable evidence can be replayed.
+pub fn replay_diagnostics(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    cargo_home: &Path,
+) -> std::io::Result<Option<BTreeSet<SourceDiagnostic>>> {
+    let compiler = source_diagnostics(stdout, cargo_home)?;
+    if code != Some(101) || !compiler.complete {
+        return Ok(None);
+    }
+    let mut diagnostics = compiler.source;
+    diagnostics.extend(native_diagnostics(stderr, cargo_home));
+    Ok((!diagnostics.is_empty() && !has_tool_failure(stderr, &diagnostics)).then_some(diagnostics))
 }
 
 /// Every compiler error must be attributed to registry source. Collecting
 /// only the recognized errors could hide a simultaneous linker, missing
 /// toolchain, or wrapper failure behind an otherwise reproducible error.
-pub fn source_diagnostics(
-    output: &[u8],
-    cargo_home: &Path,
-) -> std::io::Result<CompilerDiagnostics> {
+fn source_diagnostics(output: &[u8], cargo_home: &Path) -> std::io::Result<CompilerDiagnostics> {
     let source_root = cargo_home.join("registry/src");
     let mut evidence = CompilerDiagnostics {
         source: BTreeSet::new(),
@@ -148,7 +161,7 @@ fn source_location(parts: std::path::Components<'_>, anchored: bool) -> Option<S
 /// A compiler diagnostic cannot hide a second failing tool. Cargo's
 /// compilation summaries are expected; its other errors and the Rust
 /// supervisor's `main -> Result` errors prevent a source verdict.
-pub fn has_tool_failure(stderr: &[u8], diagnostics: &BTreeSet<SourceDiagnostic>) -> bool {
+fn has_tool_failure(stderr: &[u8], diagnostics: &BTreeSet<SourceDiagnostic>) -> bool {
     String::from_utf8_lossy(stderr).lines().any(|line| {
         line.starts_with("Error:")
             || line.starts_with("thread '")
@@ -172,7 +185,7 @@ fn failed_script(line: &str) -> Option<String> {
 /// Cargo may relay compiler diagnostics as package warnings or in the
 /// indented output of a failed build script. Keep the latter attribution
 /// only inside that package's output block.
-pub fn native_diagnostics(stderr: &[u8], cargo_home: &Path) -> BTreeSet<SourceDiagnostic> {
+fn native_diagnostics(stderr: &[u8], cargo_home: &Path) -> BTreeSet<SourceDiagnostic> {
     let source_root = cargo_home.join("registry/src");
     let text = String::from_utf8_lossy(stderr);
     let mut script = None;
@@ -310,6 +323,25 @@ mod tests {
             native_diagnostics(msvc).first().unwrap().source,
             "include/cxx.h"
         );
+    }
+
+    #[test]
+    fn replay_requires_a_cleanly_attributed_cargo_failure() {
+        let home = Path::new("/cargo");
+        let warning = b"warning: cxx@1.0.205: /cargo/registry/src/index/cxx-1.0.205/include/cxx.h:28:10: fatal error: ranges";
+        let replay = |code, stdout: &[u8], stderr: &[u8]| {
+            super::replay_diagnostics(code, stdout, stderr, home).unwrap()
+        };
+        assert_eq!(
+            replay(Some(101), b"", warning),
+            Some(native_diagnostics(warning))
+        );
+        assert!(replay(None, b"", warning).is_none());
+        assert!(replay(Some(1), b"", warning).is_none());
+        assert!(replay(Some(101), &message("<toolchain>", "error", true), warning).is_none());
+        let mut mixed = warning.to_vec();
+        mixed.extend_from_slice(b"\nError: cached bundle digest mismatch");
+        assert!(replay(Some(101), b"", &mixed).is_none());
     }
 
     #[test]
