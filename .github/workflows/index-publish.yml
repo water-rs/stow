@@ -153,10 +153,9 @@ jobs:
       group: index-publish-${{ inputs.rustc_version || needs.resolve-rustc.outputs.rustc_version }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    # Incremental runs finish in minutes; full exports and one-time sweeps
-    # (`migrate_records`) scan the whole rustc repository and need
-    # the 350-minute sweep ceiling (`build-crate.yml`'s `repack`).
-    timeout-minutes: ${{ fromJSON((inputs.migrate_records || inputs.full) && '350' || '30') }}
+    # Cross-target evidence can require every slice to be regenerated even
+    # for one new record. Use the same sweep bound as a full export.
+    timeout-minutes: 350
     steps:
       - name: Refuse to sign under any identity but a release tag
         env:
