@@ -92,25 +92,39 @@ impl BuildCircuit {
 
 pub async fn is_tripped(config: &StowConfig) -> stow_types::error::Result<bool> {
     let connection = config.state_db_read_pool().await?;
-    let row = sqlx::query_as::<_, (i64, Option<i64>)>(
-        "SELECT consecutive_failures, tripped_at_ms \
-         FROM circuit_state \
-         WHERE singleton = 1",
+    let Some(stamp) = sqlx::query_scalar::<_, i64>(
+        "SELECT tripped_at_ms FROM circuit_state WHERE singleton = 1 AND tripped_at_ms IS NOT NULL",
     )
     .fetch_optional(&connection)
-    .await?;
-    let Some((_, Some(tripped_at_ms))) = row else {
+    .await?
+    else {
         return Ok(false);
     };
-
-    let tripped_at_ms: u64 = db_int(tripped_at_ms, "circuit tripped_at_ms")?;
-    let elapsed = now_millis().saturating_sub(tripped_at_ms);
-    if elapsed < duration_millis(config.circuit_reset_after) {
+    let now = now_millis();
+    let reset_after = duration_millis(config.circuit_reset_after);
+    if now.saturating_sub(db_int(stamp, "circuit tripped_at_ms")?) < reset_after {
         return Ok(true);
     }
 
-    record_success(config).await?;
-    Ok(false)
+    // Another failure can trip the circuit again between the read and reset.
+    reset_expired(config, now.saturating_sub(reset_after)).await
+}
+
+async fn reset_expired(config: &StowConfig, cutoff: u64) -> stow_types::error::Result<bool> {
+    let writer = config.state_db_pool().await?;
+    let mut tx = writer.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "UPDATE circuit_state SET consecutive_failures = 0, tripped_at_ms = NULL \
+         WHERE singleton = 1 AND tripped_at_ms <= ?",
+    )
+    .bind(db_int::<_, i64>(cutoff, "circuit expiry cutoff")?)
+    .execute(&mut *tx)
+    .await?;
+    let tripped = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM circuit_state WHERE singleton = 1 AND tripped_at_ms IS NOT NULL)",
+    ).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(tripped)
 }
 
 pub async fn record_success(config: &StowConfig) -> stow_types::error::Result<()> {
@@ -147,29 +161,18 @@ pub async fn trip(config: &StowConfig) -> stow_types::error::Result<()> {
 
 pub async fn record_failure(config: &StowConfig) -> stow_types::error::Result<()> {
     let connection = config.state_db_pool().await?;
-    let consecutive_failures = sqlx::query_scalar::<_, i64>(
-        "SELECT consecutive_failures \
-         FROM circuit_state \
-         WHERE singleton = 1",
-    )
-    .fetch_optional(&connection)
-    .await?
-    .unwrap_or(0)
-    .saturating_add(1);
-    let tripped_at_ms = if consecutive_failures >= i64::from(config.circuit_trip_threshold) {
-        Some(db_int::<_, i64>(now_millis(), "circuit trip timestamp")?)
-    } else {
-        None
-    };
+    let threshold = i64::from(config.circuit_trip_threshold);
+    let now = db_int::<_, i64>(now_millis(), "circuit trip timestamp")?;
     sqlx::query(
         "INSERT INTO circuit_state (singleton, consecutive_failures, tripped_at_ms) \
-         VALUES (1, ?, ?) \
+         VALUES (1, 1, CASE WHEN 1 >= ?1 THEN ?2 END) \
          ON CONFLICT(singleton) DO UPDATE SET \
-             consecutive_failures = excluded.consecutive_failures, \
-             tripped_at_ms = excluded.tripped_at_ms",
+             consecutive_failures = consecutive_failures + (consecutive_failures < ?3), \
+             tripped_at_ms = CASE WHEN consecutive_failures >= ?1 - 1 THEN ?2 END",
     )
-    .bind(consecutive_failures)
-    .bind(tripped_at_ms)
+    .bind(threshold)
+    .bind(now)
+    .bind(i64::MAX)
     .execute(&connection)
     .await?;
     Ok(())
@@ -237,9 +240,7 @@ mod tests {
     use crate::session_env::SessionEnv;
     use crate::state_db::StateDb;
 
-    #[tokio::test]
-    async fn expired_tripped_circuit_resets_via_write_pool() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
+    fn test_config(tempdir: &tempfile::TempDir) -> StowConfig {
         let env = SessionEnv::new(
             vec![
                 (
@@ -253,8 +254,55 @@ mod tests {
             ],
             tempdir.path().to_path_buf(),
         );
-        let mut config =
-            StowConfig::load_in(&env, StateDb::default()).expect("load test stow config");
+        StowConfig::load_in(&env, StateDb::default()).expect("load test stow config")
+    }
+
+    #[tokio::test]
+    async fn overlapping_failures_reach_the_threshold_and_saturate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(&dir);
+        config.circuit_trip_threshold = 2;
+        config.circuit_reset_after = Duration::from_mins(1);
+        tokio::try_join!(
+            super::record_failure(&config),
+            super::record_failure(&config)
+        )
+        .unwrap();
+        assert!(super::is_tripped(&config).await.unwrap());
+        assert!(super::reset_expired(&config, 0).await.unwrap());
+        let pool = config.state_db_pool().await.unwrap();
+        sqlx::query("UPDATE circuit_state SET consecutive_failures = ? WHERE singleton = 1")
+            .bind(i64::MAX)
+            .execute(&pool)
+            .await
+            .unwrap();
+        super::record_failure(&config).await.unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT consecutive_failures FROM circuit_state WHERE singleton = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, i64::MAX);
+        super::record_success(&config).await.unwrap();
+        super::record_failure(&config).await.unwrap();
+        assert!(!super::is_tripped(&config).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn first_failure_can_open_the_circuit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(&dir);
+        config.circuit_trip_threshold = 1;
+        config.circuit_reset_after = Duration::from_mins(1);
+        super::record_failure(&config).await.unwrap();
+        assert!(super::is_tripped(&config).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn expired_tripped_circuit_resets_via_write_pool() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(&tempdir);
         config.circuit_reset_after = Duration::ZERO;
 
         super::trip(&config).await.expect("trip circuit");
