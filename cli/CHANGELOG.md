@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.6](https://github.com/water-rs/stow/compare/stow-cli/v0.29.5...stow-cli/v0.29.6) - 2026-12-28
+
+### Fixed
+
+- *(cli)* stop build-script replay when output restoration fails
+
+### Other
+
+- Merge pull request #2440 from water-rs/fix/out-dir-rollback-2439
+
 ## [0.29.5](https://github.com/water-rs/stow/compare/stow-cli/v0.29.4...stow-cli/v0.29.5) - 2026-12-28
 
 ### Fixed
