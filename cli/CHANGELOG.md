@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.4](https://github.com/water-rs/stow/compare/stow-cli/v0.29.3...stow-cli/v0.29.4) - 2026-12-28
+
+### Fixed
+
+- *(cli)* lease the workspace placed by setup across cache changes
+- *(cli)* reap build-script sandboxes off daemon workers
+
 ## [0.29.3](https://github.com/water-rs/stow/compare/stow-cli/v0.29.2...stow-cli/v0.29.3) - 2026-12-28
 
 ### Fixed
