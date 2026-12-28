@@ -51,6 +51,8 @@ mod retire;
 #[cfg(windows)]
 pub mod scheduled_task;
 mod serve;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use serve::blocking;
 #[cfg(all(test, target_os = "linux"))]
 pub use serve::while_script_connected;
 pub mod session;

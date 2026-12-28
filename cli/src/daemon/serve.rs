@@ -460,8 +460,9 @@ async fn listen(
     bind(endpoint).await
 }
 
-/// Run `work` off the executor: it does file work.
-async fn blocking<T: Send + 'static>(
+/// Run synchronous daemon work off the reactor. Dropping the caller's
+/// handle leaves the job scheduled, including ordered sandbox cleanup.
+pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     tokio::task::spawn_blocking(work)
@@ -1570,22 +1571,36 @@ where
                 },
             };
             // The decision path's future is large and lives for one unit.
-            let build_script = matches!(request, WrapperRequest::BuildScriptPlan(_));
-            let answering = Box::pin(answer_and_book(
-                session,
-                session.in_flight(),
-                session.reports(),
-                &mut flight,
-                request,
-            ));
-            let answer = if build_script {
-                let Some(answer) =
+            let answer = if matches!(request, WrapperRequest::BuildScriptPlan(_)) {
+                // A cancelled script owns a live sandbox. Keep the entire plan
+                // movable so its destructor can run away from the reactor.
+                let owner = Arc::clone(session);
+                let answering = async move {
+                    let answer = answer_and_book(
+                        &owner,
+                        owner.in_flight(),
+                        owner.reports(),
+                        &mut flight,
+                        request,
+                    )
+                    .await;
+                    (answer, flight)
+                };
+                let Some((answer, remaining)) =
                     while_script_connected(stream, at, every, session.reports(), answering).await?
                 else {
                     return Ok(());
                 };
+                flight = remaining;
                 answer
             } else {
+                let answering = Box::pin(answer_and_book(
+                    session,
+                    session.in_flight(),
+                    session.reports(),
+                    &mut flight,
+                    request,
+                ));
                 working_meanwhile(stream, at, every, answering).await?
             };
             if let Some(events) = events.as_mut() {
@@ -1610,7 +1625,7 @@ pub async fn while_script_connected<S, T>(
     at: Negotiated,
     every: Duration,
     reports: &Reports,
-    work: impl std::future::Future<Output = T>,
+    work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Result<Option<T>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1619,25 +1634,39 @@ where
 
     let (mut read, mut write) = tokio::io::split(stream);
     let mut byte = [0];
-    tokio::select! {
-        biased;
-        () = reports.wait_closed() => Ok(None),
-        received = read.read(&mut byte) => {
-            match received {
-                Ok(0) => {}
-                Err(error) if super::protocol::is_peer_gone_io(&error) => {}
-                Err(error) => return Err(error.into()),
-                Ok(_) => {
-                    let rejection = Response::Rejected {
-                        reason: "unexpected request during build-script execution".to_owned(),
-                    };
-                    try_write_frame_async(&mut write, at, &rejection).await?;
+    let mut pending = Box::pin(work);
+    let result = async {
+        tokio::select! {
+            biased;
+            () = reports.wait_closed() => Ok(None),
+            received = read.read(&mut byte) => {
+                match received {
+                    Ok(0) => {}
+                    Err(error) if super::protocol::is_peer_gone_io(&error) => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => {
+                        let rejection = Response::Rejected {
+                            reason: "unexpected request during build-script execution".to_owned(),
+                        };
+                        try_write_frame_async(&mut write, at, &rejection).await?;
+                    }
                 }
+                Ok(None)
             }
-            Ok(None)
+            answer = work_with_heartbeats(&mut write, at, every, pending.as_mut()) => answer,
         }
-        answer = work_with_heartbeats(&mut write, at, every, work) => answer,
     }
+    .await;
+    if !matches!(result, Ok(Some(_))) {
+        // Wait for child reaping and OUT_DIR rollback before releasing this
+        // session. Dropping a plan on a Tokio worker stalls unrelated sockets.
+        blocking(move || {
+            drop(pending);
+            Ok(())
+        })
+        .await?;
+    }
+    result
 }
 
 /// Send `Response::Working` four times per wrapper answer timeout so one
@@ -3385,6 +3414,66 @@ mod tests {
         }
         let other = std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt");
         assert!(!crate::daemon::protocol::is_peer_gone_io(&other));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_script_reaps_off_the_worker_before_returning() {
+        struct Reaper {
+            started: Option<tokio::sync::oneshot::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        impl Drop for Reaper {
+            fn drop(&mut self) {
+                self.started
+                    .take()
+                    .expect("sender")
+                    .send(())
+                    .expect("observer");
+                self.release
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("unrelated request must run");
+            }
+        }
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let (release, receive) = std::sync::mpsc::channel();
+        let cleanup = Reaper {
+            started: Some(started),
+            release: receive,
+        };
+        let (mut daemon, wrapper) = tokio::io::duplex(64);
+        let reports = Reports::default();
+        let serving = super::while_script_connected(
+            &mut daemon,
+            Negotiated::for_tests(),
+            Duration::from_secs(1),
+            &reports,
+            async move {
+                let _cleanup = cleanup;
+                std::future::pending::<()>().await;
+            },
+        );
+        tokio::pin!(serving);
+        assert!(futures_util::poll!(&mut serving).is_pending());
+        drop(wrapper);
+        tokio::select! {
+            result = &mut serving => panic!("cleanup returned early: {result:?}"),
+            ready = wait => ready.expect("started reaping"),
+        }
+        let (mut other, _peer) = tokio::io::duplex(64);
+        let other_reports = Reports::default();
+        let answer = super::while_script_connected(
+            &mut other,
+            Negotiated::for_tests(),
+            Duration::from_secs(1),
+            &other_reports,
+            std::future::ready(()),
+        )
+        .await
+        .expect("unrelated script");
+        assert_eq!(answer, Some(()));
+        release.send(()).expect("reaper waiting");
+        assert!(serving.await.expect("cancel").is_none());
     }
 
     #[tokio::test]
