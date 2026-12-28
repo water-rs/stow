@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.3](https://github.com/water-rs/stow/compare/stow-cli/v0.29.2...stow-cli/v0.29.3) - 2026-12-28
+
+### Fixed
+
+- *(stow-cli)* read eviction dependencies through the WAL readers
+
+### Other
+
+- Merge pull request #2407 from water-rs/fix/fixture-build-paths
+- Merge pull request #2405 from water-rs/fix/leased-cleanup
+- Merge pull request #2404 from water-rs/fix/eviction-readers
+- *(stow-cli)* fetch the protected eviction graph one level at a time
+
 ## [0.29.2](https://github.com/water-rs/stow/compare/stow-cli/v0.29.1...stow-cli/v0.29.2) - 2026-12-27
 
 ### Fixed
