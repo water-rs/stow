@@ -53,8 +53,9 @@ const MAX_ATTEMPTS: u32 = 8;
 /// jittered by `±50%` so a fleet of jobs never retries in lockstep.
 const BASE_DELAY: Duration = Duration::from_millis(250);
 
-/// Ceiling on any single wait — the server hint and the local backoff are
-/// both capped here, so a hostile `Retry-After` cannot stall a publish.
+/// Bound a single registry wait, whether the peer sends a retry hint,
+/// withholds the response headers or stops sending the response body.
+/// Progress on a download renews the read deadline.
 const MAX_DELAY: Duration = Duration::from_secs(30);
 
 /// The default log filter of the operator tools (`stow-admin`, `stow-build`).
@@ -267,7 +268,7 @@ const fn is_write(method: &Method) -> bool {
     matches!(*method, Method::POST | Method::PUT | Method::PATCH)
 }
 
-/// How a registry client's transport treats connection setup.
+/// How a registry client treats connection setup and stalled reads.
 ///
 /// Publishing keeps the historical policy — no connect bound, connect
 /// failures retried — because its waits are the fleet's `429` backoff,
@@ -279,7 +280,7 @@ pub struct TransportPolicy {
     /// `reqwest`'s connect timeout — it covers the DNS lookup and the
     /// connect itself; `None` leaves the OS's own bound.
     pub connect_timeout: Option<Duration>,
-    /// Whether a connect/DNS failure retries like a `429` or `5xx`.
+    /// Whether a connect/DNS failure or timeout retries like a `429` or `5xx`.
     /// Every other transport failure keeps its retry either way.
     pub retry_connect_failures: bool,
 }
@@ -324,8 +325,15 @@ impl RegistryHttp {
     /// panics on it, the builder returns it — and a blocking task that
     /// cannot be joined.
     pub async fn new(transport: TransportPolicy) -> stow_types::error::Result<Self> {
+        Self::with_read_timeout(transport, MAX_DELAY).await
+    }
+
+    async fn with_read_timeout(
+        transport: TransportPolicy,
+        read_timeout: Duration,
+    ) -> stow_types::error::Result<Self> {
         let client = tokio::task::spawn_blocking(move || {
-            let mut builder = reqwest::Client::builder();
+            let mut builder = reqwest::Client::builder().read_timeout(read_timeout);
             if let Some(connect_timeout) = transport.connect_timeout {
                 builder = builder.connect_timeout(connect_timeout);
             }
@@ -405,15 +413,9 @@ impl RegistryHttp {
             let (status, headers, body) = match sent {
                 Ok(answer) => answer,
                 Err(error) => {
-                    // A connect or DNS failure answers reachability, not
-                    // congestion: a policy that declines to retry it
-                    // returns at once — the caller's circuit carries the
-                    // outage (stow#977). Every other transport failure
-                    // stays in the sweep. The timeout the policy sets is
-                    // the connect bound — this client has no request
-                    // timeout, so `is_timeout` can only be a connect
-                    // that outlived it, and reqwest's connect timeout
-                    // does not surface as `is_connect`.
+                    // Interactive builds hand an unreachable or stalled registry
+                    // to the circuit immediately. Publishers retry an incomplete
+                    // exchange with the same budget as any transport failure.
                     let retriable = self.transport.retry_connect_failures
                         || !(error.is_connect() || error.is_dns() || error.is_timeout());
                     let error = RegistryError::transport(what, &request.url, error);
@@ -1532,6 +1534,67 @@ mod tests {
             .expect("base")
             .session(&repository, &http);
         (session, http)
+    }
+
+    #[tokio::test]
+    async fn stalled_registry_reads_respect_transport_policy() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let idle = Duration::from_millis(300);
+        let interactive = TransportPolicy {
+            connect_timeout: Some(idle),
+            retry_connect_failures: false,
+        };
+        for policy in [interactive, TransportPolicy::PATIENT] {
+            let http = RegistryHttp::with_read_timeout(policy, idle).await.unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let request = super::SessionRequest::new(reqwest::Method::GET, url);
+            let server = async {
+                for attempt in 0..3 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    assert!(attempt == 0 || policy.retry_connect_failures);
+                    let mut request = [0; 1024];
+                    assert_ne!(stream.read(&mut request).await.unwrap(), 0);
+                    if attempt != 0 {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\na")
+                            .await
+                            .unwrap();
+                    }
+                    if attempt == 2 {
+                        // The full transfer takes longer than the read deadline.
+                        for byte in b"bcde" {
+                            tokio::time::sleep(idle / 3).await;
+                            stream.write_all(&[*byte]).await.unwrap();
+                        }
+                    } else {
+                        // The client must abandon the incomplete exchange. Closing
+                        // the server side would test an EOF retry instead.
+                        tokio::io::copy(&mut stream, &mut tokio::io::sink())
+                            .await
+                            .unwrap();
+                    }
+                }
+            };
+            let client = http.send("registry test", request, None);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::pin!(server);
+                if policy.retry_connect_failures {
+                    let (response, ()) = tokio::join!(client, server);
+                    assert_eq!(response.unwrap().body, b"abcde");
+                } else {
+                    tokio::select! {
+                        response = client => assert!(response.is_err_and(|error| error.is_transport())),
+                        () = &mut server => panic!("interactive transport retried stalled reads"),
+                    }
+                }
+            })
+            .await
+            .expect("registry exchange stalled");
+        }
     }
 
     /// Neither blob may wait for its sibling's response before starting.
