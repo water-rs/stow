@@ -185,8 +185,10 @@ pub(in crate::scheduler) struct Freed {
 /// holds, and, when that fails and at least `COMPACT_FLOOR` freed
 /// records wait, against the counts a compaction would leave; a merge
 /// that fits only the second way compacts the graph first
-/// ([`Self::compact`]). Admission therefore sees every byte a merge
-/// can reuse, and the graph's own compaction policy is unchanged:
+/// ([`Self::compact`]). Admission counts released node and edge
+/// storage as reusable. Keep the existing strings in
+/// this bound because a merge can immediately intern them again.
+/// The graph's own compaction policy is unchanged:
 /// each forced compaction drops at least `COMPACT_FLOOR` records and
 /// admits the merge that needed it.
 #[derive(Debug, Clone, Copy)]

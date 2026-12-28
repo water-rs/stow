@@ -795,8 +795,8 @@ impl Graph {
     }
 
     /// The ranges the next snapshot rewrites — always the meta row,
-    /// every dirty range, and the intern ranges the append-only
-    /// interner grew past its persisted watermark.
+    /// every dirty range, and the intern ranges appended since the
+    /// persisted watermark. Compaction renumbers both nodes and strings.
     #[must_use]
     pub fn snapshot_plan(&self) -> SnapshotPlan {
         let all = self.dirty.all;
@@ -804,7 +804,7 @@ impl Graph {
             u32::try_from(len.div_ceil(width as usize)).unwrap_or(u32::MAX)
         };
         let mut spans = vec![ChunkSpan::new(ChunkKind::Meta, 0)];
-        // Append-only: every range at or above the persisted watermark's
+        // Between compactions, every range at or above the persisted watermark's
         // range may hold new strings.
         let intern_from = if all {
             0

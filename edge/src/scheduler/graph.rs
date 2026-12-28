@@ -724,7 +724,7 @@ pub struct Graph {
     /// renumbered the arena.
     dirty: snapshot::Dirty,
     /// Interned strings the persisted chunks already cover — the
-    /// interner's only dirty mark, since it is append-only.
+    /// interner's only dirty mark, since it only appends between compactions.
     intern_committed: usize,
     /// Persisted `snapshot_chunks` sub-row count per span as of the
     /// last wake or committed snapshot: in memory only — an incremental
@@ -1656,6 +1656,7 @@ impl Graph {
             write += 1;
         }
         self.nodes.truncate(write);
+        self.intern.compact(&mut self.nodes);
         self.priorities = priorities;
         for ready in [&mut self.ready, &mut self.ready_macos] {
             *ready = std::mem::take(ready)
@@ -9483,6 +9484,8 @@ pub(super) mod tests {
         publish(&mut graph, "b");
         publish(&mut graph, "a");
         graph.compact();
+        assert_eq!(graph.intern.len(), 0);
+        assert_eq!(graph.intern.text_len(), 0);
         let report = graph.merge(&chain(), 1_000).expect("remerge");
         assert_eq!(
             (report.inserted, report.merged),
@@ -9494,6 +9497,7 @@ pub(super) mod tests {
         // Born published and unreferenced: nothing stays.
         graph.compact();
         assert_eq!(graph.sizes().0, 0);
+        assert_eq!(graph.intern.len(), 0);
     }
 
     #[test]
@@ -9504,6 +9508,8 @@ pub(super) mod tests {
         publish(&mut graph, "b");
         publish(&mut graph, "a");
         graph.compact();
+        let mut graph = round_trip(&graph);
+        assert_eq!(graph.intern.get("c"), None);
         // d depends on c, which published and was freed: it is rebuilt
         // from the tree as a published node and kept for d.
         let c = sub("c");
@@ -9566,8 +9572,8 @@ pub(super) mod tests {
 
     /// stow#1501: the records published nodes free count as room once
     /// a compaction would drop them. A merge that fits only that way
-    /// compacts first, and the compacted graph holds exactly the
-    /// figure the room was judged against.
+    /// compacts first. The estimate still reserves all existing strings
+    /// because the incoming tree may use any of them again.
     #[test]
     fn the_room_counts_what_a_compaction_would_reclaim() {
         let mut graph = Graph::default();
@@ -9634,7 +9640,14 @@ pub(super) mod tests {
         assert_eq!(room.take(&settings, growth), Ok(()));
         assert!(room.compact());
         graph.compact();
-        assert_eq!(graph.resident_bytes(), reusable);
+        assert!(graph.resident_bytes() < reusable);
+        let mut expected = Room::of(&graph).reusable_counts();
+        // All 1,200 names are unique. Only the shared version and
+        // feature list remain alongside the 8,800 surviving names.
+        assert_eq!(expected.strings, 8_802);
+        expected.strings += 1_200;
+        expected.text += (0..600).map(|n| 2 * format!("l{n}").len()).sum::<usize>();
+        assert_eq!(expected.bytes(), reusable);
         assert_eq!(graph.free_edges, 0);
     }
 
@@ -9691,6 +9704,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn compaction_reclaims_only_the_retired_identity_fields() {
+        let mut graph = Graph::default();
+        let mut old = single("shared", SubmissionSource::CacheMiss);
+        let mut current = old.clone();
+        current.nodes[0].version = CrateVersion::new(semver::Version::new(2, 0, 0));
+        current.nodes[0].task_id = minted_id(&current.nodes[0]);
+        old.nodes[0].features_json = FeaturesJson::from_sorted(vec!["extra".into()]).unwrap();
+        old.nodes[0].task_id = minted_id(&old.nodes[0]);
+        graph.merge(&old, 100).unwrap();
+        graph.merge(&current, 200).unwrap();
+        for instant in [300, 400] {
+            let ix = graph.node_ix(&old.nodes[0].task_id).unwrap();
+            graph.publish(ix);
+            graph.compact();
+            graph = round_trip(&graph);
+            assert_eq!(graph.intern.get("1.0.0"), None);
+            assert_eq!(graph.intern.get(&old.nodes[0].features_json.raw()), None);
+            let ix = graph.node_ix(&current.nodes[0].task_id).unwrap();
+            let node = graph.node(ix);
+            assert_eq!(graph.intern.at(node.crate_name), "shared");
+            assert_eq!(graph.intern.at(node.version), "2.0.0");
+            assert_eq!(graph.intern.at(node.features), "[]");
+            assert_eq!(graph.merge(&old, instant).unwrap().inserted, 1);
+            assert_eq!(graph.intern.len(), 5);
+            assert_pending_index(&graph);
+        }
+    }
+
+    #[test]
     fn sparse_state_survives_compaction_reload_and_slot_reuse() {
         let mut graph = Graph::default();
         for name in ["retired", "retained"] {
@@ -9710,7 +9752,13 @@ pub(super) mod tests {
         graph.compact();
         assert_eq!(graph.extras.capacity(), allocation);
         let mut restored = round_trip(&graph);
+        assert_eq!(restored.intern.get("retired"), None);
+        assert_eq!(restored.intern.len(), 3);
         let ix = restored.node_ix(&id("retained")).unwrap();
+        let node = restored.node(ix);
+        assert_eq!(restored.intern.get("retained"), Some(node.crate_name));
+        assert_eq!(restored.intern.get("1.0.0"), Some(node.version));
+        assert_eq!(restored.intern.get("[]"), Some(node.features));
         assert_eq!(restored.demand_of(ix), i64::MAX);
         assert_eq!(restored.generation_of(ix), 17);
         assert_eq!(restored.run_id_of(ix), 23);

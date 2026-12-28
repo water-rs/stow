@@ -226,6 +226,46 @@ impl Interner {
         id
     }
 
+    /// Drop strings whose last owner left the arena. The lookup table
+    /// already has a slot per old ID. Use it for the remap until the
+    /// retained strings have their new offsets and rebuild it in place.
+    pub(super) fn compact(&mut self, nodes: &mut super::Arena<super::Node>) {
+        let remap = &mut self.table.slots[..self.ends.len()];
+        remap.fill(EMPTY);
+        for node in &*nodes {
+            for id in [node.crate_name, node.version, node.features] {
+                remap[id as usize] = 0;
+            }
+        }
+
+        let mut bytes = std::mem::take(&mut self.text).into_bytes();
+        let mut start = 0;
+        let mut write = 0;
+        let mut kept = 0;
+        for (old, new) in remap.iter_mut().enumerate() {
+            let end = self.ends[old];
+            if *new != EMPTY {
+                if start != write {
+                    bytes.copy_within(start as usize..end as usize, write as usize);
+                }
+                write += end - start;
+                self.ends[kept] = write;
+                *new = u32::try_from(kept).expect("retained string ID fits u32");
+                kept += 1;
+            }
+            start = end;
+        }
+        bytes.truncate(write as usize);
+        self.text = String::from_utf8(bytes).expect("compaction copies whole strings");
+        self.ends.truncate(kept);
+        for node in nodes {
+            node.crate_name = remap[node.crate_name as usize];
+            node.version = remap[node.version as usize];
+            node.features = remap[node.features as usize];
+        }
+        self.index();
+    }
+
     /// The strings from `from` on, in id order.
     pub(super) fn iter_from(&self, from: usize) -> impl Iterator<Item = &str> {
         (from..self.ends.len()).map(|id| self.at(u32::try_from(id).expect("interner ids fit u32")))
