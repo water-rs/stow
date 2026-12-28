@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod inventory;
+
 use serde::{Deserialize, Serialize};
 use sigstore::cosign::payload::SimpleSigning;
 use stow_oci::verify::ReleaseIdentity;
