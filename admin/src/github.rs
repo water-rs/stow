@@ -829,11 +829,31 @@ impl CreatedRange {
     }
 }
 
-/// One range fetch's answer: the rows, or a pair of sub-windows when the
-/// range sits over the listing cap.
+/// A partial page stream is evidence to check against a fresh subdivision,
+/// never a source of rows for the final answer.
+struct Incomplete {
+    range: CreatedRange,
+    declared: usize,
+    observed: Vec<u64>,
+    reason: &'static str,
+}
+
+impl Incomplete {
+    fn error(&self) -> stow_types::error::Error {
+        stow_error!(
+            "runs listing declared {} rows but {} after {} distinct IDs in {}",
+            self.declared,
+            self.reason,
+            self.observed.len(),
+            self.range.query()
+        )
+    }
+}
+
 enum RangeOutcome<Row> {
-    Rows(Vec<Row>),
+    Rows(BTreeMap<u64, Row>),
     Split(CreatedRange, CreatedRange),
+    Incomplete(Incomplete),
 }
 
 /// Every run in `range` matching `filters` — read pages until exhausted;
@@ -850,9 +870,11 @@ where
     F: Fn(String) -> Fut + Sync,
     Fut: std::future::Future<Output = stow_types::error::Result<RunsPage<Row>>> + Send,
 {
+    // Maximum per_page accepted by the Actions workflow runs endpoint.
+    const PAGE_SIZE: usize = 100;
     let page_path = |page: u32| {
         format!(
-            "actions/workflows/{workflow}/runs?{filters}&created={}&per_page=100&page={page}",
+            "actions/workflows/{workflow}/runs?{filters}&created={}&per_page={PAGE_SIZE}&page={page}",
             range.query()
         )
     };
@@ -866,7 +888,7 @@ where
         };
         return Ok(RangeOutcome::Split(a, b));
     }
-    let limit = usize::try_from(first.total_count).expect("total_count <= 1000");
+    let mut limit = usize::try_from(first.total_count).expect("total_count <= 1000");
     // The declared count is proven on DISTINCT run ids — a filtered
     // listing's rows mutate between pages, so a page can repeat ids the
     // previous page already served; Vec length reaching the declared
@@ -880,31 +902,36 @@ where
     while rows.len() < limit {
         page += 1;
         let next = fetch(page_path(page)).await?;
-        // The listing declared `total_count` rows but the page stream
-        // ended early — an inconsistent page, which must surface,
-        // never complete silently.
-        if next.workflow_runs.is_empty() {
-            return Err(stow_error!(
-                "runs listing declared {} rows but page {page} came back empty after {} — window cannot complete",
-                first.total_count,
-                rows.len()
-            ));
-        }
         let seen = rows.len();
+        let count = next.workflow_runs.len();
         rows.extend(
             next.workflow_runs
                 .into_iter()
                 .map(|row| (row.run_id(), row)),
         );
-        if rows.len() == seen {
-            return Err(stow_error!(
-                "runs listing declared {} rows but page {page} repeated already-seen ids at {} — window cannot complete",
-                first.total_count,
-                rows.len()
-            ));
+        // Runs may finish while we page. Never stop at the old, lower
+        // count or read past the API cap if the filtered window grew.
+        limit = limit.max(
+            usize::try_from(next.total_count)
+                .map_err(|_| stow_error!("run count exceeds usize"))?,
+        );
+        if rows.len() == seen
+            || (count < PAGE_SIZE && rows.len() < limit)
+            || limit > RUNS_LISTING_CAP
+        {
+            return Ok(RangeOutcome::Incomplete(Incomplete {
+                range,
+                declared: limit,
+                reason: if seen == rows.len() && count > 0 {
+                    "a page repeated already-seen IDs"
+                } else {
+                    "pagination ended before the listing was complete"
+                },
+                observed: rows.into_keys().collect(),
+            }));
         }
     }
-    Ok(RangeOutcome::Rows(rows.into_values().collect()))
+    Ok(RangeOutcome::Rows(rows))
 }
 
 /// Enumerate every workflow-run row `filters` matches across the closed
@@ -924,8 +951,9 @@ where
 /// The captured `until` bounds the created-time horizon so runs created
 /// mid-read never join the answer — it does not freeze mutable row
 /// state: GitHub is not a snapshot, and rows changing status between
-/// pages can make a declared page count uncompletable, which surfaces
-/// as an error rather than a silently truncated listing.
+/// pages can leave holes. Re-read an incomplete window once as disjoint
+/// halves, requiring the new listing to cover every observed ID and
+/// the largest declared count. Persistent gaps fail the entire read.
 pub async fn runs_in_range<Row, F, Fut>(
     workflow: &str,
     filters: &str,
@@ -943,30 +971,47 @@ where
             "runs window starts after it ends: {since}..{until}"
         ));
     }
-    let mut pending: VecDeque<CreatedRange> = VecDeque::from([CreatedRange::new(since, until)]);
-    let mut runs: BTreeMap<u64, Row> = BTreeMap::new();
+    let mut pending = VecDeque::from([(CreatedRange::new(since, until), None::<usize>)]);
+    let mut runs = BTreeMap::new();
+    // Each failed window gets its own ID set. Rows outside it must
+    // never make up a shortfall. All reads share the same fan-out.
+    let mut checks: Vec<(Incomplete, BTreeMap<u64, Row>)> = Vec::new();
     while !pending.is_empty() {
         let outcomes = futures_util::stream::iter(
             pending
                 .drain(..pending.len().min(RANGE_READ_CONCURRENCY))
-                .map(|range| fetch_range(workflow, filters, range, &fetch)),
+                .map(|(range, check)| {
+                    let request = fetch_range(workflow, filters, range, &fetch);
+                    async move { (check, request.await) }
+                }),
         )
         .buffered(RANGE_READ_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
-        for outcome in outcomes {
+        for (check, outcome) in outcomes {
             match outcome? {
                 RangeOutcome::Rows(rows) => {
-                    for row in rows {
-                        runs.entry(row.run_id()).or_insert(row);
-                    }
+                    check
+                        .map_or(&mut runs, |index| &mut checks[index].1)
+                        .extend(rows);
                 }
-                RangeOutcome::Split(a, b) => {
-                    pending.push_back(a);
-                    pending.push_back(b);
+                RangeOutcome::Split(a, b) => pending.extend([(a, check), (b, check)]),
+                RangeOutcome::Incomplete(gap) => {
+                    let Some((a, b)) = gap.range.halves().filter(|_| check.is_none()) else {
+                        return Err(gap.error());
+                    };
+                    let index = checks.len();
+                    checks.push((gap, BTreeMap::new()));
+                    pending.extend([(a, Some(index)), (b, Some(index))]);
                 }
             }
         }
+    }
+    for (gap, rows) in checks {
+        if rows.len() < gap.declared || gap.observed.iter().any(|id| !rows.contains_key(id)) {
+            return Err(gap.error());
+        }
+        runs.extend(rows);
     }
     Ok(runs.into_values().collect())
 }
@@ -1172,6 +1217,71 @@ mod tests {
             .expect("enumerated");
         assert_eq!(ids, vec![7, 9, 11]);
         assert_eq!(api.queries().len(), 1);
+    }
+
+    /// A page boundary moves during the watchdog scan. The two smaller
+    /// creation windows give complete, independently paged answers.
+    #[tokio::test]
+    async fn moving_pages_require_full_coverage_of_the_original_listing() {
+        for replacement in [None, Some(9999)] {
+            let api = FakeRuns::new((0..988_i64).map(|i| (i, i.cast_unsigned())).collect());
+            let whole = CreatedRange::new(at(0), at(987)).query();
+            let rows = runs_in_range(
+                "build-crate.yml",
+                "status=completed",
+                at(0),
+                at(987),
+                |path| {
+                    let mut page = api.page(&path);
+                    if path.contains(&whole) && path.ends_with("&page=10") {
+                        page.workflow_runs.truncate(79);
+                    } else if !path.contains(&whole)
+                        && let Some(id) = replacement
+                    {
+                        for row in &mut page.workflow_runs {
+                            if row.id == 0 {
+                                row.id = id;
+                            }
+                        }
+                    }
+                    std::future::ready(Ok(page))
+                },
+            )
+            .await;
+            if replacement.is_some() {
+                assert!(
+                    rows.expect_err("a different ID cannot fill the gap")
+                        .to_string()
+                        .contains("declared 988")
+                );
+            } else {
+                assert!(rows.unwrap().into_iter().map(|r| r.id).eq(0..988));
+            }
+            assert!(!api.queries().iter().any(|q| q.ends_with("&page=11")));
+            assert!(api.queries().iter().all(|q| q.contains("status=completed")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_growing_filter_cannot_finish_at_the_first_page_count() {
+        let api = FakeRuns::new((0..201_i64).map(|i| (i, i.cast_unsigned())).collect());
+        let rows = runs_in_range(
+            "build-crate.yml",
+            "status=failure",
+            at(0),
+            at(200),
+            |path| {
+                let mut page = api.page(&path);
+                if path.ends_with("&page=1") {
+                    page.total_count = 200;
+                }
+                std::future::ready(Ok(page))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(rows.into_iter().map(|r| r.id).eq(0..201));
+        assert_eq!(api.queries().len(), 3);
     }
 
     /// The listing declares rows it never serves — a truncated stream
