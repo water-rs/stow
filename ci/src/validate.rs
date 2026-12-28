@@ -1402,14 +1402,26 @@ pub mod tests {
         };
         validate_plan(&task, &task, &[], &closure, &[], &[], &programs)
             .expect("completed host macro needs no downloadable bundle");
-        let remote = stow_types::records::BuildRecords::default();
-        let local = stow_types::records::BuildRecords {
-            local_programs: programs.completed.clone(),
+        let remote = stow_types::records::BuildRecords {
+            rustc_full_version: Some(format!(
+                "rustc {} (aaaaaaaaa 2026-08-17)",
+                task.rustc_version
+            )),
             ..Default::default()
         };
-        assert!(crate::repack::can_repack([&remote]));
-        assert!(!crate::repack::can_repack([&local, &remote]));
-        assert!(!crate::repack::can_repack([&remote, &local]));
+        let local = stow_types::records::BuildRecords {
+            local_programs: programs.completed.clone(),
+            ..remote.clone()
+        };
+        assert!(crate::repack::can_repack(&task.rustc_version, [&remote]));
+        assert!(!crate::repack::can_repack(
+            &task.rustc_version,
+            [&local, &remote]
+        ));
+        assert!(!crate::repack::can_repack(
+            &task.rustc_version,
+            [&remote, &local]
+        ));
         programs.completed[0].unit_shape.side = UnitSide::Target;
         assert!(
             validate_plan(&task, &task, &[], &closure, &[], &[], &programs)

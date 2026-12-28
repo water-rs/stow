@@ -390,17 +390,8 @@ fn marker_matches_build(
     current_full_version: &str,
     current_provisional: bool,
 ) -> bool {
-    if records.provisional != current_provisional {
-        return false;
-    }
-    // Records published before `rustc_full_version` existed can only match
-    // non-provisional builds; provisional builds always record full version.
-    records
-        .rustc_full_version
-        .as_deref()
-        .map_or(!current_provisional, |recorded| {
-            recorded == current_full_version
-        })
+    records.provisional == current_provisional
+        && records.rustc_full_version.as_deref() == Some(current_full_version)
 }
 
 /// An incomplete marker can still prove individual surviving outputs.
@@ -552,9 +543,7 @@ async fn marker_covers_slice(
     .await?;
     let index = stow_types::index::ArtifactIndex::decode(&slice.bytes)
         .map_err(|error| stow_types::stow_error!("decode index {tag}: {error}"))?;
-    if index.header.provisional
-        && index.header.rustc_full_version.as_deref() != Some(current_full_version)
-    {
+    if index.header.rustc_full_version.as_deref() != Some(current_full_version) {
         return Ok(false);
     }
     marker_supplies_missing_keys(task, records, &index, channel)
@@ -801,10 +790,8 @@ async fn validated_build_output<
     // vouching for it — the publisher pulls the slices itself rather than
     // trusting the untrusted job's copy. The publisher's own phase graph
     // decides whether to check for missing scripts, even with zero claims.
-    let previous = previous.filter(|prior| {
-        prior.rustc_full_version.as_deref() == Some(&verified.full_version)
-            && prior.provisional == provisional
-    });
+    let previous =
+        previous.filter(|prior| marker_matches_build(prior, &verified.full_version, provisional));
     let owner = closure.own_shapes().has_script() || previous.is_some();
     let (config, index_slices) = if !owner
         && output.consumed.is_empty()
@@ -1236,6 +1223,16 @@ mod tests {
 
     #[test]
     fn marker_rejects_mismatched_compiler_commit_or_provisional_state() {
+        let compiler = "rustc 1.99.0 (aaaaaaaaa 2026-08-17)";
+        let mut live = stow_types::records::BuildRecords::default();
+        assert!(!super::marker_matches_build(&live, compiler, false));
+        live.rustc_full_version = Some(compiler.into());
+        assert!(super::marker_matches_build(&live, compiler, false));
+        assert!(!super::marker_matches_build(
+            &live,
+            "rustc 1.99.0 (bbbbbbbbb 2026-08-19)",
+            false
+        ));
         let prerelease_a = stow_types::records::BuildRecords {
             local_build: None,
             artifacts: Vec::new(),

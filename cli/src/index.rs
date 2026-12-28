@@ -275,8 +275,7 @@ impl SliceIndex {
             .max_by_key(|row| &row.bundle_digest))
     }
 
-    /// Whether this verified public index slice's `rustc_full_version` (when
-    /// present) matches `local_full_version` (`stow#1878`).
+    /// Whether this verified public index slice names the exact local compiler.
     pub(crate) fn matches_toolchain(&self, local_full_version: &str) -> bool {
         crate::index_slice_matches_toolchain(&self.slice.index.header, local_full_version)
     }

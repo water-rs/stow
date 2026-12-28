@@ -386,10 +386,16 @@ pub fn stored_entries_in_tiers(cache_dir: &Path, tiers: &[&str]) -> Vec<StoredEn
         })
 }
 
-/// The `(host triple, release)` of the `rustc` on `PATH` — the same
-/// probe the builds' wrapper answers these facts with.
-#[allow(dead_code)] // only the local-only fixtures seed an index
-pub fn rustc_host_and_release() -> (String, String) {
+/// Compiler facts for slices consumed by the test build.
+#[allow(dead_code)]
+pub struct Compiler {
+    pub host: String,
+    pub release: String,
+    pub full: String,
+}
+
+#[allow(dead_code)]
+pub fn compiler() -> Compiler {
     let output = Command::new("rustc")
         .arg("-vV")
         .output()
@@ -406,7 +412,11 @@ pub fn rustc_host_and_release() -> (String, String) {
             .unwrap_or_else(|| panic!("rustc -vV output is missing {name}"))
             .to_owned()
     };
-    (field("host"), field("release"))
+    Compiler {
+        host: field("host"),
+        release: field("release"),
+        full: vv.lines().next().expect("rustc version line").to_owned(),
+    }
 }
 
 /// A package as cargo resolves it for a project: the version and the
@@ -487,8 +497,6 @@ pub fn resolved_packages(
 pub fn seed_index_slice(
     registry: &str,
     cache_dir: &Path,
-    target: &str,
-    rustc_version: &str,
     entries: &[StoredEntry],
     resolved: &std::collections::BTreeMap<String, ResolvedPackage>,
 ) {
@@ -499,6 +507,7 @@ pub fn seed_index_slice(
     use stow_types::index::{
         ARTIFACT_INDEX_FORMAT_VERSION, ArtifactIndex, ArtifactIndexHeader, ArtifactIndexRow,
     };
+    let compiler = compiler();
     let rows: Vec<ArtifactIndexRow> = entries
         .iter()
         .map(|entry| {
@@ -544,10 +553,9 @@ pub fn seed_index_slice(
         outputs: stow_types::index::TaskOutputs::default(),
         header: ArtifactIndexHeader {
             format_version: ARTIFACT_INDEX_FORMAT_VERSION,
-            target: TargetTriple::parse(target.to_owned()).expect("target"),
-            rustc_version: WireRustcVersion::parse(rustc_version.to_owned())
-                .expect("rustc version"),
-            rustc_full_version: None,
+            target: TargetTriple::parse(compiler.host).expect("target"),
+            rustc_version: WireRustcVersion::parse(compiler.release).expect("rustc version"),
+            rustc_full_version: Some(compiler.full),
             provisional: false,
             generated_at: "2026-01-01T00:00:00Z".to_owned(),
             generation: 1,

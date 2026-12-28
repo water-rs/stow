@@ -323,7 +323,7 @@ publish_slices() {
     isolated_env \
         "$BIN/stow-admin" index export \
         --out-dir "$WORK_DIR/index-export" \
-        --rustc-version "$RUSTC_VERSION" \
+        --rustc-version "$RUSTC_VERSION" --rustc-full-version "$RUSTC_FULL_VERSION" \
         >"$LOG_DIR/index-export-$tag.log" 2>&1 \
         || die "stow-admin index export failed — see $LOG_DIR/index-export-$tag.log"
     # Publish the pass in two phases (`index.*` host-first, then `folded.*`)
@@ -469,8 +469,9 @@ if ! RUSTUP_TOOLCHAIN="$RUSTC_VERSION" rustc --version >/dev/null 2>&1; then
     rustup toolchain install --profile minimal "$RUSTC_VERSION" \
         || die "could not install rustup toolchain '$RUSTC_VERSION'"
 fi
-resolved="$(RUSTUP_TOOLCHAIN="$RUSTC_VERSION" rustc --version | awk '{print $2}')" \
+RUSTC_FULL_VERSION="$(RUSTUP_TOOLCHAIN="$RUSTC_VERSION" rustc --version)" \
     || die "rustup cannot resolve toolchain '$RUSTC_VERSION' (run under a release toolchain)"
+resolved="$(awk '{print $2}' <<< "$RUSTC_FULL_VERSION")"
 [ "$resolved" = "$RUSTC_VERSION" ] \
     || die "RUSTUP_TOOLCHAIN=$RUSTC_VERSION resolved to rustc $resolved, expected $RUSTC_VERSION"
 
