@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.5](https://github.com/water-rs/stow/compare/v0.33.4...v0.33.5) - 2026-12-28
+
+### Fixed
+
+- *(stow-build)* attribute registry diagnostics to the reporting package
+- *(stow-admin)* verify incomplete Actions listings in smaller creation windows
+
+### Other
+
+- *(stow-build)* keep the replay decision with diagnostic attribution
+- *(stow-admin)* synchronize loopback delays with client body reads
+
 ## [0.33.4](https://github.com/water-rs/stow/compare/v0.33.3...v0.33.4) - 2026-12-28
 
 ### Fixed
