@@ -25,7 +25,7 @@ use crate::fetch::{ArtifactBundle, FetchRequest, SemanticFetchRequest, bundle_fi
 use crate::file_lock::FileLock;
 use crate::inject::parsed_with_stable_identity;
 use crate::rustc_args::ParsedRustcArgs;
-use crate::state_db::{CacheTier, db_int, now_millis};
+use crate::state_db::{CacheTier, DbPools, db_int, now_millis};
 
 const BUNDLES_DIR: &str = "bundles";
 const CC_DIR: &str = "cc";
@@ -1341,11 +1341,10 @@ pub async fn store_downloaded_bundle_with_marker(
     let (version_dir, entry_relative_dir, entry_dir) =
         prepare_downloaded_bundle_entry_paths(config, tier, &request).await?;
     let cache_key = cache_key_owned(&request);
-    let connection = config.tier_db_pool(tier).await?;
+    let db = config.state_db.tier_pools(&config.cache_dir, tier).await?;
 
     let write_lease = acquire_entry_exclusive_lock_async(&version_dir, &cache_key).await?;
-    let existing =
-        load_artifact_cache_entry(&connection, &request.rustc_version, &cache_key).await?;
+    let existing = load_artifact_cache_entry(&db.read, &request.rustc_version, &cache_key).await?;
 
     // A remote row whose directory exists already serves this identity: a
     // further bundle of the same compile key merges its original-named
@@ -1357,7 +1356,7 @@ pub async fn store_downloaded_bundle_with_marker(
     {
         let merged = merge_downloaded_bundle_into_entry(
             config,
-            &connection,
+            &db,
             &request,
             &bundle,
             &entry,
@@ -1389,7 +1388,7 @@ pub async fn store_downloaded_bundle_with_marker(
     .wrap_err("join store_downloaded_bundle file task")??;
 
     replace_artifact_cache_metadata_with_marker(
-        &connection,
+        &db.write,
         &request.rustc_version,
         &cache_key,
         &path_to_string(&entry_relative_dir)?,
@@ -1506,7 +1505,11 @@ pub async fn commit_staged_prefetched_bundles(
     if staged_batch.is_empty() {
         return Vec::new();
     }
-    let connection = match config.tier_db_pool(CacheTier::CratesIo).await {
+    let db = match config
+        .state_db
+        .tier_pools(&config.cache_dir, CacheTier::CratesIo)
+        .await
+    {
         Ok(pool) => pool,
         Err(error) => {
             let message = error.to_string();
@@ -1536,7 +1539,7 @@ pub async fn commit_staged_prefetched_bundles(
 
     if !fresh.is_empty() {
         let now = now_millis();
-        match commit_fresh_prefetch_transaction(&connection, &fresh, now).await {
+        match commit_fresh_prefetch_transaction(&db.write, &fresh, now).await {
             Ok(()) => {
                 for item in fresh {
                     drop(item.write_lease);
@@ -1553,7 +1556,7 @@ pub async fn commit_staged_prefetched_bundles(
                 );
                 for item in fresh {
                     let key = item.cache_key.clone();
-                    let result = commit_single_fresh_prefetch(&connection, &item, now).await;
+                    let result = commit_single_fresh_prefetch(&db.write, &item, now).await;
                     drop(item.write_lease);
                     outcomes.push((key, result));
                 }
@@ -1563,7 +1566,7 @@ pub async fn commit_staged_prefetched_bundles(
 
     for item in merge_or_orphan {
         let key = item.cache_key.clone();
-        let result = commit_existing_prefetch_entry(config, &connection, item).await;
+        let result = commit_existing_prefetch_entry(config, &db, item).await;
         outcomes.push((key, result));
     }
 
@@ -1651,11 +1654,11 @@ async fn same_download(dir: &Path, bundle: &ArtifactBundle) -> stow_types::error
 
 async fn commit_existing_prefetch_entry(
     config: &StowConfig,
-    connection: &sqlx::SqlitePool,
+    db: &DbPools,
     item: StagedPrefetchBundle,
 ) -> stow_types::error::Result<()> {
     let existing =
-        load_artifact_cache_entry(connection, &item.request.rustc_version, &item.cache_key).await?;
+        load_artifact_cache_entry(&db.read, &item.request.rustc_version, &item.cache_key).await?;
     let marker = TrustMarker {
         version: item.marker_version,
         policy: &item.marker_policy,
@@ -1664,7 +1667,7 @@ async fn commit_existing_prefetch_entry(
         && same_download(&item.entry_dir, &item.bundle).await?
     {
         let recorded =
-            load_artifact_outputs(connection, &item.request.rustc_version, &item.cache_key).await?;
+            load_artifact_outputs(&db.read, &item.request.rustc_version, &item.cache_key).await?;
         let merge = tokio::task::spawn_blocking({
             let entry_dir = item.entry_dir.clone();
             let bundle = item.bundle.clone();
@@ -1674,7 +1677,7 @@ async fn commit_existing_prefetch_entry(
         .await
         .wrap_err("join prefetch merge task")??;
         merge_artifact_cache_outputs(
-            connection,
+            &db.write,
             &item.request.rustc_version,
             &item.cache_key,
             &merge.added_outputs,
@@ -1683,7 +1686,7 @@ async fn commit_existing_prefetch_entry(
         )
         .await?;
         update_trust_marker_columns(
-            connection,
+            &db.write,
             &item.request.rustc_version,
             &item.cache_key,
             marker,
@@ -1708,7 +1711,7 @@ async fn commit_existing_prefetch_entry(
     .wrap_err("join prefetch orphan rewrite task")??;
     let relative_dir = path_to_string(&item.entry_relative_dir)?;
     replace_artifact_cache_metadata_with_marker(
-        connection,
+        &db.write,
         &item.request.rustc_version,
         &item.cache_key,
         &relative_dir,
@@ -1748,7 +1751,11 @@ pub async fn retire_superseded_local_crates_io_entry(
     if served.tier != CacheTier::CratesIo {
         return;
     }
-    let Ok(Some(pool)) = config.existing_tier_db_pool(CacheTier::LocalCratesIo).await else {
+    let Ok(Some(db)) = config
+        .state_db
+        .existing_tier_pools(&config.cache_dir, CacheTier::LocalCratesIo)
+        .await
+    else {
         return;
     };
     let Ok(profile_json) = serde_json::to_string(&served.profile) else {
@@ -1778,7 +1785,7 @@ pub async fn retire_superseded_local_crates_io_entry(
     .bind(&kind_json)
     .bind(&crate_types_json)
     .bind(&env_deps_json)
-    .fetch_all(&pool)
+    .fetch_all(&db.read)
     .await
     {
         Ok(rows) => rows,
@@ -1805,13 +1812,8 @@ pub async fn retire_superseded_local_crates_io_entry(
             continue;
         }
         // A local writer may have replaced the selected variant since the query.
-        if let Err(error) = remove_cached_bundle_locked(
-            &pool,
-            &version_dir,
-            rustc_version,
-            &cache_key,
-            None,
-            |row| {
+        if let Err(error) =
+            remove_cached_bundle_locked(&db, &version_dir, rustc_version, &cache_key, None, |row| {
                 row.target == target
                     && row.c_metadata == c_metadata
                     && row.profile_json == profile_json
@@ -1819,9 +1821,8 @@ pub async fn retire_superseded_local_crates_io_entry(
                     && row.crate_types_json == crate_types_json
                     && row.env_deps_json == env_deps_json
                     && covered(&row.emit_json)
-            },
-        )
-        .await
+            })
+            .await
         {
             tracing::debug!(
                 %error,
@@ -1894,7 +1895,7 @@ fn cached_bundle_for_entry(
 #[allow(clippy::too_many_arguments)]
 async fn merge_downloaded_bundle_into_entry(
     config: &StowConfig,
-    connection: &sqlx::SqlitePool,
+    db: &DbPools,
     request: &OwnedFetchRequest,
     bundle: &ArtifactBundle,
     entry: &ArtifactCacheEntryRow,
@@ -1905,7 +1906,7 @@ async fn merge_downloaded_bundle_into_entry(
     let tier = CacheTier::CratesIo;
     let version_dir = config.tier_version_dir(tier, &request.rustc_version);
     let cache_key = cache_key_owned(request);
-    let recorded = load_artifact_outputs(connection, &request.rustc_version, &cache_key).await?;
+    let recorded = load_artifact_outputs(&db.read, &request.rustc_version, &cache_key).await?;
     let merge = tokio::task::spawn_blocking({
         let entry_dir = entry_dir.clone();
         let bundle = bundle.clone();
@@ -1915,7 +1916,7 @@ async fn merge_downloaded_bundle_into_entry(
     .await
     .wrap_err("join store_downloaded_bundle merge task")??;
     merge_artifact_cache_outputs(
-        connection,
+        &db.write,
         &request.rustc_version,
         &cache_key,
         &merge.added_outputs,
@@ -1924,7 +1925,7 @@ async fn merge_downloaded_bundle_into_entry(
     )
     .await?;
     if let Some(marker) = trust_marker {
-        update_trust_marker_columns(connection, &request.rustc_version, &cache_key, marker).await?;
+        update_trust_marker_columns(&db.write, &request.rustc_version, &cache_key, marker).await?;
     }
     drop(write_lease);
     let lease_lock = tokio::task::spawn_blocking({
@@ -2435,10 +2436,10 @@ pub async fn store_local_build_outputs(
 
     let entry_dir = version_dir.join(&entry_relative_dir);
     ensure_entry_parent_dir(&entry_dir).await?;
-    let connection = config.tier_db_pool(tier).await?;
+    let db = config.state_db.tier_pools(&config.cache_dir, tier).await?;
 
     let write_lease = acquire_entry_exclusive_lock_async(&version_dir, &cache_key).await?;
-    let existing = load_artifact_cache_entry(&connection, &build.rustc_version, &cache_key).await?;
+    let existing = load_artifact_cache_entry(&db.read, &build.rustc_version, &cache_key).await?;
     if let Some(entry) = existing.as_ref() {
         let _ = ArtifactProvenance::from_column(&entry.provenance)?;
         if !build.replace_existing && entry_dir.exists() {
@@ -2474,7 +2475,7 @@ pub async fn store_local_build_outputs(
     .wrap_err("join store_local_build_outputs file task")??;
 
     record_local_entry_metadata(
-        &connection,
+        &db.write,
         parsed,
         build,
         &cache_key,
@@ -2737,10 +2738,13 @@ pub async fn install_staged_bucket_entry(
                 entry_parent.display()
             )
         })?;
-    let connection = config.tier_db_pool(input.tier).await?;
+    let db = config
+        .state_db
+        .tier_pools(&config.cache_dir, input.tier)
+        .await?;
     let write_lease = acquire_entry_exclusive_lock_async(&version_dir, &cache_key).await?;
 
-    let existing = load_artifact_cache_entry(&connection, input.rustc_version, &cache_key).await?;
+    let existing = load_artifact_cache_entry(&db.read, input.rustc_version, &cache_key).await?;
     let installed_now = if existing.is_some() && entry_dir.exists() {
         drop(staged);
         false
@@ -2762,7 +2766,7 @@ pub async fn install_staged_bucket_entry(
         })
         .await
         .wrap_err("join bucket artifact install task")??;
-        record_bucket_entry_metadata(&connection, &cache_key, &entry_relative_dir, input).await?;
+        record_bucket_entry_metadata(&db.write, &cache_key, &entry_relative_dir, input).await?;
         true
     };
     drop(write_lease);
@@ -3573,18 +3577,17 @@ async fn remove_cached_bundle(
     let cache_key = cache_key(request);
     let rustc_version = request.rustc_version.to_owned();
     for tier in CacheTier::ALL {
-        let Some(connection) = config.existing_tier_db_pool(tier).await? else {
+        let Some(db) = config
+            .state_db
+            .existing_tier_pools(&config.cache_dir, tier)
+            .await?
+        else {
             continue;
         };
         let version_dir = config.tier_version_dir(tier, &rustc_version);
-        remove_cached_bundle_locked(
-            &connection,
-            &version_dir,
-            &rustc_version,
-            &cache_key,
-            None,
-            |_| true,
-        )
+        remove_cached_bundle_locked(&db, &version_dir, &rustc_version, &cache_key, None, |_| {
+            true
+        })
         .await?;
     }
     Ok(())
@@ -3611,12 +3614,16 @@ pub async fn remove_loaded_bundle_entry(
         .await
         .wrap_err("join rejected directory lookup")??;
     drop(lease);
-    let Some(connection) = config.existing_tier_db_pool(tier).await? else {
+    let Some(db) = config
+        .state_db
+        .existing_tier_pools(&config.cache_dir, tier)
+        .await?
+    else {
         return Ok(());
     };
     let version_dir = config.tier_version_dir(tier, &rustc_version);
     remove_cached_bundle_locked(
-        &connection,
+        &db,
         &version_dir,
         &rustc_version,
         &cache_key,
@@ -4482,7 +4489,7 @@ pub fn sha256_open_file(file: &std::fs::File) -> std::io::Result<(String, u64)> 
 }
 
 async fn remove_cached_bundle_locked(
-    connection: &sqlx::SqlitePool,
+    db: &DbPools,
     version_dir: &Path,
     rustc_version: &str,
     cache_key: &str,
@@ -4505,7 +4512,7 @@ async fn remove_cached_bundle_locked(
             "artifact cache entry {cache_key} is in use by another stow process"
         ));
     };
-    let Some(entry) = load_artifact_cache_entry(connection, rustc_version, cache_key).await? else {
+    let Some(entry) = load_artifact_cache_entry(&db.read, rustc_version, cache_key).await? else {
         return Ok(());
     };
     if !matches(&entry) {
@@ -4523,7 +4530,7 @@ async fn remove_cached_bundle_locked(
             return Ok(());
         }
     }
-    delete_artifact_cache_entry(connection, rustc_version, cache_key).await?;
+    delete_artifact_cache_entry(&db.write, rustc_version, cache_key).await?;
     if entry_dir.exists() {
         tokio::task::spawn_blocking({
             let entry_dir = entry_dir.clone();
@@ -4693,7 +4700,7 @@ pub async fn evict_tier_to_max_bytes(
     tier: CacheTier,
     max_bytes: u64,
 ) -> stow_types::error::Result<()> {
-    let Some(pool) = config.existing_tier_db_pool(tier).await? else {
+    let Some(pool) = config.existing_tier_db_read_pool(tier).await? else {
         return Ok(());
     };
     let rustc_version: Option<String> =
@@ -8309,6 +8316,25 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn absent_entry_and_under_budget_tier_do_not_wait_for_writer() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let config = test_config(tempdir.path());
+        prepare_local_cache(&config, "1.91.1").await.unwrap();
+        let writer = config.tier_db_pool(CacheTier::CratesIo).await.unwrap();
+        let _busy = writer.acquire().await.unwrap();
+        let request = fetch_request("absent");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::try_join!(
+                super::remove_cached_bundle(&config, &request),
+                super::evict_tier_to_max_bytes(&config, CacheTier::CratesIo, u64::MAX),
+            )
+        })
+        .await
+        .expect("a read-only catalog pass waited for the writer")
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn rejected_installation_cannot_remove_a_same_key_replacement() {
         let tempdir = tempfile::tempdir().unwrap();
         let config = test_config(tempdir.path());
@@ -8327,14 +8353,16 @@ pub mod tests {
             .unwrap();
         let dir = winner.entry_dir.clone();
         let key = winner.cache_key.clone();
-        let pool = config.tier_db_pool(winner.tier).await.unwrap();
+        let db = config
+            .state_db
+            .tier_pools(&config.cache_dir, winner.tier)
+            .await
+            .unwrap();
         let version = config.tier_version_dir(winner.tier, "1.91.1");
         drop(winner);
-        super::remove_cached_bundle_locked(&pool, &version, "1.91.1", &key, Some(rejected), |_| {
-            true
-        })
-        .await
-        .unwrap();
+        super::remove_cached_bundle_locked(&db, &version, "1.91.1", &key, Some(rejected), |_| true)
+            .await
+            .unwrap();
         assert!(dir.exists());
         assert!(
             list_all_tier_entries(&config, "1.91.1")

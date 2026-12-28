@@ -99,7 +99,7 @@ pub async fn provision(
     // A state DB that cannot be opened is a cache miss, not a build
     // failure: the resolution is fully computable without it (stow#608).
     let pool = match stow_config {
-        Some(config) => match config.state_db_pool().await {
+        Some(config) => match config.state_db.host_pools(&config.cache_dir).await {
             Ok(pool) => Some(pool),
             Err(error) => {
                 tracing::warn!(error = %error, "link resolution cache unavailable, resolving without it");
@@ -158,14 +158,14 @@ async fn provision_resolved(
     config: cargo_config2::Config,
     ctx: &LinkResolutionContext<'_>,
     tools_dir: &Path,
-    pool: Option<&sqlx::SqlitePool>,
+    pool: Option<&crate::state_db::DbPools>,
 ) -> stow_types::error::Result<Vec<String>> {
     let cache = match pool {
         Some(_) => Some(LinkResolutionKey::compute(ctx).await?),
         None => None,
     };
     if let (Some(pool), Some(key)) = (pool, &cache) {
-        match cached_link_args(pool, key).await {
+        match cached_link_args(&pool.read, key).await {
             Ok(Some(args)) => return Ok(args),
             Ok(None) => {}
             Err(error) => {
@@ -254,7 +254,7 @@ async fn provision_resolved(
         .await
         .wrap_err("join link document digest task")?;
         if current == key.documents
-            && let Err(error) = record_link_args(pool, key, &args, &witnesses).await
+            && let Err(error) = record_link_args(&pool.write, key, &args, &witnesses).await
         {
             tracing::warn!(error = %error, "link resolution cache write failed; the next build re-probes");
         }
@@ -404,7 +404,11 @@ pub async fn warm_global_link_cache(
     let build_rustc = BuildRustc::from_cargo_config(&loaded);
     // A state DB that cannot be opened costs the warm record, never
     // the setup that already wrote the configuration (stow#608).
-    let pool = match stow_config.state_db_pool().await {
+    let pool = match stow_config
+        .state_db
+        .host_pools(&stow_config.cache_dir)
+        .await
+    {
         Ok(pool) => Some(pool),
         Err(error) => {
             tracing::warn!(error = %error, "link resolution cache unavailable, setup leaves it cold");
@@ -2358,7 +2362,7 @@ mod tests {
     async fn resolve_with_cache(
         fixture: &IsolatedProject,
         tools_dir: &Path,
-        pool: &sqlx::SqlitePool,
+        pool: &crate::state_db::DbPools,
     ) -> stow_types::error::Result<Vec<String>> {
         let vars = fixture_vars(fixture);
         let loaded = fixture.config();
@@ -2394,7 +2398,7 @@ mod tests {
         /// The mold install root handed to the resolution.
         tools_root: tempfile::TempDir,
         fixture: IsolatedProject,
-        pool: sqlx::SqlitePool,
+        pool: crate::state_db::DbPools,
         rustc_counter: PathBuf,
         cc_counter: PathBuf,
     }
@@ -2447,7 +2451,8 @@ mod tests {
         );
         let cache = tempfile::tempdir().expect("cache");
         let tools_root = tempfile::tempdir().expect("tools root");
-        let pool = crate::state_db::connect(cache.path())
+        let pool = crate::state_db::StateDb::default()
+            .host_pools(cache.path())
             .await
             .expect("state db");
         CountingFixture {
@@ -2483,9 +2488,14 @@ mod tests {
             "cold key runs the mold probe and the record-time witness query"
         );
 
-        let args = resolve_with_cache(&fx.fixture, fx.tools_root.path(), &fx.pool)
-            .await
-            .expect("second resolution");
+        let _busy = fx.pool.write.acquire().await.unwrap();
+        let args = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            resolve_with_cache(&fx.fixture, fx.tools_root.path(), &fx.pool),
+        )
+        .await
+        .expect("warm link resolution waited for the writer")
+        .expect("second resolution");
         assert_eq!(args, Vec::<String>::new());
         let cfg_after_second = counter_lines(&fx.rustc_counter)
             .into_iter()
@@ -2708,7 +2718,7 @@ mod tests {
             .expect("the default answer still resolves");
         assert_eq!(args, Vec::<String>::new());
         assert_eq!(
-            rows(&fx.pool).await,
+            rows(&fx.pool.read).await,
             0,
             "a cfg-unreadable answer is not recorded"
         );
@@ -2727,7 +2737,7 @@ mod tests {
                 > prints_before,
             "no row means the second call pays the cfg probe again"
         );
-        assert_eq!(rows(&fx.pool).await, 0, "still no row");
+        assert_eq!(rows(&fx.pool.read).await, 0, "still no row");
 
         // (b) the probes ran but the install failed: the driver finds no
         // `ld.mold`, `ensure_mold_install` errors out, and no row is
@@ -2747,7 +2757,7 @@ mod tests {
             .await
             .expect_err("the failed install fails the resolution");
         assert_eq!(
-            rows(&fx.pool).await,
+            rows(&fx.pool.read).await,
             0,
             "{error}: a failed resolution is never cached"
         );
@@ -2819,7 +2829,7 @@ mod tests {
         }
         let (witnesses_json,): (String,) =
             sqlx::query_as("SELECT witnesses_json FROM link_resolution_cache")
-                .fetch_one(&fx.pool)
+                .fetch_one(&fx.pool.read)
                 .await
                 .expect("recorded row");
         let witnesses: Vec<FileWitness> =
@@ -2843,7 +2853,7 @@ mod tests {
             .await
             .expect("cold resolution");
         sqlx::query("UPDATE link_resolution_cache SET created_at_ms = 0")
-            .execute(&fx.pool)
+            .execute(&fx.pool.write)
             .await
             .expect("age the row");
         let prints_before = counter_lines(&fx.rustc_counter)
@@ -2878,7 +2888,7 @@ mod tests {
             .await
             .expect("the new key resolves cold");
         let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM link_resolution_cache")
-            .fetch_one(&fx.pool)
+            .fetch_one(&fx.pool.read)
             .await
             .expect("count rows");
         assert_eq!(rows, 1, "recording the new key pruned the aged row");
