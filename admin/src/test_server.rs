@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,7 +21,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// One connection's service may not stall the server forever, and the
@@ -49,6 +50,7 @@ pub enum Step {
     /// A complete response with independently delayed headers and body.
     Delayed {
         header_delay: Duration,
+        body_started: Arc<Notify>,
         body_delay: Duration,
         body: &'static str,
     },
@@ -223,9 +225,9 @@ async fn run(
                         tx.try_send(CapturedRequest { head, body })
                             .expect("the request slot drains each connection");
                         match step {
-                            Step::Delayed { header_delay, body_delay, body } => {
+                            Step::Delayed { header_delay, body_started, body_delay, body } => {
                                 tokio::time::sleep(header_delay).await;
-                                delayed_body(body_delay, body)
+                                delayed_body(body_started, body_delay, body)
                             }
                             Step::Drop => Err(io::Error::new(
                                 io::ErrorKind::ConnectionAborted,
@@ -313,9 +315,16 @@ async fn run(
 /// `stall` agree on one response type.
 type ServedBody = http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>;
 
-fn delayed_body(delay: Duration, body: &'static str) -> io::Result<Response<ServedBody>> {
+fn delayed_body(
+    body_started: Arc<Notify>,
+    delay: Duration,
+    body: &'static str,
+) -> io::Result<Response<ServedBody>> {
     use http_body_util::BodyExt as _;
     let frames = futures_util::stream::once(async move {
+        // Hyper may poll the body before flushing headers. Let the client
+        // start its body timer before counting any of the scripted delay.
+        body_started.notified().await;
         tokio::time::sleep(delay).await;
         Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(Bytes::from_static(
             body.as_bytes(),

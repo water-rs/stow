@@ -597,6 +597,9 @@ pub struct RequestTimingMs {
     pub response: Option<f64>,
     /// Complete success-body consumption and overload scan.
     pub body: Option<f64>,
+    #[cfg(test)]
+    #[serde(skip)]
+    body_started: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 /// Fire one lane event and retain each completed request phase.
@@ -673,6 +676,10 @@ pub async fn fire_once(
         },
         Ok(response) => {
             let started = tokio::time::Instant::now();
+            #[cfg(test)]
+            if let Some(signal) = &timing.body_started {
+                signal.notify_one();
+            }
             let status = response.status().as_u16();
             let body = response.into_body().into_bytes().await;
             timing.body = Some(started.elapsed().as_secs_f64() * 1000.0);
@@ -957,6 +964,17 @@ mod tests {
         }
     }
 
+    fn observed_timing() -> (super::RequestTimingMs, std::sync::Arc<tokio::sync::Notify>) {
+        let signal = std::sync::Arc::new(tokio::sync::Notify::new());
+        (
+            super::RequestTimingMs {
+                body_started: Some(signal.clone()),
+                ..Default::default()
+            },
+            signal,
+        )
+    }
+
     #[tokio::test]
     async fn request_timing_separates_delayed_headers_and_complete_body() {
         use std::time::Duration;
@@ -964,16 +982,18 @@ mod tests {
             (Duration::from_millis(150), Duration::ZERO),
             (Duration::ZERO, Duration::from_millis(150)),
         ] {
+            let (mut timing, body_started) = observed_timing();
             let server =
                 crate::test_server::Loopback::start(vec![crate::test_server::Step::Delayed {
                     header_delay,
+                    body_started,
                     body_delay,
                     body: "complete response",
                 }])
                 .await;
             let edge = crate::Edge::for_test(server.url.clone());
             let fire = super::Fire::PublicGet(vec!["/timing".to_owned()]);
-            let mut timing = super::RequestTimingMs::default();
+            let started = tokio::time::Instant::now();
             let outcome = tokio::time::timeout(
                 Duration::from_secs(3),
                 super::fire_once(&fire, &edge, &mut zenwave::client(), 0, &mut timing),
@@ -987,12 +1007,17 @@ mod tests {
             ));
             let response = timing.response.expect("response phase");
             let body = timing.body.expect("complete body phase");
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                response + body <= elapsed,
+                "overlapping phases: {timing:?} in {elapsed} ms"
+            );
+            // The other phase can take arbitrarily long on a busy runner.
+            // Only the deliberately delayed phase has a lower bound.
             if header_delay.is_zero() {
                 assert!(body >= 140.0, "{timing:?}");
-                assert!(body > response, "{timing:?}");
             } else {
                 assert!(response >= 140.0, "{timing:?}");
-                assert!(response > body, "{timing:?}");
             }
             assert_eq!(server.join().await.len(), 1);
         }
@@ -1008,13 +1033,16 @@ mod tests {
         .await;
         let edge = crate::Edge::for_test(server.url.clone());
         let fire = super::Fire::PublicGet(vec!["/timing".to_owned()]);
-        let mut timing = super::RequestTimingMs::default();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            super::fire_once(&fire, &edge, &mut zenwave::client(), 0, &mut timing),
-        )
-        .await;
-        assert!(result.is_err(), "the body remains incomplete");
+        let (mut timing, body_started) = observed_timing();
+        let mut client = zenwave::client();
+        tokio::select! {
+            _ = super::fire_once(&fire, &edge, &mut client, 0, &mut timing) => {
+                panic!("stalled request completed before interruption");
+            }
+            observed = tokio::time::timeout(std::time::Duration::from_secs(3), body_started.notified()) => {
+                observed.expect("client reached the incomplete body");
+            }
+        }
         assert!(timing.planning.is_some(), "{timing:?}");
         assert!(timing.response.is_some(), "{timing:?}");
         assert!(timing.body.is_none(), "{timing:?}");
