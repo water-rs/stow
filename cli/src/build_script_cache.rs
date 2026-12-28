@@ -173,7 +173,7 @@ impl LinuxSystemHeadersMemo {
 pub struct BuildScriptRuntime {
     pub exec_write_gate: crate::wrapper_shim::ExecWriteGate,
     #[cfg(target_os = "linux")]
-    slots: tokio::sync::Semaphore,
+    slots: Arc<tokio::sync::Semaphore>,
     #[cfg(all(test, target_os = "linux"))]
     script_spawned: tokio::sync::Notify,
     // Every cache served by this process sees the same system include tree.
@@ -189,9 +189,9 @@ impl Default for BuildScriptRuntime {
             linux_system_headers: Mutex::default(),
             #[cfg(test)]
             script_spawned: tokio::sync::Notify::new(),
-            slots: tokio::sync::Semaphore::new(
+            slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, usize::from),
-            ),
+            )),
         }
     }
 }
@@ -3273,9 +3273,8 @@ async fn run_confined_build_script(
     // Only misses queue. Leave OUT_DIR untouched until admitted, and
     // keep the permit through runner teardown and output restoration.
     #[cfg(target_os = "linux")]
-    let _permit = runtime
-        .slots
-        .acquire()
+    let permit = Arc::clone(&runtime.slots)
+        .acquire_owned()
         .await
         .expect("the daemon never closes sandbox admission");
     let out_dir_for_prepare = prepared.out_dir.clone();
@@ -3289,9 +3288,16 @@ async fn run_confined_build_script(
             }
         };
 
-    let result =
-        run_confined_in_prepared_out_dir(prepared, toolchain, output_roots, real_exe_str, runtime)
-            .await;
+    let mut sandbox = None;
+    let result = run_confined_in_prepared_out_dir(
+        prepared,
+        toolchain,
+        output_roots,
+        real_exe_str,
+        runtime,
+        &mut sandbox,
+    )
+    .await;
     let succeeded_cleanly = matches!(
         &result,
         ConfinedRunResult::Executed {
@@ -3302,21 +3308,27 @@ async fn run_confined_build_script(
             ..
         } if confined_run_succeeded_cleanly(*status, stdout, *truncated, denials)
     );
-    if succeeded_cleanly {
-        if let Err(error) = smol::unblock(move || out_dir_backup.commit()).await {
-            tracing::debug!(
-                pkg_name = %prepared.pkg_name,
-                pkg_version = %prepared.pkg_version,
-                error = %error,
-                "failed to remove temporary OUT_DIR backup after clean confined run"
-            );
+    // Teardown can scan the process table and wait for children. Transfer
+    // the backup and admission with the sandbox so even a disconnect while
+    // reaping cannot restore OUT_DIR under a live process.
+    let cleanup = crate::daemon::blocking(move || {
+        #[cfg(target_os = "linux")]
+        let _permit = permit;
+        drop(sandbox);
+        if succeeded_cleanly {
+            out_dir_backup.commit()
+        } else {
+            out_dir_backup.restore()
         }
-    } else if let Err(error) = smol::unblock(move || out_dir_backup.restore()).await {
+    })
+    .await;
+    if let Err(error) = cleanup {
         tracing::debug!(
             pkg_name = %prepared.pkg_name,
             pkg_version = %prepared.pkg_version,
+            succeeded_cleanly,
             error = %error,
-            "failed to restore pre-existing OUT_DIR after confined build-script fallback"
+            "failed to finalize confined build-script OUT_DIR"
         );
     }
     result
@@ -3329,6 +3341,7 @@ async fn run_confined_in_prepared_out_dir(
     output_roots: &OutputRoots,
     real_exe_str: String,
     runtime: &BuildScriptRuntime,
+    running: &mut Option<heel::Sandbox<heel::DenyAll>>,
 ) -> ConfinedRunResult {
     use heel::{
         DenyAll, ProcessIsolation, Sandbox, SandboxConfigBuilder, SecurityConfig, StdioConfig,
@@ -3361,7 +3374,7 @@ async fn run_confined_in_prepared_out_dir(
         .spawn_process_async(Sandbox::with_config(builder.build()))
         .await
     {
-        Ok(sandbox) => sandbox,
+        Ok(sandbox) => running.insert(sandbox),
         Err(error) => {
             return ConfinedRunResult::Unavailable {
                 reason: format!("start confinement sandbox: {error}"),
