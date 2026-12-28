@@ -4115,8 +4115,17 @@ impl Graph {
                 task,
             });
         } else {
-            report.consumers = self
-                .dependents_of(ix)
+            // A published node has no queue state to migrate. Its incoming
+            // edges still retain this task. Stop each path at the first
+            // queued owner, visiting a shared published subtree only once.
+            let mut work = self.dependents_of(ix);
+            let mut seen = BTreeSet::new();
+            while let Some(owner) = work.pop() {
+                if seen.insert(owner) && self.node(owner).status == Status::Published {
+                    work.extend(self.dependents_of(owner));
+                }
+            }
+            report.consumers = seen
                 .into_iter()
                 .filter(|&i| self.node(i).status.has_state())
                 .map(|i| self.mint(i, digests))
@@ -8161,6 +8170,47 @@ pub(super) mod tests {
             roots: vec![2],
             nodes: vec![c, b, a],
         }
+    }
+
+    #[test]
+    fn script_preview_crosses_published_paths_to_the_nearest_queued_owners() {
+        let mut tree = chain();
+        let mut other = sub("other");
+        other.deps = vec![0];
+        tree.nodes.push(other);
+        tree.nodes[2].deps.push(3);
+        let mut direct = sub("direct");
+        direct.deps = vec![0];
+        tree.nodes.push(direct);
+        let mut outer = sub("outer");
+        outer.deps = vec![2];
+        tree.nodes.push(outer);
+        tree.roots = vec![4, 5];
+        let mut graph = Graph::default();
+        graph.merge(&tree, 0).unwrap();
+        for name in ["b", "other"] {
+            let ix = graph.node_ix(&id(name)).unwrap();
+            graph.publish(ix);
+        }
+        let request = stow_types::api::ScriptMigration {
+            published: None,
+            task_id: id("c"),
+            replacement: None,
+        };
+        let preview = |graph: &Graph| {
+            let report = graph
+                .script_projection(&request, &mut graph.test_digest_source())
+                .unwrap();
+            assert!(report.root.is_none());
+            let mut consumers = report.consumers;
+            consumers.sort_unstable();
+            consumers
+        };
+        assert_eq!(preview(&graph), [id("a"), id("direct")]);
+        graph.publish(graph.node_ix(&id("direct")).unwrap());
+        assert_eq!(preview(&graph), [id("a")]);
+        graph.publish(graph.node_ix(&id("a")).unwrap());
+        assert_eq!(preview(&graph), [id("outer")]);
     }
 
     fn solo() -> SubmissionTree {
