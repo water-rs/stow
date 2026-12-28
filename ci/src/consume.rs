@@ -99,8 +99,23 @@ pub async fn confirmed_slice(
     if provisional {
         build_consume::ensure_provisional_slice(config, target, rustc, full).await
     } else {
-        build_consume::ensure_slice(config, target, rustc).await
+        let slice = build_consume::ensure_slice(config, target, rustc).await?;
+        check_live_compiler(&slice, full)?;
+        Ok(slice)
     }
+}
+
+fn check_live_compiler(slice: &IndexSlice, full: &str) -> stow_types::error::Result<()> {
+    // A missing registry tag yields an empty, unpublished bootstrap slice.
+    let header = &slice.index.header;
+    if slice.manifest_digest.is_some() && header.rustc_full_version.as_deref() != Some(full) {
+        return Err(stow_types::stow_error!(
+            "live slice for {} was built with {:?}, expected {full}",
+            header.target,
+            header.rustc_full_version
+        ));
+    }
+    Ok(())
 }
 
 /// [`slices_for_task`] with the slice fetch injected, so a test answers
@@ -1014,6 +1029,21 @@ pub mod test_support {
                 local_programs: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn only_an_unpublished_bootstrap_slice_can_lack_a_compiler() {
+        let full = "rustc 1.99.0 (aaaaaaaaa 2026-08-17)";
+        let mut slice = index_slice(Vec::new());
+        assert!(super::check_live_compiler(&slice, full).is_err());
+        let manifest = slice.manifest_digest.take();
+        super::check_live_compiler(&slice, full).unwrap();
+        slice.manifest_digest = manifest;
+        std::sync::Arc::make_mut(&mut slice.index)
+            .header
+            .rustc_full_version = Some(full.into());
+        super::check_live_compiler(&slice, full).unwrap();
+        assert!(super::check_live_compiler(&slice, "rustc 1.99.0 (bbbbbbbbb 2026-08-19)").is_err());
     }
 
     pub fn mark_script_missing(slice: &mut IndexSlice, task: &str, key: &str) {

@@ -1039,11 +1039,15 @@ impl BuildToolchain {
         std::sync::Arc::new(toolchain)
     }
 
+    pub(crate) fn test_full_version(release: &str) -> String {
+        format!("rustc {release} (000000000 2026-01-01)")
+    }
+
     /// [`Self::for_tests`] answering the host triple and release a test
     /// fixture names instead of the machine's own, with a deterministic
     /// synthetic `vv` and sysroot digest.
     pub async fn for_tests_with_facts(host_target: &str, release: &str) -> std::sync::Arc<Self> {
-        let full_version = format!("rustc {release} (000000000 2026-01-01)");
+        let full_version = Self::test_full_version(release);
         Self::for_tests_with_full_version(host_target, release, &full_version).await
     }
 

@@ -2978,22 +2978,18 @@ use crate::index::SliceIndex;
 /// Whether a verified public GHCR index slice's `header.rustc_full_version`
 /// allows serving on a toolchain reporting `local_full_version` (`stow#1878`).
 ///
-/// Slices published without `rustc_full_version` continue to serve unchanged;
-/// slices recording `Some(expected)` must match `local_full_version` exactly
-/// so distro-patched or custom-built toolchains sharing a `release:` string
-/// never receive mismatched public artifacts.
+/// A release number alone cannot distinguish a respin or a patched compiler.
 pub(crate) fn index_slice_matches_toolchain(
     header: &stow_types::index::ArtifactIndexHeader,
     local_full_version: &str,
 ) -> bool {
     match header.rustc_full_version.as_deref() {
-        None => true,
         Some(expected) if expected == local_full_version => true,
-        Some(expected) => {
+        expected => {
             tracing::info!(
                 target = %header.target,
                 rustc_version = %header.rustc_version,
-                slice_rustc_full_version = %expected,
+                slice_rustc_full_version = ?expected,
                 local_rustc_full_version = %local_full_version,
                 "refusing public GHCR index slice whose rustc_full_version disagrees with local toolchain; degrading to local cache/build"
             );
@@ -3129,8 +3125,9 @@ impl SlicePolicy {
         let digest = slice.manifest_digest.clone();
         let Some(index) = slice.compatible_index(compiler) else {
             return Self {
+                // A registry miss has no signed manifest to disagree with.
+                mismatch: digest.is_some(),
                 digest,
-                mismatch: true,
                 local: std::collections::BTreeSet::new(),
             };
         };
@@ -12121,9 +12118,21 @@ mod tests {
     /// A build's `WrapperEnvCache` over the test machine's own rustc,
     /// with no config and no base.
     async fn test_cache() -> super::WrapperEnvCache {
+        cache_with_toolchain(crate::toolchain::BuildToolchain::for_tests().await)
+    }
+
+    async fn serve_cache(target: &str, release: &str) -> super::WrapperEnvCache {
+        cache_with_toolchain(
+            crate::toolchain::BuildToolchain::for_tests_with_facts(target, release).await,
+        )
+    }
+
+    fn cache_with_toolchain(
+        toolchain: std::sync::Arc<crate::toolchain::BuildToolchain>,
+    ) -> super::WrapperEnvCache {
         super::WrapperEnvCache::for_session(
             None,
-            crate::toolchain::BuildToolchain::for_tests().await,
+            toolchain,
             crate::index::HeldSlices::default(),
             crate::toolchain::ToolchainFileHashCache::default(),
         )
@@ -12178,7 +12187,9 @@ mod tests {
                 target: stow_types::identity::TargetTriple::parse(target).expect("target"),
                 rustc_version: stow_types::identity::WireRustcVersion::parse(rustc)
                     .expect("rustc version"),
-                rustc_full_version: None,
+                rustc_full_version: Some(crate::toolchain::BuildToolchain::test_full_version(
+                    rustc,
+                )),
                 provisional: false,
                 generated_at: "2026-10-14T00:00:00Z".to_owned(),
                 generation: 1,
@@ -12416,11 +12427,7 @@ mod tests {
     ) -> super::WrapperEnvironment<'a> {
         config.ensure_dirs().await.expect("ensure cache dirs");
         let env_base = std::sync::Arc::new(super::WrapperEnvBase {
-            toolchain: crate::toolchain::BuildToolchain::for_tests_with_facts(
-                target,
-                rustc_version,
-            )
-            .await,
+            toolchain: env_cache.toolchain.clone(),
             config: config.clone(),
             _version_lease: crate::prepare_local_cache(config, rustc_version)
                 .await
@@ -12507,7 +12514,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = env_base_test_config(&dir);
         config.artifact_cache_max_bytes = u64::MAX;
-        let env_cache = test_cache().await;
+        let env_cache = serve_cache(TARGET, RUSTC).await;
         let env = serve_env(&config, &env_cache, TARGET, RUSTC, C_METADATA).await;
         let request = crate::fetch::FetchRequest {
             target: TARGET,
@@ -12572,7 +12579,7 @@ mod tests {
             .await
             .expect("write the slice");
         let signal = std::sync::Arc::new(crate::facade::ServeMapSignal::settled());
-        let env_cache = test_cache().await;
+        let env_cache = serve_cache(TARGET, RUSTC).await;
         let env = serve_env(&config, &env_cache, TARGET, RUSTC, C_METADATA).await;
         let ctx = serve_ctx(&signal);
         let parsed =
@@ -12683,7 +12690,7 @@ mod tests {
         .await
         .expect("write the stale slice the build starts with");
         let signal = std::sync::Arc::new(crate::facade::ServeMapSignal::pending());
-        let env_cache = test_cache().await;
+        let env_cache = serve_cache(TARGET, RUSTC).await;
         let env = serve_env(&config, &env_cache, TARGET, RUSTC, C_METADATA).await;
         let ctx = serve_ctx(&signal);
         let parsed =
@@ -12782,7 +12789,7 @@ mod tests {
         // The signal stays pending for the whole test — a wait on it
         // would hang, so the timeout *is* the assertion.
         let signal = std::sync::Arc::new(crate::facade::ServeMapSignal::pending());
-        let env_cache = test_cache().await;
+        let env_cache = serve_cache(TARGET, RUSTC).await;
         let env = serve_env(&config, &env_cache, TARGET, RUSTC, C_METADATA).await;
         let ctx = serve_ctx(&signal);
         let parsed =
@@ -14405,7 +14412,9 @@ mod tests {
                 generation: 1,
                 row_count: 1,
                 provisional: false,
-                rustc_full_version: None,
+                rustc_full_version: Some(crate::toolchain::BuildToolchain::test_full_version(
+                    rustc_version,
+                )),
             },
             rows: vec![row],
             build_scripts: Vec::new(),
@@ -14600,7 +14609,7 @@ mod tests {
             2_000,
         );
 
-        let env_cache = test_cache().await;
+        let env_cache = serve_cache(target, rustc_version).await;
         let mut env = serve_env(&config, &env_cache, target, rustc_version, c_metadata).await;
         env.source = super::UnitSource::CratesIo {
             package: "demo".to_owned(),
@@ -14708,7 +14717,7 @@ mod tests {
             50,
         );
 
-        let env_cache = test_cache().await;
+        let env_cache = serve_cache(target, rustc_version).await;
         let mut env = serve_env(&config, &env_cache, target, rustc_version, c_metadata).await;
         env.source = super::UnitSource::CratesIo {
             package: "tiny".to_owned(),
@@ -14735,6 +14744,7 @@ mod tests {
         )
         .await;
         let elapsed = started.elapsed();
+        assert!(!slow_edge.requests().is_empty(), "download never started");
 
         assert!(
             matches!(outcome, super::RemoteServe::Bypass),
@@ -15654,6 +15664,27 @@ mod tests {
         assert_eq!(same.local.len(), 3);
     }
 
+    #[test]
+    fn signed_slice_requires_the_exact_compiler_build() {
+        let mut index = empty_test_index("aarch64-apple-darwin", "1.91.1");
+        index.header.rustc_full_version = None;
+        let full = "rustc 1.91.1 (ed61e7d7e 2025-11-07)";
+        assert!(!super::index_slice_matches_toolchain(&index.header, full));
+        let mut slice = crate::index::IndexSlice {
+            manifest_digest: None,
+            index: std::sync::Arc::new(index.clone()),
+        };
+        assert!(!super::SlicePolicy::from_slice(&slice, full).mismatch);
+        slice.manifest_digest = Some(format!("sha256:{}", "a".repeat(64)));
+        assert!(super::SlicePolicy::from_slice(&slice, full).mismatch);
+        index.header.rustc_full_version = Some(full.into());
+        assert!(super::index_slice_matches_toolchain(&index.header, full));
+        assert!(!super::index_slice_matches_toolchain(
+            &index.header,
+            "rustc 1.91.1 (aabbccdde 2025-11-08)"
+        ));
+    }
+
     #[tokio::test]
     async fn plain_cargo_evidence_tracks_full_keys_toolchain_and_generation() {
         use stow_types::api::BuildTaskPayload;
@@ -16277,7 +16308,7 @@ mod tests {
 
         let mut config = env_base_test_config(&dir);
         config.artifact_cache_max_bytes = u64::MAX;
-        let env_cache = test_cache().await;
+        let env_cache = serve_cache(target, rustc_version).await;
         let mut env = serve_env(&config, &env_cache, target, rustc_version, c_metadata).await;
         env.source = source.clone();
         let slice = single_row_slice(
@@ -16347,7 +16378,7 @@ mod tests {
         let inv_env = crate::daemon::wrapper::InvocationEnv::default();
         let mut tally = super::LookupTally::default();
         let config = env_base_test_config(&dir);
-        let cache = test_cache().await;
+        let cache = serve_cache(target, rustc_version).await;
         let env = serve_env(&config, &cache, target, rustc_version, c_metadata).await;
         let slice = single_row_slice(
             target,
@@ -16436,7 +16467,7 @@ mod tests {
             c_metadata,
             2_000,
         );
-        let env_cache = test_cache().await;
+        let env_cache = serve_cache(target, rustc_version).await;
         let mut env = serve_env(&config, &env_cache, target, rustc_version, c_metadata).await;
         env.source = super::UnitSource::CratesIo {
             package: "demo".to_owned(),
@@ -16609,7 +16640,7 @@ mod tests {
             }])
             .expect("serialize deps");
 
-        let env_cache = test_cache().await;
+        let env_cache = serve_cache(target, rustc_version).await;
         let mut env = serve_env(&config, &env_cache, target, rustc_version, main_meta).await;
         env.source = super::UnitSource::CratesIo {
             package: "demo".to_owned(),

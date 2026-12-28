@@ -184,10 +184,9 @@ pub struct IndexExportArgs {
     #[arg(long)]
     provisional: bool,
     /// Expected full `rustc --version` string (including commit hash) for
-    /// this export. Required with `--provisional` or `--promote-provisional`;
-    /// records carrying a different compiler commit hash are discarded cleanly.
+    /// this export. Only records with this exact compiler build can be folded.
     #[arg(long)]
-    rustc_full_version: Option<String>,
+    rustc_full_version: String,
     /// Allow provisional records matching `--rustc-full-version` to fold into
     /// live slices (used on release day and after promotion to pick up any
     /// straggler pre-release builds whose commit hash matches the shipped
@@ -1099,7 +1098,7 @@ fn fold_row(rows: &mut RowsByIdentity, row: ArtifactIndexRow) -> stow_types::err
 }
 
 /// Options controlling [`export_pass_with`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct ExportOptions<'a> {
     withdrawals: Option<&'a stow_types::records::Withdrawals>,
     /// Ignore published folded sets and re-pull every records tag for `rustc`.
@@ -1108,8 +1107,7 @@ struct ExportOptions<'a> {
     /// `provisional-index.*`/`provisional-folded.*`.
     channel: IndexChannel,
     /// Expected full `rustc --version` string (including commit hash).
-    /// Required for `IndexChannel::Provisional` and for `promote_provisional`.
-    rustc_full_version: Option<&'a str>,
+    rustc_full_version: &'a str,
     /// Allow provisional records matching `rustc_full_version` to fold into
     /// live slices (used on/after release day).
     promote_provisional: bool,
@@ -1129,42 +1127,15 @@ enum RecordDisposition {
 }
 
 fn classify_records(records: &BuildRecords, options: ExportOptions<'_>) -> RecordDisposition {
-    match options.channel {
-        IndexChannel::Provisional => {
-            // A matching promotion carries the folded marks into the live
-            // index. Never mark a live build whose rows we skipped.
-            if !records.provisional {
-                return RecordDisposition::Ignore;
-            }
-            let expected = options.rustc_full_version;
-            if expected.is_some() && records.rustc_full_version.as_deref() == expected {
-                RecordDisposition::Fold
-            } else {
-                RecordDisposition::DiscardAndMarkFolded
-            }
-        }
-        IndexChannel::Live => {
-            if records.provisional {
-                if !options.promote_provisional {
-                    return RecordDisposition::Ignore;
-                }
-                if options.rustc_full_version.is_some()
-                    && records.rustc_full_version.as_deref() == options.rustc_full_version
-                {
-                    RecordDisposition::Fold
-                } else {
-                    RecordDisposition::DiscardAndMarkFolded
-                }
-            } else if let (Some(expected), Some(recorded)) = (
-                options.rustc_full_version,
-                records.rustc_full_version.as_deref(),
-            ) && recorded != expected
-            {
-                RecordDisposition::DiscardAndMarkFolded
-            } else {
-                RecordDisposition::Fold
-            }
-        }
+    // The other channel still needs to see its records, even when this
+    // compiler differs. Promotion consumes both channels for one build.
+    if records.provisional != options.channel.is_provisional() && !options.promote_provisional {
+        return RecordDisposition::Ignore;
+    }
+    if records.rustc_full_version.as_deref() == Some(options.rustc_full_version) {
+        RecordDisposition::Fold
+    } else {
+        RecordDisposition::DiscardAndMarkFolded
     }
 }
 
@@ -1183,30 +1154,17 @@ fn validate_export_options(
     options: ExportOptions<'_>,
     rustc: &WireRustcVersion,
 ) -> stow_types::error::Result<()> {
-    if let Some(expected_full) = options.rustc_full_version {
-        let (parsed_version, _) = parse_rustc_full_version(expected_full)
-            .map_err(|error| stow_error!("--rustc-full-version: {error}"))?;
-        if parsed_version != *rustc {
-            return Err(stow_error!(
-                "--rustc-full-version `{expected_full}` names rustc {parsed_version}, expected {rustc}"
-            ));
-        }
-    }
-    if options.channel.is_provisional() {
-        if options.rustc_full_version.is_none() {
-            return Err(stow_error!(
-                "--provisional export requires --rustc-full-version"
-            ));
-        }
-        if options.promote_provisional {
-            return Err(stow_error!(
-                "--promote-provisional cannot be combined with --provisional"
-            ));
-        }
-    }
-    if options.promote_provisional && options.rustc_full_version.is_none() {
+    let expected_full = options.rustc_full_version;
+    let (parsed_version, _) = parse_rustc_full_version(expected_full)
+        .map_err(|error| stow_error!("--rustc-full-version: {error}"))?;
+    if parsed_version != *rustc {
         return Err(stow_error!(
-            "--promote-provisional requires --rustc-full-version"
+            "--rustc-full-version `{expected_full}` names rustc {parsed_version}, expected {rustc}"
+        ));
+    }
+    if options.channel.is_provisional() && options.promote_provisional {
+        return Err(stow_error!(
+            "--promote-provisional cannot be combined with --provisional"
         ));
     }
     Ok(())
@@ -1637,10 +1595,9 @@ where
         // A records tag can span slices. When the candidate changes,
         // any member of the folded union can hide an early build for
         // the new compiler. Replay signed records for this rustc only.
-        let respun = options.channel.is_provisional()
-            && pairs.iter().flatten().any(|(_, slice)| {
-                slice.index.header.rustc_full_version.as_deref() != options.rustc_full_version
-            });
+        let respun = pairs.iter().flatten().any(|(_, slice)| {
+            slice.index.header.rustc_full_version.as_deref() != Some(options.rustc_full_version)
+        });
         for (key, mut slice) in pairs.into_iter().flatten() {
             if options.full || respun {
                 slice.folded.clear();
@@ -1835,19 +1792,13 @@ fn finalize_merged_slice(
     };
     let row_count = u64::try_from(rows.len())
         .map_err(|_| stow_error!("row count {} exceeds u64", rows.len()))?;
-    let rustc_full_version = options.rustc_full_version.map(str::to_owned).or_else(|| {
-        input
-            .prev_slice
-            .as_ref()
-            .and_then(|slice| slice.header.rustc_full_version.clone())
-    });
     let mut index = ArtifactIndex {
         outputs: input.outputs,
         header: ArtifactIndexHeader {
             format_version: ARTIFACT_INDEX_FORMAT_VERSION,
             target: input.target.clone(),
             rustc_version: input.rustc_version.clone(),
-            rustc_full_version,
+            rustc_full_version: Some(options.rustc_full_version.to_owned()),
             provisional: options.channel.is_provisional(),
             generated_at: now.to_owned(),
             generation,
@@ -2104,7 +2055,7 @@ async fn index_export(args: IndexExportArgs) -> stow_types::error::Result<()> {
         withdrawals: Some(&withdrawals),
         full: args.full,
         channel,
-        rustc_full_version: args.rustc_full_version.as_deref(),
+        rustc_full_version: &args.rustc_full_version,
         promote_provisional: args.promote_provisional,
     };
     let base = registry_base()?;
@@ -4129,9 +4080,7 @@ async fn index_join(args: IndexJoinArgs) -> stow_types::error::Result<()> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use stow_types::index::{
-        folded_tag, folded_tag_parts, index_tag, provisional_folded_tag, provisional_index_tag,
-    };
+    use stow_types::index::{folded_tag, folded_tag_parts, index_tag};
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -4297,7 +4246,7 @@ mod tests {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse(TARGET).expect("target"),
                 rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
-                rustc_full_version: None,
+                rustc_full_version: Some(PRERELEASE_A.to_owned()),
                 provisional: false,
                 generated_at: "2026-01-01T00:00:00Z".to_owned(),
                 generation,
@@ -4449,7 +4398,7 @@ mod tests {
         )
         .unwrap();
         let options = ExportOptions {
-            rustc_full_version: Some(full),
+            rustc_full_version: full,
             ..Default::default()
         };
         let mut delta = FoldedDelta::default();
@@ -4666,6 +4615,7 @@ mod tests {
                     BuildRecords {
                         local_build: None,
                         artifacts,
+                        rustc_full_version: Some(PRERELEASE_A.to_owned()),
                         ..BuildRecords::default()
                     },
                     false,
@@ -4796,6 +4746,7 @@ mod tests {
         let records = BuildRecords {
             local_build: None,
             artifacts: vec![library, script.clone()],
+            rustc_full_version: Some(PRERELEASE_A.to_owned()),
             ..BuildRecords::default()
         };
         let mut delta = FoldedDelta::default();
@@ -5269,7 +5220,7 @@ mod tests {
                     local_build: None,
                     artifacts: vec![record(&task_id)],
                     local_programs: Vec::new(),
-                    rustc_full_version: None,
+                    rustc_full_version: Some(PRERELEASE_A.to_owned()),
                     provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
@@ -5375,7 +5326,7 @@ mod tests {
                         local_build: None,
                         artifacts: vec![record(&task_id)],
                         local_programs: Vec::new(),
-                        rustc_full_version: None,
+                        rustc_full_version: Some(PRERELEASE_A.to_owned()),
                         provisional: false,
                     })
                 }) as PullFut<'static, BuildRecords>
@@ -5446,7 +5397,7 @@ mod tests {
                     local_build: None,
                     artifacts: vec![record(&task_id)],
                     local_programs: Vec::new(),
-                    rustc_full_version: None,
+                    rustc_full_version: Some(PRERELEASE_A.to_owned()),
                     provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
@@ -5511,7 +5462,7 @@ mod tests {
                     local_build: None,
                     artifacts: vec![second],
                     local_programs: Vec::new(),
-                    rustc_full_version: None,
+                    rustc_full_version: Some(PRERELEASE_A.to_owned()),
                     provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
@@ -5603,7 +5554,7 @@ mod tests {
                     local_build: None,
                     artifacts: vec![record],
                     local_programs: Vec::new(),
-                    rustc_full_version: None,
+                    rustc_full_version: Some(PRERELEASE_A.to_owned()),
                     provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
@@ -5653,7 +5604,7 @@ mod tests {
                     local_build: None,
                     artifacts: vec![record],
                     local_programs: Vec::new(),
-                    rustc_full_version: None,
+                    rustc_full_version: Some(PRERELEASE_A.to_owned()),
                     provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
@@ -5704,7 +5655,7 @@ mod tests {
                     local_build: None,
                     artifacts: records,
                     local_programs: Vec::new(),
-                    rustc_full_version: None,
+                    rustc_full_version: Some(PRERELEASE_A.to_owned()),
                     provisional: false,
                 })
             }) as PullFut<'static, BuildRecords>
@@ -7222,7 +7173,7 @@ mod tests {
                         local_build: None,
                         artifacts: records,
                         local_programs: Vec::new(),
-                        rustc_full_version: None,
+                        rustc_full_version: Some(PRERELEASE_A.to_owned()),
                         provisional: false,
                     })
                 })
@@ -7576,7 +7527,7 @@ mod tests {
                 format_version: ARTIFACT_INDEX_FORMAT_VERSION,
                 target: TargetTriple::parse(target).expect("target"),
                 rustc_version: WireRustcVersion::parse(RUSTC).expect("rustc"),
-                rustc_full_version: None,
+                rustc_full_version: Some(PRERELEASE_A.to_owned()),
                 provisional: false,
                 generated_at: "2026-01-01T00:00:00Z".to_owned(),
                 generation: 1,
@@ -7668,6 +7619,18 @@ mod tests {
         assert_eq!(reconciled_targets, vec![linux_host, android, linux_cross]);
     }
 
+    impl Default for ExportOptions<'_> {
+        fn default() -> Self {
+            Self {
+                withdrawals: None,
+                full: false,
+                channel: IndexChannel::Live,
+                rustc_full_version: PRERELEASE_A,
+                promote_provisional: false,
+            }
+        }
+    }
+
     const PRERELEASE_A: &str = "rustc 1.88.0 (a1b2c3d4e 2026-08-14)";
     const PRERELEASE_B: &str = "rustc 1.88.0 (f9e8d7c6b 2026-08-17)";
 
@@ -7718,15 +7681,41 @@ mod tests {
     }
 
     #[test]
-    fn provisional_respin_recovers_early_records_and_leaves_live_tags_unfolded() {
+    fn export_rejects_unbound_records_on_both_channels() {
+        let unbound = BuildRecords::default();
+        for channel in [IndexChannel::Live, IndexChannel::Provisional] {
+            let options = ExportOptions {
+                channel,
+                rustc_full_version: PRERELEASE_A,
+                ..Default::default()
+            };
+            let record = BuildRecords {
+                provisional: channel.is_provisional(),
+                ..unbound.clone()
+            };
+            assert_eq!(
+                classify_records(&record, options),
+                RecordDisposition::DiscardAndMarkFolded
+            );
+        }
+    }
+
+    #[test]
+    fn compiler_respin_recovers_early_records_and_leaves_other_channel_unfolded() {
+        for channel in [IndexChannel::Live, IndexChannel::Provisional] {
+            check_compiler_respin(channel);
+        }
+    }
+
+    fn check_compiler_respin(channel: IndexChannel) {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");
         let tag_a = records_tag(RUSTC, "prov-a", BUILD);
         let tag_mismatch = records_tag(RUSTC, "prov-other", BUILD);
-        let live = records_tag(RUSTC, "live", BUILD);
-        let tags = vec![tag_a.clone(), tag_mismatch.clone(), live.clone()];
+        let other = records_tag(RUSTC, "other-channel", BUILD);
+        let tags = vec![tag_a.clone(), tag_mismatch.clone(), other.clone()];
         let pull_records = |tag: &str| {
             let is_a = tag == tag_a;
-            let provisional = tag != live;
+            let provisional = (tag != other) == channel.is_provisional();
             Box::pin(async move {
                 Ok(BuildRecords {
                     local_build: None,
@@ -7743,8 +7732,8 @@ mod tests {
         let candidate = |version| ExportOptions {
             withdrawals: None,
             full: false,
-            channel: IndexChannel::Provisional,
-            rustc_full_version: Some(version),
+            channel,
+            rustc_full_version: version,
             promote_provisional: false,
         };
         let pass1 = block_on(export_pass_with(
@@ -7754,13 +7743,13 @@ mod tests {
             candidate(PRERELEASE_A),
             &rustc,
         ))
-        .expect("provisional export 1");
+        .expect("initial export");
         let slice1 = pass1
             .slices
             .iter()
             .find(|s| s.target.as_str() == TARGET)
             .expect("target slice");
-        assert!(slice1.index.header.provisional);
+        assert_eq!(slice1.index.header.channel(), channel);
         assert_eq!(
             slice1.index.header.rustc_full_version.as_deref(),
             Some(PRERELEASE_A)
@@ -7772,14 +7761,14 @@ mod tests {
             slice1.folded.contains(&tag_mismatch),
             "mismatched record is marked folded so it is not re-pulled"
         );
-        assert!(!slice1.folded.contains(&live));
+        assert!(!slice1.folded.contains(&other));
 
         let prev_index_1 = slice1.index.clone();
         let prev_folded_1: BTreeSet<_> = slice1.folded.iter().cloned().collect();
         let mut tags2 = tags;
         tags2.extend([
-            provisional_index_tag(TARGET, RUSTC),
-            provisional_folded_tag(TARGET, RUSTC),
+            channel.index_tag(TARGET, RUSTC),
+            channel.folded_tag(TARGET, RUSTC),
         ]);
         let pass2 = block_on(export_pass_with(
             &tags2,
@@ -7788,13 +7777,13 @@ mod tests {
             candidate(PRERELEASE_B),
             &rustc,
         ))
-        .expect("provisional export 2 after dev-static respin");
+        .expect("export after compiler respin");
         let slice2 = pass2
             .slices
             .iter()
             .find(|s| s.target.as_str() == TARGET)
             .expect("target slice");
-        assert!(slice2.index.header.provisional);
+        assert_eq!(slice2.index.header.channel(), channel);
         assert_eq!(
             slice2.index.header.rustc_full_version.as_deref(),
             Some(PRERELEASE_B)
@@ -7812,7 +7801,7 @@ mod tests {
             "prev sidecar keeps pre-respin rows so delta report retires them"
         );
         assert!(slice2.folded.contains(&tag_mismatch));
-        assert!(!slice2.folded.contains(&live));
+        assert!(!slice2.folded.contains(&other));
     }
 
     fn check_live_root(index: &ArtifactIndex) {
@@ -8127,7 +8116,7 @@ mod tests {
                 withdrawals: None,
                 full: false,
                 channel: IndexChannel::Live,
-                rustc_full_version: Some(PRERELEASE_B),
+                rustc_full_version: PRERELEASE_B,
                 promote_provisional: true,
             },
             &rustc,

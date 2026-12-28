@@ -354,6 +354,7 @@ if ! RUSTUP_TOOLCHAIN="$RUSTC_VERSION" rustc --version >/dev/null 2>&1; then
     rustup toolchain install --profile minimal "$RUSTC_VERSION" \
         || die "could not install rustup toolchain '$RUSTC_VERSION'"
 fi
+RUSTC_FULL_VERSION="$(RUSTUP_TOOLCHAIN="$RUSTC_VERSION" rustc --version)"
 
 # Every lane resolves for these targets, and every task builds for them:
 # both need the std of each.
@@ -650,7 +651,7 @@ publish_round() {
     tag="$(printf '%03d' "$ROUND")"
     local dir="$COST_DIR/$phase/rounds/$tag"
     mkdir -p "$dir"
-    admin index export --out-dir "$WORK_DIR/index-export" --rustc-version "$RUSTC_VERSION" \
+    admin index export --out-dir "$WORK_DIR/index-export" --rustc-version "$RUSTC_VERSION" --rustc-full-version "$RUSTC_FULL_VERSION" \
         >"$LOG_DIR/index-export-$tag.log" 2>&1 \
         || die "index export failed — see $LOG_DIR/index-export-$tag.log"
     cp "$WORK_DIR/index-export/new-records.json" "$dir/new-records.json"

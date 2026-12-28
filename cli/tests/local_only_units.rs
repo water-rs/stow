@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use build_fixture::{
     RecordedRequests, StoredEntry, cargo_fetch, commit_git_repo, copy_registry_package,
-    journal_files, recording_edge, resolved_packages, rustc_host_and_release, seed_index_slice,
-    stored_entries, stow_build_in_with_env, stow_setup_in,
+    journal_files, recording_edge, resolved_packages, seed_index_slice, stored_entries,
+    stow_build_in_with_env, stow_setup_in,
 };
 
 /// The info event a local-cache serve emits.
@@ -213,16 +213,8 @@ impl Scenario {
         env: &[(&str, &str)],
     ) -> (Output, PathBuf) {
         let cache = support::tempdir().expect("remote index cache");
-        let (host, release) = rustc_host_and_release();
         let resolved = resolved_packages(project, self.cargo_home.path());
-        seed_index_slice(
-            &self.edge_url,
-            cache.path(),
-            &host,
-            &release,
-            entries,
-            &resolved,
-        );
+        seed_index_slice(&self.edge_url, cache.path(), entries, &resolved);
         self.build_against(cache.path(), project, &["build", "--offline"], env)
     }
 

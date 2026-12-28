@@ -142,10 +142,24 @@ pub fn tasks_newest_first<'a>(
 // A repack combines several runs into one new signature. It cannot
 // establish that a local program became relocatable or resolve a conflict.
 pub fn can_repack<'a>(
+    rustc: &WireRustcVersion,
     history: impl IntoIterator<Item = &'a stow_types::records::BuildRecords>,
 ) -> bool {
-    history.into_iter().all(|records| {
-        records.local_programs.is_empty()
+    let mut history = history.into_iter();
+    let Some(first) = history.next() else {
+        return false;
+    };
+    let Some(full) = first.rustc_full_version.as_deref() else {
+        return false;
+    };
+    if !stow_types::identity::parse_rustc_full_version(full)
+        .is_ok_and(|(version, _)| version == *rustc)
+    {
+        return false;
+    }
+    std::iter::once(first).chain(history).all(|records| {
+        crate::marker_matches_build(records, full, first.provisional)
+            && records.local_programs.is_empty()
             && !records
                 .local_build
                 .as_ref()
@@ -170,7 +184,10 @@ impl Sweeper<'_> {
         let Some(task_id) = pulled.first().map(|records| records.task_id.clone()) else {
             return Ok(0);
         };
-        if !can_repack(pulled.iter().map(|record| &record.records)) {
+        if !can_repack(
+            self.rustc_version,
+            pulled.iter().map(|record| &record.records),
+        ) {
             return Ok(0);
         }
         // The rows the index serves: a newer tag's row replaces an older
@@ -235,6 +252,34 @@ impl Sweeper<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repack_keeps_compiler_builds_and_channels_separate() {
+        use stow_types::records::BuildRecords;
+        let live = BuildRecords {
+            rustc_full_version: Some("rustc 1.99.0 (aaaaaaaaa 2026-08-17)".into()),
+            ..Default::default()
+        };
+        let other = BuildRecords {
+            rustc_full_version: Some("rustc 1.99.0 (bbbbbbbbb 2026-08-19)".into()),
+            ..Default::default()
+        };
+        let provisional = BuildRecords {
+            provisional: true,
+            ..live.clone()
+        };
+        let missing = BuildRecords::default();
+        let rustc = WireRustcVersion::parse("1.99.0").unwrap();
+        let other_release = WireRustcVersion::parse("1.98.0").unwrap();
+        assert!(!can_repack(&other_release, [&live, &live]));
+        assert!(can_repack(&rustc, [&live, &live]));
+        assert!(can_repack(&rustc, [&provisional, &provisional]));
+        assert!(!can_repack(&rustc, [&missing]));
+        for foreign in [&other, &provisional, &missing] {
+            assert!(!can_repack(&rustc, [&live, foreign]));
+            assert!(!can_repack(&rustc, [foreign, &live]));
+        }
+    }
 
     #[test]
     fn tasks_group_by_hash_newest_first_and_ignore_other_rustcs() {

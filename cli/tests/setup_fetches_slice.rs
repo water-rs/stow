@@ -549,13 +549,15 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
         },
         min_glibc: None,
     };
+    let compiler = build_fixture::compiler();
+    assert_eq!(compiler.release, unit.rustc_version);
     let index = ArtifactIndex {
         outputs: stow_types::index::TaskOutputs::default(),
         header: ArtifactIndexHeader {
             format_version: ARTIFACT_INDEX_FORMAT_VERSION,
             target: TargetTriple::parse(&unit.target).expect("target"),
             rustc_version: WireRustcVersion::parse(&unit.rustc_version).expect("rustc version"),
-            rustc_full_version: None,
+            rustc_full_version: Some(compiler.full.clone()),
             provisional: false,
             generated_at: "2026-10-28T00:00:00Z".to_owned(),
             generation: 1,
@@ -855,7 +857,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
                 target: TargetTriple::parse(&oc_unit.target).expect("target"),
                 rustc_version: WireRustcVersion::parse(&oc_unit.rustc_version)
                     .expect("rustc version"),
-                rustc_full_version: None,
+                rustc_full_version: Some(compiler.full),
                 provisional: false,
                 generated_at: "2026-10-28T00:00:00Z".to_owned(),
                 generation: 2,
